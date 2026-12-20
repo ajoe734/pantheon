@@ -1,0 +1,128 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-7",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "previous_delivery": "INTRADAY-DAILY-RECONCILE-20261111-DEV-6",
+  "non_interference": {
+    "parent_task": "INTRADAY-DAILY-RECONCILE-20261111 retains its original delivery, PR #7288, external hosted acceptance obligations, and operator decisions untouched.",
+    "concurrent_task_untouched": "DEV-FIX-69A8F96939B2BDAD write scope (intraday_snapshot_projection.py, requirement_state.py, routers/ingest_operations.py, test_intraday_snapshot_projection.py, test_intraday_snapshot_symbol_identity.py) was not modified.",
+    "other_untouched_surfaces": "services/source_ingestion/intraday_reconcile.py, intraday_store.py, configured.py, docs/operations/storage-manifest.json, and #9009 acceptance files were not modified."
+  },
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "base_commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
+  "tested_source_commit": "b7cc90e860e732c2806f036b9e38ff0647f97071",
+  "hosted_evidence": false,
+  "reproduction_and_fix": {
+    "base_defect_reproduced": {
+      "commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
+      "scenario": "Isolated IntradayStore + controlled UTC clock running official run_post_close_session across consecutive trading days 2026-11-10 (official absent) and 2026-11-11 (official present for both 2026-11-10 and 2026-11-11, 2330.TWSE, available_time <= now).",
+      "day1_output": {
+        "status": "pending_official",
+        "official_daily_status": "unavailable",
+        "store_status": "accepted",
+        "outcomes": {"2330": "pending_official"},
+        "record_exists": false,
+        "reconciled_rows": 0,
+        "calls": [["2330", "2026-11-10"]]
+      },
+      "day2_output": {
+        "status": "reconciled",
+        "official_daily_status": "available",
+        "day2_outcomes": {"2330": "pass"},
+        "day1_record_exists": false,
+        "day1_reconciled_rows": 0,
+        "day1_store_status": "accepted",
+        "day2_record_exists": true,
+        "day2_reconciled_rows": 271,
+        "calls": [["2330", "2026-11-10"], ["2330", "2026-11-11"]]
+      }
+    },
+    "fixed_behavior": [
+      "After reconciling session_date, run_post_close_session performs a bounded oldest-first recheck over up to pending_recheck_trading_days (default 5, max 10) prior governed trading days, capped at max_pending_recheck_symbol_days (default/max 200) symbol-days per run.",
+      "Zero extra provider calls are made for prior days; existing OfficialDaily.from_snapshot(root, session_date=..., symbols=...) and reconcile_day(..., write=True, snapshot_store=...) are reused without full-store scans or directory listing.",
+      "Reconciled prior days record real reconciled_at and bar_availability_ts (not backdated), and expose DEV-6 official_market ('TWSE' for 2330.TWSE, 'TPEX' for 6488.TPEX, null for coarse/unknown 2317.TW or conflicts/missing rows) on both reconciliation_official_markets and pending_recheck.official_markets_by_date.",
+      "status, reconciliation_summary, reconciliation_outcomes, and projection stay strictly scoped to session_date so configured.py watermark advancement remains truthful (never advances when session_date itself is still pending_official).",
+      "Current session_date is reconciled before prior pending days so projecting an older resolved day into LatestMarketSnapshotStore with max_closes=60 performs 0 journal writes and never overwrites newer bars; with max_closes=500, older bars prepend chronologically while the newest close and observed_at remain intact."
+    ],
+    "dev6_market_field_verification": "Verified against merged PR #9065 (104fe995cf): both run_files and daily_bars modes return official_market='TWSE' (2330.TWSE), 'TPEX' (6488.TPEX), null (2317.TW, conflicts, no_official_row), and 'TWSE' on resolved tolerance fail (2412.TWSE)."
+  },
+  "bounds_and_contract": {
+    "entry_point": "services.source_ingestion.intraday_backfill.run_post_close_session",
+    "constants": {
+      "DEFAULT_PENDING_RECHECK_TRADING_DAYS": 5,
+      "MAX_PENDING_RECHECK_TRADING_DAYS": 10,
+      "DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS": 200,
+      "MAX_PENDING_RECHECK_SYMBOL_DAYS": 200
+    },
+    "calendar_walk": "_prior_governed_trading_days walks backwards via governed _trading_day_gate up to max(lookback_trading_days * 6, 35) calendar steps, returning chronological oldest-first trading days (crosses weekends and Taiwan holidays such as 2026-10-09 without directory listing).",
+    "provably_pending_predicate": [
+      "manifest entry is a Mapping",
+      "entry.status == 'accepted' (excludes quarantined, provider_empty, non_trading_day)",
+      "int(entry.row_count) > 0",
+      "store.shard_path(symbol, day_iso).exists() (prevents false quarantine on missing shard)",
+      "not store.quarantine_path(symbol, day_iso).exists() (excludes unresolved, readmitted, waived, and ambiguous quarantine files)",
+      "not record_path(store, symbol, day_iso).exists() (excludes already passed, waived, readmitted, or ambiguous reconciliation records)"
+    ],
+    "manifest_key_preservation": "Exact manifest symbol key is preserved when invoking OfficialDaily.from_snapshot and reconcile_day, so venue-qualified keys (e.g., 2330.TWSE) still detect cross-market conflict against opposite-market official rows (2330.TPEX).",
+    "fail_closed_invariants": [
+      "Invalid pending_recheck_trading_days (<0 or >10) or max_pending_recheck_symbol_days (<0 or >200) raises SourceEvidenceError with 0 provider calls.",
+      "Provisional collector closes (collector_close.provisional=true / official=false), absent partitions, future/missing available_time, and pending volume components remain pending_official with 0 writes.",
+      "Corrupt official files propagate fail-closed (only OfficialDailyUnavailableError degrades to pending_official)."
+    ],
+    "result_extension": "PostCloseIntradayResult adds backward-compatible defaulted fields reconciliation_official_markets and pending_recheck; compact_outcome() adds an O(1)-size pending_recheck summary (no per-symbol maps)."
+  },
+  "verification": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow from $PANTHEON_DEPENDENCY_PYTHON.",
+    "focused": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_pending_official_recheck.py --tb=short",
+      "passed": 17,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 11.33,
+      "exit": 0,
+      "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
+    },
+    "regression": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_readmission_timestamps.py services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py --tb=short",
+      "passed": 202,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 84.65,
+      "exit": 0,
+      "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
+    },
+    "acceptance_compat": {
+      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short",
+      "passed": 348,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 52.44,
+      "exit": 0
+    },
+    "ci_guards": {
+      "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python -m pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py --tb=short",
+      "passed": 44,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 2.55,
+      "exit": 0
+    },
+    "total_tests_passed": 611,
+    "diff_check": {"command": "git diff origin/dev...HEAD --check", "exit": 0},
+    "diff_budget": {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit": 0}
+  },
+  "runtime_budget": {
+    "manifest_reference": "docs/operations/storage-manifest.json lines 7812-7838 ('Scheduled post-close Taiwan 1-minute KBar writer (tw-finmind-kbar-1m -> K2 IntradayStore, K3 intraday_reconcile, K4 tw_price_1m snapshot projection)')",
+    "new_scheduler_or_writer": false,
+    "cadence": "Unchanged: runs at most once per governed TW trading session at/after 15:50 Asia/Taipei inside existing run_post_close_session; 0 prior manifest reads on non_trading_day and not_yet_published early returns.",
+    "per_run_reads_and_writes_at_hosted_scale": "At <=200 active symbols/session: inspects at most 5 (max 10) prior daily manifest.json files (~130.5 KiB each -> <=652.5 KiB default / <=1.27 MiB max manifest reads, no directory listing) plus O(1) stat checks per accepted entry without a record. When 0 symbol-days are pending (steady state): 0 extra OfficialDaily reads, 0 reconcile_day calls, 0 file writes, 0 provider requests. During delayed-official catch-up: at most 200 symbol-days rechecked per run (oldest first), writing <=200 reconciled JSON (1,663 B measured/row -> <=332,600 B/catch-up burst) or quarantine JSON (1,539 B measured/row -> <=307,800 B/catch-up burst) records that were merely deferred from their original day (net steady-state growth unchanged). Measured compact_outcome() JSON bytes: baseline=850 B, new steady-state=1,121 B (+271 B constant O(1)), new catch-up with 1 rechecked day=1,141 B (+291 B constant O(1)); no per-symbol maps retained in connector_config.jsonl. Measured LatestMarketSnapshotStore journal delta on older-day catch-up with max_closes=60 after newer day already projected: 0 B.",
+    "growth_per_day": "Steady-state delta: 0 B/day for raw/normalized/reconciled/quarantine/snapshot stores (delayed symbol-days reconcile once instead of never); +271 B/run constant O(1) on compact_outcome() written inside existing connector_config.jsonl (bounded to fixed key set, independent of symbol count). Total daily growth remains dominated by existing manifest entry (~1.80 MiB/day IntradayStore combined; latest_market_snapshots.jsonl bounded to max_closes=60 in sqlite mode).",
+    "cap": "MAX_PENDING_RECHECK_TRADING_DAYS=10 (default 5); MAX_PENDING_RECHECK_SYMBOL_DAYS=200 (default 200); existing INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION=200, FINMIND_KBAR_HOURLY_SELF_LIMIT=4500, DISK_FLOOR_BYTES=20 GiB, MAX_OFFICIAL_ROW_REFS=8, and atomic in-place overwrite per (symbol, session_date) unchanged.",
+    "cleanup": "Unchanged from docs/operations/storage-manifest.json: atomic in-place overwrite per symbol-day; 730-day rolling raw/normalized retention via IntradayStore.prune() (not invoked by scheduled post-close runs) and 90-day resolved quarantine expiry (QUARANTINE_RESOLVED_EXPIRY_DAYS=90). Existing disclosed RC3 follow-ups remain unchanged: normalized/tw_price_1m_reconciled/ retention, _logs/tw_price_1m_prune.jsonl, connector_config.jsonl, and journal-mode latest_market_snapshots.jsonl."
+  },
+  "handoff_and_reintegration": {
+    "parent_task": "INTRADAY-DAILY-RECONCILE-20261111",
+    "next_step_after_merge": "After independent review by Codex2, CI, and normal merge to dev, the parent task INTRADAY-DAILY-RECONCILE-20261111 continues on the existing scheduled weekday post-close runs (no manual backfill or forced provider calls) to observe hosted resolution of delayed official daily rows and accumulate the required two-week real pass rate."
+  },
+  "residual_findings": []
+}
