@@ -1,9 +1,13 @@
 """Guard daily acceptance failures and keep advisory state verdicts separate."""
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -109,14 +113,20 @@ def test_state_probes_have_their_own_triggers_and_concurrency():
     assert set(persona["jobs"]) == {"persona-day"}
     assert _triggers(persona) == daily
     assert set(state["jobs"]) == {"state-probes"}
-    assert _triggers(state) == {
-        **daily,
-        "workflow_run": {
-            "workflows": [_deploy_workflow()["name"]],
-            "types": ["completed"],
-            "branches": ["dev"],
-        },
+    triggers = _triggers(state)
+    assert set(triggers) == {"schedule", "workflow_run", "workflow_dispatch"}
+    assert triggers["schedule"] == daily["schedule"]
+    assert triggers["workflow_run"] == {
+        "workflows": [_deploy_workflow()["name"]],
+        "types": ["completed"],
+        "branches": ["dev"],
     }
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert set(dispatch_inputs) == {"isolated_persona_ids", "expected_bff_sha", "expected_fe_sha"}
+    for name, spec in dispatch_inputs.items():
+        assert spec["required"] is False, name
+        assert spec["default"] == "", name
+        assert spec["type"] == "string", name
     assert persona["concurrency"]["group"] == "persona-day-acceptance-dev"
     assert state["concurrency"]["group"].lower() != persona["concurrency"]["group"]
     assert state["concurrency"]["cancel-in-progress"] is False
@@ -160,3 +170,166 @@ def test_state_job_pins_probes_to_served_revision():
     run = next(s for s in job["steps"] if s.get("id") == "state")
     assert '--pin-served-source "${GITHUB_WORKSPACE}"' in run["run"]
     assert job["timeout-minutes"] <= 60
+
+
+def test_state_workflow_isolated_profile_inputs_static_contract():
+    text = STATE.read_text(encoding="utf-8")
+    for forbidden in (
+        "persona-2448c7053e33ea48da47",
+        "persona-ee7112a829d38b9135ac",
+        "persona-6507750312870d03a241",
+        "fixture-persona",
+        "isolated-paper",
+    ):
+        assert forbidden not in text, forbidden
+    state = yaml.safe_load(text)
+    assert state["permissions"] == {"contents": "read"}
+    secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", text))
+    assert secrets == {
+        "DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET",
+        "DEV_DEPLOY_SSH_PRIVATE_KEY",
+        "EVOLUTION_RECOUNT_OWNER_TOKEN",
+        "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN",
+    }
+    job = state["jobs"]["state-probes"]
+    step = next(s for s in job["steps"] if s.get("id") == "state")
+    for key in (
+        "ACCEPTANCE_EXPECTED_PERSONA_IDS",
+        "isolated_persona_ids",
+        "expected_bff_sha",
+        "expected_fe_sha",
+    ):
+        assert key not in json_dump(job["env"])
+        assert key not in str(state["run-name"])
+        assert key not in json_dump(step["env"])
+        assert all(key not in json_dump(s) for s in job["steps"] if s != step)
+    assert not re.search(r"vars\.[A-Z0-9_]*PERSONA", text, flags=re.IGNORECASE)
+    assert "GITHUB_SHA" not in step["run"]
+    assert "GITHUB_ENV" not in step["run"]
+    prefix = "${{ github.ref == 'refs/heads/dev' && vars."
+    for key in (
+        "RESEARCH_ALPHA_OWNER_CAPTURE",
+        "RESEARCH_ALPHA_OWNER_TENANT_ID",
+        "EVOLUTION_RECOUNT_OWNER_URL",
+        "EVOLUTION_RECOUNT_POSTMORTEMS_URL",
+    ):
+        assert step["env"][key] == prefix + key + " || '' }}"
+    for key in ("EVOLUTION_RECOUNT_OWNER_TOKEN", "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN"):
+        assert step["env"][key] == prefix + key[:-6] + "_URL && secrets." + key + " || '' }}"
+    upload = next(s for s in job["steps"] if "upload-artifact" in str(s.get("uses")))
+    assert upload["with"]["path"] == "acceptance-state-verdict.json"
+
+
+def _run_state_step(tmp_path, *, event_name, ref, event_payload, extra_env=None):
+    state = yaml.safe_load(STATE.read_text(encoding="utf-8"))
+    step = next(s for s in state["jobs"]["state-probes"]["steps"] if s.get("id") == "state")
+    ws = tmp_path / "ws"
+    (ws / "scripts").mkdir(parents=True)
+    record_file = tmp_path / "recorded.json"
+    (ws / "scripts" / "dev_acceptance_stage.py").write_text(
+        "import json, os, sys\n"
+        f"open({str(record_file)!r}, 'w', encoding='utf-8').write(json.dumps({{\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'env': {k: os.environ[k] for k in (\n"
+        "        'ACCEPTANCE_EXPECTED_PERSONA_IDS',\n"
+        "        'ACCEPTANCE_BACKEND_SHA',\n"
+        "        'ACCEPTANCE_FRONTEND_SHA',\n"
+        "    ) if k in os.environ},\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    event_file = tmp_path / "event.json"
+    if isinstance(event_payload, str):
+        event_file.write_text(event_payload, encoding="utf-8")
+    else:
+        event_file.write_text(json.dumps(event_payload), encoding="utf-8")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_RUN_ID": "1",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_WORKSPACE": str(ws),
+        "GITHUB_EVENT_NAME": event_name,
+        "GITHUB_REF": ref,
+        "GITHUB_EVENT_PATH": str(event_file),
+        "DEV_FE_URL": "https://fe.invalid",
+        "DEV_BFF_URL": "https://bff.invalid",
+        "STATE_VERDICT_FILE": str(tmp_path / "verdict.json"),
+        **(extra_env or {}),
+    }
+    done = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-uo", "pipefail", "-c", step["run"]],
+        cwd=ws, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return json.loads(record_file.read_text(encoding="utf-8")), done.stdout, done.stderr
+
+
+def test_state_step_delivers_and_masks_explicit_dev_dispatch_inputs(tmp_path):
+    recorded, stdout, stderr = _run_state_step(
+        tmp_path,
+        event_name="workflow_dispatch",
+        ref="refs/heads/dev",
+        event_payload={
+            "inputs": {
+                "isolated_persona_ids": "iso-alpha, iso-beta",
+                "expected_bff_sha": "a" * 40,
+                "expected_fe_sha": "b" * 40,
+            }
+        },
+    )
+    assert recorded["env"] == {
+        "ACCEPTANCE_EXPECTED_PERSONA_IDS": "iso-alpha, iso-beta",
+        "ACCEPTANCE_BACKEND_SHA": "a" * 40,
+        "ACCEPTANCE_FRONTEND_SHA": "b" * 40,
+    }
+    assert "--pin-served-source" in recorded["argv"]
+    assert "--prepare-owner-inputs" in recorded["argv"]
+    mask_lines = [line for line in stdout.splitlines() if line.startswith("::add-mask::")]
+    assert "::add-mask::iso-alpha, iso-beta" in mask_lines
+    assert "::add-mask::iso-alpha" in mask_lines
+    assert "::add-mask::iso-beta" in mask_lines
+    unmasked = [line for line in (stdout + "\n" + stderr).splitlines() if not line.startswith("::add-mask::")]
+    for token in ("iso-alpha", "iso-beta"):
+        assert all(token not in line for line in unmasked)
+
+
+@pytest.mark.parametrize("case,event_name,ref,payload", [
+    ("workflow_run", "workflow_run", "refs/heads/dev", {"inputs": {"isolated_persona_ids": "iso-alpha", "expected_bff_sha": "a" * 40, "expected_fe_sha": "b" * 40}}),
+    ("schedule", "schedule", "refs/heads/dev", {"inputs": {"isolated_persona_ids": "iso-alpha", "expected_bff_sha": "a" * 40, "expected_fe_sha": "b" * 40}}),
+    ("non_dev_ref", "workflow_dispatch", "refs/heads/task/other", {"inputs": {"isolated_persona_ids": "iso-alpha", "expected_bff_sha": "a" * 40, "expected_fe_sha": "b" * 40}}),
+    ("blank_inputs", "workflow_dispatch", "refs/heads/dev", {"inputs": {"isolated_persona_ids": "   ", "expected_bff_sha": "", "expected_fe_sha": "  "}}),
+    ("malformed_json", "workflow_dispatch", "refs/heads/dev", "{not-json"),
+])
+def test_state_step_clears_ambient_inputs_and_skips_unapproved_events(tmp_path, case, event_name, ref, payload):
+    recorded, stdout, stderr = _run_state_step(
+        tmp_path,
+        event_name=event_name,
+        ref=ref,
+        event_payload=payload,
+        extra_env={
+            "ACCEPTANCE_EXPECTED_PERSONA_IDS": "stale-persona",
+            "ACCEPTANCE_BACKEND_SHA": "c" * 40,
+            "ACCEPTANCE_FRONTEND_SHA": "d" * 40,
+        },
+    )
+    assert recorded["env"] == {}, case
+    assert "::add-mask::" not in stdout + stderr, case
+
+
+@pytest.mark.parametrize("inputs,expected_shas", [
+    ({"isolated_persona_ids": "iso-only", "expected_bff_sha": "", "expected_fe_sha": ""}, {}),
+    ({"isolated_persona_ids": "iso-only", "expected_bff_sha": "a" * 40, "expected_fe_sha": ""}, {"ACCEPTANCE_BACKEND_SHA": "a" * 40}),
+    ({"isolated_persona_ids": "iso-only", "expected_bff_sha": "", "expected_fe_sha": "b" * 40}, {"ACCEPTANCE_FRONTEND_SHA": "b" * 40}),
+])
+def test_state_step_does_not_synthesize_missing_pair_shas(tmp_path, inputs, expected_shas):
+    recorded, stdout, stderr = _run_state_step(
+        tmp_path,
+        event_name="workflow_dispatch",
+        ref="refs/heads/dev",
+        event_payload={"inputs": inputs},
+    )
+    assert recorded["env"] == {"ACCEPTANCE_EXPECTED_PERSONA_IDS": "iso-only", **expected_shas}
+    assert "::add-mask::iso-only" in stdout.splitlines()
+    assert all("iso-only" not in line for line in (stdout + "\n" + stderr).splitlines() if not line.startswith("::add-mask::"))

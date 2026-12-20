@@ -96,7 +96,13 @@ def test_four_entry_points_use_only_served_files(repo, tmp_path):
 OFFLINE_HTTP = """
 import io, json, os, runpy, sys, urllib.request
 from urllib.parse import urlsplit
+log_path = os.environ.get('FIXTURE_REQUEST_LOG')
 def read(req, **_):
+    path = urlsplit(req.full_url).path
+    method = req.get_method()
+    if log_path:
+        with open(log_path, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps([method, path]) + '\\n')
     result = {
         '/bff/auth/dev-login': {'access_token': 'offline'},
         '/deployment.json': {'bffCommit': os.environ['ACCEPTANCE_BACKEND_SHA'],
@@ -106,7 +112,7 @@ def read(req, **_):
         '/api/v1/runtime-bindings': [],
         '/api/v1/approval-decisions': [],
         **json.loads(os.environ.get('FIXTURE_RESPONSES', '{}')),
-    }.get(urlsplit(req.full_url).path, {})
+    }.get(path, {})
     return io.BytesIO(json.dumps(result).encode())
 urllib.request.urlopen = read
 runpy.run_path(sys.argv[1], run_name='__main__')
@@ -143,19 +149,195 @@ def test_empty_reads_reach_real_verdicts(repo, tmp_path):
     assert not findings
 
 
-@pytest.mark.parametrize("ids,frontend,reason", [
-    ("", "a", None), ("  ", "a", None), (",", "a", "invalid_isolated_personas"),
-    ("p1,p1", "a", "invalid_isolated_personas"), ("p1,p2,p3,p4", "a", "invalid_isolated_personas"),
-    ("isolated-paper", "b", "input_pair_mismatch"),
+@pytest.mark.parametrize("ids,backend,frontend,reason", [
+    ("", "served", "a", None),
+    ("  ", "served", "a", None),
+    (",", "served", "a", "invalid_isolated_personas"),
+    ("p1,p1", "served", "a", "invalid_isolated_personas"),
+    ("p1,p2,p3,p4", "served", "a", "invalid_isolated_personas"),
+    ("isolated-paper", None, None, "input_pair_missing"),
+    ("isolated-paper", "served", None, "input_pair_missing"),
+    ("isolated-paper", None, "a", "input_pair_missing"),
+    ("isolated-paper", "b", "a", "input_pair_mismatch"),
+    ("isolated-paper", "served", "b", "input_pair_mismatch"),
 ])
-def test_no_valid_isolated_target_skips_without_login(repo, tmp_path, ids, frontend, reason):
+def test_no_valid_isolated_target_skips_without_login(repo, tmp_path, ids, backend, frontend, reason):
     served = commit_pair(repo)
-    env = {**VIEWER, "ACCEPTANCE_BACKEND_SHA": served, "ACCEPTANCE_FRONTEND_SHA": frontend * 40,
-           "ACCEPTANCE_EXPECTED_PERSONA_IDS": ids}
-    outcome = run(repo, served, tmp_path, runner=offline, env=env)
+    req_log = tmp_path / "requests.jsonl"
+    env = {**VIEWER, "ACCEPTANCE_EXPECTED_PERSONA_IDS": ids}
+    if backend is not None:
+        env["ACCEPTANCE_BACKEND_SHA"] = served if backend == "served" else backend * 40
+    if frontend is not None:
+        env["ACCEPTANCE_FRONTEND_SHA"] = frontend * 40
+
+    def record_offline(argv, probe_env, timeout):
+        if Path(argv[-1]).name == "persona-risk-profile-change":
+            probe_env = {**probe_env, "FIXTURE_REQUEST_LOG": str(req_log)}
+        return offline(argv, probe_env, timeout)
+
+    outcome = run(repo, served, tmp_path, runner=record_offline, env=env)
     row, = [r for r in outcome["results"] if r["id"] == stage.PROFILE_PROBE]
     assert (row["status"], row["exit_code"], row.get("reason")) == ("skipped", 77, reason)
     assert "must explicitly name isolated paper acceptance Personas" in row["detail"]
+    requests = [json.loads(line) for line in req_log.read_text().splitlines()] if req_log.exists() else []
+    assert requests == []
+
+
+def _profile_fixture(persona_id, *, capital_mode="paper", approval_decision="approved"):
+    from acceptance.test_paper_risk_policy_binding import evidence
+
+    payload = evidence()
+    persona = payload["/bff/personas/fixture-persona"]["data"]
+    pool_id = f"pool-{persona_id}"
+    approval_id = f"approval-{persona_id}"
+    persona.update(
+        id=persona_id,
+        capitalMode=capital_mode,
+        legacyPaperCapitalPoolId=pool_id,
+        risk="low",
+        riskPolicyChange={
+            "requestedRisk": "low",
+            "effectiveRisk": "low",
+            "status": "effective",
+            "policyVersion": "fixture-v1",
+            "approvalId": approval_id,
+        },
+    )
+    pool = payload["/bff/capital-pools/fixture-pool"]["data"]
+    pool.update(pool_id=pool_id, single_runtime_enforced=True)
+    pool["metadata"].update(
+        persona_id=persona_id,
+        execution_context="paper",
+        requested_risk_profile="low",
+        risk_profile_change={
+            "requested_profile": "low",
+            "request_id": f"req-{persona_id}",
+            "requested_by": "fixture-operator",
+            "revision": 1,
+        },
+    )
+    approval = payload["/api/v1/approval-decisions"]["data"][0]
+    approval.update(
+        decision_id=approval_id,
+        target_id=pool_id,
+        decision=approval_decision,
+        expires_at="2099-12-31T00:00:00Z",
+    )
+    approval["metadata"]["subject"]["pool_id"] = pool_id
+    return persona, pool, approval
+
+
+@pytest.mark.parametrize("case,capital_mode,approval_decision,expected_status,expected_exit,expected_code", [
+    ("passed", "paper", "approved", "passed", 0, None),
+    ("unverified_receipt", "paper", "rejected", "failed", 1, "effective_tier_or_approval_not_verified"),
+    ("live_account", "live", "approved", "failed", 1, "persona_scope_invalid"),
+])
+def test_isolated_profile_served_inputs_are_scoped_redacted_and_read_only(
+    repo, tmp_path, case, capital_mode, approval_decision, expected_status, expected_exit, expected_code
+):
+    served = commit_pair(repo)
+    persona_ids = ("iso-one", "iso-two")
+    responses = {"/api/v1/approval-decisions": {"data": []}}
+    for pid in persona_ids:
+        persona, pool, approval = _profile_fixture(
+            pid, capital_mode=capital_mode, approval_decision=approval_decision
+        )
+        responses[f"/bff/personas/{pid}"] = {"data": persona}
+        responses[f"/bff/capital-pools/{pool['pool_id']}"] = {"data": pool}
+        responses["/api/v1/approval-decisions"]["data"].append(approval)
+    seen_env = {}
+    req_log = tmp_path / "requests.jsonl"
+
+    def record_offline(argv, env, timeout):
+        name = Path(argv[-1]).name
+        seen_env[name] = env.get(stage.PERSONA_IDS)
+        if name == "persona-risk-profile-change":
+            env = {**env, "FIXTURE_REQUEST_LOG": str(req_log)}
+            return offline(argv, env, timeout)
+        return stage._run_probe(argv, env, timeout)
+
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe.invalid", bff_url="https://bff.invalid",
+        base_env={
+            "PATH": os.defpath,
+            "PYTHONPATH": str(repo),
+            "ACCEPTANCE_VIEWER_CLIENT_ID": "fixture",
+            "ACCEPTANCE_VIEWER_CLIENT_SECRET": "unused-fixture",
+            "ACCEPTANCE_EXPECTED_PERSONA_IDS": ",".join(persona_ids),
+            "ACCEPTANCE_BACKEND_SHA": served,
+            "ACCEPTANCE_FRONTEND_SHA": "a" * 40,
+            "FIXTURE_RESPONSES": json.dumps(responses),
+        },
+        runner=record_offline,
+        prepare_owner_inputs=True,
+        fetch=lambda _: {"bffCommit": served, "source_commit_sha": served, "frontendSha": "a" * 40},
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path),
+    )
+    verdict = stage.build_state_verdict(outcome, state={}, run={})
+    serialized = json.dumps(verdict)
+    for pid in persona_ids:
+        assert pid not in serialized
+    assert seen_env["persona-risk-profile-change"] == ",".join(persona_ids)
+    for other in ("persona-pool-refill", "discovery-pipeline", "paper-risk-journey"):
+        assert seen_env[other] is None
+    row, = [r for r in verdict["probes"] if r["id"] == stage.PROFILE_PROBE]
+    assert (row["status"], row["exit_code"]) == (expected_status, expected_exit), row
+    if expected_code is None:
+        assert json.loads(row["detail"]) == {"status": "passed", "codes": []}
+        assert "reasonCodes" not in row
+    else:
+        assert expected_code in row["reasonCodes"]
+    requests = [tuple(json.loads(line)) for line in req_log.read_text().splitlines()]
+    assert requests
+    for method, path in requests:
+        assert method == "GET" or (method == "POST" and path == "/bff/auth/dev-login"), (method, path)
+
+
+def test_empty_isolated_profile_input_keeps_prepare_owner_autobinding(repo, tmp_path):
+    owner_script = repo / "scripts/acceptance/evolution-research-owner-readback"
+    owner_script.parent.mkdir(parents=True, exist_ok=True)
+    owner_script.write_text(
+        "#!/usr/bin/env python3\n"
+        "# acceptance-owner: EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104\n"
+        "print('owner-stub')\n",
+        encoding="utf-8",
+    )
+    owner_script.chmod(0o755)
+    git(repo, "add", "--", "scripts")
+    served = commit_pair(repo)
+    seen = {}
+
+    def record(argv, env, timeout):
+        name = Path(argv[-1]).name
+        seen[name] = {
+            "persona_ids": env.get(stage.PERSONA_IDS),
+            "backend": env.get("ACCEPTANCE_BACKEND_SHA"),
+            "frontend": env.get("ACCEPTANCE_FRONTEND_SHA"),
+        }
+        if name == "persona-risk-profile-change":
+            return offline(argv, env, timeout)
+        return 77, "skipped: stub"
+
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe.invalid", bff_url="https://bff.invalid",
+        base_env={
+            "PATH": os.defpath,
+            "PYTHONPATH": str(repo),
+            "ACCEPTANCE_VIEWER_CLIENT_ID": "fixture",
+            "ACCEPTANCE_VIEWER_CLIENT_SECRET": "unused-fixture",
+        },
+        runner=record,
+        prepare_owner_inputs=True,
+        fetch=lambda _: {"bffCommit": served, "source_commit_sha": served, "frontendSha": "a" * 40},
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path),
+    )
+    by_id = {r["id"]: r for r in outcome["results"]}
+    profile_row = by_id[stage.PROFILE_PROBE]
+    assert (profile_row["status"], profile_row["exit_code"], profile_row.get("reason")) == ("skipped", 77, None)
+    assert seen["persona-risk-profile-change"]["persona_ids"] is None
+    assert seen["evolution-research-owner-readback"]["backend"] == served
+    assert seen["evolution-research-owner-readback"]["frontend"] == "a" * 40
+    assert by_id[stage.OWNER_PROBE]["reason"] == "owner_capture_unconfigured"
 
 
 def test_refill_alone_passes_with_running_member_and_no_risk_modules(repo, tmp_path):
