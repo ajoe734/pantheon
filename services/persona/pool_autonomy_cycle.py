@@ -196,15 +196,59 @@ def _escalation_detail(evidence):
 REGISTRATION_TRACE_BYTES = 8192
 
 
+def _registration_attempt(scope, aid, attempt, candidate):
+    """Return only identifiers bound to the same admitted template, or None on mismatch."""
+    from services.evolution.approved_baselines import baseline_key
+    from services.registry.strategy_artifact import StrategyArtifactValidationError, strategy_artifact_checksum
+
+    artifact = attempt.get("artifact")
+    if (not isinstance(aid, str) or not re.fullmatch(r"[\w.-]{1,128}", aid)
+            or attempt.get("paper_only") is not True or any(attempt.get(k) != v for k, v in scope.items())
+            or not isinstance(artifact, dict) or artifact.get("artifact_id") != aid):
+        return None
+    reg = attempt.get("registration")
+    error = attempt.get("registration_error")
+    if reg is None:
+        # A timeout or interrupted write gives no verdict about what the owner committed.
+        status = "missing_readback"
+        kind, _, detail = str(error).partition(":")
+        reason = detail.partition(":")[0]
+        if kind == "CandidateRegistrationError":
+            if reason in ("governance_approval_not_decided_approved", "registry_entry_not_approved",
+                          "approved_baseline_unavailable"):
+                status = "registration_refused"
+            elif reason == "registry_registration_failed":
+                status = "registration_failed"
+        return {"attempt_id": aid, "status": status}
+
+    if (not isinstance(reg, dict) or error or reg.get("paper_only") is not True
+            or any(reg.get(k) != v for k, v in scope.items())):
+        return None
+    approval, checksum = reg.get("approval_decision_id"), reg.get("checksum")
+    try:
+        expected = strategy_artifact_checksum(artifact)
+    except StrategyArtifactValidationError:
+        return None
+    if (reg.get("status") != "approved" or not isinstance(approval, str)
+            or not re.fullmatch(r"[\w.-]{1,128}", approval) or checksum != expected
+            or reg.get("registry_id") != aid or attempt.get("registry_id") != aid
+            or reg.get("source_strategy_spec_id") != aid
+            or reg.get("baseline_ref") != approval or attempt.get("baseline_ref") != approval
+            or reg.get("baseline_key") != baseline_key(scope["tenant_id"], scope["persona_id"], aid, checksum)):
+        return None
+    if candidate and (candidate.get("demand_ref") != scope["demand_ref"] or candidate.get("checksum") != checksum
+                      or candidate.get("approval_decision_id") != approval):
+        return None
+    return {"attempt_id": aid, "status": "approved", "registry_id": aid, "approval_decision_id": approval,
+            "baseline_ref": reg["baseline_ref"], "candidate_ref": aid if candidate else None}
+
+
 def _registration_trace(persona, demands, candidates):
     """Join the two existing Orient reads. Ticket matches in Act are a separate namespace.
 
     Research keys template attempts by artifact id. Only admitted attempts reach
     the registrar. Never copy gate bodies, exception text or foreign identifiers.
     """
-    from services.evolution.approved_baselines import baseline_key
-    from services.registry.strategy_artifact import strategy_artifact_checksum
-
     tenant, pid = persona.get("tenant_id"), persona.get("persona_id")
     visible = {c["artifact_ref"]: c for c in candidates if c.get("demand_ref")}
     trace = {"tenant_id": tenant, "demands": {}}
@@ -219,13 +263,14 @@ def _registration_trace(persona, demands, candidates):
         if (demand.get("tenant_id") != tenant or demand.get("persona_id") != pid
                 or did in trace["demands"]):
             return invalid
-        discovery = demand.get("discovery", {})
+        discovery = demand.get("discovery") or {}
         search = discovery.get("template_search", {}) if isinstance(discovery, dict) else None
         attempts = search.get("attempts", {}) if isinstance(search, dict) else None
         if not isinstance(attempts, dict):
             return invalid
         rows = []
         trace["demands"][did] = rows
+        scope = {"tenant_id": tenant, "persona_id": pid, "demand_ref": did}
         for aid, attempt in attempts.items():
             if not isinstance(attempt, dict):
                 return invalid
@@ -233,44 +278,9 @@ def _registration_trace(persona, demands, candidates):
                 if attempt.get("registration") or attempt.get("registration_error"):
                     return invalid
                 continue
-            scope = {"tenant_id": tenant, "persona_id": pid, "demand_ref": did}
-            artifact = attempt.get("artifact")
-            if (not isinstance(aid, str) or not re.fullmatch(r"[\w.-]{1,128}", aid)
-                    or any(attempt.get(k) != v for k, v in scope.items())
-                    or attempt.get("paper_only") is not True or not isinstance(artifact, dict)
-                    or artifact.get("artifact_id") != aid):
+            row = _registration_attempt(scope, aid, attempt, visible.get(aid))
+            if row is None:
                 return invalid
-            reg = attempt.get("registration")
-            error = attempt.get("registration_error")
-            row = {"attempt_id": aid, "status": "missing_readback"}
-            if reg is None and error:
-                # A timeout gives no verdict about what the owner committed.
-                if str(error).split(":", 2)[:2] in (
-                    ["CandidateRegistrationError", "governance_approval_not_decided_approved"],
-                    ["CandidateRegistrationError", "registry_entry_not_approved"],
-                    ["CandidateRegistrationError", "approved_baseline_unavailable"],
-                ):
-                    row["status"] = "registration_refused"
-                elif str(error).startswith("CandidateRegistrationError:registry_registration_failed:"):
-                    row["status"] = "registration_failed"
-            elif reg is not None:
-                if not isinstance(reg, dict) or error or any(reg.get(k) != v for k, v in scope.items()):
-                    return invalid
-                approval, checksum = reg.get("approval_decision_id"), reg.get("checksum")
-                if (reg.get("status") != "approved" or reg.get("paper_only") is not True
-                        or not isinstance(approval, str) or not re.fullmatch(r"[\w.-]{1,128}", approval)
-                        or checksum != strategy_artifact_checksum(artifact)
-                        or reg.get("registry_id") != aid or attempt.get("registry_id") != aid
-                        or reg.get("source_strategy_spec_id") != aid
-                        or reg.get("baseline_ref") != approval or attempt.get("baseline_ref") != approval
-                        or reg.get("baseline_key") != baseline_key(tenant, pid, aid, checksum)):
-                    return invalid
-                candidate = visible.get(aid)
-                if candidate and (candidate.get("demand_ref") != did or candidate.get("checksum") != checksum
-                                  or candidate.get("approval_decision_id") != approval):
-                    return invalid
-                row.update(status="approved", registry_id=aid, approval_decision_id=approval,
-                           baseline_ref=reg["baseline_ref"], candidate_ref=aid if candidate else None)
             rows.append(row)
             if len(rows) > 64:
                 return overflow

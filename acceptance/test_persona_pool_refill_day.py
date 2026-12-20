@@ -198,7 +198,7 @@ def test_ticket_and_unrelated_count_are_not_registration(action, count):
     report = run(rows)
     reg = stage(report, "p1", "registered")
     assert reg["status"] == "failed" and reg["values"]["action"]["match_id"] == "m1"
-    assert reg["reason"] == ("unreadable:registration_readback" if count else "stalled:search_only")
+    assert reg["reason"] == "stalled:search_only"
     assert stage(report, "p1", "candidate_visible")["status"] != "passed"
 
 

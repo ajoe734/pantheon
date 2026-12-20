@@ -305,11 +305,14 @@ def _registration_result(cycle, demand):
         seen.add(aid)
         if row.get("status") == "approved":
             approval = row.get("approval_decision_id")
-            if (not isinstance(approval, str) or not re.fullmatch(r"[\w.-]{1,128}", approval)
+            if (set(row) != {"attempt_id", "status", "approval_decision_id", "registry_id",
+                             "baseline_ref", "candidate_ref"}
+                    or not isinstance(approval, str) or not re.fullmatch(r"[\w.-]{1,128}", approval)
                     or row.get("registry_id") != aid or row.get("baseline_ref") != approval
-                    or "candidate_ref" not in row or row["candidate_ref"] not in (None, aid)):
+                    or row["candidate_ref"] not in (None, aid)):
                 return invalid
-        elif row.get("status") not in ("registration_refused", "registration_failed", "missing_readback"):
+        elif (set(row) != {"attempt_id", "status"}
+              or row.get("status") not in ("registration_refused", "registration_failed", "missing_readback")):
             return invalid
     # All attempts remain diagnosable even when a sibling supplied a valid candidate.
     for status in ("approved", "missing_readback", "registration_refused", "registration_failed"):
@@ -331,27 +334,27 @@ def _registered(run, demand, searches, age) -> Dict[str, Any]:
         visible = [r["candidate_ref"] for r in attempts if r["status"] == "approved" and r["candidate_ref"]]
         return _stage("registered", "passed", "registration_approved", ref, visible_refs=visible, **evidence)
 
-    actions = [[a for a in _list(e.get("actions")) if isinstance(a, dict)] for e in searches]
+    span = _span(run, [result[0] for result in results])
     if code in ("search_only", "legacy"):
         # A review/evaluation/backfill ticket is never a registrar receipt.
-        # Keep explicit failed requests from older packets on their original retry budget.
-        failures = [any(a.get("action") == "register_candidate" and a.get("status") in ("failed", "refused")
-                        for a in group) for group in actions]
-        requests = [a for group in actions for a in group if a.get("action") not in TICKET_ACTIONS]
-        if failures[-1]:
-            span = _span([e["_cycle"] for e in searches], failures)
-            code = "registration_failed:register_candidate"
+        # Keep typed failed requests on their original retry budget.
+        groups = [[a for a in _list(e.get("actions")) if isinstance(a, dict)] for e in searches]
+        last = next((group for group in reversed(groups) if group), [])
+        if last:
+            evidence["action"] = {k: last[0].get(k) for k in ("action", "match_id", "status")}
+        failed = [sorted({a["action"] for a in group if a.get("status") in ("failed", "refused")
+                          and a.get("action") in (*TICKET_ACTIONS, "register_candidate")}) for group in groups]
+        if failed[-1]:
+            span = _span([e["_cycle"] for e in searches], failed)
+            code = ("registration_failed:register_candidate" if "register_candidate" in failed[-1]
+                    else "ticket_request_failed")
             evidence["reason_readable"] = False
-        elif requests or (code == "legacy" and _orient(run[-1]).get("candidate_count")):
+        elif (any(a.get("action") not in TICKET_ACTIONS for group in groups for a in group)
+              or (code == "legacy" and not last and _orient(run[-1]).get("candidate_count"))):
             code = "missing_readback"
         else:
             code = "search_only"
             span = _span([e["_cycle"] for e in searches], [_head(e.get("reason")) for e in searches])
-        last = next((group for group in reversed(actions) if group), [])
-        if last:
-            evidence["action"] = {k: last[0].get(k) for k in ("action", "match_id", "status")}
-    else:
-        span = _span(run, [result[0] for result in results])
     if code == "missing_readback":
         span = age
         code = "unreadable:registration_readback"
@@ -727,8 +730,17 @@ def render(report: Dict[str, Any]) -> str:
     # after the verbose stages so one persona cannot displace the others.
     for persona in report.get("personas", []):
         if persona["verdict"] == "failed":
+            reg = next(s["values"] for s in persona["stages"] if s["stage"] == "registered")
+            attempts = reg.get("attempts", [])
+            detail = ""
+            if reg.get("demand_id"):
+                detail = f" demand={reg['demand_id']}"
+                if attempts:
+                    detail += f" attempts={len(attempts)}"
+                elif reg.get("action"):
+                    detail += f" action={reg['action']['action']} match={reg['action']['match_id']}"
             lines.append(f"STALLED {persona['persona_id']} at {persona['first_stalled_stage']} "
-                         f"reason={persona['first_stalled_reason'][:120]} ref={persona['evidence_ref']}")
+                         f"reason={persona['first_stalled_reason'][:120]} ref={persona['evidence_ref']}{detail}")
     if report.get("reason"):
         lines.append(f"FAILED {report['reason']}")
     lines.append(f"VERDICT {report['verdict']} failed={','.join(report['failed_personas']) or '-'}")
