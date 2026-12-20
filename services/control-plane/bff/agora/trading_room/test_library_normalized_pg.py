@@ -10,6 +10,7 @@ import pytest
 
 from . import library_budgets as B
 from . import library_pg
+from .library_repository import SearchChanges
 from . import store as store_module
 from .library_test_support import Clock, h, idem, make_app, make_workspace
 from .test_library_persistence import A, K, apply, create_widget, install, publish, published
@@ -3260,7 +3261,7 @@ def test_pg16_unicode_lowercase_expansion_regression_and_tsvector_bounds():
 
         # 3. Prove tenant_retained_bytes counts projection_json only (library_repository.py:358), not search_vector/index overhead
         retained_with = repo.tenant_retained_bytes("t1")
-        repo.delete_search_row(row_id1)
+        repo.delete_search_row(row_id1, SearchChanges())
         retained_without = repo.tenant_retained_bytes("t1")
         assert retained_with - retained_without == proj_b
     finally:
