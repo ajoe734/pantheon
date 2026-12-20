@@ -231,7 +231,18 @@ def test_never_filled_runtime_with_heartbeats_and_one_state_snapshot_passes_chec
     snap = _event("runtime_state_snapshot", created_at="2026-11-24T01:00:00Z")
     snap.update(runtime_id="rt-0", event_id="rss-0")
     snap["metadata"].update({
-        "account_facts": {"initial_cash": 100000.0, "cash": 100000.0, "fill_count": 0},
+        "account_facts": {
+            "initial_cash": 100000.0,
+            "cash": 100000.0,
+            "fill_count": 0,
+            "ledger_revision": 1,
+            "realized_pnl": 0.0,
+            "total_costs": 0.0,
+            "positions": [],
+            "binding_lineage": None,
+            "turnover_by_session": {},
+            "unavailable_reason": None,
+        },
         "risk_policy_facts": {
             "risk_policy_id": "rp-low-v2",
             "risk_policy_version": "2.0",

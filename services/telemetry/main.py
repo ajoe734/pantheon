@@ -648,9 +648,6 @@ def _build_service(lineage_write_store: LineageReadService | None = None) -> Tel
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("trade episode startup backfill failed: %s", exc)
-    runtime_summary_store.backfill_open_position_costs(
-        CanonicalFillHistoryReader(trade_episode_projection_store, binding_events)
-    )
 
     ingest_svc = TelemetryIngestService(
         schema_path=schema_path,
@@ -691,8 +688,6 @@ def _build_service(lineage_write_store: LineageReadService | None = None) -> Tel
     )
     ingest_svc._paper_account_history_reader = CanonicalFillHistoryReader(
         trade_episode_projection_store, binding_events)
-    runtime_summary_store.set_paper_account_history_source(
-        binding_store, ingest_svc._paper_account_history_reader)
     if lineage_write_store is not None and getattr(lineage_write_store, "_binding_store", None) is None:
         lineage_write_store._binding_store = binding_store
     return ingest_svc
