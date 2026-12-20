@@ -106,6 +106,19 @@
       }
     ]
   },
+  "review_resubmission": {
+    "returned_head": "0938549663c80c5d809bbca54b8d6933f400de94",
+    "ci_job": "https://github.com/ajoe734/pantheon/actions/runs/50648853736/job/156288511647",
+    "ci_result": "Service suites (postgres) exited 1. Deployment, consultation and governance passed. Trade Journey had 1 failure, 705 passes and 32 skips. No change to services/trade_journey or the CI workflow in the PR diff.",
+    "scope": "Test and evidence update only since the returned head, plus dev #9092. The latest dev state probe run at recheck was still 50646719829. No additional hosted evidence.",
+    "controls": "Both BFF projections preserve item IDs, page references and excerpts for the public hits. With three qualifying hits an incomplete response remains partial and passes. With one it fails. With three private items the other-persona packet records three withheld and the meeting records three stored. Both expose zero items and yield missing_evidence. This control demonstrates a visibility boundary without assigning that cause to any historical case.",
+    "validation": [
+      "At 6b2fb27bb5, reran validation.batches[0] unchanged (exit 0, 152 passed, 225 subtests passed, 1 optional Hindsight skip).",
+      "At 6b2fb27bb5, reran validation.batches[1] with -k 'case_file or search_preview' (exit 0, 18 passed, 148 deselected).",
+      "At 6b2fb27bb5, reran validation.batches[2] unchanged (exit 0, 119 passed, 434 deselected).",
+      "After integrating dev b561beb637 at 25851cb948, python -m pytest -q --tb=short -p no:cacheprovider --disable-warnings -rs services/control-plane/bff/tests/test_case_file_views.py acceptance/test_case_file_research_evidence.py -k 'search_outcome_through or withheld_excerpts or case_file_research_evidence' (exit 0, 44 passed, 16 deselected)."
+    ]
+  },
   "runtime_budget": {
     "cadence": "Existing composition and read-only probe calls only. No additional requests, jobs, records, stores or writers.",
     "growth": "At most one fixed reason per new affected empty group, 38 bytes maximum per compact JSON copy (38 times the number of affected copies per day). At the observed 22-case sample size, at most 836 bytes for one copy each. This is a sample, not a daily volume. Existing cases are untouched.",
@@ -113,6 +126,7 @@
   },
   "remaining_evidence": "For the twelve, use an authorized read-only verdict on the same membership with the new fixed reason counts by source and both fingerprints. If the original group lacks a reason, only an existing matched Search outcome (completion, HTTP class, result and rejection counts) plus stored and visible counts and truncation can disambiguate. No raw text or identifiers needed. No wait for a new event or assumption that old rows will change.",
   "residual_findings": [
-    "RC4 Search owner: PR #8950 records a 2026-12-14 daily query cancellation at Search's read limit. No link to these twelve is established by the verdict. Search performance and historical repair are outside this change."
+    "RC4 Search owner: PR #8950 records a 2026-12-14 daily query cancellation at Search's read limit. No link to these twelve is established by the verdict. Search performance and historical repair are outside this change.",
+    "RC6 WP6.3 Trade Journey owner: job 156288511647 failed services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_repair_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds at line 300. The concurrent create exhausted 8.0 of 8.0 seconds after the test held a snapshot for 6.5 seconds. TEST-WALL-CLOCK-SWEEP-SERVICES-20261209/evidence.json documents the same timing-sensitive failure under load. Track separately without relaxing the budget or bypassing the check."
   ]
 }
