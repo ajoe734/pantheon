@@ -8417,3 +8417,237 @@ def test_dual_unaligned_reader_nonblocking_under_lock_ex_without_stale_fallback(
     assert snap_h_a.snapshot_current_stats()["mismatch_count"] == 0
     assert snap_h_b.snapshot_current_stats()["mismatch_count"] == 0
     assert snap_h_c.snapshot_current_stats()["mismatch_count"] == 0
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_cross_instance_in_place_compact_then_append_never_resurrects_withdrawn_exchange(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    """PR #9080 reopen (head a3de2f09ea, P1 AC1/2): after in-place compaction rewrites line 1
+    with a corrected exchange while keeping the same inode and trailing 4096 bytes identical,
+    followed by an append (or same-size compaction alone), an existing reader must not reuse
+    its stale in-memory map on sync/reload or write the withdrawn exchange back into SQLite."""
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    reader = module.runtime.latest_market_snapshot_store
+    reader_reload_only = LatestMarketSnapshotStore(reader.path, store_mode=mode)
+    writer = LatestMarketSnapshotStore(reader.path, store_mode=mode)
+    istore = _store(tmp_path / "intraday")
+
+    def _daily_rec(symbol: str = "2330.TWSE", close: float = 104.0) -> SimpleNamespace:
+        return SimpleNamespace(
+            source_id="daily-fixture-compact-prefix",
+            connector_id="tw-daily",
+            content_ref=f"fixture://daily/{symbol}",
+            is_rejected=False,
+            created_at=f"{DAY}T06:30:00Z",
+            metadata={
+                "normalized_row": {
+                    "symbol": symbol,
+                    "symbol_canonical": symbol,
+                    "market": "TWSE",
+                    "close": close,
+                    "event_time": f"{DAY}T05:30:00Z",
+                }
+            },
+        )
+
+    def _project(sym: str, market: str, when: Any) -> None:
+        qualified = f"{sym}.{market}"
+        off = OfficialDaily([_official_with_market(qualified, market=market, c=104.0)], [DAY])
+        res = reconcile_day(istore, off, DAY, CFG, symbols=[sym], clock=lambda: when, snapshot_store=writer)
+        assert [r.outcome for r in res] == ["pass"]
+
+    def _sqlite_minute_symbols() -> list[tuple[str]]:
+        conn = sqlite3.connect(reader.sqlite_path)
+        try:
+            return conn.execute(
+                "SELECT symbol FROM snapshot_current WHERE dataset = ? ORDER BY symbol",
+                (MINUTE_SNAPSHOT_DATASET,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def _assert_2330_venue(
+        target: LatestMarketSnapshotStore,
+        *,
+        expected_market: str,
+        expected_live: list[str],
+        check_api: bool,
+    ) -> None:
+        good_venue = f"2330.{expected_market}"
+        good_alias = "2330.TW" if expected_market == "TWSE" else "2330.TWO"
+        bad_market = "TPEX" if expected_market == "TWSE" else "TWSE"
+        bad_venue = f"2330.{bad_market}"
+        bad_alias = "2330.TWO" if expected_market == "TWSE" else "2330.TW"
+
+        bare = target.get("2330", MINUTE_SNAPSHOT_DATASET)
+        assert bare is not None and bare.symbol == good_venue
+        good_q = target.get(good_venue, MINUTE_SNAPSHOT_DATASET)
+        good_a = target.get(good_alias, MINUTE_SNAPSHOT_DATASET)
+        assert good_q is not None and good_q.symbol == good_venue
+        assert good_a is not None and good_a.symbol == good_venue
+        assert target.get(bad_venue, MINUTE_SNAPSHOT_DATASET) is None
+        assert target.get(bad_alias, MINUTE_SNAPSHOT_DATASET) is None
+        assert target.live_symbols(MINUTE_SNAPSHOT_DATASET) == expected_live
+        assert target.get("2330.TWSE", DAILY_SNAPSHOT_DATASET) is not None
+
+        if check_api:
+            resp_bare = _get(client, "2330")
+            resp_good_q = _get(client, good_venue)
+            resp_good_a = _get(client, good_alias)
+            assert resp_bare.status_code == 200
+            assert resp_good_q.status_code == 200
+            assert resp_good_a.status_code == 200
+            body_bare = resp_bare.json()
+            body_good_q = resp_good_q.json()
+            body_good_a = resp_good_a.json()
+            assert body_bare["snapshot_id"] == body_good_q["snapshot_id"] == body_good_a["snapshot_id"]
+            assert _body_without_symbol(body_bare) == _body_without_symbol(body_good_q)
+            assert _body_without_symbol(body_bare) == _body_without_symbol(body_good_a)
+            assert _get(client, bad_venue).status_code == 404
+            assert _get(client, bad_alias).status_code == 404
+            assert _get(client, "2330.TWSE", "1d").status_code == 200
+
+    # Seed daily snapshot and 271 minute bars per symbol.
+    writer.append_normalized_records([_daily_rec()], ingest_run_id="daily-compact-prefix", dataset=DAILY_SNAPSHOT_DATASET)
+    for sym in ("2330", "2454", "2603"):
+        istore.put_symbol_day(sym, DAY, _bars(sym, DAY, close=104.0))
+
+    _project("2330", "TWSE", NOW)
+    _project("2454", "TWSE", NOW)
+
+    reader.reload()
+    reader_reload_only.reload()
+    _assert_2330_venue(
+        reader,
+        expected_market="TWSE",
+        expected_live=["2330.TWSE", "2454.TWSE"],
+        check_api=True,
+    )
+
+    old_bytes = b""
+    old_size = 0
+    old_ino = 0
+    old_tail_4096 = b""
+    if mode in ("journal", "dual"):
+        old_bytes = reader.path.read_bytes()
+        old_size = len(old_bytes)
+        old_ino = reader.path.stat().st_ino
+        assert old_size > 4096
+        old_tail_4096 = old_bytes[old_size - 4096 : old_size]
+
+    # Writer corrects 2330 -> TPEX, withdraws & re-projects 2454 at original NOW, compacts, then appends 2603.
+    _project("2330", "TPEX", NOW + timedelta(minutes=5))
+    assert (
+        writer.withdraw_sessions(
+            "2454",
+            MINUTE_SNAPSHOT_DATASET,
+            [DAY],
+            observed_at=(NOW + timedelta(minutes=6)).isoformat(),
+        )
+        is True
+    )
+    _project("2454", "TWSE", NOW)
+    compacted = writer.compact()
+    assert compacted is (mode != "sqlite")
+    _project("2603", "TWSE", NOW)
+
+    if mode in ("journal", "dual"):
+        new_bytes = reader.path.read_bytes()
+        assert reader.path.stat().st_ino == old_ino
+        assert len(new_bytes) > old_size
+        assert new_bytes[old_size - 4096 : old_size] == old_tail_4096
+        assert new_bytes[:old_size] != old_bytes
+        minute_lines = [ln for ln in new_bytes.splitlines() if b'"tw_price_1m"' in ln]
+        assert b"2330.TPEX" in minute_lines[0]
+
+    expected_live = ["2330.TPEX", "2454.TWSE", "2603.TWSE"]
+    fresh = LatestMarketSnapshotStore(reader.path, store_mode=mode)
+    _assert_2330_venue(writer, expected_market="TPEX", expected_live=expected_live, check_api=False)
+    _assert_2330_venue(fresh, expected_market="TPEX", expected_live=expected_live, check_api=False)
+
+    # Old reader BEFORE reload.
+    _assert_2330_venue(reader, expected_market="TPEX", expected_live=expected_live, check_api=True)
+    if mode == "dual":
+        assert reader.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Old readers AFTER reload.
+    reader.reload()
+    reader_reload_only.reload()
+    _assert_2330_venue(reader, expected_market="TPEX", expected_live=expected_live, check_api=True)
+    _assert_2330_venue(reader_reload_only, expected_market="TPEX", expected_live=expected_live, check_api=False)
+    if mode in ("sqlite", "dual"):
+        assert _sqlite_minute_symbols() == [("2330.TPEX",), ("2454.TWSE",), ("2603.TWSE",)]
+    if mode == "dual":
+        assert reader.snapshot_current_stats()["mismatch_count"] == 0
+        assert reader_reload_only.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Same-size in-place compaction with NO extra append after compact().
+    pre_same_size = reader.path.read_bytes() if mode in ("journal", "dual") else b""
+    pre_same_ino = reader.path.stat().st_ino if mode in ("journal", "dual") else 0
+    _project("2330", "TWSE", NOW + timedelta(minutes=10))
+    assert (
+        writer.withdraw_sessions(
+            "2454",
+            MINUTE_SNAPSHOT_DATASET,
+            [DAY],
+            observed_at=(NOW + timedelta(minutes=11)).isoformat(),
+        )
+        is True
+    )
+    _project("2454", "TWSE", NOW)
+    assert (
+        writer.withdraw_sessions(
+            "2603",
+            MINUTE_SNAPSHOT_DATASET,
+            [DAY],
+            observed_at=(NOW + timedelta(minutes=12)).isoformat(),
+        )
+        is True
+    )
+    _project("2603", "TWSE", NOW)
+    assert writer.compact() is (mode != "sqlite")
+    if mode in ("journal", "dual"):
+        post_same_size = reader.path.read_bytes()
+        assert reader.path.stat().st_ino == pre_same_ino
+        assert len(post_same_size) == len(pre_same_size)
+        assert post_same_size != pre_same_size
+        assert post_same_size[-4096:] == pre_same_size[-4096:]
+        minute_lines_back = [ln for ln in post_same_size.splitlines() if b'"tw_price_1m"' in ln]
+        assert b"2330.TWSE" in minute_lines_back[0]
+        assert b"2330.TPEX" not in post_same_size
+
+    expected_live_back = ["2330.TWSE", "2454.TWSE", "2603.TWSE"]
+    _assert_2330_venue(reader, expected_market="TWSE", expected_live=expected_live_back, check_api=True)
+    reader.reload()
+    _assert_2330_venue(reader, expected_market="TWSE", expected_live=expected_live_back, check_api=True)
+    if mode in ("sqlite", "dual"):
+        assert _sqlite_minute_symbols() == [("2330.TWSE",), ("2454.TWSE",), ("2603.TWSE",)]
+    if mode == "dual":
+        assert reader.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Aligned read remains non-blocking under LOCK_EX, and daily 1d stays lock-free.
+    out: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def _hold_lock_ex(_tx: Any) -> None:
+        def _worker() -> None:
+            try:
+                out["min"] = reader.get("2330", MINUTE_SNAPSHOT_DATASET)
+                out["live"] = reader.live_symbols(MINUTE_SNAPSHOT_DATASET)
+                out["daily"] = reader.get("2330.TWSE", DAILY_SNAPSHOT_DATASET)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        t = threading.Thread(target=_worker, name=f"aligned-compact-lock-ex-{mode}")
+        t.start()
+        t.join(timeout=1.5)
+        assert not t.is_alive(), f"aligned {mode} read blocked under LOCK_EX"
+
+    writer.run_minute_projection_transaction(_hold_lock_ex, may_write=False)
+    assert not errors, errors
+    assert out["min"] is not None and out["min"].symbol == "2330.TWSE"
+    assert out["live"] == expected_live_back
+    assert out["daily"] is not None

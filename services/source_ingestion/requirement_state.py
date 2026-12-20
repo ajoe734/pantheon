@@ -1269,9 +1269,6 @@ MARKET_SNAPSHOT_WARN_BYTES = MARKET_SNAPSHOT_CAPTURE_BOUND_BYTES * 3 // 4
 _COMPACT_CHUNK_BYTES = 4 * 1024 * 1024
 
 
-_TAIL_CHECK_BYTES = 4096
-
-
 def _complete_journal_lines(fd: int, start: int, end: int) -> Iterable[tuple[int, str]]:
     """Yield (end_offset, text) per newline-terminated line in [start, end); a partial tail is never yielded."""
     offset, carry = start, b""
@@ -1329,7 +1326,9 @@ def _compact_journal_in_place(fd: int, *, path: Path) -> dict[tuple[str, str], i
 
     Returns the byte length of the kept line per key.
     """
-    size = os.fstat(fd).st_size
+    before_stat = os.fstat(fd)
+    size = before_stat.st_size
+    before_mtime_ns = before_stat.st_mtime_ns
     last: dict[tuple[str, str], tuple[int, int]] = {}
     boundaries = [0]
     for offset, raw in _journal_lines(fd, 0, size):
@@ -1388,6 +1387,11 @@ def _compact_journal_in_place(fd: int, *, path: Path) -> dict[tuple[str, str], i
     # 4. drop the blank region and the tail copy
     os.ftruncate(fd, compacted)
     os.fsync(fd)
+    after_stat = os.fstat(fd)
+    if after_stat.st_mtime_ns <= before_mtime_ns:
+        next_mtime_ns = max(time.time_ns(), before_mtime_ns + 1)
+        os.utime(fd, ns=(after_stat.st_atime_ns, next_mtime_ns))
+        os.fsync(fd)
     return kept_lengths
 
 
@@ -1668,9 +1672,10 @@ class LatestMarketSnapshotStore:
         self._shadow_dirty_minute_bares: set[str] = set()
         self._dual_stale_sqlite_sig: str | None = None
         # Incremental read position: inode, consumed byte offset (always just past a
-        # newline), consumed line count, and the bytes right before the offset.  The
-        # tail proves the prefix is unchanged, because in-place compaction keeps the inode.
-        self._consumed: tuple[int, int, int, bytes] | None = None
+        # newline), consumed line count, and the sha256 hasher over bytes [0, offset).
+        # The full-prefix hash proves the entire consumed prefix is unchanged even
+        # after an in-place compaction on the same inode.
+        self._consumed: tuple[int, int, int, Any] | None = None
         self._appended_lines = 0
         # Bytes of the newest line per live key; None until first needed.
         self._line_bytes: dict[tuple[str, str], int] | None = None
@@ -1720,10 +1725,38 @@ class LatestMarketSnapshotStore:
             os.close(fd)
             raise
 
-    def _mark_consumed(self, fd: int, size: int, lines: int) -> None:
-        """Record that the journal bytes [0, size) are folded into memory (size is at a line end)."""
-        keep = min(_TAIL_CHECK_BYTES, size)
-        self._consumed = (os.fstat(fd).st_ino, size, lines, os.pread(fd, keep, size - keep))
+    @staticmethod
+    def _hash_fd_range(fd: int, start: int, end: int, base_hash: Any | None = None) -> Any | None:
+        if start < 0 or end < start:
+            return None
+        digest = sha256() if base_hash is None else base_hash.copy()
+        pos = start
+        while pos < end:
+            chunk = os.pread(fd, min(_COMPACT_CHUNK_BYTES, end - pos), pos)
+            if not chunk:
+                return None
+            digest.update(chunk)
+            pos += len(chunk)
+        return digest
+
+    def _mark_consumed(
+        self,
+        fd: int,
+        size: int,
+        lines: int,
+        *,
+        prefix_hash: Any | None = None,
+        prefix_offset: int = 0,
+    ) -> None:
+        """Record that journal bytes [0, size) are folded into memory (size is at a line end)."""
+        if prefix_hash is not None and 0 <= prefix_offset <= size:
+            digest = self._hash_fd_range(fd, prefix_offset, size, prefix_hash)
+        else:
+            digest = self._hash_fd_range(fd, 0, size)
+        if digest is None:
+            self._consumed = None
+            return
+        self._consumed = (os.fstat(fd).st_ino, size, lines, digest)
 
     def _fold_new_lines(
         self, current: dict[tuple[str, str], LatestMarketSnapshot], lines: Iterable[str]
@@ -1762,20 +1795,24 @@ class LatestMarketSnapshotStore:
         """
         status = os.fstat(fd)
         size = status.st_size
+        sig = (status.st_ino, size, status.st_mtime_ns)
         base: dict[tuple[str, str], LatestMarketSnapshot] | None = None
+        prefix_hash: Any | None = None
         offset = lines = 0
         if self._consumed is not None:
-            inode, offset, lines, tail = self._consumed
+            inode, consumed_offset, consumed_lines, expected_hash = self._consumed
             if (
                 inode == status.st_ino
-                and offset <= size
+                and consumed_offset <= size
                 # Same bytes, new mtime: a same-size rewrite, never an append.
-                and (size > offset or self._signature(fd) == self._journal_signature)
-                and os.pread(fd, len(tail), offset - len(tail)) == tail
+                and (size > consumed_offset or sig == self._journal_signature)
             ):
-                base = dict(self._latest_by_symbol)
-            else:
-                offset = lines = 0
+                verified_hash = self._hash_fd_range(fd, 0, consumed_offset)
+                if verified_hash is not None and verified_hash.digest() == expected_hash.digest():
+                    base = dict(self._latest_by_symbol)
+                    prefix_hash = verified_hash
+                    offset = consumed_offset
+                    lines = consumed_lines
         end, count = offset, lines
 
         def _counted() -> Iterable[str]:
@@ -1792,13 +1829,17 @@ class LatestMarketSnapshotStore:
             except MarketSnapshotStateError:
                 # Re-read from zero so the failure carries the exact line number of a fresh read.
                 base = None
+                prefix_hash = None
                 offset = lines = end = count = 0
         if base is None:
             current = _market_snapshots_from_lines(_counted(), path=self.path)
         if base is None or end != offset:
             self._line_bytes = None
-        self._mark_consumed(fd, end, count)
-        self._journal_signature = self._signature(fd)
+        if base is not None and prefix_hash is not None:
+            self._mark_consumed(fd, end, count, prefix_hash=prefix_hash, prefix_offset=offset)
+        else:
+            self._mark_consumed(fd, end, count)
+        self._journal_signature = sig
         self._publish(dict(current))
         return current
 
@@ -1835,12 +1876,22 @@ class LatestMarketSnapshotStore:
         fd = handle.fileno()
         os.fsync(fd)
         previous = self._consumed
-        self._journal_signature = self._signature(fd)
+        status = os.fstat(fd)
+        self._journal_signature = (status.st_ino, status.st_size, status.st_mtime_ns)
         self._publish(current)
         # _current_locked synced to EOF under this lock, so our appended lines are the
         # only new bytes and each ends with a newline.
         if previous is not None:
-            self._mark_consumed(fd, os.fstat(fd).st_size, previous[2] + self._appended_lines)
+            if previous[0] == status.st_ino and previous[1] <= status.st_size:
+                self._mark_consumed(
+                    fd,
+                    status.st_size,
+                    previous[2] + self._appended_lines,
+                    prefix_hash=previous[3],
+                    prefix_offset=previous[1],
+                )
+            else:
+                self._mark_consumed(fd, status.st_size, previous[2] + self._appended_lines)
         self._appended_lines = 0
         self._maybe_compact_locked(fd, current)
 
