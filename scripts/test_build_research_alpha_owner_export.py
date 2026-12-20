@@ -284,3 +284,69 @@ def test_served_builder_rejects_unbound_capture(raw, tmp_path, overrides):
     result = _served_cli(raw, tmp_path, **overrides)
     assert result.returncode == 1 and not result.stdout
     assert "private" not in result.stderr
+
+
+@pytest.mark.parametrize("case", ["match", "missing", "different_tenant", "denied", "stale_pair", "disagree"])
+def test_pinned_state_reads_capture_through_served_builder(served, tmp_path, case):
+    """Run the real remote shell, converter and probe with a local docker shim and loopback owners."""
+    import os
+    from scripts import dev_acceptance_stage as stage
+
+    world, url = served
+    env = probe._env(url, world, tmp_path, research=False)
+    del env["ACCEPTANCE_BACKEND_SHA"], env["ACCEPTANCE_FRONTEND_SHA"]
+    capture = tmp_path / "private-capture.json"
+    env.update(GITHUB_SHA="c" * 40, RESEARCH_ALPHA_OWNER_CAPTURE=str(capture),
+               RESEARCH_ALPHA_OWNER_TENANT_ID=world.tenant)
+    raw = _raw(world.research)
+    if case == "different_tenant":
+        env[stage.OWNER_TENANT] = "private-other"
+    if case == "denied":
+        raw["entries"]["http_status"] = 403
+    if case == "disagree":
+        probe._pairing_drift(world)
+        probe._inconsistent_counts(world)
+    if case != "missing":
+        capture.write_text(json.dumps(dict(backend_sha=world.backend_sha, tenant_id=world.tenant, reads=raw,
+                                           frontend_sha="a" * 40 if case == "stale_pair" else probe.SHA_FE)))
+        capture.chmod(0o600)
+    docker = tmp_path / "docker"
+    docker.write_text("""#!/bin/sh
+if [ "$1" = ps ]; then printf 'steady|False\\n'; exit 0; fi
+[ "$1 $2 $3" = "exec -i steady" ] || exit 99
+shift 3
+exec "$@"
+""")
+    docker.chmod(0o700)
+    calls = []
+
+    def transport(command, *, stdin_text, env, timeout):
+        calls.append((command, stdin_text, env))
+        local = command.replace("/workspace/scripts/build_research_alpha_owner_export.py", builder.__file__)
+        result = subprocess.run(
+            ["/bin/sh", "-c", local], input=stdin_text, text=True, capture_output=True, timeout=timeout,
+            cwd=tmp_path, env={"GIT_SHA": world.backend_sha,
+                               "PATH": f"{tmp_path}:{Path(sys.executable).parent}:{os.environ['PATH']}"},
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    targets = [p for p in probe._state_entries()[1] if p["id"] == probe.PROBE_ID]
+    outcome = stage.run_state(state_probes=[], fe_url=url, bff_url=url, base_env=env,
+                              resolve_probes=lambda sha: (targets, {}, {"probeRevision": sha}),
+                              container_transport=transport, prepare_owner_inputs=True)
+    verdict = stage.build_state_verdict(outcome, state={}, run={})
+    row, = verdict["probes"]
+    assert len(calls) == (0 if case == "different_tenant" else 1)
+    for private in ("private", world.tenant, probe.OWNER_TOKEN, probe.SECRET, url, "run-z", "prog-auto-1"):
+        assert private not in json.dumps(verdict)
+    statuses = probe._statuses(json.loads(row["detail"]))
+    expected = dict.fromkeys(probe.ITEMS, "passed")
+    if case == "disagree":
+        expected.update(AC1="failed", AC3="failed")
+    elif case != "match":
+        expected.update(AC1="missing", AC2="missing")
+        assert row["reason"] == ("owner_tenant_mismatch" if case == "different_tenant"
+                                 else "owner_capture_unavailable")
+    assert statuses == expected, row
+    assert row["exit_code"] == (0 if case == "match" else 1)
+    assert verdict["acceptance"] == ("passed" if case == "match" else "failed")
