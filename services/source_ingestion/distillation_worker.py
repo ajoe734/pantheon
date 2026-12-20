@@ -1238,6 +1238,7 @@ class DistillationJobQueue:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT job_id, source_digest FROM distillation_outbox
+                    INDEXED BY distillation_outbox_source_version_idx
                     WHERE source_id = ? AND job_id <> ? AND status = 'done'
                       AND tenant_id = (SELECT tenant_id FROM distillation_outbox WHERE job_id = ?)
                     ORDER BY enqueued_at DESC, rowid DESC""",
