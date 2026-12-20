@@ -1,0 +1,104 @@
+{
+  "task_id": "FIX-DISCOVERY-HYPOTHESIS-20261220",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "class": "RC2",
+  "work_package": "WP2.1 strategy discovery, L2 extraction and acceptance",
+  "base_dev_sha": "0912ae9b7a181a34eeee942655bba13bfe9133ed",
+  "code_commit": "ec733ed4f021789c910bf04dd31121f29aa409a0",
+  "upstream": "At start HEAD matched origin/dev. Checked existing PRs including #7896 (adapter schema), #8012 (catalogue) and #7886 (probe). Open #7210 is planning work.",
+  "incident": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50587336489/attempts/1",
+    "pair_from_dispatch": {
+      "FE": "35dba195",
+      "BFF": "0673348d"
+    },
+    "artifact": "17350810677 / acceptance-state-verdict.json / probe:discovery-pipeline",
+    "generated_at": "2026-12-20T05:48:40Z",
+    "failed_stage": "hypothesis_cards",
+    "drafts_last_24h": 0,
+    "verified_last_24h": 0,
+    "visible_closures_last_24h": {
+      "no_hypothesis": 121,
+      "l2_irrelevant": 41,
+      "l2_admission_denied": 3
+    },
+    "utc_day_fields": {
+      "compile_calls": 0,
+      "distinct_sources": 0,
+      "unsent_calls_today": 0
+    },
+    "gate_attempts": "passed, 5 working results, 0 passes",
+    "limitations": "The artifact retains a truncated stage detail. The 24h closures include pre-model exclusions and reused answers. UTC-day counters cover a different interval. No individual malformed response is established for this run.",
+    "missing_for_attribution": "For the same tenant and interval, obtain a bounded redacted breakdown of closure detail, input reuse and original event IDs, pre-normalization abstention flag and card presence or schema errors, compiler outcomes, and terminal timestamps joined by source and digest. Old normalized insufficient_evidence rows alone cannot distinguish a valid abstention from the contradiction.",
+    "probe_revision": "0673348d911e405d44629d05f124f644acf2c9d2"
+  },
+  "reproduction": {
+    "command": "python -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py -k 'inconsistent_card_answer or adapter_invalid_card_retry' --tb=short",
+    "baseline": "With only the new tests added to 0673348d, 3 failed (exit 1). Both false with null and true with a card passed validation. The client converted both to no_hypothesis: insufficient_evidence. No adapter mismatch reached the shape retry.",
+    "cache_comparison": "Ran _process_each on _refetch(1) with false/null, then _refetch(2) with the normal valid transport, switching only the model schema between base and patch in isolated stores. Base reused L2 event 1, 1 call, 0 seeds. Patched client reported invalid_schema then done, 2 calls, 1 seed.",
+    "patched": "3 passed (exit 0). The real adapter validator raises OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH. The existing one-time retry on the next tick obtains a valid cited card. Two extractions and one compile produce one rule draft and one seed. Re-enqueue processes zero jobs. The original stored text matches the citation and tenant summary finds the matching digest with claim_status=ok.",
+    "scope": "Fixed offline news, collector_public_web, research access, isolated SQLite and seed files, real client, adapter validator, worker, compiler and owner summary. Model answers and transport are fixtures. No live model, hosted write, registry publication or deployment.",
+    "cache_effect": "The new model schema changes the extraction input digest. New versions can therefore require a fresh call within existing limits. The version card cache and published hypothesis_card.v1 are unchanged. No historical jobs are reopened by the patch."
+  },
+  "controls": [
+    "Stored external text goes through relevance and admission before a paid call. Irrelevance, license denial, explicit abstention, bad citations, adapter unavailability and compiler refusal retain separate paths. No new retry rule is based on free-form model text.",
+    "The owner reads up to 500 latest done rows and returns at most 50 external cards. Each claim is fetched by source_id and digest. BFF maps carded_at from processed_at to since. The probe checks claim_status=ok over a rolling 24h with the existing five-minute future tolerance.",
+    "Only the model response schema changed in production code. No changes to the prompt, published card schema, citation checks, market or strategy conditions, controller, read limits, probe or trading."
+  ],
+  "window_experiment": {
+    "method": "Run test_adapter_invalid_card_retry_produces_one_traceable_draft in an isolated directory. Read its queue and ledger with read_discovery_summary at START + offset, tenant-test and switch 2026-12-20T05:13:43Z. Project newest via BFF _card_item and pass the owner counters and llm_calls to stage_hypothesis_cards.",
+    "offset_seconds_0": "llm_calls_per_source_over_limit, 2 extractions / 1 source > 1.5. The compile is counted separately.",
+    "offset_seconds_86400": "verified_cards_within_cap, 1 draft and 1 verified within 24h, 0 cards and 0 calls on the new UTC day.",
+    "offset_seconds_86401": "no_verified_hypothesis_card_last_24h, 0 drafts, 0 verified.",
+    "exit_code": 0
+  },
+  "runtime_budget": {
+    "change": "No new recurring job, writer, output field or storage schema. No extra bytes per stored digest or background migration. The existing shape retry may spend one additional call per eligible malformed job within the same caps.",
+    "limits": "Existing 60s controller tick, shared default 400 calls per UTC day, 3 per source/day, 6 total with a compile slot reserved. Input answer cache limited to 12000 rows, 30-day retention with pruning on writes.",
+    "storage": "Existing l2_extraction_ledger.sqlite entry in docs/operations/storage-manifest.json. No new daily storage allocation. Historical event and card retention remains tracked by RC3 WP3.1."
+  },
+  "residual_findings_outside_scope": [],
+  "validation": {
+    "environment": "Python 3.12, pytest 9.2.0 via scripts/dev/provision_python_distribution.py --venv-dir in worker temporary storage",
+    "initial_combined_batch": "Timed out after 200 seconds (exit 124), excluded. All seven files rerun in four bounded groups with separate temporary directories.",
+    "batches": [
+      {
+        "command": "timeout 360 python -m pytest -q --tb=short --durations=3 -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_extraction.py",
+        "exit_code": 0,
+        "passed": 200,
+        "warnings": 45,
+        "seconds": 105.7
+      },
+      {
+        "command": "timeout 360 python -m pytest -q --tb=short --durations=3 -p no:cacheprovider services/source_ingestion/tests/test_distillation_worker.py",
+        "exit_code": 0,
+        "passed": 143,
+        "warnings": 2,
+        "seconds": 88.66
+      },
+      {
+        "command": "timeout 360 python -m pytest -q --tb=short --durations=3 -p no:cacheprovider services/source_ingestion/tests/test_distillation_controller.py",
+        "exit_code": 0,
+        "passed": 65,
+        "warnings": 2,
+        "seconds": 104.09
+      },
+      {
+        "command": "timeout 360 python -m pytest -q --tb=short --durations=3 -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_discovery_summary.py services/openclaw-gateway-adapter/tests/test_hypothesis_card_schema_contract.py acceptance/test_discovery_pipeline_day.py",
+        "exit_code": 0,
+        "passed": 284,
+        "warnings": 3,
+        "seconds": 123.42
+      }
+    ],
+    "total_passed": 692,
+    "warnings": "Deprecations in FastAPI, Starlette and jsonschema.",
+    "dev_refresh": {
+      "scope": "692 tests ran on the original dev base 0673348d. Rebased on #9066 intraday changes. Both changed Python files were byte-identical to the tested versions after rebase.",
+      "command": "timeout 90 python -m pytest -q --tb=short -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_extraction.py services/openclaw-gateway-adapter/tests/test_hypothesis_card_schema_contract.py acceptance/test_discovery_pipeline_day.py -k 'inconsistent_card_answer or adapter_invalid_card_retry or abstention_consistency or unchanged_extraction_input or adapter_503_then_200 or irrelevant_record or admission_denied_costs or fabricated_citation or HypothesisCardThroughRealAdapterValidator or old_card_does_not_count or card_ratio_uses_owner_extraction_step'",
+      "passed": 25,
+      "exit_code": 0
+    }
+  }
+}
