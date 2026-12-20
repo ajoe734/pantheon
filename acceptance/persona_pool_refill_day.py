@@ -35,10 +35,10 @@ import json
 import os
 import re
 import sys
-import time
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+from time import monotonic
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from acceptance.discovery_pipeline_day import (
@@ -598,17 +598,17 @@ def _packet_page(request: urllib.request.Request, timeout: float) -> Any:
 
 def _read_packets(fetch_page: Callable[[str, float], Any]) -> Dict[str, Any]:
     """Reconstruct the old first page. ControlLoopsService._page uses decimal offsets."""
-    deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
+    deadline = monotonic() + REQUEST_TIMEOUT_SECONDS
     path = PACKETS
     total = None
     seen = set()
     packets = []
     for offset in range(0, PACKET_WINDOW, PACKET_PAGE_SIZE):
-        remaining = deadline - time.monotonic()
+        remaining = deadline - monotonic()
         if remaining <= 0:
             raise ReadFailed("packet_deadline_exceeded")
         page = fetch_page(path, remaining)
-        if time.monotonic() >= deadline:
+        if monotonic() >= deadline:
             raise ReadFailed("packet_deadline_exceeded")
         if not isinstance(page, dict):
             raise ReadFailed("invalid_page")
@@ -616,26 +616,30 @@ def _read_packets(fetch_page: Callable[[str, float], Any]) -> Dict[str, Any]:
             return page  # judge reports the exact surface failure, discarding all earlier pages
         info = _dict(page.get("page_info"))
         count = info.get("total")
-        if type(count) is not int or count < 0 or (total is not None and count != total):
+        if (type(count) is not int or count < 0 or (total is not None and count != total)
+                or page["meta"].get("total", count) != count):
             raise ReadFailed("invalid_or_changed_total")
         total = count
         rows = page.get("items", page.get("data"))
         end = min(offset + PACKET_PAGE_SIZE, total)
-        if not isinstance(rows, list) or len(rows) != end - offset:
+        if not isinstance(rows, list) or len(rows) != end - offset or page.get("data", rows) != rows:
             raise ReadFailed("incomplete_page")
         token = info.get("next_page_token")
         if "next_page_token" not in info or token != (str(end) if end < total else None):
             raise ReadFailed("invalid_next_page_token")
         for row in rows:
-            packet_id = str(_dict(row).get("packet_id") or _dict(row).get("id") or "").strip()
+            row = _dict(row)
+            packet_id = str(row.get("packet_id") or row.get("id") or "").strip()
             if not packet_id or packet_id in seen:
                 raise ReadFailed("missing_or_duplicate_packet_id")
             seen.add(packet_id)
             # Do not accumulate case files or the duplicate data array across pages.
             if isinstance(row.get("pool_autonomy"), dict):
-                packets.append({key: row.get(key) for key in (
-                    "packet_id", "persona_ids", "producer", "updated_at", "created_at", "pool_autonomy"
-                )})
+                packets.append({
+                    "packet_id": packet_id, "persona_ids": row.get("persona_ids"),
+                    "producer": row.get("producer"), "pool_autonomy": row["pool_autonomy"],
+                    "updated_at": row.get("updated_at"), "created_at": row.get("created_at"),
+                })
         if token is None or end == PACKET_WINDOW:
             break
         path = f"{PACKETS}&page_token={token}"
@@ -657,6 +661,8 @@ def check(fetch: Callable[[str], Any], now: Optional[datetime] = None, *,
         packets = _read_packets(fetch_page or (lambda path, timeout: fetch(path)))
     except ReadFailed as exc:
         return judge(exc, history, None, moment, decision)
+    if _surface_problem(packets, "ooda_packets"):
+        return judge(packets, history, None, moment, decision)
     try:
         bindings = fetch(BINDINGS)
     except ReadFailed as exc:
@@ -700,6 +706,7 @@ def main(argv: Optional[List[str]] = None, now: Optional[datetime] = None) -> in
     except ReadFailed as exc:
         print(f"failed: auth_failed:{exc}")
         return 1
+
     def request(path: str) -> urllib.request.Request:
         return urllib.request.Request(base + path, method="GET", headers={"Authorization": "Bearer " + token})
 
