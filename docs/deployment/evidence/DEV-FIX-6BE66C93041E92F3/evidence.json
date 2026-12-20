@@ -1,0 +1,51 @@
+{
+  "task_id": "DEV-FIX-6BE66C93041E92F3",
+  "shared_issue": "ooda-transition-test-contracts",
+  "work_package": "RC3 WP3.5",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "origin_card": "DEV-FIX-404425E84B507DCD",
+  "reentry": "After merge, DEV-FIX-C0BE612682212CC0 syncs the original branch from dev and reruns tests/e2e/test_full_ooda_packet_closure.py. The original candidate, external acceptance and PRs #9058 and #9059 remain with their owners.",
+  "baseline": {
+    "requested_ancestor": "efb626990110e72199fdb0bcd9410297e232723a",
+    "origin_dev": "459e4eef3833a499064dd79e8b66be76469181f6",
+    "test_files_unchanged_between_bases": true,
+    "failures": [
+      {
+        "command": "python -m pytest -q -x tests/e2e/test_source_to_strategy_spec.py",
+        "exit": 1,
+        "failure": "Source record GET at line 101 returned HTTP 401, Unauthorized: missing Bearer token"
+      },
+      {
+        "command": "python -m pytest -q -x tests/e2e/test_admission_to_deployment_plan.py",
+        "exit": 1,
+        "failure": "services/registry/split_api.py:671 RegistryError: Caller-supplied approver is retired; use a Governance decision reference"
+      }
+    ]
+  },
+  "contracts": {
+    "source": "Tenant-bound ingestion and authenticated record, bundle and item reads use the offline source operator fixture. Each anonymous GET must return 401. Check content hash and exact evidence links through the StrategySpec, lineage edge and authenticated Registry draft.",
+    "admission": "ApprovalDecisionStore executes propose, review and decide. SnapshotApprovalReader supplies the stored decision to Registry for authority, expiry, tenant, target, version and digest validation. The Registry command receipt binds the original candidate state, version, updated_at and decision ID. Check actor, approver, persisted evidence, paper plan lineage, DEP-004 and rejection of a candidate without the Registry transition."
+  },
+  "local_validation": {
+    "test_commit": "d3fe7bfe3dbc195a83aa8954c70308be089c9c8b",
+    "environment": "Isolated task worktree, provisioned Python 3.12.3 and pytest 9.2.0 under TMPDIR, PYTHONDONTWRITEBYTECODE=1, PANTHEON_VECTORBT_BACKEND=stub. Separate processes with 90 second limits.",
+    "runs": [
+      {"command": "python -m pytest -q -x tests/e2e/test_source_to_strategy_spec.py", "exit": 0, "passed": 1, "warnings": 3},
+      {"command": "python -m pytest -q -x tests/e2e/test_admission_to_deployment_plan.py", "exit": 0, "passed": 3, "warnings": 0},
+      {"command": "python -m pytest -q -x tests/e2e/test_source_to_strategy_spec.py tests/e2e/test_admission_to_deployment_plan.py", "exit": 0, "passed": 4, "warnings": 3},
+      {"command": "python -m pytest -q -x tests/e2e/test_admission_to_deployment_plan.py tests/e2e/test_source_to_strategy_spec.py", "exit": 0, "passed": 4, "warnings": 3}
+    ],
+    "warnings": "Existing Starlette TestClient and jsonschema.RefResolver deprecations.",
+    "tracked_evidence": {
+      "inventory_command": "git ls-files -z 'support/evidence/OODA-E2E*' docs/deployment/evidence ai-task-archive/tasks/OODA-E2E-006.json | xargs -0 sha256sum",
+      "scope": "4801 files before reproduction and after the four runs, before adding this manifest. sha256sum --check --quiet passed after each run and cmp matched the inventories.",
+      "before_sha256": "81b2179a3c2b10bec07fcbfbc2abbafe6db6da833bdaaf9f53dbe173c2d34784",
+      "after_sha256": "81b2179a3c2b10bec07fcbfbc2abbafe6db6da833bdaaf9f53dbe173c2d34784",
+      "support/evidence/OODA-E2E-PROOF/full_packet.json": "bf8ddbe01902252e5d284f4edc04e5f083e53902c83e8844a00de35dbc8ad0d7",
+      "support/evidence/OODA-E2E-PROOF/closure_summary.md": "53181a93f5cbcf8571bcfc45588c2b27608a3b1264d498bfc291964d388b0296"
+    }
+  },
+  "runtime_budget": "Tests only. No new hosted writer, schedule, storage or daily growth. In-memory stores and pytest temporary files are local to the worker.",
+  "residual_findings": []
+}

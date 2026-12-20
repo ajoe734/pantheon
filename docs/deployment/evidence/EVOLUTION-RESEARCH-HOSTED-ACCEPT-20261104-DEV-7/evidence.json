@@ -1,0 +1,140 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-7",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "previous_delivery": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-6",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "scope": "RC2 offline tests and delivery evidence only. The original task retains #7888, its candidate, human decision and hosted verification. No product, historical receipt, approval or hosted changes.",
+  "base_sha": "9299b3d91187b12b58874e8113ace380c97091d8",
+  "base_check": "Fetched dev and inspected #9007 against first parent 6946c32ac812be0b7deb8f59574669404eab0c0a. Its eight files cover demand and query plan read projections, tests, register and evidence. It leaves the non-pool retrain identity path unchanged.",
+  "tested_source_sha": "c8e7f51699bd86892f33ca1555011f76751f8205",
+  "source_blobs": {
+    "services/research/tests/test_retrain_executor_real_auth.py": "aa0874780bd3a8b5af9fd52e880bb4c2e63d6f38",
+    "scripts/test_run_evolution_program_simulation.py": "9b2e7ee54eaac40638cd3d14857f564b7dd5e2b0"
+  },
+  "original_receipt": {
+    "pr": 8908,
+    "merge_sha": "bae4c159b88f58e566475eca797f52abe372f2fc",
+    "path": "docs/deployment/evidence/EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV/evidence.json",
+    "blob": "91e956b30f651bfb655a08b32b3a9091ec3c609e",
+    "section": "simulations.better",
+    "run_id": "rrun-20261214-001",
+    "decision_id": "evo-sweep-inc-drift-db1ab5760150",
+    "derivation": "Append -retrain- and the first ten lowercase hex digits of SHA-256 over the indicated UTF-8 input to the parent ID.",
+    "oos": {
+      "input": "evo-sweep-inc-drift-db1ab5760150|retrain",
+      "sha256": "2ada4804732984fb35a95edc625bee29c44321c3e32628beccc1d2017bf8b863",
+      "child_artifact_id": "artifact-sim-isolated-20261107-v1-retrain-2ada480473"
+    },
+    "registry": {
+      "input": "evo-sweep-inc-drift-db1ab5760150",
+      "sha256": "c357d4eb53372424aa39d5a420604dd9c8ce6692253885d27d0712054d56a89f",
+      "candidate_artifact_id": "artifact-sim-isolated-20261107-v1-retrain-c357d4eb53"
+    }
+  },
+  "offline_replay": {
+    "run_id": "rrun-20261216-001",
+    "session_id": "trn-20261216-dace7cbb13ea",
+    "eval_id": "teval-144cc1d892b8",
+    "gate": {
+      "child_artifact_id": "artifact-sim-isolated-20261107-v1-retrain-2ada480473",
+      "parent_registry_ids": [
+        "artifact-sim-isolated-20261107-v1"
+      ],
+      "passed": true,
+      "window": "out_of_sample",
+      "family_id": "strategy-sim-isolated-20261107",
+      "trial_count_before": 1,
+      "trial_count_after": 2,
+      "out_of_sample_sharpe_ratio": 2.104988,
+      "deflated_sharpe_threshold": 0.794353,
+      "failed_checks": [],
+      "backtest_run_id": "bt-evo-sweep-inc-drift-db1ab5760150-artifact-sim-isolated-20261107-v1-retrain-2ada480473"
+    },
+    "backtest_identity": {
+      "artifact_id": "artifact-sim-isolated-20261107-v1-retrain-2ada480473",
+      "strategy_id": "strategy-sim-isolated-20261107",
+      "version": "1.1.0",
+      "checksum": "sha256:085ac86b768ccc8ccfae3b6caa7560337539a4dda46acf539b8a898b7cf1bbf2",
+      "strategy_kind": "close_to_close_momentum",
+      "parameters": {
+        "symbols": [
+          "2330.TW",
+          "2317.TW"
+        ],
+        "bar_frequency": "1d",
+        "data_source": "source-ingest:normalized/taiwanstockprice/finmind-daily",
+        "lookback_bars": 2,
+        "momentum_threshold": 0.0,
+        "order_quantity": 1,
+        "quantity_type": "SHARES",
+        "zero_momentum_action": "SELL"
+      }
+    },
+    "registry_id": "artifact-sim-isolated-20261107-v1-retrain-c357d4eb53",
+    "checksum": "sha256:3a1da88753ed00b1014549acc9e22b7bb58d782e31ba4167f05dea3388638fef",
+    "lineage": {
+      "parent_registry_ids": [
+        "artifact-sim-isolated-20261107-v1"
+      ],
+      "source_run_ids": [
+        "evo-sweep-inc-drift-db1ab5760150",
+        "trn-20261216-dace7cbb13ea",
+        "trainer-eval-proof:trn-20261216-dace7cbb13ea:teval-144cc1d892b8"
+      ],
+      "source_dataset_refs": [
+        "source-ingest:normalized/taiwanstockprice/finmind-daily"
+      ],
+      "source_strategy_spec_id": "spec-sim-isolated-20261107"
+    },
+    "replication_proof_present": false,
+    "producer_run_id": "trainer-eval-proof:trn-20261216-dace7cbb13ea:teval-144cc1d892b8"
+  },
+  "contract": [
+    "services/research/main.py _execute_retrain calls evolution_search.build_child_artifact and retains its kind-qualified ID without child_context. The simulation snapshots judge_child_out_of_sample and SharedReplicationGate.evaluate_candidate before calling both originals. The vectorbt backtest identity and request checksum bind the full judged artifact.",
+    "The run and the post-replay Registry family come from the simulation's actual GET responses. The test checks the decision, tenant, parent 1.0.0, strategy family, source spec, logic, algorithm, 1.1.0 revision, lookback change from 3 to 2, controls, parameters, ordered lineage and writeback. Only the separately validated top-level artifact_id differs between the two artifact bodies. Its inclusion in strategy_artifact_checksum yields two distinct valid checksums.",
+    "services/registry/service.py mutate_strategy_artifact_entry calls mutate_strategy_artifact with the parent registry ID. Its entry.registry_id must match the embedded artifact_id. The final source_run_ids element is the Training proof and becomes producer_run_id. The non-pool mutate request carries no OOS proof. The observed content match does not establish that the Registry checksum itself passed OOS.",
+    "The real-auth suite uses its existing fixed proposal and counting gate with real Training and Registry. It observes the actual mutate body and checks the preview proof. Its parent omits source_strategy_spec_id and the HTTP entry lineage emits null. The embedded lineage remains unchanged. The full simulation has a real spec and real OOS gate.",
+    "Ten single-field changes on copies of real readback retain both IDs. The test rejects a changed decision, session, proof, parent, spec, version, strategy logic, parameter value, numeric representation or control. These are test assertions. They do not enforce a runtime policy."
+  ],
+  "regressions": "OOS rejection leaves both IDs absent, worse search leaves no child, retry uses one session and one child, and restart after registration makes no second mutate and returns an unchanged entry. The real simulation finds only the original child after replay.",
+  "residual_findings": [
+    {
+      "owner_chain": "RC2 Evolution / Research, EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+      "finding": "A pre-existing candidate under the derived Registry ID can be adopted without this decision's OOS evaluation or matching provenance.",
+      "test": "services/research/tests/test_retrain_executor_real_auth.py::test_existing_candidate_id_alone_can_adopt_another_decisions_child",
+      "reproduction": "In the isolated Registry mutate artifact-retrain-better-v1 to artifact-retrain-better-v1-retrain-a7d7daaa38 version 1.0.1 with lookback 4 and source dec-other-source. Run dec-existing-id for the parent with proposed lookback 3.",
+      "observed": "candidate_created with the seeded ID and unchanged checksum, source dec-other-source, lookback 4, zero new judge calls and no out_of_sample_gate. This characterizes a defect. No SHA collision or hosted data was needed.",
+      "rejoin": "Return to the original owner at services/research/main.py _execute_retrain step 7, read_child before mutation and its 409 fallback. Only the first path was reproduced. Review existing-child adoption and the missing binding between OOS checksum and non-pool registration before relying on this path for acceptance. Convert the characterization to a rejection regression when the owner changes the contract."
+    }
+  ],
+  "environment": {
+    "evidence_level": "isolated local integration, synthetic inputs and principals, loopback only",
+    "provision": "out=$(mktemp -d) && python3 scripts/dev/provision_python_distribution.py --venv-dir \"$out/venv\" --quiet",
+    "settings": "py=\"$out/venv/bin/python\" and export NUMBA_CACHE_DIR=\"$out/numba\" MPLCONFIGDIR=\"$out/mpl\" PYTHONDONTWRITEBYTECODE=1",
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "vectorbt": "1.1.1"
+  },
+  "validations": [
+    {
+      "command": "timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --junitxml=\"$out/research.xml\" services/research/tests/test_retrain_oos_gate.py services/research/tests/test_retrain_search_update.py services/research/tests/test_retrain_executor_real_auth.py",
+      "exit": 0,
+      "passed": 29,
+      "skipped": 0,
+      "seconds": 89.16,
+      "junit_sha256": "4ead6b07f353fbde4c8a3a00e35ce11398003cf56a7a8a906bce726d23de5c80",
+      "first_run": "Exit 1, 28 passed and one assertion failed on the absent spec versus null envelope field. Updated that assertion and reran the full batch."
+    },
+    {
+      "replay_command": "timeout 360 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --junitxml=\"$out/simulation-confirm.xml\" scripts/test_run_evolution_program_simulation.py",
+      "execution": "pytest.main with these arguments and an in-memory pytest_runtest_call observer reading better_retrain to print the selected synthetic fields above after pytest returned. No outcome overrides.",
+      "exit": 0,
+      "passed": 31,
+      "skipped": 0,
+      "seconds": 54.17,
+      "junit_sha256": "debdbc3e96f197e0d421fdda0c985aa7c1002d7d0b8c521c9376bd8bcf0197c2"
+    }
+  ],
+  "runtime_budget": "No added recurring jobs, emitters or hosted writers. Zero hosted records and bytes per day. Test snapshots live in memory for one module. The existing simulation cleans its temporary store and the worker removes the run-specific TMPDIR."
+}

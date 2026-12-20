@@ -1,0 +1,50 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-3",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "base": "4ea3d68293bb051642398f19e8f9e00307d38f75",
+  "candidate_code_sha": "ffde002216179a67e8a094989241ad9bc4199385",
+  "source_ingestion_tree": "c2ff1513902b497c5451ea352c1b815bf37a0b4b",
+  "composition": "Verified #9036 at a56da9345b9807487617066e58031d3b4b838579 provides publish, manifest and backends. #9038 added the existing cache helpers and tests. No verify.py existed at the base. The PR preserves materialization, research records, digests and writers.",
+  "contract": {
+    "function": "services.source_ingestion.research_store.verify.check_version_objects(backend, family, version_id)",
+    "integrity": "Parse and match the requested version, fetch each referenced gzip list with its expected hash, parse it with the same hash and compare logical counts and bytes against the dataset summary. Each unique payload must have the expected held_sha256. Repeated references must agree on size.",
+    "limits": "LocalDirBackend hashes payload bytes. GcsBackend reports pantheon_sha256 metadata. Byte totals compare declared list sizes to manifest totals. No payload get, store listing, record creation or CLI.",
+    "counting_fixture": "The publisher produced 2 datasets, 4 file references, 21 logical bytes and 3 distinct payloads. Observed 1 version get, 2 list gets and 3 held_sha256 calls. No put_if_absent or verified record in any verifier case."
+  },
+  "validation": {
+    "environment": "Python 3.12.3 provisioned with PIP_NO_INDEX=1 and scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. Local synthetic inputs under bwrap --bind / / --dev /dev --unshare-net --die-with-parent. PostgreSQL 16.16 via scripts/disposable_container.py with --network none, temporary data and Unix socket directories and SOURCE_INGEST_TEST_POSTGRES_DSN. No Google or hosted operations.",
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_*.py",
+      "passed": 81,
+      "verifier_tests": 18,
+      "skipped": 0,
+      "exit": 0
+    },
+    "extra_offline_check": "Published two generations of one synthetic date alongside two empty datasets sharing a list. Each pinned version returned its own daily digest map. Empty held_sha256 metadata raised ContentMismatch. No verification record appeared.",
+    "storage_manifest": {
+      "command": "python3 scripts/check_storage_manifest.py --output \"$WORK/storage-manifest-report.json\"",
+      "entries": 397,
+      "failures": 0,
+      "exit": 0
+    },
+    "service": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$WORK/service.json\"",
+      "collected": 4515,
+      "junit_cases": 4515,
+      "passed": 4505,
+      "skipped": 10,
+      "failed": 0,
+      "exit": 0,
+      "shards_seconds": 1291.9,
+      "slowest_seconds": 169.042,
+      "skips": "Three optional PostgreSQL benchmarks, native RSS fixture, live Taiwan smoke, separate embed DSN, unsupported tenant case, compaction benchmark, retention scale and sequential close. All 18 new tests passed in shard 3."
+    },
+    "sync": "Merged #9039 discovery acceptance changes after the service run. git diff --exit-code ffde002216 15b90a6e57 -- services/source_ingestion scripts/ci_source_ingestion_test_shards.py .github/workflows/branch-ci.yml returned 0. Reran the focused command with 81 passed and exit 0. Only this evidence file is added after sync."
+  },
+  "runtime_budget": "No enabled job, emitter or persistent writer. Hosted cadence, added objects, persistent bytes and daily growth are zero. Each invocation stages one manifest at a time in TemporaryDirectory, limited to the current input file plus backend staging during get, removed on success or exception. No new cache.",
+  "parent_integration": "In verify.py the parent verify(version_id) must call check_version_objects first, materialize pinned daily_bars and recompute per-day content digests against the returned manifest['dataset_digests']. Only after both checks pass may it create verified/<family>/<version_id>.json create-only with counts and verifier identity. The parent retains latest-verified selection, materializer and CLI, research integration, all reader and replay checks, cold/warm time and peak RSS at >=10% synthetic scale, cache and hourly verification-record budgets and storage registration, documentation and all remaining acceptance including external validation.",
+  "review": "The governed handoff binds the final PR head including this evidence for Antigravity2 independent review. GitHub checks and review are separate from these local results.",
+  "delivery_base": "3f8001654a92d74498cd08bf4836a702188a5141",
+  "candidate_after_sync": "15b90a6e578a770e8c90e87dcd3a4cedc1dbc9e4",
+  "residual_findings": []
+}

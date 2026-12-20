@@ -408,17 +408,78 @@ REASON_NOT_REPORTED = "reason_not_reported"
 _NAME_DEGRADED_CONTRIBUTORS: ContextVar[bool] = ContextVar("name_degraded_contributors", default=False)
 
 
+# The closed list a degraded cockpit contributor may name; BFF_API_CONTRACT.md shows the same list.
+COCKPIT_CAUSE_CODES: Dict[str, Any] = {
+    "contributors": (
+        "runtime_bindings", "telemetry_summaries", "paper_runtime_monitoring_sessions",
+        "paper_live_drift_reports", "trading_pulse_row_health", "today", "attention",
+    ),
+    "reasons": (
+        "source_unavailable", "served_from_local_snapshot", "tenant_scope_unverified",
+        "persona_directory_unavailable", "runtime_bindings_unavailable", "binding_identity_unverified",
+        "telemetry_summary_missing", "monitoring_session_missing", "monitoring_session_ended",
+        "drift_report_missing", "cycle_owner_unavailable", "cycle_owner_unconfigured",
+        "operator_scope_unverified", REASON_NOT_REPORTED,
+    ),
+}
+
+
 def _overview_contributor_names(names: Sequence[str]) -> Optional[Sequence[str]]:
     return names if _NAME_DEGRADED_CONTRIBUTORS.get() else None
 
 
 def _leaf_contributor(name: str, surface: Dict[str, Any]) -> Dict[str, Any]:
     reason = surface.get("reason")
-    return {
+    leaf: Dict[str, Any] = {
         "surface": name,
         "status": surface.get("status"),
         "reason": reason if isinstance(reason, str) and reason.strip() else REASON_NOT_REPORTED,
     }
+    members = surface.get("members")
+    if isinstance(members, list) and members:
+        leaf["members"] = [dict(m) for m in members if isinstance(m, dict)]
+    return leaf
+
+
+def _affected_members(rows: Sequence[Dict[str, Any]], reason_for: Any) -> List[Dict[str, Any]]:
+    """The traders a cause hits: one entry per (persona, reason), in row order."""
+    members: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        reasons = reason_for(row)
+        for reason in ([reasons] if isinstance(reasons, str) else reasons or []):
+            key = (str(row.get("persona_id") or ""), reason)
+            if key in seen:
+                continue
+            seen.add(key)
+            members.append({"persona_id": row.get("persona_id"), "persona_name": row.get("persona_name"),
+                            "reason": reason})
+    return members
+
+
+def _name_cause(surface: Dict[str, Any], reason: str, members: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Overview path only: put the cause on a degraded surface as a code (and the traders it names)."""
+    if not _NAME_DEGRADED_CONTRIBUTORS.get() or surface.get("status") not in ("degraded", "unavailable"):
+        return
+    surface["reason"] = reason
+    if members:
+        surface["members"] = members
+
+
+def _row_health_reasons(row: Dict[str, Any]) -> List[str]:
+    checks = _trading_pulse_row_health(row).get("checks")
+    checks = checks if isinstance(checks, dict) else {}
+    reasons: List[str] = []
+    telemetry = checks.get("telemetry_summary") or {}
+    if telemetry and telemetry.get("applies", True) and telemetry.get("status") != "ok":
+        reasons.append("telemetry_summary_missing")
+    monitoring = checks.get("paper_runtime_monitoring") or {}
+    if monitoring and monitoring.get("applies", True) and monitoring.get("status") != "ok":
+        reasons.append("monitoring_session_missing" if monitoring.get("status") == "unavailable"
+                       else "monitoring_session_ended")
+    return reasons
 
 
 def _degraded_contributors(named: Sequence[Tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
@@ -5038,10 +5099,12 @@ class ManagementService:
             surf: Dict[str, Any] = {"status": "ok" if src not in {"missing", "unavailable"} else "unavailable", "source": src}
             if src in {"missing", "unavailable"}:
                 surf.setdefault("staleness", {"served_from": "unverifiable", "last_known_at": snap})
+                _name_cause(surf, "source_unavailable")
             elif src == "local_snapshot":
                 surf["status"] = "degraded"
                 surf["note"] = "Served from local BFF snapshot fallback instead of a backend-owned read store."
                 surf["staleness"] = {"served_from": "local_snapshot", "last_known_at": snap}
+                _name_cause(surf, "served_from_local_snapshot")
             return surf
 
         runtime_surface = _make_dataset_surface("runtime_bindings")
@@ -5049,6 +5112,8 @@ class ManagementService:
         if runtime_rows and len(telemetry_rows) < len(runtime_rows) and telemetry_surface.get("status") == "ok":
             telemetry_surface["status"] = "degraded"
             telemetry_surface["message"] = "Telemetry summary missing for one or more cockpit runtimes."
+            _name_cause(telemetry_surface, "telemetry_summary_missing", _affected_members(
+                runtime_rows, lambda r: None if isinstance(r.get("telemetry_summary"), dict) else "telemetry_summary_missing"))
             telemetry_surface.setdefault(
                 "staleness",
                 {"served_from": "unverifiable", "last_known_at": snap},
@@ -5057,6 +5122,7 @@ class ManagementService:
         if operator_scope["status"] != "verified":
             runtime_surface.update(status="unavailable" if operator_scope["status"] == "unavailable" else "degraded",
                                    message=operator_scope["reason"])
+            _name_cause(runtime_surface, operator_scope.get("reason") or "operator_scope_unverified")
         monitoring_surface = _make_dataset_surface("paper_runtime_monitoring_sessions")
         paper_runtime_count = int(coverage.get("paper_runtime_count") or 0)
         monitoring_coverage_count = int(coverage.get("monitoring_coverage_count") or 0)
@@ -5074,6 +5140,10 @@ class ManagementService:
             monitoring_surface["message"] = (
                 "Paper runtime monitoring session missing for one or more paper runtimes."
             )
+            _name_cause(monitoring_surface, "monitoring_session_missing", _affected_members(
+                [r for r in runtime_rows if _trading_pulse_stage(r) == "paper"
+                 and not isinstance(r.get("paper_runtime_monitoring"), dict)],
+                lambda r: "monitoring_session_missing"))
             monitoring_surface.setdefault(
                 "staleness",
                 {"served_from": "unverifiable", "last_known_at": snap},
@@ -5096,6 +5166,10 @@ class ManagementService:
             paper_live_drift_surface["message"] = (
                 "Paper/live baseline comparison missing for one or more cockpit runtimes."
             )
+            _name_cause(paper_live_drift_surface, "drift_report_missing", _affected_members(
+                [r for r in runtime_rows if str(r.get("runtime_id") or "") in set(baseline_required_ids)
+                 and str(r.get("runtime_id") or "") not in baseline_available_ids],
+                lambda r: "drift_report_missing"))
             paper_live_drift_surface.setdefault(
                 "staleness",
                 {"served_from": "unverifiable", "last_known_at": snap},
@@ -5113,6 +5187,10 @@ class ManagementService:
             runtime_rows,
             snapshot_at=snap,
         )
+        if row_health_surface.get("status") == "degraded":
+            members = _affected_members(runtime_rows, _row_health_reasons)
+            _name_cause(row_health_surface, members[0]["reason"] if members else REASON_NOT_REPORTED, members)
+
         trading_surface = _aggregate_group_surface(
             "management_trading_pulse",
             [
@@ -6393,18 +6471,15 @@ class ManagementService:
             kill_switch_state=runtime_health.get("safe_mode_state"),
             snapshot_at=snapshot_at,
         )
+        attention_surface: Dict[str, Any] = {
+            "status": incident_surface_status,
+            "source": "bff_composed",
+            "snapshot_at": snapshot_at,
+        }
+        _name_cause(attention_surface, "source_unavailable")
         return {
             **attention,
-            "meta": {
-                "snapshot_at": snapshot_at,
-                "surfaces": {
-                    "attention": {
-                        "status": incident_surface_status,
-                        "source": "bff_composed",
-                        "snapshot_at": snapshot_at,
-                    }
-                },
-            },
+            "meta": {"snapshot_at": snapshot_at, "surfaces": {"attention": attention_surface}},
         }
 
     # -----------------------------------------------------------------------

@@ -1,0 +1,173 @@
+{
+  "task": "ALPHA-WORKER-CARD-EVALUATION-MEMORY-20261216",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "1d99a3b647 (origin/dev at the merge; first delivery was based on d6f09a3bcf)",
+  "tested_code_head": "17bdf449d5236a274a4abcf2341b6e18cc541899",
+  "note_on_head": "after the tested head only this evidence file changed and origin/dev 1d99a3b647 was merged (no conflict; the merge touches none of the task files: git diff 17bdf449d5..HEAD for the task paths is this file only); no code of the task changed after it",
+  "change": {
+    "limit": "docker-compose.yml: DEV_MEM_LIMIT_ALPHA_REPLICATION_WORKER default 768m -> 1024m; no other service, flag or compose file; ALPHA_REPLICATION_CARD_ADMISSION_ENABLED stays 0",
+    "reserve": "revalidation_worker._memory_refusal_now default increment: tds.EVALUATION_MEMORY_INCREMENT_BYTES (448 MiB) -> tds.SEARCH_COLD_BYTES (640 MiB); no second constant. All four checks of the worker (readiness, evaluation, template step after a card read, refused-read bookkeeping) go through memory_refusal and take this default. 90% rule, reason format market_evaluation_over_memory:<rss>+<increment>:<limit> and process replacement unchanged. EVALUATION_MEMORY_INCREMENT_BYTES and template search code unchanged.",
+    "start_line": "RSS at most 281.6 MiB is admitted at the 1024 MiB limit (before: 243.2 MiB at 768 MiB)",
+    "comments_corrected": [
+      "revalidation_worker.py (container limit, memory_refusal docstring, check_market_memory_or_in_flight, _process_entry docstring)",
+      "replication_controller.py (start_template_evaluation, card_blocked_by_retained_memory)",
+      "card_production_wiring.py (768 MiB worker)",
+      "tests: comments naming 243/448/768 MiB"
+    ],
+    "peak_reduction": {
+      "file": "services/research/alpha_replication/card_production_wiring.py (in the scoped list; the only product file added to the first delivery)",
+      "what": "build_gate_dataset_resolver.resolve calls revalidation_worker.release_free_memory() (the worker's existing gc + malloc_trim) right after market_from_dataset builds the market projection, before the survivorship check and before the protocol starts. No new constant, store, cache or thread; limit, reserve, 90% rule, thresholds, admission untouched.",
+      "why_measured": "stage trace at 1024 MiB, start RSS 280 MiB without a prior read (the admitted maximum): load_settled_market_dataset +224 MiB anon, market_from_dataset +171 MiB; what stays alive is about 12 MiB (pickled records 3.3, market 5.2 MiB). The rest is freed heap of the whole-market scan that the allocator keeps (anon 662 MiB when the protocol starts); the first backtest backend run then adds about 226 MiB on top. With the release the anon at protocol start is 417 MiB (-263 MiB) and the run peaks 100 MiB lower.",
+      "stage_trace_without_release_mib": {
+        "start_with_ballast": 267,
+        "after_load_settled_market_dataset": 491,
+        "after_market_from_dataset": 662,
+        "after_prepare": 608,
+        "after_first_backend_run": 840,
+        "after_run_vectorbt_workflow": 895,
+        "peak_cgroup": 911
+      },
+      "stage_trace_with_release_mib": {
+        "after_market_from_dataset": 679,
+        "after_release": 417,
+        "after_run_vectorbt_workflow": 791,
+        "peak_cgroup": 817
+      },
+      "object_lifetimes": "records (dataset) and candidate_pool_market stay referenced by the worker until the gate has re-run the protocol (the gate re-verifies against the same dataset), so they are not dropped; only freed garbage is returned.",
+      "test": "test_the_scans_freed_heap_is_handed_back_after_the_market_is_built_and_before_the_gate_reads_it (order: market_built, released; data intact)"
+    },
+    "comments_left_as_is": "template_demand_search.py (a comment naming the 448 MiB export) and test_template_pass_governance_wiring.py (a comment) are outside the task artifact contract (the handoff gate refuses them); their earlier comment-only edits were reverted to origin/dev. Residual: that one comment in template_demand_search.py still says 448 MiB for the revalidation worker."
+  },
+  "tests_changed_to_new_contract": {
+    "rule": "768 MiB -> 1024 MiB, 448 MiB -> 640 MiB, 244/243 MiB -> 282/281 MiB, 243.2 -> 281.6 MiB, 805306368 -> 1073741824 in reason strings. No assertion weakened: the same refuse-above/pass-at-the-line pairs, the same reasons, the same counts.",
+    "files": {
+      "services/research/alpha_replication/test_replication_controller.py": "probe limits 768->1024 MiB (30 lines); _OVER_MEMORY reason string; 350 MiB retention reasons now +640:1024; start-line comments; _config now installs an idle memory probe (100 MiB / 1024 MiB): the first PR head failed in CI (Research suite, test_controller_discovers_canonical_id_and_reads_authority_before_success) because the test used the real probe, and a long-lived xdist worker with the backtest stack loaded is above the 281 MiB start line, so the evaluation was deferred (reproduced with RSS 400 MiB: market_evaluation_over_memory:419430400+671088640:1073741824). No assertion changed.",
+      "services/research/alpha_replication/test_revalidation_worker.py": "_default_memory_probe limit 768->1024 MiB",
+      "services/research/tests/test_card_gate_evaluation_ready.py": "probe limits 768->1024 MiB; line pairs memory_refusal(244)/(243) -> (282)/(281) at 7 places; reason strings 448/768 -> 640/1024 at 7 places; docstrings",
+      "services/research/tests/test_card_admission_production_integration.py": "World container_memory_limit_bytes 768 -> 1024 MiB",
+      "services/research/tests/test_gate_market_fundamentals.py": "memory_probe limits 768 -> 1024 MiB (not in the scoped list; it fails at 768 MiB with the 640 MiB reserve, 100+640 > 90% of 768)",
+      "services/research/tests/test_card_admission_unserved_inputs.py": "memory_probe limits 768 -> 1024 MiB (same reason)",
+      "services/research/tests/test_hypothesis_card_gate_candidate.py": "memory_probe limit 768 -> 1024 MiB (same reason)",
+      "scripts/test_compose_memory_limits.py": "floor for alpha-replication-worker 512 -> 1024"
+    },
+    "new_tests": [
+      "test_the_reserve_is_template_searchs_cold_reserve_under_the_1024_mib_limit: passes at 61 MiB (idle) and 281 MiB, refuses at 282 MiB with market_evaluation_over_memory:<282 MiB>+<640 MiB>:<1024 MiB>; asserts SEARCH_COLD_BYTES == 640 MiB",
+      "test_a_complete_template_cycle_is_not_stopped_by_the_larger_reserve: 18 batches then cycle_completed through the wrapped scheduler with 500 MiB retained by the batches, no card read, nothing refused",
+      "existing: test_a_card_deferred_for_retained_memory_is_evaluated_once_the_process_image_is_replaced (next card refused, image replaced, card evaluated), test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement, test_memory_the_template_itself_retains_does_not_stop_its_due_cycle",
+      "test_the_scans_freed_heap_is_handed_back_after_the_market_is_built_and_before_the_gate_reads_it"
+    ]
+  },
+  "budget_records": {
+    "evidence_json": "docs/deployment/evidence/DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json: alpha-replication-worker limit 1024m / 1024, floor exception text, sum_limits_mib 86656 -> 86912",
+    "budget_doc": "docs/deployment/dev-container-memory-budget.md: exception paragraph, table row (1024m, 4.0x), sum of all limits 87808 -> 88064 MiB (86.0 GiB) = 2.74x host RAM (ratio unchanged at two decimals: 88064/32086 = 2.745)",
+    "exception_reason": "still an exception to the 1.5x rule: the check bounds the evaluation below 90% of the limit (921.6 MiB) and the highest measured peak is 919 MiB",
+    "test": "scripts/test_compose_memory_limits.py: 8 passed; floor for this worker is 1024"
+  },
+  "measurement_local_only": {
+    "harness": "~/claude-evidence/inventory/rc3-card-memory-20261215/limit_1024/h2 (mixed.py, observe.py, sum.py) unchanged except template_cycle wait 300 s -> 1200 s; stage tracer trace_mixed.py wraps mixed.py (entry/exit lines of the load, prepare, slice, backend and gate steps with cgroup/anon/file/RSS and a 50 ms peak sampler).",
+    "setup": "docker image rc3-ac1-repro:local (python 3.11, pinned lock), code = git archive of the task head 17bdf449d5, --memory 1024m --memory-swap 1024m, copy of the hosted store (large) and a synthetic 540-day store (small, build_store3.py 0 540 200); real controller tick, backtest protocol and gate; hosted not read or written. Start RSS is a bytearray ballast with no prior read (BALLAST_SKIP_READ=1), the worst case: a prior read leaves reusable heap (one such run peaked at 875 MiB before the change).",
+    "peak_is": "cgroup memory.current high-water of the observer (sampled every 0.25 s) in every row; anon and file are listed beside it, never used in place of it. All runs shown, none selected. Runs 1-3 of the first line and two_large ran concurrently (four containers), as in the first delivery.",
+    "before_the_release_same_harness_head_16613a6056": [
+      {
+        "run": "bal280 first delivery, 4 runs",
+        "peak_cgroup_mib": "1023 (page-cache charge, concurrent), 925, 922, 925",
+        "peak_anon_mib": "913, 909, 908, 909"
+      },
+      {
+        "run": "bal280 stage-trace run, solo",
+        "peak_cgroup_mib": 911,
+        "peak_anon_mib": 895
+      }
+    ],
+    "after_the_release_head_17bdf449d5": [
+      {
+        "run": "bal280 #1",
+        "peak_cgroup_mib": 839,
+        "peak_anon_mib": 800,
+        "peak_file_mib": 27,
+        "oom_killed": false,
+        "result": "card evaluated (gate verdict rejected, 2 protocol runs completed)"
+      },
+      {
+        "run": "bal280 #2",
+        "peak_cgroup_mib": 823,
+        "peak_anon_mib": 787,
+        "peak_file_mib": 23,
+        "oom_killed": false,
+        "result": "card evaluated"
+      },
+      {
+        "run": "bal280 #3",
+        "peak_cgroup_mib": 838,
+        "peak_anon_mib": 801,
+        "peak_file_mib": 26,
+        "oom_killed": false,
+        "result": "card evaluated"
+      },
+      {
+        "run": "bal281 (RSS 281 MiB at the check, solo)",
+        "peak_cgroup_mib": 806,
+        "peak_anon_mib": 791,
+        "peak_file_mib": 3,
+        "oom_killed": false,
+        "result": "card evaluated"
+      },
+      {
+        "run": "bal282 (RSS 282 MiB)",
+        "peak_cgroup_mib": 273,
+        "peak_anon_mib": 270,
+        "peak_file_mib": 0,
+        "oom_killed": false,
+        "result": "refused market_evaluation_over_memory:296017920+671088640:1073741824 on all three ticks, nothing evaluated"
+      },
+      {
+        "run": "two large cards",
+        "peak_cgroup_mib": 614,
+        "peak_anon_mib": 572,
+        "peak_file_mib": 30,
+        "oom_killed": false,
+        "result": "card 1 evaluated; card 2 refused at 700960768+671088640:1073741824; alpha_replication_process_replaced reason=card_memory_deferred_after_market_work; card 2 evaluated"
+      },
+      {
+        "run": "full template cycle (18 batches, RSS 485 MiB after it) then a card",
+        "peak_cgroup_mib": 601,
+        "peak_anon_mib": 563,
+        "peak_file_mib": 26,
+        "oom_killed": false,
+        "result": "18 batches finished; card refused at 304304128+671088640:1073741824; process replaced; card evaluated"
+      }
+    ],
+    "pass_criteria": {
+      "no_oom_kill": "met in every run (oom_kill 0, container OOMKilled false)",
+      "peak_cgroup_at_most_922_mib": "met in every run: highest 839 MiB (83 MiB under the line, 185 MiB under the 1024 MiB limit)",
+      "every_card_evaluated_or_refused_with_the_named_reason_and_evaluated_after_replacement": "met"
+    },
+    "limits_of_the_measurement": "the 282 MiB refusal and the replacement are shown by their own runs; the first delivery's overshoot (925 > 922) is gone; the run-to-run spread of the cgroup high-water is about 16 MiB (823-839) with the same input, so 922 is cleared by 83 MiB, not by luck."
+  },
+  "validation": {
+    "branch_ci_command": "python -m pytest -q -n 4 --dist=loadfile services/research (CI venv recipe of branch-ci.yml research-suite: python 3.12, requirements.txt, quantlib, mlflow, vectorbt, statsmodels 0.15.0, ruptures 1.1.10, pytest-xdist 3.6.1; pip check clean)",
+    "run_as": "bounded foreground batches with -n 10/12 on head 17bdf449d5 (a single -n 10 run of services/research/tests exceeded the 10 minute tool limit and was stopped; it is not counted): services/research/tests in three batches 175 + 358 + 241 = 774 passed, 117 skipped; alpha_replication, alpha_templates, replication, vectorbt = 408 passed; the remaining services/research directories = 544 passed, 1 skipped; total 1726 passed, 118 skipped, 0 failed",
+    "first_pr_head_ci": "PR #8997 head dd0e055ec7: Research suite 1 failed (test_controller_discovers_canonical_id_and_reads_authority_before_success, fixed above), 1725 passed; other jobs green or running at the time",
+    "compose": "pytest scripts/test_compose_memory_limits.py: 8 passed",
+    "focused": "alpha_replication + the five card test files + compose test on 17bdf449d5: 342 passed"
+  },
+  "runtime_budget": "256 MiB more ceiling for one container (alpha-replication-worker 768 -> 1024 MiB; sum of dev limits +256 MiB); no new store, file, table, queue, cache, image or scheduled job",
+  "not_touched": [
+    "card admission flag (stays 0)",
+    "gate thresholds",
+    "deploy path",
+    "staging and production files",
+    "docs/operations/problem-register.md",
+    "hosted"
+  ],
+  "hosted_acceptance_for_coordinator": "read-only after deploy: container limit 1,073,741,824 bytes, deployed check reserves 640 MiB, ALPHA_REPLICATION_CARD_ADMISSION_ENABLED still 0, 600 one-second samples with no restart and no OOM kill; no card evaluation on hosted in this task",
+  "residual_findings": [
+    "Resolved in this head: the first delivery's 925 MiB peak at the admitted maximum (3 MiB over the 922 line) is replaced by 806-839 MiB; the reserve stays 640 MiB as the task fixes it. The measured increase of an evaluation from RSS 281 is now about 570 MiB cgroup (839 - 270), so the 640 MiB reserve has about 70 MiB of margin instead of none.",
+    "Cards using fundamentals, index or flow inputs (general replay path) are not measured, as stated in the source document.",
+    "Not changed, found while tracing: the first VectorbtBackend.run of a card adds about 226 MiB and the protocol runs twice per card (once in the worker, once more in the gate re-verification); the second run does not raise the peak. A change there would touch the vectorbt adapter, outside this task.",
+    "Tests that run a real market evaluation through the controller with the real memory probe depend on the RSS of the pytest worker; this head fixes the one that failed in CI (controller _config). No other such test failed in the full run, but the start line of 281 MiB makes the pattern more sensitive than the old 473 MiB (1 GiB fallback limit).",
+    "The dev checkout's own python environment used for quick local runs lacked vectorbt/pyarrow, so test_controller_discovers_canonical_id_and_reads_authority_before_success and one daily-bars test also fail there on origin/dev; the CI-recipe venv passes them.",
+    "Stale comments outside the artifact contract, left for a follow-up: services/research/template_demand_search.py (448 MiB export for the revalidation worker) and services/research/tests/test_template_pass_governance_wiring.py (World limit 768 MiB; comment only, the test does not depend on it)."
+  ]
+}

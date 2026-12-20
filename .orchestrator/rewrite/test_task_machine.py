@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -183,6 +185,15 @@ class StateTableTests(unittest.TestCase):
             task_machine.transition("blocked", "resume_integration"),
             TaskState.REVIEW_APPROVED,
         )
+
+    def test_approved_assignment_restoration_keeps_lifecycle_state(self) -> None:
+        self.assertEqual(
+            task_machine.transition("review_approved", "restore_approved_assignment"),
+            TaskState.REVIEW_APPROVED,
+        )
+        for status in ("todo", "in_progress", "review", "blocked", "done"):
+            with self.subTest(status=status), self.assertRaises(TransitionError):
+                task_machine.transition(status, "restore_approved_assignment")
 
     def test_illegal_direct_overwrites_fail_closed(self) -> None:
         illegal = [
@@ -426,3 +437,225 @@ class AssignmentAuditSourceContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ApprovedAssignmentRestorationPlanTests(unittest.TestCase):
+    @staticmethod
+    def _hop(old, new, old_gen, ts):
+        return task_machine.build_assignment_activity_event(
+            task_id="T-1",
+            timestamp=ts,
+            assignment=task_machine.AssignmentTransition(old[0], old[1], new[0], new[1], "Human/Ops", "r"),
+            old_generation=old_gen,
+            new_generation=old_gen + 1,
+        )
+
+    def _events(self):
+        return [
+            {"type": "assign", "task_id": "T-1", "agent": "Human/Ops", "ts": "2026-01-01T00:00:00Z",
+             "new_owner": "A", "new_reviewer": "B"},
+            {"type": "review_approved", "task_id": "T-1", "agent": "B", "ts": "2026-01-01T01:00:00Z"},
+            self._hop(("A", "B"), ("C", "D"), 1, "2026-01-01T02:00:00Z"),
+            self._hop(("C", "D"), ("E", "F"), 2, "2026-01-01T03:00:00Z"),
+        ]
+
+    def _plan(self, events, **kw):
+        args = dict(current_owner="E", current_reviewer="F", current_generation=3,
+                    handoffs=[{"task_id": "T-1", "from": "B", "to": "A", "status": "done",
+                               "created_at": "2026-01-01T01:00:00Z"}])
+        args.update(kw)
+        return task_machine.plan_approved_assignment_restoration("T-1", events, **args)
+
+    def test_plan_proves_original_pair_from_the_chain_not_from_current_names(self) -> None:
+        events = self._events()
+        snapshot = repr(events)
+        plan = self._plan(events)
+        self.assertEqual((plan.original_owner, plan.original_reviewer, plan.original_generation), ("A", "B", 1))
+        self.assertEqual(len(plan.hop_event_ids), 2)
+        self.assertEqual(repr(events), snapshot)
+
+    def test_assignment_proof_depends_on_effects_not_log_vocabulary(self) -> None:
+        events = self._events()
+        def recorded(kind, **changes):
+            return {"task_id": "T-1", "agent": "Orchestrator", "type": kind, "changes": changes}
+
+        observations = [
+            recorded("worker_completed"),
+            recorded("future_scheduler_observation"),
+            recorded("supervisor_plan_revised", next=["check", "retry"]),
+        ]
+        self.assertEqual(self._plan(events), self._plan(events[:2] + observations + events[2:]))
+        for event in (recorded("reopen"), recorded("start"), recorded("handoff"),
+                      recorded("note", reviewer=["B", "X"]),
+                      recorded("future_action", delivery_binding=[{}, None]),
+                      recorded("supervisor_plan_revised", status=["review_approved", "review"])):
+            with self.subTest(event=event), self.assertRaisesRegex(TransitionError, "post-approval"):
+                self._plan(events + [event])
+
+    def test_plan_refuses_and_lists_all_gaps(self) -> None:
+        events = self._events()
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(events, handoffs=[])
+        with self.assertRaisesRegex(TransitionError, "does not explain the canonical"):
+            self._plan(events, current_generation=4)
+        with self.assertRaisesRegex(TransitionError, "does not explain the canonical"):
+            self._plan(events, current_owner="Z")
+        with self.assertRaisesRegex(TransitionError, "already equals"):
+            self._plan(events[:2] + [self._hop(("A", "B"), ("C", "D"), 1, "2026-01-01T02:00:00Z"),
+                                     self._hop(("C", "D"), ("A", "B"), 2, "2026-01-01T03:00:00Z")],
+                       current_owner="A", current_reviewer="B")
+        with self.assertRaisesRegex(TransitionError, "no canonical reassignment"):
+            self._plan(events[:2])
+        with self.assertRaisesRegex(TransitionError, "missing: independent review_approved"):
+            self._plan(events[:1] + events[2:])
+        forged = dict(events[3], old_owner="Q")
+        with self.assertRaisesRegex(TransitionError, "non-canonical"):
+            self._plan(events[:3] + [forged])
+        with self.assertRaisesRegex(TransitionError, "post-approval progress"):
+            self._plan(events[:2] + [{"type": "progress", "task_id": "T-1", "agent": "C"}] + events[2:])
+        with self.assertRaisesRegex(TransitionError, "assignment event preceding the approval") as raised:
+            self._plan(events[1:], handoffs=[])
+        self.assertIn("completed original finalize handoff", str(raised.exception))
+
+    def test_plan_rejects_spoofed_or_out_of_order_finalize_handoff(self) -> None:
+        events = self._events()
+        # A completed handoff that predates the approval (e.g. a reopen) is not
+        # the approval's finalize handoff.
+        old = [{"task_id": "T-1", "from": "B", "to": "A", "status": "done",
+                "created_at": "2026-01-01T00:30:00Z"}]
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(events, handoffs=old)
+        # Created after the first hop that superseded it: also refused.
+        late = [{"task_id": "T-1", "from": "B", "to": "A", "status": "done",
+                 "created_at": "2026-01-01T02:30:00Z"}]
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(events, handoffs=late)
+        missing_ts = [{"task_id": "T-1", "from": "B", "to": "A", "status": "done"}]
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(events, handoffs=missing_ts)
+
+    def test_plan_rejects_first_hop_before_the_approval(self) -> None:
+        events = self._events()
+        events[2] = self._hop(("A", "B"), ("C", "D"), 1, "2026-01-01T00:30:00Z")
+        with self.assertRaisesRegex(TransitionError, "first reassignment is not after the approval"):
+            self._plan(events)
+
+
+class ApprovedAssignmentRestorationLeaseObservationTests(unittest.TestCase):
+    """Settled supervisor bookkeeping after an approval is not a second writer."""
+
+    RUN = "codex-20261201T000000Z-aaaaaaaa"
+    GEN = "worker-process-generation-sha256:" + "a" * 64
+
+    _plan = ApprovedAssignmentRestorationPlanTests._plan
+    _hop = staticmethod(ApprovedAssignmentRestorationPlanTests._hop)
+    _events = ApprovedAssignmentRestorationPlanTests._events
+
+    def _started(self, run=None, generation=None, ts="2026-01-01T00:30:00Z"):
+        return {"type": "worker_started", "task_id": "T-1", "agent": "Orchestrator", "ts": ts,
+                "worker_run_id": run or self.RUN, "process_generation": generation or self.GEN}
+
+    def _observed(self, kind="worker_governance_lease_termination_deferred", **overrides):
+        event = {"type": kind, "task_id": "T-1", "agent": "Orchestrator",
+                 "ts": "2026-01-01T01:00:05Z", "worker_run_id": self.RUN,
+                 "process_generation": self.GEN,
+                 "reason_code": "authorized_transition_termination_pending_confirmation"}
+        event.update(overrides)
+        return event
+
+    def _released(self, kind="worker_completed", **overrides):
+        event = {"type": kind, "task_id": "T-1", "agent": "Orchestrator",
+                 "ts": "2026-01-01T01:00:30Z", "worker_run_id": self.RUN}
+        event.update(overrides)
+        return event
+
+    @staticmethod
+    def _revision(changes=None, **overrides):
+        event = {"type": "supervisor_plan_revised", "task_id": "T-1", "agent": "Orchestrator",
+                 "ts": "2026-01-01T04:00:00Z", "message": "m", "base": "b" * 64,
+                 "changes": changes or {"next": ["old", "new"]}}
+        event.update(overrides)
+        if "event_id" not in overrides:
+            payload = json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            event["event_id"] = "ai-status-event-" + hashlib.sha256(payload.encode()).hexdigest()
+        return event
+
+    def _chain(self, *middle, started=True):
+        base = self._events()
+        head = [base[0]] + ([self._started()] if started else []) + [base[1]]
+        return head + list(middle) + base[2:]
+
+    def test_settled_observations_and_narrative_revision_do_not_block_restoration(self) -> None:
+        for observed in ("worker_governance_lease_termination_deferred",
+                         "worker_governance_lease_preserved"):
+            for released in ("worker_completed", "worker_superseded"):
+                with self.subTest(observed=observed, released=released):
+                    events = self._chain(
+                        self._observed(observed), self._released(released), self._revision())
+                    snapshot = repr(events)
+                    plan = self._plan(events)
+                    self.assertEqual((plan.original_owner, plan.original_reviewer), ("A", "B"))
+                    self.assertEqual(repr(events), snapshot)
+
+    def test_unsettled_or_unproven_runtime_events_still_refuse(self) -> None:
+        cases = {
+            "termination still pending, no release": (
+                [self._observed()], "release of the worker lease"),
+            "preserved lease, no release": (
+                [self._observed("worker_governance_lease_preserved")], "release of the worker lease"),
+            "release precedes the observation": (
+                [self._released(ts="2026-01-01T01:00:01Z"), self._observed()],
+                "release of the worker lease"),
+            "other generation observed": (
+                [self._observed(process_generation="worker-process-generation-sha256:" + "b" * 64),
+                 self._released()], "post-approval worker_governance_lease_termination_deferred"),
+            "observation without generation": (
+                [self._observed(process_generation=""), self._released()],
+                "post-approval worker_governance_lease_termination_deferred"),
+            "observation forged by another actor": (
+                [self._observed(agent="Claude2"), self._released()],
+                "post-approval worker_governance_lease_termination_deferred"),
+            "release forged by another actor": (
+                [self._observed(), self._released(agent="Claude2")], "release of the worker lease"),
+            "release of another run": (
+                [self._observed(), self._released(worker_run_id="codex-other")],
+                "release of the worker lease"),
+            "release with another generation": (
+                [self._observed(), self._released("worker_superseded",
+                    process_generation="worker-process-generation-sha256:" + "b" * 64)],
+                "release of the worker lease"),
+            "revision touching status": (
+                [self._revision({"next": ["a", "b"], "status": ["blocked", "in_progress"]})],
+                "post-approval supervisor_plan_revised"),
+            "revision touching artifacts": (
+                [self._revision({"artifacts": [["x"], ["y"]]})],
+                "post-approval supervisor_plan_revised"),
+            "revision with a tampered digest": (
+                [dict(self._revision(), message="edited")], "post-approval supervisor_plan_revised"),
+            "revision by another actor": (
+                [self._revision(agent="Claude2")], "post-approval supervisor_plan_revised"),
+        }
+        for name, (middle, expected) in cases.items():
+            with self.subTest(case=name), self.assertRaisesRegex(TransitionError, expected):
+                self._plan(self._chain(*middle))
+
+    def test_a_dispatch_after_the_approval_remains_a_second_writer(self) -> None:
+        later = self._started("codex-later", ts="2026-01-01T01:30:00Z")
+        later_done = self._released(worker_run_id="codex-later")
+        with self.assertRaisesRegex(TransitionError, "post-approval worker_started"):
+            self._plan(self._chain(later, later_done))
+
+    def test_run_started_after_approval_cannot_borrow_pre_approval_proof(self) -> None:
+        # Observation of a run whose start is missing from the pre-approval history.
+        with self.assertRaisesRegex(TransitionError, "post-approval worker_governance_lease"):
+            self._plan(self._chain(self._observed(), self._released(), started=False))
+
+    def test_substantive_progress_and_other_refusals_are_unchanged(self) -> None:
+        settled = [self._observed(), self._released()]
+        progress = {"type": "progress", "task_id": "T-1", "agent": "C"}
+        with self.assertRaisesRegex(TransitionError, "post-approval progress"):
+            self._plan(self._chain(*settled, progress))
+        with self.assertRaisesRegex(TransitionError, "completed original finalize handoff"):
+            self._plan(self._chain(*settled), handoffs=[])
+        with self.assertRaisesRegex(TransitionError, "does not explain the canonical"):
+            self._plan(self._chain(*settled), current_generation=4)

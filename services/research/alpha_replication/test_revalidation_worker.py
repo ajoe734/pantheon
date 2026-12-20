@@ -44,7 +44,7 @@ def _no_leaked_market_flags():
 
 
 def _default_memory_probe() -> tuple[int, int]:
-    return (100 * 1024 * 1024, 768 * 1024 * 1024)
+    return (100 * 1024 * 1024, 1024 * 1024 * 1024)
 
 
 def _queue_payload(

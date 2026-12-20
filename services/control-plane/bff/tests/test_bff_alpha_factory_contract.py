@@ -953,6 +953,9 @@ def test_discovered_lane_lists_open_demands_and_hypothesis_cards(monkeypatch) ->
     summary = body["data"]["discovery_summary"]
     assert summary["closed_total"]["by_reason"]["l2_irrelevant"] == 8000
     assert summary["collected_by_source_family"] == {"news": 100, "paper": 20}
+    # An owner that predates the section reads as unavailable, never as no needs.
+    assert summary["data_needs"] == {"status": "unavailable", "source": "source_ingestion",
+                                     "reason": "owner_section_unavailable"}
     assert body["meta"]["surfaces"]["alpha_factory_hypothesis_cards"]["status"] == "ok"
 
 
@@ -1574,3 +1577,12 @@ def test_alpha_factory_board_and_probe_keep_cancel_reason_after_stale_worker_wri
     assert stage["status"] == "failed"
     assert stage["reason"] == "last_search_attempted_nothing:run_canceled"
     assert cancel_reason in str(stage["values"]["owner_reason"])
+
+
+def test_owner_data_needs_section_is_shown_as_the_owner_reported_it(monkeypatch) -> None:
+    monkeypatch.setenv("PANTHEON_SOURCE_INGEST_API_URL", "http://source-ingest.local")
+    needs = {"status": "ok", "source": "source_ingestion.hypothesis_compiler", "window_days": 30,
+             "by_market": {"TW": {"datasets": [{"dataset": "tw_tdcc_holders", "cards": 2}], "truncated": False}},
+             "market_unattributed": {"universe_unrecognized": 1}}
+    body = _get(_make_bff_client(monkeypatch, http_get=_owner_router([], summary=_summary(data_needs=needs))))
+    assert body["data"]["discovery_summary"]["data_needs"] == needs

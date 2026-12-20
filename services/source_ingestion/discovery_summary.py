@@ -33,6 +33,12 @@ from services.source_ingestion.distillation_worker import (
     TERMINAL_COUNTS_TABLE,
     _EXTERNAL_TEXT_TYPES,
 )
+from services.source_ingestion.hypothesis_compiler import (
+    COMPILER_STORE_FILENAME,
+    DATA_NEEDS_RETENTION_SECONDS,
+    DATA_NEEDS_TABLE,
+    MARKETS,
+)
 from services.source_ingestion.hypothesis_card import (
     BUDGET_PATH_ENV,
     RELEASE_SWITCH_TABLE,
@@ -46,6 +52,12 @@ from services.source_ingestion.hypothesis_card import (
 SUMMARY_SOURCE = "source_ingestion.distillation_queue"
 LEDGER_SOURCE = "source_ingestion.l2_extraction_ledger"
 LEDGER_FILENAME = "l2_extraction_ledger.sqlite"
+NEEDS_SOURCE = "source_ingestion.hypothesis_compiler"
+SEED_STORE_PATH_ENV = "STRATEGY_SPEC_SEED_STORE_PATH"
+# Datasets listed per market, most cards first.
+MAX_DATA_NEEDS_PER_MARKET = 20
+# A card input the compiler could not parse; not a dataset anyone can provide.
+_NOT_A_DATASET = "unparsable_signal_input"
 RELEASE_SWITCHED_AT_ENV = "PANTHEON_RELEASE_SWITCHED_AT"
 ACCEPTANCE_SWITCHED_AT_ENV = "ACCEPTANCE_RELEASE_SWITCHED_AT"
 
@@ -233,6 +245,12 @@ def resolve_ledger_path(queue_path: Path, env: Optional[Mapping[str, str]] = Non
     """The ledger the distillation worker writes: env path, else next to the queue."""
     raw = (env if env is not None else os.environ).get(BUDGET_PATH_ENV) or ""
     return Path(raw) if raw.strip() else Path(queue_path).with_name(LEDGER_FILENAME)
+
+
+def resolve_compiler_store_path(queue_path: Path, env: Optional[Mapping[str, str]] = None) -> Path:
+    """The compiler store the distillation worker writes: next to its seed store."""
+    raw = (env if env is not None else os.environ).get(SEED_STORE_PATH_ENV) or ""
+    return (Path(raw) if raw.strip() else Path(queue_path)).with_name(COMPILER_STORE_FILENAME)
 
 
 class _BoundedConnection:
@@ -623,11 +641,61 @@ def _read_ledger(
     }
 
 
+def _read_data_needs(path: Path, tenant_id: str, now: float, deadline: float) -> dict[str, Any]:
+    """This tenant's missing-data needs by market: distinct cards seen in the window."""
+    if not tenant_id:
+        return _unavailable(NEEDS_SOURCE, "missing_tenant_scope")
+    if not path.is_file():
+        return _unavailable(NEEDS_SOURCE, "compiler_store_missing")
+    since = now - DATA_NEEDS_RETENTION_SECONDS
+    try:
+        with closing(_open_read_only(path, deadline)) as connection:
+            tables = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if DATA_NEEDS_TABLE not in tables:
+                return _unavailable(NEEDS_SOURCE, "data_needs_not_recorded_yet")
+            by_market: dict[str, Any] = {}
+            for market in MARKETS:
+                rows = connection.execute(
+                    f"SELECT dataset, COUNT(*) AS n FROM {DATA_NEEDS_TABLE}"
+                    " WHERE tenant_id = ? AND market = ? AND seen_at >= ? AND dataset <> ?"
+                    " GROUP BY dataset ORDER BY n DESC, dataset ASC LIMIT ?",
+                    (tenant_id, market, since, _NOT_A_DATASET, MAX_DATA_NEEDS_PER_MARKET + 1),
+                ).fetchall()
+                if rows:
+                    by_market[market] = {
+                        "datasets": [{"dataset": r["dataset"], "cards": int(r["n"])}
+                                     for r in rows[:MAX_DATA_NEEDS_PER_MARKET]],
+                        "truncated": len(rows) > MAX_DATA_NEEDS_PER_MARKET,
+                    }
+            unknown = connection.execute(
+                f"SELECT market_reason, COUNT(DISTINCT card_key) AS n FROM {DATA_NEEDS_TABLE}"
+                " WHERE tenant_id = ? AND market = '' AND seen_at >= ? GROUP BY market_reason",
+                (tenant_id, since),
+            ).fetchall()
+            # Nothing attributed but unattributable history exists: not a valid zero.
+            if (not by_market and not unknown and "needs_data_counts" in tables
+                    and connection.execute("SELECT 1 FROM needs_data_counts LIMIT 1").fetchone()):
+                return _unavailable(NEEDS_SOURCE, "only_unattributed_history")
+    except (sqlite3.Error, _ReadBudgetExceeded) as exc:
+        return _unavailable(NEEDS_SOURCE, _failure_reason(exc, "compiler_store_unreadable"))
+    return {
+        "status": "ok",
+        "source": NEEDS_SOURCE,
+        "definition": ("distinct hypothesis cards of this tenant missing a dataset; history recorded "
+                       "without tenant and market is excluded"),
+        "window_days": DATA_NEEDS_RETENTION_SECONDS // 86400,
+        "limit_per_market": MAX_DATA_NEEDS_PER_MARKET,
+        "by_market": by_market,
+        "market_unattributed": {r["market_reason"]: int(r["n"]) for r in unknown},
+    }
+
+
 def read_discovery_summary(
     *,
     queue_path: Path,
     tenant_id: str,
     ledger_path: Optional[Path] = None,
+    compiler_store_path: Optional[Path] = None,
     now: Optional[float] = None,
     daily_cap: Optional[int] = None,
     release_switched_at: Any = None,
@@ -681,6 +749,10 @@ def read_discovery_summary(
         "closed_text_records": sections["closed"],
         "llm_calls": llm_calls,
         "hypothesis_cards": sections["cards"],
+        "data_needs": _read_data_needs(
+            Path(compiler_store_path) if compiler_store_path is not None else resolve_compiler_store_path(queue_path),
+            tenant, effective_now, deadline,
+        ),
         "bounds": {
             "window_row_cap": WINDOW_ROW_CAP,
             "newest_card_limit": NEWEST_CARD_LIMIT,
@@ -690,7 +762,7 @@ def read_discovery_summary(
             "read_time_budget_ms": int(time_budget_seconds * 1000),
             "max_response_bytes": MAX_RESPONSE_BYTES,
             "elapsed_ms": round((clock() - started) * 1000, 3),
-            "reads": ["distillation_outbox (index ranges)", TERMINAL_COUNTS_TABLE, "l2_extraction_ledger (point reads)"],
+            "reads": ["distillation_outbox (index ranges)", TERMINAL_COUNTS_TABLE, "l2_extraction_ledger (point reads)", DATA_NEEDS_TABLE],
         },
     }
 
@@ -702,5 +774,6 @@ __all__ = [
     "NEWEST_CARD_LIMIT",
     "WINDOW_ROW_CAP",
     "read_discovery_summary",
+    "resolve_compiler_store_path",
     "resolve_ledger_path",
 ]

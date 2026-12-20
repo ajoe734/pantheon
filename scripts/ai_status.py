@@ -732,6 +732,7 @@ TASK_ID_COMMAND_ARG_INDEX: dict[str, int] = {
     "progress": 0,
     "note": 0,
     "reopen": 0,
+    "resume_integration": 0,
     "handoff": 0,
     "blocker": 0,
     "done": 0,
@@ -6496,6 +6497,34 @@ def command_artifact_contract(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
+def new_review_requeue_intent(
+    task_id: str,
+    generation: int,
+    owner: str,
+    reviewer: str,
+    actor: str,
+    message: str,
+    timestamp: str,
+) -> dict[str, Any]:
+    """Build the pending dispatch intent used by command_reopen."""
+
+    return {
+        "schema_version": REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
+        "task_id": task_id,
+        "task_generation": generation,
+        "owner": owner,
+        "reviewer": reviewer,
+        "reopened_at": timestamp,
+        "reopened_by": actor,
+        "reason": message,
+        # Timestamp/task content can repeat within one second after an earlier
+        # reopen completes. A fresh cryptographic nonce prevents an old durable
+        # queue row from becoming indistinguishable from this new intent.
+        "intent_id": "review-requeue-" + os.urandom(32).hex(),
+        "status": "pending",
+    }
+
+
 def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: reopen <task-id> <message>")
@@ -6537,24 +6566,9 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     landed = integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
     if landed is not None and landed["task_generation"] == generation:
         generation += 1
-    requeue_basis = {
-        "schema_version": REVIEW_REQUEUE_INTENT_SCHEMA_VERSION,
-        "task_id": task_id,
-        "task_generation": generation,
-        "owner": owner,
-        "reviewer": reviewer,
-        "reopened_at": timestamp,
-        "reopened_by": actor,
-        "reason": message,
-    }
-    requeue_intent = {
-        **requeue_basis,
-        # Timestamp/task content can repeat within one second after an earlier
-        # reopen completes. A fresh cryptographic nonce prevents an old durable
-        # queue row from becoming indistinguishable from this new intent.
-        "intent_id": "review-requeue-" + os.urandom(32).hex(),
-        "status": "pending",
-    }
+    requeue_intent = new_review_requeue_intent(
+        task_id, generation, owner, reviewer, actor, message, timestamp
+    )
     # The canonical task row and its activity outbox are committed by the same
     # TaskStore transaction in ``main``.  The supervisor materializes this
     # immutable intent into the runtime queue with the intent id as its
@@ -6610,31 +6624,249 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
-def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
-    """Restore a blocked, exactly-reviewed PR to integration eligibility.
+def _plan_approved_assignment_restoration(
+    state: Mapping[str, Any],
+    task: Mapping[str, Any],
+    task_id: str,
+    events: list[dict[str, Any]],
+    approval: Any,
+) -> "task_machine.ApprovedAssignmentRestoration":
+    """Prove the approval's original owner/reviewer from the audit chain."""
 
-    ``reopen`` means the implementation is no longer accepted and therefore
-    intentionally clears its frozen delivery binding. It must not be used for
-    a transient failure in the serialized integrator itself: doing so loses a
-    valid exact-head approval and creates an avoidable second review cycle.
+    if approval.revoked and approval.revocation_type != "blocker":
+        raise SystemExit(
+            f"{task_id} cannot restore approved assignment: approval was revoked by "
+            f"{approval.revocation_type}"
+        )
+    try:
+        return task_machine.plan_approved_assignment_restoration(
+            task_id,
+            events,
+            current_owner=task.get("owner"),
+            current_reviewer=task.get("reviewer"),
+            current_generation=task_assignment_generation(task),
+            handoffs=state.get("handoffs", []),
+        )
+    except task_machine.TransitionError as exc:
+        raise SystemExit(f"{task_id} cannot restore approved assignment: {exc}") from exc
 
-    This recovery command is deliberately narrower. Only local Human/Ops can
-    use it, only from ``blocked``, and only when the stored PR delivery,
-    review, and GitHub bridge evidence still identify the same approved head.
-    The auto-integrator independently re-reads the live PR, checks, and gate
-    before it can merge anything.
+
+def _verify_approved_assignment_restoration_evidence(
+    task: Mapping[str, Any],
+    task_id: str,
+    events: list[dict[str, Any]],
+    restoration: "task_machine.ApprovedAssignmentRestoration",
+    config: dict[str, Any],
+) -> None:
+    """Bind the restoration to the same repository, PR contract and approval.
+
+    Reuses the handoff-time contract validators and the bridge's own result
+    validator against the *proved* original reviewer. A missing or empty bridge
+    actor never passes: when GitHub proof is required (or any proof is
+    recorded) it must match the approval audit event byte for byte.
     """
 
+    def refuse(reason: str) -> None:
+        raise SystemExit(f"{task_id} cannot restore approved assignment: {reason}")
+
+    try:
+        repository_id = validate_task_repository_scope(config, dict(task))
+    except (ValueError, RuntimeError) as exc:
+        refuse(f"repository scope is invalid: {exc}")
+    slug = repository_slug(config, repository_id)
+    if not slug:
+        refuse("the task repository has no configured GitHub slug")
+    delivery = require_current_pr_delivery_binding(task, action="restore approved assignment")
+    head_branch = str(delivery.get("head_branch") or "").strip()
+    if not re.fullmatch(rf"task/{re.escape(task_id)}(-v[0-9]+)?", head_branch):
+        refuse(f"delivery head branch {head_branch!r} is not this task's branch")
+    manifest = delivery["evidence_manifest"]
+    try:
+        validate_review_manifest_contract_path(
+            task, config, repository_id=repository_id, review_file=str(manifest.get("path") or "")
+        )
+    except SystemExit as exc:
+        refuse(f"frozen evidence manifest is outside the task artifact contract ({exc})")
+
+    approval_events = [e for e in events if str(e.get("type") or "") == "review_approved"]
+    audit_bridge = approval_events[-1].get(GITHUB_REVIEW_BRIDGE_KEY) if approval_events else None
+    task_bridge = task.get(GITHUB_REVIEW_BRIDGE_KEY)
+    required = github_review_bridge_required(config)
+    if required or task_bridge not in (None, {}) or audit_bridge not in (None, {}):
+        if not isinstance(task_bridge, Mapping) or not isinstance(audit_bridge, Mapping):
+            refuse("GitHub review evidence is missing from the task row or the approval audit")
+        if dict(task_bridge) != dict(audit_bridge):
+            refuse("GitHub review evidence differs from the approval audit event")
+        bridge_module = _github_review_bridge_module()
+        try:
+            bridge_module.validate_result_evidence(
+                task_bridge,
+                repository=slug,
+                actor=restoration.original_reviewer,
+                decision="approve",
+                binding=task[APPROVAL_BINDING_KEY],
+            )
+        except bridge_module.GitHubReviewBridgeError as exc:
+            refuse(f"GitHub review evidence does not prove the approving reviewer: {exc}")
+
+
+def _validate_approved_assignment_restoration_scope(
+    state: Mapping[str, Any], task: Mapping[str, Any], task_id: str
+) -> None:
+    """Refuse when another writer, a consumed candidate or a hold is present."""
+
+    def refuse(reason: str) -> None:
+        raise SystemExit(f"{task_id} cannot restore approved assignment: {reason}")
+
+    if task.get(REVIEW_DECISION_INTENT_KEY) not in (None, {}, []):
+        refuse("a review decision intent is pending")
+    if has_terminal_fact(state, task_id) or load_archived_snapshot(task_id) is not None:
+        refuse("the task is terminal or archived")
+    if task.get(REVIEW_REQUEUE_INTENT_KEY) not in (None, {}, []):
+        refuse("a review requeue intent is pending")
+    if task_has_active_worker_recovery(task):
+        refuse("supervisor worker recovery is active")
+    if task.get(integration_receipt.RECEIPT_KEY) not in (None, {}, []):
+        refuse("the approved candidate already has an integration receipt")
+    if task.get("waiting_for") not in (None, "", "Human/Ops") and str(
+        task.get("status") or ""
+    ) != "blocked":
+        refuse(f"an undecided hold waits for {task.get('waiting_for')}")
+    for field, current in (
+        ("status", task.get("status")),
+        ("generation", task_assignment_generation(task)),
+        ("owner", task.get("owner")),
+        ("reviewer", task.get("reviewer")),
+    ):
+        expected = os.environ.get(f"TASK_ASSIGN_EXPECTED_{field.upper()}", "").strip()
+        if expected and expected != str(current):
+            refuse(f"assignment {field} compare-and-swap mismatch")
+    for handoff in state.get("handoffs", []):
+        if (
+            handoff.get("task_id") == task_id
+            and handoff.get("status") != "done"
+            and canonical_agent_name(handoff.get("to")).casefold()
+            != canonical_agent_name(task.get("owner")).casefold()
+        ):
+            refuse(f"unexpected pending handoff to {handoff.get('to')!r}")
+    validate_reassignment_runtime_admission(task_id)
+
+
+def _apply_approved_assignment_restoration(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    restoration: "task_machine.ApprovedAssignmentRestoration",
+    *,
+    message: str,
+    timestamp: str,
+) -> None:
+    """Commit the restored pair through the canonical reassignment shapes."""
+
+    task_id = str(task.get("id") or "")
+    try:
+        assignment = task_machine.assignment_transition(
+            task.get("owner"),
+            task.get("reviewer"),
+            restoration.original_owner,
+            restoration.original_reviewer,
+            actor=current_actor(),
+            reason=message,
+            expected_owner=restoration.current_owner,
+            expected_reviewer=restoration.current_reviewer,
+        )
+        old_generation = task_assignment_generation(task)
+        event = task_machine.build_assignment_activity_event(
+            task_id=task_id,
+            timestamp=timestamp,
+            assignment=assignment,
+            old_generation=old_generation,
+            new_generation=old_generation + 1,
+        )
+        if str(task.get("status") or "").strip().lower() == "blocked":
+            apply_task_lifecycle_transition(task, "resume_integration")
+        else:
+            apply_task_lifecycle_transition(task, "restore_approved_assignment")
+    except task_machine.TransitionError as exc:
+        raise SystemExit(f"{task_id} cannot restore approved assignment: {exc}") from exc
+    task["owner"] = assignment.new_owner
+    task["reviewer"] = assignment.new_reviewer
+    task["generation"] = old_generation + 1
+    task["last_update"] = timestamp
+    task["next"] = message
+    task.pop("waiting_for", None)
+    mark_blockers_resolved(state, task_id)
+    # History is never rewritten: completed handoffs stay as they are. Only
+    # the superseded pending handoff is closed and one successor is appended.
+    mark_handoffs_done(state, task_id)
+    ensure_review_finalize_handoff(
+        state,
+        task,
+        from_agent=canonical_agent_name(task.get("reviewer")),
+        timestamp=timestamp,
+        message=message,
+    )
+    event["reason"] = message
+    event["approved_assignment_restoration"] = restoration.evidence()
+    event.update(local_human_ops_audit_fields())
+    append_log(event)
+
+
+def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
+    """Return an existing approval to the integrator. Never grant a new approval."""
     if len(args) < 2:
         raise SystemExit("Usage: resume_integration <task-id> <message>")
     task_id, message = args[0], args[1]
-    if current_actor() != "Human/Ops":
-        raise SystemExit("Only local Human/Ops may resume a blocked reviewed integration")
+    actor = current_actor()
+    if actor not in {"Orchestrator", "Human/Ops"} or os.environ.get("ORCH_RUN_ID"):
+        raise SystemExit("Only the local task manager may resume integration")
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
 
-    validate_task_lifecycle_transition(task, "resume_integration")
+    # Automatic recovery cannot release a hold or reverse a human decision.
+    if actor == "Orchestrator":
+        if task.get("status") != "review_approved" or any(task.get(k) for k in (
+            "paused", "manual_hold", "operator_hold", "operator_pause", "waiting_for",
+            "operator_authorization_required", "dispatch_hold_reason", "operator_acceptance",
+            "pending_review_decision", "external_gate", "non_dispatchable",
+        )) or any(b.get("task_id") == task_id and b.get("status") == "open"
+                  for b in state.get("blockers", [])):
+            raise SystemExit("Cannot release a hold or change a review decision")
+
+    # Audit and gate interpretation are shared with the merge gate.
+    git_scripts = str(ROOT / "scripts" / "git")
+    if git_scripts not in sys.path:
+        sys.path.insert(0, git_scripts)
+    import task_review_merge_gate as review_gate
+
+    audit_events: list[dict[str, Any]] | None = None
+    audit_approval = None
+    restoration = None
+    if task.get("status") in {"review_approved", "blocked"}:
+        try:
+            audit_events = [
+                event
+                for event in _activity_events_across_sources(
+                    LOG_FILE, source="approved assignment restoration evidence"
+                )
+                if str(event.get("task_id") or "").strip() == task_id
+            ]
+        except (FileNotFoundError, RuntimeError):
+            audit_events = None
+        if audit_events is not None:
+            audit_approval = review_gate.load_approval_record(task_id, events=audit_events)
+            if (
+                audit_approval.present
+                and not audit_approval.scan_error
+                and not audit_approval.is_operator_acceptance
+                and audit_approval.reviewer.casefold()
+                != canonical_agent_name(task.get("reviewer")).casefold()
+            ):
+                restoration = _plan_approved_assignment_restoration(
+                    state, task, task_id, audit_events, audit_approval
+                )
+    if restoration is None:
+        validate_task_lifecycle_transition(task, "resume_integration")
     delivery = task.get(DELIVERY_BINDING_KEY)
     approval = task.get(APPROVAL_BINDING_KEY)
     if not isinstance(delivery, Mapping) or str(delivery.get("kind") or "") != "pull_request":
@@ -6655,35 +6887,56 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
             f"{task_id} cannot resume integration without matching exact-head acceptance evidence"
         )
 
-    # Reuse the merge gate's audit interpretation. Restoring a status must
-    # not contradict an outstanding explicit rejection hidden by a later
-    # environment blocker. No synthetic approval or audit rewrite is made.
-    git_scripts = str(ROOT / "scripts" / "git")
-    if git_scripts not in sys.path:
-        sys.path.insert(0, git_scripts)
-    import task_review_merge_gate as review_gate
-    audit_approval = review_gate.load_approval_record(task_id, status_root=STATUS_ROOT)
-    resume_error = review_gate.integration_resume_error(task, audit_approval)
+    # Restoring a status must not contradict an outstanding explicit rejection
+    # hidden by a later environment blocker. No synthetic approval or audit
+    # rewrite is made.
+    if audit_approval is None:
+        audit_approval = review_gate.load_approval_record(task_id, status_root=STATUS_ROOT)
+    verified_task = task
+    if restoration is not None:
+        # Re-verify the exact binding and acceptance authority against the
+        # *proved* original reviewer, never the current name.
+        verified_task = {
+            **task,
+            "owner": restoration.original_owner,
+            "reviewer": restoration.original_reviewer,
+        }
+    resume_error = review_gate.integration_resume_error(verified_task, audit_approval)
     if resume_error:
         raise SystemExit(f"{task_id} cannot resume integration: {resume_error}")
+    if restoration is not None:
+        _verify_approved_assignment_restoration_evidence(
+            task, task_id, audit_events or [], restoration, load_config()
+        )
+        _validate_approved_assignment_restoration_scope(state, task, task_id)
 
     timestamp = iso_now()
-    apply_task_lifecycle_transition(task, "resume_integration")
-    task["last_update"] = timestamp
-    task["next"] = message
-    task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    ensure_review_finalize_handoff(
-        state,
-        task,
-        from_agent=canonical_agent_name(task.get("reviewer")),
-        timestamp=timestamp,
-        message=message,
-    )
+    was_blocked = str(task.get("status") or "").strip().lower() == "blocked"
+    if restoration is not None:
+        _apply_approved_assignment_restoration(
+            state, task, restoration, message=message, timestamp=timestamp
+        )
+        if not was_blocked:
+            # Nothing was blocked, so there is no blocker revocation to clear;
+            # the canonical task_reassigned event alone records the restore.
+            return
+    else:
+        apply_task_lifecycle_transition(task, "resume_integration")
+        task["last_update"] = timestamp
+        task["next"] = message
+        task.pop("waiting_for", None)
+        mark_blockers_resolved(state, task_id)
+        ensure_review_finalize_handoff(
+            state,
+            task,
+            from_agent=canonical_agent_name(task.get("reviewer")),
+            timestamp=timestamp,
+            message=message,
+        )
     append_log(
         {
             "ts": timestamp,
-            "agent": "Human/Ops",
+            "agent": actor,
             "type": "integration_resumed",
             "task_id": task_id,
             "message": message,

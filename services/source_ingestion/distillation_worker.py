@@ -4526,6 +4526,8 @@ class DistillationWorker:
                             outcome.card,
                             source_id=source.source_id,
                             digest=version_key or "",
+                            tenant_id=str(source.metadata.get("tenant_id") or ""),
+                            source_metadata=source.metadata,
                         )
                     finally:
                         self._tick_extraction_seconds += max(0.0, self._tick_clock() - compile_started)

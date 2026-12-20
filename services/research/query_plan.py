@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from services.research.research_demand import _parse as _parse_demand_time, is_demand_open
+
 COLLECTOR_DIR = Path(__file__).resolve().parents[2] / "deploy" / "collector"
 QUERY_VOCABULARY_PATH = COLLECTOR_DIR / "query_vocabulary.json"
 FETCH_POLICY_PATH = COLLECTOR_DIR / "fetch-policy.json"
@@ -59,9 +61,10 @@ def _matches(alias: str, text: str) -> bool:
     return alias.casefold() in text
 
 
-def build_proposal(tenant_id: str, demands: list[Mapping[str, Any]], *, now: datetime) -> dict[str, Any] | None:
-    open_demands = sorted((d for d in demands if d.get("tenant_id") == tenant_id and d.get("status") == "open"
-                           and datetime.fromisoformat(d["expires_at"].replace("Z", "+00:00")) > now),
+def build_proposal(
+    tenant_id: str, demands: list[Mapping[str, Any]], *, now: datetime, week: str | None = None
+) -> dict[str, Any] | None:
+    open_demands = sorted((d for d in demands if d.get("tenant_id") == tenant_id and is_demand_open(d, now=now)),
                           key=lambda d: d["demand_id"])
     if not open_demands:
         return None
@@ -88,9 +91,9 @@ def build_proposal(tenant_id: str, demands: list[Mapping[str, Any]], *, now: dat
     candidate_text = json.dumps(candidate, ensure_ascii=False, indent=2) + "\n" if changes else policy_bytes.decode()
     diff = "".join(difflib.unified_diff(policy_bytes.decode().splitlines(keepends=True), candidate_text.splitlines(keepends=True),
                                       fromfile="a/deploy/collector/fetch-policy.json", tofile="b/deploy/collector/fetch-policy.json"))
-    year, week, _ = now.isocalendar()
+    year, week_num, _ = now.isocalendar()
     return {
-        "schema_version": "collector_query_plan.v1", "week": f"{year}-W{week:02d}",
+        "schema_version": "collector_query_plan.v1", "week": week or f"{year}-W{week_num:02d}",
         "tenant_id": tenant_id, "demand_ids": [d["demand_id"] for d in open_demands],
         "matched_terms": matches, "changes": changes, "json_patch": patch, "fetch_policy_diff": diff,
         "policy_sha256": hashlib.sha256(policy_bytes).hexdigest(),
@@ -100,11 +103,87 @@ def build_proposal(tenant_id: str, demands: list[Mapping[str, Any]], *, now: dat
     }
 
 
+def _proposal_digest(proposal: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()
+
+
 def _history_entry(old: Mapping[str, Any]) -> dict[str, Any]:
     plan = old["query_plan"]
     return {"revision": plan["revision"], "status": plan["status"], "demand_ids": plan["demand_ids"],
             "changes": plan["changes"], "fetch_policy_diff": plan["fetch_policy_diff"],
             "content_sha256": plan["content_sha256"], "updated_at": old["updated_at"]}
+
+
+def withdraw_task_projection(old: Mapping[str, Any], *, updated_at: str) -> dict[str, Any]:
+    """Return a withdrawn ``no_change`` task revision without mutating ``old`` or touching disk."""
+    plan = dict(old["query_plan"], demand_ids=[], matched_terms={}, changes={}, json_patch=[], fetch_policy_diff="",
+                status="no_change", revision=old["query_plan"]["revision"] + 1,
+                withdrawn_reason="no open persona demand remains (satisfied or expired)")
+    plan.pop("content_sha256", None)
+    plan["content_sha256"] = _proposal_digest(plan)
+    return dict(old, status="no_change", updated_at=updated_at, source_refs=[], query_plan=plan,
+                history=[*old.get("history", []), _history_entry(old)])
+
+
+def _next_task_revision(old: Mapping[str, Any], proposal: Mapping[str, Any], *, updated_at: str) -> dict[str, Any]:
+    digest = _proposal_digest(proposal)
+    if old["query_plan"].get("content_sha256") == digest:
+        return dict(old)
+    next_plan = dict(proposal, content_sha256=digest, revision=old["query_plan"]["revision"] + 1)
+    return dict(
+        old,
+        status=next_plan["status"],
+        updated_at=updated_at,
+        source_refs=[{"type": "research_demand", "id": did} for did in next_plan["demand_ids"]],
+        query_plan=next_plan,
+        history=[*old.get("history", []), _history_entry(old)],
+    )
+
+
+def _projection_updated_at(
+    old: Mapping[str, Any],
+    tenant_demands: list[Mapping[str, Any]],
+    recorded_ids: list[str],
+    *,
+    now: datetime,
+) -> str:
+    by_id = {d.get("demand_id"): d for d in tenant_demands if d.get("demand_id")}
+    close_times: list[datetime] = []
+    for did in recorded_ids:
+        row = by_id.get(did)
+        if not row or is_demand_open(row, now=now):
+            continue
+        ts_raw = row.get("satisfied_at") if row.get("status") == "satisfied" else row.get("expires_at")
+        if isinstance(ts_raw, str) and ts_raw:
+            close_times.append(_parse_demand_time(ts_raw))
+    if not close_times:
+        return now.isoformat()
+    effective = max(close_times)
+    old_updated_raw = old.get("updated_at")
+    if isinstance(old_updated_raw, str) and old_updated_raw:
+        effective = max(effective, _parse_demand_time(old_updated_raw))
+    return effective.isoformat()
+
+
+def project_query_plan_task(old: Mapping[str, Any], demands: list[Mapping[str, Any]], *, now: datetime) -> dict[str, Any]:
+    """Pure read-time projection of demand expiry/closure against a stored query-plan task."""
+    plan = old["query_plan"]
+    recorded_ids = list(plan.get("demand_ids") or [])
+    if not recorded_ids:
+        return dict(old)
+    tenant_id = old["tenant_id"]
+    tenant_demands = [d for d in demands if d.get("tenant_id") == tenant_id]
+    open_by_id = {d["demand_id"]: d for d in tenant_demands if is_demand_open(d, now=now)}
+    remaining = [open_by_id[did] for did in recorded_ids if did in open_by_id]
+    if len(remaining) == len(recorded_ids):
+        return dict(old)
+    updated_at = _projection_updated_at(old, tenant_demands, recorded_ids, now=now)
+    if not remaining:
+        return withdraw_task_projection(old, updated_at=updated_at)
+    proposal = build_proposal(tenant_id, remaining, now=now, week=plan.get("week"))
+    if proposal is None:
+        return withdraw_task_projection(old, updated_at=updated_at)
+    return _next_task_revision(old, proposal, updated_at=updated_at)
 
 
 class QueryPlanStore:
@@ -127,28 +206,39 @@ class QueryPlanStore:
         proposal = build_proposal(tenant_id, demands, now=now)
         if proposal is None:
             return self._withdraw(tenant_id, now)
-        digest = hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()
+        digest = _proposal_digest(proposal)
         task_id = "collector-query-plan-" + hashlib.sha256(tenant_id.encode()).hexdigest()[:20] + "-" + proposal["week"]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             records = self._load()
+            changed = False
+            for tid, other in list(records.items()):
+                if tid == task_id or other.get("tenant_id") != tenant_id:
+                    continue
+                projected = project_query_plan_task(other, demands, now=now)
+                if projected["query_plan"]["revision"] != other["query_plan"]["revision"]:
+                    records[tid] = dict(projected, updated_at=now.isoformat())
+                    changed = True
             old = records.get(task_id)
             if old and old["query_plan"]["content_sha256"] == digest:
+                if changed:
+                    self._write(records)
                 return old
             timestamp = now.isoformat()
-            proposal.update(content_sha256=digest, revision=(old["query_plan"]["revision"] + 1 if old else 1))
-            task = {
-                "id": task_id, "task_id": task_id, "tenant_id": tenant_id, "task_type": "collector_query_plan",
-                "title": f"Collector query proposal {proposal['week']}",
-                "objective": "Review the exact collector API fetch-policy diff from open persona demands.",
-                "status": proposal["status"], "created_by": "persona-demand-cycle",
-                "created_at": old["created_at"] if old else timestamp, "updated_at": timestamp,
-                "source_refs": [{"type": "research_demand", "id": did} for did in proposal["demand_ids"]],
-                "query_plan": proposal,
-            }
             if old:
-                task["history"] = [*old.get("history", []), _history_entry(old)]
+                task = _next_task_revision(old, proposal, updated_at=timestamp)
+            else:
+                proposal_with_meta = dict(proposal, content_sha256=digest, revision=1)
+                task = {
+                    "id": task_id, "task_id": task_id, "tenant_id": tenant_id, "task_type": "collector_query_plan",
+                    "title": f"Collector query proposal {proposal['week']}",
+                    "objective": "Review the exact collector API fetch-policy diff from open persona demands.",
+                    "status": proposal_with_meta["status"], "created_by": "persona-demand-cycle",
+                    "created_at": timestamp, "updated_at": timestamp,
+                    "source_refs": [{"type": "research_demand", "id": did} for did in proposal_with_meta["demand_ids"]],
+                    "query_plan": proposal_with_meta,
+                }
             records[task_id] = task
             self._write(records)
             return task
@@ -177,23 +267,22 @@ class QueryPlanStore:
             fcntl.flock(lock, fcntl.LOCK_EX)
             records = self._load()
             latest, changed = None, False
+            timestamp = now.isoformat()
             for task_id, old in records.items():
                 if old["tenant_id"] != tenant_id:
                     continue
                 latest = old
                 if not old["query_plan"]["demand_ids"]:
                     continue
-                plan = dict(old["query_plan"], demand_ids=[], matched_terms={}, changes={}, json_patch=[], fetch_policy_diff="",
-                            status="no_change", revision=old["query_plan"]["revision"] + 1,
-                            withdrawn_reason="no open persona demand remains (satisfied or expired)")
-                plan.pop("content_sha256", None)
-                plan["content_sha256"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-                latest = records[task_id] = dict(old, status="no_change", updated_at=now.isoformat(), source_refs=[], query_plan=plan,
-                                                 history=[*old.get("history", []), _history_entry(old)])
+                latest = records[task_id] = withdraw_task_projection(old, updated_at=timestamp)
                 changed = True
             if changed:
                 self._write(records)
             return latest
+
+    def project_task(self, task: Mapping[str, Any], demands: list[Mapping[str, Any]]) -> dict[str, Any]:
+        """Project demand expiry onto ``task`` purely in memory."""
+        return project_query_plan_task(task, demands, now=self._now())
 
     def tenants(self) -> list[str]:
         return sorted({t["tenant_id"] for t in self._load().values()})

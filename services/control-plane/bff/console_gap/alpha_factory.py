@@ -923,6 +923,10 @@ def create_alpha_factory_router(
                 "closed_last_24h": closed.get("last_24h") if closed else None,
                 "closed_total": closed.get("total") if closed else None,
                 "llm_calls": llm or None,
+                # Owner section verbatim: it carries its own status and reason.
+                "data_needs": (summary.get("data_needs") if summary else None)
+                or {"status": "unavailable", "source": _SUMMARY_SOURCE,
+                    "reason": summary_surface.get("reason") or "owner_section_unavailable"},
                 "bounds": summary.get("bounds") if summary else None,
             },
         )

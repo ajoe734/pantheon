@@ -1,0 +1,66 @@
+{
+  "task_id": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110-DEV-2",
+  "development_for": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "evidence_kind": "local_synthetic_regression",
+  "hosted_evidence": false,
+  "base_commit": "fdbf31585b30bd4de9925adf23948daaab0606fd",
+  "tested_source_commit": "81124410a9cdcbbefcacc270bd155d6e81299410",
+  "tested_git_blobs": {
+    "acceptance/discovery_source_citations.py": "1d0f94b4b0e8e00179e548e3c87f590b3dc10c58",
+    "acceptance/test_discovery_source_citations.py": "2625b2eb83a2e5422640328429e47dc8911296d2"
+  },
+  "reproduction_before": [
+    "Set the only hypothesis_card in acceptance.test_discovery_pipeline_day.good_board() to source_family news. stage_hypothesis_cards(board, NOW) passed with verified_last_24h=1. The daily stage has no W2 origin coverage requirement.",
+    "Two synthetic papers with the same source_id and a common first 12 characters had distinct source_version_digest values. Calling verify_cited_spans on that prefix against the other version returned zero repairs. A quote alone cannot establish the version.",
+    "With the new tests against 6d0bd88e8d, pytest -q acceptance/test_discovery_source_citations.py -k only_attributable --tb=line exited 1. Six inconsistent records received valid queue digests and passed the old probe. The cases were blank_source, invalid_post, future_post, wrong_bounds, changed_body and wrong_ref.",
+    "With test_weekly_post_event_window against 38b240a5c6, pytest -q acceptance/test_discovery_source_citations.py -k weekly_post_event_window --tb=line exited 1. Three invalid records passed despite events in the preceding week, at the next Monday midnight, or after the post was already available. Both valid boundary cases passed."
+  ],
+  "contract": {
+    "producer": "PR #8437 (7cf7e207fb22139c6da2741a476418b9af7e3e7d), collector_bundle.community_theme_rows_to_records. Check the weekly digest body against content_hash and content_ref, collector/platform/week identity and week boundaries. As in community_theme_ledger_entries, each post needs source and post IDs, an event in the stated Taipei week and an availability time at or after the event. Late arrivals are valid through digest availability, which must be at or after week close.",
+    "scope": "Read retained ExtractionLedger.cards, including cards skipped downstream by the compiler. Require one distillation_outbox match per (source_id, digest). Unbound rows fail because tenant and enqueue time cannot be attributed. Exclude other tenants and rows enqueued before --since. Read distillation_source_versions.payload_json only by that same key.",
+    "verification": "Check the normalized event, SourceRecord identity, tenant, family and source_version_digest_matches. Use extraction_origin, stored_text and hypothesis_card_contract_schema. Call verify_cited_spans separately on copies of all persisted top-level, screen, entry and prediction spans. A rejected span fails the sample even when other cards verify.",
+    "counts": "cards counts contract-valid target cards after source binding. verified_cards requires every citation. citations equals original_offsets plus reanchored plus rejected. Offsets refer to persisted spans. Original model positions prior to ingestion repair are unavailable."
+  },
+  "offline": {
+    "environment": "python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)/venv\" --print-python supplied the interpreter for the commands below.",
+    "validation": [
+      {
+        "command": "timeout 45 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py",
+        "passed": 59,
+        "exit": 0
+      },
+      {
+        "command": "timeout 150 python3 -m pytest -q -ra acceptance/test_discovery_source_citations.py acceptance/test_discovery_pipeline_day.py services/source_ingestion/tests/test_hypothesis_extraction.py -k 'discovery or collector_weekly_community_theme or citation' --maxfail=2",
+        "passed": 194,
+        "deselected": 170,
+        "warnings": 2,
+        "exit": 0
+      }
+    ],
+    "cli_regression": {
+      "test": "test_cli_native_versions_including_skipped_card_and_all_offsets",
+      "paper": {"verified_cards": 2, "citations": 2, "original_offsets": 2, "reanchored": 0},
+      "community_theme": {"verified_cards": 1, "citations": 5, "original_offsets": 4, "reanchored": 1},
+      "snapshot_bytes_unchanged": true
+    },
+    "retention_regression": "test_pruned_history_fails_unless_outside_requested_window uses DistillationJobQueue.prune with its default retention. One older payload is pruned. The full scan fails with missing_version even with both origins verified. The inclusive seven-day window retains the boundary card and passes.",
+    "extra_smoke": "Offline run on 81124410a9 used #8437 test_hypothesis_extraction._collector_theme_and_raw_records with two posts, one synthetic paper and synthetic cards quoting each final 20 characters. CLI exit 0, one verified card and one original-offset citation per origin."
+  },
+  "hosted": {
+    "status": "not_run",
+    "owner_task": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+    "reentry": "The original task owns release and snapshot provenance and the real W2 paper/post citation criterion. Retain its existing acceptance/probes/discovery-pipeline results for cap and history depth separately.",
+    "inputs": "Use a matched pair of frozen standalone SQLite backups of the L2 extraction ledger and distillation job queue, with WAL checkpointed and no journal sidecars. Set TENANT_ID to the requested tenant and SINCE_EPOCH to the inclusive outbox enqueue cutoff in Unix seconds.",
+    "retention": "The queue can replace terminal payloads with a marker after seven days from processed_at by default. Ledger cards and outbox keys remain. For a recent sample, use an enqueue cutoff within the configured retention window before the snapshot. A cutoff of 0 scans all history and any pruned target in scope fails with missing_version. If the required interval extends further back, use matching snapshots that still contain the originals or report the gap. Do not shorten the required interval to obtain a pass.",
+    "command": "python3 -m acceptance.discovery_source_citations --ledger \"$LEDGER_SNAPSHOT\" --queue \"$QUEUE_SNAPSHOT\" --tenant-id \"$TENANT_ID\" --since \"$SINCE_EPOCH\"",
+    "interpretation": "Exit 0 requires both origins and no verification errors. Preserve aggregate JSON with the actual release identity, tenant, cutoff and snapshot references in the original task. This check alone cannot establish hosted acceptance."
+  },
+  "runtime_budget": "Manual read-only invocation. One sequential ledger scan with indexed queue lookups. One aggregate JSON report on stdout. No recurring jobs, persistent writes, new storage or daily growth.",
+  "residual_findings": [
+    "Head 38b240a5c6, https://github.com/ajoe734/pantheon/actions/runs/49904110678. Smoke acceptance (153799731438) failed pulling postgres:16 with unauthorized. Service suites (postgres) (153799731536) hit Docker Hub toomanyrequests on postgres:16-alpine. Both failed at container initialization. Service suites (misc) (153799731624) had five setup errors from a Docker exit 125 in the retirement release history fixture, cause unconfirmed. The post time fix is independent of these CI failures.",
+    "Head 6d0bd88e8d, https://github.com/ajoe734/pantheon/actions/runs/49900762691. Docker Hub rejected PostgreSQL pulls with toomanyrequests in Smoke acceptance (153787190042) and Service suites (postgres) (153787189729) before tests. Service suites (misc) (153787189509) failed in the retirement release history fixture starting postgres:16-alpine with exit 125, cause unconfirmed. Weekly validation changes do not address runner infrastructure.",
+    "Previous head f7c792f91f, https://github.com/ajoe734/pantheon/actions/runs/49897086600. Docker Hub returned toomanyrequests for PostgreSQL in Smoke acceptance and Service suites (postgres), and Redis in Test sweep shard 1. Service suites (misc) failed during signal_pg_dsn setup with docker run postgres:16-alpine exit 125, stderr unavailable. Check the new run independently. No CI or service changes in this task."
+  ]
+}

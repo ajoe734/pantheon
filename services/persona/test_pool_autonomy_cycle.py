@@ -1636,3 +1636,126 @@ def test_policy_receipt_never_attributes_an_older_confirmation_to_the_new_escala
     assert result["envelope_artifact_id"] == "env-5" and result["decision_mode"] == "paper_auto_policy"
     assert world.published == [{"pool_version": 2, "stage": "paper", "defer_confirmation": True},
                                {"pool_version": 5, "stage": "paper", "defer_confirmation": False}]
+
+
+# --- DISCOVERY-W3: tenant and market attributed data needs -------------------
+
+
+def _need_ports(summary=None, **kw):
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+
+    def loader(persona):
+        if isinstance(summary, Exception):
+            raise summary
+        return summary
+
+    ports = HttpPoolCyclePorts(data_needs_loader=loader, **kw)
+    ports._entries = {("t1", "a"): {"metadata": {"data_sources": ["held"]}}}
+    return ports
+
+
+def _needs(tenant="t1", **by_market):
+    return {"tenant_id": tenant, "data_needs": {"status": "ok", "by_market": {
+        market: {"datasets": [{"dataset": d, "cards": 1} for d in names]} for market, names in by_market.items()},
+        "market_unattributed": {}}}
+
+
+def test_data_needs_join_the_required_gap_for_declared_markets_only():
+    ports = _need_ports(_needs(TW=["tdcc", "held"], US=["us_only"]))
+    persona = {**PERSONA, "metadata": {"market_scope": ["TW"]}, "required_data_sources": ["req", "held"]}
+    assert ports.missing_datasets(persona, pool(member("a"))) == ["req", "tdcc"]
+    assert ports.last_missing_reasons == []
+    assert ports.missing_datasets({**persona, "required_data_sources": []}, pool(member("a"))) == ["tdcc"]
+
+
+@pytest.mark.parametrize("summary,persona_extra,reason", [
+    (_needs(TW=["x"]), {}, "data_needs_skipped:persona_market_unattributed"),
+    (RuntimeError("down"), {"market": "TW"}, "data_needs_unavailable:RuntimeError"),
+    (_needs("t2", TW=["x"]), {"market": "TW"}, "data_needs_unavailable:summary_scope_mismatch"),
+    ({"tenant_id": "t1", "data_needs": {"status": "unavailable", "reason": "compiler_store_missing"}},
+     {"market": "TW"}, "data_needs_unavailable:compiler_store_missing"),
+])
+def test_data_needs_that_cannot_be_attributed_add_nothing_and_say_why(summary, persona_extra, reason):
+    ports = _need_ports(summary)
+    persona = {**PERSONA, **persona_extra, "required_data_sources": ["req"]}
+    assert ports.missing_datasets(persona, pool(member("a"))) == ["req"]
+    assert ports.last_missing_reasons == [reason]
+
+
+@pytest.mark.parametrize("declared,expected,unrecognized", [
+    ({"market_scope": ["TWSE"]}, ["tdcc"], []),
+    ({"market_scope": ["Taiwan", "TWSE", "TPEx"]}, ["tdcc"], []),
+    ({"metadata": {"preferred_markets": ["TWSE listed"]}}, ["tdcc"], []),
+    ({"market_scope": {"venues": ["NASDAQ"]}}, ["us_only"], []),
+    ({"market_scope": ["TW", "US"]}, ["tdcc", "us_only"], []),
+    ({"market_scope": ["US stocks with Taiwan exposure"]}, [],
+     ["data_needs_market_unrecognized:US stocks with Taiwan exposure",
+      "data_needs_skipped:persona_market_unattributed"]),
+])
+def test_data_needs_follow_the_mandate_market_not_a_data_source_market(declared, expected, unrecognized):
+    ports = _need_ports(_needs(TW=["tdcc"], US=["us_only"]))
+    benchmark = {"dataset": "held", "market": "US"}
+    persona = {**PERSONA, "required_data_sources": [benchmark], **declared}
+    assert ports.missing_datasets(persona, pool(member("a"))) == expected
+    assert ports.last_missing_reasons == unrecognized
+
+
+def test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill(monkeypatch):
+    import importlib
+
+    module = importlib.import_module("services.control_plane.persona.persona_strategy_discovery")
+    seen = []
+
+    def fake(persona, demand, **kwargs):
+        seen.append(demand["missing_datasets"])
+        return {"matches": [], "excluded": [], "reason": None, "candidates_considered": 0, "backfill_datasets": []}
+
+    monkeypatch.setattr(module, "discover_for_demand", fake)
+    ports = _need_ports(_needs(TW=["tdcc"]), discovery_loader=lambda persona: {"specs": []})
+    ports.discover_for_demand({**PERSONA, "required_data_sources": ["req"]},
+                              {"demand_id": "d1", "missing_datasets": ["req", "tdcc"], "evidence_ref": "ooda://p#data_need=tdcc"})
+    # an older demand without the record keeps every dataset it was opened with
+    ports.discover_for_demand({**PERSONA, "required_data_sources": []},
+                              {"demand_id": "d2", "missing_datasets": ["req"]})
+    assert seen == [["req"], ["req"]]
+
+
+def test_data_need_only_datasets_are_recorded_for_the_demand():
+    ports = _need_ports(_needs(TW=["tdcc", "req"]))
+    persona = {**PERSONA, "market": "TW", "required_data_sources": ["req"]}
+    assert ports.missing_datasets(persona, pool(member("a"))) == ["req", "tdcc"]
+    assert ports.last_data_need_only == ["tdcc"]
+
+
+class _ClientError(RuntimeError):
+    def __init__(self, status_code, error_code):
+        super().__init__("secret token=abc leaked")
+        self.status_code, self.error_code = status_code, error_code
+
+
+@pytest.mark.parametrize("code", ["seed_store_unconfigured", "seed_store_credential_unconfigured"])
+def test_unconfigured_owner_read_keeps_its_own_safe_code(code):
+    exc = RuntimeError(code)
+    exc.error_code = code  # as persona/main.py _source_read_unconfigured builds it
+    ports = _need_ports(exc)
+    ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
+    assert ports.last_missing_reasons == [f"data_needs_unavailable:RuntimeError:{code}"]
+
+
+@pytest.mark.parametrize("status,code,reason", [
+    (0, "SOURCE_UNREACHABLE", "data_needs_unavailable:_ClientError:SOURCE_UNREACHABLE"),
+    (401, "AUTH_REQUIRED", "data_needs_unavailable:_ClientError:AUTH_REQUIRED:http_401"),
+])
+def test_client_failures_stay_distinguishable_without_leaking_the_message(status, code, reason):
+    ports = _need_ports(_ClientError(status, code))
+    ports.missing_datasets({**PERSONA, "market": "TW"}, pool(member("a")))
+    assert ports.last_missing_reasons == [reason]
+
+
+def test_demand_evidence_ref_round_trips_the_compiler_added_datasets():
+    from services.persona.pool_autonomy_cycle import demand_evidence_ref, recorded_data_needs
+
+    ref = demand_evidence_ref("pk1", ["b", "a", "a"])
+    assert ref == "ooda://pk1#data_need=a,b" and recorded_data_needs(ref) == ["a", "b"]
+    assert demand_evidence_ref("pk1", []) == "ooda://pk1" and recorded_data_needs("ooda://pk1") == []
+    assert recorded_data_needs(None) == []

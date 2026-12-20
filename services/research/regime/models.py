@@ -173,8 +173,12 @@ class VolatilityModel:
         return _fingerprint(self.to_dict())
 
 
-def fit_volatility(frame: pd.DataFrame, *, horizon: str) -> VolatilityModel:
-    """Fit ``MarkovRegression(k_regimes=2, trend='c', switching_variance=True)`` on a return series."""
+def fit_volatility(frame: pd.DataFrame, *, horizon: str, cadence_sessions: int = 1) -> VolatilityModel:
+    """Fit ``MarkovRegression(k_regimes=2, trend='c', switching_variance=True)`` on a return series.
+
+    ``train_sessions`` records market sessions spanned (``rows_to_sessions(len(y), cadence_sessions)``),
+    while the minimum statistical row floor stays in frame rows.
+    """
     statsmodels = real_statsmodels()
     from statsmodels.tsa.regime_switching.markov_regression import MarkovRegression
 
@@ -183,6 +187,7 @@ def fit_volatility(frame: pd.DataFrame, *, horizon: str) -> VolatilityModel:
     y = frame["return_pct"].astype(float)
     if len(y) < 100:
         raise RegimeModelError(f"volatility_training_history_short:{len(y)}")
+    train_sessions = int(rows_to_sessions(len(y), cadence_sessions))
     model = MarkovRegression(y.to_numpy(), k_regimes=2, trend="c", switching_variance=True)
     try:
         results = model.fit(disp=False, maxiter=200)
@@ -202,7 +207,7 @@ def fit_volatility(frame: pd.DataFrame, *, horizon: str) -> VolatilityModel:
     return VolatilityModel(
         horizon=horizon, params=[float(p) for p in params], param_names=names, labels=VOLATILITY_LABELS,
         order=order, transition_matrix=[[float(x) for x in r] for r in row_stochastic],
-        train_sessions=len(y), train_start=pd.Timestamp(y.index[0]).date().isoformat(),
+        train_sessions=train_sessions, train_start=pd.Timestamp(y.index[0]).date().isoformat(),
         train_end=pd.Timestamp(y.index[-1]).date().isoformat(), library=f"statsmodels {statsmodels.__version__}")
 
 

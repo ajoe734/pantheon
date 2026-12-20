@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from services.persona.pool_autonomy_cycle import required_data_demand
 from services.service_token_file import configured_service_token
 
 SOURCE_SERVICE = "alpha-replication-worker"
@@ -272,7 +273,7 @@ def build_matcher(env: Mapping[str, str], *,
                 raise
             raise OwnerCallError(str(exc)) from None
         found = _discovery_module().discover_for_demand(
-            view, demand, route_policy=route_policy, capability_snapshot=snapshot,
+            view, required_data_demand(view, demand), route_policy=route_policy, capability_snapshot=snapshot,
             strategy_specs=[_strategy_spec_view(entry)],
             created_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             discovery_session_id="card-admission-" + str(demand.get("demand_id")))
@@ -418,8 +419,14 @@ def build_gate_dataset_resolver(env: Mapping[str, str],
         symbols = binding.get("symbols")
         if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
             resolved["replaced_binding_symbols"] = list(symbols)
-        # Projected to this dataset's symbols: the whole-market non-traded lists do not fit the 768 MiB worker.
+        # Projected to this dataset's symbols: the whole-market non-traded lists do not fit the 1024 MiB worker.
         market = market_from_dataset(resolved, root=governed.store_root(env), project_non_traded=True)
+        # What stays alive here is ~12 MiB; the whole-market scan that built it left ~260 MiB of freed heap that the
+        # allocator keeps (measured at the 1024 MiB cap: peak cgroup 911 -> 817 MiB with it). Hand it back before the
+        # backtest protocol starts, so the evaluation's own growth begins from the live data, not the scan's garbage.
+        from services.research.alpha_replication.revalidation_worker import release_free_memory
+
+        release_free_memory()
         from services.registry.candidate_pool import market_survivorship_attested
         from services.research.template_demand_search import _survivorship_refusal
 

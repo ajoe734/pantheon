@@ -1,0 +1,79 @@
+{
+  "task_id": "DEV-FIX-EBA25D2A0993C88A",
+  "shared_issue": "retrieval-streaming-owner-citation-fixture",
+  "origin_card": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "origin_card_reentry": "After merge, check whether DEV-10 (#9043) needs a normal dev sync and fresh verification. Leave existing runs and that candidate untouched. Hosted acceptance stays with the origin card.",
+  "scope": "Isolated test fixture and regression evidence only. No hosted queries, production evaluator changes or hosted acceptance.",
+  "base_sha": "56b35187c0be8b4203ba273ccc4286d0eaf3b1ac",
+  "includes_pr_9022": "cf8cbd8f7940661505e015f0917fd04ae6f41337",
+  "environment": [
+    "Python 3.12.3 with the worker dependency interpreter and a temporary venv provisioned by scripts/dev/provision_python_distribution.py --venv-dir",
+    "pip install -c services/search/requirements.lock ranx ir_datasets pgvector jieba",
+    "PostgreSQL 16 with pgvector 0.8.0 via the existing Docker fixture, psycopg 3.3.6, ranx 0.3.21, NUMBA_NUM_THREADS=2, OPENBLAS_NUM_THREADS=1, OMP_NUM_THREADS=2"
+  ],
+  "before": {
+    "command": "python -m pytest -q -ra services/search/tests/test_retrieval_replay_streaming.py::test_pg_streaming_cli_150_queries_2001_raw_objects_read_only --basetemp=\"$(mktemp -d)\"",
+    "pytest_exit": 1,
+    "failed": 1,
+    "skipped": 0,
+    "cli_exit": 2,
+    "scanned": 150,
+    "missing_attribution": 150,
+    "batch_queries": 0,
+    "replay_rows": 0,
+    "metrics": []
+  },
+  "fixture": "Record real hybrid hits with meeting attribution, sign each replay request and supply closed meetings only at the owner read boundary. Verify the recovered label set equals {evi-long} for each query. The fixed embedding fixture and real CLI ranking, replay and scoring paths are unchanged.",
+  "after": {
+    "test_blob": "fde27208f61d74ce1116dff7f47ef056e4d35727",
+    "command": "python -m pytest -q -ra --tb=short --show-capture=no --basetemp=\"$(mktemp -d)\" services/search/tests/test_retrieval_replay_streaming.py services/search/tests/test_retrieval_label_provenance.py --durations=5",
+    "pytest_exit": 0,
+    "passed": 44,
+    "failed": 0,
+    "skipped": 0,
+    "postgres_streaming_cases": 4,
+    "seconds": 289.79,
+    "warnings": [
+      "ranx/metrics/recall.py:29 NumbaTypeSafetyWarning about uint64 to int64 cast"
+    ],
+    "query_log": "All 150 rows unchanged across each of the three CLI calls.",
+    "valid": {
+      "cli_exit": 0,
+      "raw_objects": 2001,
+      "labelled_from_owner_citation": 150,
+      "manual_labels": 0,
+      "replay_rows": 750,
+      "queries_per_mode": 150,
+      "returned_sources_per_replay": [
+        "evi-long",
+        "evi-short",
+        "evi-flagged"
+      ],
+      "recall@10_all_modes": 1,
+      "ndcg@10": {
+        "keyword_fallback": 0.6309297535714576,
+        "lexical": 1,
+        "dense": 1,
+        "hybrid": 1,
+        "hybrid_rerank": 0.5
+      }
+    },
+    "missing_citation": {
+      "cli_exit": 2,
+      "manual_labels": 1,
+      "no_owner_citation": 1,
+      "batch_queries": 149,
+      "reason": "batch_below_threshold",
+      "replay_rows": 0,
+      "metrics": []
+    },
+    "changed_index": {
+      "cli_exit": 2,
+      "batch_queries": 150,
+      "candidate_scope_mismatch": 150,
+      "replay_rows": 0,
+      "metrics": []
+    }
+  },
+  "runtime_budget": "Test-only. No hosted jobs, writes or growth. The temporary database fixture cleans up the indexed rows, tenant logs, labels, schema and container. The worker removes the temporary environment and pytest reports."
+}

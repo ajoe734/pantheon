@@ -1,0 +1,142 @@
+{
+ "schema_version": "task_evidence.v1",
+ "task_id": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
+ "development_for": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+ "owner": "Claude2",
+ "reviewer": "Antigravity2",
+ "start_base": "3c3b4ba5b0",
+ "handoff_base": "0a21383adb2085bcd9613ce55cd03b58954e8efc",
+ "scope": "source evidence only; no hosted operation, no natural event; the original W3 acceptance is untouched",
+ "reconnect_points": {
+  "compiler_write": "services/source_ingestion/hypothesis_compiler.py (needs_data_demand, attribute_market)",
+  "worker_call": "services/source_ingestion/distillation_worker.py (tenant_id and source metadata passed to compile)",
+  "source_read": "services/source_ingestion/discovery_summary.py (data_needs section of the existing discovery-summary)",
+  "persona_read": "services/persona/pool_autonomy_cycle.py (HttpPoolCyclePorts._data_needs, missing_datasets)",
+  "operator_read": "services/control-plane/bff/console_gap/alpha_factory.py (discovery_summary.data_needs)",
+  "research_matcher": "services/research/alpha_replication/card_production_wiring.py (build_matcher applies required_data_demand, the same filter the Persona path uses)"
+ },
+ "unchanged": [
+  "candidate scoring",
+  "admission",
+  "paper conditions",
+  "400 calls a day cap",
+  "schedules",
+  "permissions",
+  "persona_strategy_discovery candidate filter and backfill (see test_data_needs_do_not_change_the_discovery_candidate_filter_or_backfill)"
+ ],
+ "attribution": {
+  "tenant": "admitted source record metadata.tenant_id",
+  "market": "Use a declared source market after checking the whole universe for contradictions. Without a source market, require a complete recognized market phrase. Unsupported free text may yield universe_unrecognized even when a market word appears.",
+  "never": [
+   "service-level needs_data_counts",
+   "dataset names",
+   "the TW-only catalogue",
+   "default tenant",
+   "default market"
+  ],
+  "cache": "a cached needs_data outcome only refreshes a need already held for the same tenant, market, dataset and card; otherwise a reason-only row (cached_need_scope_unproven) is recorded",
+  "persona_market": "persona market, market_scope and preferred_markets (record or metadata); data source markets are not read",
+  "history_only": "no attributed row but legacy counts exist reads as unavailable: only_unattributed_history"
+ },
+ "storage": {
+  "table": "needs_data_demand in hypothesis_compiler.sqlite",
+  "cap_rows": 50000,
+  "retention_days": 30,
+  "frozen_history": [
+   "needs_data_counts",
+   "needs_data_cards"
+  ],
+  "manifest": "docs/operations/storage-manifest.json (scripts/check_storage_manifest.py passed)",
+  "write_operations_per_day": "one per missing dataset on every compile call, before the model-call reservation; not bounded by the 400 per day model cap",
+  "net_new_rows_per_day": "expected a few dozen; about 12,000 if 400 new cards a day each missed 30; hard bound is the 50,000 row cap; not measured on hosted"
+ },
+ "source_verification": {
+  "commands": [
+   "timeout 100 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py --tb=short",
+   "timeout 360 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_discovery_summary.py services/source_ingestion/tests/test_distillation_worker.py --tb=short --disable-warnings",
+   "timeout 360 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_pool_autonomy_cycle.py services/persona/test_persona_demand_discovery.py services/research/alpha_replication/test_card_production_wiring.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/research/tests/test_persona_cycle_demand_integration.py services/research/test_research_demand_case_file_search.py scripts/test_check_storage_manifest.py --tb=short --disable-warnings"
+  ],
+  "result": "555 passed in three bounded batches (175, 163, 217) after merging dev. Each exited 0.",
+  "environment": "Each batch used a separate automatically cleaned TMPDIR under /dev/shm.",
+  "also_run": "python3 scripts/check_storage_manifest.py, git diff --check origin/dev...HEAD, python3 scripts/git/diff_budget.py --base origin/dev --head HEAD"
+ },
+ "residual_search": "needs_data_report is the only reader of the attributed table outside the summary, is service-wide, has no production caller and is documented as never tenant-facing",
+ "hosted_evidence": "none in this task; hosted proof stays with DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+ "residuals": [
+  "pre-existing, unchanged: the compile cache key has no tenant or testability, so an identical card (same source record id) of another scope still gets the cached compile outcome, including its dataset name; this change only keeps it out of the attributed statistics",
+  "Research retains closed demands and retrieval snapshots without a total cap or cleanup. The prior local measurement across both files was up to 21,448 B extra per demand. See storage-manifest.json for the daily estimate and Research follow-up."
+ ],
+ "review_round_2_fixes": {
+  "market_names": "Market claims come only from verifiable market words: a claim needs an ASCII-alphanumeric and underscore boundary, so dataset names (tw_tdcc_holders) are never a market claim (universe_unrecognized). Every market mention, including bare us / USA / America, is counted separately, so mixed or conflicting universes (TW / us, TW and USA equities, 台股與US股票, TW and CRYPTO_SPOT, TW and US equities) stay market_ambiguous/market_conflict with a reason (test_attribute_market, test_mixed_market_card_never_reaches_a_tw_persona_open_demand drives worker to HttpPoolCyclePorts POST with evidence of no excluded dataset sent)",
+  "unconfigured_owner_read": "persona/main.py raises RuntimeError with error_code seed_store_unconfigured / seed_store_credential_unconfigured, reported as data_needs_unavailable:RuntimeError:<code>, no message (test_unconfigured_owner_read_keeps_its_own_safe_code)",
+  "tw_term": "hypothesis_compiler._UNIVERSE_CLAIMS / _UNIVERSE_MENTIONS (replaces _UNIVERSE_MARKETS); mixed (TW and US) is market_ambiguous, TW against source market US is market_conflict (test_attribute_market)",
+  "demand_record": "No schema or research-owner change: the compiler-added datasets ride in the existing demand missing_datasets and evidence_ref (ooda://<packet>#data_need=a,b), written from HttpPoolCyclePorts.last_data_need_only. Round-3 correction: the earlier 4,870 B figure counted only the evidence_ref fragment. measured locally with ResearchDemandStore.open, tried_families=[], a new demand at the same time: an empty need versus 3 markets x 20 distinct 80-character dataset names (missing_datasets and the evidence_ref #data_need= list): research_demands.json 1,911 B -> 17,833 B (+15,922 B), research_retrieval_influence.json 1,109 B -> 6,635 B (+5,526 B, retrieval_influence.py snapshot of the demand and its index), total +21,448 B per demand. Frequency: ResearchDemandStore.open de-duplicates only against a demand still open for the same persona and short_measure, so the 30-day expiry is not a write interval; the persona cycle opens at most one demand per persona per cycle: +21,448 B per persona per day, +64,344 B per day for 3 personas, about 23.5 MB per year for 3 personas. Cap: 20 names per market x 3 markets x 80 characters per demand. Cleanup: none added (research_demand.py and retrieval_influence.py are Research owner files, not edited); rows and snapshots are never deleted, so total growth is unbounded until Research adds a retention sweep and total cap, kept as an open Research follow-up.",
+  "reason_codes": "summary_scope_mismatch is a named reason; client failures give data_needs_unavailable:<Type>:<error_code>[:http_<status>] with no message or payload",
+  "tests": [
+   "services/persona/test_pool_autonomy_cycle.py",
+   "services/research/alpha_replication/test_card_production_wiring.py",
+   "services/source_ingestion/tests/test_hypothesis_compiler.py",
+   "services/source_ingestion/tests/test_discovery_summary.py",
+   "services/source_ingestion/tests/test_hypothesis_compiler_wiring.py",
+   "services/source_ingestion/tests/test_distillation_worker.py",
+   "services/control-plane/bff/tests/test_bff_alpha_factory_contract.py",
+   "services/research/tests/test_persona_cycle_demand_integration.py",
+   "services/research/test_research_demand_case_file_search.py"
+  ],
+  "result": "all passed in bounded batches (221, 174, 43, 9 passed)",
+  "market_names_round_3": "Identifier-shaped universes (tw-margin-balance, tw.tdcc_holders) are never a market claim (universe_unrecognized unless the source declares a market); S&P / sp500 counts as a US mention so 'TWSE and S&P 500 constituents' is market_ambiguous. TWSE listed and TW-listed stay TW. Tests: test_attribute_market and test_conflicting_or_dataset_named_universe_keeps_only_reason_through_worker_to_post (worker -> summary -> PoolAutonomyCycle -> HttpPoolCyclePorts POST)."
+ },
+ "review_round_3_fixes": {
+  "declared_vs_mentioned": "attribute_market: a source-declared market with any different market word in the universe (TW source + 'USA equities' / 'us stocks') is market_conflict; reason only, never in summary counts or open_demand",
+  "us_right_boundary": "the 'us ' look-ahead now requires a full-word right boundary, so 'us_equity_prices' is no market claim (universe_unrecognized) while US_EQUITY, 'us stocks' remain valid",
+  "tests": "test_conflicting_or_dataset_named_universe_keeps_only_reason_through_worker_to_post (worker -> summary -> HttpPoolCyclePorts POST)",
+  "result": "129 + 163 + 178 passed in bounded batches (compiler/wiring; summary/worker; persona/bff/card_production)"
+ },
+ "review_round_4_fixes": {
+  "reopened_head": "7981fcf3a30aca938d561ecba12a73a2353a4633",
+  "reproduction": "After syncing dev, wiring tests at 405f05c4d9 reproduced six incorrect TW counts before the compiler fix. TW-listed passed as a control.",
+  "change": "Check the original universe for exclusions, conflicts and multiple markets before trusting a source declaration. Recognize both S&P500 and S&P 500 as US mentions. Mask joined identifiers within prose before accepting any universe claim.",
+  "regression": "test_market_attribution_through_worker_to_post replaces the separate mixed and identifier tests. The fake extraction response carries each universe and the source record carries the optional declared market. The real controller tick, worker, compiler, discovery summary and Persona cycle run locally. Transport captures exactly one Research POST.",
+  "TW_source": {
+   "US-only": "market_conflict",
+   "non-TW": "market_ambiguous",
+   "TW-US": "market_ambiguous"
+  },
+  "no_source_market": {
+   "Universe: tw-margin-balance": "universe_unrecognized",
+   "dataset: tw.tdcc_holders": "universe_unrecognized",
+   "TWSE and S&P500 constituents": "market_ambiguous"
+  },
+  "assertions": "Each negative case leaves only its reason in the summary and receipt, with example_missing absent from the entire POST. TW-listed produces one TW card and includes example_missing in missing_datasets and evidence_ref."
+ },
+ "review_round_5_fixes": {
+  "reopened_head": "f9da9729ea2347957d76fc0cb0636278763f2fa9",
+  "reproduction": "Before the fix, the worker-to-POST regression at 36446688d4 produced seven failures and 21 passes. Each failure counted example_missing as one TW card.",
+  "change": "ca960968fe normalizes width and whitespace, checks the full text for exclusions, index and venue conflicts, and requires a complete market phrase for card-only attribution. A labeled identifier cannot use the listing suffix to qualify as a market.",
+  "test": "services/source_ingestion/tests/test_hypothesis_compiler_wiring.py::test_market_attribution_through_worker_to_post",
+  "TW_source": {
+   "No TW stocks": "market_ambiguous",
+   "NASDAQ100 constituents": "market_conflict"
+  },
+  "no_source_market": {
+   "不包括台股": "market_ambiguous",
+   "dataset: tw-stocks": "universe_unrecognized",
+   "dataset: TW-market": "universe_unrecognized",
+   "TWSE and NASDAQ100 constituents": "market_ambiguous",
+   "TWSE and HKEX listed stocks": "market_ambiguous"
+  },
+  "assertions": "All seven now have an empty by_market, one exclusion reason shared with the receipt, and no example_missing anywhere in the Research POST. TW-listed still yields one TW card, missing_datasets and the matching evidence_ref.",
+  "review_assignment": "Generation 11 assigned Codex after the prior Antigravity handoff. Live supervisor checks found eligible cross-family reviewers at different times (Claude and Antigravity2). No same-family exception or approval is claimed."
+ },
+ "review_round_6_sync": {
+  "continued_from": "bb7274e85205145e9cbc0a4f501a7d35dfbcbc8a",
+  "sync": "c6a5902d2e and the following merge commit sync dev; the only conflict was the discovery row in docs/operations/problem-register.md, both additions kept. No production or test code of this task changed in this round.",
+  "case_check": "test_market_attribution_through_worker_to_post: 28 passed, including the first six negative cases, the seven cases from 36446688d4 and TW-listed.",
+  "prior_ci": {
+   "f9da9729ea": "Branch CI Gate run 49550039492 attempt 1: cancelled. The only job concluded failure was the aggregate Service suites (job 152579000685), step Require every leg to succeed, with its legs cancelled. No test leg reported a failure.",
+   "bb7274e852": "Branch CI Gate run 49554980546 attempt 1 and Persona Owner Contract run 49554980490 attempt 1: success. The Pantheon canonical review gate status was failure because no review-proof tag existed for that head."
+  },
+  "new_candidate_ci": "required on the pushed head; not claimed here",
+  "owner_note": "Owner is Claude2 after the Codex2 quota recovery; reviewer Antigravity2. Residuals unchanged: Research storage has no total cap, and the compile cache is not tenant-partitioned."
+ }
+}

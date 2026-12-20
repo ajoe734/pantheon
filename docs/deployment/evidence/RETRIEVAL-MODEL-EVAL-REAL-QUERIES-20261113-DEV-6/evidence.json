@@ -1,0 +1,181 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-6",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "base_commit": "3ae755dba0c9e617a91a290e65913c2473b610c3",
+  "previous_deliveries": [
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-3",
+      "pr": 8989,
+      "merge_commit": "6a004d44f0d5b27817d57277fa51033cc026c028",
+      "ancestor_verified": true
+    },
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-4",
+      "pr": 8998,
+      "merge_commit": "1d99a3b647785d2af1e94416472d0285cedd3ecc",
+      "ancestor_verified": true
+    },
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-5",
+      "pr": 9000,
+      "merge_commit": "7de366ffcf88ce81b92271323eebd3d8a89a681d",
+      "ancestor_verified": true
+    }
+  ],
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "reproduction": {
+    "base_commit": "3ae755dba0c9e617a91a290e65913c2473b610c3",
+    "entry_point": "services.search.evaluation.run_retrieval_eval.main",
+    "input": "149 distinct real labelled queries with valid signed replay contexts and JSONL evidence store",
+    "observed_before_fix": {
+      "exit_code": 2,
+      "status": "unavailable",
+      "reason": "Only 149 real labelled queries recorded; need at least 150",
+      "replay_len": 745,
+      "comparison_batch_queries": 149,
+      "calls": {
+        "replay_batch": 1,
+        "backend_init": 1,
+        "backend_search": 745,
+        "search_calls_by_mode": {
+          "full_text": 149,
+          "hybrid": 298,
+          "semantic": 298
+        },
+        "evidence_repo": 1,
+        "evaluate": 0
+      }
+    },
+    "observed_after_fix": {
+      "exit_code": 2,
+      "status": "unavailable",
+      "reason": "Only 149 real labelled queries recorded; need at least 150",
+      "replay_len": 0,
+      "comparison_batch_queries": 149,
+      "calls": {
+        "replay_batch": 0,
+        "backend_init": 0,
+        "backend_search": 0,
+        "search_calls_by_mode": {},
+        "evidence_repo": 0,
+        "evaluate": 0
+      }
+    }
+  },
+  "failure_comparison": [
+    {
+      "case": "Formal CLI with 0, 1, or 149 qualified real labelled queries",
+      "before": "Called replay_batch, initialized ReplayReadOnlyBackend, opened evidence repository, and generated 745 replay rows at 149 queries before score() refused",
+      "after": "validate_qualified_cohort() refuses before replay_batch; exit code 2, status=unavailable, replay=[], comparison.batch_queries=count, comparison.missing includes batch_below_threshold and scoring_unavailable, and 0 calls to replay_batch/backend/evidence_store/_evaluate"
+    },
+    {
+      "case": "Formal CLI with owner receipt label recovery below threshold (1 recovered persona_cycle citation + 1 unlabelled)",
+      "before": "Entered replay_batch after recovering 1 label",
+      "after": "Preserves label_recovery totals (scanned=2, labelled=1, labelled_from_owner_citation=1) and stops before replay_batch with exit code 2 and 0 backend/evidence/ranx calls"
+    },
+    {
+      "case": "Cross-mode and same-mode duplicate rows over 149 distinct queries",
+      "before": "Same-mode duplicates could inflate len(texts) in score() and replay_batch still ran before score()",
+      "after": "validate_qualified_cohort() counts distinct query identities (len(repeats) == 149) and refuses before replay_batch with exit code 2 and 0 replay/backend/evidence/ranx calls"
+    },
+    {
+      "case": "149 qualified queries padded with unlabelled, wrong-tenant, unauthorized-persona, missing-private-persona, non-live, or synthetic/probe/smoke rows",
+      "before": "Ran replay_batch on the 149 rows before failing at score()",
+      "after": "Excluded/unlabelled rows are filtered/ignored before validate_qualified_cohort(), leaving batch_queries=149 and stopping before replay_batch with exit code 2"
+    },
+    {
+      "case": "150 distinct labelled queries with templated shapes",
+      "before": "Replayed all 150 queries across 5 modes before refuse_templated() refused inside score()",
+      "after": "validate_qualified_cohort() calls refuse_templated() before replay_batch; stops with exit code 2, status=unavailable, and 0 replay/backend/evidence/ranx calls"
+    },
+    {
+      "case": "Label conflict and cohort truncation below threshold (<150 distinct queries)",
+      "before": "Entered replay_batch before failing at score()",
+      "after": "Stops before replay_batch while preserving comparison.missing diagnostics (label_mismatch, batch_below_threshold, cohort_truncated, scoring_unavailable) and exit code 2"
+    },
+    {
+      "case": "150 qualified real labelled queries through five-mode flow and missing-context / incomplete-mode / truncated / label-mismatch refusals",
+      "before": "Entered replay_batch and scored when complete",
+      "after": "Unchanged positive five-mode flow (exit 0, 750 replay rows, 5 metrics) and unchanged replay-stage refusals (exit 2, metrics=[])"
+    }
+  ],
+  "scope": {
+    "pre_replay_gate": "Extracted validate_qualified_cohort(rows, labels) in services/search/evaluation/run_retrieval_eval.py shared by main() and score(). Counts distinct qualified labelled query identities (len(repeats)) and checks MIN_QUERIES=150 plus refuse_templated() before replay_batch() is invoked in main(), initializing report['replay'] = [] and preserving label_recovery and assess_comparison() diagnostics on exit 2.",
+    "preserved_low_level_and_dev5_contracts": "Preserved DEV-5 per-row query_log_id attribution, duplicate JSON key refusal, owner receipt label recovery, streaming pagination, and replay_batch() behavior for direct low-level callers.",
+    "sibling_cli_tests_updated": [
+      "services/search/tests/test_retrieval_eval_replay.py (test_cli_checks_contexts_before_opening_the_evidence_file updated from 1 to 150 rows so it reaches replay_batch context checking)",
+      "services/search/tests/test_retrieval_replay_log_identity.py (test_cli_duplicate_json_key_exits_2_without_opening_backend_or_metrics updated from 1 to 150 distinct rows so it reaches replay_batch duplicate JSON key checking)",
+      "services/search/tests/test_retrieval_replay_streaming.py (removed --max-queries 5 from the second runner.main() call in test_pg_streaming_cli_150_queries_2001_raw_objects_read_only so the 150-query cohort enters replay_batch and triggers candidate_scope_mismatch)"
+    ],
+    "new_regressions_and_docs": "Added services/search/tests/test_retrieval_eval_minimum_cohort.py and documented the pre-replay minimum-cohort/template stop in services/search/evaluation/README.md.",
+    "runtime_budget": {
+      "new_persistent_writers": 0,
+      "new_tables_or_schedules": 0,
+      "incremental_persisted_bytes_per_day": 0,
+      "report_output_behavior": "Unchanged; no new caches, schedules, tables, or storage-manifest.json edits."
+    }
+  },
+  "verification": {
+    "environment": "Checkout-scoped .venv-pantheon (Python 3.12.3 via $PANTHEON_DEPENDENCY_PYTHON without ranx, matching CI) and isolated $TMPDIR venv with ranx==0.3.21, jieba==0.42.1, psycopg==3.3.6. Disposable pgvector/pgvector:0.8.0-pg16 container on localhost using fixed test vectors and space-separated lexical tokens.",
+    "batches": [
+      {
+        "name": "batch_a_ci_like_provisioned_without_ranx",
+        "command": "timeout 300 ./.venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rs --tb=short services/search/tests/test_retrieval_eval_minimum_cohort.py services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_replay_log_identity.py services/search/tests/test_retrieval_replay_streaming.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_retrieval_activation.py",
+        "exit_code": 0,
+        "passed": 149,
+        "skipped": 47,
+        "failed": 0,
+        "seconds": 25.01,
+        "skip_reason": "39 skipped on missing ranx in CI-like dependency interpreter (1 in test_retrieval_eval_minimum_cohort.py, 10 in test_retrieval_eval_replay.py, 1 in test_retrieval_replay_streaming.py, 27 in test_retrieval_query_log.py); 8 skipped on unset PANTHEON_RETRIEVAL_INTEGRATION_DSN (6 in test_retrieval_query_log.py, 2 in test_retrieval_activation.py)"
+      },
+      {
+        "name": "batch_b_replay_and_minimum_cohort_with_ranx_and_pgvector",
+        "command": "IR_DATASETS_HOME=$TMPDIR/ir MPLCONFIGDIR=$TMPDIR/mpl timeout 600 <tmp-venv>/bin/python -m pytest -q -p no:cacheprovider -rs --tb=short --durations=10 services/search/tests/test_retrieval_eval_minimum_cohort.py services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_replay_log_identity.py services/search/tests/test_retrieval_replay_streaming.py",
+        "exit_code": 0,
+        "passed": 117,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 296.56
+      },
+      {
+        "name": "batch_b_standalone_minimum_cohort_with_ranx",
+        "command": "IR_DATASETS_HOME=$TMPDIR/ir MPLCONFIGDIR=$TMPDIR/mpl timeout 120 <tmp-venv>/bin/python -m pytest -q -p no:cacheprovider -rs --tb=short services/search/tests/test_retrieval_eval_minimum_cohort.py",
+        "exit_code": 0,
+        "passed": 11,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 9.77
+      },
+      {
+        "name": "batch_c_query_log_and_activation_with_ranx",
+        "command": "IR_DATASETS_HOME=$TMPDIR/ir MPLCONFIGDIR=$TMPDIR/mpl timeout 300 <tmp-venv>/bin/python -m pytest -q -p no:cacheprovider -rs --tb=short services/search/tests/test_retrieval_query_log.py services/search/tests/test_retrieval_activation.py",
+        "exit_code": 0,
+        "passed": 71,
+        "skipped": 8,
+        "failed": 0,
+        "seconds": 48.48,
+        "skip_reason": "8 skipped on unset PANTHEON_RETRIEVAL_INTEGRATION_DSN (6 in test_retrieval_query_log.py, 2 in test_retrieval_activation.py)"
+      },
+      {
+        "name": "batch_d_search_memory_bound_standalone",
+        "command": "timeout 300 ./.venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rs --tb=short services/search/tests/test_search_memory_bound.py",
+        "exit_code": 0,
+        "passed": 16,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 74.42,
+        "note": "Initial combined run with query_log/activation in the ranx/numba/pandas venv failed 1 tracemalloc ratio assertion (1131962 vs 718864 * 1.5); standalone .venv-pantheon run passed 16/16."
+      }
+    ],
+    "cleanup": "Verified docker ps -a --filter name=pantheon-one-row-page returned empty after Batch B.",
+    "hosted_distinction": "All passing runs are offline and isolated disposable-PostgreSQL wiring/boundary verifications; they do not substitute for hosted dev execution, real query receipts, or retrieval quality measurement."
+  },
+  "handback": [
+    "Parent task RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted real-query evaluation, natural-sample acceptance, and keep/switch model decision.",
+    "Reattachment point: once main._record_served_query and PostgresRetrievalBackend.record_query persist signed replay contexts and >=150 qualified real queries exist on hosted dev, run_retrieval_eval.main() will enter five-mode replay; below 150 or on templated queries it now halts before replay with exit code 2 and zero backend/evidence/ranx calls.",
+    "No hosted operations, real secrets, storage-manifest.json edits, or model configuration changes were performed."
+  ]
+}

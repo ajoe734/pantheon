@@ -2838,7 +2838,7 @@ def test_run_pending_defers_compiler_before_deadline_preserving_cached_card(tmp_
     class _Compiler:
         ledger = None
 
-        def compile(self, card, *, source_id="", digest=""):
+        def compile(self, card, *, source_id="", digest="", **_attribution):
             nonlocal compile_calls
             compile_calls += 1
             clock_state["now"] += 15.0

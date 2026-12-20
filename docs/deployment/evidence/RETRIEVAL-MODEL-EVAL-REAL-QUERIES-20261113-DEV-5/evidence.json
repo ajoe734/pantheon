@@ -1,0 +1,169 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-5",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "base_commit": "1d99a3b647785d2af1e94416472d0285cedd3ecc",
+  "rebased_dev_head": "75b16905293368ad1c10797905735cf72029da46",
+  "previous_deliveries": [
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-3",
+      "pr": 8989,
+      "merge_commit": "6a004d44f0d5b27817d57277fa51033cc026c028",
+      "ancestor_verified": true
+    },
+    {
+      "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-4",
+      "pr": 8998,
+      "merge_commit": "1d99a3b647785d2af1e94416472d0285cedd3ecc",
+      "ancestor_verified": true
+    }
+  ],
+  "hosted_evidence": false,
+  "acceptance_complete": false,
+  "reproduction": {
+    "base_commit": "1d99a3b647785d2af1e94416472d0285cedd3ecc",
+    "duplicate_json_key_in_replay_batch": {
+      "input": "{\"q0\": {\"tampered\": true}, \"q0\": <valid_signed_entry>}",
+      "observed_before_fix": {
+        "backend_calls": ["init", "semantic", "full_text", "semantic", "hybrid", "hybrid"],
+        "ranked_count": 5,
+        "refusals": [],
+        "modes": ["keyword_fallback", "lexical", "dense", "hybrid", "hybrid_rerank"]
+      }
+    },
+    "identical_content_different_query_log_id": {
+      "input": "Two rows sharing query_text, request_id, tenant, persona, workspace, and scope with query_log_id 'log-a' vs 'log-b'",
+      "observed_before_fix": {
+        "has_query_log_id_field": false,
+        "entries_byte_identical": true,
+        "signatures_identical": true,
+        "swapped_prepared_keys": 1,
+        "swapped_refusals": [],
+        "reused_prepared_keys": 1,
+        "reused_refusals": []
+      }
+    }
+  },
+  "failure_comparison": [
+    {
+      "case": "Duplicate top-level JSON key in --replay-contexts via replay_batch / CLI",
+      "before": "json.loads silently kept the last key, opened ReplayReadOnlyBackend, and produced 5 ranked modes",
+      "after": "parse_replay_contexts refuses entire batch with access_context_duplicate before opening ReplayReadOnlyBackend or evidence store; CLI exits 2 with comparison.status=incomplete and metrics=[]"
+    },
+    {
+      "case": "Duplicate nested JSON key inside a context entry",
+      "before": "json.loads silently overwrote the earlier field",
+      "after": "parse_replay_contexts refuses entire batch with access_context_invalid before backend or evidence reads"
+    },
+    {
+      "case": "Duplicate query_log_id across batch rows (same or different identity group)",
+      "before": "Not checked at batch admission; both rows could read contexts under the same key",
+      "after": "prepare refuses entire batch with access_context_duplicate before opening backend or evidence store"
+    },
+    {
+      "case": "Legacy context entry missing query_log_id",
+      "before": "Accepted because _IDENTITY_FIELDS omitted query_log_id",
+      "after": "Refused with access_context_invalid (fields: query_log_id); no compatibility reader or historical backfill added"
+    },
+    {
+      "case": "Misplaced outer JSON key vs entry query_log_id (in-batch or extra entry) or row mismatch",
+      "before": "Outer key was not authenticated inside the entry or HMAC",
+      "after": "Refused with access_context_mismatch across outer key, entry query_log_id, and logged row (str or uuid.UUID)"
+    },
+    {
+      "case": "Post-signing edit of query_log_id",
+      "before": "query_log_id was not signed",
+      "after": "query_log_id participates in HMAC-SHA256; tampering yields access_context_untraceable"
+    },
+    {
+      "case": "Same query_text and request_id with distinct query_log_ids (log-a vs log-b)",
+      "before": "Produced byte-identical entries and signatures; swapped/reused receipts passed prepare",
+      "after": "Distinct query_log_id and HMAC signatures; swapped/reused receipts refused (access_context_mismatch); consistent group selects earliest effective as_of row; conflicting group scopes refuse with access_context_conflict"
+    }
+  ],
+  "scope": {
+    "replay_context_identity": "Added mandatory query_log_id (non-empty unpadded str; row_query_log_id also normalizes uuid.UUID from psycopg dict_row) to _IDENTITY_FIELDS and build_replay_context(..., query_log_id=...), signing it into HMAC-SHA256. Added parse_replay_contexts using json.loads(..., object_pairs_hook=...) to reject duplicate top-level keys (access_context_duplicate) and duplicate nested keys (access_context_invalid).",
+    "replay_admission_and_runner": "replay_rankings.prepare rejects duplicate query_log_id in batch rows (access_context_duplicate), enforces expected_query_log_id == entry['query_log_id'] == row_query_log_id(row), and validates outer_key == entry['query_log_id'] across all entries in contexts. run_retrieval_eval.replay_batch uses parse_replay_contexts before prepare, ReplayReadOnlyBackend, or evidence store access.",
+    "callers_docs_and_tests": "Updated all callers in test_retrieval_replay_context.py, test_retrieval_eval_replay.py, test_retrieval_replay_streaming.py, and README.md; removed legacy #8942 entry vector without query_log_id; added test_retrieval_replay_log_identity.py.",
+    "invariants_preserved": "Authorization scope, MAX_CANDIDATES (2000), streaming pagination, five comparison modes, MIN_QUERIES (150), earliest effective as_of selection, group access_context_conflict refusal, and zero-read whole-batch refusal remain intact. storage-manifest.json, services/search/main.py, services/search/pg_retrieval.py, and hosted environments were not modified.",
+    "runtime_budget": {
+      "new_persistent_writers": 0,
+      "new_tables_or_schedules": 0,
+      "incremental_persisted_bytes_per_day": 0,
+      "test_data_retention": "All test rows, signing keys, and temporary JSONL/Postgres schemas exist only for isolated test execution and are cleaned up on teardown."
+    }
+  },
+  "verification": {
+    "environment": "Checkout-scoped .venv-pantheon (Python 3.12.3 via $PANTHEON_DEPENDENCY_PYTHON without ranx, matching branch-ci.yml) and isolated $TMPDIR venv with ranx==0.3.21, jieba==0.42.1, psycopg==3.3.6. Disposable pgvector/pgvector:0.8.0-pg16 container on localhost using fixed test vectors and space-separated lexical tokens.",
+    "batches": [
+      {
+        "name": "batch_a_replay_and_streaming_full_with_ranx_and_pgvector",
+        "command": "IR_DATASETS_HOME=$TMPDIR/ir MPLCONFIGDIR=$TMPDIR/mpl timeout 600 <tmp-venv>/bin/python -m pytest -q -p no:cacheprovider -rs --tb=short --durations=10 --junitxml=<tmp>/pytest-full.xml services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_replay_log_identity.py services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_replay_streaming.py",
+        "exit_code": 0,
+        "passed": 106,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 230.39,
+        "by_suite": [
+          {"file": "test_retrieval_replay_context.py", "passed": 37, "skipped": 0, "failed": 0},
+          {"file": "test_retrieval_replay_log_identity.py", "passed": 12, "skipped": 0, "failed": 0},
+          {"file": "test_retrieval_eval_replay.py", "passed": 38, "skipped": 0, "failed": 0},
+          {"file": "test_retrieval_replay_streaming.py", "passed": 19, "skipped": 0, "failed": 0}
+        ]
+      },
+      {
+        "name": "batch_b_ci_like_provisioned_without_ranx",
+        "command": "timeout 300 ./.venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rs --tb=short --junitxml=<tmp>/pytest-ci.xml services/search/tests/test_retrieval_replay_context.py services/search/tests/test_retrieval_replay_log_identity.py services/search/tests/test_retrieval_eval_replay.py services/search/tests/test_retrieval_replay_streaming.py",
+        "exit_code": 0,
+        "passed": 95,
+        "skipped": 11,
+        "failed": 0,
+        "seconds": 16.17,
+        "skip_reason": "11 tests skipped only on missing ranx in CI-like dependency interpreter",
+        "by_suite": [
+          {"file": "test_retrieval_replay_context.py", "passed": 37, "skipped": 0, "failed": 0},
+          {"file": "test_retrieval_replay_log_identity.py", "passed": 12, "skipped": 0, "failed": 0},
+          {"file": "test_retrieval_eval_replay.py", "passed": 28, "skipped": 10, "failed": 0},
+          {"file": "test_retrieval_replay_streaming.py", "passed": 18, "skipped": 1, "failed": 0}
+        ]
+      },
+      {
+        "name": "batch_c_query_log_ci_like_without_ranx",
+        "command": "timeout 180 ./.venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rs --tb=short --junitxml=<tmp>/pytest-querylog.xml services/search/tests/test_retrieval_query_log.py",
+        "exit_code": 0,
+        "passed": 26,
+        "skipped": 33,
+        "failed": 0,
+        "seconds": 7.62,
+        "skip_reason": "27 skipped on missing ranx; 6 skipped on unset PANTHEON_RETRIEVAL_INTEGRATION_DSN"
+      },
+      {
+        "name": "batch_d_query_log_with_ranx",
+        "command": "IR_DATASETS_HOME=$TMPDIR/ir MPLCONFIGDIR=$TMPDIR/mpl timeout 180 <tmp-venv>/bin/python -m pytest -q -p no:cacheprovider -rs --tb=short --junitxml=<tmp>/pytest-querylog-ranx.xml services/search/tests/test_retrieval_query_log.py",
+        "exit_code": 0,
+        "passed": 53,
+        "skipped": 6,
+        "failed": 0,
+        "seconds": 62.62,
+        "skip_reason": "6 skipped on unset PANTHEON_RETRIEVAL_INTEGRATION_DSN"
+      },
+      {
+        "name": "batch_e_search_memory_bound",
+        "command": "timeout 300 ./.venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rs --tb=short services/search/tests/test_search_memory_bound.py",
+        "exit_code": 0,
+        "passed": 16,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": 47.91
+      }
+    ],
+    "cleanup": "Verified no pantheon-one-row-page-* Docker containers remain after Batch A.",
+    "hosted_distinction": "All passing runs are offline and isolated disposable-PostgreSQL wiring/boundary verifications; they do not substitute for hosted dev execution, real query receipts, or retrieval quality measurement."
+  },
+  "handback": [
+    "Parent task RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 retains hosted real-query evaluation, natural-sample thresholds, and keep/switch model decision.",
+    "Reattachment point: main._record_served_query and PostgresRetrievalBackend.record_query must still pass and persist the signed build_replay_context(..., query_log_id=...) receipt inside the existing record_query transaction, followed by real hosted measurement, after storage budget/retention/cleanup/manifest review.",
+    "No hosted operations, real secrets, storage-manifest.json edits, or production query-logging writer changes were performed."
+  ]
+}

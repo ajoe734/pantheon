@@ -4511,12 +4511,388 @@ PREPARE_DATASET_PY
 }
 
 # tw-finmind-kbar-1m: post-close gate and owner-path run (non-blocking; receipts only).
+_finmind_kbar_1m_guarded_exec() {
+  local mode="${1:-preflight}" managed_dir="${2:-$(pwd)}"
+  PYTHONPATH="${managed_dir}:${PYTHONPATH:-}" python3 - "${mode}" "${managed_dir}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" <<'KBAR_GUARD_PY'
+import errno, json, os, re, stat, subprocess, sys
+from datetime import date
+
+mode, managed_dir = sys.argv[1], os.path.abspath(sys.argv[2] or ".")
+log_path = sys.argv[3] if len(sys.argv) > 3 else ""
+cid, dataset = "tw-finmind-kbar-1m", "tw_price_1m"
+is_preflight = mode == "preflight"
+required = ("scripts/finmind_kbar_1m_preflight.py", "scripts/finmind_kbar_1m_run.py") if is_preflight else ("scripts/finmind_kbar_1m_run.py",)
+expected_session_date = (os.environ.get("KBAR_SESSION_DATE") or "").strip()
+base = {"connector_id": cid, "dataset": dataset, "managed_dir": managed_dir}
+if is_preflight:
+    base["requests_made"] = 0
+
+
+def reject_non_finite(token):
+    raise ValueError(f"non-finite JSON constant {token}")
+
+
+def redact(text):
+    if not text:
+        return ""
+    text = text.replace("\x00", "\\x00").encode("utf-8", errors="backslashreplace").decode("utf-8")
+    for key in ("FINMIND_API_TOKEN", "SOURCE_INGEST_CONTROLLER_TOKEN"):
+        secret = os.environ.get(key) or ""
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"([Bb]earer)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", text)
+    return re.sub(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)?", "[REDACTED_JWT]", text)
+
+
+def jlen(s):
+    return len(json.dumps(s)) - 2
+
+
+def clip(text, limit):
+    s = redact(text)
+    if len(s) <= limit and jlen(s) <= limit:
+        return s
+    suf = f"...[len={len(s)}]"
+    cap = max(0, limit - len(suf))
+    lo, hi = 0, min(len(s), cap)
+    while lo < hi:
+        m = (lo + hi + 1) // 2
+        if jlen(s[:m]) <= cap:
+            lo = m
+        else:
+            hi = m - 1
+    return s[:lo] + suf
+
+
+def preview(val, limit=80):
+    return clip(repr(clip(val, limit)), limit + 20) if isinstance(val, str) else clip(repr(val), limit + 20)
+
+
+def no_dups(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {preview(k)}")
+        out[k] = v
+    return out
+
+
+def check_utf8(obj):
+    try:
+        json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ValueError(f"invalid UTF-8 ({e.reason})")
+    return obj
+
+
+def loads_strict(text):
+    return check_utf8(json.loads(text, parse_constant=reject_non_finite, object_pairs_hook=no_dups))
+
+
+def is_int(val, min_val=0):
+    return isinstance(val, int) and not isinstance(val, bool) and val >= min_val
+
+
+PRIORITY_KEYS = (
+    "connector_id", "dataset", "managed_dir", "status", "reason", "detail", "error", "error_code",
+    "exit_code", "session_date", "taipei_date", "checked_at", "symbols", "enqueued", "ran",
+    "intraday_status", "requests_made", "missing_scripts",
+)
+PRIORITY_SET = frozenset(PRIORITY_KEYS)
+
+
+def sanitize_obj(obj, depth=0):
+    if depth >= 4:
+        return clip(repr(obj), 240)
+    if isinstance(obj, str):
+        return clip(obj, 512)
+    if isinstance(obj, list):
+        return [sanitize_obj(item, depth + 1) for item in obj[:32]]
+    if isinstance(obj, dict):
+        out = {}
+        if depth == 0:
+            for k in PRIORITY_KEYS:
+                if k in obj:
+                    v = obj[k]
+                    out[k] = v if k in ("connector_id", "dataset", "status") else clip(v, 240) if k == "reason" and isinstance(v, str) else clip(v, 120) if k == "error_code" and isinstance(v, str) else sanitize_obj(v, 1)
+        for k, v in obj.items():
+            if len(out) >= 32:
+                break
+            if depth == 0 and k in PRIORITY_SET:
+                continue
+            sk = clip(str(k), 120)
+            if sk not in out and (depth > 0 or sk not in PRIORITY_SET):
+                out[sk] = sanitize_obj(v, depth + 1)
+        return out
+    return obj
+
+
+def append_log(text):
+    cleaned = clip(text.strip(), 4095).strip()
+    if not log_path or not cleaned:
+        return
+    try:
+        with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
+            handle.write(cleaned + "\n")
+    except OSError:
+        pass
+
+
+def log_failure(chunks, fallback):
+    useful = [clip(c, 2040) for c in chunks if c and c.strip("\ufffd\r\n\t ")]
+    append_log("\n".join(useful) if useful else clip(fallback, 2040))
+
+
+def decode_stream(data, name):
+    if not data:
+        return ("", "")
+    try:
+        return (data.decode("utf-8"), "")
+    except UnicodeDecodeError as exc:
+        return (data.decode("utf-8", errors="replace"), f"{name} is not valid UTF-8 ({exc.reason} at byte {exc.start})")
+
+
+def diag_line(primary, secondary, fallback):
+    for chunk in (primary, secondary):
+        lines = [ln.strip() for ln in redact(chunk).splitlines() if ln.strip("\ufffd\r\n\t ")]
+        if lines:
+            return clip(" ".join(lines[-1].split()), 240)
+    return clip(fallback, 240)
+
+
+def inspect_script(rel):
+    oserr = lambda e: f"{errno.errorcode.get(e.errno, type(e).__name__)}: {e.strerror or e}"
+    target = os.path.join(managed_dir, rel)
+    try:
+        lst = os.lstat(target)
+    except FileNotFoundError:
+        parent = os.path.dirname(target)
+        try:
+            if stat.S_ISLNK(os.lstat(parent).st_mode):
+                os.stat(parent)
+        except FileNotFoundError:
+            if os.path.islink(parent):
+                return ("unusable", f"{rel} (broken parent symlink)")
+        except OSError as pexc:
+            return ("unusable", f"{rel} (parent {oserr(pexc)})")
+        return ("missing", rel)
+    except OSError as exc:
+        return ("unusable", f"{rel} ({oserr(exc)})")
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        return ("unusable", f"{rel} (broken symlink)") if stat.S_ISLNK(lst.st_mode) else ("missing", rel)
+    except OSError as exc:
+        return ("unusable", f"{rel} ({oserr(exc)})")
+    if not stat.S_ISREG(st.st_mode):
+        return ("unusable", f"{rel} (not a regular file)")
+    try:
+        with open(target, "rb"):
+            pass
+    except OSError as exc:
+        return ("unusable", f"{rel} (not readable: {oserr(exc)})")
+    return ("ok", "")
+
+
+def emit(payload):
+    check_utf8(payload)
+    print(json.dumps(payload, sort_keys=True, allow_nan=False))
+    raise SystemExit(0)
+
+
+missing, unusable = [], []
+for rel in required:
+    kind, info = inspect_script(rel)
+    if kind == "missing":
+        missing.append(info)
+    elif kind == "unusable":
+        unusable.append(info)
+
+if unusable:
+    detail = clip("KBar script unusable in managed release: " + ", ".join(unusable), 512)
+    append_log(detail)
+    emit({**base, "status": "error" if is_preflight else "failed", "error_code": "kbar_script_unusable",
+          "reason": "kbar_script_unusable", "requests_made": 0, "detail": detail})
+
+if missing:
+    emit({**base, "status": "skipped", "reason": "managed_release_missing_kbar_scripts",
+          "missing_scripts": missing, "requests_made": 0,
+          "detail": clip("managed release missing required KBar script(s): " + ", ".join(missing), 512)})
+
+env = dict(os.environ)
+prev_pp = env.get("PYTHONPATH", "")
+env["PYTHONPATH"] = f"{managed_dir}:{prev_pp}" if prev_pp else managed_dir
+try:
+    proc = subprocess.run([sys.executable, os.path.join(managed_dir, required[0])], cwd=managed_dir, env=env, capture_output=True, check=False)
+except OSError as exc:
+    msg = clip(f"{type(exc).__name__}: {exc}", 240)
+    append_log(msg)
+    if is_preflight:
+        emit({**base, "status": "error", "error_code": "kbar_preflight_execution_failed",
+              "reason": "kbar_preflight_execution_failed", "detail": clip(f"KBar preflight execution failed: {msg}", 512)})
+    emit({**base, "status": "failed", "reason": "kbar_1m_run_spawn_failed",
+          "requests_made": 0, "detail": clip(f"KBar run spawn failed: {msg}", 512)})
+
+raw, out_dec_err = decode_stream(proc.stdout or b"", "stdout")
+err_text, err_dec_err = decode_stream(proc.stderr or b"", "stderr")
+dec_notes = "; ".join(x for x in (err_dec_err, out_dec_err) if x)
+if proc.returncode != 0:
+    log_failure([dec_notes, err_text, raw], f"exit_code={proc.returncode}")
+    diag = diag_line(err_text, raw, dec_notes or f"exit_code={proc.returncode}")
+    if dec_notes and dec_notes not in diag:
+        diag = clip(f"{diag} ({dec_notes})", 240)
+    if is_preflight:
+        emit({**base, "status": "error", "error_code": "kbar_preflight_execution_failed",
+              "reason": "kbar_preflight_execution_failed", "exit_code": proc.returncode,
+              "detail": clip(f"KBar preflight execution failed (rc={proc.returncode}): {diag}", 512)})
+    reason = f"kbar_1m_run_failed_rc_{proc.returncode}"
+    extra = {}
+    if not out_dec_err and "\x00" not in raw and raw.strip(" \t\r\n"):
+        lines = [ln for ln in raw.replace("\r\n", "\n").split("\n") if ln.strip(" \t\r\n")]
+        for cand in ((raw, lines[-1]) if len(lines) > 1 else (raw,)):
+            try:
+                maybe = loads_strict(cand)
+            except ValueError:
+                continue
+            if isinstance(maybe, dict):
+                if (
+                    maybe.get("connector_id") == cid
+                    and maybe.get("dataset") == dataset
+                    and str(maybe.get("status") or "").lower() == "failed"
+                ):
+                    if isinstance(maybe.get("reason"), str) and maybe["reason"].strip():
+                        reason = clip(maybe["reason"].strip(), 240)
+                    if is_int(maybe.get("requests_made"), 0):
+                        extra["requests_made"] = maybe["requests_made"]
+                break
+    emit({**base, **extra, "status": "failed", "reason": reason, "exit_code": proc.returncode,
+          "detail": clip(f"KBar run execution failed (rc={proc.returncode}): {diag}", 512)})
+
+why = ""
+parsed = None
+if out_dec_err:
+    why = out_dec_err
+elif "\x00" in raw:
+    why = "stdout contains NUL byte"
+elif not raw.strip(" \t\r\n"):
+    why = "empty stdout"
+else:
+    try:
+        parsed = loads_strict(raw)
+    except ValueError as exc:
+        why = f"invalid JSON ({exc})"
+if not why and not isinstance(parsed, dict):
+    why = "expected JSON object"
+if not why:
+    st = parsed.get("status")
+    allowed = ("proceed", "skipped", "noop", "error") if is_preflight else ("completed", "skipped", "failed")
+    if not isinstance(st, str) or st not in allowed:
+        why = f"invalid status {preview(st)}"
+    elif is_preflight and st == "proceed":
+        sd = parsed.get("session_date")
+        try:
+            if not isinstance(sd, str) or sd != sd.strip() or date.fromisoformat(sd).isoformat() != sd:
+                why = f"invalid session_date {preview(sd)}"
+        except ValueError:
+            why = f"invalid session_date {preview(sd)}"
+    elif st in ("skipped", "noop", "completed"):
+        rs = parsed.get("reason")
+        if not isinstance(rs, str) or not rs.strip():
+            why = f"missing reason for {st}"
+    elif is_preflight and st == "error":
+        rs = parsed.get("detail") or parsed.get("reason")
+        if not isinstance(rs, str) or not rs.strip():
+            why = "missing detail/reason for error"
+    elif not is_preflight and (not isinstance(parsed.get("reason"), str) or not parsed.get("reason", "").strip()):
+        parsed = {**parsed, "reason": "kbar_1m_run_failed"}
+if not why:
+    bad_id = []
+    if parsed.get("connector_id") != cid:
+        bad_id.append(f"connector_id={preview(parsed.get('connector_id'))} (expected {cid!r})")
+    if parsed.get("dataset") != dataset:
+        bad_id.append(f"dataset={preview(parsed.get('dataset'))} (expected {dataset!r})")
+    if bad_id:
+        why = "invalid identity: " + ", ".join(bad_id)
+if not why and "requests_made" in parsed and parsed["requests_made"] is not None and not is_int(parsed["requests_made"], 0):
+    why = f"invalid requests_made {preview(parsed['requests_made'])}"
+if not why:
+    xc = parsed.get("exit_code")
+    if xc is not None and (isinstance(xc, bool) or not isinstance(xc, int)):
+        why = f"invalid exit_code {preview(xc)}"
+if not why and st != ("error" if is_preflight else "failed"):
+    kind = "preflight" if is_preflight else "receipt"
+    for ef in ("error", "error_code"):
+        ev = parsed.get(ef)
+        if ev is not None and (not isinstance(ev, str) or ev.strip()):
+            why = f"contradictory {ef} {preview(ev)} for {st} {kind}"
+            break
+    if not why and parsed.get("exit_code") not in (None, 0):
+        why = f"contradictory exit_code {preview(parsed['exit_code'])} for {st} {kind}"
+if not why and not is_preflight and st == "completed":
+    sd = parsed.get("session_date")
+    try:
+        if not isinstance(sd, str) or sd != sd.strip() or date.fromisoformat(sd).isoformat() != sd:
+            why = f"invalid completed session_date {preview(sd)}"
+        elif expected_session_date and sd != expected_session_date:
+            why = f"completed session_date {preview(sd)} does not match preflight {expected_session_date!r}"
+    except ValueError:
+        why = f"invalid completed session_date {preview(sd)}"
+    if not why:
+        bad_counts = [f"{k}={preview(parsed.get(k))}" for k in ("symbols", "enqueued", "ran") if not is_int(parsed.get(k), 1)]
+        if bad_counts:
+            why = "invalid completed count(s): " + ", ".join(bad_counts)
+    if not why:
+        ist = parsed.get("intraday_status")
+        if ist is not None and not isinstance(ist, str):
+            why = f"invalid intraday_status {preview(ist)}"
+        elif isinstance(ist, str) and ist.strip().lower() in {"failed", "error", "dlq"}:
+            why = f"contradictory intraday_status {preview(ist)} for completed receipt"
+if not why and not is_preflight and st == "skipped":
+    if "symbols" in parsed and parsed["symbols"] is not None and not is_int(parsed["symbols"], 0):
+        why = f"invalid symbols {preview(parsed['symbols'])}"
+    elif "intraday_status" in parsed and parsed["intraday_status"] is not None and not isinstance(parsed["intraday_status"], str):
+        why = f"invalid intraday_status {preview(parsed['intraday_status'])}"
+    elif "ran" in parsed and parsed["ran"] is not None and (not is_int(parsed["ran"], 0) or parsed["ran"] > 0):
+        why = f"contradictory ran={preview(parsed['ran'])} for skipped receipt"
+if not why:
+    parsed = sanitize_obj(parsed)
+    try:
+        encoded = json.dumps(check_utf8(parsed), sort_keys=True, allow_nan=False).encode("utf-8")
+    except ValueError as exc:
+        why = f"invalid JSON ({exc})"
+    else:
+        if len(encoded) > 16384:
+            if parsed.get("status") == ("error" if is_preflight else "failed"):
+                parsed = {
+                    k: (parsed[k] if isinstance(parsed[k], (str, int, float, bool, type(None))) else clip(repr(parsed[k]), 240))
+                    for k in PRIORITY_KEYS if k in parsed
+                }
+            else:
+                why = "preflight output exceeds size limit" if is_preflight else "receipt exceeds size limit"
+if why:
+    why = clip(why, 240)
+    log_failure([why, out_dec_err, err_dec_err, err_text, raw], why)
+    diag = diag_line(err_text, raw, why)
+    prefix = "KBar preflight returned invalid output" if is_preflight else "KBar run returned invalid receipt"
+    detail = clip(f"{prefix} ({why})" if diag == why else f"{prefix} ({why}): {diag}", 512)
+    if is_preflight:
+        emit({**base, "status": "error", "error_code": "kbar_preflight_invalid_output", "reason": "kbar_preflight_invalid_output", "detail": detail})
+    emit({**base, "status": "failed", "reason": "kbar_1m_run_invalid_receipt", "detail": detail})
+
+if parsed.get("status") == ("error" if is_preflight else "failed"):
+    fallback = "kbar_preflight_error" if is_preflight else "kbar_1m_run_failed"
+    log_failure([err_dec_err, err_text, str(parsed.get("detail") or ""), str(parsed.get("reason") or "")], fallback)
+emit(parsed)
+KBAR_GUARD_PY
+}
+
 check_finmind_kbar_1m_preflight() {
-  PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" python3 "${PANTHEON_REMOTE_DIR:-$(pwd)}/scripts/finmind_kbar_1m_preflight.py"
+  _finmind_kbar_1m_guarded_exec preflight "${PANTHEON_REMOTE_DIR:-$(pwd)}"
 }
 
 run_finmind_kbar_1m_session() {
-  local cid="${1:-}" controller_token="${SOURCE_INGEST_CONTROLLER_TOKEN:-}" token_file="${SOURCE_INGEST_CONTROLLER_TOKEN_FILE:-}" out="" rc=0
+  local cid="${1:-}" controller_token="${SOURCE_INGEST_CONTROLLER_TOKEN:-}" token_file="${SOURCE_INGEST_CONTROLLER_TOKEN_FILE:-}" out=""
+  local managed_dir="${PANTHEON_REMOTE_DIR:-$(pwd)}"
   KBAR_1M_JSON=""
   if [[ -z "${controller_token}" && -n "${token_file}" && -r "${token_file}" ]]; then
     controller_token="$(tr -d '\r\n' < "${token_file}")"
@@ -4533,12 +4909,10 @@ run_finmind_kbar_1m_session() {
     SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS="${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS:-900}" \
     SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
     KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}" \
-    PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
-    python3 "${PANTHEON_REMOTE_DIR:-$(pwd)}/scripts/finmind_kbar_1m_run.py" 2>/dev/null
-  )" || rc=$?
-  out="$(printf '%s\n' "${out}" | tail -n1)"
-  if [[ -z "${out}" ]] || ! python3 -c 'import json,sys; json.loads(sys.argv[1])' "${out}" >/dev/null 2>&1; then
-    KBAR_1M_JSON="{\"status\":\"failed\",\"reason\":\"kbar_1m_run_no_receipt_rc_${rc}\",\"requests_made\":0}"
+    _finmind_kbar_1m_guarded_exec run "${managed_dir}"
+  )" || true
+  if [[ -z "${out}" ]] || ! printf '%s' "${out}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))); assert isinstance(d, dict); json.dumps(d, ensure_ascii=False, allow_nan=False).encode("utf-8")' >/dev/null 2>&1; then
+    KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
     return 0
   fi
   KBAR_1M_JSON="${out}"
@@ -5508,13 +5882,15 @@ execute_bounded_source_refresh_entrypoint() {
     [[ -n "${output_path:-}" ]] || return 0
     local out_status="$1" out_reason="$2" base_json="${3:-${BOUNDED_REFRESH_READBACK_OUTCOME_JSON:-}}"
     PREVIOUS_PROFILE_ACTION="${PREVIOUS_PROFILE_ACTION:-none}" PREVIOUS_PROFILE_PIDS="${PREVIOUS_PROFILE_PIDS:-}" PREVIOUS_PROFILE_SECONDS="${PREVIOUS_PROFILE_SECONDS:-0}" \
-    python3 - "${output_path}" "${out_status}" "${out_reason}" "${base_json}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" <<'OUTCOME_PY'
+    python3 - "${output_path}" "${out_status}" "${out_reason:0:2048}" "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}" "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" 3< <(printf '%s' "${base_json}") <<'OUTCOME_PY'
 import json, os, pathlib, sys
-out_path, status, reason, base_raw, log_file, connector_id, dataset = sys.argv[1:8]
+out_path, status, reason, log_file, connector_id, dataset = sys.argv[1:7]
+with os.fdopen(3, "r", encoding="utf-8", errors="replace") as base_fh:
+    base_raw = base_fh.read()
 payload = {}
 if base_raw:
     try:
-        parsed = json.loads(base_raw)
+        parsed = json.loads(base_raw, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
         if isinstance(parsed, dict):
             payload.update(parsed)
     except Exception:
@@ -5543,7 +5919,7 @@ if os.environ.get("BROKER_WHOLE_MARKET_JSON") and connector_id == "tw-finmind-br
                                          + str(wm.get("reason") or "") + "); per-symbol fallback for the active symbols")
 if os.environ.get("PREVIOUS_PROFILE_ACTION", "none") != "none":
     payload["previous_profile_process"] = {"action": os.environ["PREVIOUS_PROFILE_ACTION"], "pids": os.environ.get("PREVIOUS_PROFILE_PIDS", ""), "seconds": int(os.environ.get("PREVIOUS_PROFILE_SECONDS") or 0)}
-pathlib.Path(out_path).write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+pathlib.Path(out_path).write_text(json.dumps(payload, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 OUTCOME_PY
   }
   handle_pre_mutation_refresh_exit() {
@@ -5622,18 +5998,18 @@ OUTCOME_PY
     fi
     preflight_output='{"status":"proceed","reason":"whole_market_per_symbol_cursor"}'
   elif [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-kbar-1m" ]]; then
-    preflight_output="$(check_finmind_kbar_1m_preflight)" || error "KBar preflight execution failed: ${preflight_output}"
-    KBAR_SESSION_DATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("session_date") or "")' "${preflight_output}" 2>/dev/null || true)"
+    preflight_output="$(check_finmind_kbar_1m_preflight)" || error "KBar preflight execution failed: ${preflight_output:-no_output}"
+    KBAR_SESSION_DATE="$(printf '%s' "${preflight_output}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print((d.get("session_date") if isinstance(d, dict) else None) or "")' 2>/dev/null || true)"
     export KBAR_SESSION_DATE
   else
     preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"
   fi
-  preflight_status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status") or "")' "${preflight_output}")"
+  preflight_status="$(printf '%s' "${preflight_output}" | python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("status") or "")')"
 
   case "${preflight_status}" in
     skipped|noop)
       local skip_reason
-      skip_reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason") or "")' "${preflight_output}")"
+      skip_reason="$(printf '%s' "${preflight_output}" | python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("reason") or "")')"
       write_bounded_refresh_outcome "${preflight_status}" "${skip_reason}" "${preflight_output}"
       info "bounded source refresh preflight: ${preflight_output}"
       trap - EXIT INT TERM
@@ -5642,7 +6018,7 @@ OUTCOME_PY
       ;;
     error)
       local err_reason
-      err_reason="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("detail") or d.get("reason") or "preflight_error")' "${preflight_output}")"
+      err_reason="$(printf '%s' "${preflight_output}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("detail") or d.get("reason") or "preflight_error")')"
       if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$ || "${NON_BLOCKING_REFRESH:-false}" == "true" ]]; then
         write_bounded_refresh_outcome "failed" "${err_reason}" "${preflight_output}"
       else
@@ -5945,12 +6321,18 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     local kbar_status="" kbar_reason=""
     run_finmind_kbar_1m_session "${cid}" || true
     [[ -n "${KBAR_1M_JSON:-}" ]] || KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
-    kbar_status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status") or "failed")' "${KBAR_1M_JSON}")"
-    kbar_reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason") or "")' "${KBAR_1M_JSON}")"
-    write_bounded_refresh_outcome "${kbar_status}" "${kbar_reason:-${kbar_status}}" "${KBAR_1M_JSON}"
+    if ! { IFS= read -r kbar_status && IFS= read -r kbar_reason; } < <(printf '%s' "${KBAR_1M_JSON}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))); assert isinstance(d, dict); json.dumps(d, ensure_ascii=False, allow_nan=False).encode("utf-8"); s=d.get("status"); r=d.get("reason"); assert isinstance(s,str) and s in ("completed","skipped","failed") and isinstance(r,str) and r.strip(); print(s); print(r.replace("\r"," ").replace("\n"," ").strip())' 2>/dev/null); then
+      kbar_status="failed"
+      kbar_reason="kbar_1m_run_invalid_receipt"
+      KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_invalid_receipt"}'
+    fi
+    write_bounded_refresh_outcome "${kbar_status}" "${kbar_reason}" "${KBAR_1M_JSON}"
     restore_bounded_source_refresh 0
     trap - EXIT INT TERM HUP PIPE
     rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
+    if [[ "${kbar_status}" == "failed" && "${NON_BLOCKING_REFRESH:-false}" != "true" ]]; then
+      return 1
+    fi
     return 0
   fi
 
@@ -8024,11 +8406,16 @@ prune_dev_docker_storage_for_build() {
   docker_storage_diagnostics "after prune"
 }
 
-# Build cache size in bytes from `docker system df` ("Build Cache" row), or
-# "unknown". Docker prints decimal units (kB/MB/GB); the cap is parsed the way
-# Docker parses --reserved-space (binary), so the comparison errs permissive.
-# Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s)
-# so a slow or stalled daemon metadata walk cannot hold a Dev deploy.
+# Build cache size in bytes, or "unknown". Asks the daemon that
+# `docker system df` and `docker builder prune` talk to for its build cache only
+# (GET /system/df?type=build-cache), so no image, container or volume walk can
+# stall it. BuildCacheUsage.TotalSize is the number Docker 29 prints in the
+# `docker system df` "Build Cache" row (every record, shared ones included), in
+# exact bytes; the cap is parsed the way Docker parses --keep-storage (binary).
+# The CLI offers no such query without buildx, which the Dev host lacks. Exit 65
+# means the daemon or builder identity cannot be confirmed (non-local endpoint,
+# or BUILDX_BUILDER naming another builder).
+# Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s).
 dev_docker_builder_cache_bytes() {
   local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
   if (( $# > 0 )); then
@@ -8043,20 +8430,62 @@ dev_docker_builder_cache_bytes() {
   if ! command -v timeout >/dev/null 2>&1; then
     return 127
   fi
-  local df_out="" rc=0 row=""
-  df_out="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null)" || rc=$?
+  # The raw response is piped to the parser (a Bash variable drops NUL bytes).
+  # Docker omits a zero TotalSize, so its absence is zero only for an empty cache
+  # or when complete records add up to zero; every record carries Size. Duplicate,
+  # unknown or misplaced fields, mistyped, contradictory or beyond-int64 (Bash
+  # arithmetic) usage is unknown, as are record lists that disagree with the
+  # totals. An empty record list proves no zero.
+  local usage="" rc=0
+  usage="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" bash -c '
+    context="$(docker context show)" || exit
+    [[ -z "${BUILDX_BUILDER:-}" || "${BUILDX_BUILDER}" == "${context}" ]] || exit 65
+    host="$(docker context inspect --format "{{.Endpoints.docker.Host}}")" || exit
+    [[ "${host}" == unix:///* ]] || exit 65
+    exec curl --fail --silent --unix-socket "${host#unix://}" "http://localhost/v1.52/system/df?type=build-cache"
+  ' 2>/dev/null | python3 -c '
+import json, sys
+# The closed v1.52 shape, level by level (" Parents" is the upstream JSON tag).
+top = {"BuildCacheUsage", "BuildCache"}
+counts = ("TotalSize", "TotalCount", "ActiveCount", "Reclaimable")
+record = {"ID", " Parents", "Type", "Description", "InUse", "Shared", "Size",
+          "CreatedAt", "LastUsedAt", "UsageCount"}
+def unique_keys(pairs):
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise ValueError("duplicate key")
+    return d
+
+try:
+    r = json.load(sys.stdin, object_pairs_hook=unique_keys)
+    u = r["BuildCacheUsage"]
+    n = [u.get(k, 0) for k in counts]
+    size, count, active, reclaimable = n
+    details = [d for d in (u.get("Items"), r.get("BuildCache")) if d is not None]
+    ok = (
+        r.keys() <= top
+        and u.keys() <= {*counts, "Items"}
+        and all(type(v) is int and 0 <= v < 2**63 for v in n)
+        and reclaimable <= size
+        and active <= count
+        and (count > 0 or size == 0)
+        and ("TotalSize" in u or any(details) or not any(u.values()))
+        and all(
+            type(d) is list
+            and len(d) == count
+            and all(type(i) is dict and i.keys() <= record and type(i.get("Size")) is int and i["Size"] >= 0 for i in d)
+            and sum(i["Size"] for i in d) == size
+            for d in details
+        )
+    )
+    print(size if ok else "unknown")
+except Exception:
+    print("unknown")
+')" || rc=$?
   if (( rc != 0 )); then
     return "${rc}"
   fi
-  row="$(printf '%s\n' "${df_out}" | grep -i '^Build Cache|' | head -n1 || true)"
-  python3 -c '
-import re, sys
-m = re.match(r"^[^|]*\|\s*([0-9.]+)\s*([kKmMgGtTpP]?)[bB]?\s*$", sys.argv[1])
-if not m:
-    print("unknown"); raise SystemExit
-units = {"": 1, "k": 1000, "m": 1000**2, "g": 1000**3, "t": 1000**4, "p": 1000**5}
-print(int(float(m.group(1)) * units[m.group(2).lower()]))
-' "${row}"
+  printf '%s\n' "${usage}"
 }
 
 dev_docker_size_to_bytes() {
@@ -8106,9 +8535,9 @@ cap_dev_docker_builder_cache_after_build() {
     before="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || before_rc=$?
     [[ -n "${before}" ]] || before="unknown"
     if (( before_rc == 124 || before_rc == 137 )); then
-      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) timed out after ${timeout_seconds}s (status ${before_rc}); continuing with before_bytes=unknown"
+      info "warning: dev_builder_cache_cap ${phase} before_read (build-cache query) timed out after ${timeout_seconds}s (status ${before_rc}); continuing with before_bytes=unknown"
     elif (( before_rc != 0 )); then
-      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) exited with status ${before_rc}; continuing with before_bytes=unknown"
+      info "warning: dev_builder_cache_cap ${phase} before_read (build-cache query) exited with status ${before_rc}; continuing with before_bytes=unknown"
     fi
   fi
 
@@ -8138,9 +8567,9 @@ cap_dev_docker_builder_cache_after_build() {
       after="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || after_rc=$?
       [[ -n "${after}" ]] || after="unknown"
       if (( after_rc == 124 || after_rc == 137 )); then
-        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) timed out after ${timeout_seconds}s (status ${after_rc}); reporting after_bytes=unknown"
+        info "warning: dev_builder_cache_cap ${phase} after_read (build-cache query) timed out after ${timeout_seconds}s (status ${after_rc}); reporting after_bytes=unknown"
       elif (( after_rc != 0 )); then
-        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) exited with status ${after_rc}; reporting after_bytes=unknown"
+        info "warning: dev_builder_cache_cap ${phase} after_read (build-cache query) exited with status ${after_rc}; reporting after_bytes=unknown"
       fi
     fi
     if (( rc == 124 || rc == 137 )); then

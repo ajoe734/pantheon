@@ -195,11 +195,42 @@ def test_matcher_runs_the_existing_scorer_on_the_one_spec(tmp_path, monkeypatch)
     assert build_matcher(_env(tmp_path), catalog_factory=_catalog())(ENTRY, DEMAND) is True
     persona, demand, kw = calls[0]
     # no policy referenced: scored with the daily cycle's empty constraint ({}), the inline snapshot wins
-    assert demand is DEMAND and kw["capability_snapshot"] == {"k": 1} and kw["route_policy"] == {}
+    assert demand == {**DEMAND, "missing_datasets": []} and kw["capability_snapshot"] == {"k": 1} and kw["route_policy"] == {}
     spec = kw["strategy_specs"][0]
     assert spec["strategy_spec_registry_id"] == "reg-1" and spec["lifecycle_state"] == "candidate"
     _matcher_world(monkeypatch, {"persona_id": "p1"}, lambda *a, **k: {"matches": []})
     assert build_matcher(_env(tmp_path), catalog_factory=_catalog())(ENTRY, DEMAND) is False
+
+
+@pytest.mark.parametrize("required,fits", [([], True), (["tw_monthly_revenue"], False)])
+def test_matcher_keeps_data_needs_out_of_the_candidate_filter(tmp_path, monkeypatch, required, fits):
+    """Real scorer: a research-only data need excludes nothing; a required dataset gap still filters."""
+    from services.persona.test_persona_demand_discovery import _registry_view
+
+    entry = _registry_view("s1", "reg-1", "momentum", deps=("ohlcv",))["entry"]
+    persona = {**TRADING_PERSONA, "route_policy_id": None, "lifecycle_state": "active",
+               "required_data_sources": required}
+    _matcher_world(monkeypatch, persona, None)
+    match = build_matcher(_env(tmp_path), catalog_factory=_catalog())
+    missing = required + ["tw_tdcc_holders"]
+    demand = {**DEMAND, "missing_datasets": missing, "evidence_ref": "ooda://p#data_need=tw_tdcc_holders"}
+    assert match(entry, {**DEMAND, "missing_datasets": required}) is fits
+    assert match(entry, demand) is fits
+    assert demand["missing_datasets"] == missing  # the research demand itself is untouched
+
+
+def test_matcher_keeps_the_required_gap_an_older_demand_was_opened_with(tmp_path, monkeypatch):
+    """The persona's requirement was later cleared; the open demand still lacks that dataset and still filters."""
+    from services.persona.test_persona_demand_discovery import _registry_view
+
+    entry = _registry_view("s1", "reg-1", "momentum", deps=("ohlcv",))["entry"]
+    persona = {**TRADING_PERSONA, "route_policy_id": None, "lifecycle_state": "active", "required_data_sources": []}
+    _matcher_world(monkeypatch, persona, None)
+    match = build_matcher(_env(tmp_path), catalog_factory=_catalog())
+    assert match(entry, {**DEMAND, "missing_datasets": ["tw_monthly_revenue"]}) is False
+    # only what the compiler recorded as its own addition is dropped
+    assert match(entry, {**DEMAND, "missing_datasets": ["tw_monthly_revenue", "x"],
+                         "evidence_ref": "ooda://p#data_need=x"}) is False
 
 
 def test_matcher_resolves_a_referenced_route_policy_and_snapshot_from_their_owners(tmp_path, monkeypatch):
@@ -470,3 +501,64 @@ def test_pinned_binding_reapplies_pinned_action_version_and_legacy_binding_uses_
     with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
         resolve({**binding, "binding": "governed_reference"})
     assert exc.value.code == "pinned_price_adjustment_unavailable"
+
+
+def _write_marker(root: Path, version: str) -> None:
+    (root / ".research_store_version.json").write_text(json.dumps({"store_version_id": version}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("version", ["v-one", "v-two", None])
+def test_resolved_dataset_records_carry_the_store_version_actually_read(tmp_path, version):
+    """RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV: same data under different version markers keeps the gmd id
+    and the values; the version field is the one read from the configured store root."""
+    import socket
+
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+
+    root = tmp_path / "market_data_store"
+    build_store(root, days=70)
+    if version:
+        _write_marker(root, version)
+    expected = version or "working:" + socket.gethostname()
+    resolve = build_dataset_resolver(_env(tmp_path), now=lambda: NOW)
+    plain = resolve({"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "symbols": ["2330.TW", "2317.TW"]})
+    pinned = resolve({"dataset_id": plain["snapshot_id"], "symbols": ["2330.TW", "2317.TW"]})
+    whole = resolve({"dataset_id": plain["snapshot_id"], "symbols": ["2317.TW", "2330.TW"], "scope": wiring.WHOLE_MARKET_SCOPE})
+    for resolved in (plain, pinned, whole):
+        assert resolved["store_version_id"] == expected
+        assert resolved["snapshot_id"] == plain["snapshot_id"]
+    assert plain["records"] == pinned["records"]
+
+
+def test_gate_dataset_keeps_the_store_version_next_to_compiled_dataset_ref(tmp_path, monkeypatch):
+    from services.research import template_demand_search as consumer
+    from services.research.tests.test_template_demand_search import _owner_window, _settled_market
+
+    seen = {}
+    for name in ("one", "two"):
+        base = tmp_path / name
+        base.mkdir()
+        days = _settled_market(base / "market_data_store", "2026-12-09")
+        _write_marker(base / "market_data_store", "v-" + name)
+        monkeypatch.setattr(consumer, "attest_daily_bars_window",
+                            lambda root, sessions, *, symbols=None: _owner_window(list(sessions), flag=True))
+        as_of = datetime.fromisoformat(days[-1] + "T06:00:00+00:00") + timedelta(days=1)
+        seen[name] = wiring.build_gate_dataset_resolver(_env(base), now=lambda: as_of)(
+            {"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "scope": wiring.WHOLE_MARKET_SCOPE})
+    for name, resolved in seen.items():
+        assert resolved["store_version_id"] == "v-" + name
+        assert resolved["compiled_dataset_ref"] == wiring.GOVERNED_MARKET_DATASET_ID
+    assert seen["one"]["dataset_id"] == seen["two"]["dataset_id"]
+    assert seen["one"]["records"] == seen["two"]["records"]
+
+
+def test_unreadable_marker_stops_the_card_resolvers(tmp_path):
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+
+    root = tmp_path / "market_data_store"
+    build_store(root, days=70)
+    (root / ".research_store_version.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(gmd.GovernedMarketDatasetError, match="store_version_marker_invalid"):
+        build_dataset_resolver(_env(tmp_path), now=lambda: NOW)(
+            {"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "symbols": ["2330.TW"]})

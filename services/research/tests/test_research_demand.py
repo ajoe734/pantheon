@@ -6,7 +6,13 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from services.research.research_demand import DemandError, ResearchDemandStore
+from services.research.research_demand import (
+    DemandError,
+    ResearchDemandStore,
+    is_demand_expired,
+    is_demand_open,
+    project_demand,
+)
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 
 T0 = datetime(2026, 11, 1, 10, tzinfo=timezone.utc)
@@ -107,3 +113,80 @@ def test_demand_case_file_search_carries_decision_type_and_owned_demand_id(tmp_p
     assert searched[0]["caller_decision_type"] == "research_demand"
     assert searched[0]["source_event_id"] == row["demand_id"]
     assert searched[0]["request_id"] == f"case-file-{row['demand_id']}"
+
+
+def test_list_expiry_and_compaction_are_read_only_without_save_or_lock(tmp_path, monkeypatch):
+    clock = [T0]
+    s = store(tmp_path, clock)
+    created = s.open("t1", BODY)
+    assert is_demand_open(created, now=T0) and not is_demand_expired(created, now=T0)
+    at_expiry = T0 + timedelta(days=30)
+    assert not is_demand_open(created, now=at_expiry) and is_demand_expired(created, now=at_expiry)
+
+    # Pure projection never mutates caller input, including nested attempt receipts.
+    sample = {
+        **created,
+        "discovery": {
+            "template_search": {
+                "attempts": {
+                    "a1": {
+                        "template_id": "tpl-1",
+                        "status": "rejected",
+                        "gate": {"heavy": True},
+                        "artifact": {"body": "large"},
+                    }
+                }
+            }
+        },
+    }
+    projected, changed = project_demand(sample, now=T0 + timedelta(days=91))
+    assert changed is True
+    assert sample["status"] == "open"
+    assert "gate" in sample["discovery"]["template_search"]["attempts"]["a1"]
+    assert projected["status"] == "expired"
+    assert projected["discovery"]["template_search"]["attempts"]["a1"] == {"template_id": "tpl-1", "status": "rejected", "compacted": True}
+
+    s.record_template_search("t1", created["demand_id"], {
+        "run_at": T0.isoformat(),
+        "attempts": {"a1": {"template_id": "tpl-1", "status": "rejected", "gate": {"heavy": True}, "artifact": {"body": "large"}}},
+        "templates_attempted": 1,
+        "paper_only": True,
+    })
+
+    lock_path = s.path.with_suffix(s.path.suffix + ".lock")
+    if lock_path.exists():
+        lock_path.unlink()
+    before_names = sorted(p.name for p in tmp_path.iterdir())
+    before_bytes = s.path.read_bytes()
+
+    write_calls = []
+    with monkeypatch.context() as spy:
+        spy.setattr(s, "_save", lambda rows: write_calls.append("save"))
+        spy.setattr(s, "_locked", lambda: write_calls.append("locked"))
+
+        clock[0] = T0 + timedelta(days=30)
+        assert s.list("t1", status="open") == []
+        expired_rows = s.list("t1", status="expired")
+        assert len(expired_rows) == 1 and expired_rows[0]["demand_id"] == created["demand_id"]
+
+        clock[0] = T0 + timedelta(days=91)
+        compacted_rows = s.list("t1")
+        assert len(compacted_rows) == 1
+        attempt = compacted_rows[0]["discovery"]["template_search"]["attempts"]["a1"]
+        assert attempt == {"template_id": "tpl-1", "status": "rejected", "compacted": True}
+        assert write_calls == []
+        assert sorted(p.name for p in tmp_path.iterdir()) == before_names
+        assert s.path.read_bytes() == before_bytes
+        assert json.loads(before_bytes.decode())[0]["status"] == "open"
+
+    # Write paths still persist expiry on the real store when unlocked.
+    reopened = s.open("t1", BODY)
+    assert reopened["created"] is True and reopened["demand_id"] != created["demand_id"]
+    persisted = {r["demand_id"]: r for r in json.loads(s.path.read_text())}
+    assert persisted[created["demand_id"]]["status"] == "expired"
+    assert persisted[created["demand_id"]]["discovery"]["template_search"]["attempts"]["a1"]["compacted"] is True
+    assert persisted[reopened["demand_id"]]["status"] == "open"
+    reconciled = s.reconcile("t1", "p1", [{"artifact_ref": "a-new", "joined_at": (clock[0] + timedelta(seconds=1)).isoformat()}])
+    by_id = {r["demand_id"]: r for r in reconciled}
+    assert by_id[reopened["demand_id"]]["status"] == "satisfied"
+    assert by_id[created["demand_id"]]["status"] == "expired"

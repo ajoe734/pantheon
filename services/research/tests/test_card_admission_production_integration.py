@@ -198,7 +198,7 @@ class World:
         # the weekly template evaluation thread would run a batch of its own and hold the evaluation lock
         monkeypatch.setattr(controller, "start_template_evaluation", lambda config: None)
         monkeypatch.setattr(_tds, "process_rss_bytes", lambda *a, **k: 100 * 1024 * 1024)
-        monkeypatch.setattr(_tds, "container_memory_limit_bytes", lambda *a, **k: 768 * 1024 * 1024)
+        monkeypatch.setattr(_tds, "container_memory_limit_bytes", lambda *a, **k: 1024 * 1024 * 1024)
         # the card binds to the governed market reference (as the distillation env does), not a persona dataset
         monkeypatch.setattr(card_candidate, "_dataset", lambda: dataset)
         env = {

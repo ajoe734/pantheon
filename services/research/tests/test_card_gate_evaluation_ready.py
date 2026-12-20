@@ -64,7 +64,7 @@ def test_a_deferred_card_does_not_hold_back_the_plain_spec_behind_it(tmp_path):
     """One long-lived worker: a card deferred for memory stays first in the queue, no other card is tried that tick
     (it would meet the same refusal), and the plain spec queued behind it is still claimed and evaluated."""
     authority = FakeAuthority()
-    queue, worker = _worker(tmp_path, authority, probe=lambda: (700 * MIB, 768 * MIB))
+    queue, worker = _worker(tmp_path, authority, probe=lambda: (700 * MIB, 1024 * MIB))
     first, first_entry = _card(tmp_path, "one")
     second, second_entry = _card(tmp_path, "two")
     plain = _queue_payload(strategy_spec_id="reg-plain-1.0.0", strategy_id="strat-plain")
@@ -107,15 +107,15 @@ def test_memory_returned_by_an_earlier_read_is_released_before_the_guard_refuses
     """Same 90% line and increment: the guard only hands freed heap back to the OS once and re-reads RSS."""
     released = []
     monkeypatch.setattr(revalidation_worker, "release_free_memory", lambda: released.append(1))
-    readings = iter([(700 * MIB, 768 * MIB), (100 * MIB, 768 * MIB)])
+    readings = iter([(700 * MIB, 1024 * MIB), (100 * MIB, 1024 * MIB)])
     assert memory_refusal(lambda: next(readings)) is None and released == [1]
     released.clear()
-    assert memory_refusal(lambda: (700 * MIB, 768 * MIB)).startswith("market_evaluation_over_memory:")
+    assert memory_refusal(lambda: (700 * MIB, 1024 * MIB)).startswith("market_evaluation_over_memory:")
     assert released == [1]  # one release, then the refusal stands
     released.clear()
-    assert memory_refusal(lambda: (100 * MIB, 768 * MIB)) is None and released == []  # nothing to hand back
-    # the cap is not the thing that moved: at (RSS + 448 MiB) * 10 > limit * 9 the answer is still a refusal
-    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None and memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+    assert memory_refusal(lambda: (100 * MIB, 1024 * MIB)) is None and released == []  # nothing to hand back
+    # the cap is not the thing that moved: at (RSS + 640 MiB) * 10 > limit * 9 the answer is still a refusal
+    assert memory_refusal(lambda: (282 * MIB, 1024 * MIB)) is not None and memory_refusal(lambda: (281 * MIB, 1024 * MIB)) is None
 
 
 def test_release_free_memory_is_safe_without_malloc_trim(monkeypatch):
@@ -156,7 +156,7 @@ def _card(tmp_path: Path, name: str = "alpha", *, screened: bool = True, tenant:
     return payload, _registry_entry(payload, spec)
 
 
-def _worker(tmp_path: Path, authority: FakeAuthority, *, resolver=_current_dataset, probe=lambda: (100 * MIB, 768 * MIB),
+def _worker(tmp_path: Path, authority: FakeAuthority, *, resolver=_current_dataset, probe=lambda: (100 * MIB, 1024 * MIB),
             **kwargs):
     queue = AlphaReplicationQueue(tmp_path)
     worker = AlphaRevalidationWorker(
@@ -239,6 +239,29 @@ def test_a_card_whose_pin_no_longer_rederives_is_evaluated_on_the_current_snapsh
     assert resolved["source_dataset_refs"] == [f"daily_bars:{resolved['snapshot_id']}"]
     assert resolved["market_boundary"]["end_day"] == "2026-12-09"
     assert resolved["candidate_pool_market"]["source_refs"] == [f"daily_bars:{resolved['snapshot_id']}"]
+
+
+def test_the_scans_freed_heap_is_handed_back_after_the_market_is_built_and_before_the_gate_reads_it(tmp_path):
+    """The whole-market scan leaves ~260 MiB of freed heap in the process (peak cgroup 911 MiB at the 1024 MiB cap);
+    the resolver returns it to the OS once the market projection exists, never earlier (the scan still needs it) and
+    never after the dataset has been handed to the protocol."""
+    from services.research.alpha_replication import revalidation_worker as worker
+    from services.research import template_demand_search as tds
+
+    _market_store(tmp_path / "store")
+    events: list[str] = []
+    real_market = tds.market_from_dataset
+
+    def market(dataset, **kw):
+        events.append("market_built")
+        return real_market(dataset, **kw)
+
+    resolve = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)
+    with mock.patch.object(tds, "market_from_dataset", market), \
+         mock.patch.object(worker, "release_free_memory", lambda: events.append("released")):
+        resolved = resolve({"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"})
+    assert events == ["market_built", "released"]
+    assert resolved["candidate_pool_market"]["symbols"]  # the released memory was not the data
 
 
 def test_a_short_history_symbol_is_not_selected(tmp_path):
@@ -382,7 +405,7 @@ def test_the_reason_reaches_the_controller_state_and_the_card_is_not_approved_wh
         raise gmd.GovernedMarketDatasetError("daily_bars_store_stale", "newest stored day is 40 days old")
 
     config.dataset_resolver = down
-    config.memory_probe = lambda: (100 * MIB, 768 * MIB)
+    config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
     draft = {"registry_id": "reg-draft", "artifact_type": "strategy_spec", "artifact_state": "draft", "checksum": "c",
              "version": "1", "metadata": {"tenant_id": "tenant-a", "strategy_spec": {"metadata": {
                  "card_wiring": {"status": "gate_ready"}}}}}
@@ -551,23 +574,35 @@ def test_the_claim_lease_outlasts_the_slowest_evaluation_and_a_hung_one_turns_un
         state_path=tmp_path / "hb" / "state.json", seed_store_path=tmp_path / "s", authority=FakeAuthority(),
         admission_store=ReplicationAdmissionStore(tmp_path))
     config.evaluation_heartbeat_seconds, config.evaluation_max_seconds = 0.05, 0.4
-    path = tmp_path / "hb" / "state.json"
-    before = path.stat().st_mtime
-    with _evaluation_guard(config, state, store)():
-        time.sleep(0.2)
-        assert path.stat().st_mtime > before  # fresh during the evaluation
-        time.sleep(0.5)  # a hung evaluation: past the bound the heartbeat has stopped
-        stopped_at = path.stat().st_mtime
+    before = store.path.stat().st_mtime_ns
+    first_saved = threading.Event()
+    heartbeat = None
+    save = store.save
+
+    def observe_save(current: ControllerState) -> None:
+        nonlocal heartbeat
+        save(current)
+        if not first_saved.is_set():
+            heartbeat = threading.current_thread()
+            first_saved.set()
+
+    with mock.patch.object(store, "save", observe_save), _evaluation_guard(config, state, store)():
+        # A save started before the deadline can still be flushing when the test thread wakes.
+        assert first_saved.wait(timeout=2), "no evaluation heartbeat was saved"
+        assert store.path.stat().st_mtime_ns > before
+        time.sleep(0.5)  # keep the evaluation open past its 0.4 s deadline
+        stopped_at = store.path.stat().st_mtime_ns
         time.sleep(0.3)
-        assert path.stat().st_mtime == stopped_at  # the health file ages out: the container turns unhealthy
+        assert store.path.stat().st_mtime_ns == stopped_at  # the health file ages out
+    assert heartbeat is not None and not heartbeat.is_alive()
     assert _controller_lease_seconds(config) == config.interval_seconds + 30  # no card path: unchanged
     config.card_registrar, config.evaluation_max_seconds = object(), CARD_EVALUATION_MAX_SECONDS
     assert _controller_lease_seconds(config) == config.interval_seconds + 30 + CARD_EVALUATION_MAX_SECONDS
 
 
 @pytest.mark.parametrize("probe, expected", [
-    (lambda: (700 * MIB, 768 * MIB), "market_evaluation_over_memory:"),
-    (lambda: (None, 768 * MIB), "market_evaluation_over_memory:unreadable+"),
+    (lambda: (700 * MIB, 1024 * MIB), "market_evaluation_over_memory:"),
+    (lambda: (None, 1024 * MIB), "market_evaluation_over_memory:unreadable+"),
     (lambda: (100 * MIB, None), ":unreadable"),
 ])
 def test_over_the_memory_limit_names_the_reason_and_spends_nothing(tmp_path, probe, expected):
@@ -579,7 +614,7 @@ def test_over_the_memory_limit_names_the_reason_and_spends_nothing(tmp_path, pro
     result = pr.run(worker)
     _assert_deferred_costs_nothing(queue, authority, pr, payload, expected)
     assert result["deferred"][0]["reason"].startswith("market_evaluation_over_memory")
-    assert memory_refusal(lambda: (100 * MIB, 768 * MIB)) is None
+    assert memory_refusal(lambda: (100 * MIB, 1024 * MIB)) is None
     assert MARKET_EVALUATION_LOCK.acquire(blocking=False)  # a deferred card released the lock
     MARKET_EVALUATION_LOCK.release()
 
@@ -689,7 +724,7 @@ def test_unattested_survivorship_defers_before_approval_and_spends_nothing(tmp_p
     assert raised.value.code == "survivorship_unattested"
     # the admission readiness check names it, so Governance is never asked
     readiness = replication_controller.card_evaluation_readiness(
-        SimpleNamespace(memory_probe=lambda: (100 * MIB, 768 * MIB), dataset_resolver=resolver))
+        SimpleNamespace(memory_probe=lambda: (100 * MIB, 1024 * MIB), dataset_resolver=resolver))
     reason = readiness({}, {})
     assert reason.startswith("evaluation_data_unavailable:GovernedMarketDatasetError") and "survivorship_unattested" in reason
     # at evaluation time the entry stays pending with 0 attempts and no family trial
@@ -703,9 +738,9 @@ def test_unattested_survivorship_defers_before_approval_and_spends_nothing(tmp_p
 
 
 def test_a_card_deferred_for_retained_memory_is_evaluated_once_the_process_image_is_replaced(tmp_path):
-    """Queued small starvation (Dev, actual store): one evaluation leaves the process far above the 243 MiB start
+    """Queued small starvation (Dev, actual store): one evaluation leaves the process far above the 281 MiB start
     line, so the next card was deferred on every tick. Measured residency is modelled as the process RSS; the
-    replacement the controller asks for between ticks resets it. The guard itself (probe, 90%, 448 MiB) is the
+    replacement the controller asks for between ticks resets it. The guard itself (probe, 90%, 640 MiB) is the
     real one and unchanged."""
     from services.research.alpha_replication.replication_controller import (
         MARKET_WORK_DONE,
@@ -714,7 +749,7 @@ def test_a_card_deferred_for_retained_memory_is_evaluated_once_the_process_image
 
     image = {"rss": 100 * MIB, "replaced": 0}
     authority = FakeAuthority()
-    queue, worker = _worker(tmp_path, authority, probe=lambda: (image["rss"], 768 * MIB))
+    queue, worker = _worker(tmp_path, authority, probe=lambda: (image["rss"], 1024 * MIB))
     large, large_entry = _card(tmp_path, "large")
     small, small_entry = _card(tmp_path, "small")
     for payload in (large, small):
@@ -747,7 +782,7 @@ def test_a_card_deferred_for_retained_memory_is_evaluated_once_the_process_image
 def test_without_a_replacement_the_second_card_stays_deferred_on_the_unchanged_guard(tmp_path):
     image_rss = {"rss": 100 * MIB}
     authority = FakeAuthority()
-    queue, worker = _worker(tmp_path, authority, probe=lambda: (image_rss["rss"], 768 * MIB))
+    queue, worker = _worker(tmp_path, authority, probe=lambda: (image_rss["rss"], 1024 * MIB))
     large, large_entry = _card(tmp_path, "large")
     small, small_entry = _card(tmp_path, "small")
     for payload in (large, small):
@@ -760,10 +795,10 @@ def test_without_a_replacement_the_second_card_stays_deferred_on_the_unchanged_g
             image_rss["rss"] = 700 * MIB
         deferred.append(len(result["deferred"]))
     assert deferred == [0, 1, 1] and len(pr.gate_requests) == 1
-    # the line is the documented one: refused above 243.2 MiB, started at or below it
+    # the line is the documented one: refused above 281.6 MiB, started at or below it
     from services.research.alpha_replication.revalidation_worker import memory_refusal
 
-    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) and memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+    assert memory_refusal(lambda: (282 * MIB, 1024 * MIB)) and memory_refusal(lambda: (281 * MIB, 1024 * MIB)) is None
 
 
 class ReceiptsDown(FakeAuthority):
@@ -791,7 +826,7 @@ def _two_cards(tmp_path, authority, probe):
 
 
 def test_a_gate_whose_receipt_fails_still_counts_against_the_one_card_per_tick_bound(tmp_path):
-    queue, worker, pr, _large, small = _two_cards(tmp_path, ReceiptsDown(99), lambda: (100 * MIB, 768 * MIB))
+    queue, worker, pr, _large, small = _two_cards(tmp_path, ReceiptsDown(99), lambda: (100 * MIB, 1024 * MIB))
     for tick in (1, 2):
         result = pr.run(worker)
         assert len(pr.gate_requests) == tick and result["card_evaluations"] == 1 and len(result["errors"]) == 1
@@ -807,7 +842,7 @@ def test_memory_retained_by_a_gate_whose_receipt_failed_still_replaces_the_image
     )
 
     image = {"rss": 100 * MIB, "replaced": 0}
-    queue, worker, pr, large, small = _two_cards(tmp_path, ReceiptsDown(1), lambda: (image["rss"], 768 * MIB))
+    queue, worker, pr, large, small = _two_cards(tmp_path, ReceiptsDown(1), lambda: (image["rss"], 1024 * MIB))
 
     def exec_again(*_args: Any) -> None:
         image.update(rss=100 * MIB, replaced=image["replaced"] + 1)
@@ -887,7 +922,7 @@ def test_every_card_market_read_marks_the_image_for_the_templates(tmp_path, refu
     assert CARD_MARKET_READ.is_set()
     CARD_MARKET_READ.clear()
     replication_controller.card_evaluation_readiness(
-        SimpleNamespace(memory_probe=lambda: (100 * MIB, 768 * MIB), dataset_resolver=resolver))({}, {})
+        SimpleNamespace(memory_probe=lambda: (100 * MIB, 1024 * MIB), dataset_resolver=resolver))({}, {})
     assert CARD_MARKET_READ.is_set()
 
 
@@ -929,7 +964,7 @@ def _late_refusal_image(tmp_path, monkeypatch):
             event.clear()
 
     monkeypatch.setattr(replication_controller.os, "execv", exec_again)
-    return state, resolver, lambda: (state["rss"], 768 * MIB)
+    return state, resolver, lambda: (state["rss"], 1024 * MIB)
 
 
 def _replace_after(result: dict[str, Any], admissions: tuple[str, ...] = ()) -> None:
@@ -1039,7 +1074,7 @@ def test_card_deferral_protects_non_card_market_dataset_spec_and_preserves_light
         plain_light_payload["strategy_spec_id"]: plain_light_entry,
     }
     authority = FakeAuthority()
-    probe_mem = (lambda: (100 * MIB, 768 * MIB)) if mode == "template_lock_100mib" else (lambda: (700 * MIB, 768 * MIB))
+    probe_mem = (lambda: (100 * MIB, 1024 * MIB)) if mode == "template_lock_100mib" else (lambda: (700 * MIB, 1024 * MIB))
     queue, worker = _worker(tmp_path, authority, resolver=resolver, probe=probe_mem)
     for e in (card_entry, plain_market_entry, plain_light_entry):
         queue.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
@@ -1119,7 +1154,7 @@ def test_non_card_market_dataset_retention_accounts_for_memory_and_recovers_via_
 
     p1, e1 = make_plain_market("pm1")
     p2, e2 = make_plain_market("pm2")
-    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=lambda: (state["rss"], 768 * MIB))
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=lambda: (state["rss"], 1024 * MIB))
     for entry in (e1, e2):
         queue.enqueue(replication_controller._queue_payload_from_registry_entry(entry, tenant_id="tenant-a"))
     pr = Probe(tmp_path, {p1["strategy_spec_id"]: e1, p2["strategy_spec_id"]: e2})
@@ -1206,7 +1241,7 @@ def test_inline_protocol_specs_are_protected_by_lock_memory_guard_and_keep_light
         plain_payload["strategy_spec_id"]: plain_entry,
     }
     authority = FakeAuthority()
-    probe_mem = (lambda: (100 * MIB, 768 * MIB)) if mode == "template_lock_100mib" else (lambda: (700 * MIB, 768 * MIB))
+    probe_mem = (lambda: (100 * MIB, 1024 * MIB)) if mode == "template_lock_100mib" else (lambda: (700 * MIB, 1024 * MIB))
     queue, worker = _worker(tmp_path, authority, resolver=None, probe=probe_mem)
     for e in (card_entry, inline_entry, plain_entry):
         queue.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
@@ -1239,7 +1274,7 @@ def test_inline_protocol_specs_are_protected_by_lock_memory_guard_and_keep_light
 def test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement(tmp_path, monkeypatch):
     """Inline protocol-capable specs share the per-tick market-work limit and retention accounting
     (``CARD_MARKET_READ``, ``market_evaluations``, ``MARKET_WORK_DONE``, and image replacement) without
-    breaking the unchanged 90%/448 MiB memory guard."""
+    breaking the unchanged 90%/640 MiB memory guard."""
     # Part 1: 3 inline protocol specs + 1 lightweight plain spec -> 1 protocol call in tick 1, lightweight evaluated.
     dir1 = tmp_path / "part1"
     dir1.mkdir()
@@ -1253,7 +1288,7 @@ def test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement(
 
     entries1 = {p["strategy_spec_id"]: e for p, e in inline_pairs}
     entries1[plain_payload["strategy_spec_id"]] = plain_entry
-    queue1, worker1 = _worker(dir1, FakeAuthority(), resolver=None, probe=lambda: (100 * MIB, 768 * MIB))
+    queue1, worker1 = _worker(dir1, FakeAuthority(), resolver=None, probe=lambda: (100 * MIB, 1024 * MIB))
     for _, e in [*inline_pairs, (plain_payload, plain_entry)]:
         queue1.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
 
@@ -1292,7 +1327,7 @@ def test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement(
 
     inline_p, inline_e = _inline_protocol_entry("reg-inline-first-1.0.0", "strat-inline-first")
     card_p, card_e = _card(dir2, "after-inline")
-    queue2, worker2 = _worker(dir2, FakeAuthority(), probe=lambda: (state["rss"], 768 * MIB))
+    queue2, worker2 = _worker(dir2, FakeAuthority(), probe=lambda: (state["rss"], 1024 * MIB))
     for e in (inline_e, card_e):
         queue2.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
 
@@ -1337,8 +1372,8 @@ def test_inline_protocol_specs_respect_per_tick_limit_and_retention_replacement(
     assert r3["card_evaluations"] == 1 and r3["market_evaluations"] == 1
     assert queue2.get_entry("tenant-a", card_p["strategy_spec_id"])["status"] == "rejected"
     assert queue2.get_entry("tenant-a", card_p["strategy_spec_id"])["attempt_count"] == 1
-    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
-    assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+    assert memory_refusal(lambda: (282 * MIB, 1024 * MIB)) is not None
+    assert memory_refusal(lambda: (281 * MIB, 1024 * MIB)) is None
 
 
 def _stale_pin_non_card_entry(spec_id: str, strategy_id: str, pin_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1378,7 +1413,7 @@ def test_stale_pinned_non_card_reads_are_bounded_per_tick_without_spending_trial
 
     entries = {p["strategy_spec_id"]: e for p, e in stale_pairs}
     entries[plain_payload["strategy_spec_id"]] = plain_entry
-    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 768 * MIB))
+    queue, worker = _worker(tmp_path, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 1024 * MIB))
     for _, e in [*stale_pairs, (plain_payload, plain_entry)]:
         queue.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
 
@@ -1424,7 +1459,7 @@ def test_entry_specific_data_refusal_does_not_starve_valid_card_queued_behind_it
     stale1_p, stale1_e = _stale_pin_non_card_entry(
         "reg-stale-one-1.0.0", "strat-stale-one", "gmd-2026-12-09-000000000001")
     card1_p, card1_e = _card(dir1, "current-one")
-    queue1, worker1 = _worker(dir1, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 768 * MIB))
+    queue1, worker1 = _worker(dir1, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 1024 * MIB))
     for e in (stale1_e, card1_e):
         queue1.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
     pr1 = Probe(dir1, {stale1_p["strategy_spec_id"]: stale1_e, card1_p["strategy_spec_id"]: card1_e})
@@ -1457,7 +1492,7 @@ def test_entry_specific_data_refusal_does_not_starve_valid_card_queued_behind_it
     s1_p, s1_e = _stale_pin_non_card_entry("reg-s1-1.0.0", "strat-s1", "gmd-2026-12-09-000000000001")
     s2_p, s2_e = _stale_pin_non_card_entry("reg-s2-1.0.0", "strat-s2", "gmd-2026-12-09-000000000002")
     card2_p, card2_e = _card(dir2, "current-two")
-    queue2, worker2 = _worker(dir2, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 768 * MIB))
+    queue2, worker2 = _worker(dir2, FakeAuthority(), resolver=resolver, probe=lambda: (100 * MIB, 1024 * MIB))
     for e in (s1_e, s2_e, card2_e):
         queue2.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
     pr2 = Probe(dir2, {
@@ -1546,7 +1581,7 @@ def test_failed_tick_after_terminal_card_keeps_market_work_done_and_recovers_sma
         authority=FakeAuthority(), admission_store=ReplicationAdmissionStore(data_dir),
         dataset_resolver=_current_dataset,
     )
-    config.memory_probe = lambda: (sim["rss"], 768 * MIB)
+    config.memory_probe = lambda: (sim["rss"], 1024 * MIB)
 
     # Tick 1: large card reaches terminal rejected, then os.replace on metrics fails before run_once returns.
     with pytest.raises(OSError, match="simulated metrics replace failure"):
@@ -1561,12 +1596,12 @@ def test_failed_tick_after_terminal_card_keeps_market_work_done_and_recovers_sma
     replication_controller.replace_process_image_for_card({})
     assert sim["replaced"] == 0
 
-    # Tick 2: small card is deferred at 734003200+469762048:805306368, attempt 0; exec replaces the image.
+    # Tick 2: small card is deferred at 734003200+671088640:1073741824, attempt 0; exec replaces the image.
     tick2 = run_controller_tick(config=config, state=state, store=store, writer=None)
     assert tick2["reconcile"]["deferred"] == [{
         "tenant_id": "tenant-a",
         "strategy_spec_id": small_p["strategy_spec_id"],
-        "reason": f"market_evaluation_over_memory:{700 * MIB}+{448 * MIB}:{768 * MIB}",
+        "reason": f"market_evaluation_over_memory:{700 * MIB}+{640 * MIB}:{1024 * MIB}",
     }]
     assert queue.get_entry("tenant-a", small_p["strategy_spec_id"])["attempt_count"] == 0
     replication_controller.replace_process_image_for_card(tick2)
@@ -1580,8 +1615,8 @@ def test_failed_tick_after_terminal_card_keeps_market_work_done_and_recovers_sma
     assert queue.get_entry("tenant-a", small_p["strategy_spec_id"])["attempt_count"] == 1
     assert protocol_calls == [large_p["strategy_id"], small_p["strategy_id"]]
     assert gate_calls == [large_p["strategy_spec_id"], small_p["strategy_spec_id"]]
-    assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
-    assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+    assert memory_refusal(lambda: (282 * MIB, 1024 * MIB)) is not None
+    assert memory_refusal(lambda: (281 * MIB, 1024 * MIB)) is None
 
 
 def test_failed_tick_after_late_refusal_preserves_refusal_throttling(tmp_path, monkeypatch):
@@ -1637,7 +1672,7 @@ def test_failed_tick_after_late_refusal_preserves_refusal_throttling(tmp_path, m
         authority=FakeAuthority(), admission_store=ReplicationAdmissionStore(data_dir),
         dataset_resolver=late_refusal_resolver,
     )
-    config.memory_probe = lambda: (sim["rss"], 768 * MIB)
+    config.memory_probe = lambda: (sim["rss"], 1024 * MIB)
 
     with pytest.raises(OSError, match="metrics replace failed on refused tick"):
         run_controller_tick(config=config, state=state, store=store, writer=None)
@@ -1772,7 +1807,7 @@ def test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_
         plain_p = _queue_payload(strategy_spec_id="reg-plain-light-1.0.0", strategy_id="strat-plain-light")
         plain_e = _registry_entry(plain_p, plain_spec)
         queue_a, worker_a = _worker(dir_a, FakeAuthority(), resolver=switched_resolver,
-                                    probe=lambda: (sim["rss"], 768 * MIB))
+                                    probe=lambda: (sim["rss"], 1024 * MIB))
         for e in (slow_e, small_e, plain_e):
             queue_a.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
         pr_a = Probe(dir_a, {
@@ -1812,9 +1847,9 @@ def test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_
         wait_daemon_exit()
         use_healthy["enabled"] = True
 
-        # Tick 2: small & slow defer at 367001600+469762048:805306368, MARKET_READ_REFUSED promoted, 0 gate on cards.
+        # Tick 2: small & slow defer at 367001600+671088640:1073741824, MARKET_READ_REFUSED promoted, 0 gate on cards.
         t2 = pr_a.run(worker_a)
-        assert all(d["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        assert all(d["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{640 * MIB}:{1024 * MIB}"
                    for d in t2["deferred"])
         assert revalidation_worker.MARKET_READ_REFUSED.is_set()
         assert not MARKET_READ_RETENTION_PENDING.is_set()
@@ -1847,7 +1882,7 @@ def test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_
         use_healthy["enabled"] = True
 
         t5 = pr_a.run(worker_a)
-        assert t5["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        assert t5["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{640 * MIB}:{1024 * MIB}"
         assert revalidation_worker.MARKET_READ_REFUSED.is_set()
         assert not replication_controller.MARKET_WORK_DONE.is_set()
         _replace_after(t5)
@@ -1861,8 +1896,8 @@ def test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_
         assert t6["card_evaluations"] == 1
         assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["status"] == "rejected"
         assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 1
-        assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
-        assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+        assert memory_refusal(lambda: (282 * MIB, 1024 * MIB)) is not None
+        assert memory_refusal(lambda: (281 * MIB, 1024 * MIB)) is None
 
         # Part B: Control at 100 MiB (daemon finishes without raising RSS -> evaluates immediately with 0 execv).
         exec_again()
@@ -1879,7 +1914,7 @@ def test_timed_out_survivorship_read_delayed_retention_recovers_small_card_with_
         ctrl_slow_p, ctrl_slow_e = _card(dir_b, "ctrl-slow")
         ctrl_small_p, ctrl_small_e = _card(dir_b, "ctrl-small")
         queue_b, worker_b = _worker(dir_b, FakeAuthority(), resolver=switched_resolver,
-                                    probe=lambda: (sim["rss"], 768 * MIB))
+                                    probe=lambda: (sim["rss"], 1024 * MIB))
         for e in (ctrl_slow_e, ctrl_small_e):
             queue_b.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
         pr_b = Probe(dir_b, {
@@ -2044,7 +2079,7 @@ def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_ret
         plain_p = _queue_payload(strategy_spec_id="reg-plain-ca-1.0.0", strategy_id="strat-plain-ca")
         plain_e = _registry_entry(plain_p, plain_spec)
         queue_a, worker_a = _worker(dir_a, FakeAuthority(), resolver=switched_resolver,
-                                    probe=lambda: (sim["rss"], 768 * MIB))
+                                    probe=lambda: (sim["rss"], 1024 * MIB))
         for e in (slow_e, plain_e):
             queue_a.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
         pr_a = Probe(dir_a, {
@@ -2079,7 +2114,7 @@ def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_ret
 
         t4 = pr_a.run(worker_a)
         assert [d["reason"] for d in t4["deferred"]] == [
-            f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+            f"market_evaluation_over_memory:{350 * MIB}+{640 * MIB}:{1024 * MIB}"
         ]
         assert revalidation_worker.MARKET_READ_REFUSED.is_set()
         assert not MARKET_READ_RETENTION_PENDING.is_set()
@@ -2112,7 +2147,7 @@ def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_ret
         use_healthy["enabled"] = True
 
         t7 = pr_a.run(worker_a)
-        assert t7["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        assert t7["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{640 * MIB}:{1024 * MIB}"
         _replace_after(t7)
         assert sim["replaced"] == 1
         sim["clock"] += replication_controller.REFUSED_READ_REPLACE_SECONDS
@@ -2121,8 +2156,8 @@ def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_ret
         t8 = pr_a.run(worker_a)
         assert t8["card_evaluations"] == 1
         assert queue_a.get_entry("tenant-a", retry_p["strategy_spec_id"])["attempt_count"] == 1
-        assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
-        assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+        assert memory_refusal(lambda: (282 * MIB, 1024 * MIB)) is not None
+        assert memory_refusal(lambda: (281 * MIB, 1024 * MIB)) is None
 
         # Part B: valid attestation + 3 cards -> tick 1 evaluates card 1 with unknown corporate_action_halts,
         # ticks 2-3 bound live CA readers and loads to 1, release lets cards 2 & 3 evaluate cleanly.
@@ -2139,7 +2174,7 @@ def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_ret
         dir_b.mkdir()
         cards_b = [_card(dir_b, f"valid-{i}") for i in (1, 2, 3)]
         queue_b, worker_b = _worker(dir_b, FakeAuthority(), resolver=switched_resolver,
-                                    probe=lambda: (sim["rss"], 768 * MIB))
+                                    probe=lambda: (sim["rss"], 1024 * MIB))
         for _p, e in cards_b:
             queue_b.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
         pr_b = Probe(dir_b, {p["strategy_spec_id"]: e for p, e in cards_b})
@@ -2189,7 +2224,7 @@ def test_timed_out_corporate_action_read_bounds_overlap_and_recovers_delayed_ret
         dir_c.mkdir()
         c_p, c_e = _card(dir_c, "ctrl-ca")
         queue_c, worker_c = _worker(dir_c, FakeAuthority(), resolver=switched_resolver,
-                                    probe=lambda: (sim["rss"], 768 * MIB))
+                                    probe=lambda: (sim["rss"], 1024 * MIB))
         queue_c.enqueue(replication_controller._queue_payload_from_registry_entry(c_e, tenant_id="tenant-a"))
         pr_c = Probe(dir_c, {c_p["strategy_spec_id"]: c_e})
 
@@ -2332,7 +2367,7 @@ def test_failed_daily_bars_read_bounds_overlap_and_recovers_delayed_retention(tm
         plain_p = _queue_payload(strategy_spec_id="reg-plain-db-1.0.0", strategy_id="strat-plain-db")
         plain_e = _registry_entry(plain_p, plain_spec)
         queue_a, worker_a = _worker(dir_a, FakeAuthority(), resolver=real_resolver,
-                                    probe=lambda: (sim["rss"], 768 * MIB))
+                                    probe=lambda: (sim["rss"], 1024 * MIB))
         for e in (slow_e, small_e, plain_e):
             queue_a.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
         pr_a = Probe(dir_a, {
@@ -2371,7 +2406,7 @@ def test_failed_daily_bars_read_bounds_overlap_and_recovers_delayed_retention(tm
         wait_siblings_exit()
 
         t4 = pr_a.run(worker_a)
-        assert all(d["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        assert all(d["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{640 * MIB}:{1024 * MIB}"
                    for d in t4["deferred"])
         assert revalidation_worker.MARKET_READ_REFUSED.is_set()
         assert not MARKET_READ_RETENTION_PENDING.is_set()
@@ -2402,7 +2437,7 @@ def test_failed_daily_bars_read_bounds_overlap_and_recovers_delayed_retention(tm
         wait_siblings_exit()
 
         t7 = pr_a.run(worker_a)
-        assert t7["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{448 * MIB}:{768 * MIB}"
+        assert t7["deferred"][0]["reason"] == f"market_evaluation_over_memory:{350 * MIB}+{640 * MIB}:{1024 * MIB}"
         _replace_after(t7)
         assert sim["replaced"] == 1  # throttled inside 900s window
         sim["clock"] += replication_controller.REFUSED_READ_REPLACE_SECONDS
@@ -2413,8 +2448,8 @@ def test_failed_daily_bars_read_bounds_overlap_and_recovers_delayed_retention(tm
         assert t8["card_evaluations"] == 1
         assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["status"] == "rejected"
         assert queue_a.get_entry("tenant-a", slow_p["strategy_spec_id"])["attempt_count"] == 1
-        assert memory_refusal(lambda: (244 * MIB, 768 * MIB)) is not None
-        assert memory_refusal(lambda: (243 * MIB, 768 * MIB)) is None
+        assert memory_refusal(lambda: (282 * MIB, 1024 * MIB)) is not None
+        assert memory_refusal(lambda: (281 * MIB, 1024 * MIB)) is None
 
         # Part B: 100 MiB control evaluates directly with 0 execv once siblings exit.
         exec_again()
@@ -2429,7 +2464,7 @@ def test_failed_daily_bars_read_bounds_overlap_and_recovers_delayed_retention(tm
         c_slow_p, c_slow_e = _card(dir_b, "ctrl-db-slow")
         c_small_p, c_small_e = _card(dir_b, "ctrl-db-small")
         queue_b, worker_b = _worker(dir_b, FakeAuthority(), resolver=real_resolver,
-                                    probe=lambda: (sim["rss"], 768 * MIB))
+                                    probe=lambda: (sim["rss"], 1024 * MIB))
         for e in (c_slow_e, c_small_e):
             queue_b.enqueue(replication_controller._queue_payload_from_registry_entry(e, tenant_id="tenant-a"))
         pr_b = Probe(dir_b, {

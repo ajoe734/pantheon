@@ -10,6 +10,7 @@ read API (a different service), which serves the persona's bound model.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import logging
@@ -368,7 +369,7 @@ def world(tmp_path_factory):
                 return R
 
         def factory(child):
-            w.oos_judged.append(child["artifact_id"])
+            w.oos_judged.append(copy.deepcopy(child))
             return {"family": family_id}
 
         return Gate(), factory
@@ -444,8 +445,24 @@ def _sessions(world: World, persona_id: str) -> list[dict]:
     return [s for s in world.training.store.list_sessions() if s.get("persona_id") == persona_id]
 
 
-def test_better_candidate_creates_a_candidate_child_and_leaves_the_session_active(world):
-    run = _run(world, "artifact-retrain-better-v1", "dec-better-001")
+def _registered_id(parent_id: str, decision_id: str) -> str:
+    return f"{parent_id}-retrain-{hashlib.sha256(decision_id.encode()).hexdigest()[:10]}"
+
+
+def test_better_candidate_creates_a_candidate_child_and_leaves_the_session_active(world, monkeypatch):
+    parent_id = "artifact-retrain-better-v1"
+    decision_id = "dec-better-001"
+    before = len(world.oos_judged)
+    mutations = []
+    call = world.research._retrain_call
+
+    def observe(**kwargs):
+        if kwargs["service"] == "registry" and kwargs["method"] == "POST":
+            mutations.append((kwargs["url"], copy.deepcopy(kwargs["body"])))
+        return call(**kwargs)
+
+    monkeypatch.setattr(world.research, "_retrain_call", observe)
+    run = _run(world, parent_id, decision_id)
     assert run["status"] == "completed", run
     assert run["outcome"] == "candidate_created", (run.get("outcome_reason"), run.get("rejection"))
     assert run["baseline_metrics"]["sharpe_ratio"] < run["candidate_metrics"]["sharpe_ratio"]
@@ -453,17 +470,32 @@ def test_better_candidate_creates_a_candidate_child_and_leaves_the_session_activ
     assert child_id and child_id != "artifact-retrain-better-v1"
     assert run["parameter_updates"] == {"lookback_bars": 3}
     assert run["out_of_sample_gate"]["passed"] is True and run["out_of_sample_gate"]["window"] == "out_of_sample"
-    assert child_id.startswith("artifact-retrain-better-v1-retrain-")
+    assert child_id == _registered_id(parent_id, decision_id)
     for field in ("session_id", "baseline_job_id", "candidate_job_id", "baseline_eval_id", "candidate_eval_id"):
         assert run[field], field
 
     status, child = _registry_entry(world, child_id)
     assert status == 200, child
     assert child["entry"]["artifact_state"] == "candidate"
-    assert child["entry"]["metadata"]["strategy_artifact"]["parameters"]["lookback_bars"] == 3
-    source_run_ids = child["entry"]["lineage"]["source_run_ids"]
-    assert "dec-better-001" in source_run_ids and run["session_id"] in source_run_ids
-    assert run["candidate_proof_ref"] in source_run_ids
+    judged, = world.oos_judged[before:]
+    registered = child["entry"]["metadata"]["strategy_artifact"]
+    assert judged["artifact_id"] == run["out_of_sample_gate"]["child_artifact_id"]
+    assert registered["artifact_id"] == child["entry"]["registry_id"] == child_id
+    assert registered["parameters"]["lookback_bars"] == 3
+    sources = [decision_id, run["session_id"], run["candidate_proof_ref"]]
+    assert mutations == [(f"{world.registry_server.url}/api/registry/strategy-artifacts/{parent_id}/mutate", {
+        "new_artifact_id": child_id,
+        "new_version": judged["version"],
+        "parameter_updates": run["parameter_updates"],
+        "source_run_ids": sources,
+    })]
+    assert registered["version"] == child["entry"]["version"] == judged["version"]
+    assert registered["lineage"] == judged["lineage"]
+    # The auth fixture has no StrategySpec. The Registry response model emits its optional field as null.
+    assert child["entry"]["lineage"] == {"source_strategy_spec_id": None, **registered["lineage"]}
+    assert registered["lineage"]["source_run_ids"] == sources
+    assert registered["lineage"]["parent_registry_ids"] == [parent_id]
+    assert child["entry"]["producer_run_id"] == run["candidate_proof_ref"]
 
     session = world.training.store.get_session(run["session_id"])
     assert session["status"] == "active" and session.get("ended_at") is None
@@ -475,6 +507,7 @@ def test_better_candidate_creates_a_candidate_child_and_leaves_the_session_activ
     candidate = world.training.store.get_preview_job(run["candidate_job_id"])
     assert baseline["mode"] == "baseline" and baseline["status"] == "completed"
     assert candidate["status"] == "completed"
+    assert candidate["preview"]["evaluation_proof"]["proof_ref"] == run["candidate_proof_ref"]
     assert candidate["preview"]["evaluation_proof"]["backend"]["run_id"].startswith("vbt-real-")
     assert candidate["governance_gate_state"] == "passed"
 
@@ -491,9 +524,34 @@ def test_child_rejected_on_the_untouched_oos_window_is_never_registered(world):
     assert run["out_of_sample_gate"]["window"] == "out_of_sample" and run["out_of_sample_gate"]["passed"] is False
     assert len(world.oos_judged) == before + 1  # Training said "better"; the OOS gate still judged it
     assert not run.get("candidate_artifact_id") and not run.get("registry_writebacks")
-    suffix = __import__("hashlib").sha256(b"dec-better-oos-rejected").hexdigest()[:10]
-    status, _ = _registry_entry(world, f"artifact-retrain-better-v1-retrain-{suffix}")
-    assert status == 404
+    judged_id = world.oos_judged[before]["artifact_id"]
+    assert judged_id == run["out_of_sample_gate"]["child_artifact_id"]
+    for artifact_id in (judged_id, _registered_id("artifact-retrain-better-v1", "dec-better-oos-rejected")):
+        assert _registry_entry(world, artifact_id)[0] == 404
+
+
+def test_existing_candidate_id_alone_can_adopt_another_decisions_child(world):
+    """RC2 counterexample. Characterize the current read_child shortcut for the original owner."""
+    parent_id = "artifact-retrain-better-v1"
+    decision_id = "dec-existing-id"
+    child_id = _registered_id(parent_id, decision_id)
+    status, seeded = _http(
+        "POST", f"{world.registry_server.url}/api/registry/strategy-artifacts/{parent_id}/mutate",
+        world.tokens["RESEARCH_REGISTRY_SERVICE_TOKEN"],
+        {"new_artifact_id": child_id, "new_version": "1.0.1",
+         "parameter_updates": {"lookback_bars": 4}, "source_run_ids": ["dec-other-source"]},
+    )
+    assert status in (200, 201), seeded
+    before = len(world.oos_judged)
+    run = _run(world, parent_id, decision_id)
+    assert run["outcome"] == "candidate_created" and run["candidate_artifact_id"] == child_id
+    assert len(world.oos_judged) == before and not run.get("out_of_sample_gate")
+    status, view = _registry_entry(world, child_id)
+    assert status == 200 and view["entry"]["checksum"] == seeded["entry"]["checksum"]
+    assert view["entry"]["lineage"]["source_run_ids"] == ["dec-other-source"]
+    assert run["parameters"]["decision_id"] == decision_id
+    assert view["entry"]["metadata"]["strategy_artifact"]["parameters"]["lookback_bars"] == 4
+    assert run["parameter_updates"] == {"lookback_bars": 3}
 
 
 def test_evaluation_started_after_the_fixture_date_has_passed_reaches_the_same_outcome(world):
@@ -529,7 +587,7 @@ def test_worse_candidate_creates_no_child(world):
     assert not run.get("candidate_artifact_id")
     assert run["parameter_updates"] == {"lookback_bars": 2}
     assert world.training.store.get_session(run["session_id"])["status"] == "active"
-    status, _ = _registry_entry(world, "artifact-retrain-worse-v1-retrain-" + __import__("hashlib").sha256(b"dec-worse-001").hexdigest()[:10])
+    status, _ = _registry_entry(world, _registered_id("artifact-retrain-worse-v1", "dec-worse-001"))
     assert status == 404
 
 
@@ -704,7 +762,7 @@ def test_startup_resumes_a_run_whose_child_was_registered_but_not_marked_termina
 
     done = _run(world, "artifact-retrain-better-v1", "dec-restart-child")
     assert done["outcome"] == "candidate_created" and done["candidate_artifact_id"]
-    child_status, _ = _registry_entry(world, done["candidate_artifact_id"])
+    child_status, original = _registry_entry(world, done["candidate_artifact_id"])
     assert child_status == 200
     mutates_before = [p for p in world.log.paths() if p.endswith("/mutate")]
     _as_left_by_a_restart(world, done, drop=("outcome", "outcome_reason"))
@@ -713,6 +771,7 @@ def test_startup_resumes_a_run_whose_child_was_registered_but_not_marked_termina
     resumed = _wait(TestClient(world.research.app), done["run_id"])
     assert resumed["status"] == "completed" and resumed["outcome"] == "candidate_created", resumed
     assert resumed["candidate_artifact_id"] == done["candidate_artifact_id"]
+    assert _registry_entry(world, resumed["candidate_artifact_id"]) == (200, original)
     assert [p for p in world.log.paths() if p.endswith("/mutate")] == mutates_before
     _no_second_session_run_or_child(world, "dec-restart-child", PERSONA_BETTER, done, resumed)
 

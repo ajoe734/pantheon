@@ -31,9 +31,6 @@ from ooda_loop_packet import (  # noqa: E402
 from stage_transition import assert_complete_replay_path, validate_status_transition  # noqa: E402
 
 
-EVIDENCE_DIR = REPO_ROOT / "support" / "evidence" / "OODA-E2E-PROOF"
-FULL_PACKET_PATH = EVIDENCE_DIR / "full_packet.json"
-CLOSURE_SUMMARY_PATH = EVIDENCE_DIR / "closure_summary.md"
 GENERATED_AT = "2026-05-18T03:10:00Z"
 PACKET_ID = "ooda-e2e-007-full-packet"
 
@@ -77,7 +74,7 @@ TRANSITION_TESTS = [
 ]
 
 
-def test_full_ooda_packet_closure_runs_transition_tests_and_writes_evidence() -> None:
+def test_full_ooda_packet_closure_runs_transition_tests_and_writes_evidence(tmp_path: Path) -> None:
     transition_results = _run_transition_tests()
     full_packet = build_full_packet(transition_results)
 
@@ -96,10 +93,10 @@ def test_full_ooda_packet_closure_runs_transition_tests_and_writes_evidence() ->
     assert len(full_packet["sub_test_evidence"]) == 6
     assert len(full_packet["artifact_ids"]) >= 12
 
-    write_evidence(full_packet)
-    written = json.loads(FULL_PACKET_PATH.read_text(encoding="utf-8"))
+    packet_path, summary_path = write_evidence(full_packet, tmp_path)
+    written = json.loads(packet_path.read_text(encoding="utf-8"))
     assert written["ooda_packet"] == ooda_packet
-    assert CLOSURE_SUMMARY_PATH.exists()
+    assert summary_path.exists()
 
 
 def _run_transition_tests() -> list[dict[str, Any]]:
@@ -285,13 +282,15 @@ def build_full_packet(transition_results: list[dict[str, Any]]) -> dict[str, Any
     }
 
 
-def write_evidence(full_packet: dict[str, Any]) -> None:
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    FULL_PACKET_PATH.write_text(
+def write_evidence(full_packet: dict[str, Any], tmp_path: Path) -> tuple[Path, Path]:
+    packet_path = tmp_path / "full_packet.json"
+    summary_path = tmp_path / "closure_summary.md"
+    packet_path.write_text(
         json.dumps(full_packet, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    CLOSURE_SUMMARY_PATH.write_text(_render_summary(full_packet), encoding="utf-8")
+    summary_path.write_text(_render_summary(full_packet), encoding="utf-8")
+    return packet_path, summary_path
 
 
 def _stage_transitions(packet_id: str) -> list[dict[str, Any]]:

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,12 @@ from services.search.filters import (
     SearchCapabilityUnavailableError,
     SearchFilters,
     SearchPolicyError,
+    SearchRequest,
+)
+from services.search.evaluation.replay_context import (
+    ReplayContextError,
+    build_replay_context,
+    configured_signing_key,
 )
 from services.search.local_embeddings import LocalEmbeddingEngine
 from services.search.zh_segmentation import lexical_text
@@ -963,6 +970,7 @@ class PostgresRetrievalBackend:
         latency_ms: float,
         caller_decision_type: str | None = None,
         source_event_id: str | None = None,
+        request: SearchRequest | None = None,
     ) -> str:
         """Record one served query. Raises on failure so a query is never served unlogged."""
         tenant = getattr(context, "tenant_id", "default") or "default"
@@ -972,6 +980,30 @@ class PostgresRetrievalBackend:
             missing.append("caller_decision_type")
         if not source_event_id:
             missing.append("source_event_id")
+        query_log_id = str(uuid.uuid4())
+        signing_key = configured_signing_key()
+        replay_context_json: str | None = None
+        if (
+            request is not None
+            and signing_key is not None
+            and request.retrieval_mode != "structured_alpha"
+            and request.structured_alpha is None
+        ):
+            if request.request_id != request_id:
+                raise ReplayContextError("access_context_mismatch", "request_id")
+            receipt = build_replay_context(
+                request,
+                context,
+                query_log_id=query_log_id,
+                signing_key=signing_key,
+                query_text=query,
+            )
+            replay_context_json = json.dumps(
+                receipt,
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         with self._get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (tenant,))
@@ -981,11 +1013,13 @@ class PostgresRetrievalBackend:
                 private = bool(persona)
                 cur.execute(
                     """INSERT INTO retrieval_query_log
-                       (tenant_id, persona_id, workspace_id, persona_private, request_id, query_text,
+                       (query_log_id, tenant_id, persona_id, workspace_id, persona_private, request_id, query_text,
                         caller_decision_type, source_event_id, attribution_missing_reason,
-                        retrieval_mode, model_name, returned_ids, returned_source_event_ids, latency_ms)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING query_log_id""",
+                        retrieval_mode, model_name, returned_ids, returned_source_event_ids, latency_ms,
+                        replay_context)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb) RETURNING query_log_id""",
                     (
+                        query_log_id,
                         tenant, persona, getattr(context, "workspace_id", None), private, request_id, query,
                         caller_decision_type, source_event_id,
                         ("missing:" + ",".join(missing)) if missing else None,
@@ -993,6 +1027,7 @@ class PostgresRetrievalBackend:
                         [h.id for h in hits],
                         [str(h.metadata.get("source_event_id") or h.evidence_item_id or h.id) for h in hits],
                         float(latency_ms),
+                        replay_context_json,
                     ),
                 )
                 row = cur.fetchone()

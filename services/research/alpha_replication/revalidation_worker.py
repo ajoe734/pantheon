@@ -176,7 +176,7 @@ MAX_CARD_EVALUATIONS_PER_TICK = 1
 # --- the two whole-market evaluations that share one worker container -----------------------------------------
 # CARD-GATE-EVALUATION-READY-20261210: the scheduled AlphaTemplate evaluation (a thread of the alpha-replication
 # worker, wrapped by ``replication_controller.start_template_evaluation``) and one hypothesis-card gate evaluation
-# each hold a 60-symbol governed dataset in memory. The container limit is 768 MB, so the two never run at the same
+# each hold a 60-symbol governed dataset in memory. The container limit is 1024 MiB, so the two never run at the same
 # time. The weekly batch waits for a card evaluation (a background cycle with hours of slack); a card evaluation
 # never waits: it is deferred, with a named reason and nothing spent, while a batch runs.
 MARKET_EVALUATION_LOCK = threading.Lock()
@@ -209,9 +209,10 @@ CARD_MARKET_READ = threading.Event()
 
 def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = None,
                    increment_bytes: int | None = None) -> str | None:
-    """Template search's own memory check, before one whole-market evaluation starts.
+    """The alpha worker's memory check, before one whole-market evaluation starts.
 
-    ``process_rss_bytes`` + the 60-symbol evaluation increment must stay within 90% of
+    ``process_rss_bytes`` + template search's cold reserve (``SEARCH_COLD_BYTES``, 640 MiB; a real 60-symbol card
+    needs more than the 448 MiB per-evaluation increment) must stay within 90% of
     ``container_memory_limit_bytes``; an unreadable RSS or limit refuses too. Returns the named reason
     (``market_evaluation_over_memory:<rss>+<increment>:<limit>``) or ``None`` when the evaluation may start.
     Before refusing, memory already freed by an earlier read is handed back to the OS and RSS is read once more,
@@ -278,7 +279,7 @@ def check_market_memory_or_in_flight(
     increment_bytes: int | None = None,
 ) -> str | None:
     """Admission guard under ``MARKET_EVALUATION_LOCK``: refuse while an abandoned survivorship, corporate-action,
-    or daily-bars read is in flight, or when RSS + increment exceeds the unchanged 90% / 448 MiB memory guard.
+    or daily-bars read is in flight, or when RSS + increment exceeds the 90% / 640 MiB memory guard.
 
     Also reconciles delayed retention from a prior failed/timed-out market read: once the background thread(s) exit,
     if the guard is now closed ``MARKET_READ_REFUSED`` is set so throttled replacement can recover; otherwise the
@@ -323,7 +324,7 @@ def _memory_refusal_now(probe: Callable[[], tuple[int | None, int | None]] | Non
                         increment_bytes: int | None) -> str | None:
     from services.research import template_demand_search as tds
 
-    increment = increment_bytes or tds.EVALUATION_MEMORY_INCREMENT_BYTES
+    increment = increment_bytes or tds.SEARCH_COLD_BYTES
     if probe is not None:
         rss, limit = probe()
     else:
@@ -1040,8 +1041,8 @@ class AlphaRevalidationWorker:
         """Gate the start of one card evaluation; raises ``EvaluationDeferred`` (nothing spent) when it may not run.
 
         Takes the process-wide market-evaluation lock (released by ``_process_entry``) so the weekly template
-        evaluation never holds its dataset beside a card's, applies template search's own memory check
-        (RSS plus a 60-symbol evaluation increment must stay within 90% of the container limit), and lengthens the
+        evaluation never holds its dataset beside a card's, applies the worker's memory check
+        (RSS plus the 640 MiB reserve must stay within 90% of the container limit), and lengthens the
         claim lease past the slowest evaluation (screen control run included)."""
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON, market_scoped=True)

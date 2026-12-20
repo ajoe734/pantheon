@@ -1,0 +1,167 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-6",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "previous_delivery": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-5",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "base_sha": "6946c32ac812be0b7deb8f59574669404eab0c0a",
+  "anchor_commits": [
+    "ac2925f196ea890e9f3be8e38ddf29ea39b32a3f",
+    "5e5ccb61f1500aef04e401feb9945a983a8e527a"
+  ],
+  "source_blobs": {
+    "services/research/main.py": "0441c0e1e5f9a3bebb17c86dbfb0419d93ba83a8",
+    "services/research/query_plan.py": "048210add1ceb20bdaa36e950203f97dee534db2",
+    "services/research/research_demand.py": "0019f130bdf9b55a5aefcd8709ce131eb0fb94af",
+    "services/research/tests/test_query_plan.py": "c5cb6b89acc0f5b6f344cac8641fe6246dfa9542",
+    "services/research/tests/test_research_demand.py": "0775f255a620c121dc288da1eb3c883b21484551",
+    "services/research/tests/test_retrieval_influence_case_file.py": "065ff8b33727ff5db3158a7b64ed56ae40315a7b",
+    "docs/operations/problem-register.md": "978166c484d9cc7810f7f9cd7cce3108c8167f58"
+  },
+  "scope": "Eliminate read-time persistence, lock, and temp-file side effects on ResearchDemandStore.list, GET /api/research-orchestrator/tasks, and GET /api/research-orchestrator/tasks/{task_id} via pure in-memory expiry/compaction and query-plan projection. No hosted reads, no deployment, no edits to parent task EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 or its candidate, and no new services, schedules, permissions, writers, or parallel read APIs.",
+  "problem_register": {
+    "file": "docs/operations/problem-register.md",
+    "line": 1273,
+    "root_cause_class": "RC2 (Pool cycle act step times out while the research owner refreshes the collector query plan)",
+    "registration": "Attached the read-side expiry write instance (GET /api/research-orchestrator/tasks and GET /api/research-orchestrator/tasks/{task_id} calling _expire_collector_query_plans -> ResearchDemandStore.list + QueryPlanStore.refresh/_withdraw) to the existing RC2 query-plan refresh row."
+  },
+  "pre_fix_reproductions": {
+    "base_get_write_side_effects": {
+      "base_sha": "6946c32ac812be0b7deb8f59574669404eab0c0a",
+      "setup": "Isolated extracted base checkout via git archive into mktemp -d; isolated clock NOW=2026-11-10T10:00:00Z; POST /api/research/persona-demands; removed *.lock; spied on ResearchDemandStore._locked/_save and QueryPlanStore.refresh/_withdraw/_write; advanced clock +60 days before GET.",
+      "list_get": {
+        "endpoint": "GET /api/research-orchestrator/tasks",
+        "task_id": "collector-query-plan-7c51172bedb79ef6b6d0-2026-W46",
+        "spy_calls": [
+          "ResearchDemandStore._locked",
+          "ResearchDemandStore._save",
+          "QueryPlanStore.refresh",
+          "QueryPlanStore._withdraw",
+          "QueryPlanStore._write"
+        ],
+        "before_files": ["demands.json", "plans.json", "research_retrieval_influence.json"],
+        "after_files": ["demands.json", "demands.json.lock", "plans.json", "plans.lock", "research_retrieval_influence.json"],
+        "demands_bytes_changed": true,
+        "plans_bytes_changed": true,
+        "before_demand_status": "open",
+        "after_demand_status": "expired",
+        "before_plan_status": "proposed",
+        "after_plan_status": "no_change",
+        "before_plan_revision": 1,
+        "after_plan_revision": 2
+      },
+      "detail_get": {
+        "endpoint": "GET /api/research-orchestrator/tasks/collector-query-plan-7c51172bedb79ef6b6d0-2026-W46",
+        "task_id": "collector-query-plan-7c51172bedb79ef6b6d0-2026-W46",
+        "spy_calls": [
+          "ResearchDemandStore._locked",
+          "ResearchDemandStore._save",
+          "QueryPlanStore.refresh",
+          "QueryPlanStore._withdraw",
+          "QueryPlanStore._write"
+        ],
+        "before_files": ["demands.json", "plans.json", "research_retrieval_influence.json"],
+        "after_files": ["demands.json", "demands.json.lock", "plans.json", "plans.lock", "research_retrieval_influence.json"],
+        "demands_bytes_changed": true,
+        "plans_bytes_changed": true,
+        "before_demand_status": "open",
+        "after_demand_status": "expired",
+        "before_plan_status": "proposed",
+        "after_plan_status": "no_change",
+        "before_plan_revision": 1,
+        "after_plan_revision": 2
+      }
+    },
+    "retrieval_influence_line_388_clock_mismatch": {
+      "command": "timeout 120 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short services/research/tests/test_retrieval_influence_case_file.py -k test_existing_rows_are_not_rewritten_and_keep_their_original_reason",
+      "exit": 1,
+      "failed": 1,
+      "deselected": 20,
+      "location": "services/research/tests/test_retrieval_influence_case_file.py:388",
+      "cause": "After removing disk writes from ResearchDemandStore.list, reopened ResearchDemandStore(store.path) defaulted to wall clock (> T0+30d) and projected status='expired' purely in memory while store.list(TENANT) used T0 (status='open')."
+    }
+  },
+  "changes_summary": [
+    "services/research/research_demand.py: extracted pure helpers is_demand_expired, is_demand_open, _compact_attempts_copy, and project_demand; ResearchDemandStore.list now projects expiry and closed-attempt compaction purely in memory without _locked() or _save(); write paths (open, reconcile, record_discovery, record_template_search) retain locked expiry persistence via _expire and _save.",
+    "services/research/query_plan.py: shared is_demand_open in build_proposal and extracted pure withdraw_task_projection, _projection_updated_at, project_query_plan_task, and QueryPlanStore.project_task; QueryPlanStore.refresh also projects prior weeks' expired/satisfied proposals without duplicating revisions.",
+    "services/research/main.py: removed _expire_collector_query_plans() from GET /api/research-orchestrator/tasks and GET /api/research-orchestrator/tasks/{task_id}; replaced with pure in-memory _list_collector_query_plan_tasks, _get_collector_query_plan_task, and _project_collector_query_plan_task while keeping POST write paths calling _refresh_collector_query_plan.",
+    "services/research/tests/test_research_demand.py & services/research/tests/test_query_plan.py: added read-only list/detail GET no-write/no-lock expiry tests, post-expiry reconcile/open/restart no-duplicate-revision tests, and cross-tenant, cross-week, partial-expiry, unexpired, and satisfied projection tests.",
+    "services/research/tests/test_retrieval_influence_case_file.py: updated test_existing_rows_are_not_rewritten_and_keep_their_original_reason to pass now=store._now on reopened ResearchDemandStore, assert pre/post-read store.path bytes invariance, and verify expiry projection with an explicit T0 + 31d clock without mutating disk.",
+    "docs/operations/problem-register.md: recorded the read-side expiry write instance and DEV-6 fix reference under the existing RC2 query-plan refresh row."
+  ],
+  "runtime_budget": "Adds 0 new services, 0 recurring jobs, 0 emitters, 0 persistent writers, 0 permissions, and 0 parallel read APIs. Eliminates read-path writes and lock-file creation (demands.json.lock, plans.lock, temp files) during ResearchDemandStore.list, GET /api/research-orchestrator/tasks, and GET /api/research-orchestrator/tasks/{task_id}. Growth per day from reads: 0 records, 0 bytes/day.",
+  "validations": [
+    {
+      "batch": 1,
+      "command": "timeout 120 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short services/research/tests/test_retrieval_influence_case_file.py -k test_existing_rows_are_not_rewritten_and_keep_their_original_reason",
+      "exit": 0,
+      "passed": 1,
+      "deselected": 20,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 3.28
+    },
+    {
+      "batch": 2,
+      "command": "timeout 180 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short services/research/tests/test_retrieval_influence_case_file.py services/research/test_research_demand_case_file_search.py",
+      "exit": 0,
+      "passed": 24,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 19.55
+    },
+    {
+      "batch": 3,
+      "command": "timeout 180 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short services/research/tests/test_research_demand.py services/research/tests/test_query_plan.py",
+      "exit": 0,
+      "passed": 21,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 8.50
+    },
+    {
+      "batch": 4,
+      "command": "timeout 240 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/research/tests/test_persona_demand_routes_auth.py services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_research_runs_page.py services/control-plane/bff/tests/test_research_tasks_read.py",
+      "exit": 0,
+      "passed": 127,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 192.29
+    },
+    {
+      "batch": 5,
+      "command": "timeout 120 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/research/tests/test_template_demand_search.py -k test_closed_demand_attempts_are_compacted_after_the_retention_and_keep_their_receipts",
+      "exit": 0,
+      "passed": 1,
+      "deselected": 84,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 2.94
+    }
+  ],
+  "validation_summary": {
+    "batches_run": 5,
+    "batches_passed": 5,
+    "passed": 174,
+    "skipped": 0,
+    "failed": 0,
+    "repeated": 1,
+    "distinct_passed": 173,
+    "python": ".venv-pantheon/bin/python3 (Python 3.12.3 provisioned via scripts/dev/provision_python_distribution.py)"
+  },
+  "acceptance_criteria": {
+    "AC1_no_write_list_and_detail_get_on_expiry": "Pre-fix base 6946c32ac8 proved list and detail GET wrote demands.json/plans.json and created *.lock; post-fix test_http_task_list_and_detail_get_have_no_write_or_lock_side_effects_on_expiry (list/detail/alternating) and test_list_expiry_and_compaction_are_read_only_without_save_or_lock prove 0 spy calls and byte-identical directory snapshots.",
+    "AC2_expiry_projection_semantics_and_history": "Verified expired list and detail GET responses consistently present status='no_change', demand_ids=[], matched_terms={}, changes={}, json_patch=[], fetch_policy_diff='', revision=2, and preserved history[0] from revision 1.",
+    "AC3_write_path_persistence_and_no_duplicate_revisions": "Verified by test_post_expiry_reconcile_open_and_restart_preserve_history_without_duplicate_revisions and write-path checks in test_research_demand.py.",
+    "AC4_cross_tenant_cross_week_partial_unexpired_satisfied_and_regressions": "Verified by test_query_plan_read_projection_cross_tenant_cross_week_partial_unexpired_and_satisfied and all 5 passing test batches (173 distinct passed, 0 skipped).",
+    "AC5_read_chain_audit_and_no_new_writers_or_apis": "Inspected services/research/main.py list_tasks and get_task, query_plan.py, and research_demand.py: _expire_collector_query_plans removed; 0 new schedules, persistent writers, permissions, or parallel read APIs.",
+    "AC6_independent_review_and_parent_retention": "Handed off PR on exact head to Claude2 for independent review and required CI; parent EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 retains hosted verification, DEV-5 independent source totals, and real human approval."
+  },
+  "residual_findings": [
+    {
+      "owner_chain": "Persona-loop / Research RC2",
+      "finding": "The synchronous query_plan_store.refresh call inside POST /api/research/persona-demands and POST /api/research/persona-demands/reconcile remains unchanged and its runtime cost on hosted remains unmeasured under the existing RC2 problem-register row."
+    }
+  ],
+  "rejoin": "After PR review by Claude2, integrator merge to dev, and hosted deployment, parent task EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 must verify the exact deployed backend version, perform DEV-5 independent source-total verification, run hosted recalculation, and obtain real human approval and actual research execution."
+}

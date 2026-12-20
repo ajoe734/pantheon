@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -67,6 +68,69 @@ def dataset_ids(items: Any, reasons: list[str] | None = None) -> set[str]:
         elif reasons is not None:
             reasons.append(f"dataset_id_missing:item_{i}")
     return out
+
+
+# A declared market is one of these names, optionally followed by an equity noun; nothing looser.
+_MARKET_NAMES = {
+    "TW": r"tw|twse|tpex|taiwan|tw_equity|台股|臺股",
+    "US": r"us|us_equity|nasdaq|nyse|美股",
+    "CRYPTO": r"crypto|crypto_spot|cryptocurrency|加密貨幣",
+}
+_MARKET_RES = {market: re.compile(rf"(?:{names})(?:[ _-](?:listed|equity|equities|stocks))?", re.I)
+               for market, names in _MARKET_NAMES.items()}
+
+
+def persona_markets(persona: Mapping[str, Any], reasons: list[str] | None = None) -> set[str]:
+    """Markets of the persona's mandate as its record declares them.
+
+    A data source's market says where data comes from, not what the persona trades, so
+    ``required_data_sources`` is not read. Unrecognized declarations are reported, not guessed.
+    """
+    metadata = persona.get("metadata") or {}
+    found: set[str] = set()
+    for record in (persona, metadata):
+        for field in ("market", "market_scope", "preferred_markets"):
+            value = record.get(field)
+            if isinstance(value, Mapping):
+                value = value.get("markets") or value.get("venues") or value.get("market")
+            for item in value if isinstance(value, (list, tuple)) else [value]:
+                name = str(item or "").strip()
+                if not name:
+                    continue
+                market = next((m for m, pattern in _MARKET_RES.items() if pattern.fullmatch(name)), None)
+                if market:
+                    found.add(market)
+                elif reasons is not None:
+                    reasons.append("data_needs_market_unrecognized:" + name[:40])
+    return found
+
+
+_DATA_NEED_MARK = "#data_need="
+
+
+def recorded_data_needs(evidence_ref: Any) -> list[str]:
+    """Datasets the compiler added when the demand was opened, as its evidence_ref records them."""
+    text = evidence_ref if isinstance(evidence_ref, str) else ""
+    _, mark, tail = text.partition(_DATA_NEED_MARK)
+    return sorted({d for d in tail.split(",") if d}) if mark else []
+
+
+def demand_evidence_ref(packet_id: str, data_need_only: Any) -> str:
+    """The OODA evidence ref, carrying the compiler-added datasets inside the existing field (no schema change)."""
+    added = sorted({str(d) for d in data_need_only or () if d and "," not in str(d)})
+    return f"ooda://{packet_id}" + (_DATA_NEED_MARK + ",".join(added) if added else "")
+
+
+def required_data_demand(persona: Mapping[str, Any], demand: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The demand as a candidate filter sees it: only datasets the persona itself requires.
+
+    Data needs describe research to do, not what a candidate must provide, so every
+    candidate path applies this before the discovery scorer.
+    """
+    # Only datasets recorded as compiler-added when the demand was opened are dropped; older demands
+    # (no record) and required differences keep their original verdict whatever the persona requires now.
+    added = set(recorded_data_needs(demand.get("evidence_ref")))
+    return {**demand, "missing_datasets": [d for d in demand.get("missing_datasets") or [] if d not in added]}
 
 
 def _now() -> str:
@@ -475,9 +539,10 @@ class PoolAutonomyCycle:
         learned: list[dict[str, Any]] = []
         if kind == "open_demand":
             body = {"persona_id": persona["persona_id"], "mandate": persona.get("mandate") or persona.get("name") or persona["persona_id"],
-                    "missing_datasets": sorted({str(d) for d in ports.missing_datasets(persona, pool)}), "tried_families": tried,
+                    "missing_datasets": sorted({str(d) for d in ports.missing_datasets(persona, pool)}),
+                    "tried_families": tried,
                     "short_measure": decision["short_measure"], "pool_version": pool["pool_version"],
-                    "evidence_ref": f"ooda://{packet_id}"}
+                    "evidence_ref": demand_evidence_ref(packet_id, getattr(ports, "last_data_need_only", None))}
             result = ports.open_demand(persona, body)
             receipts.append({"route": "research:persona-demands", "demand_id": result["demand_id"], "created": result.get("created", True),
                              **({"reasons": list(skipped)} if (skipped := getattr(ports, "last_missing_reasons", None)) else {})})
@@ -674,9 +739,12 @@ class HttpPoolCyclePorts(PoolPublishPort):
                       "evolution": "EVOLUTION_AUTH_TOKEN", "registry": "PERSONA_REGISTRY_SERVICE_TOKEN",
                       "bff": "PERSONA_POOL_PUBLISH_BFF_TOKEN"}
 
+    data_needs_loader: Callable[[Mapping], Mapping] | None = None
+
     def __init__(self, transport: Callable[..., Any] | None = None, *, pool_store: Any = None,
                  dataset_loader: Callable[[Mapping, Mapping], dict] | None = None, env: Mapping[str, str] | None = None,
                  discovery_loader: Callable[[Mapping], dict] | None = None,
+                 data_needs_loader: Callable[[Mapping], Mapping] | None = None,
                  consultation_factory: Callable[..., Any] | None = None,
                  spec_clock: Callable[[], float] | None = None):
         self.consultation_factory = consultation_factory or self._consultation
@@ -685,6 +753,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
         self.pool_store = pool_store
         self.dataset_loader = dataset_loader
         self.discovery_loader = discovery_loader
+        self.data_needs_loader = data_needs_loader
         self._entries: dict[tuple[str, str], Mapping] = {}
         self.spec_clock = spec_clock or time.monotonic
         self._spec_reads: dict[str, tuple[float, StrategySpecRead]] = {}
@@ -745,7 +814,7 @@ class HttpPoolCyclePorts(PoolPublishPort):
         seeds = sources.get("seeds") or []
         specs = self.read_strategy_specs(persona) if sources.get("specs") is None else sources["specs"]
         found = module.discover_for_demand(
-            persona, demand, route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
+            persona, required_data_demand(persona, demand), route_policy=sources.get("route_policy"), capability_snapshot=sources.get("capability_snapshot"),
             strategy_seeds=seeds, strategy_specs=specs,
             created_at=self.now_iso(), discovery_session_id="psd-demand-" + demand["demand_id"])
         if isinstance(specs, StrategySpecRead):
@@ -997,8 +1066,46 @@ class HttpPoolCyclePorts(PoolPublishPort):
             if m["stage"] != "removed":
                 have |= dataset_ids((self._entry(persona, m["artifact_ref"]).get("metadata") or {}).get("data_sources"), reasons)
         required = dataset_ids(persona.get("required_data_sources"), reasons)
+        needed = self._data_needs(persona, reasons)
         self.last_missing_reasons = sorted(set(reasons))
-        return sorted(required - have)
+        self.last_data_need_only = sorted((needed - required) - have)
+        return sorted((required | needed) - have)
+
+    def _data_needs(self, persona, reasons: list[str]) -> set[str]:
+        """Datasets this tenant's hypothesis cards lack in a market the persona declares.
+
+        Adds nothing, with a named reason, when the owner read or either market is unknown.
+        """
+        if self.data_needs_loader is None:
+            return set()
+        markets = persona_markets(persona, reasons)
+        if not markets:
+            reasons.append("data_needs_skipped:persona_market_unattributed")
+            return set()
+        try:
+            summary = self.data_needs_loader(persona)
+            if summary.get("tenant_id") != persona["tenant_id"]:
+                reasons.append("data_needs_unavailable:summary_scope_mismatch")
+                return set()
+            section = summary.get("data_needs") or {}
+            if section.get("status") != "ok":
+                reasons.append("data_needs_unavailable:" + str(section.get("reason") or "section_missing"))
+                return set()
+            if section.get("market_unattributed"):
+                reasons.extend(f"data_needs_excluded:{why}" for why in section["market_unattributed"])
+            return {row["dataset"] for market in sorted(markets)
+                    for row in (section["by_market"].get(market) or {}).get("datasets", [])}
+        except Exception as exc:  # noqa: BLE001 - an unreadable owner adds no demand
+            # Connection and authorization failures stay distinguishable: the client's own bounded code
+            # and HTTP status, never its message or payload.
+            code = str(getattr(exc, "error_code", "") or "")
+            status = getattr(exc, "status_code", None)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "", code)[:40]
+            detail = f"{type(exc).__name__}:{safe}" if safe else type(exc).__name__
+            if isinstance(status, int) and status:
+                detail += f":http_{status}"
+            reasons.append(f"data_needs_unavailable:{detail}")
+            return set()
 
     def admission_dataset(self, persona, candidate):
         if self.dataset_loader is None:

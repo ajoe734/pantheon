@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -84,21 +87,151 @@ def test_missing_binding_stops_before_qualification(tmp_path, monkeypatch) -> No
     assert not list(tmp_path.iterdir())
 
 
-def test_run_evolution_program_simulation_candidate_created_end_to_end(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture(scope="module")
+def better_retrain(tmp_path_factory):
+    """Keep snapshots across simulation cleanup, sharing one real backtest with the negative cases."""
+    from services.research.alpha_replication import evolution_search
+    from services.research.alpha_replication.shared_stores import SharedReplicationGate
+
+    judged, requests, runs, families = [], [], [], []
+    judge = evolution_search.judge_child_out_of_sample
+    evaluate = SharedReplicationGate.evaluate_candidate
+    http = simulation._http_json
+
+    def observe_judge(child, **kwargs):
+        judged.append(copy.deepcopy(child))
+        return judge(child, **kwargs)
+
+    def observe_gate(self, request):
+        requests.append(copy.deepcopy(request))
+        return evaluate(self, request)
+
+    def observe_readback(method, url, **kwargs):
+        status, data = http(method, url, **kwargs)
+        path = urlsplit(url).path
+        if method == "GET" and status == 200:
+            if path.startswith("/api/research-orchestrator/runs/"):
+                runs.append(copy.deepcopy(data))
+            if path.endswith("/strategy-artifacts") and "/registry/strategies/" in path:
+                families.append(copy.deepcopy(data))
+        return status, data
+
+    tmp_path = tmp_path_factory.mktemp("better-retrain")
     policy_digest_before = hashlib.sha256(SHARED_POLICY_PATH.read_bytes()).hexdigest()
-
-    report = run_simulation(
-        SimulationConfig(
-            work_dir=tmp_path,
-            target_url="http://127.0.0.1:0",
-            retrain_variant="better",
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(evolution_search, "judge_child_out_of_sample", observe_judge)
+        patch.setattr(SharedReplicationGate, "evaluate_candidate", observe_gate)
+        patch.setattr(simulation, "_http_json", observe_readback)
+        report = run_simulation(
+            SimulationConfig(work_dir=tmp_path, target_url="http://127.0.0.1:0", retrain_variant="better")
         )
-    )
+    assert hashlib.sha256(SHARED_POLICY_PATH.read_bytes()).hexdigest() == policy_digest_before
+    assert len(judged) == len(requests) == len(runs) == len(families) == 1
+    entries = {view["entry"]["registry_id"]: view["entry"] for view in families[0]}
+    return report, judged[0], requests[0], runs[0], entries
 
-    policy_digest_after = hashlib.sha256(SHARED_POLICY_PATH.read_bytes()).hexdigest()
-    assert policy_digest_after == policy_digest_before
+
+def _assert_retrain_content(evaluated, registered):
+    # Both IDs are verified separately. Never strip lineage, parameters or nested identity fields.
+    def content(artifact):
+        return {key: value for key, value in artifact.items() if key != "artifact_id"}
+
+    left, right = content(evaluated), content(registered)
+    assert left == right
+    # Python considers 2 and 2.0 equal, but the artifact checksum distinguishes their JSON types.
+    assert json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def test_non_pool_retrain_binds_the_gate_input_to_registry_readback(better_retrain):
+    from services.registry.strategy_artifact import strategy_artifact_checksum
+
+    report, judged, request, run, entries = better_retrain
+    result = report["research_execution"]
+    decision = report["qualification"]["decision_id"]
+    assert decision == result["decision_readback"]["decision_id"] == run["parameters"]["decision_id"]
+    assert decision == request.source_task_id == request.metadata["decision_id"]
+    assert run["run_id"] == result["run_id"]
+    assert request.metadata["tenant_id"] == run["parameters"]["tenant_id"] == simulation.DEFAULT_SYNTHETIC_TENANT
+    assert not run["parameters"].get("pool_member")
+    parent_id = run["parameters"]["target_artifact_id"]
+    assert parent_id == simulation.DEFAULT_SYNTHETIC_ARTIFACT_ID
+    parent = entries[parent_id]["metadata"]["strategy_artifact"]
+    assert parent["version"] == run["parameters"]["target_version"] == "1.0.0"
+
+    # #8908 preserved two different SHA-256 inputs. Each ID belongs to its own envelope.
+    def child_id(source):
+        return f"{parent_id}-retrain-{hashlib.sha256(source.encode()).hexdigest()[:10]}"
+
+    oos_id = child_id(f"{decision}|retrain")
+    registry_id = child_id(decision)
+    gate = result["out_of_sample_gate"]
+    assert gate["child_artifact_id"] == judged["artifact_id"] == oos_id
+    assert request.candidate_id == f"{decision}:{oos_id}"
+    assert request.research_handoff["strategy_artifact"] == judged
+    evaluation = request.backtest_evaluation
+    assert evaluation["backtest_run_id"] == gate["backtest_run_id"] == f"bt-{decision}-{oos_id}"
+    identity = evaluation["strategy_artifact"]
+    assert identity["checksum"] == request.metadata["strategy_artifact_checksum"] == strategy_artifact_checksum(judged)
+    for key in ("artifact_id", "strategy_id", "version", "parameters"):
+        assert identity[key] == judged[key]
+
+    assert result["candidate_artifact_id"] == run["candidate_artifact_id"] == registry_id
+    assert [row["registry_id"] for row in run["registry_writebacks"]] == [registry_id]
+    entry = entries[registry_id]
+    registered = entry["metadata"]["strategy_artifact"]
+    assert registered["artifact_id"] == entry["registry_id"] == registry_id
+    assert entry["checksum"] == strategy_artifact_checksum(registered)
+    assert entry["checksum"] != identity["checksum"]
+    _assert_retrain_content(judged, registered)
+
+    assert entry["version"] == judged["version"] == result["candidate_artifact_version"] == "1.1.0"
+    assert entry["strategy_id"] == judged["strategy_id"] == gate["family_id"] == parent["strategy_id"]
+    assert judged["strategy_logic"] == parent["strategy_logic"]
+    assert judged["algorithm_ref"] == parent["algorithm_ref"]
+    updates = run["parameter_updates"]
+    assert updates == result["search"]["best"]["parameter_updates"] == {"lookback_bars": 2}
+    assert parent["parameters"]["lookback_bars"] == 3
+    assert judged["parameters"] == {**parent["parameters"], **updates}
+    controls = judged["mutation_surface"]["controls"]
+    assert {c["parameter_key"]: c["current_value"] for c in controls} == updates
+    assert run["session_id"] == result["session_id"]
+    assert run["candidate_proof_ref"] == f"trainer-eval-proof:{run['session_id']}:{run['candidate_eval_id']}"
+    assert entry["producer_run_id"] == run["candidate_proof_ref"]
+    assert gate["parent_registry_ids"] == [parent_id]
+    assert entry["lineage"] == judged["lineage"] == {
+        **parent["lineage"],
+        "parent_registry_ids": [parent_id],
+        "source_run_ids": [decision, run["session_id"], run["candidate_proof_ref"]],
+    }
+
+
+@pytest.mark.parametrize(("path", "replacement"), [
+    (("lineage", "source_run_ids", 0), "other-decision"),
+    (("lineage", "source_run_ids", 1), "other-session"),
+    (("lineage", "source_run_ids", 2), "other-proof"),
+    (("lineage", "parent_registry_ids", 0), "other-parent"),
+    (("lineage", "source_strategy_spec_id"), "other-spec"),
+    (("version",), "1.2.0"),
+    (("strategy_logic", "positive_action"), "SELL"),
+    (("parameters", "lookback_bars"), 3),
+    (("parameters", "lookback_bars"), 2.0),
+    (("mutation_surface", "controls", 0, "current_value"), 3),
+])
+def test_retrain_content_rejects_mismatch_with_unchanged_ids(better_retrain, path, replacement):
+    report, judged, _, _, entries = better_retrain
+    entry = entries[report["research_execution"]["candidate_artifact_id"]]
+    changed = copy.deepcopy(entry["metadata"]["strategy_artifact"])
+    _assert_retrain_content(judged, changed)
+    field = changed
+    for key in path[:-1]:
+        field = field[key]
+    field[path[-1]] = replacement
+    with pytest.raises(AssertionError):
+        _assert_retrain_content(judged, changed)
+
+
+def test_run_evolution_program_simulation_candidate_created_end_to_end(better_retrain) -> None:
+    report, *_ = better_retrain
 
     assert report["task_id"] == "EVOLUTION-ISOLATED-STIMULUS-20261107"
     assert len(report["source_sha"]) == 40

@@ -1,0 +1,131 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-2",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "hosted_evidence": false,
+  "base_commit": "80c1416b3848f2ed4897375e04b8962ef0230e38",
+  "previous_delivery": {
+    "pr": 9008,
+    "commit": "220d8abe0b23c3b5e259f0606ae92960168e1fad"
+  },
+  "integration": "ConfiguredConnectorFetcher._execute_intraday_minute_post_close passes the configured official root, run date and universe to run_post_close_session. After minute intake, the existing OfficialDaily.from_snapshot now receives day_iso and normalized syms before reconcile_day. Parent retains its candidate and external validation.",
+  "offline_probe": {
+    "setup": "Python 3.12.3, PyArrow 26.0.1. Same temporary fixture for both revisions. 20 weekdays from 2026-10-14 through 2026-11-10, each with 2330.TWSE, 6488.TWO, 2317.TW and 3000.TWSE through 3096.TWSE. One normalized JSONL per day and DailyBarsStore.write_day with the same OHLCV (100/101/99/100/1355000). No components in the memory sample.",
+    "request": "run_post_close_session on 2026-11-10 at 09:00Z, first three symbols in that order, empty minute store per run, FakeFetcher with 271 minutes each. PANTHEON_DAILY_PRICE_READER selects the reader.",
+    "instrumentation": "Count list_symbols, read_range arguments and _read_one_date dates and returned rows on a recording DailyBarsReader subclass. Count retained rows from OfficialDaily._rows. Hash the ordered requested ref dictionaries and reconciliation_summary separately with SHA-256 of json.dumps(sort_keys=True, default=str).",
+    "memory": "One fresh process per case. gc.collect then tracemalloc around OfficialDaily.from_snapshot only. Primary series preloads security_listing and market_data_storage for both revisions. Secondary series includes their lazy imports. Python allocation peaks exclude native Arrow memory and are not process RSS or hosted measurements.",
+    "results": {
+      "daily_bars": {
+        "before": {
+          "official_rows_retained": 2000,
+          "peak_traced_bytes": 4391372,
+          "peak_traced_bytes_without_preloading_listing_and_storage": 4695624,
+          "list_symbols_calls": 1,
+          "trade_dates_read": [
+            "2026-10-14",
+            "2026-10-15",
+            "2026-10-16",
+            "2026-10-19",
+            "2026-10-20",
+            "2026-10-21",
+            "2026-10-22",
+            "2026-10-23",
+            "2026-10-26",
+            "2026-10-27",
+            "2026-10-28",
+            "2026-10-29",
+            "2026-10-30",
+            "2026-11-02",
+            "2026-11-03",
+            "2026-11-04",
+            "2026-11-05",
+            "2026-11-06",
+            "2026-11-09",
+            "2026-11-10"
+          ],
+          "range_requests": [
+            {
+              "symbol_forms": 100,
+              "start": "2026-10-14",
+              "end": "2026-11-10"
+            }
+          ],
+          "rows_returned_by_reader": 2000
+        },
+        "after": {
+          "official_rows_retained": 3,
+          "peak_traced_bytes": 279567,
+          "peak_traced_bytes_without_preloading_listing_and_storage": 3997728,
+          "list_symbols_calls": 0,
+          "trade_dates_read": [
+            "2026-11-10"
+          ],
+          "range_requests": [
+            {
+              "symbol_forms": 15,
+              "start": "2026-11-10",
+              "end": "2026-11-10"
+            }
+          ],
+          "rows_returned_by_reader": 3
+        },
+        "unchanged_requested_refs_sha256": "4422729bfc5f590a697f867cdfff1dde86a829b815425a37cdcaf21fe7c22f16",
+        "unchanged_summary_sha256": "c96da30f0e84d0164e399abc339c019ae8de4806f6eb4fc65faa338d88079dce",
+        "unchanged_outcomes": {
+          "2317": "pass",
+          "2330": "pass",
+          "6488": "pass"
+        },
+        "fake_fetches_per_session": 3
+      },
+      "run_files": {
+        "before": {
+          "official_rows_retained": 2000,
+          "peak_traced_bytes": 3061369,
+          "peak_traced_bytes_without_preloading_listing_and_storage": 4815128,
+          "lines_scanned": 2000,
+          "partitions_scanned": 20
+        },
+        "after": {
+          "official_rows_retained": 3,
+          "peak_traced_bytes": 95175,
+          "peak_traced_bytes_without_preloading_listing_and_storage": 3997773,
+          "lines_scanned": 2000,
+          "partitions_scanned": 20
+        },
+        "unchanged_requested_refs_sha256": "9973637ca9aad74ca6d5732c2a1d9c9cb4d02eb941ef464957afd90de4e61ec6",
+        "unchanged_summary_sha256": "c96da30f0e84d0164e399abc339c019ae8de4806f6eb4fc65faa338d88079dce",
+        "unchanged_outcomes": {
+          "2317": "pass",
+          "2330": "pass",
+          "6488": "pass"
+        },
+        "fake_fetches_per_session": 3
+      }
+    }
+  },
+  "semantics": [
+    "Daily bars use the manifest calendar for presence. Exact, sorted symbol_forms batches preserve duplicate comparisons and TWSE/TPEX/TWO venue attribution. The session manifest is checked across reads to reject a concurrent generation swap.",
+    "Run files are streamed across write partitions because the body determines trade date. Presence is evaluated before symbol filtering and after excluding provisional rows. Invalid components with no attributable identity still make the basis unavailable.",
+    "Both modes match full-query reconciliation results on the same minute shards, including source references, component-adjusted pass, conflict and missing official row. Both negative outcomes quarantine. Missing partition stays pending.",
+    "scripts/report_intraday_reconciliation.py omits both filters. Full date queries, #9008 skip diagnostics, reader setting, source precedence, volume basis and tolerances are unchanged."
+  ],
+  "runtime_budget": "Read-side change only. No new or modified scheduler, emitter or persistent writer. Added writes, daily storage growth and cleanup obligations are zero. Run-file scanning still scales with input lines. The existing 200-symbol cap fits two batches of at most 500 stored forms.",
+  "validation": [
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short",
+      "exit": 0,
+      "passed": 149,
+      "warnings": [
+        "StarletteDeprecationWarning from fastapi.testclient"
+      ]
+    },
+    {
+      "command": "git diff origin/dev...HEAD --check",
+      "exit": 0
+    }
+  ],
+  "residual_findings": [],
+  "external_acceptance": "No hosted, VM or provider operations. The parent evidence lane retains external remeasurement and acceptance after integration."
+}

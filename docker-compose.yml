@@ -614,7 +614,7 @@ services:
 
   alpha-replication-worker:
     profiles: ["root", "workers"]
-    mem_limit: ${DEV_MEM_LIMIT_ALPHA_REPLICATION_WORKER:-768m}
+    mem_limit: ${DEV_MEM_LIMIT_ALPHA_REPLICATION_WORKER:-1024m}
     build:
       context: .
       dockerfile: services/research/Dockerfile

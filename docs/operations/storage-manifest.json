@@ -3790,34 +3790,41 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_status": "bounded",
+   "cap": "frozen historical original: rows recorded before tenant and market attribution (one per dataset and card, one counter row per dataset); no writer since DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV, so they cannot grow; the discovery summary only checks whether needs_data_counts holds any row and never counts them",
+   "cleanup": "kept deliberately as the unattributable originals; never counted for any tenant or market; no deletion is planned",
+   "growth_driver": "none: no writer remains (the compiler writes needs_data_demand only)",
+   "growth_per_day": "0 rows",
    "kind": "table",
    "name": "needs_data_cards",
    "owner": "source_ingestion",
    "readers": [
     "services/source_ingestion/hypothesis_compiler.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
+   "bound_proof": {
+    "file": "services/source_ingestion/hypothesis_compiler.py",
+    "contains": "no longer written, never counted"
+   }
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_status": "bounded",
+   "cap": "frozen historical original: rows recorded before tenant and market attribution (one per dataset and card, one counter row per dataset); no writer since DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV, so they cannot grow; the discovery summary only checks whether needs_data_counts holds any row and never counts them",
+   "cleanup": "kept deliberately as the unattributable originals; never counted for any tenant or market; no deletion is planned",
+   "growth_driver": "none: no writer remains (the compiler writes needs_data_demand only)",
+   "growth_per_day": "0 rows",
    "kind": "table",
    "name": "needs_data_counts",
    "owner": "source_ingestion",
    "readers": [
+    "services/source_ingestion/discovery_summary.py",
     "services/source_ingestion/hypothesis_compiler.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
+   "bound_proof": {
+    "file": "services/source_ingestion/hypothesis_compiler.py",
+    "contains": "no longer written, never counted"
+   }
   },
   {
    "bound_status": "unreviewed",
@@ -3970,18 +3977,27 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
+   "bound_proof": {
+    "contains": "MAX_REPLAY_CONTEXT_BYTES = 8192",
+    "file": "services/search/evaluation/replay_context.py"
+   },
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "cadence": "Per served hybrid/postgres query request only (0 background jobs, 0 evaluator writes; replay_context JSONB column populated inline in the same INSERT transaction only when PANTHEON_REPLAY_CONTEXT_KEY is configured, NULL otherwise)",
+   "cap": "none verified in code for whole-table historical row retention (tracked under RC3 WP3.1); incremental replay_context JSONB column (RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-7) is capped at MAX_REPLAY_CONTEXT_BYTES = 8192 bytes in replay_context.py and enforced at SQL level by chk_retrieval_query_log_replay_context_bounded (jsonb_typeof = 'object', octet_length(replay_context::text) <= 8192, query_log_id exact binding)",
+   "cleanup": "none found by the static inventory for whole-table row retention (RC3 WP3.1); replay_context is stored inline on retrieval_query_log (no separate table or orphan receipt) so pruning a query log row removes its receipt automatically, and pantheon_retrieval keeps SELECT, INSERT only (no UPDATE or DELETE grant)",
+   "count_at_hosted_scale": "whole-table hosted query count unmeasured (pending RC3 WP3.3 and RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 hosted evidence); 0 signed replay_context receipts/day while PANTHEON_REPLAY_CONTEXT_KEY remains unconfigured on hosted dev; when enabled, strictly 1:1 with live served query rows (estimated ~3-30 queries/day across 3 enrolled trading personas from daily cycles, meetings, panels, and research demands)",
+   "growth_driver": "rows inserted by the owner service request path (CREATE TABLE; 1 row per served query, with inline optional signed replay_context JSONB receipt when PANTHEON_REPLAY_CONTEXT_KEY is configured)",
+   "growth_per_day": "whole-table total unmeasured: no hosted measurement yet (RC3 WP3.3); incremental replay_context receipt is 0 B/day while PANTHEON_REPLAY_CONTEXT_KEY is unset, and once enabled adds <= 8192 B/query (~904-966 B typical case-file query, ~4208-4294 B worst-case 16x64-char keyword_terms; ~3-250 KB/day at estimated 3-30 hosted queries/day)",
    "kind": "table",
    "name": "retrieval_query_log",
    "owner": "search",
    "readers": [
-    "services/search/sql/retrieval_index.sql"
+    "services/search/sql/retrieval_index.sql",
+    "services/search/pg_retrieval.py",
+    "services/search/evaluation/run_retrieval_eval.py"
    ],
    "register_class": "RC3",
+   "size": "measured locally: typical signed replay_context receipt is 904 B compact JSON (966 B jsonb::text upper bound); max-16x64-char CJK keyword_terms receipt is 4208 B compact JSON (4294 B jsonb::text upper bound); hard cap 8192 B/row",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
@@ -6701,6 +6717,63 @@
    ],
    "register_class": "RC2 / RC3",
    "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "name": "services/source_ingestion/hypothesis_compiler.py::{DATA_NEEDS_TABLE}",
+   "kind": "table",
+   "owner": "source_ingestion",
+   "growth_driver": "one write per missing dataset on every compile call (predictions, idea inputs, declared and cached needs are recorded before the model-call reservation, so the 400 per day model cap does not bound these writes); an existing (tenant, market, dataset, card) only refreshes seen_at; a cached need from another scope adds one reason-only row per (tenant, card). No new writer, schedule or call",
+   "growth_per_day": "write operations: at most one compile per claimed job (100 jobs per pass of the 60-second distillation tick) times about 30 datasets per card, not bounded by the model cap; net new rows: only card and dataset pairs not yet held, expected a few dozen a day, about 12,000 (about 3.6 MB with indexes at about 300 B per row) if 400 new cards a day each missed 30; the hard bound is the row cap. Measured on hosted: not yet (hosted proof stays with DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110)",
+   "cap": "DATA_NEEDS_ROW_CAP = 50,000 rows (about 15 MB with indexes); the oldest rows by seen_at beyond the cap are deleted in the same transaction as the write; the summary read lists at most 20 datasets per market and 3 markets",
+   "cleanup": "in the writing transaction: rows with seen_at older than DATA_NEEDS_RETENTION_SECONDS (30 days) are deleted, then rows beyond DATA_NEEDS_ROW_CAP; rows of tenant '' (unattributable) follow the same rules and are never read for any tenant",
+   "readers": [
+    "services/source_ingestion/discovery_summary.py",
+    "services/source_ingestion/hypothesis_compiler.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/hypothesis_compiler.py",
+    "contains": "DATA_NEEDS_ROW_CAP = 50_000"
+   },
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV"
+  },
+  {
+   "kind": "sqlite_connect",
+   "name": "services/source_ingestion/research_store/publish.py",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "growth_driver": "optional local hash cache of the research store publisher (--hash-cache); not created unless the flag is given, and nothing schedules the publisher yet",
+   "growth_per_day": "0 until the publisher is scheduled (planned: one row per in-scope file, about 59,747 rows plus about 500 a day with growth of the store)",
+   "cap": "CACHE_ENTRY_CAP = 200000 rows (about 242 bytes each, measured 1.46 MB for 6,025 rows, about 48 MB at the cap)",
+   "cleanup": "HashCache.close(prune=True) after a complete run drops rows not seen in it and enforces the cap oldest first; the file is only a cache and may be deleted at any time",
+   "readers": [
+    "services/source_ingestion/research_store/publish.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/research_store/publish.py",
+    "contains": "CACHE_ENTRY_CAP = 200_000"
+   }
+  },
+  {
+   "kind": "table",
+   "name": "research_store_hash_cache",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "growth_driver": "one row per file the publisher hashed (path, size, mtime_ns, inode, sha256, seen)",
+   "growth_per_day": "0 until scheduled; planned about 500 new rows a day (new run and part files)",
+   "cap": "CACHE_ENTRY_CAP = 200000 rows, enforced in HashCache.close",
+   "cleanup": "pruned of unseen rows after each complete run; capped oldest first; deletable",
+   "readers": [
+    "services/source_ingestion/research_store/publish.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/research_store/publish.py",
+    "contains": "ORDER BY seen ASC LIMIT"
+   }
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
@@ -6970,6 +7043,21 @@
    "size_per_attempt": "about 17 KB with the gate response (measured on a recorded KMID evaluation refused at the survivorship check: 16,960 B); a passing attempt adds the compiled artifact (about 6 to 10 KB) and the registration receipt; under 1 KB after compaction",
    "task": "TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125",
    "writer": "services/research/research_demand.py ResearchDemandStore.record_template_search (one atomic rewrite of the file per recorded receipt)"
+  },
+  {
+   "bound_proof": {
+    "contains": "DEMAND_TTL",
+    "file": "services/research/research_demand.py"
+   },
+   "cadence": "once per demand open; the de-dup only covers a demand still open for the same (tenant, persona, short_measure), so the 30-day DEMAND_TTL is not a write interval; at most one open_demand per persona per cycle, so at most one write of each file per persona per day",
+   "cap": "per demand: at most 20 datasets per market x 3 markets x 80 characters; measured locally with ResearchDemandStore.open, tried_families=[], a new demand at the same time: an empty need versus 3 markets x 20 distinct 80-character dataset names (missing_datasets and the evidence_ref #data_need= list): research_demands.json 1,911 B -> 17,833 B (+15,922 B), research_retrieval_influence.json 1,109 B -> 6,635 B (+5,526 B, retrieval_influence.py snapshot of the demand and its index), total +21,448 B per demand. Daily budget: at most one open_demand per persona per cycle, so +21,448 B per persona per day and +64,344 B (about 64.3 KB) per day for 3 enrolled personas; cumulative worst case about 23.5 MB per year for 3 personas (7.8 MB per persona-year). The earlier 4,870 B figure counted only the evidence_ref fragment. There is NO total cap on either file (Research owner follow-up, not changed here)",
+   "cleanup": "none added: research_demand.py and retrieval_influence.py belong to the research owner and are outside this task's artifact contract; the missing_datasets and #data_need= fields stay in closed demand rows and in the retrieval snapshot (rows are never deleted), so growth is linear in days and unbounded in total. A retention sweep and a Research total cap remain an open Research follow-up",
+   "name": "research_demands.json and research_retrieval_influence.json growth from compiler-added datasets (missing_datasets, evidence_ref data_need)",
+   "owner": "research",
+   "register_class": "RC2",
+   "size": "+15,922 B in research_demands.json and +5,526 B in research_retrieval_influence.json per worst-case demand (+21,448 B); typical under 2 KB because most demands carry few names",
+   "task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110-DEV",
+   "writer": "HttpPoolCyclePorts.last_data_need_only -> ResearchDemandStore.open (existing missing_datasets and evidence_ref fields, retrieval_influence snapshot/index; no new file, store, schedule or writer)"
   },
   {
    "name": "research_demands.json case file (research-orchestrator-svc: /data/research-orchestrator/research_demands.json)",
@@ -8270,6 +8358,84 @@
     "file": "scripts/dev_release_artifacts.py",
     "contains": "RESTORE_ENV_MAX_BYTES = 512 * 1024"
    }
+  },
+  {
+   "name": "research store bucket (planned): objects/, versions/, verified/",
+   "kind": "planned_gcs_bucket",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/publish.py publish(), through GcsBackend; not wired to any scheduler, compose or hosted job in this task; the bucket does not exist (operator decision, phase P1)",
+   "bound_status": "planned",
+   "cadence": "planned: at most one publish per hour and only when content changed; an unchanged store writes nothing",
+   "count_at_hosted_scale": "first import about 60,000 objects (59,747 files measured on hosted 2026-12-17, plus about 45 dataset lists and 1 version manifest) and 18.87 GB",
+   "size": "per publish: one version manifest of a few KB plus the dataset lists of the datasets that changed (daily_bars list about 0.2 MB, gzip); content objects only for new files",
+   "growth_per_day": "about 1 to 3 MB and a few hundred objects of new day partitions, plus under 1 MB of lists and manifests per changed publish (at most 24 a day)",
+   "cap": "no code cap on objects; the bucket retention policy is 2,555 days (unlocked at first; locking is an operator decision); about 21 GiB, about US$0.42 a month at US$0.02 per GiB-month (asia-east1 Standard)",
+   "cleanup": "none by design: create-only, no delete or overwrite method exists in the backend and the writer identity has roles/storage.objectCreator only; an error is fixed by publishing a new version",
+   "readers": [
+    "planned: the materializer of RESEARCH-STORE-PINNED-READ-CACHE-20261217"
+   ],
+   "measured": "synthetic local run at 10% scale, evidence docs/deployment/evidence/RESEARCH-STORE-PUBLISH-VERSIONS-20261217/evidence.json"
+  },
+  {
+   "name": "research store verification records: verified/<family>/<version_id>.json",
+   "kind": "create_only_object",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/verify.py verify() through Backend.put_if_absent",
+   "bound_status": "unbounded",
+   "cadence": "explicit verification only, no schedule or hosted wiring",
+   "growth_driver": "one successful first verification per changed publication, within the planned research store bucket above",
+   "count_at_hosted_scale": "one record per verified family and version, 24 per day if content changes and verification succeeds hourly",
+   "size": "180, 181 and 181 bytes measured locally with verifier offline-ci. The same encoding takes 196 bytes for 45 datasets, 59,747 files, 18,870,000,000 logical bytes and 59,747 distinct objects. Size varies with verifier and counts.",
+   "growth_per_day": "0 scheduled today. At hourly publication, 24 x 196 = 4,704 bytes/day at modeled scale. Identical retries add zero.",
+   "cap": "one immutable record per version. No aggregate cap. Planned 2,555-day minimum retention under SD section 4.",
+   "cleanup": "no backend deletion or overwrite. Corrections publish a new version. Temporary record staging is removed on context exit. Daily bars reuse the materializer cache (10 GiB default payload limit, LRU skips pins).",
+   "readers": [
+    "services/source_ingestion/research_store/materialize.py latest-verified via has_verification_record"
+   ],
+   "measured": "docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-6/evidence.json"
+  },
+  {
+   "name": "research store pinned read cache under cache_root (objects/sha256 and versions/)",
+   "kind": "local_hardlink_cache",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-8",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/materialize.py materialize() installs one selection per version through _install()",
+   "bound_status": "unbounded",
+   "cadence": "On demand through Python, CLI or verification. No scheduled fetch or cleanup.",
+   "growth_driver": "Each missing SHA-256 adds one payload. Each new version adds one hard link per selected path, directories, .research_store_version.json and an empty .complete. An exact hit refreshes LRU without adding files.",
+   "count_at_hosted_scale": "SD sections 6.2 and 8 report 59,747 paths across about 45 datasets. A selection of N paths adds N links per version and at most N new objects per cache root.",
+   "size": "Hosted estimate for daily_bars and keyed/tw_institutional_flow together is 341 MB. The full 18.87 GB logical store exceeds the default payload budget. DEV-4 measured 8,000 synthetic paths, 2,163,764,448 cold payload bytes, 199 description bytes and zero additional bytes on a warm hit.",
+   "growth_per_day": "0 automatic bytes/day. SD estimates 1 to 3 MB new content per trading day across the store. If 24 new versions each reuse the cached DEV-4 selection unchanged, estimate 0 new payload bytes, 192,000 links, 24 descriptions (4,776 bytes) and 24 empty markers plus directory metadata per day.",
+   "cap": "10 GiB (10737418240 bytes) per root by default. Explicit cap_bytes overrides RESEARCH_STORE_CACHE_MAX_BYTES. _inventory counts each linked payload inode once. No aggregate limit on version count, links, descriptions or filesystem metadata. Allow extra space for temporary manifests, lists, staging and incoming objects before eviction.",
+   "cleanup": "materialize rejects oversized selections before installation. evict_cache removes orphan objects and trims unlocked versions in LRU order under payload pressure. Pinned versions can prevent trimming. Release pins and retry. evict_cache(root, 0) targets zero payload bytes and can leave metadata. The next install removes abandoned staging trees. Remove the dedicated cache only after all readers and writers exit.",
+   "readers": [
+    "services/source_ingestion/research_store/verify.py check_version() reads pinned daily_bars",
+    "services/source_ingestion/research_store/materialize.py CLI and Python callers including DailyBarsReader over a pinned root"
+   ],
+   "measured": "Offline only. See docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-4/evidence.json for scale and docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-8/evidence.json for shared versions."
+  },
+  {
+   "name": "research store publisher local hash cache (optional file given with --hash-cache)",
+   "kind": "local_hash_cache",
+   "owner": "market-data domain cb4f6795 / source_ingestion research_store",
+   "task": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+   "register_class": "RC3",
+   "writer": "services/source_ingestion/research_store/publish.py HashCache; created only when --hash-cache is passed; no scheduler wiring in this task",
+   "bound_status": "planned",
+   "cadence": "read and updated once per publish (at most hourly once scheduled)",
+   "count_at_hosted_scale": "one sqlite file; one row per in-scope file, about 59,747 rows at first",
+   "size": "about 242 bytes per row (measured 1,458,176 bytes for 6,025 rows), about 14.5 MB at 59,747 rows",
+   "growth_per_day": "about 500 rows (about 0.1 MB) a day",
+   "cap": "CACHE_ENTRY_CAP = 200000 rows, about 48 MB; a row is cached only when the file is older than 2 s at hash time",
+   "cleanup": "rows not seen in a complete run are deleted after it; over the cap the oldest rows are deleted; the file may be deleted at any time and costs only the re-hash time",
+   "readers": [
+    "services/source_ingestion/research_store/publish.py"
+   ]
   }
  ]
 }

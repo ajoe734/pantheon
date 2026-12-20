@@ -303,7 +303,8 @@ def test_trading_pulse_dataset_failure_is_named_on_pulse_and_cockpit(monkeypatch
     surface = pulse["meta"]["surfaces"]["management_trading_pulse"]
     assert surface["status"] == "degraded"
     assert dataset in {e["surface"] for e in surface["degraded_contributors"]}
-    assert all(set(e) == {"surface", "status", "reason"} and e["reason"] for e in surface["degraded_contributors"])
+    assert all({"surface", "status", "reason"} <= set(e) <= {"surface", "status", "reason", "members"} and e["reason"] != "reason_not_reported"
+               for e in surface["degraded_contributors"])  # members now name the affected traders
     cockpit = ManagementService(read_store=store, utc_now=lambda: SNAP).compose_management_cockpit_sections(
         {"trading_pulse": pulse}, snapshot_at=SNAP, view="overview")["meta"]["surfaces"]
     for name in ("management_cockpit", "trading_pulse", "management_trading_pulse"):

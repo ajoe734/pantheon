@@ -1,0 +1,26 @@
+{
+  "task": "BFF-COCKPIT-CAUSE-CODES-HOLIDAYS-20261215",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "scope": "RC6: degraded cockpit contributors carry closed-list codes and affected traders; weekday holidays via the governed calendar",
+  "changes": [
+    "service.py: COCKPIT_CAUSE_CODES constant (names and codes of the brief). _make_dataset_surface, the telemetry/monitoring/drift coverage checks, the operator-scope branch, row health and the attention surface set reason (and members {persona_id, persona_name, reason}, once per trader and reason) through _name_cause, which acts only while _NAME_DEGRADED_CONTRIBUTORS is set (overview build); _leaf_contributor copies members. reason_not_reported remains the last fallback",
+    "trading_performance.py: taiwan_session_state uses is_trading_day from instrument_candidates; the try/except Exception around the calendar is gone",
+    "BFF_API_CONTRACT.md: closed list, members shape, attention source_unavailable, holiday rule",
+    "tests: new test_cockpit_cause_codes.py (34 tests), inventory entry",
+    "test_cockpit_cause_codes.py rework after review: the table-driven CAUSES list now forces every cause through GET /bff/management/trading-pulse on the hosted dev store rows (incl. drift_report_missing via live-staged bindings, monitoring_session_ended via ended sessions, binding_identity_unverified via an unclaimed-tenant binding, runtime_bindings_unavailable via a failing binding read, tenant_scope_unverified via an unverifiable caller tenant, monitoring_session_missing on both the sessions surface and row health) and asserts exact surface, code and members (the three traders 衡岳/澄川/青禾, once per reason); closed-list test covers every case plus attention/source_unavailable; non-overview test asserts no surface carries reason or members"
+  ],
+  "holiday_note": "Dev already imported governed_twse_holidays after PR 8992 (lookup_official_tw_holiday no longer referenced). This task replaces that with is_trading_day and removes the swallowing except. The 12-25 behaviour was already correct; tests now pin it without monkeypatch. Runtime freshness in get_operator_health_status already used in_session, so a holiday was already a closed session; test covers 2026-12-24 (running_in_session) vs 2026-12-25 (paused_outside_session). No behaviour change there.",
+  "changed_assertions": [
+    "test_cockpit_pnl_today_reasons.py::test_trading_pulse_dataset_failure_is_named_on_pulse_and_cockpit asserted entry keys equal {surface,status,reason}. Entries may now also carry members, and reason must not be reason_not_reported (stricter on reason). Nothing deleted."
+  ],
+  "runtime_budget": "No writer, job, emitter or thread; no extra owner read; codes built from surfaces and rows already in memory. Other endpoints byte-identical (flag-gated; test_outside_the_overview_build_surfaces_carry_no_cause).",
+  "verification": [
+    "from repo root with .venv-pantheon: test_cockpit_cause_codes 34 passed; with test_cockpit_pnl_today_reasons, test_control_room_slim_views, test_cockpit_trading_overview together 106 passed 1 skipped (earlier batch: tenant_read_model, bff_test_architecture, b3_trading_pulse, portfolio_book_flat_exposure, test_bff_management_cockpit passed)",
+    "No hosted call made; hosted acceptance is the cockpit coordinator's read-only check"
+  ],
+  "residual_findings": [
+    "Row health member reasons are derived from check status (unavailable vs degraded), since row health checks carry no code field; adding one would change other responses.",
+    "Contributors outside the closed list (e.g. unavailable_section reasons such as build_deadline_exceeded) still pass through their own reason string."
+  ]
+}

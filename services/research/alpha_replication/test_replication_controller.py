@@ -129,7 +129,7 @@ def _config(
     admission_store: ReplicationAdmissionStore | None = None,
 ) -> ReplicationControllerConfig:
     store = admission_store or ReplicationAdmissionStore(tmp_path)
-    return ReplicationControllerConfig(
+    config = ReplicationControllerConfig(
         database_url="postgresql://test",
         registry_url="http://registry.test",
         interval_seconds=10,
@@ -140,6 +140,10 @@ def _config(
         authority=authority,
         admission_store=store,
     )
+    # An idle worker at the 1024 MiB cap. The real probe reads the pytest process itself: a long-lived xdist worker
+    # that has loaded the backtest stack sits above the 281 MiB start line and would defer the evaluation under test.
+    config.memory_probe = lambda: (100 * 1024**2, 1024 * 1024**2)
+    return config
 
 
 def test_registry_entry_normalization_requires_review_and_matching_tenant(
@@ -771,7 +775,7 @@ def test_tick_fails_closed_on_malformed_seed_store(tmp_path) -> None:
 # holds MARKET_EVALUATION_LOCK (card gate evaluations already did).
 
 
-def _wrapped_scheduler(tmp_path, monkeypatch, boundary_builder, probe=lambda: (100 * 1024**2, 768 * 1024**2)):
+def _wrapped_scheduler(tmp_path, monkeypatch, boundary_builder, probe=lambda: (100 * 1024**2, 1024 * 1024**2)):
     """The real template scheduler as ``start_template_evaluation`` wraps it, without its background thread."""
     from services.research.alpha_templates import schedule
 
@@ -786,7 +790,7 @@ def _wrapped_scheduler(tmp_path, monkeypatch, boundary_builder, probe=lambda: (1
 
 
 def _readiness(resolver):
-    config = mock.Mock(memory_probe=lambda: (100 * 1024**2, 768 * 1024**2), dataset_resolver=resolver)
+    config = mock.Mock(memory_probe=lambda: (100 * 1024**2, 1024 * 1024**2), dataset_resolver=resolver)
     return replication_controller.card_evaluation_readiness(config)
 
 
@@ -874,10 +878,10 @@ def test_failed_and_successful_ticks_leave_the_market_lock_free(tmp_path):
 
 # --- retained memory: a memory-deferred card starts in a replaced process image ----------------------------------
 # One card evaluation, dataset load or template batch leaves 360-700 MiB resident (measured, backtest stack and
-# allocator arenas), above the unchanged 243 MiB start line at the 768 MiB cap, so a long-lived image could never
+# allocator arenas), above the unchanged 281 MiB start line at the 1024 MiB cap, so a long-lived image could never
 # start a second card. The controller re-execs itself between ticks; everything it needs is on disk.
 
-_OVER_MEMORY = "market_evaluation_over_memory:709439488+469762048:805306368"
+_OVER_MEMORY = "market_evaluation_over_memory:709439488+671088640:1073741824"
 
 
 def _reset_image():
@@ -968,7 +972,7 @@ def test_a_refused_or_failed_dataset_load_is_not_market_work(fresh_image):
         raise RuntimeError("store unreadable")
 
     assert _readiness(down)({}, {}).startswith("evaluation_data_unavailable:")
-    config = mock.Mock(memory_probe=lambda: (700 * 1024**2, 768 * 1024**2), dataset_resolver=lambda b: {"records": [1]})
+    config = mock.Mock(memory_probe=lambda: (700 * 1024**2, 1024 * 1024**2), dataset_resolver=lambda b: {"records": [1]})
     assert replication_controller.card_evaluation_readiness(config)({}, {}).startswith("market_evaluation_over_memory:")
     assert not fresh_image.is_set() and not MARKET_READ_REFUSED.is_set()  # nothing loaded left heap behind
 
@@ -983,10 +987,10 @@ def test_a_template_batch_that_fails_after_its_read_is_remembered_only_if_the_gu
         raise RuntimeError("batch failed after the read")
 
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None,
-                                   probe=lambda: (image["rss"], 768 * 1024**2))
+                                   probe=lambda: (image["rss"], 1024 * 1024**2))
     scheduler._run_batch = batch
     replication_controller.start_template_evaluation(
-        mock.Mock(data_dir=tmp_path, memory_probe=lambda: (image["rss"], 768 * 1024**2)))  # wraps the mock batch
+        mock.Mock(data_dir=tmp_path, memory_probe=lambda: (image["rss"], 1024 * 1024**2)))  # wraps the mock batch
     with pytest.raises(RuntimeError):
         scheduler._run_batch(None, None, None)
     assert MARKET_READ_REFUSED.is_set() is retains
@@ -994,7 +998,7 @@ def test_a_template_batch_that_fails_after_its_read_is_remembered_only_if_the_gu
 
 
 def test_a_finished_template_batch_is_market_work_and_a_due_check_is_not(tmp_path, monkeypatch, fresh_image):
-    probe = lambda: (100 * 1024**2, 768 * 1024**2)  # noqa: E731
+    probe = lambda: (100 * 1024**2, 1024 * 1024**2)  # noqa: E731
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None)
     scheduler._due = mock.Mock(wraps=lambda *a, **k: (False, "not_due", None))
     scheduler._run_batch = mock.Mock(return_value={"action": "batch_evaluated"})
@@ -1052,13 +1056,13 @@ def _completed_cycle(scheduler, *, days_ago, cycle=None):
 
 
 def _card_image(image):
-    return mock.Mock(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=lambda _b: {"records": [1]})
+    return mock.Mock(memory_probe=lambda: (image["rss"], 1024 * _MIB), dataset_resolver=lambda _b: {"records": [1]})
 
 
 def test_a_due_check_that_keeps_its_read_and_finds_nothing_to_do_lets_the_next_card_start(tmp_path, monkeypatch):
     image, reads = {"rss": 100 * _MIB}, []
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 350, reads),
-                                   probe=lambda: (image["rss"], 768 * _MIB))
+                                   probe=lambda: (image["rss"], 1024 * _MIB))
     _completed_cycle(scheduler, days_ago=30)
     assert scheduler.step()["reason"].startswith("no_new_trading_day") and reads == [True]
     assert MARKET_READ_REFUSED.is_set()
@@ -1075,7 +1079,7 @@ def test_a_weekly_limit_check_reads_nothing_and_asks_for_no_replacement(tmp_path
         _reset_image()
         image, reads = {"rss": rss * _MIB}, []
         scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 350, reads),
-                                       probe=lambda: (image["rss"], 768 * _MIB))
+                                       probe=lambda: (image["rss"], 1024 * _MIB))
         _completed_cycle(scheduler, days_ago=1)
         if card_ran:
             CARD_MARKET_READ.set()
@@ -1085,14 +1089,14 @@ def test_a_weekly_limit_check_reads_nothing_and_asks_for_no_replacement(tmp_path
 
 
 @pytest.mark.parametrize("probe_result", [
-    (244 * _MIB, 768 * _MIB),
-    (None, 768 * _MIB),
+    (282 * _MIB, 1024 * _MIB),
+    (None, 1024 * _MIB),
     (100 * _MIB, None),
     (None, None),
 ])
 def test_weekly_limit_no_read_on_high_or_unreadable_rss_never_marks_refused_or_replaces(
         tmp_path, monkeypatch, probe_result):
-    """A ``weekly_limit`` check reads no boundary; even on high (244 MiB) or unreadable RSS/limit it must never
+    """A ``weekly_limit`` check reads no boundary; even on high (282 MiB) or unreadable RSS/limit it must never
     mark ``MARKET_READ_REFUSED`` or trigger ``replace_process_image_for_card`` (including after 900 s)."""
     reads: list[bool] = []
     resolver_calls = 0
@@ -1139,7 +1143,7 @@ def test_a_template_step_does_not_read_or_evaluate_on_top_of_card_memory(tmp_pat
 
     monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch)
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 750, reads),
-                                   probe=lambda: (image["rss"], 768 * _MIB))
+                                   probe=lambda: (image["rss"], 1024 * _MIB))
     _completed_cycle(scheduler, days_ago=30, cycle=cycle)
     CARD_MARKET_READ.set()
     replication_controller.MARKET_WORK_DONE.set()
@@ -1163,11 +1167,51 @@ def test_memory_the_template_itself_retains_does_not_stop_its_due_cycle(tmp_path
     monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_start_cycle",
                         lambda self, state, boundary, now: {"done_batches": [], "batches": [{"index": 0}]})
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, _boundary_that_retains(image, 350, reads),
-                                   probe=lambda: (image["rss"], 768 * _MIB))
+                                   probe=lambda: (image["rss"], 1024 * _MIB))
     _completed_cycle(scheduler, days_ago=30)
     scheduler._boundary_builder = lambda **kw: SimpleNamespace(window_end="2026-12-10", rss=image.update(rss=350 * _MIB))
     assert scheduler.step() == {"action": "batch_evaluated"}
     assert batch.call_count == 1 and not replication_controller.TEMPLATE_WAITING.is_set()
+
+
+@pytest.mark.parametrize("rss_mib,admitted", [(61, True), (281, True), (282, False)])
+def test_the_reserve_is_template_searchs_cold_reserve_under_the_1024_mib_limit(rss_mib, admitted):
+    """A real 60-symbol card needs more than the 448 MiB per-evaluation increment: every check of this worker
+    reserves ``SEARCH_COLD_BYTES``. An idle worker (61 MiB) passes."""
+    from services.research import template_demand_search as tds
+    from services.research.alpha_replication.revalidation_worker import memory_refusal
+
+    assert tds.SEARCH_COLD_BYTES == 640 * _MIB
+    reason = memory_refusal(lambda: (rss_mib * _MIB, 1024 * _MIB))
+    assert reason == (None if admitted else
+                      f"market_evaluation_over_memory:{282 * _MIB}+{640 * _MIB}:{1024 * _MIB}")
+
+
+def test_a_complete_template_cycle_is_not_stopped_by_the_larger_reserve(tmp_path, monkeypatch):
+    """No card has read the market: what the template batches retain, above the 281 MiB start line, stops nothing."""
+    from services.research.alpha_templates import schedule
+
+    image, batches = {"rss": 61 * _MIB}, 18
+
+    def run_batch(self, state, cycle, batch):
+        image["rss"] = 500 * _MIB  # retained by the batch itself
+        cycle["done_batches"].append(batch["index"])
+        self.save_state(state)
+        return {"action": "batch_evaluated"}
+
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", run_batch)
+    monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_finish",
+                        lambda self, state, cycle, now: {"action": "cycle_completed"})
+    scheduler = _wrapped_scheduler(tmp_path, monkeypatch, lambda **kw: None,
+                                   probe=lambda: (image["rss"], 1024 * _MIB))
+    _completed_cycle(scheduler, days_ago=30, cycle={
+        "cycle_id": "c1", "window_end": "2026-12-09", "done_batches": [],
+        "batches": [{"index": i} for i in range(batches)]})
+    state = scheduler.load_state()
+    monkeypatch.setattr(scheduler, "load_state", lambda: state)
+    actions = [scheduler.step()["action"] for _ in range(batches + 1)]
+    assert actions == ["batch_evaluated"] * batches + ["cycle_completed"]
+    assert not replication_controller.TEMPLATE_WAITING.is_set() and not MARKET_EVALUATION_LOCK.locked()
 
 
 @pytest.mark.parametrize("template_turn", [False, True])
@@ -1347,7 +1391,7 @@ def test_template_turn_wait_refreshes_health_file_and_wakes_on_failed_real_sched
         admission_store=ReplicationAdmissionStore(tmp_path / "data"),
     )
     main_cfg.database_url = None
-    main_cfg.memory_probe = lambda: (100 * _MIB, 768 * _MIB)
+    main_cfg.memory_probe = lambda: (100 * _MIB, 1024 * _MIB)
     monkeypatch.setattr(replication_controller, "build_production_config", lambda: main_cfg)
     monkeypatch.setattr(replication_controller, "start_template_evaluation", capture_start)
     monkeypatch.setattr(replication_controller, "run_controller_tick", lambda **kw: tick_calls.append(1) or {})
@@ -1393,7 +1437,7 @@ def test_timed_out_survivorship_read_excludes_template_and_card_reads_until_safe
     returns and unlocks ``MARKET_EVALUATION_LOCK``. While in flight, competing template boundary/batch steps and
     card readiness loads must be excluded without unbounded waits (``weekly_limit`` still runs with 0 reads), and
     delayed RSS retention after the daemon exits must promote to ``MARKET_READ_REFUSED`` so throttled replacement
-    recovers on the unchanged 90% / 448 MiB / 768 MiB guard."""
+    recovers on the unchanged 90% / 640 MiB / 1024 MiB guard."""
     from services.research import template_demand_search as tds
     from services.research.alpha_replication import card_production_wiring as wiring
     from services.research.alpha_replication.revalidation_worker import (
@@ -1487,8 +1531,8 @@ def test_timed_out_survivorship_read_excludes_template_and_card_reads_until_safe
     batch_mock = mock.Mock(return_value={"action": "batch_evaluated"})
     monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch_mock)
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, counting_boundary,
-                                   probe=lambda: (image["rss"], 768 * _MIB))
-    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=switched_resolver)
+                                   probe=lambda: (image["rss"], 1024 * _MIB))
+    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 1024 * _MIB), dataset_resolver=switched_resolver)
     readiness = replication_controller.card_evaluation_readiness(config)
 
     try:
@@ -1548,9 +1592,9 @@ def test_timed_out_survivorship_read_excludes_template_and_card_reads_until_safe
             pytest.fail("survivorship read slot remained held")
         use_healthy["enabled"] = True
 
-        # 4. Next readiness detects 350 MiB > 243.2 MiB, promotes MARKET_READ_RETENTION_PENDING -> MARKET_READ_REFUSED.
+        # 4. Next readiness detects 350 MiB > 281.6 MiB, promotes MARKET_READ_RETENTION_PENDING -> MARKET_READ_REFUSED.
         reason2 = readiness({}, {})
-        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{448 * _MIB}:{768 * _MIB}"
+        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{640 * _MIB}:{1024 * _MIB}"
         assert MARKET_READ_REFUSED.is_set()
         assert not MARKET_READ_RETENTION_PENDING.is_set()
         assert not replication_controller.MARKET_WORK_DONE.is_set()
@@ -1666,8 +1710,8 @@ def test_timed_out_corporate_action_read_excludes_template_and_card_reads_until_
     batch_mock = mock.Mock(return_value={"action": "batch_evaluated"})
     monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch_mock)
     scheduler = _wrapped_scheduler(tmp_path, monkeypatch, counting_boundary,
-                                   probe=lambda: (image["rss"], 768 * _MIB))
-    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=switched_resolver)
+                                   probe=lambda: (image["rss"], 1024 * _MIB))
+    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 1024 * _MIB), dataset_resolver=switched_resolver)
     readiness = replication_controller.card_evaluation_readiness(config)
 
     try:
@@ -1727,9 +1771,9 @@ def test_timed_out_corporate_action_read_excludes_template_and_card_reads_until_
             pytest.fail("corporate-action reader thread remained alive")
         use_healthy["enabled"] = True
 
-        # 4. Next readiness detects 350 MiB > 243.2 MiB, promotes MARKET_READ_RETENTION_PENDING -> MARKET_READ_REFUSED.
+        # 4. Next readiness detects 350 MiB > 281.6 MiB, promotes MARKET_READ_RETENTION_PENDING -> MARKET_READ_REFUSED.
         reason2 = readiness({}, {})
-        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{448 * _MIB}:{768 * _MIB}"
+        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{640 * _MIB}:{1024 * _MIB}"
         assert MARKET_READ_REFUSED.is_set()
         assert not MARKET_READ_RETENTION_PENDING.is_set()
         assert not replication_controller.MARKET_WORK_DONE.is_set()
@@ -1753,7 +1797,7 @@ def test_timed_out_corporate_action_read_excludes_template_and_card_reads_until_
         try:
             assert pa_entered.wait(5)
             assert corporate_action_read_in_flight()
-            assert check_market_memory_or_in_flight(lambda: (100 * _MIB, 768 * _MIB)) == (
+            assert check_market_memory_or_in_flight(lambda: (100 * _MIB, 1024 * _MIB)) == (
                 CORPORATE_ACTION_READ_IN_FLIGHT_REASON
             )
         finally:
@@ -1871,9 +1915,9 @@ def test_failed_daily_bars_read_excludes_template_and_card_reads_until_siblings_
     batch_mock = mock.Mock(return_value={"action": "batch_evaluated"})
     monkeypatch.setattr(schedule.TemplateEvaluationScheduler, "_run_batch", batch_mock)
     scheduler = _wrapped_scheduler(
-        tmp_path, monkeypatch, counting_boundary, probe=lambda: (image["rss"], 768 * _MIB)
+        tmp_path, monkeypatch, counting_boundary, probe=lambda: (image["rss"], 1024 * _MIB)
     )
-    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 768 * _MIB), dataset_resolver=switched_resolver)
+    config = SimpleNamespace(memory_probe=lambda: (image["rss"], 1024 * _MIB), dataset_resolver=switched_resolver)
     readiness = replication_controller.card_evaluation_readiness(config)
 
     def wait_siblings_exit() -> None:
@@ -1936,7 +1980,7 @@ def test_failed_daily_bars_read_excludes_template_and_card_reads_until_siblings_
         use_healthy["enabled"] = True
 
         reason2 = readiness({}, {})
-        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{448 * _MIB}:{768 * _MIB}"
+        assert reason2 == f"market_evaluation_over_memory:{350 * _MIB}+{640 * _MIB}:{1024 * _MIB}"
         assert MARKET_READ_REFUSED.is_set()
         assert not MARKET_READ_RETENTION_PENDING.is_set()
         assert not replication_controller.MARKET_WORK_DONE.is_set()

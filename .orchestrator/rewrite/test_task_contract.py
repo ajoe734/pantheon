@@ -22,6 +22,15 @@ class TaskContractTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "PR approval"):
                 validate_reassignment_against_acceptance(task, new_owner="Claude2", new_reviewer="Codex2")
 
+    def test_original_pair_restoration_is_not_a_general_reassignment_exception(self) -> None:
+        # Moving an approved pair back to its original names is still an
+        # assignment and stays refused; only the audited restore transaction
+        # (command_resume_integration) may do it.
+        task = {"owner": "Claude", "reviewer": "Codex", "status": "review_approved",
+                "review_binding": {"pr": 42}}
+        with self.assertRaisesRegex(ValueError, "PR approval"):
+            validate_reassignment_against_acceptance(task, new_owner="Codex", new_reviewer="Claude")
+
     def test_pending_review_rejection_and_artifact_closeout_can_move(self) -> None:
         for fields in (
             {"status": "review", "delivery_binding": {"kind": "pull_request"}},
@@ -101,7 +110,6 @@ class HandoffTrailerAdmissionTests(unittest.TestCase):
             mock.patch.object(task_contract, "repository_slug", return_value="o/r"),
             mock.patch.object(task_contract, "validate_review_manifest_contract_path", return_value="docs/e.json"),
             mock.patch.object(task_contract, "validate_task_artifact_diff_scope"),
-            mock.patch.object(task_contract, "repository_local_path", return_value=task_contract.Path.cwd()),
             mock.patch.object(task_contract._ai_status_module(), "_done_delivery_repository_root", return_value=(task_contract.Path.cwd(), {})),
             mock.patch.object(task_contract._ai_status_module(), "git_command_succeeds", return_value=True),
             mock.patch.object(bridge, "validate_review_admission", return_value=validated),
@@ -142,7 +150,6 @@ class HandoffTrailerAdmissionTests(unittest.TestCase):
             mock.patch.object(task_contract, "repository_slug", return_value="o/r"),
             mock.patch.object(task_contract, "validate_review_manifest_contract_path", return_value="docs/e.json"),
             mock.patch.object(task_contract, "validate_task_artifact_diff_scope"),
-            mock.patch.object(task_contract, "repository_local_path", return_value=task_contract.Path.cwd()),
             mock.patch.object(task_contract._ai_status_module(), "_done_delivery_repository_root", return_value=(task_contract.Path.cwd(), {})),
             mock.patch.object(task_contract._ai_status_module(), "git_command_succeeds", return_value=True),
             mock.patch.object(bridge, "validate_review_admission", return_value=validated),

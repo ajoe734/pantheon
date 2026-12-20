@@ -26,9 +26,10 @@ class _Calls:
     compile = 0
 
 
-def _install_fake_client(monkeypatch, proposal: dict[str, Any], testability: str) -> _Calls:
+def _install_fake_client(monkeypatch, proposal: dict[str, Any], testability: str,
+                         *, universe: str = "TWSE listed") -> _Calls:
     calls = _Calls()
-    card = _card(testability=testability)
+    card = _card(testability=testability, universe=universe)
 
     def transport(payload: dict[str, Any]) -> dict[str, Any]:
         if payload["prompt"].startswith("Propose a factor_rule_v1"):
@@ -48,9 +49,11 @@ def _install_fake_client(monkeypatch, proposal: dict[str, Any], testability: str
     return calls
 
 
-def _tick(tmp_path, monkeypatch, *, body=None):
+def _tick(tmp_path, monkeypatch, *, body=None, market=None):
     evidence = tmp_path / "evidence.jsonl"
     record = _source("src-1")
+    if market:
+        record.metadata["market"] = market
     if body is not None:
         record.metadata["body"] = body
     record.metadata["tenant_id"] = "test"
@@ -415,3 +418,116 @@ def test_real_client_adapter_and_gateway_proposer_path_carries_deadline_and_limi
     assert events[0]["detail"] == outcome.fingerprint
     assert events[0]["usage"]["output_tokens"] == 896
     assert events[0]["usage"]["input_tokens"] == 2412
+
+
+def _read_and_open_demand(config, market="TW"):
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, PoolAutonomyCycle
+    from services.persona.test_pool_autonomy_cycle import LOW, PERSONA, Ports, observe, pool
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+
+    summaries, sent = [], []
+
+    def load(persona):
+        summary = read_discovery_summary(queue_path=config.job_queue_path, tenant_id=persona["tenant_id"])
+        summaries.append(summary["data_needs"])
+        return summary
+
+    def transport(method, service, path, tenant, body=None):
+        sent.append((method, service, path, tenant, body))
+        return {"demand_id": "rd-1", "created": True}
+
+    real = HttpPoolCyclePorts(transport, data_needs_loader=load)
+
+    class Wired(Ports):
+        def missing_datasets(self, persona, pool):
+            out = real.missing_datasets(persona, pool)
+            self.last_missing_reasons = real.last_missing_reasons
+            self.last_data_need_only = real.last_data_need_only
+            return out
+
+        def open_demand(self, persona, body):
+            return real.open_demand(persona, body)
+
+    persona = {**PERSONA, "tenant_id": "test", "market_scope": [market], "required_data_sources": []}
+    result = PoolAutonomyCycle(Wired(), now=lambda: "2026-12-15T00:00:00Z").run(
+        persona, observe(pool(), LOW), "pk1")
+    assert result["status"] == "completed", result
+    [(method, service, path, tenant, body)] = sent
+    assert (method, service, path, tenant) == ("POST", "research", "/api/research/persona-demands", "test")
+    [needs] = summaries
+    assert needs["status"] == "ok", needs
+    return needs, body, result["act"]["receipts"][0].get("reasons", [])
+
+
+def test_compiler_need_reaches_persona_open_demand_for_the_same_tenant_and_market(tmp_path, monkeypatch):
+    """Worker tick -> compiler store -> Source summary -> persona owner read -> open_demand body."""
+    from services.source_ingestion.hypothesis_compiler import CompilerStore, HypothesisCompiler
+
+    _install_fake_client(monkeypatch, {"outcome": "needs_data", "dataset": "tw_tdcc_holders", "reason": "x"},
+                         "testable")
+    monkeypatch.setenv(ENABLED, "1")
+    _, config = _tick(tmp_path, monkeypatch)
+    store_path = config.seed_store_path.with_name("hypothesis_compiler.sqlite")
+
+    def other(tenant, universe, dataset):
+        HypothesisCompiler(lambda card, cat: {"outcome": "needs_data", "dataset": dataset, "reason": "x"},
+                           CompilerStore(store_path)).compile({**_card(), "universe": universe}, tenant_id=tenant)
+
+    other("another-tenant", "TWSE listed", "foreign_tenant_data")
+    other("test", "US_EQUITY", "us_only_data")
+    other("test", "somewhere", "unattributed_data")
+    other("test", "TW and US equities", "mixed_data")
+    needs, body, reasons = _read_and_open_demand(config)
+    assert needs["by_market"]["TW"]["datasets"] == [{"dataset": "tw_tdcc_holders", "cards": 1}]
+    assert body["missing_datasets"] == ["tw_tdcc_holders"]
+    assert reasons == ["data_needs_excluded:market_ambiguous", "data_needs_excluded:universe_unrecognized"]
+
+
+@pytest.mark.parametrize("declared,universe,reason", [
+    ("", "台股與US股票", "market_ambiguous"), ("", "TW and CRYPTO_SPOT", "market_ambiguous"),
+    ("", "TW and US equities", "market_ambiguous"), ("", "台股與美股", "market_ambiguous"),
+    ("", "TW and USA equities", "market_ambiguous"), ("", "TW / us", "market_ambiguous"),
+    ("", "tw_tdcc_holders", "universe_unrecognized"),
+    ("TW", "USA equities", "market_conflict"),
+    ("TW", "us stocks", "market_conflict"),
+    ("", "us_equity_prices", "universe_unrecognized"),
+    ("", "us_equity_prices_daily", "universe_unrecognized"),
+    ("", "tw-margin-balance", "universe_unrecognized"),
+    ("", "tw.tdcc_holders", "universe_unrecognized"),
+    ("", "TWSE and S&P 500 constituents", "market_ambiguous"),
+    ("TW", "US-only", "market_conflict"),
+    ("TW", "non-TW", "market_ambiguous"),
+    ("TW", "TW-US", "market_ambiguous"),
+    ("", "Universe: tw-margin-balance", "universe_unrecognized"),
+    ("", "dataset: tw.tdcc_holders", "universe_unrecognized"),
+    ("", "TWSE and S&P500 constituents", "market_ambiguous"),
+    ("TW", "No TW stocks", "market_ambiguous"),
+    ("TW", "NASDAQ100 constituents", "market_conflict"),
+    ("", "不包括台股", "market_ambiguous"),
+    ("", "dataset: tw-stocks", "universe_unrecognized"),
+    ("", "dataset: TW-market", "universe_unrecognized"),
+    ("", "TWSE and NASDAQ100 constituents", "market_ambiguous"),
+    ("", "TWSE and HKEX listed stocks", "market_ambiguous"),
+    ("", "TW-listed", ""),
+])
+def test_market_attribution_through_worker_to_post(tmp_path, monkeypatch, declared, universe, reason):
+    calls = _install_fake_client(
+        monkeypatch, {"outcome": "needs_data", "dataset": "example_missing", "reason": "x"},
+        "testable", universe=universe)
+    monkeypatch.setenv(ENABLED, "1")
+    _, config = _tick(tmp_path, monkeypatch, market=declared)
+    assert calls.compile == 1
+    needs, body, reasons = _read_and_open_demand(config, "US" if universe.startswith("us_") else "TW")
+    if reason:
+        assert needs["by_market"] == {}
+        assert needs["market_unattributed"] == {reason: 1}
+        assert body["missing_datasets"] == []
+        assert "example_missing" not in json.dumps(body)
+        assert reasons == [f"data_needs_excluded:{reason}"]
+    else:
+        assert needs["by_market"] == {
+            "TW": {"datasets": [{"dataset": "example_missing", "cards": 1}], "truncated": False}}
+        assert needs["market_unattributed"] == {}
+        assert body["missing_datasets"] == ["example_missing"]
+        assert body["evidence_ref"] == "ooda://pk1#data_need=example_missing"
+        assert reasons == []
