@@ -909,6 +909,7 @@ def test_probe_judges_the_real_meeting_shape_and_no_question_reason():
     ("offline", "unavailable", 0, "search_unreachable"),
     ("incomplete", "unavailable", 0, "search_incomplete"),
     ("partial", "partial", 1, "insufficient_excerpts"),
+    ("partial_hits", "partial", 3, None),
     ("timeout", "unavailable", 0, "search_timeout"),
 ])
 def test_search_outcome_through_case_and_public_readback(monkeypatch, source, outcome, status, count, reason):
@@ -918,7 +919,7 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
     from services.persona.persona_cycle_controller import CycleOwners
 
     calls = []
-    incomplete = outcome in ("incomplete", "partial")
+    incomplete = outcome in ("incomplete", "partial", "partial_hits")
 
     def owner(endpoint, path, **kwargs):
         if path != "/api/search/v2/query":
@@ -960,6 +961,9 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
     evidence, _ = probe._question(projected)
     assert stored["status"] == evidence["status"] == status
     assert len(stored["items"]) == len(evidence["items"]) == count
+    for original, visible in zip(stored["items"], evidence["items"]):
+        for field in ("item_id", "page_ref", "excerpt"):
+            assert visible[field] == original[field]
     assert stored["unavailable"] == evidence["unavailable"]
     if outcome == "denied":
         assert stored["unavailable"] == [{"owner": "search_gateway", "reason": "http_403"}]
@@ -970,3 +974,25 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
     judgment = probe._judge(projected)
     assert judgment["verdict"] == ("failed" if outcome == "timeout" else "relevant" if count == 3 else "not_relevant")
     assert probe._failure_reason(evidence, judgment) == reason
+
+
+def test_withheld_excerpts_do_not_imply_an_empty_search():
+    from services.control_plane.bff.agora.committee.owner import project_packet
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+
+    case = _question_case_file()
+    for item in case["groups"]["evidence"]["items"]:
+        item["scope"] = "persona_private"
+    packet = project_packet(packet_with(case, persona_ids=("persona-b",)))
+    meeting = shape_meeting_detail({"meeting_id": "mtg-1", "case_file": case},
+                                   is_operator=True, caller_user_id="op", snapshot_at="2026-12-11T00:00:00Z")
+    assert packet["case_files"][0]["private_items_withheld"] == 3
+    assert meeting["evidence_search"]["result_count"] == 3
+    probe = _load_probe()
+    for detail in ({"case_file_view": packet}, meeting):
+        projected, = probe._case_files({"data": detail})
+        evidence, _ = probe._question(projected)
+        assert evidence["items"] == []
+        judgment = probe._judge(projected)
+        assert judgment["verdict"] == "not_relevant"
+        assert probe._failure_reason(evidence, judgment) == "missing_evidence"
