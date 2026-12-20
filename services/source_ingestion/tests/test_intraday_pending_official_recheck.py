@@ -1,0 +1,905 @@
+"""Offline tests for bounded pending-official recheck in ``run_post_close_session``."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import pytest
+
+from services.source_ingestion import daily_bars_reader
+from services.source_ingestion.connectors.base import SourceEvidenceError
+from services.source_ingestion.connectors.finmind_taiwan import KBarHourlyBudget
+from services.source_ingestion.daily_bars_store import DailyBarsStore
+from services.source_ingestion.intraday_backfill import (
+    DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS,
+    DEFAULT_PENDING_RECHECK_TRADING_DAYS,
+    MAX_PENDING_RECHECK_SYMBOL_DAYS,
+    MAX_PENDING_RECHECK_TRADING_DAYS,
+    run_post_close_session,
+)
+from services.source_ingestion.intraday_reconcile import (
+    OfficialDaily,
+    load_config,
+    read_record,
+    read_reconciled_rows,
+    readmit_after_refetch,
+    reconcile_day,
+    record_path,
+    record_waiver,
+)
+from services.source_ingestion.intraday_store import IntradayStore, STATUS_ACCEPTED, STATUS_QUARANTINED
+from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+from services.source_ingestion.tests.test_intraday_backfill import FakeFetcher, GB
+from services.source_ingestion.tests.test_intraday_reconcile import (
+    _kbar_raw_rows,
+    _setup_scheduled_intraday_app,
+)
+
+DAY1 = "2026-11-10"  # Tuesday
+DAY2 = "2026-11-11"  # Wednesday
+DAY3 = "2026-11-12"  # Thursday
+FRI = "2026-11-06"
+MON = "2026-11-09"
+PRE_HOLIDAY = "2026-10-08"  # Thursday before governed holiday 2026-10-09
+POST_HOLIDAY = "2026-10-12"  # Monday after governed holiday 2026-10-09
+
+STD_VOLUME = 271 * 5 * 1000
+
+
+class _DiskUsage:
+    free = 100 * GB
+
+
+class _CloseFetcher:
+    """Fake KBar fetcher whose 271 bars match a chosen close/OHLC/volume per (symbol, day)."""
+
+    def __init__(self, prices: Mapping[tuple[str, str], Mapping[str, float]] | None = None) -> None:
+        self.prices = dict(prices or {})
+        self.calls: list[tuple[str, str]] = []
+
+    def fetch_kbar(self, symbol: str, session_date: str):
+        self.calls.append((symbol, session_date))
+        spec = self.prices.get((symbol, session_date), {})
+        open_p = float(spec.get("open", 100.0))
+        high_p = float(spec.get("high", open_p + 1.0))
+        low_p = float(spec.get("low", open_p - 1.0))
+        close_p = float(spec.get("close", open_p))
+        vol_per_bar = int(spec.get("vol_per_bar", 5))
+        rows = []
+        for i in range(271):
+            hh, mm = divmod(9 * 60 + i, 60)
+            o = open_p if i == 0 else close_p
+            c = close_p if i == 270 else open_p
+            rows.append(
+                {
+                    "date": session_date,
+                    "minute": f"{hh:02d}:{mm:02d}:00",
+                    "stock_id": symbol,
+                    "open": o,
+                    "high": high_p,
+                    "low": low_p,
+                    "close": c,
+                    "volume": vol_per_bar,
+                }
+            )
+        return {"status": 200, "data": rows}, {"fetched_at": f"{session_date}T08:00:00Z"}
+
+
+def _store(tmp_path: Path) -> IntradayStore:
+    return IntradayStore(tmp_path, usage_fn=lambda _: _DiskUsage())
+
+
+def _clock(iso: str):
+    dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return lambda: dt
+
+
+def _write_run_file_lines(root: Path, partition_day: str, lines: Sequence[Mapping[str, Any]], *, name: str = "official.jsonl") -> None:
+    part = root / "normalized" / "tw_price_daily" / f"date={partition_day}"
+    part.mkdir(parents=True, exist_ok=True)
+    with (part / name).open("a", encoding="utf-8") as handle:
+        for line in lines:
+            handle.write(json.dumps(line) + "\n")
+
+
+def _write_official_rows(
+    root: Path,
+    day: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    mode: str = "run_files",
+    partition_day: str | None = None,
+) -> None:
+    if mode == "daily_bars":
+        bars = []
+        for idx, row in enumerate(rows):
+            sym = str(row["symbol"])
+            bar = {
+                "symbol": sym,
+                "market": str(row.get("market") or "TW"),
+                "trade_date": str(row.get("date") or day),
+                "open": float(row.get("open", 100.0)),
+                "high": float(row.get("high", 101.0)),
+                "low": float(row.get("low", 99.0)),
+                "close": float(row.get("close", 100.0)),
+                "volume": int(row.get("volume", STD_VOLUME)),
+                "adjusted": False,
+                "source_id": str(row.get("source_id") or "s"),
+                "lineage_ref": str(row.get("lineage_ref") or f"run-{idx}"),
+                "content_hash": str(row.get("content_hash") or f"{day}-{sym}-{idx}-{row.get('close', 100.0)}"),
+            }
+            if "available_time" in row and row["available_time"] is not None:
+                raw_avail = row["available_time"]
+                bar["available_time"] = (
+                    datetime.fromisoformat(raw_avail.replace("Z", "+00:00")).astimezone(timezone.utc)
+                    if isinstance(raw_avail, str)
+                    else raw_avail
+                )
+            bars.append(bar)
+        DailyBarsStore(root).write_day(day, bars, ingest_run_id=f"run-{day}")
+        return
+    lines = []
+    for row in rows:
+        body = {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": STD_VOLUME,
+            **dict(row),
+            "date": str(row.get("date") or day),
+        }
+        lines.append({"metadata": {"body": json.dumps(body)}})
+    _write_run_file_lines(root, partition_day or day, lines)
+
+
+def _std_official(symbol: str, day: str, *, market: str | None = None, avail: str | None = None, **kw: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "symbol": symbol,
+        "date": day,
+        "open": 100.0,
+        "high": 101.0,
+        "low": 99.0,
+        "close": 100.0,
+        "volume": STD_VOLUME,
+        "available_time": f"{day}T06:30:00Z" if avail is None else avail,
+        **kw,
+    }
+    if market is not None:
+        row["market"] = market
+    return row
+
+
+def _write_volume_component(root: Path, *, symbol: str, day: str, market: str, category: str, volume: int, available_time: str) -> None:
+    d = root / "normalized" / "tw_price_daily_volume_components" / f"date={day}"
+    d.mkdir(parents=True, exist_ok=True)
+    body = {
+        "symbol": symbol,
+        "date": day,
+        "market": market,
+        "category": category,
+        "volume": volume,
+        "unit": "shares",
+        "available_time": available_time,
+    }
+    with (d / "comp.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"metadata": {"body": json.dumps(body)}}) + "\n")
+
+
+@pytest.mark.parametrize("mode", ["run_files", "daily_bars"])
+def test_consecutive_two_days_rechecks_delayed_official_and_preserves_market_field(tmp_path, monkeypatch, mode):
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = FakeFetcher()
+    syms = ["2330", "6488", "2317"]
+
+    # Day 1: official daily not arrived yet -> accepted & pending_official
+    r1 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY1,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    assert r1.status == "pending_official"
+    assert r1.official_daily_status == "unavailable"
+    assert r1.reconciliation_outcomes == {s: "pending_official" for s in syms}
+    assert r1.reconciliation_official_markets == {s: None for s in syms}
+    assert fetcher.calls == [(s, DAY1) for s in syms]
+    for s in syms:
+        assert store.symbol_day_status(s, DAY1) == STATUS_ACCEPTED
+        assert not store.quarantine_path(s, DAY1).exists()
+        assert read_record(store, s, DAY1) is None
+        assert read_reconciled_rows(store, s, DAY1) == []
+
+    # Day 2: official daily arrives for BOTH Day 1 and Day 2
+    for day in (DAY1, DAY2):
+        _write_official_rows(
+            off_root,
+            day,
+            [
+                _std_official("2330.TWSE", day, market="TWSE"),
+                _std_official("6488.TPEX", day, market="TPEX"),
+                _std_official("2317.TW", day, market="TW"),
+            ],
+            mode=mode,
+        )
+    day2_now = f"{DAY2}T08:00:00Z"
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(day2_now),
+    )
+    # Zero extra provider calls for Day 1
+    assert fetcher.calls == [(s, DAY1) for s in syms] + [(s, DAY2) for s in syms]
+    assert r2.status == "reconciled"
+    assert r2.reconciliation_outcomes == {s: "pass" for s in syms}
+    assert r2.reconciliation_official_markets == {"2330": "TWSE", "6488": "TPEX", "2317": None}
+
+    pr = r2.pending_recheck
+    assert pr["rechecked_days"] == [DAY1]
+    assert pr["rechecked_symbol_days"] == 3
+    assert pr["deferred_symbol_days"] == 0
+    assert pr["cap_reached"] is False
+    assert pr["outcome_counts"] == {"pass": 3}
+    assert pr["outcomes_by_date"] == {DAY1: {s: "pass" for s in syms}}
+    assert pr["official_markets_by_date"] == {DAY1: {"2330": "TWSE", "6488": "TPEX", "2317": None}}
+
+    for s in syms:
+        rec = read_record(store, s, DAY1)
+        assert rec is not None and rec["outcome"] == "pass"
+        assert rec["reconciled_at"] == day2_now
+        assert rec["bar_availability_ts"] == day2_now
+        assert len(read_reconciled_rows(store, s, DAY1)) == 271
+
+    # Replay Day 2: 0 provider calls, 0 pending rechecks, byte-identical records
+    before_bytes = {(s, d): record_path(store, s, d).read_bytes() for s in syms for d in (DAY1, DAY2)}
+    r2_replay = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=syms,
+        session_date=DAY2,
+        official_daily_root=off_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T09:00:00Z"),
+    )
+    assert fetcher.calls == [(s, DAY1) for s in syms] + [(s, DAY2) for s in syms]
+    assert r2_replay.pending_recheck["rechecked_days"] == []
+    assert r2_replay.pending_recheck["rechecked_symbol_days"] == 0
+    assert r2_replay.pending_recheck["candidate_symbol_days"] == 0
+    for key, raw in before_bytes.items():
+        assert record_path(store, key[0], key[1]).read_bytes() == raw
+
+
+def test_day1_official_arrives_while_day2_remains_pending(tmp_path):
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    snap = LatestMarketSnapshotStore(tmp_path / "snap.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = FakeFetcher()
+
+    r1 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY1,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    assert r1.status == "pending_official" and snap.get("2330", "tw_price_1m") is None
+
+    _write_official_rows(off_root, DAY1, [_std_official("2330.TWSE", DAY1, market="TWSE")])
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY2,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    # Day 2 itself is still pending_official, while Day 1 resolved and projected
+    assert r2.status == "pending_official"
+    assert r2.reconciliation_outcomes == {"2330": "pending_official"}
+    assert r2.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2.pending_recheck["outcome_counts"] == {"pass": 1}
+    assert r2.pending_recheck["official_markets_by_date"] == {DAY1: {"2330": "TWSE"}}
+    assert r2.pending_recheck["projection"]["projected_symbol_days"] == 1
+    assert len(read_reconciled_rows(store, "2330", DAY1)) == 271
+    assert read_record(store, "2330", DAY2) is None
+    assert snap.get("2330", "tw_price_1m") is not None
+    assert snap.get("2330") is None  # daily snapshot untouched
+    assert fetcher.calls == [("2330", DAY1), ("2330", DAY2)]
+
+
+def test_still_pending_future_avail_missing_avail_provisional_and_component_pending(tmp_path):
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = FakeFetcher()
+    syms = ["2330", "2317", "2412"]
+
+    run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY1,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+
+    # 2330: future official available_time
+    # 2317: missing available_time in run_files
+    # 2412: available official row, but future volume component
+    _write_run_file_lines(
+        off_root,
+        DAY1,
+        [
+            {"metadata": {"body": json.dumps(_std_official("2330.TWSE", DAY1, market="TWSE", avail=f"{DAY2}T12:00:00Z"))}},
+            {"metadata": {"body": json.dumps({
+                "symbol": "2317.TWSE", "date": DAY1, "market": "TWSE",
+                "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": STD_VOLUME,
+            })}},
+            {"metadata": {"body": json.dumps(_std_official("2412.TWSE", DAY1, market="TWSE", avail=f"{DAY1}T06:30:00Z"))}},
+        ],
+    )
+    cfg = load_config()
+    for cat in cfg.volume_component_categories:
+        _write_volume_component(
+            off_root, symbol="2412.TWSE", day=DAY1, market="TWSE",
+            category=cat, volume=0, available_time=f"{DAY2}T10:00:00Z",
+        )
+
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY2,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.pending_recheck["outcome_counts"] == {"pending_official": 3}
+    for s in syms:
+        assert store.symbol_day_status(s, DAY1) == STATUS_ACCEPTED
+        assert not store.quarantine_path(s, DAY1).exists()
+        assert read_record(store, s, DAY1) is None
+
+    # Advance clock past component availability (10:00Z) but still before 2330 official (12:00Z)
+    pass_now = f"{DAY2}T10:30:00Z"
+    r2_later = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY2,
+        official_daily_root=off_root, budget=budget, clock=_clock(pass_now),
+    )
+    assert r2_later.pending_recheck["outcomes_by_date"][DAY1] == {
+        "2330": "pending_official",
+        "2317": "pending_official",
+        "2412": "pass",
+    }
+    rec_2412 = read_record(store, "2412", DAY1)
+    assert rec_2412 is not None and rec_2412["reconciled_at"] == pass_now
+    assert rec_2412["bar_availability_ts"] == pass_now
+
+    # Separate isolated store: provisional-only collector close never substitutes for official truth
+    prov_store = _store(tmp_path / "prov_intraday")
+    prov_off = tmp_path / "prov_official"
+    run_post_close_session(
+        store=prov_store, fetcher=FakeFetcher(), symbols=["2454"], session_date=DAY1,
+        official_daily_root=prov_off, budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    prov_body = {
+        "symbol": "2454.TWSE", "date": DAY1, "market": "TWSE",
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+        "volume": STD_VOLUME, "available_time": f"{DAY1}T06:30:00Z",
+    }
+    _write_run_file_lines(
+        prov_off,
+        DAY1,
+        [{"metadata": {"collector_close": {"provisional": True, "official": False}, "body": json.dumps(prov_body)}}],
+    )
+    r_prov = run_post_close_session(
+        store=prov_store, fetcher=FakeFetcher(), symbols=["2454"], session_date=DAY2,
+        official_daily_root=prov_off, budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r_prov.pending_recheck["outcomes_by_date"] == {DAY1: {"2454": "pending_official"}}
+    assert prov_store.symbol_day_status("2454", DAY1) == STATUS_ACCEPTED
+    assert not prov_store.quarantine_path("2454", DAY1).exists()
+    assert read_record(prov_store, "2454", DAY1) is None
+
+
+def test_skips_passed_quarantined_waived_readmitted_and_ambiguous_records(tmp_path):
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    cfg = load_config()
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = FakeFetcher()
+    syms = ["2330", "2317", "2454", "2412", "2881", "2882", "2883"]
+
+    # Seed Day 1 minute data for all 7 symbols with official absent initially
+    run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY1,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+
+    # Prepare Day 1 official for pre-decided symbols (2330 pass, 2317 fail, 2454 waive, 2412 fail->readmit)
+    _write_official_rows(
+        off_root,
+        DAY1,
+        [
+            _std_official("2330.TWSE", DAY1, market="TWSE", close=100.0),
+            _std_official("2317.TWSE", DAY1, market="TWSE", close=150.0),  # mismatch -> quarantine
+            _std_official("2454.TWSE", DAY1, market="TWSE", close=150.0),  # mismatch -> quarantine -> waive
+            _std_official("2412.TWSE", DAY1, market="TWSE", close=100.0),
+        ],
+    )
+    # 2330 passes normally
+    off_initial = OfficialDaily.from_snapshot(off_root, session_date=DAY1, symbols=["2330", "2317", "2454"])
+    reconcile_day(store, off_initial, DAY1, cfg, symbols=["2330", "2317", "2454"], clock=_clock(f"{DAY1}T09:00:00Z"), write=True)
+    # 2454 waived
+    record_waiver(store, "2454", DAY1, operator="ops", reason="manual_waive", clock=_clock(f"{DAY1}T09:10:00Z"))
+    # 2412 quarantined then readmitted via fresh refetch
+    store.quarantine_symbol_day("2412", DAY1, reason="reconciliation_fail", detail={"test": True})
+    fresh_rows = [dict(r, fetched_at=f"{DAY1}T10:00:00Z") for r in store.read_rows("2412", DAY1)] if store.symbol_day_status("2412", DAY1) == STATUS_ACCEPTED else []
+    assert fresh_rows == []
+    # Re-build valid fresh rows for readmit_after_refetch using FakeFetcher
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+    payload, qmeta = fetcher.fetch_kbar("2412", DAY1)
+    norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+        payload, symbol="2412", session_date=DAY1, fetched_at=f"{DAY1}T10:00:00Z", quota_meta=qmeta,
+    )
+    readmit_rows = [dict(r.metadata["normalized_row"], fetched_at=f"{DAY1}T10:00:00Z") for r in norm.records]
+    off_2412 = OfficialDaily.from_snapshot(off_root, session_date=DAY1, symbols=["2412"])
+    # Make sure quarantine timestamp is earlier than fetched_at
+    qrec_2412 = json.loads(store.quarantine_path("2412", DAY1).read_text(encoding="utf-8"))
+    qrec_2412["quarantined_at"] = f"{DAY1}T09:30:00Z"
+    store.quarantine_path("2412", DAY1).write_text(json.dumps(qrec_2412), encoding="utf-8")
+    readmit_res = readmit_after_refetch(
+        store, off_2412, "2412", DAY1, readmit_rows, cfg, clock=_clock(f"{DAY1}T10:05:00Z")
+    )
+    assert readmit_res.outcome == "pass"
+
+    # 2882: ambiguous (manifest says accepted, shard deleted)
+    store.shard_path("2882", DAY1).unlink()
+    # 2883: ambiguous (manifest says accepted, stray quarantine file exists)
+    store.quarantine_path("2883", DAY1).write_text(json.dumps({"reason": "stray"}), encoding="utf-8")
+
+    # Add official rows for 2881, 2882, 2883 and Day 2
+    _write_official_rows(
+        off_root,
+        DAY1,
+        [
+            _std_official("2881.TWSE", DAY1, market="TWSE"),
+            _std_official("2882.TWSE", DAY1, market="TWSE"),
+            _std_official("2883.TWSE", DAY1, market="TWSE"),
+        ],
+    )
+    _write_official_rows(off_root, DAY2, [_std_official(f"{s}.TWSE", DAY2, market="TWSE") for s in syms])
+
+    # Snapshot bytes of immutable records before Day 2
+    p2330_before = record_path(store, "2330", DAY1).read_bytes()
+    q2317_before = store.quarantine_path("2317", DAY1).read_bytes()
+    p2454_before = record_path(store, "2454", DAY1).read_bytes()
+    q2454_before = store.quarantine_path("2454", DAY1).read_bytes()
+    p2412_before = record_path(store, "2412", DAY1).read_bytes()
+    q2412_before = store.quarantine_path("2412", DAY1).read_bytes()
+    q2883_before = store.quarantine_path("2883", DAY1).read_bytes()
+
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY2,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    # Only 2881 is provably pending and eligible for recheck
+    assert r2.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2.pending_recheck["outcomes_by_date"] == {DAY1: {"2881": "pass"}}
+    assert r2.pending_recheck["candidate_symbol_days"] == 1
+    assert r2.pending_recheck["rechecked_symbol_days"] == 1
+
+    # Every non-eligible record is byte-for-byte untouched
+    assert record_path(store, "2330", DAY1).read_bytes() == p2330_before
+    assert store.quarantine_path("2317", DAY1).read_bytes() == q2317_before
+    assert read_reconciled_rows(store, "2317", DAY1) == []
+    assert record_path(store, "2454", DAY1).read_bytes() == p2454_before
+    assert store.quarantine_path("2454", DAY1).read_bytes() == q2454_before
+    assert json.loads(record_path(store, "2454", DAY1).read_text(encoding="utf-8"))["replication_eligible"] is False
+    assert record_path(store, "2412", DAY1).read_bytes() == p2412_before
+    assert store.quarantine_path("2412", DAY1).read_bytes() == q2412_before
+    assert not store.quarantine_path("2882", DAY1).exists()
+    assert store.quarantine_path("2883", DAY1).read_bytes() == q2883_before
+
+
+@pytest.mark.parametrize("store_mode,max_closes", [("journal", 60), ("journal", 500), ("sqlite", 60), ("sqlite", 500)])
+def test_older_pending_resolution_never_overwrites_newer_snapshot(tmp_path, store_mode, max_closes):
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    snap_path = tmp_path / ("snap.sqlite" if store_mode == "sqlite" else "snap.jsonl")
+    snap = LatestMarketSnapshotStore(snap_path, store_mode=store_mode, max_closes=max_closes)
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher(
+        prices={
+            ("2330", DAY1): {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0},
+            ("2330", DAY2): {"open": 105.0, "high": 106.0, "low": 104.0, "close": 105.0},
+            ("2330", DAY3): {"open": 110.0, "high": 111.0, "low": 109.0, "close": 110.0},
+        }
+    )
+
+    # Day 1 pending
+    run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY1,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    # Day 2 passes and projects close=105.0
+    _write_official_rows(off_root, DAY2, [_std_official("2330.TWSE", DAY2, market="TWSE", open=105.0, high=106.0, low=104.0, close=105.0)])
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY2,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    before_snap = snap.get("2330", "tw_price_1m")
+    assert before_snap is not None and before_snap.closes[-1] == 105.0
+    journal_size_before = snap_path.stat().st_size if store_mode == "journal" else None
+
+    # Day 3: Day 1 official finally arrives (Day 3 official absent)
+    _write_official_rows(off_root, DAY1, [_std_official("2330.TWSE", DAY1, market="TWSE", open=100.0, high=101.0, low=99.0, close=100.0)])
+    r3 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY3,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY3}T08:00:00Z"),
+    )
+    assert r3.status == "pending_official"
+    assert r3.pending_recheck["outcomes_by_date"] == {DAY1: {"2330": "pass"}}
+    after_snap = snap.get("2330", "tw_price_1m")
+    assert after_snap is not None
+    assert after_snap.closes[-1] == 105.0
+    assert after_snap.observed_at >= before_snap.observed_at
+    if max_closes == 60:
+        assert after_snap.closes == before_snap.closes
+        if store_mode == "journal":
+            assert snap_path.stat().st_size == journal_size_before
+    else:
+        assert len(after_snap.closes) == max_closes
+        assert after_snap.points[0].event_time.startswith(DAY1)
+        assert after_snap.points[-1].event_time.startswith(DAY2)
+        assert after_snap.closes[0] == 100.0 and after_snap.closes[-1] == 105.0
+
+
+def test_older_pending_failure_keeps_newer_snapshot_intact(tmp_path):
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    snap = LatestMarketSnapshotStore(tmp_path / "snap.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = _CloseFetcher(
+        prices={
+            ("2330", DAY1): {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0},
+            ("2330", DAY2): {"open": 105.0, "high": 106.0, "low": 104.0, "close": 105.0},
+            ("2330", DAY3): {"open": 110.0, "high": 111.0, "low": 109.0, "close": 110.0},
+        }
+    )
+    run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY1,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    _write_official_rows(off_root, DAY2, [_std_official("2330.TWSE", DAY2, market="TWSE", open=105.0, high=106.0, low=104.0, close=105.0)])
+    run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY2,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    # Day 1 official mismatches -> quarantine Day 1, keep Day 2 snapshot untouched
+    _write_official_rows(off_root, DAY1, [_std_official("2330.TWSE", DAY1, market="TWSE", close=199.0)])
+    r3 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY3,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY3}T08:00:00Z"),
+    )
+    assert r3.pending_recheck["outcomes_by_date"] == {DAY1: {"2330": "fail"}}
+    assert store.symbol_day_status("2330", DAY1) == STATUS_QUARANTINED
+    assert snap.get("2330", "tw_price_1m").closes[-1] == 105.0
+
+
+@pytest.mark.parametrize("prior_day,next_day", [(FRI, MON), (PRE_HOLIDAY, POST_HOLIDAY)])
+def test_cross_weekend_and_holiday_lookback(tmp_path, prior_day, next_day):
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = FakeFetcher()
+
+    r1 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=prior_day,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{prior_day}T08:00:00Z"),
+    )
+    assert r1.status == "pending_official"
+
+    _write_official_rows(off_root, prior_day, [_std_official("2330.TWSE", prior_day, market="TWSE")])
+    _write_official_rows(off_root, next_day, [_std_official("2330.TWSE", next_day, market="TWSE")])
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=next_day,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{next_day}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    assert r2.pending_recheck["rechecked_days"] == [prior_day]
+    assert r2.pending_recheck["outcomes_by_date"] == {prior_day: {"2330": "pass"}}
+    assert r2.pending_recheck["official_markets_by_date"] == {prior_day: {"2330": "TWSE"}}
+    assert fetcher.calls == [("2330", prior_day), ("2330", next_day)]
+
+
+@pytest.mark.parametrize("mode", ["run_files", "daily_bars"])
+def test_conflicts_missing_row_tolerance_fail_and_same_code_different_market(tmp_path, monkeypatch, mode):
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    snap = LatestMarketSnapshotStore(tmp_path / "snap.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = FakeFetcher()
+    syms = ["2330", "2317", "2454", "2412"]
+
+    run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY1,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+
+    # 2330: same bare code in BOTH TWSE and TPEX -> official_row_conflict, official_market=None
+    # 2317: OHLCV conflict on same market -> official_row_conflict, official_market=None
+    # 2454: absent from Day 1 official partition -> no_official_row, official_market=None
+    # 2412: price outside tolerance -> fail, official_market="TWSE"
+    _write_official_rows(
+        off_root,
+        DAY1,
+        [
+            _std_official("2330.TWSE", DAY1, market="TWSE", content_hash="h-twse"),
+            _std_official("2330.TPEX", DAY1, market="TPEX", content_hash="h-tpex"),
+            _std_official("2317.TWSE", DAY1, market="TWSE", close=100.0, content_hash="h-2317-a"),
+            _std_official(
+                "2317" if mode == "daily_bars" else "2317.TWSE",
+                DAY1,
+                market="TW" if mode == "daily_bars" else "TWSE",
+                close=102.0,
+                content_hash="h-2317-b",
+            ),
+            _std_official("2412.TWSE", DAY1, market="TWSE", close=150.0, content_hash="h-2412"),
+        ],
+        mode=mode,
+    )
+    _write_official_rows(
+        off_root,
+        DAY2,
+        [_std_official(f"{s}.TWSE", DAY2, market="TWSE") for s in syms],
+        mode=mode,
+    )
+
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY2,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.pending_recheck["outcomes_by_date"] == {
+        DAY1: {
+            "2330": "official_row_conflict",
+            "2317": "official_row_conflict",
+            "2454": "no_official_row",
+            "2412": "fail",
+        }
+    }
+    assert r2.pending_recheck["official_markets_by_date"] == {
+        DAY1: {
+            "2330": None,
+            "2317": None,
+            "2454": None,
+            "2412": "TWSE",
+        }
+    }
+    for s in syms:
+        assert store.symbol_day_status(s, DAY1) == STATUS_QUARANTINED
+        assert read_reconciled_rows(store, s, DAY1) == []
+    assert json.loads(store.quarantine_path("2330", DAY1).read_text(encoding="utf-8"))["detail"]["reason"] == "conflicting_official_markets"
+
+    # Replay Day 2 skips all newly quarantined Day 1 entries
+    q_before = {s: store.quarantine_path(s, DAY1).read_bytes() for s in syms}
+    r2_replay = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=syms, session_date=DAY2,
+        official_daily_root=off_root, snapshot_store=snap, budget=budget,
+        clock=_clock(f"{DAY2}T09:00:00Z"),
+    )
+    assert r2_replay.pending_recheck["rechecked_symbol_days"] == 0
+    for s, raw in q_before.items():
+        assert store.quarantine_path(s, DAY1).read_bytes() == raw
+
+
+def test_venue_qualified_manifest_key_conflicts_with_opposite_market_official(tmp_path):
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    fetcher = FakeFetcher()
+    payload, qmeta = fetcher.fetch_kbar("2330", DAY1)
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+
+    norm = FinMindTaiwanKBarAdapter().normalize_kbar_payload(
+        payload, symbol="2330", session_date=DAY1, fetched_at=f"{DAY1}T08:00:00Z", quota_meta=qmeta,
+    )
+    rows = [dict(r.metadata["normalized_row"], symbol="2330.TWSE") for r in norm.records]
+    assert len(rows) == 271
+    store.put_symbol_day("2330.TWSE", DAY1, rows)
+
+    _write_official_rows(off_root, DAY1, [_std_official("2330.TPEX", DAY1, market="TPEX")])
+    _write_official_rows(off_root, DAY2, [_std_official("2330.TWSE", DAY2, market="TWSE")])
+
+    r2 = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY2,
+        official_daily_root=off_root, budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.pending_recheck["outcomes_by_date"] == {DAY1: {"2330.TWSE": "official_row_conflict"}}
+    assert r2.pending_recheck["official_markets_by_date"] == {DAY1: {"2330.TWSE": None}}
+    assert store.symbol_day_status("2330.TWSE", DAY1) == STATUS_QUARANTINED
+
+
+def test_bounds_oldest_first_cap_no_full_store_scan_and_invalid_limits(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    store = _store(tmp_path / "intraday")
+    off_root = tmp_path / "official"
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    fetcher = FakeFetcher()
+
+    # Invalid bounds fail closed before any provider call
+    for bad_days in (-1, MAX_PENDING_RECHECK_TRADING_DAYS + 1):
+        with pytest.raises(SourceEvidenceError, match="pending_recheck_trading_days"):
+            run_post_close_session(
+                store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY3,
+                official_daily_root=off_root, budget=budget, pending_recheck_trading_days=bad_days,
+            )
+    for bad_cap in (-1, MAX_PENDING_RECHECK_SYMBOL_DAYS + 1):
+        with pytest.raises(SourceEvidenceError, match="max_pending_recheck_symbol_days"):
+            run_post_close_session(
+                store=store, fetcher=fetcher, symbols=["2330"], session_date=DAY3,
+                official_daily_root=off_root, budget=budget, max_pending_recheck_symbol_days=bad_cap,
+            )
+    assert fetcher.calls == []
+
+    # Seed an out-of-window day (2026-10-30), plus DAY1 and DAY2 (2 symbols each)
+    old_day = "2026-10-30"
+    for d in (old_day, DAY1, DAY2):
+        run_post_close_session(
+            store=store, fetcher=fetcher, symbols=["2330", "2317"], session_date=d,
+            official_daily_root=off_root, budget=budget, clock=_clock(f"{d}T08:00:00Z"),
+            pending_recheck_trading_days=0,
+        )
+    # Write official rows including an unrelated symbol 9999.TW
+    for d in (old_day, DAY1, DAY2, DAY3):
+        _write_official_rows(
+            off_root,
+            d,
+            [
+                _std_official("2330.TWSE", d, market="TWSE"),
+                _std_official("2317.TWSE", d, market="TWSE"),
+                _std_official("9999.TWSE", d, market="TWSE"),
+            ],
+            mode="daily_bars",
+        )
+
+    reads: list[tuple[str, list[str]]] = []
+
+    class RecordingReader(daily_bars_reader.DailyBarsReader):
+        def list_symbols(self, *args, **kwargs):
+            pytest.fail("pending recheck enumerated full official universe")
+
+        def _read_one_date(self, trade_date, symbols, columns=None):
+            reads.append((trade_date, list(symbols)))
+            return super()._read_one_date(trade_date, symbols, columns)
+
+    monkeypatch.setattr(daily_bars_reader, "DailyBarsReader", RecordingReader)
+
+    # First DAY3 run with lookback=2, cap=2: ignores old_day, rechecks DAY1 (oldest in window) only
+    r3a = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330", "2317"], session_date=DAY3,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{DAY3}T08:00:00Z"),
+        pending_recheck_trading_days=2, max_pending_recheck_symbol_days=2,
+    )
+    assert r3a.pending_recheck["scanned_days"] == [DAY1, DAY2]
+    assert r3a.pending_recheck["rechecked_days"] == [DAY1]
+    assert r3a.pending_recheck["candidate_symbol_days"] == 4
+    assert r3a.pending_recheck["rechecked_symbol_days"] == 2
+    assert r3a.pending_recheck["deferred_symbol_days"] == 2
+    assert r3a.pending_recheck["cap_reached"] is True
+    assert [d for d, _ in reads] == [DAY3, DAY1]
+    assert all("9999" not in s for _, syms in reads for s in syms)
+
+    # Second DAY3 run: picks up remaining DAY2, 0 provider calls
+    reads.clear()
+    calls_before = list(fetcher.calls)
+    r3b = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330", "2317"], session_date=DAY3,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{DAY3}T09:00:00Z"),
+        pending_recheck_trading_days=2, max_pending_recheck_symbol_days=2,
+    )
+    assert fetcher.calls == calls_before
+    assert r3b.pending_recheck["rechecked_days"] == [DAY2]
+    assert r3b.pending_recheck["deferred_symbol_days"] == 0
+    assert r3b.pending_recheck["cap_reached"] is False
+    assert [d for d, _ in reads] == [DAY3, DAY2]
+
+    # Third DAY3 run: zero pending candidates -> reads ONLY DAY3
+    reads.clear()
+    r3c = run_post_close_session(
+        store=store, fetcher=fetcher, symbols=["2330", "2317"], session_date=DAY3,
+        official_daily_root=off_root, budget=budget, clock=_clock(f"{DAY3}T10:00:00Z"),
+        pending_recheck_trading_days=2, max_pending_recheck_symbol_days=2,
+    )
+    assert r3c.pending_recheck["rechecked_days"] == []
+    assert [d for d, _ in reads] == [DAY3]
+    # out-of-window day untouched
+    assert read_record(store, "2330", old_day) is None
+
+
+def test_scheduled_owner_path_rechecks_day1_and_keeps_day2_watermark_truthful(tmp_path, monkeypatch):
+    from services.source_ingestion import intraday_backfill as ib
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    daily_before = client.get("/api/source-ingest/snapshots/latest?symbol=2330").content
+    now_state = {"dt": datetime(2026, 11, 10, 8, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(ib, "_utc_now", lambda: now_state["dt"])
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        return {"status": 200, "data": _kbar_raw_rows(symbol, day)}, {"fetched_at": f"{day}T08:00:00Z"}
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch)
+
+    # Day 1 scheduled run: official absent -> pending_official, watermark None
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY1, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run1 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run1.status_code == 200 and run1.json()["failed"] == []
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+
+    # Day 2 scheduled run: official arrives for DAY1 only; DAY2 still absent
+    _write_official_rows(
+        market_root,
+        DAY1,
+        [_std_official("2330.TWSE", DAY1, market="TWSE", open=100.0, high=110.0, low=95.0, close=104.0, volume=271 * 100 * 1000)],
+    )
+    now_state["dt"] = datetime(2026, 11, 11, 8, 0, tzinfo=timezone.utc)
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY2, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run2 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run2.status_code == 200 and run2.json()["failed"] == []
+    outcome2 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome2["status"] == "pending_official"
+    assert outcome2["pending_recheck"]["rechecked_days"] == [DAY1]
+    assert outcome2["pending_recheck"]["outcome_counts"] == {"pass": 1}
+    assert outcome2["pending_recheck"]["projected_symbol_days"] == 1
+    assert outcome2["pending_recheck"]["lookback_trading_days"] == DEFAULT_PENDING_RECHECK_TRADING_DAYS
+    assert outcome2["pending_recheck"]["max_symbol_days"] == DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None  # Day 2 not yet reconciled
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 200
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330").content == daily_before
+
+    # Replay Day 2 after Day 2 official arrives -> advances watermark, 0 extra calls, 0 rechecks
+    _write_official_rows(
+        market_root,
+        DAY2,
+        [_std_official("2330.TWSE", DAY2, market="TWSE", open=100.0, high=110.0, low=95.0, close=104.0, volume=271 * 100 * 1000)],
+    )
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY2, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run3 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run3.status_code == 200 and run3.json()["failed"] == []
+    assert calls == [("2330", DAY1), ("2330", DAY2)]
+    outcome3 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome3["status"] == "reconciled"
+    assert outcome3["pending_recheck"]["rechecked_symbol_days"] == 0
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY2
+    assert len(read_reconciled_rows(IntradayStore(intraday_root), "2330", DAY1)) == 271
+    assert len(read_reconciled_rows(IntradayStore(intraday_root), "2330", DAY2)) == 271

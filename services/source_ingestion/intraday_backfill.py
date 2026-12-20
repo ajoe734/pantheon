@@ -47,6 +47,7 @@ from .intraday_reconcile import (
     load_config as load_reconcile_config,
     pass_rate_summary,
     reconcile_day,
+    record_path,
 )
 from .intraday_store import (
     DiskBudgetExhausted,
@@ -59,6 +60,10 @@ from .intraday_store import (
 
 DEFAULT_UNIVERSE_SIZE = 200
 DEFAULT_HISTORY_DAYS = 730  # two years, rolling
+DEFAULT_PENDING_RECHECK_TRADING_DAYS = 5
+MAX_PENDING_RECHECK_TRADING_DAYS = 10
+DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
+MAX_PENDING_RECHECK_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_CONSECUTIVE_FETCH_ERRORS = 5
 _TW_EQUITY_SUFFIXES = (".TWSE", ".TWO", ".TW", ".TPEX")
 POST_CLOSE_OUTCOME_SCHEMA = "tw_price_1m_post_close_outcome.v1"
@@ -528,6 +533,115 @@ def _trading_day_gate(
     )
 
 
+def _prior_governed_trading_days(
+    session_day: date,
+    *,
+    lookback_trading_days: int,
+    gate: Callable[[date], bool],
+) -> list[date]:
+    """Return up to ``lookback_trading_days`` prior open sessions, oldest first (no store scan)."""
+    if lookback_trading_days <= 0:
+        return []
+    max_calendar_steps = max(lookback_trading_days * 6, 35)
+    found: list[date] = []
+    cursor = session_day - timedelta(days=1)
+    for _ in range(max_calendar_steps):
+        if gate(cursor):
+            found.append(cursor)
+            if len(found) >= lookback_trading_days:
+                break
+        cursor -= timedelta(days=1)
+    found.reverse()
+    return found
+
+
+def _is_provably_pending_symbol_day(
+    store: IntradayStore,
+    symbol: str,
+    day_iso: str,
+    entry: Any,
+) -> bool:
+    """True only for an accepted, populated, unquarantined, unrecorded minute symbol-day."""
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("status") != STATUS_ACCEPTED:
+        return False
+    try:
+        row_count = int(entry.get("row_count") or 0)
+    except (TypeError, ValueError):
+        return False
+    if row_count <= 0:
+        return False
+    if not store.shard_path(symbol, day_iso).exists():
+        return False
+    if store.quarantine_path(symbol, day_iso).exists():
+        return False
+    if record_path(store, symbol, day_iso).exists():
+        return False
+    return True
+
+
+def _collect_pending_recheck_targets(
+    store: IntradayStore,
+    prior_days: Sequence[date],
+    *,
+    max_symbol_days: int,
+) -> tuple[list[tuple[str, list[str]]], int]:
+    """Select oldest-first provably pending symbol-days within ``max_symbol_days``."""
+    remaining_budget = max(0, int(max_symbol_days))
+    selected: list[tuple[str, list[str]]] = []
+    total_candidates = 0
+    for day in prior_days:
+        day_iso = day.isoformat()
+        manifest = store.read_manifest(day_iso)
+        if not manifest:
+            continue
+        symbols_map = manifest.get("symbols")
+        if not isinstance(symbols_map, Mapping):
+            continue
+        day_pending = [
+            sym
+            for sym in sorted(symbols_map)
+            if _is_provably_pending_symbol_day(store, sym, day_iso, symbols_map[sym])
+        ]
+        if not day_pending:
+            continue
+        total_candidates += len(day_pending)
+        if remaining_budget > 0:
+            batch = day_pending[:remaining_budget]
+            selected.append((day_iso, batch))
+            remaining_budget -= len(batch)
+    return selected, total_candidates
+
+
+def _empty_pending_recheck(
+    *,
+    lookback_trading_days: int,
+    max_symbol_days: int,
+    scanned_days: Sequence[str] = (),
+) -> dict[str, Any]:
+    return {
+        "lookback_trading_days": int(lookback_trading_days),
+        "max_symbol_days": int(max_symbol_days),
+        "scanned_days": list(scanned_days),
+        "rechecked_days": [],
+        "candidate_symbol_days": 0,
+        "rechecked_symbol_days": 0,
+        "deferred_symbol_days": 0,
+        "cap_reached": False,
+        "outcome_counts": {},
+        "outcomes_by_date": {},
+        "official_markets_by_date": {},
+        "projection": {
+            "projected_symbol_days": 0,
+            "updated_snapshot_count": 0,
+            "withheld_count": 0,
+            "withdrawn_count": 0,
+            "skipped_outcome_counts": {},
+        },
+    }
+
+
 @dataclass(frozen=True)
 class PostCloseIntradayResult:
     """Bounded outcome of one scheduled post-close ``tw_price_1m`` session."""
@@ -544,11 +658,15 @@ class PostCloseIntradayResult:
     reconcile_config_hash: str | None = None
     store_root: str = ""
     official_root: str = ""
+    reconciliation_official_markets: dict[str, str | None] = field(default_factory=dict)
+    pending_recheck: dict[str, Any] = field(default_factory=dict)
 
     def compact_outcome(self) -> dict[str, Any]:
         """Bounded, secret-free summary for connector fetch state and IngestBatch metadata."""
         rec = self.reconciliation_summary
         proj = self.projection
+        pr = self.pending_recheck or {}
+        pr_proj = pr.get("projection") or {}
         return {
             "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
             "status": self.status,
@@ -569,6 +687,17 @@ class PostCloseIntradayResult:
                 "withheld_count": len(proj.get("withheld") or ()),
                 "withdrawn_count": len(proj.get("withdrawn") or ()),
                 "skipped_outcome_counts": dict(proj.get("skipped_outcome_counts") or {}),
+            },
+            "pending_recheck": {
+                "lookback_trading_days": int(pr.get("lookback_trading_days") or 0),
+                "max_symbol_days": int(pr.get("max_symbol_days") or 0),
+                "rechecked_days": list(pr.get("rechecked_days") or ()),
+                "rechecked_symbol_days": int(pr.get("rechecked_symbol_days") or 0),
+                "deferred_symbol_days": int(pr.get("deferred_symbol_days") or 0),
+                "cap_reached": bool(pr.get("cap_reached", False)),
+                "outcome_counts": dict(pr.get("outcome_counts") or {}),
+                "projected_symbol_days": int(pr_proj.get("projected_symbol_days") or 0),
+                "updated_snapshot_count": int(pr_proj.get("updated_snapshot_count") or 0),
             },
             "official_daily_status": self.official_daily_status,
             "official_daily_reason": (
@@ -592,6 +721,8 @@ def run_post_close_session(
     max_symbols: int = DEFAULT_UNIVERSE_SIZE,
     max_requests: int | None = None,
     max_records_per_symbol_day: int | None = None,
+    pending_recheck_trading_days: int = DEFAULT_PENDING_RECHECK_TRADING_DAYS,
+    max_pending_recheck_symbol_days: int = DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS,
     closed_dates: Sequence[str] = (),
     holidays: Sequence[str] = (),
     is_trading_day: Callable[[date], bool] | None = None,
@@ -599,10 +730,15 @@ def run_post_close_session(
 ) -> PostCloseIntradayResult:
     """Execute one bounded post-close ``tw_price_1m`` session through K1 -> K2 -> K3 -> K4.
 
-    * Single trading session only (no recurring historical backfill).
+    * Single trading session provider fetch only (no recurring historical backfill).
     * Reuses ``run_backfill`` (4,500/h shared budget, 20 GB / 10x disk guard, idempotency,
       raw/normalized/manifest/quarantine) and ``reconcile_day`` (versioned official comparison,
       quarantine, reconciled-only ``tw_price_1m`` snapshot projection).
+    * After reconciling ``session_date``, performs a bounded oldest-first recheck (zero
+      provider calls, no full-store scan) of provably pending ``accepted`` symbol-days from
+      up to ``pending_recheck_trading_days`` prior governed trading days (default 5, max 10),
+      capped at ``max_pending_recheck_symbol_days`` symbol-days per run (default/max 200).
+      Quarantined, waived, readmitted, passed, empty, and ambiguous records are never touched.
     * Respects KBar's documented post-close publication window (15:50 Asia/Taipei): runs
       before publication return ``not_yet_published`` with zero provider calls and zero store
       writes, and same-day empty provider responses are never persisted as terminal
@@ -638,6 +774,20 @@ def run_post_close_session(
             raise SourceEvidenceError("max_requests must be >= 1")
         effective_max_requests = min(int(max_requests), effective_max_symbols)
 
+    effective_pending_lookback_days = int(pending_recheck_trading_days)
+    if effective_pending_lookback_days < 0 or effective_pending_lookback_days > MAX_PENDING_RECHECK_TRADING_DAYS:
+        raise SourceEvidenceError(
+            f"pending_recheck_trading_days must be between 0 and {MAX_PENDING_RECHECK_TRADING_DAYS}"
+        )
+    effective_pending_max_symbol_days = int(max_pending_recheck_symbol_days)
+    if (
+        effective_pending_max_symbol_days < 0
+        or effective_pending_max_symbol_days > MAX_PENDING_RECHECK_SYMBOL_DAYS
+    ):
+        raise SourceEvidenceError(
+            f"max_pending_recheck_symbol_days must be between 0 and {MAX_PENDING_RECHECK_SYMBOL_DAYS}"
+        )
+
     active_budget = budget or shared_kbar_budget()
     active_adapter = adapter or FinMindTaiwanKBarAdapter()
     gate = _trading_day_gate(closed_dates=closed_dates, holidays=holidays, is_trading_day=is_trading_day)
@@ -657,6 +807,10 @@ def run_post_close_session(
             official_daily_reason="non_trading_day",
             store_root=str(store.root),
             official_root=str(official_daily_root),
+            pending_recheck=_empty_pending_recheck(
+                lookback_trading_days=effective_pending_lookback_days,
+                max_symbol_days=effective_pending_max_symbol_days,
+            ),
         )
 
     now_taipei = _as_taipei(active_clock())
@@ -677,6 +831,10 @@ def run_post_close_session(
             ),
             store_root=str(store.root),
             official_root=str(official_daily_root),
+            pending_recheck=_empty_pending_recheck(
+                lookback_trading_days=effective_pending_lookback_days,
+                max_symbol_days=effective_pending_max_symbol_days,
+            ),
         )
 
     pending = [s for s in syms if not store.is_symbol_day_complete(s, day_iso)]
@@ -830,6 +988,69 @@ def run_post_close_session(
     else:
         status = "no_reconciled_pass"
 
+    prior_days = _prior_governed_trading_days(
+        session_day,
+        lookback_trading_days=effective_pending_lookback_days,
+        gate=gate,
+    )
+    pending_targets, total_pending_candidates = _collect_pending_recheck_targets(
+        store,
+        prior_days,
+        max_symbol_days=effective_pending_max_symbol_days,
+    )
+    pending_recheck = _empty_pending_recheck(
+        lookback_trading_days=effective_pending_lookback_days,
+        max_symbol_days=effective_pending_max_symbol_days,
+        scanned_days=[d.isoformat() for d in prior_days],
+    )
+    pending_recheck["candidate_symbol_days"] = total_pending_candidates
+    pr_counts: dict[str, int] = {}
+    pr_skipped: dict[str, int] = {}
+    pr_proj = pending_recheck["projection"]
+    for pending_day_iso, pending_syms in pending_targets:
+        if official_daily_status == "unavailable":
+            pending_official = OfficialDaily(rows=(), dates_present=())
+        else:
+            try:
+                pending_official = OfficialDaily.from_snapshot(
+                    official_daily_root,
+                    session_date=pending_day_iso,
+                    symbols=pending_syms,
+                )
+            except OfficialDailyUnavailableError:
+                pending_official = OfficialDaily(rows=(), dates_present=())
+        day_proj: dict[str, Any] = {}
+        day_results = reconcile_day(
+            store,
+            pending_official,
+            pending_day_iso,
+            cfg,
+            symbols=pending_syms,
+            clock=active_clock,
+            write=True,
+            snapshot_store=snapshot_store,
+            projection_report=day_proj,
+        )
+        pending_recheck["rechecked_days"].append(pending_day_iso)
+        pending_recheck["rechecked_symbol_days"] += len(day_results)
+        pending_recheck["outcomes_by_date"][pending_day_iso] = {r.symbol: r.outcome for r in day_results}
+        pending_recheck["official_markets_by_date"][pending_day_iso] = {
+            r.symbol: r.official_market for r in day_results
+        }
+        for r in day_results:
+            pr_counts[r.outcome] = pr_counts.get(r.outcome, 0) + 1
+        pr_proj["projected_symbol_days"] += int(day_proj.get("projected_symbol_days") or 0)
+        pr_proj["updated_snapshot_count"] += int(day_proj.get("updated_snapshot_count") or 0)
+        pr_proj["withheld_count"] += len(day_proj.get("withheld") or ())
+        pr_proj["withdrawn_count"] += len(day_proj.get("withdrawn") or ())
+        for outcome_key, outcome_count in (day_proj.get("skipped_outcome_counts") or {}).items():
+            pr_skipped[outcome_key] = pr_skipped.get(outcome_key, 0) + int(outcome_count)
+    pending_recheck["outcome_counts"] = dict(sorted(pr_counts.items()))
+    pr_proj["skipped_outcome_counts"] = dict(sorted(pr_skipped.items()))
+    deferred_symbol_days = max(0, total_pending_candidates - pending_recheck["rechecked_symbol_days"])
+    pending_recheck["deferred_symbol_days"] = deferred_symbol_days
+    pending_recheck["cap_reached"] = deferred_symbol_days > 0
+
     return PostCloseIntradayResult(
         status=status,
         session_date=day_iso,
@@ -843,4 +1064,6 @@ def run_post_close_session(
         reconcile_config_hash=cfg.config_hash,
         store_root=str(store.root),
         official_root=str(official_daily_root),
+        reconciliation_official_markets={r.symbol: r.official_market for r in results},
+        pending_recheck=pending_recheck,
     )
