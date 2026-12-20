@@ -1,0 +1,73 @@
+{
+  "task_id": "FIX-DISCOVERY-COMPILE-OUTCOMES-20261220",
+  "class": "RC2 WP2.1 strategy discovery",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_dev_sha": "161b693b065ed9dd2e04114235eb14be74a482bd",
+  "runtime_commit": "a9215d9a502fb1b2383297ac2e16abc0dd23a850",
+  "finding": "A failed compiler outcome write can leave a rule counted as existing before any seed is delivered. Reproduced offline. The hosted aggregates cannot establish whether that happened. No hosted acceptance claim.",
+  "reports": {
+    "source": "GitHub Actions acceptance-state-verdict.json, probe:discovery-pipeline. The report generation times are later than the individual samples.",
+    "backend_and_probe": "6db7a371a04b82b6962c41cb53f0f67a8041f6c4",
+    "frontend": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "release_switched_at": "2026-12-20T15:24:42Z",
+    "same_pair": [
+      {"run": "https://github.com/ajoe734/pantheon/actions/runs/50645718166", "artifact_id": 17374402831, "generated_at": "2026-12-20T15:55:26Z"},
+      {"run": "https://github.com/ajoe734/pantheon/actions/runs/50646719829", "artifact_id": 17374627651, "generated_at": "2026-12-20T16:01:31Z"}
+    ],
+    "prior_observation": "Run 50637468836, artifact 17370816533, 14:34:08Z, different backend bc05d9e181. Already 6 compile calls and 41 sources on the UTC day. No switch-time snapshot. No attribution of the later count to this deployment.",
+    "both_samples": {
+      "template_search": "passed",
+      "failure": "hypothesis_cards:no_verified_hypothesis_card_last_24h",
+      "service_utc_day": {"distinct_sources": 43, "compile_calls": 7, "extraction_calls_per_source": 1.326, "unsent_calls_today": 1},
+      "visible_tenant_rolling_24h_skips": {"not_expressible_suffix": 6, "l2_admission_denied": 3, "l2_irrelevant": 49, "no_hypothesis": 145, "superseded_by_newer_version": 1},
+      "post_switch_ritual_events": 0,
+      "post_switch_compile_calls": null,
+      "weekday_adjusted_card_sample": {"drafts_last_24h": 0, "verified_last_24h": 0},
+      "tenant_history_totals": null
+    },
+    "interpretation": [
+      "The seven are service-wide UTC-day reservations after unsent refunds. The reported split is consistent with 57 extraction calls across 43 distinct sources. Unsent has no stage attribution here. A charged call can fail or time out. A cached result can close several jobs for free.",
+      "The detail starts mid-key at not_expressible. The worker emits hypothesis_not_expressible for both model and validator refusals. The sorted suffix shows no hypothesis_rule_support_added bucket. Earlier keys such as hypothesis_needs_data are cut off. No assumption of full coverage or one missing delivery.",
+      "The owner groups skipped external versions by tenant and processed_at over 86400 elapsed seconds. Pre-model filters, abstentions and reuse can contribute to no_hypothesis. Trigger-maintained terminal totals and UTC-day counts are separate. Only ritual markers have explicit post-switch coverage in these samples.",
+      "The owner examines the newest 500 tenant done jobs and returns up to 50 external cards. The BFF projects processed_at as since. On Sunday the card cutoff is Friday 2026-12-18 00:00 UTC inclusive with the existing five-minute future tolerance. Verified requires a nonempty ledger claim at the matching source and digest. Extracted cards, compiler rule rows and seeds still waiting for Registry delivery do not qualify by themselves."
+    ]
+  },
+  "offline_reproduction": {
+    "test": "services/source_ingestion/tests/test_hypothesis_extraction.py::test_retry_after_compile_outcome_write_failure_delivers_first_rule",
+    "method": "Use the existing compiler queue worker, cited testable card, fixed proposal and isolated SQLite files. A local BEFORE INSERT trigger aborts the compile_outcomes write. Remove it and let the real lease expiry and backoff logic replay the cached card. No real model or hosted writes.",
+    "baseline": "New test on base exited 1 at retried.status. The separate add_rule commit left the fingerprint and its support. Retrying the same proposal closed the job as hypothesis_rule_support_added before materialization.",
+    "fix": "Commit rule_drafts, draft_support and the corresponding compile_outcomes entry in the same SQLite transaction. No cache purge, queue redrive, new retry or changes to #9084, extraction, citations, validators, weekend windows, Registry or trading.",
+    "recorded_input": "Repeated the test sequence in isolated stores using fixtures/hypothesis_screen_entry_recorded.json stored_text, response and proposal, comparing the base compiler from git show against the patched compiler. The fault is simulated. This fixture is independent of the reported hosted traffic.",
+    "after_abort_row_order": ["rule_drafts", "draft_support", "compile_outcomes"],
+    "before": {"after_abort": [1, 1, 0], "retry": "support_added", "queue": "skipped", "seeds": 0, "newest_claim_statuses": []},
+    "after": {"after_abort": [0, 0, 0], "retry": "compiled", "queue": "done", "seeds": 1, "newest_claim_statuses": ["ok"]},
+    "both_runs": "One extraction and two compiler reservations each. The repaired seed fingerprint matched the draft. Recorded-input assertions exited 0.",
+    "duplicate_control": "Abort the outcome for a second card with the same fingerprint. Support stays at one. Reopen the store, replay the cached first card, retry the second and replay it. One compiled rule, support two, three proposer attempts including the failed write. Exit 0.",
+    "limits": "The change prevents future partial compiler commits. It leaves historical rows and the separate ledger, seed and Registry transactions untouched. A failed write can still consume a reservation and the usual retry limits apply."
+  },
+  "offline_controls": {
+    "method": "Two isolated runs using _compiler_queue_worker, _process_each, _source and _card from test_hypothesis_extraction and _proposal from test_hypothesis_compiler. Read through read_discovery_summary, BFF _card_item, _count and _llm_per_source, then stage_hypothesis_cards. Queue and UTC-day clocks fixed. Synthetic test inputs only. Both runs exited 0.",
+    "setup": "On Dec 17 at 23:59:59 UTC deliver one rule and record a genuine abstention on another source. Dec 20 at 15:00 UTC extract seven cited testable cards under new source IDs. Six proposer replies explicitly decline. Refetch the abstaining source unchanged under a new revision. Read at 16:00 with a 15:24:42 switch.",
+    "seventh_reply": ["needs_data for tw_tdcc", "same rule as the old delivery, support increased to two"],
+    "both": "Seven extraction and seven compiler calls before the switch. Zero new drafts or verified claims, one historical delivery. Two historical no_hypothesis closures, only one in the rolling window from free reuse. Six not_expressible and one needs_data or support_added closure. These are counterexamples to subtraction, not reconstructions of the incident.",
+    "positive_and_boundary": "At 16:00 add a new source with _proposal(op='ts_mean'). One recent draft and one verified, two total. At Dec 22 00:00:00 UTC the probe still counts one, with zero UTC-day calls, zero cards today and no rolling closures. At 00:00:01 both sample counts are zero and the stage fails.",
+    "existing_controls": "The #9084 deferred B refetch test still delivers B after A, then suppresses exact repeats of each after pruning. Timeout, unsent refund, daily deferral, missing inputs, invalid citations, admission denial, duplicate support, materialization and Registry retry tests ran with the unchanged gates."
+  },
+  "minimum_redacted_followup": "For the same pair, provide the untruncated tenant reason counts with coverage flags. Split existing service events by UTC day and switch, including compiled, support_added, needs_data, not_expressible, proposer_failed, unsent and deferrals. For ambiguous cases only, join pseudonymous source and version, cached or reused event, card key, outcome, fingerprint, first support and delivered job, seed presence, Registry status, processed_at and claim_status. Include linked older versions and compiler write failure counts if available. Mark unjoinable events unknown. No raw text, credentials or future event required.",
+  "runtime_budget": {
+    "cadence": "Existing 60-second controller tick. Per accepted proposal two compiler commits become one. No added job, table, field or writer.",
+    "scale": "Seven service compile reservations in the sampled UTC day. Default shared cap 400 calls per UTC day, three per source per day, six total with a reserved compile slot. Per new fingerprint at most one rule, one support and one outcome row, unchanged payload sizes. No incremental persistent bytes per successful write or additional scheduled growth per day.",
+    "retention": "Existing hypothesis_compiler.sqlite in docs/operations/storage-manifest.json, RC3 WP3.1. Hosted bytes and daily growth unmeasured, no verified file cap or cleanup. No migration or historical repair."
+  },
+  "validation": {
+    "environment": "scripts/dev/provision_python_distribution.py --venv-dir under worker TMPDIR. Separate temporary directories per suite.",
+    "command_prefix": "timeout 480 python -m pytest -q --disable-warnings --tb=short -p no:cacheprovider",
+    "batches": [
+      {"files": "services/source_ingestion/tests/test_hypothesis_extraction.py", "passed": 204, "warnings": 45, "exit_code": 0},
+      {"files": "services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_discovery_summary.py acceptance/test_discovery_pipeline_day.py", "passed": 311, "warnings": 11, "exit_code": 0},
+      {"files": "services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py", "passed": 208, "warnings": 2, "exit_code": 0}
+    ]
+  },
+  "residual_findings_outside_scope": []
+}
