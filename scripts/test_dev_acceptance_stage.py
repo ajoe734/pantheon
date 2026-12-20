@@ -2621,6 +2621,90 @@ def _state_run(tmp_path, fetch):
                            base_env=dict(os.environ), fetch=fetch)
 
 
+@pytest.mark.parametrize("name,exit_code,report,expected", [
+    ("paper-risk-journey", 77, {"failed": ["no_fresh_governed_decision:private-persona"],
+                                "pending": ["no_fresh_governed_decision:private-persona",
+                                            "no_fresh_pre_broker_rejection_with_amounts"]},
+     ["no_fresh_governed_decision", "no_fresh_pre_broker_rejection_with_amounts"]),
+    ("paper-risk-journey", 1, {"failed": ["private-persona:active_tenant_binding_missing",
+                                          "source_read_failed:private-event:private-error",
+                                          "private-unknown"]},
+     ["active_tenant_binding_missing", "source_read_failed"]),
+    ("discovery-pipeline", 1, {"stages": [
+        {"stage": "external_records", "status": "passed", "reason": "ignored"},
+        {"stage": "hypothesis_cards", "status": "failed", "reason": "no_verified_hypothesis_card_last_24h:private"},
+        {"stage": "template_search", "status": "failed", "reason": "last_search_unavailable:private"},
+        {"stage": "gate_attempts", "status": "failed", "reason": "private_code"},
+        {"stage": "private_stage", "status": "failed", "reason": "unreadable"},
+    ]}, ["hypothesis_cards:no_verified_hypothesis_card_last_24h", "template_search:last_search_unavailable",
+         "gate_attempts:other"]),
+])
+def test_state_reasons_survive_real_subprocess_clipping(tmp_path, name, exit_code, report, expected):
+    secret = "private-viewer-secret"
+    first = json.dumps({**report, "values": "x" * 4000 + secret + "z" * 1987})
+    output = first + ("\nVERDICT failed" if name == "discovery-pipeline" else "")
+    probe(tmp_path, name, f"#!/usr/bin/env python3\n# acceptance-owner: TEST\nprint({output!r})\nexit({exit_code})\n")
+    outcome = stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="fe", bff_url="bff",
+                              base_env={"PATH": os.defpath, "ACCEPTANCE_VIEWER_CLIENT_SECRET": secret},
+                              fetch=_served())
+    verdict = stage.build_state_verdict(outcome, state={}, run={})
+    row, = verdict["probes"]
+    assert row["reasonCodes"] == expected
+    assert row["exit_code"] == exit_code
+    assert row["detail"] == output.replace(secret, "[redacted]")[-2000:]
+    assert "private" not in json.dumps(verdict)
+    if exit_code == 77:
+        assert row["status"] == "skipped" and verdict["acceptance"] == "passed" and not verdict["failed"]
+    else:
+        assert row["status"] == verdict["acceptance"] == "failed" and verdict["failed"] == [row]
+
+
+def test_state_reason_bounds_and_invalid_reports():
+    name = "probe:paper-risk-journey"
+    for output in ("not JSON", "[]", '{"failed":1}', '{"failed":[{},null]}', "[" * 2000):
+        assert stage._reason_codes(name, output) == []
+    report = json.dumps({"failed": ["http_" + str(n) for n in range(400, 500)]})
+    assert len(stage._reason_codes(name, report)) == stage.MAX_REASON_CODES
+    assert stage._reason_codes(name, "x" * (stage.MAX_REPORT_CHARS + 1)) == ["report_too_large"]
+
+
+def test_private_state_inputs_are_scoped_to_pinned_entry_points():
+    root = Path(stage.__file__).resolve().parents[1]
+    probes = stage.discover_probes_in([root / path for path in stage.DEFAULT_PROBE_DIRS])
+    targets = {stage.OWNER_PROBE, stage.PROFILE_PROBE, "probe:paper-risk-journey", "probe:persona-tool-gap-intake-readback"}
+    probes = [p for p in probes if p["id"] in targets]
+    private = {k: "private-" + k for k in stage.OWNER_INPUTS}
+    env = {**private, stage.PERSONA_IDS: "private-A, private-B", "ACCEPTANCE_BACKEND_SHA": SHA_A,
+           "ACCEPTANCE_FRONTEND_SHA": SHA_B}
+    seen = {}
+
+    def runner(argv, received, timeout):
+        name = "probe:" + Path(argv[-1]).name
+        seen[name] = stage.PRIVATE_INPUTS.intersection(received)
+        if name == stage.PROFILE_PROBE:
+            return 1, json.dumps({"failed": ["private-A"], "personas": {
+                "private-A": {"failed": ["persona_scope_invalid"], "pool_id": "private-pool"},
+                "private-B": {"approvalId": "private-approval"}}})
+        return 1, " ".join(private.values())
+
+    def transport(command, *, stdin_text, env, timeout):
+        seen["probe:persona-tool-gap-intake-readback"] = stage.PRIVATE_INPUTS.intersection(env)
+        assert "private-" not in command + stdin_text
+        return 0, "", ""
+
+    outcome = stage.run_state(state_probes=[], fe_url="fe", bff_url="bff", fetch=_served(),
+                              resolve_probes=lambda sha: (probes, {}, {"probeRevision": sha}),
+                              base_env=env, runner=runner, container_transport=transport)
+    assert seen == {stage.OWNER_PROBE: set(private), stage.PROFILE_PROBE: {stage.PERSONA_IDS},
+                    "probe:paper-risk-journey": set(), "probe:persona-tool-gap-intake-readback": set()}
+    assert "private-" not in json.dumps(outcome) and "persona_scope_invalid" in json.dumps(outcome)
+    for p in probes:
+        if p["id"] in (stage.OWNER_PROBE, stage.PROFILE_PROBE):
+            for bad in (dict(p, owner="OTHER"), dict(p, path=Path("other") / p["path"].name)):
+                assert stage._state_inputs(bad, env, IDENT, SHA_A) == ({}, "input_source_unverified")
+            assert stage._state_inputs(p, env, IDENT, None) == ({}, "input_source_unverified")
+
+
 def test_state_mode_runs_listed_probes_against_served_pair(tmp_path):
     outcome = _state_run(tmp_path, _served())
     assert outcome["status"] == "passed" and outcome["served"]["backend_sha"] == SHA_A

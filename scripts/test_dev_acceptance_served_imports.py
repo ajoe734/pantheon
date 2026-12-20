@@ -114,7 +114,7 @@ runpy.run_path(sys.argv[1], run_name='__main__')
 
 
 def offline(argv, env, timeout):
-    return stage._run([*argv[:-1], "-c", OFFLINE_HTTP, argv[-1]], env, timeout)
+    return stage._run_probe([*argv[:-1], "-c", OFFLINE_HTTP, argv[-1]], env, timeout)
 
 
 VIEWER = {"ACCEPTANCE_VIEWER_CLIENT_ID": "fixture", "ACCEPTANCE_VIEWER_CLIENT_SECRET": "unused-fixture",
@@ -136,7 +136,26 @@ def test_empty_reads_reach_real_verdicts(repo, tmp_path):
     for p in outcome["results"][1:]:
         assert (p["status"], p["exit_code"]) == ("failed", 1)
         assert findings.pop(p["id"]) in p["detail"], p
+        if p["id"] == "probe:discovery-pipeline":
+            assert "external_records:surface_missing" in p["reasonCodes"]
+        if p["id"] == "probe:paper-risk-journey":
+            assert "historical_identity_mismatch" in p["reasonCodes"]
     assert not findings
+
+
+@pytest.mark.parametrize("ids,frontend,reason", [
+    ("", "a", None), ("  ", "a", None), (",", "a", "invalid_isolated_personas"),
+    ("p1,p1", "a", "invalid_isolated_personas"), ("p1,p2,p3,p4", "a", "invalid_isolated_personas"),
+    ("isolated-paper", "b", "input_pair_mismatch"),
+])
+def test_no_valid_isolated_target_skips_without_login(repo, tmp_path, ids, frontend, reason):
+    served = commit_pair(repo)
+    env = {**VIEWER, "ACCEPTANCE_BACKEND_SHA": served, "ACCEPTANCE_FRONTEND_SHA": frontend * 40,
+           "ACCEPTANCE_EXPECTED_PERSONA_IDS": ids}
+    outcome = run(repo, served, tmp_path, runner=offline, env=env)
+    row, = [r for r in outcome["results"] if r["id"] == stage.PROFILE_PROBE]
+    assert (row["status"], row["exit_code"], row.get("reason")) == ("skipped", 77, reason)
+    assert "must explicitly name isolated paper acceptance Personas" in row["detail"]
 
 
 def test_refill_alone_passes_with_running_member_and_no_risk_modules(repo, tmp_path):
