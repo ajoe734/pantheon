@@ -284,6 +284,43 @@ def test_old_card_does_not_count_as_new():
     assert stage(run(board), "no_fallback_drafts")["status"] == "passed"  # zero NEW drafts
 
 
+@pytest.mark.parametrize("checked_at,card_ok,search_ok", [
+    ("2026-12-19T11:25:00", True, True),    # Saturday
+    ("2026-12-20T11:25:00", True, True),    # Sunday, Dev State Probes #50618630794
+    ("2026-12-21T10:16:00", True, True),    # Exactly 24 weekday hours
+    ("2026-12-21T10:16:01", False, True),
+    ("2026-12-22T10:16:00", False, True),   # Exactly 48 weekday hours
+    ("2026-12-22T10:16:01", False, False),
+])
+def test_friday_discovery_freshness_across_weekend(checked_at, card_ok, search_ok):
+    now = datetime.fromisoformat(checked_at).replace(tzinfo=timezone.utc)
+    board = good_board()
+    board["data"]["discovered"][0]["since"] = "2026-12-18T10:16:00Z"
+    board["data"]["scaffolded"][0]["latest_at"] = "2026-12-18T10:16:00Z"
+    count(board, "hypothesis_cards_today", status="ok", value=0)
+    cards = dpd.stage_hypothesis_cards(board, now)
+    search = dpd.stage_template_search(board, now)
+    assert (cards["status"], cards["reason"]) == (
+        ("passed", "verified_cards_within_cap") if card_ok else ("failed", "no_verified_hypothesis_card_last_24h")
+    )
+    assert (search["status"], search["reason"]) == (
+        ("passed", "last_search_answered") if search_ok else ("failed", "last_search_stale")
+    )
+    assert dpd.stage_no_fallback_drafts(board, now)["values"]["drafts_last_24h"] == 0
+
+
+def test_weekend_does_not_excuse_missing_cards_or_already_stale_output():
+    now = datetime(2026, 12, 20, 11, 25, tzinfo=timezone.utc)
+    board = good_board()
+    board["data"]["discovered"][0]["since"] = "2026-12-17T23:59:59Z"
+    board["data"]["scaffolded"][0]["latest_at"] = "2026-12-16T23:59:59Z"
+    assert dpd.stage_hypothesis_cards(board, now)["reason"] == "no_verified_hypothesis_card_last_24h"
+    assert dpd.stage_template_search(board, now)["reason"] == "last_search_stale"
+    board["data"]["discovered"].pop(0)
+    count(board, "hypothesis_cards_today", status="ok", value=0)
+    assert dpd.stage_hypothesis_cards(board, now)["reason"] == "no_verified_hypothesis_card_last_24h"
+
+
 def test_ritual_marked_events_since_release_switch_must_be_zero():
     switched_at = "2026-11-28T06:00:00Z"
     pre_switch_and_genuine = [
