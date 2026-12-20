@@ -62,6 +62,13 @@ def has_verification_record(backend: Backend, family: str, version_id: str) -> b
     )
 
 
+def _check_held_digest(backend: Backend, sha: str, reference: str) -> None:
+    obj = object_name(sha)
+    held = backend.held_sha256(obj)
+    if held != sha:
+        raise ContentMismatch(f"{obj} referenced by {reference} holds sha256 {held!r}")
+
+
 def check_version_objects(backend: Backend, family: str, version_id: str) -> VersionObjectCheck:
     """Check both manifest levels and the backend's held digest for each payload.
 
@@ -90,10 +97,7 @@ def check_version_objects(backend: Backend, family: str, version_id: str) -> Ver
                 if checked[sha] != entry["size"]:
                     raise ManifestError(f"conflicting sizes for {sha} at {entry['path']}")
                 continue
-            obj = object_name(sha)
-            held = backend.held_sha256(obj)
-            if held != sha:
-                raise ContentMismatch(f"{obj} referenced by {entry['path']} holds sha256 {held!r}")
+            _check_held_digest(backend, sha, entry["path"])
             checked[sha] = entry["size"]
         files += len(entries)
         total_bytes += size
@@ -109,6 +113,10 @@ def check_version(
     from .materialize import materialize
 
     checked = check_version_objects(backend, family, version_id)
+    # Reading a list with an expected hash validates its bytes independently
+    # of the backend's metadata. Require both before certifying this version.
+    for dataset, summary in checked.manifest["datasets"].items():
+        _check_held_digest(backend, summary["list_sha256"], dataset)
     digests = checked.manifest["dataset_digests"]
     expected = digests.get("daily_bars") if isinstance(digests, dict) else None
     if not isinstance(expected, dict) or not expected:
