@@ -1,0 +1,47 @@
+{
+  "task": "FIX-POOL-REFILL-READ-20261220",
+  "probe": "acceptance/probes/persona-pool-refill",
+  "scope": "Offline source verification for independent review. No deployment or hosted retest.",
+  "incident": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50587336489/attempts/1",
+    "artifact": "acceptance-state-verdict-50587336489-1/acceptance-state-verdict.json",
+    "artifact_file_sha256": "c88c0438b7fc32a149f35724267f84b8922e004943a3bc73f40449ac9a39916c",
+    "backend_and_probe_revision": "0673348d911e405d44629d05f124f644acf2c9d2",
+    "frontend_revision": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "failure": "unreadable:ooda_packets:response_too_large"
+  },
+  "contract": {
+    "source": "services/control-plane/bff/control_loops/router.py and service.py, ControlLoopsService.list_ooda_packets, _page and _list_envelope",
+    "read": "GET /bff/ooda/packets?page_size=20 followed by page_token from page_info.next_page_token. The token is a decimal offset or null at exhaustion. Both items and data contain the same page.",
+    "window": "First min(200, total) rows in BFF order before selecting pool cycles. Reject duplicate identities, inconsistent page lengths, totals, offsets and non-ok surfaces. Keep the latest packet per persona per day and the existing weekday budgets.",
+    "limitation": "Offset pagination has no shared snapshot identifier. Concurrent same-count replacements without duplicate IDs can be invisible to the client."
+  },
+  "reproduction": {
+    "baseline": "Before editing, a synthetic 200-row response of 10079889 bytes passed through the original check and _request with offline urlopen and reproduced the incident reason.",
+    "regression": "acceptance/test_persona_pool_refill_day.py::test_large_packet_window_matches_single_read",
+    "fixture": "201 fixed rows with 24 KiB case-file text each, using the BFF list service and offline HTTP responses. Sizes are fixture bytes, not hosted measurements.",
+    "old_response_bytes": 9859660,
+    "page_bytes": [987575, 986875, 985607, 985607, 985608, 985648, 985648, 985648, 985648, 987664],
+    "result": "Full report equals direct judgment of the first 200 rows. Row 200 proves a stall, row 201 stays excluded, and a newer same-day packet wins across pages. A short final page also completes a passing refill.",
+    "negative": "Missing, repeated and skipped offsets, invalid totals, duplicate or missing IDs, empty and degraded pages, malformed JSON, HTTP 503, oversized later response and deadline expiry fail without judging partial evidence."
+  },
+  "budget": {
+    "cadence": "Existing Dev State Probes at 11:30 UTC weekdays or manual dispatch. No schedule change.",
+    "per_run": "At most 10 OODA GETs of 20 rows with a shared 30 s deadline. Each response is limited to 8388608 bytes plus one overflow detection byte. At most 80 MiB of accepted OODA responses per run. One binding read and up to three further reads per short persona are unchanged.",
+    "storage": "No new writers or persistent growth (0 bytes/day). Keep at most 200 identities and projected pool rows in process memory, released after the check."
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -p no:cacheprovider -q acceptance/test_persona_pool_refill_day.py acceptance/test_discovery_pipeline_day.py scripts/test_dev_acceptance_served_imports.py",
+      "timeout_seconds": 150, "exit": 0, "passed": 158, "warnings": 2
+    },
+    {
+      "command": "python -m pytest -p no:cacheprovider -q acceptance/test_discovery_paper_lineage.py",
+      "timeout_seconds": 300, "exit": 0, "passed": 489, "warnings": 126
+    }
+  ],
+  "validation_note": "Checkout distribution provisioned with scripts/dev/provision_python_distribution.py in worker TMPDIR. An earlier combined 120 s batch exited 124 and is excluded. Both split batches finished independently.",
+  "residual_findings": [
+    "acceptance/persona_day.py meeting_origins and meeting_initiative still request page_size=200 through a separate transport. Large response exposure only, no failure established in those readers."
+  ]
+}
