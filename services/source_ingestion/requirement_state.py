@@ -485,6 +485,35 @@ def _market_snapshot_lookup_symbol(value: Any) -> str:
     return symbol
 
 
+_MINUTE_PROVEN_TW_VENUES = frozenset({"TWSE", "TPEX"})
+
+
+def _minute_symbol_parts(symbol: Any) -> tuple[str, str | None]:
+    """Split a normalized lookup symbol into ``(bare_code, venue_or_none)``."""
+    normalized = _market_snapshot_lookup_symbol(symbol)
+    if "." not in normalized:
+        return normalized, None
+    ticker, suffix = normalized.rsplit(".", 1)
+    return ticker, suffix
+
+
+def _is_proven_tw_minute_symbol(symbol: Any) -> bool:
+    """True only when the raw symbol explicitly carries ``.TWSE`` or ``.TPEX``."""
+    text = _market_snapshot_symbol(symbol)
+    if "." not in text:
+        return False
+    ticker, suffix = text.rsplit(".", 1)
+    return bool(ticker) and suffix in _MINUTE_PROVEN_TW_VENUES
+
+
+def _expand_minute_target_symbols(live_symbols: Iterable[str], requested: str) -> list[str]:
+    """Resolve a minute withdrawal target: exact venue when suffixed, all same-bare keys when bare."""
+    lookup = _market_snapshot_lookup_symbol(requested)
+    if "." in lookup:
+        return [lookup]
+    return sorted(sym for sym in live_symbols if _minute_symbol_parts(sym)[0] == lookup)
+
+
 def _market_snapshot_close(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise MarketSnapshotStateError("close must be a positive finite number")
@@ -797,7 +826,20 @@ class LatestMarketSnapshot:
         public_symbol = self.symbol
         if requested_symbol is not None:
             public_symbol = _market_snapshot_symbol(requested_symbol)
-            if _market_snapshot_lookup_symbol(public_symbol) != self.symbol:
+            if self.dataset == MINUTE_SNAPSHOT_DATASET:
+                req_bare, req_venue = _minute_symbol_parts(public_symbol)
+                stored_bare, stored_venue = _minute_symbol_parts(self.symbol)
+                allowed = (
+                    _is_proven_tw_minute_symbol(self.symbol)
+                    and req_bare == stored_bare
+                    and (req_venue is None or req_venue == stored_venue)
+                ) or _market_snapshot_lookup_symbol(public_symbol) == self.symbol
+                if not allowed:
+                    raise MarketSnapshotStateError(
+                        f"requested symbol {public_symbol!r} does not resolve to "
+                        f"stored snapshot symbol {self.symbol!r}"
+                    )
+            elif _market_snapshot_lookup_symbol(public_symbol) != self.symbol:
                 raise MarketSnapshotStateError(
                     f"requested symbol {public_symbol!r} does not resolve to "
                     f"stored snapshot symbol {self.symbol!r}"
@@ -1322,7 +1364,7 @@ class LatestMarketSnapshotStore:
         self.compact_min_bytes = compact_min_bytes
         self._lock = threading.RLock()
         self._latest_by_symbol: dict[tuple[str, str], LatestMarketSnapshot] = {}
-        self._live_symbols_cache: tuple[Any, dict[str, tuple[str, ...]]] | None = None
+        self._live_symbols_cache: tuple[Any, dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]] | None = None
         # (inode, size, mtime_ns) of the journal exactly as this store last
         # read or wrote it; None forces a full re-parse under the next lock.
         self._journal_signature: tuple[int, int, int] | None = None
@@ -1714,10 +1756,24 @@ class LatestMarketSnapshotStore:
             datasets = sorted(_FREQUENCY_SNAPSHOT_DATASETS.values())
             with self._lock:
                 with _sqlite_errors("delete"), self._backend.transaction() as tx:
-                    for lookup in wanted:
-                        for dataset in datasets:
-                            if tx.delete((lookup, dataset)):
-                                removed.add(lookup)
+                    minute_live: list[str] | None = None
+                    for dataset in datasets:
+                        if dataset == MINUTE_SNAPSHOT_DATASET:
+                            targets: set[str] = set()
+                            for lookup in wanted:
+                                if "." in lookup:
+                                    targets.add(lookup)
+                                else:
+                                    if minute_live is None:
+                                        minute_live = [sym for sym, _ds in self._backend.keys(dataset)]
+                                    targets.update(_expand_minute_target_symbols(minute_live, lookup))
+                            for target in sorted(targets):
+                                if tx.delete((target, dataset)):
+                                    removed.add(target)
+                        else:
+                            for lookup in wanted:
+                                if tx.delete((lookup, dataset)):
+                                    removed.add(lookup)
                 if removed:
                     self._backend.maintain()
                     self._export_after_write()
@@ -1833,12 +1889,47 @@ class LatestMarketSnapshotStore:
         return result
 
     def _publish(self, current: dict[tuple[str, str], LatestMarketSnapshot]) -> None:
-        """Writer-side publish: build the sorted per-dataset symbol lists first, then swap the map."""
+        """Writer-side publish: build sorted per-dataset symbol lists and minute bare-code index, then swap."""
         by_dataset: dict[str, list[str]] = {}
+        minute_by_bare: dict[str, list[str]] = {}
         for sym, ds in current:
             by_dataset.setdefault(ds, []).append(sym)
-        self._live_symbols_cache = (current, {ds: tuple(sorted(v)) for ds, v in by_dataset.items()})
+            if ds == MINUTE_SNAPSHOT_DATASET and _is_proven_tw_minute_symbol(sym):
+                minute_by_bare.setdefault(_minute_symbol_parts(sym)[0], []).append(sym)
+        self._live_symbols_cache = (
+            current,
+            {ds: tuple(sorted(v)) for ds, v in by_dataset.items()},
+            {bare: tuple(sorted(v)) for bare, v in minute_by_bare.items()},
+        )
         self._latest_by_symbol = current
+
+    def _resolve_minute_key_journal(
+        self, published: Mapping[tuple[str, str], LatestMarketSnapshot], bare: str
+    ) -> str | None:
+        cached = self._live_symbols_cache
+        if cached is not None and cached[0] is published:
+            matches = cached[2].get(bare, ())
+        else:
+            matches = tuple(
+                sorted(
+                    sym
+                    for (sym, ds) in published
+                    if ds == MINUTE_SNAPSHOT_DATASET
+                    and _is_proven_tw_minute_symbol(sym)
+                    and _minute_symbol_parts(sym)[0] == bare
+                )
+            )
+        return matches[0] if len(matches) == 1 else None
+
+    def _resolve_minute_key_sqlite(self, bare: str) -> str | None:
+        with _sqlite_errors("read"):
+            keys = self._backend.keys(MINUTE_SNAPSHOT_DATASET)
+        matches = [
+            sym
+            for sym, _ds in keys
+            if _is_proven_tw_minute_symbol(sym) and _minute_symbol_parts(sym)[0] == bare
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def get(self, symbol: str, dataset: str = DAILY_SNAPSHOT_DATASET) -> LatestMarketSnapshot | None:
         """Latest snapshot for ``symbol`` in ``dataset`` (default: daily; never crosses datasets).
@@ -1851,7 +1942,26 @@ class LatestMarketSnapshotStore:
         failed read the writer publishes ``{}``; a reader then gets ``None`` as before.
         """
         key_dataset = _snapshot_dataset(dataset)
-        key = (_market_snapshot_lookup_symbol(symbol), key_dataset)
+        lookup = _market_snapshot_lookup_symbol(symbol)
+        if key_dataset == MINUTE_SNAPSHOT_DATASET and "." not in lookup:
+            if self.store_mode == "sqlite":
+                resolved = self._resolve_minute_key_sqlite(lookup)
+                return None if resolved is None else self._sqlite_get((resolved, key_dataset))
+            if self.store_mode == "dual":
+                published = self._latest_by_symbol
+                j_key = self._resolve_minute_key_journal(published, lookup)
+                journal_view = None if j_key is None else published.get((j_key, key_dataset))
+                s_key = self._resolve_minute_key_sqlite(lookup)
+                current = None if s_key is None else self._sqlite_get((s_key, key_dataset))
+                if (current is None) != (journal_view is None) or (
+                    current is not None and current.to_dict() != journal_view.to_dict()
+                ):
+                    self._mismatch_count += 1
+                return current
+            published = self._latest_by_symbol
+            j_key = self._resolve_minute_key_journal(published, lookup)
+            return None if j_key is None else published.get((j_key, key_dataset))
+        key = (lookup, key_dataset)
         if self.store_mode == "sqlite":
             return self._sqlite_get(key)
         if self.store_mode == "dual":
@@ -1909,17 +2019,27 @@ class LatestMarketSnapshotStore:
 
         if self.store_mode == "sqlite":
             with self._lock:
-                key = (lookup, dataset)
+                changed = False
                 with _sqlite_errors("withdrawal"), self._backend.transaction() as tx:
-                    row = tx.get(key)
-                    prior = _snapshot_from_row(key, row) if row else None
-                    if prior is None or not any(_session(pt) in days for pt in prior.points):
-                        return False
-                    candidate = _without(prior)
-                    if candidate is None:
-                        tx.delete(key)
+                    if dataset == MINUTE_SNAPSHOT_DATASET and "." not in lookup:
+                        live = [sym for sym, _ds in self._backend.keys(dataset)]
+                        targets = _expand_minute_target_symbols(live, symbol)
                     else:
-                        tx.put(key, _snapshot_row(candidate))
+                        targets = [lookup]
+                    for target in targets:
+                        key = (target, dataset)
+                        row = tx.get(key)
+                        prior = _snapshot_from_row(key, row) if row else None
+                        if prior is None or not any(_session(pt) in days for pt in prior.points):
+                            continue
+                        candidate = _without(prior)
+                        if candidate is None:
+                            tx.delete(key)
+                        else:
+                            tx.put(key, _snapshot_row(candidate))
+                        changed = True
+                if not changed:
+                    return False
                 self._backend.maintain()
                 self._export_after_write()
                 return True
@@ -1931,40 +2051,50 @@ class LatestMarketSnapshotStore:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                     try:
                         current = self._current_locked(handle)
-                        prior = current.get((lookup, dataset))
-                        if prior is None or not any(_session(pt) in days for pt in prior.points):
+                        if dataset == MINUTE_SNAPSHOT_DATASET:
+                            live = [sym for (sym, ds) in current if ds == dataset]
+                            targets = _expand_minute_target_symbols(live, symbol)
+                        else:
+                            targets = [lookup]
+                        upserts: dict[tuple[str, str], LatestMarketSnapshot] = {}
+                        deletes: list[tuple[str, str]] = []
+                        handle.seek(0, os.SEEK_END)
+                        for target in targets:
+                            key = (target, dataset)
+                            prior = current.get(key)
+                            if prior is None or not any(_session(pt) in days for pt in prior.points):
+                                continue
+                            kept = tuple(pt for pt in prior.points if _session(pt) not in days)
+                            if kept:
+                                candidate = LatestMarketSnapshot(
+                                    symbol=prior.symbol,
+                                    points=kept,
+                                    observed_at=observed,
+                                    calendar_evidence=prior.calendar_evidence,
+                                    market=prior.market,
+                                    dataset=dataset,
+                                )
+                                state = candidate.to_dict()
+                                current[key] = candidate
+                                upserts[key] = candidate
+                            else:
+                                state = {
+                                    "schema_version": MARKET_SNAPSHOT_SCHEMA_VERSION,
+                                    "symbol": prior.symbol,
+                                    "dataset": dataset,
+                                    "observed_at": observed,
+                                    "withdrawn": True,
+                                }
+                                current.pop(key, None)
+                                deletes.append(key)
+                            line = self._envelope_line(state)
+                            handle.write(line + "\n")
+                            self._note_line(key, None if state.get("withdrawn") else line)
+                        if not upserts and not deletes:
                             self._publish(current)
                             return False
-                        kept = tuple(pt for pt in prior.points if _session(pt) not in days)
-                        if kept:
-                            candidate = LatestMarketSnapshot(
-                                symbol=prior.symbol,
-                                points=kept,
-                                observed_at=observed,
-                                calendar_evidence=prior.calendar_evidence,
-                                market=prior.market,
-                                dataset=dataset,
-                            )
-                            state = candidate.to_dict()
-                            current[(lookup, dataset)] = candidate
-                        else:
-                            state = {
-                                "schema_version": MARKET_SNAPSHOT_SCHEMA_VERSION,
-                                "symbol": prior.symbol,
-                                "dataset": dataset,
-                                "observed_at": observed,
-                                "withdrawn": True,
-                            }
-                            current.pop((lookup, dataset), None)
-                        line = self._envelope_line(state)
-                        handle.seek(0, os.SEEK_END)
-                        handle.write(line + "\n")
-                        self._note_line((lookup, dataset), None if state.get("withdrawn") else line)
                         self._commit_locked(handle, current)
-                        self._shadow_apply(
-                            {} if state.get("withdrawn") else {(lookup, dataset): current[(lookup, dataset)]},
-                            [(lookup, dataset)] if state.get("withdrawn") else (),
-                        )
+                        self._shadow_apply(upserts, deletes)
                         return True
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -2014,7 +2144,18 @@ class LatestMarketSnapshotStore:
         if self.store_mode == "sqlite":
             with self._lock:
                 with _sqlite_errors("withdrawal"), self._backend.transaction() as tx:
-                    for lookup in wanted:
+                    if dataset == MINUTE_SNAPSHOT_DATASET:
+                        minute_live = [sym for sym, _ds in self._backend.keys(dataset)]
+                        targets = sorted(
+                            {
+                                target
+                                for lookup in wanted
+                                for target in _expand_minute_target_symbols(minute_live, lookup)
+                            }
+                        )
+                    else:
+                        targets = wanted
+                    for lookup in targets:
                         row = tx.get((lookup, dataset))
                         if row is not None and tx.delete((lookup, dataset)):
                             removed.append(lookup)  # rows are stored under the canonical symbol
@@ -2030,8 +2171,19 @@ class LatestMarketSnapshotStore:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                     try:
                         current = self._current_locked(handle)
+                        if dataset == MINUTE_SNAPSHOT_DATASET:
+                            minute_live = [sym for (sym, ds) in current if ds == dataset]
+                            targets = sorted(
+                                {
+                                    target
+                                    for lookup in wanted
+                                    for target in _expand_minute_target_symbols(minute_live, lookup)
+                                }
+                            )
+                        else:
+                            targets = wanted
                         handle.seek(0, os.SEEK_END)
-                        for lookup in wanted:
+                        for lookup in targets:
                             prior = current.get((lookup, dataset))
                             if prior is None:
                                 continue
@@ -2048,7 +2200,12 @@ class LatestMarketSnapshotStore:
                             self._note_line((lookup, dataset), None)
                             removed.append(prior.symbol)
                         self._commit_locked(handle, current)
-                        self._shadow_apply({}, [(lookup, dataset) for lookup in wanted])
+                        shadow_deletes = (
+                            [(sym, dataset) for sym in removed]
+                            if dataset == MINUTE_SNAPSHOT_DATASET
+                            else [(lookup, dataset) for lookup in wanted]
+                        )
+                        self._shadow_apply({}, shadow_deletes)
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except MarketSnapshotStateError:
@@ -2105,6 +2262,23 @@ class LatestMarketSnapshotStore:
             )
 
             normalized_symbol = _market_snapshot_symbol(symbol)
+            if dataset == MINUTE_SNAPSHOT_DATASET:
+                if not _is_proven_tw_minute_symbol(normalized_symbol):
+                    return None
+                norm_bare, norm_venue = _minute_symbol_parts(normalized_symbol)
+                for candidate_raw in (
+                    row.get("symbol_canonical"),
+                    row.get("symbol"),
+                    metadata.get("symbol_canonical"),
+                    metadata.get("symbol"),
+                ):
+                    if candidate_raw in (None, ""):
+                        continue
+                    cand_bare, cand_venue = _minute_symbol_parts(candidate_raw)
+                    if cand_bare != norm_bare:
+                        return None
+                    if cand_venue is not None and cand_venue != norm_venue:
+                        return None
 
             # Market context extraction with contradiction rejection
             candidate_markets = []

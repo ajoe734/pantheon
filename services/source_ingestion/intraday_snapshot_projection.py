@@ -16,7 +16,14 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
 
-from .intraday_reconcile import OUTCOME_PASS, ReconciliationResult, read_reconciled_rows
+from .intraday_reconcile import (
+    OUTCOME_PASS,
+    ReconciliationResult,
+    _bare,
+    _normalize_market,
+    _venue_market,
+    read_reconciled_rows,
+)
 from .intraday_store import DATASET, IntradayStore
 from .requirement_state import MINUTE_SNAPSHOT_DATASET, LatestMarketSnapshotStore
 
@@ -25,7 +32,21 @@ MINUTE_SOURCE_ID = "finmind:TaiwanStockKBar"
 MINUTE_CONNECTOR_ID = "tw-finmind-kbar-1m"
 
 
-def _record(row: Mapping[str, Any], *, content_ref: str) -> Any:
+def _projected_symbol(res: ReconciliationResult) -> str | None:
+    """Return the proven venue-qualified snapshot symbol, or ``None`` when unknown/contradictory."""
+    bare = _bare(res.symbol)
+    if not bare:
+        return None
+    market = _normalize_market(res.official_market)
+    if market is None:
+        return None
+    sym_venue = _venue_market(res.symbol)
+    if sym_venue is not None and sym_venue != market:
+        return None
+    return f"{bare}.{market}"
+
+
+def _record(row: Mapping[str, Any], *, symbol: str, content_ref: str) -> Any:
     event_time = row["bar_end"]
     return SimpleNamespace(
         source_id=MINUTE_SOURCE_ID,
@@ -36,7 +57,8 @@ def _record(row: Mapping[str, Any], *, content_ref: str) -> Any:
         metadata={
             "normalized_row": {
                 "dataset": MINUTE_SNAPSHOT_DATASET,
-                "symbol": row["symbol"],
+                "symbol": symbol,
+                "symbol_canonical": symbol,
                 "close": row["close"],
                 "event_time": event_time,
             },
@@ -47,8 +69,9 @@ def _record(row: Mapping[str, Any], *, content_ref: str) -> Any:
 
 def _withdraw(store: LatestMarketSnapshotStore, res: ReconciliationResult, out: list[dict[str, str]]) -> None:
     """Durably remove points an earlier pass published for a day that is no longer a clean pass."""
-    if store.withdraw_sessions(res.symbol, MINUTE_SNAPSHOT_DATASET, [res.session_date]):
-        out.append({"symbol": res.symbol, "session_date": res.session_date, "outcome": res.outcome})
+    bare = _bare(res.symbol)
+    if store.withdraw_sessions(bare, MINUTE_SNAPSHOT_DATASET, [res.session_date]):
+        out.append({"symbol": bare, "session_date": res.session_date, "outcome": res.outcome})
 
 
 def project_reconciled_minute_snapshots(
@@ -74,17 +97,23 @@ def project_reconciled_minute_snapshots(
     withheld: list[dict[str, str]] = []
     updated = 0
     for res in passed:
-        rows = read_reconciled_rows(intraday_store, res.symbol, res.session_date)
-        if not rows:  # tampered, withheld, waived or no longer reconciled: never project
-            withheld.append({"symbol": res.symbol, "session_date": res.session_date})
+        bare = _bare(res.symbol)
+        projected_symbol = _projected_symbol(res)
+        if projected_symbol is None:
+            withheld.append({"symbol": bare, "session_date": res.session_date, "reason": "unknown_official_market"})
+            _withdraw(store, res, withdrawn)
+            continue
+        rows = read_reconciled_rows(intraday_store, bare, res.session_date)
+        if not rows or any(_bare(r["symbol"]) != bare for r in rows):  # tampered, withheld, waived or mismatched: never project
+            withheld.append({"symbol": bare, "session_date": res.session_date})
             _withdraw(store, res, withdrawn)
             continue
         minute_ref = (res.source_refs or {}).get("minute") or {}
         sha = minute_ref.get("shard_sha256") or minute_ref.get("readmitted_rows_sha256") or "unknown"
-        content_ref = f"intraday-store://{DATASET}/{res.session_date}/{res.symbol}?sha256={sha}"
+        content_ref = f"intraday-store://{DATASET}/{res.session_date}/{bare}?sha256={sha}"
         observed_at = max(str(r["bar_availability_ts"]) for r in rows)
         batch = store.append_normalized_records(
-            [_record(r, content_ref=content_ref) for r in rows],
+            [_record(r, symbol=projected_symbol, content_ref=content_ref) for r in rows],
             ingest_run_id=ingest_run_id or f"intraday-reconcile-{res.session_date}",
             observed_at=observed_at,
             dataset=MINUTE_SNAPSHOT_DATASET,
