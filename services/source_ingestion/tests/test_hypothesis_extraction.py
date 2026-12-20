@@ -1641,6 +1641,20 @@ def test_reused_card_creates_no_second_draft(tmp_path):
     assert first.job_id in second.skip_reason
 
 
+def test_card_delivery_lookup_is_scoped_to_tenant_and_source(tmp_path):
+    worker, queue, ledger, _ = _queue_worker(tmp_path, _Transport())
+    first, = _process_each(worker, queue, _source(tenant_id="tenant-a"))
+    assert first.status == "done"
+    card = ledger.get_card(first.source_id, first.source_digest)
+    for tenant, sid, expected in [
+        ("tenant-a", first.source_id, first.job_id),
+        ("tenant-b", first.source_id, None),
+        ("tenant-a", "other-source", None),
+    ]:
+        job = worker.enqueue_from_source_record(_source(sid=sid, tenant_id=tenant, revision=2))
+        assert queue.delivered_card_version(job, card, ledger) == expected
+
+
 def test_changed_extraction_input_is_extracted_again(tmp_path):
     transport = _Transport(ABSTAIN)
     worker, queue, ledger, _ = _queue_worker(tmp_path, transport)
@@ -1799,6 +1813,94 @@ def _compiler_queue_worker(
         retry_base_seconds=5.0,
     )
     return worker, queue, store, ledger, compiler, clock
+
+
+def test_refetch_of_deferred_card_is_not_a_duplicate_of_an_older_card(tmp_path, monkeypatch):
+    """A delivered, B extracted at the daily limit, then B refetched before compilation."""
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+
+    clock = [START]
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: time.strftime("%Y-%m-%d", time.gmtime(clock[0])))
+    span = "Stocks with higher average revenue growth outperform over the next month"
+    revised = BODY + " " + span + "."
+    answers = iter([
+        {"is_abstained": False, "hypothesis_card": _card(testability="testable")},
+        _proposal(),
+        {"is_abstained": False, "hypothesis_card": _card(
+            text=revised, span=span, claim=span, rule_sketch="rank by mean monthly revenue growth",
+            testability="testable",
+        )},
+        _proposal(op="ts_mean"),
+    ])
+
+    def transport(payload):
+        return {"output": {"structured_data": next(answers)}}
+
+    worker, queue, store, ledger, compiler, _ = _compiler_queue_worker(tmp_path, transport, clock=clock)
+
+    def version(n, body):
+        return _source(tenant_id="tenant-test", body=body, content_sha256=f"sha256:{n:064x}")
+
+    first, deferred = _process_each(worker, queue, version(1, BODY), version(2, revised))
+    assert first.status == "done"
+    assert deferred.status == "retry_wait" and deferred.skip_reason.startswith("attempts_deferred:")
+    assert ledger.calls_today() == 3 and ledger.summary()["compile_calls"] == 1
+    assert len(store.list_all()) == 1
+
+    clock[0] += 86401
+    replacement, = _process_each(worker, queue, version(3, revised))
+    assert queue.get("src-1", deferred.source_digest).skip_reason.startswith("superseded_by_newer_version:")
+    assert replacement.status == "done", replacement.skip_reason
+    assert ledger.calls_today() == ledger.summary()["compile_calls"] == 1
+    assert ledger.get_card("src-1", replacement.source_digest) == ledger.get_card("src-1", deferred.source_digest)
+    assert len(compiler.store.drafts()) == len(store.list_all()) == 2
+    summary = read_discovery_summary(
+        queue_path=queue.path, ledger_path=tmp_path / "l.sqlite", tenant_id="tenant-test", now=clock[0],
+    )
+    cards = summary["hypothesis_cards"]
+    assert (cards["today"], cards["total"]) == (1, 2)
+    newest = cards["newest"][0]
+    assert newest["source_digest"] == replacement.source_digest
+    assert newest["claim_status"] == "ok" and newest["claim"] == span
+
+    # Check both deliveries after payload pruning, including the older match.
+    clock[0] += 8 * 86400
+    assert queue.prune()["payloads"] == 3
+    for i, (body, delivered) in enumerate([(revised, replacement), (BODY, first)], start=4):
+        repeat, = _process_each(worker, queue, version(i, body))
+        assert repeat.status == "skipped" and delivered.job_id in repeat.skip_reason
+    assert ledger.calls_today() == 0
+    assert ledger.record_attempts("src-1")["total"] == 4
+    assert len(store.list_all()) == 2
+
+
+def test_abstention_reused_across_days_only_until_input_changes(tmp_path, monkeypatch):
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+
+    clock = [START]
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: time.strftime("%Y-%m-%d", time.gmtime(clock[0])))
+    answers = iter([ABSTAIN, {"is_abstained": False, "hypothesis_card": _card(testability="testable")}, _proposal()])
+
+    def transport(payload):
+        return {"output": {"structured_data": next(answers)}}
+
+    worker, queue, store, ledger, compiler, _ = _compiler_queue_worker(tmp_path, transport, clock=clock)
+    brief = "Stocks with rising monthly revenue."
+    first, = _process_each(worker, queue, _source(tenant_id="tenant-test", body=brief))
+    assert first.skip_reason == "no_hypothesis: no_testable_mechanism"
+    assert ledger.calls_today() == 1
+    clock[0] += 86401
+    repeat, = _process_each(worker, queue, _source(tenant_id="tenant-test", body=brief, revision=2))
+    assert repeat.skip_reason.startswith("no_hypothesis: reused L2 event ")
+    assert ledger.calls_today() == 0 and not store.list_all()
+    changed, = _process_each(worker, queue, _source(tenant_id="tenant-test", body=BODY, revision=3))
+    assert changed.status == "done"
+    assert ledger.calls_today() == 2 and ledger.summary()["compile_calls"] == 1
+    assert len(compiler.store.drafts()) == len(store.list_all()) == 1
+    card = ledger.get_card(changed.source_id, changed.source_digest)
+    span, = card["cited_spans"]
+    assert BODY[span["start"]:span["end"]] == span["exact_text"] == CLAIM_SPAN
 
 
 def test_adapter_invalid_card_retry_produces_one_traceable_draft(tmp_path, monkeypatch):
