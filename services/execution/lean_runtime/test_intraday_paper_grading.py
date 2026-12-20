@@ -502,7 +502,7 @@ def test_real_reconciled_projection_with_closing_auction_bar_is_admitted(tmp_pat
     from services.execution.lean_runtime.paper_signal_producer import _market_input_for_binding
 
     _, snap, res = _reconciled_projection(tmp_path)
-    public = snap.get("2330", "tw_price_1m").to_public_dict()
+    public = snap.get("2330", "tw_price_1m").to_public_dict(requested_symbol="2330")
     assert public["event_time"] == "2026-11-10T05:31:00Z"  # 13:31 +08
     assert public["observed_at"] == res.bar_availability_ts
     binding = _binding(_minute_artifact("1m"), binding_id="rb-real", include_market_input=False)
