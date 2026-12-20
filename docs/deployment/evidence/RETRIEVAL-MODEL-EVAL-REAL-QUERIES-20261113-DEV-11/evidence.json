@@ -1,0 +1,50 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-11",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "problem_class": "RC2 case-file retrieval evaluation",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "hosted_evidence": false,
+  "base_commit": "3f662d130f93857eee0afca01867a69d305a0967",
+  "prior_delivery": "PR #9043 merged at 781e2c8211b21c763fd7d59be24a089036a6a4e3. The evaluation directory was unchanged between that merge and the base.",
+  "source_commit": "8e3740edfeeb4c661c3b8398d2762260ecd915ba",
+  "reproduction": {
+    "command": "python3 -B -m services.search.evaluation.run_retrieval_eval --dsn ''",
+    "before": "Exit 2, unavailable, accepted=false. The formal report incorrectly named the backend activation task.",
+    "after": "Exit 2, unavailable, accepted=false. The task_id matches development_for. Adding --inventory-only returned exit 2 and only status=unavailable and reasons=[inventory_unavailable].",
+    "regression": "The identity test file on the unmodified runner failed four formal task_id checks and passed the aggregate inventory check (exit 1). All five passed after the fix (exit 0)."
+  },
+  "report_contract": {
+    "identity": "_run assigns the parent ID once. main retains it even when --report fails. Successful and refused comparisons both keep accepted=false.",
+    "bias": "assess_comparison includes comparison.label_bias on complete and incomplete results. Only returned sources with owner citations or verified helped marks qualify. Unexposed sources remain unjudged, which can favor reproducing the served ranking.",
+    "scope": "No changes to eligibility, owner receipts, minimum cohort, model selection, scoring, inventory or error redaction.",
+    "runtime": "On demand only, no scheduled growth. Stdout plus at most one existing optional --report path per invocation. A formal report adds 2 bytes for the ID and 330 bytes when comparison is present, independent of cohort size. Reusing the path overwrites the file. Callers retain and remove their own reports. No new writer or hosted storage."
+  },
+  "environment": "Temporary Python 3.12.3 environment provisioned from the worker interpreter with ranx 0.3.21, jieba 0.42.1 and pgvector 0.5.0. Isolated fixtures only, no real queries or hosted operations.",
+  "verification": [
+    {
+      "command": "timeout 240 \"$py\" -m pytest -q -rs --tb=short -p no:cacheprovider services/search/tests/test_retrieval_{eval_report_identity,eval_report_errors,eval_minimum_cohort,eval_cohort_inventory,label_provenance}.py",
+      "passed": 65,
+      "exit": 0,
+      "warnings": "One ranx NumbaTypeSafetyWarning on recall evaluation (uint64 to int64)."
+    },
+    {
+      "command": "timeout 180 \"$py\" -m pytest -q -rs --tb=short -p no:cacheprovider services/search/tests/test_retrieval_{eval_replay,replay_log_identity,replay_context}.py -k 'not test_pg_'",
+      "passed": 80,
+      "deselected": 8,
+      "exit": 0,
+      "scope": "Offline replay and receipt checks. PostgreSQL integration tests excluded."
+    },
+    {
+      "command": "timeout 40 \"$py\" scripts/ci_test_inventory.py check && timeout 40 \"$py\" scripts/check_test_wall_clock.py check",
+      "exit": 0
+    },
+    {
+      "command": "git grep -n -F 'RETRIEVAL-BACKEND-ACTIVATION-R2-20261113' -- services/search",
+      "exit": 0,
+      "result": "Only services/search/backend-contract.json:34 retains its own backend_activation_task_id. No evaluator, README or test references remain."
+    }
+  ],
+  "parent_handoff": "After independent review, same-head CI and merge, resume RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113 at services/search/evaluation/README.md, Read-only cohort inventory. Verify the served version, collect authorized hosted inventory, then run and independently assess the qualified comparison with the exposure limitation. No changes to parent task or candidates. Offline results establish no hosted acceptance or model decision.",
+  "residual_findings": []
+}

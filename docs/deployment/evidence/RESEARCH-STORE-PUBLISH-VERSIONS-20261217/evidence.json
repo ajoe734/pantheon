@@ -1,0 +1,238 @@
+{
+ "task_id": "RESEARCH-STORE-PUBLISH-VERSIONS-20261217",
+ "owner": "Codex",
+ "reviewer": "Antigravity2",
+ "base": {
+  "branch": "dev",
+  "sha": "818214cbc7e9865affeed21fee0e3952a51450c4"
+ },
+ "source_document": {
+  "path": ".orchestrator/assistant-dev-packets/sources/research-store-publish-versions-20261217/EXECUTION_TASKS.md",
+  "sha256": "14ccb413419a9601e69e896cbec91913470acd03102bffdb697a2b0d5a4d43b7",
+  "sha256_verified": true,
+  "design_lines": "16-215"
+ },
+ "design_document": "docs/04/pantheon_data_strategy_source_design_2026-06-09/SD_RESEARCH_DATA_SHARED_STORE_2026-12-17.md",
+ "base_fact_corrections": [
+  {
+   "where": "section 2 item 2",
+   "was": "`staging.yml:579/607`, `prod-control.yml:531/559`",
+   "now": "`deploy/staging/docker-compose.staging.yml:579/607`, `deploy/production/docker-compose.prod-control.yml:531/559`",
+   "why": "staging.yml and prod-control.yml do not exist on the task base; the cited lines are the source-ingest data mounts of these two files (checked)."
+  },
+  {
+   "where": "section 2 item 3",
+   "was": "persisted digests bind size, mtime_ns and ctime_ns, listing instrument_authority_summary.json and instrument_candidates.py:440 and :496 alike",
+   "now": "instrument_authority_summary.json binds name, inode, mtime_ns and size, not ctime_ns (runtime.py:494-505); instrument_candidates.py:440 is date-directory mtimes in a cache key and :496 is the manifest directory mtime as store_version",
+   "why": "read on the task base; the keyed survivorship binding (daily_bars_store.py:2012-2055) and survivorship_attestation.py:82-90 do bind ctime_ns."
+  },
+  {
+   "where": "section 1",
+   "was": "`DATASET_VERSION_AND_REPLAY_POLICY.md` section 2",
+   "now": "`DATASET_VERSION_AND_REPLAY_POLICY.md` (repository root) section 2",
+   "why": "path added; the file is at the repository root, not under docs/."
+  }
+ ],
+ "base_facts_confirmed": [
+  "daily_bars_store.py:1206-1213 os.replace plus unlink of the old parts",
+  "restamp_available_time :1127-1164, _upgrade_manifest :1312",
+  "KeyedDatasetStore._write_partition :2472-2536",
+  "governed_market_dataset.py:1044-1050 snapshot_not_reproducible",
+  "snapshot_universe.py:423-436 file mtime as observed time; daily_bars_completion.py:169 mtime ordering",
+  "PANTHEON_FEATURE_FILES default on in market_data_storage.py:95-98 while the comment at :55 says off",
+  "docker-compose.yml:593 strategy-distillation-worker and :675 alpha-replication-worker mount source-ingest-data read-write",
+  "source_dataset_authority.py about 386-421 uses absolute resolved URIs",
+  "scripts/delete_expired_warrants.py rewrites run files (os.replace :148)",
+  "hosted counts (59,747 files, 18.87 GB, 705 summaries, 240 MiB) come from the source document and were not re-measured: no hosted read in this task"
+ ],
+ "implementation": {
+  "package": "services/source_ingestion/research_store",
+  "backends": "Backend interface: put_if_absent, get, exists, list; no delete or overwrite. LocalDirBackend: O_EXCL temporary file, explicit chmod 0444 after verification, then os.link to the final name (never half visible, never replaced). GcsBackend: ADC only (storage.Client() without arguments), if_generation_match=0, pantheon_sha256 metadata, a precondition failure succeeds only on equal metadata, downloads verified against sha256.",
+  "manifest": "gzip dataset lists (mtime 0, canonical JSON lines sorted by path) stored as content-addressed objects; version manifest in canonical JSON with checksum; id dv-<UTC stamp>-tw-market-<12 hex>; parse validates checksum and id.",
+  "publisher": "scope declared once (TW_MARKET_SCOPE); a dataset with a _manifest directory follows the per-date protocol and lists only committed dates (a manifest and the parts it names), also before its first date is committed; each date is read as one set (manifest, parts, manifest re-read); content upload failing with a vanished or changed file re-reads the whole dataset (5 tries), so a version never mixes generations of a date; existing objects are trusted only when held_sha256 equals the expected sha256 (otherwise BackendConflict and no version); GCS uploads a private snapshot copied while hashing, not the mutable path; a version is stamped strictly after its parent (same second or earlier clock: parent + 1 s) so the greatest name is the latest; unchanged store writes nothing; optional sqlite hash cache; --dry-run hashes nothing.",
+  "implementation_notes": [
+   "The checksum body excludes both `checksum` and `dataset_version_id`: the id embeds the first 12 hex of the checksum, so it cannot be inside the checksummed body. Parse recomputes the id and refuses a mismatch.",
+   "A dataset with per-date manifests lists the manifest files and the parts they name only; unreferenced generation files and `_manifest/.lock` are never published (they are not committed content).",
+   "A version manifest is named by id, not by its file hash, so latest_version reads it with expected_sha256=None (GCS then checks the object's own pantheon_sha256 metadata; the manifest checksum is validated by parse).",
+   "Cache entries require matching size, mtime_ns and inode. A file younger than two seconds at hash time is not cached.",
+   "Datasets: top-level directories and the children of keyed/, normalized/ and features/ are datasets; loose root files form `_root`; lineage/ is its own dataset.",
+   "The publisher reads each part with its declared byte count. It retries the entire date on a size mismatch and refuses to freeze the version if the mismatch persists. Missing or malformed byte counts are rejected.",
+   "Keep both the local backend and the optional cache outside the store. The API and dry-run reject paths that resolve to or below the store root, including symlink aliases. Local backend creation is deferred until the first put."
+  ]
+ },
+ "dependency_lock": {
+  "requirements": "google-cloud-storage added to services/source_ingestion/requirements.txt (constraints-core.txt pins 3.14.1)",
+  "command": "uv pip compile -c dependencies/constraints-core.txt -o dependencies/locks/services-source_ingestion.txt services/source_ingestion/requirements.txt",
+  "result": "15 packages added, none changed or removed (google-cloud-storage==3.14.1, google-api-core 2.46.2, google-auth 2.63.7, google-cloud-core 2.9.2, google-crc32c 1.9.1, google-resumable-media 2.11.1, googleapis-common-protos 1.76.0, protobuf 7.37.0, requests 2.34.2, urllib3 2.8.1, charset-normalizer 3.5.3, opentelemetry-api 1.46.2, proto-plus 1.29.0, pyasn1 0.6.5, pyasn1-modules 0.4.2)",
+  "check": "python3 scripts/check_service_lock_shared_deps.py exit 0 on b58695e112 with a 300s bound. Initial 30s timeout (exit 124) excluded.",
+  "recheck": "Recompiled a copy of the lock with uv pip compile using the same requirements and constraints. All lines after the two command header lines matched."
+ },
+ "measurement": {
+  "tool": "python -m services.source_ingestion.tests.test_research_store_publish --work <empty dir> --scale 0.10 (measurement tool kept in the publish test module: the task artifact contract has no separate file for it)",
+  "synthetic": true,
+  "conditions": "Local synthetic data at 10% scale, 51 daily_bars dates, random bytes, LocalDirBackend, 12 logical CPUs. Fresh publisher process per run. VmHWM from /proc/self/status. Concurrent CI tests and local filesystem load affect elapsed times. No hosted measurements.",
+  "full_publish": {
+   "bytes": 1926469290,
+   "files": 6056,
+   "lists_uploaded": 11,
+   "objects_uploaded": 6056,
+   "peak_rss_mib": 46.4,
+   "seconds": 48.866,
+   "status": "published"
+  },
+  "incremental_one_day_no_cache": {
+   "bytes": 1929660566,
+   "files": 6068,
+   "lists_uploaded": 4,
+   "objects_uploaded": 12,
+   "peak_rss_mib": 47.2,
+   "seconds": 5.816,
+   "status": "published"
+  },
+  "incremental_one_day_with_hash_cache": {
+   "bytes": 1932851842,
+   "files": 6080,
+   "lists_uploaded": 4,
+   "objects_uploaded": 12,
+   "peak_rss_mib": 47.4,
+   "seconds": 2.009,
+   "status": "published"
+  },
+  "extrapolated_to_59747_files": {
+   "factor": 9.866,
+   "full_peak_rss_mib": 62.4,
+   "full_seconds": 482.1,
+   "incremental_peak_rss_mib": 63.4,
+   "incremental_seconds": 57.4,
+   "incremental_seconds_with_hash_cache": 19.8,
+   "largest_dataset_list_rss_mib": {
+    "growth": 16.0,
+    "hosted": 60.5,
+    "hosted_files": 12566,
+    "scaled": 44.5,
+    "scaled_files": 1257
+   },
+   "method": "Time scales linearly by file count. For peak RSS, add the measured growth from a single list of 1,257 files to one of 12,566. Use the larger of the two incremental peaks."
+  },
+  "limit_peak_rss_mib": 256,
+  "hash_cache": {
+   "bytes": 1454080,
+   "entries": 6025,
+   "bytes_per_entry": 241.3
+  },
+  "reading": "Both incremental runs added one day with distinct content. The cached run used a second backend primed with the preceding days. The row count is measured by SELECT COUNT(*) after the cached run. Manifest files bypass the cache. The storage budget retains the earlier 1,458,176 bytes for 6,025 entries measured on e727469b6e, rounded to 242 bytes per entry.",
+  "head_sha_tested": "b58695e112f05681eb80970385b130cb2c4c9534"
+ },
+ "budget": {
+  "storage_manifest": "docs/operations/storage-manifest.json: entries sqlite_connect services/source_ingestion/research_store/publish.py and table research_store_hash_cache (bounded, CACHE_ENTRY_CAP = 200000 rows); runtime_budgets planned_gcs_bucket and local_hash_cache",
+  "bucket": {
+   "first_import_objects": "about 60,000 (59,747 files plus about 45 lists plus 1 manifest)",
+   "first_import_bytes": "18.87 GB",
+   "per_publish": "a few KB manifest plus the lists of changed datasets (daily_bars list about 0.2 MB); at most hourly; only when content changed",
+   "deletion": "none; retention 2,555 days (unlocked first)",
+   "monthly_cost_estimate_usd": 0.42,
+   "growth_per_day": "Planned 1 to 3 MB of new partitions plus changed lists and version manifests up to 24 times per day. No code cap on objects. No scheduled writes in this task."
+  },
+  "hash_cache": {
+   "bytes_per_entry": 242.0,
+   "cap_entries": 200000,
+   "cap_bytes_about": "48 MB",
+   "cleanup": "rows not seen in a complete run are deleted, oldest first over the cap, the file may be deleted at any time",
+   "cadence_and_growth": "Optional, updated once per publish, at most hourly when scheduled. One file with up to about 59,747 rows initially and about 500 new rows per day."
+  },
+  "wiring": "none: no scheduler, compose or hosted change"
+ },
+ "verification": {
+  "new_tests": {
+   "head_sha_tested": "3c182283df41e87d225faee4a190212cee945e82",
+   "command": "python3 -m pytest -q services/source_ingestion/tests/test_research_store_backends.py services/source_ingestion/tests/test_research_store_publish.py",
+   "result": "46 passed (23 backend and 23 publisher) under each of umask 0077 and 0022. Isolated google-cloud-storage 3.14.1 with constraints from dependencies/locks/services-source_ingestion.txt. Fake GCS client only."
+  },
+  "branch_ci_commands": [
+   "python3 -m pip install -r services/source_ingestion/requirements.txt",
+   "python3 -m unittest scripts.test_check_storage_manifest",
+   "python3 scripts/check_storage_manifest.py --output <temporary file>",
+   "python3 -m pytest -q scripts/test_check_market_data_budget.py",
+   "python3 scripts/check_market_data_budget.py --output <temporary file>",
+   "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300"
+  ],
+  "storage_manifest": "11 tests OK. Storage manifest scan exit 0, 397 entries, 0 failures on b58695e112f05681eb80970385b130cb2c4c9534.",
+  "services_touched": [
+   "source_ingestion"
+  ],
+  "source_ingestion_suite": {
+   "head_sha_tested": "b58695e112f05681eb80970385b130cb2c4c9534",
+   "collected": 4480,
+   "files": 171,
+   "ran": 4480,
+   "unique": 4480,
+   "passed": 4470,
+   "failed_or_error": 0,
+   "skipped": 10,
+   "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300",
+   "exit_code": 0,
+   "shard_elapsed_seconds": 1244,
+   "slowest_test_seconds": 221.005,
+   "environment": "Python 3.12 in a checkout-specific environment. Service requirements installed as in branch CI (google-cloud-storage 3.17.3). SOURCE_INGEST_TEST_POSTGRES_DSN pointed to a fresh disposable postgres:16-alpine container on loopback. No external data access.",
+   "audit": "Four JUnit files, 757 + 1007 + 1221 + 1495 cases. All (classname, name) pairs distinct. Both research store modules included (23 + 23 passed).",
+   "skips": "Opt-in sequential close, embed-state DSN, retention shape, object tenant case, compaction benchmark, TW live smoke, three admission/change benchmarks and native RSS pack.",
+   "source_ingestion_tree": "f8bfcc7a069f2f84eed8f1d09d84590507580907"
+  },
+  "market_data_budget": "21 passed and 2 subtests passed on b58695e112f05681eb80970385b130cb2c4c9534. Budget check exit 0, 35 passed, 3 timing measurements, 8 waivers, 0 failed.",
+  "post_dev_sync": {
+   "head_sha_tested": "3c182283df41e87d225faee4a190212cee945e82",
+   "scope": "Merged dev PR #9035 after the full run. The source_ingestion tree stayed identical. Repeated the two research store modules above and tested the updated reader and ingestion callers.",
+   "command": "python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_distillation_controller.py",
+   "result": "148 passed, 3 deprecation warnings in 143.73s (exit 0)"
+  }
+ },
+ "scope_checks": {
+  "no_cloud": "no bucket, IAM, Google network call, hosted read or write; GcsBackend is tested only with a fake client",
+  "unchanged": "daily-bar values, gate thresholds, staging and production files, the deploy path, docs/operations/problem-register.md, DailyBarsStore and KeyedDatasetStore"
+ },
+ "hosted_acceptance_pending": "Acceptance 9 belongs to the coordinator after deploy: run `python -m services.source_ingestion.research_store.publish --store <market data store> --backend local:<scratch dir> --reason scheduled --dry-run` in the source-ingest container; expect exit 0 and a file count within 2% of 59,747 plus growth since 2026-12-17; record time and peak RSS. --dry-run reads each per-date manifest and stats every file; it hashes nothing and never opens the backend.",
+ "residual_findings": [
+  "lineage/ is published as its own dataset and is not read together with daily_bars; a version can pair a daily_bars date with a lineage file from an adjacent write. No reader needs them atomic today.",
+  "The per-date read relies on the store's manifest-swap protocol (generation-named immutable parts, manifest renamed last), not on flock; a writer that edited a part in place would break it, none does.",
+  "Concurrent appends to plain files can exhaust the five dataset retries and require a later rerun. A future scheduler should handle this."
+ ],
+ "review_fixes": {
+  "round": "PR #9036 review of e8b08428",
+  "items": [
+   "1 backends.py: GcsBackend copies the file once into a private snapshot while hashing and uploads that; publish.py checks an existing object's sha256 (new Backend.held_sha256) and raises BackendConflict before any version is written.",
+   "2 publish.py: per-date protocol recognized by the _manifest directory, so an uncommitted first write publishes no part files; a rewrite of an earlier date during the read of a later one makes the upload fail on the vanished/changed file and the dataset is read again.",
+   "3 publish.py: _next_created_at stamps a child after its parent; same-second publishes order correctly and an unchanged store then writes nothing.",
+   "4 evidence: full and incremental RSS extrapolated separately from independently measured single-list RSS (1,257 and 12,566 files)."
+  ],
+  "new_tests": [
+   "test_uploads_the_verified_snapshot_not_the_mutable_path",
+   "test_held_sha256",
+   "test_a_rewrite_of_an_earlier_day_while_a_later_day_is_read_gives_a_whole_generation",
+   "test_a_first_write_in_progress_publishes_no_uncommitted_daily_bars",
+   "test_versions_in_one_second_are_ordered_and_an_unchanged_store_writes_nothing",
+   "test_an_existing_object_with_other_content_blocks_the_version"
+  ]
+ },
+ "review_fixes_round_2": {
+  "reviewed_head": "c5ca1f0e46e9c213a9fb89f06ae30169b9177db6",
+  "source_commits": [
+   "1cbae25540a99c45afebdb08fad796f9865eee29",
+   "e727469b6e3e50c75a6a9b8f95ecffad54f64ee4"
+  ],
+  "coverage": [
+   "Truncated DailyBarsStore part blocks publication. A mismatched part followed by a new manifest retries from that manifest. Missing part size fails closed. Keyed fixture and synthetic daily parts use their actual lengths.",
+   "Nested output paths fail before creating a directory or opening SQLite. CLI, dry-run and API use the same rule. Rebuilding an external cache leaves the version unchanged.",
+   "The full branch CI run is recorded under verification.source_ingestion_suite with the tested commit and counts."
+  ]
+ },
+ "review_fixes_round_3": {
+  "reviewed_head": "d18702f2377668caccba346fac098e6b2c9cb117",
+  "source_commit": "b58695e112f05681eb80970385b130cb2c4c9534",
+  "reproduction": "Under umask 0077 before the fix, the two research store modules with the new tests produced 6 failures and 40 passes (exit 1).",
+  "coverage": [
+   "Both local put and get set mode 0444 before linking, independent of umask. The test restores the original umask in finally.",
+   "Local get checks every non-None digest before creating the temporary file. An empty string raises BackendError and leaves no destination or partial file. None still permits a version manifest download.",
+   "Dataset list parsing requires strictly increasing paths, string SHA-256 values and nonnegative integer sizes. Regression cases cover duplicate paths and both JSON boolean values."
+  ]
+ }
+}

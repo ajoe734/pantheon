@@ -1955,3 +1955,108 @@ def test_blank_symbol_preserves_date_presence_quarantine_and_missing_field_count
     assert rep_prov["summary"]["pass_rate"] is None
     assert rep_prov["official_read_diagnostics"]["lines"]["provisional_non_official"] == 1
     assert rep_prov["official_read_diagnostics"]["unattributed_skipped_lines"] == 1
+
+
+@pytest.mark.parametrize("reader", ["run_files", "daily_bars"])
+def test_session_matches_full_reconciliation_with_conflicts_and_components(tmp_path, reader):
+    root = _write_snapshot(tmp_path / "off")
+    prior = "2026-11-09"
+    comp = root / "normalized/tw_price_daily_volume_components" / DAY / "c.jsonl"
+    with comp.open("a") as handle:
+        for sym, day in [("2330", prior), ("9999", DAY)]:
+            print(json.dumps(dict(symbol=sym, date=day, category="block", volume=1, unit="shares")), file=handle)
+
+    extras = [_quote("6488.TWO"), _quote("6488.TPEX", close=105), _quote("9999.TW"),
+              _quote("2317", day=prior)]
+    if reader == "run_files":
+        lines = [_line(q) for q in extras]
+        lines.append(_line(_quote("2317"), collector_close={"provisional": True}))
+        (root / "normalized/tw_price_daily/extra.jsonl").write_text("\r\n".join(lines))
+    else:
+        pytest.importorskip("pyarrow")
+        from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+        store = DailyBarsStore(root)
+        quotes = [*extras, _quote("2330.TWSE", volume=REGULAR + sum(CATS.values()))]
+        for day in (prior, DAY):
+            store.write_day(day, [
+                dict(q, market="TW", trade_date=day, available_time=None, source_id="s", lineage_ref="run",
+                     content_hash=f"{day}-{q['symbol']}", adjusted=False) for q in quotes if q["date"] == day
+            ], ingest_run_id="run")
+
+    symbols = ["2330", "6488", "2317"]
+    full = OfficialDaily.from_snapshot(root, reader=reader)
+    scoped = OfficialDaily.from_snapshot(root, reader=reader, session_date=DAY, symbols=symbols)
+    assert full.dates_present == {prior, DAY} and scoped.dates_present == {DAY}
+    assert set(scoped._components) == {("2330", DAY)}
+    assert scoped.line_counts == full.line_counts
+    assert len(scoped.rows_for("6488", DAY)) == 2
+    assert not scoped.rows_for("2317", prior) and not scoped.rows_for("9999", DAY)
+    minutes = _store(tmp_path / "minutes")
+    for sym in symbols:
+        minutes.put_symbol_day(sym, DAY, _bars(sym))
+    expected = reconcile_day(minutes, full, DAY, CFG, symbols=symbols, clock=lambda: NOW, write=False)
+    results = reconcile_day(minutes, scoped, DAY, CFG, symbols=symbols, clock=lambda: NOW)
+    assert results == expected
+    by_symbol = {r.symbol: r for r in results}
+    assert by_symbol["2330"].outcome == "pass"
+    assert by_symbol["2330"].source_refs["volume_basis"]["comparable_volume"] == str(REGULAR)
+    assert by_symbol["6488"].outcome == "official_row_conflict"
+    assert by_symbol["2317"].outcome == "no_official_row"
+    for sym in ("6488", "2317"):
+        assert minutes.quarantine_path(sym, DAY).exists()
+        assert _run(minutes, scoped, sym, write=False).outcome == "already_quarantined"
+    # Even a single unreadable component must still invalidate an otherwise valid basis.
+    (comp.parent / "bad.jsonl").write_text("{broken\n")
+    invalid = OfficialDaily.from_snapshot(root, reader=reader, session_date=DAY, symbols=["2330"])
+    assert _run(minutes, invalid, write=False).outcome == "fail"
+
+
+@pytest.mark.parametrize("reader", ["run_files", "daily_bars"])
+def test_session_distinguishes_absent_day_from_absent_symbol(tmp_path, reader):
+    if reader == "run_files":
+        path = tmp_path / "daily.jsonl"
+        path.write_text(_line(_quote("2330"), collector_close={"official": False}) + "\n")
+    else:
+        _hosted_official(tmp_path, days=1, codes=["9999"])
+
+    def load():
+        return OfficialDaily.from_snapshot(tmp_path, reader=reader, session_date=DAY, symbols=["2330"])
+
+    store = _store(tmp_path / "minutes")
+    store.put_symbol_day("2330", DAY, _bars())
+    assert _run(store, load(), write=False).outcome == "pending_official"
+    if reader == "run_files":
+        # A non-provisional blank symbol establishes the partition, never a bar.
+        with path.open("a") as handle:
+            print(_line(_quote(" ")), file=handle)
+    else:
+        _hosted_official(tmp_path, days=9, codes=["9999"])
+    assert _run(store, load(), write=False).outcome == "no_official_row"
+
+
+def test_session_rejects_daily_bar_generation_change(tmp_path, monkeypatch):
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    day = _hosted_official(tmp_path, days=1)[0]
+    read = DailyBarsReader.read_range
+
+    def replace_after_read(self, *args, **kwargs):
+        result = read(self, *args, **kwargs)
+        store = DailyBarsStore(tmp_path)
+        rows = store._read_day_rows(store.read_manifest(day))
+        store.write_day(day, [dict(r, close=r["close"] + 1, content_hash="changed") for r in rows.values()],
+                        ingest_run_id="bump")
+        return result
+
+    monkeypatch.setattr(DailyBarsReader, "read_range", replace_after_read)
+    with pytest.raises(ReconcileError, match="changed during reconciliation"):
+        OfficialDaily.from_snapshot(tmp_path, reader="daily_bars", session_date=day, symbols=["2330"])
+
+
+def test_session_batches_venue_forms_at_full_universe_size(tmp_path):
+    day = _hosted_official(tmp_path, days=1, codes=["1000", "1199"])[0]
+    symbols = [str(code) for code in range(1000, 1200)]
+    scoped = OfficialDaily.from_snapshot(tmp_path, reader="daily_bars", session_date=day, symbols=symbols)
+    assert set(scoped._rows) == {("1000", day), ("1199", day)}

@@ -6,19 +6,27 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("pyarrow")
-
 from scripts import backfill_daily_bars as bf
 from scripts import cleanup_market_run_files as cl
-from scripts.test_backfill_daily_bars import _build, _line, _state, _write, TODAY
+from services.source_ingestion.daily_bars_store import KEYED_DATASETS
 
 OK_READERS = {"trading_days": 5, "mismatches": 0}
 LATER = "2026-12-30"  # more than 30 days after the 11-15/11-16 write dates
 
 
-def _prepared(tmp_path):
+def _daily_backfill(tmp_path):
+    # Only the daily bars fixtures need Parquet. The CI sweep can run the scanner and keyed cases without it.
+    pytest.importorskip("pyarrow")
+    from scripts.test_backfill_daily_bars import _build, _state, TODAY
+
     _build(tmp_path)
-    backfill = bf.backfill(tmp_path, _state(), today=TODAY, apply=True, newest_run_on_conflict=True)
+    return bf.backfill(tmp_path, _state(), today=TODAY, apply=True, newest_run_on_conflict=True)
+
+
+def _prepared(tmp_path):
+    backfill = _daily_backfill(tmp_path)
+    from scripts.test_backfill_daily_bars import _line
+
     # the one row without a trade date blocks its file: remove it so the fixture is deletable
     for p in (tmp_path / "normalized" / "tw_price_daily" / "date=2026-11-15").glob("*.jsonl"):
         p.write_text("\n".join(l for l in p.read_text().splitlines() if '"trade_date"' in l) + "\n")
@@ -91,8 +99,7 @@ def test_refuses_when_backfill_report_missing_or_stale(tmp_path):
 
 
 def test_refuses_file_with_rows_that_have_no_trade_date(tmp_path):
-    _build(tmp_path)  # run-a keeps its no-trade-date row
-    backfill = bf.backfill(tmp_path, _state(), today=TODAY, apply=True, newest_run_on_conflict=True)
+    backfill = _daily_backfill(tmp_path)  # run-a keeps its no-trade-date row
     reasons = _reasons(_report(tmp_path, backfill))
     assert any(x.startswith("rows_without_trade_date:1") for r in reasons.values() for x in r)
 
@@ -193,7 +200,7 @@ def test_known_readers_list_matches_the_code():
         assert r["switched"] is True  # routes through normalized_dataset_base: keyed under the reader setting
 
 
-def test_every_run_file_reader_in_the_code_is_listed(tmp_path):
+def test_every_run_file_reader_in_the_code_is_listed():
     root = Path(__file__).resolve().parents[1]
     listed = {r["file"] for r in cl.KNOWN_RUN_FILE_READERS}
     unlisted = [f for f in cl.scan_run_file_readers(root) if f not in listed]
@@ -201,6 +208,45 @@ def test_every_run_file_reader_in_the_code_is_listed(tmp_path):
     # the allowlist of false positives must not rot: each named file exists and still looks like a reader
     for rel, reason in cl.SCAN_FALSE_POSITIVES.items():
         assert reason and cl.looks_like_run_file_reader((root / rel).read_text(encoding="utf-8")), rel
+        assert rel not in listed
+
+
+def test_retained_price_files_supply_completion_publication_and_recollection(tmp_path, monkeypatch, capsys):
+    from services.source_ingestion import daily_bars_completion as completion, survivorship_attestation
+    from services.source_ingestion.research_store import publish
+
+    dataset = "normalized/tw_price_daily"
+    path = tmp_path / dataset / "date=2026-11-12" / "run.jsonl"
+    path.parent.mkdir(parents=True)
+    row = {"metadata": {"normalized_row": {"trade_date": "2026-11-12", "symbol": "2330"}}}
+    path.write_text(json.dumps(row) + "\n")
+    assert completion.partitions(tmp_path) == [path.parent]
+    assert completion.partition_files(path.parent) == [path]
+    assert list(completion._iter_lines(path)) == [row]
+
+    scope = publish.TW_MARKET_SCOPE
+    assert dataset in publish.list_datasets(tmp_path, scope)
+    entries, _ = publish.collect_dataset(tmp_path, dataset, scope, publish.Hasher())
+    assert [e["abs"] for e in entries] == [path]
+
+    # There is no daily bars manifest. The directory alone supplies the missing session.
+    monkeypatch.setattr("sys.argv", ["probe", str(tmp_path), "--recollection-inventory"])
+    assert survivorship_attestation._measure_main() == 0
+    assert json.loads(capsys.readouterr().out)["sessions"] == ["2026-11-12"]
+    report = cl.build_report(tmp_path, today=LATER, reader_evidence=OK_READERS)
+    reasons = _reasons(report)[path.relative_to(tmp_path).as_posix()]
+    for module in (completion, publish, survivorship_attestation):
+        rel = Path(module.__file__).relative_to(Path(cl.REPO_ROOT)).as_posix()
+        assert any(reason.startswith(f"unswitched_reader:{rel}::") for reason in reasons)
+
+
+def test_candidate_pool_partitions_use_the_catalogue_storage_slug(tmp_path):
+    from services.source_ingestion.candidate_pool_market_feed import _partitions
+
+    path = tmp_path / "normalized/tw_financial_statement/date=2026-11-12/run.jsonl"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert _partitions(tmp_path, "tw_quarterly_statements") == [path]
 
 
 def test_the_scan_fails_for_a_new_unlisted_reader(tmp_path):
@@ -215,9 +261,7 @@ def test_the_scan_fails_for_a_new_unlisted_reader(tmp_path):
 
 
 def test_attestation_and_other_unswitched_readers_block_the_real_cleanup(tmp_path):
-    """G2 is closed (the attestation reads status and lineage from daily bars and is switched), but two readers
-    still open run files, so the checked in list keeps blocking: the cleanup refuses while any listed reader
-    defaults to run files."""
+    """G2 reads status and lineage from daily bars. Other readers still need retained files or date names."""
     attestation = [r for r in cl.KNOWN_RUN_FILE_READERS if "survivorship attestation" in r.get("part", "")]
     assert len(attestation) == 1 and attestation[0]["switched"] is True
     assert attestation[0]["switched_marker"] == "_read_captures_from_daily_bars"
@@ -231,8 +275,7 @@ def test_attestation_and_other_unswitched_readers_block_the_real_cleanup(tmp_pat
 
 
 def test_rows_without_trade_date_are_counted_and_deleted_only_under_the_second_flag(tmp_path):
-    _build(tmp_path)  # the 11-15 run file holds one row without a trade date
-    backfill = bf.backfill(tmp_path, _state(), today=TODAY, apply=True, newest_run_on_conflict=True)
+    backfill = _daily_backfill(tmp_path)  # the 11-15 run file holds one row without a trade date
     refused = _report(tmp_path, backfill)
     assert refused["rows_without_trade_date"] == {"files": 1, "rows": 1}
     entry = next(e for p in refused["partitions"].values() for e in p["files"] if e["undated_rows"])
@@ -255,7 +298,7 @@ def _flow(symbol, day, cls, net, run="r"):
 
 
 def _keyed_prepared(tmp_path, undated=False, skip_keyed=()):
-    from services.source_ingestion.daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+    from services.source_ingestion.daily_bars_store import KeyedDatasetStore
 
     rows = [_flow("2330", "2026-11-12", "foreign", 5), _flow("2330", "2026-11-12", "trust", 1),
             _flow("2317", "2026-11-13", "foreign", -2)]
@@ -288,7 +331,8 @@ def test_keyed_dataset_dry_run_reports_and_deletes_only_that_dataset(tmp_path):
     (other / "run-a.jsonl").write_text(json.dumps(_flow("2330", "2026-11-12", "x", 1)) + "\n")
     price = tmp_path / "normalized" / "tw_price_daily" / "date=2026-11-14"
     price.mkdir(parents=True)
-    (price / "run-a.jsonl").write_text(_line("2330", "2026-11-12", 1.0) + "\n")
+    (price / "run-a.jsonl").write_text(json.dumps({"metadata": {"normalized_row": {
+        "symbol": "2330", "trade_date": "2026-11-12", "close": 1.0}}}) + "\n")
     before = sorted(p for p in tmp_path.rglob("*") if p.is_file())
     report = _keyed_report(tmp_path)
     assert report["dataset"] == KEYED and report["totals"]["files"] == 2 and report["totals"]["eligible_files"] == 2
@@ -298,7 +342,7 @@ def test_keyed_dataset_dry_run_reports_and_deletes_only_that_dataset(tmp_path):
     assert other.is_dir() and price.is_dir() and (tmp_path / "keyed" / KEYED).is_dir()
 
 
-@pytest.mark.parametrize("dataset", sorted(__import__("services.source_ingestion.daily_bars_store", fromlist=["K"]).KEYED_DATASETS))
+@pytest.mark.parametrize("dataset", sorted(KEYED_DATASETS))
 def test_every_keyed_dataset_is_accepted_and_the_default_list_blocks_nothing_it_should_not(tmp_path, dataset):
     report = cl.build_report(tmp_path, today=LATER, dataset=dataset, reader_evidence=OK_READERS)
     assert report["dataset"] == dataset and report["totals"]["files"] == 0
@@ -372,23 +416,46 @@ def test_execute_refuses_a_path_outside_the_chosen_dataset(tmp_path):
     assert (victim / "run-a.jsonl").exists()
 
 
-@pytest.mark.parametrize("dataset", sorted(__import__("services.source_ingestion.daily_bars_store", fromlist=["K"]).KEYED_DATASETS))
+@pytest.mark.parametrize("dataset", sorted(KEYED_DATASETS))
 def test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write(tmp_path, dataset, monkeypatch):
-    """The generated rows go through the real writer (dual write is the default), the dry run finds the run files of
-    that dataset only, the real run deletes exactly them, and the keyed store still gives every reader the rows."""
-    from services.source_ingestion.daily_bars_store import KeyedDatasetStore, KEYED_DATASETS, keyed_dataset_dir
-    from services.source_ingestion.market_data_storage import MarketDataStorageWriter, normalized_dataset_base
+    """Exercise the original 13 dual writes and the three legacy-to-keyed survivorship migrations."""
+    from services.source_ingestion.candidate_pool_market_feed import _partitions
+    from services.source_ingestion.daily_bars_store import KeyedDatasetStore, keyed_dataset_dir
+    from services.source_ingestion.market_data_storage import (
+        MarketDataStorageWriter, SURVIVORSHIP_AUX_KEYED_DATASETS, normalized_dataset_base,
+    )
     from services.source_ingestion.tests.test_datasets_keyed_write import _connector, _rec, _result
 
-    monkeypatch.delenv("PANTHEON_KEYED_DATASETS_WRITE", raising=False)  # default: dual
+    monkeypatch.delenv("PANTHEON_KEYED_DATASETS_WRITE", raising=False)
+    monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
     writer = MarketDataStorageWriter(tmp_path)
-    writer.write_run(result=_result([_rec(dataset, i) for i in range(6)], "run-1"), connector=_connector())
+    records = [_rec(dataset, i) for i in range(6)]
+    auxiliary = dataset in SURVIVORSHIP_AUX_KEYED_DATASETS
+    if auxiliary:
+        # Reproduce retained files using the writer's rollback mode, then migrate the same six keys.
+        with monkeypatch.context() as legacy:
+            legacy.setenv("PANTHEON_KEYED_DATASETS_WRITE", "run_files")
+            writer.write_run(result=_result(records, "legacy"), connector=_connector())
+        before = cl.build_report(tmp_path, today=LATER, dataset=dataset, reader_evidence=OK_READERS)
+        assert before["totals"]["files"] == 2 and before["totals"]["eligible_files"] == 0
+        assert all(any("no_manifest" in why for why in reasons) for reasons in _reasons(before).values())
+    writer.write_run(result=_result(records, "run-1"), connector=_connector())
+    assert not writer.keyed_errors and writer.keyed_counters["rejected_no_key"] == 0
     for other in sorted(KEYED_DATASETS):
         if other != dataset:  # a neighbour that must stay untouched
             writer.write_run(result=_result([_rec(other, 0)], "run-n"), connector=_connector())
             break
     run_files = [p for p in tmp_path.rglob("*.jsonl*") if dataset in p.parts and "keyed" not in p.parts]
     assert run_files and any("raw" in p.parts for p in run_files) and any("normalized" in p.parts for p in run_files)
+    assert len(run_files) == 2 and all(p.name.startswith("legacy." if auxiliary else "run-1.") for p in run_files)
+    keyed_parts = sorted(keyed_dataset_dir(tmp_path, dataset).glob("date=*/part-*.jsonl.gz"))
+    assert keyed_parts
+    normalized = [p for p in run_files if "normalized" in p.parts]
+    assert _partitions(tmp_path, dataset) == (keyed_parts if auxiliary else normalized)
+    monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
+    assert _partitions(tmp_path, dataset) == keyed_parts
+    neighbours = {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl*") if other in p.parts}
+    assert neighbours
     report = cl.build_report(tmp_path, today=LATER, dataset=dataset, reader_evidence=OK_READERS)
     assert report["totals"]["files"] == len(run_files) and report["totals"]["eligible_files"] == len(run_files), _reasons(report)
     assert report["unswitched_readers"] == [] and report["rows_without_trade_date"] == {"files": 0, "rows": 0}
@@ -397,6 +464,8 @@ def test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write(tmp_path, da
     assert sorted(res["deleted"]) == sorted(p.relative_to(tmp_path).as_posix() for p in run_files)
     assert not [p for p in tmp_path.rglob("*.jsonl*") if dataset in p.parts and "keyed" not in p.parts]
     assert [p for p in tmp_path.rglob("*.jsonl*") if "normalized" in p.parts and dataset not in p.parts]  # neighbour kept
+    assert all(p.read_bytes() == data for p, data in neighbours.items())
+    assert _partitions(tmp_path, dataset) == keyed_parts
     assert sorted(p.read_bytes() for p in keyed_dataset_dir(tmp_path, dataset).rglob("part-*")) == before_keyed
     store = KeyedDatasetStore(tmp_path, KEYED_DATASETS[dataset])
     assert sum(len(store.records(p)) for p in store.partitions()) == 6

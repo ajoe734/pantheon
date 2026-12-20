@@ -80,21 +80,10 @@ def build_report(store_root: Path, official_root: Path, config: Path | None, day
     # day on, so absent symbol entries and wholly absent day manifests surface as minute_missing
     # instead of silently dropping out. Official symbols outside the universe are not pulled in.
     universe = sorted({s.upper() for s in symbols} if symbols else
-                      set().union(*(_manifest_symbols(store, d) for d in all_days)) if all_days else set())
-    official = OfficialDaily.from_snapshot(
-        official_root,
-        diagnose_symbols=universe,
-        diagnose_since=all_days[0] if all_days else None,
+                      {s for day in all_days for s in _manifest_symbols(store, day)})
+    official, window, days_available = OfficialDaily.for_report(
+        official_root, all_days, universe, days if days is not None else cfg.pass_rate_window_days,
     )
-    # Empty minute store: an explicit intended universe still owes minute_missing for every
-    # official day, so the window starts at the earliest official date; with no explicit
-    # universe there is nothing intended to report.
-    if all_days:
-        first = all_days[0]
-    else:
-        first = min(official.dates_present, default=None) if universe else None
-    all_dates = sorted(set(all_days) | {d for d in official.dates_present if first and d >= first})
-    window = all_dates[: days if days is not None else cfg.pass_rate_window_days]
     results, per_day = [], {}
     for day in window:
         day_results = reconcile_day(store, official, day, cfg, symbols=universe, write=False)
@@ -106,7 +95,7 @@ def build_report(store_root: Path, official_root: Path, config: Path | None, day
         "config_hash": cfg.config_hash,
         "tolerances": cfg.tolerances(),
         "window_trading_days": window,
-        "days_available": len(all_dates),
+        "days_available": days_available,
         "stored_days": len(all_days),
         "symbol_universe": universe,
         "summary": pass_rate_summary(results, cfg),

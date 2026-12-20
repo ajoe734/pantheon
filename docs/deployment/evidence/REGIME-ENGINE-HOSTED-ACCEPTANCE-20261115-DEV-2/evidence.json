@@ -1,0 +1,84 @@
+{
+  "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-2",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "base_commit": "6343fc722115696181bd3a4e9a754678e314a0a1",
+  "scope": "Offline receipt verification only. Human/Ops retains external acceptance and release verification on the original task.",
+  "artifacts_sha256": {
+    "acceptance/regime_hosted.py": "7e30000087cfc32339b392f282101005916045bad07b12e7d694694a7d47d987",
+    "acceptance/test_regime_hosted.py": "84faf3c98ddc5e165633531c3dfa564c0e8062cb9920342e45e18d111acc34a6"
+  },
+  "hand_back": {
+    "command": "python -m acceptance.regime_hosted DIR --tenant TENANT --session YYYY-MM-DD",
+    "receipt_contract": "Run from the provisioned checkout. See --help for the seven files. Use one authorized capture from the accepted pair. Preserve the join keys, original request identities, complete registrar roster, cron totals and every session snapshot. Record the manifest, acceptance verdict, release identities, provenance and capture hashes on the original task. An offline check cannot authenticate captures or detect coordinated omission from every independent source.",
+    "market": "One approved current TW market state. Match its set, revision and computed market_state_id to two distinct successful response receipts. A cached first result is possible. The second must be a readback without new strategy rows or invalidation.",
+    "strategy": "The shared market measurement has no tenant. Use tenant-owned Registry store rows because the public states projection omits owner_tenant. Validate record against services/registry-core/decision-domain/regime_state.schema.json. Controller reads active strategy records and emits regime-state:// plus the first available pool strategy regime_id.",
+    "packets": "Validate services/control-plane/ooda/ooda_loop_packet.schema.json on the core, handling only tenant_id, producer, persona_cycle and pool_autonomy as controller extensions. Match every packet to a terminal run by Taipei date and controller identity. At least one successful daily trading Persona run must reference an active record. Include unavailable observations in the denominator.",
+    "review": "Antigravity2 independent review and required CI belong to the exact PR head. No approval or CI result is asserted by this pre-review manifest."
+  },
+  "verification": {
+    "command": "python -m pytest -q acceptance/test_regime_hosted.py acceptance/test_persona_day.py -x",
+    "exit_code": 0,
+    "passed": 154,
+    "ci_repair": {
+      "previous_failure": "https://github.com/ajoe734/pantheon/actions/runs/49881046258/job/153716792340",
+      "cause": "Importing RegimeConfig during test collection required NumPy in the service sweep.",
+      "offline_check": "All 86 regime tests passed with numpy, pandas and services.research.regime blocked in sys.modules. The CLI regression repeats this isolation in a fresh process.",
+      "contract_check": "Compared the pinned limits for five gates, volatility cadence and approver with Research RegimeConfig and registration.APPROVER. Registry versions matched registration._semver for SHA-256 of decimal strings 0 through 999. Recheck these values when Research changes the paper contract."
+    },
+    "offline_positive_fixture": {
+      "models": 1,
+      "market_states": 1,
+      "strategies": 1,
+      "evaluations": 2,
+      "session_runs": 2,
+      "packets": 2,
+      "checked_packets": 2,
+      "enrolled_references": 2
+    },
+    "negative_cases": [
+      "Missing, empty, duplicated, malformed or truncated originals",
+      "Invalid governance gates, folds, artifact identity, history or paper approval",
+      "Market conflicts and recomputed second result",
+      "Dangling, cross-tenant, wrong-day, inactive and market-only references",
+      "Missing second packet, forged origin, unenrolled Persona and altered record copies",
+      "Registry and OODA schema violations"
+    ]
+  },
+  "historical_receipts": [
+    {
+      "source": "regime-medium-governed-20261130.SyXZTNzK/volatility-walk-forward.json",
+      "sha256": "fe1ecdf7980e704863d57ad2a1c580bb8c7dfbd2e2f7cb020d3e268eb2d15d9a",
+      "observed_sessions": 3644,
+      "medium": {"rows": 728, "cadence_sessions": 5, "history_sessions": 3640, "refits": 10, "passed_gates": 5, "total_gates": 5},
+      "short": {"rows": 3643, "failed_gate": "switches_per_year", "value": 26.514261744966444, "threshold": 6},
+      "limitation": "In-memory historical validation only. No Registry version or paper approval evidenced."
+    },
+    {
+      "source": "regime-root47-owner-read-20261203/registry-readback.json",
+      "sha256": "da790c6d87b8e4e9c5dbfd5c0aaa06541fa88cbba96bded7463268ddb88dee3b",
+      "observed_at": "2026-12-03T00:51:18.997062+00:00",
+      "historical_pair": {"bff": "e96aaf77abb8d915eacf36c4b74adc03f245fd00", "fe": "4a26edd76fa64e9bee8958394fcb6bc90bc6a7b9"},
+      "method": "GET",
+      "latest_approved": {"queries": 6, "http_404": 6},
+      "market_state": {"sessions": ["2026-12-01", "2026-12-02"], "http_404": 2},
+      "strategy_states": {"http_200": 2, "rows": null},
+      "limitation": "The historical transport summary records HTTP status only. A 200 does not establish the number of strategy records."
+    }
+  ],
+  "hosted": {
+    "verdict": "unproven",
+    "command": "python -m acceptance.regime_hosted $HOME/pantheon-acceptance-evidence/regime-root47-owner-read-20261203 --tenant tenant-dev --session 2026-12-02",
+    "exit_code": 1,
+    "missing": ["models.json", "market.json", "evaluations.json", "strategies.json", "roster.json", "runs.json", "packets.json"],
+    "session_runs": null,
+    "packets": null,
+    "enrolled_references": null,
+    "reason": "Historical GET summary lacks native originals. Current hosted state, governance, idempotence and complete packet coverage remain unverified."
+  },
+  "runtime": {"new_jobs": 0, "new_writers": 0, "hosted_calls": 0, "growth_bytes_per_day": 0, "cleanup": "No persistent output. JSON verdict on stdout only."},
+  "residual_findings": [
+    "Research cadence issue for REGIME-MEDIUM-CADENCE-UNIT-FIX-20261126. services/research/regime/models.py stores len(y) as train_sessions. services/research/regime/registration.py compares this row count directly to min_training_sessions. The 728 five-session rows cover 3640 sessions for validation yet 728 is below 2450 at registration. Route to Research for review. This probe never infers approval from the validation report."
+  ]
+}

@@ -1369,3 +1369,86 @@ def test_managed_reader_bounds_pool_lifetime_on_success_and_partial_failure(tmp_
             r_release.set()
             wait_no_daily_bars_threads()
         monkeypatch.undo()
+
+
+# RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV: the version of the store directory actually read.
+def _versioned_store(root: Path, version: str | None, *, raw: str | None = None) -> Path:
+    build_store(root)
+    if raw is not None:
+        (root / gmd.STORE_VERSION_MARKER).write_text(raw, encoding="utf-8")
+    elif version is not None:
+        (root / gmd.STORE_VERSION_MARKER).write_text(json.dumps({"store_version_id": version}), encoding="utf-8")
+    return root
+
+
+def _read_both(root: Path | None, env: dict | None = None):
+    boundary = gmd.build_market_boundary(root, policy=SMALL, now=NOW, env=env)
+    full = gmd.dataset_for(boundary, root=root, env=env)
+    limited = gmd.dataset_for(boundary, ["2330.TW"], root=root, env=env)
+    return boundary, full, limited
+
+
+def test_store_version_id_is_read_from_the_root_actually_read_explicit_and_env(tmp_path, monkeypatch):
+    a = _versioned_store(tmp_path / "a", "v-aaa")
+    b = _versioned_store(tmp_path / "b", "v-bbb")
+    plain = _versioned_store(tmp_path / "plain", None)
+    results = {}
+    for name, root in (("a", a), ("b", b), ("plain", plain)):
+        boundary, full, limited = _read_both(root)
+        env_boundary, env_full, env_limited = _read_both(None, {gmd.STORE_ROOT_ENV: str(root)})
+        assert full["store_version_id"] == limited["store_version_id"] == env_full["store_version_id"] \
+            == env_limited["store_version_id"]
+        results[name] = (boundary.snapshot_id, full, limited)
+    assert results["a"][1]["store_version_id"] == "v-aaa" and results["b"][1]["store_version_id"] == "v-bbb"
+    assert results["plain"][1]["store_version_id"] == "working:" + __import__("socket").gethostname()
+    # same data, different version marker: same gmd id, same values, only the version differs
+    for key in ("b", "plain"):
+        assert results[key][0] == results["a"][0]
+        for idx in (1, 2):
+            assert results[key][idx]["records"] == results["a"][idx]["records"]
+            assert results[key][idx]["dataset_id"] == results["a"][idx]["dataset_id"]
+            assert {k: v for k, v in results[key][idx].items() if k != "store_version_id"} == \
+                {k: v for k, v in results["a"][idx].items() if k != "store_version_id"}
+
+
+@pytest.mark.parametrize("raw", ["{not json", "[]", "{}", '{"store_version_id": ""}', '{"store_version_id": 7}',
+                                 '{"store_version_id": " v "}', "\xff\xfe"])
+def test_damaged_store_version_marker_is_refused_not_replaced_by_a_working_id(tmp_path, raw):
+    root = _versioned_store(tmp_path, None, raw=raw)
+    with pytest.raises(gmd.GovernedMarketDatasetError, match="store_version_marker_invalid"):
+        gmd.read_store_version_id(root)
+    with pytest.raises(gmd.GovernedMarketDatasetError, match="store_version_marker_invalid"):
+        _read_both(root)
+
+
+def test_unreadable_store_version_marker_is_refused(tmp_path):
+    root = _versioned_store(tmp_path, None)
+    (root / gmd.STORE_VERSION_MARKER).mkdir()  # exists but cannot be read as a file
+    with pytest.raises(gmd.GovernedMarketDatasetError, match="store_version_marker_invalid"):
+        gmd.read_store_version_id(root)
+
+
+@pytest.mark.parametrize("constant", [None, "NaN", "Infinity", "-Infinity"], ids=["dangling-link", "nan", "inf", "neg-inf"])
+@pytest.mark.parametrize("sessions", [None, [END]], ids=["full", "symbol-session"])
+def test_invalid_store_version_marker_stops_both_read_paths(tmp_path, constant, sessions):
+    root = _versioned_store(tmp_path, None)
+    marker = root / gmd.STORE_VERSION_MARKER
+    if constant is None:
+        marker.symlink_to(root / "missing-marker.json")
+    else:
+        marker.write_text(f'{{"store_version_id":"v-a","meta":{constant}}}', encoding="utf-8")
+    with pytest.raises(gmd.GovernedMarketDatasetError, match="store_version_marker_invalid"):
+        gmd.resolve_governed_dataset(symbols=["2330.TW"] if sessions else None, sessions=sessions,
+                                     root=root, now=NOW, policy=SMALL)
+
+
+def test_symbol_session_dataset_carries_the_store_version_id(tmp_path):
+    root = _versioned_store(tmp_path, "v-sessions")
+    resolved = gmd.resolve_governed_dataset(symbols=["2330.TW"], sessions=[END], root=root, now=NOW, policy=SMALL)
+    assert resolved["store_version_id"] == "v-sessions"
+    assert [(r["instrument"], r["date"]) for r in resolved["records"]] == [("2330.TW", END)]
+    boundary = gmd.build_market_boundary(root, policy=SMALL, now=NOW)
+    pinned = gmd.resolve_governed_dataset(symbols=["2330.TW"], snapshot_id=boundary.snapshot_id, sessions=[END],
+                                          env={gmd.STORE_ROOT_ENV: str(root)}, now=NOW, policy=SMALL)
+    assert pinned["records"] == resolved["records"]
+    assert pinned["store_version_id"] == "v-sessions" and pinned["dataset_id"] == boundary.snapshot_id

@@ -1,0 +1,65 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-4",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "base_commit": "0ffd14f5601498a3a66a0c9d1856bd7998cc457a",
+  "tested_source_commit": "b8aa696d59b67b17d866f28e285f814e51aea115",
+  "hosted_evidence": false,
+  "integration": {
+    "entry": "scripts/report_intraday_reconciliation.py build_report -> OfficialDaily.for_report -> reconcile_day(write=False)",
+    "base": "Dev includes #9015 per-row recovery validation. The #9014 evidence at line 112 records the prior full report read. Open #9009 changes acceptance files and evidence only.",
+    "caller_check": "Searched Python sources for report_intraday_reconciliation, OfficialDaily.from_snapshot and OfficialDaily.for_report. The report uses for_report exclusively. intraday_backfill.run_post_close_session still passes session_date and symbols. The full snapshot API remains available to its existing callers.",
+    "handoff": "After Antigravity2 reviews the frozen candidate and required CI passes, return the approved head and dev merge to the original K3 integrator for the read-only report. The parent retains its candidate and external acceptance. No #9009 probe edits, hosted data access, real refetch or hosted pass-rate assertion."
+  },
+  "before_after": {
+    "fixture": "Temporary synthetic store spanning 510 calendar dates from 2024-01-01 through 2025-05-24. Omit 2024-01-03 from official data. Only 9999 on 2024-01-02. Other dates have 1101, 2317, 2330.TWSE and 9999. Supply minute symbol 2330 on January 2 and 3 for the nonempty case.",
+    "method": "Run build_report and main with a three-day window. Trace real DailyBarsReader.list_symbols and read_range. Save sorted JSON from the base, then compare every key on the candidate. Run the script as a separate process on the candidate as well.",
+    "base_daily_bars_each_call": {
+      "list_symbols": 1,
+      "range": ["2024-01-01", "2025-05-24"],
+      "symbols": ["1101", "2317", "2330.TWSE", "9999"],
+      "rows": 2033
+    },
+    "candidate_daily_bars": {
+      "list_symbols": 0,
+      "empty_no_symbols": {"available": 0, "rows": 0, "range_calls": 0},
+      "empty_explicit_2330": {"available": 509, "window": ["2024-01-01", "2024-01-02", "2024-01-04"], "rows": 2, "minute_missing": 2, "not_applicable": 1},
+      "minutes": {"available": 509, "window": ["2024-01-02", "2024-01-03", "2024-01-04"], "rows": 1, "no_official_row": 1, "pending_official": 1, "minute_missing": 1}
+    },
+    "result": "All 12 base comparisons matched (two readers, three cases, two entry points). All six separate CLI processes matched the base reports. Exit 0."
+  },
+  "fixed_window_measurements": {
+    "method": "test_cli_fixed_window_reads runs the production main with --symbols 2330 6488 2330 and the default ten days. tracemalloc covers CLI execution after fixture creation, including JSON output. Values measure Python allocations only and exclude native Arrow buffers and total process RSS.",
+    "input_dates": [10, 510],
+    "window_inclusive": ["2024-01-01", "2024-01-10"],
+    "source_symbols": ["2330.TWSE", "6488.TWO", "1101", "2317", "9999"],
+    "daily_bars": {
+      "list_symbols_calls": [0, 0],
+      "partition_reads": [10, 10],
+      "requested_each_day": ["2330", "2330.TPEX", "2330.TW", "2330.TWO", "2330.TWSE", "6488", "6488.TPEX", "6488.TW", "6488.TWO", "6488.TWSE"],
+      "returned_each_day": ["2330.TWSE", "6488.TWO"],
+      "rows_read": [20, 20],
+      "peak_python_bytes": [149432, 225839]
+    },
+    "run_files": {
+      "order": "Descending trade date in one write partition with a provisional 2330 line before each day's quotes. Read the file once for date discovery and snapshot-wide counts.",
+      "lines_read": [60, 3060],
+      "valid_rows_counted": [50, 2550],
+      "peak_python_bytes": [85800, 157009]
+    },
+    "both_readers": "Retained exactly 20 target rows and 10 volume components in both sizes. File names, bytes and mtimes and the directory tree stayed unchanged. Twenty minute_missing outcomes and zero decided symbol-days are offline fixture results."
+  },
+  "verification": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d, PyArrow 26.0.1.",
+    "focused": {"command": "python -m pytest -q -s services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py --tb=short", "passed": 6, "exit": 0},
+    "regression": {"command": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py services/source_ingestion/tests/test_daily_bars_reader.py --tb=short", "passed": 177, "exit": 0, "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."},
+    "parity": "Full-snapshot oracle for both readers covers absent days and symbols, conflict, quarantine, readmission, zero denominator, duplicate venue forms, volume failure, per-day counts, review below 90%, diagnostics and source precedence. Separate tests cover future availability, provisional skips before date discovery and a changed second manifest across two 500-form batches."
+  },
+  "runtime_budget": {
+    "cadence": "Existing on-demand CLI only. Zero new scheduled invocations or emitters.",
+    "storage": "Zero additional persistent files, records or bytes per day at any universe size. Existing optional --output is unchanged. No storage cap or cleanup added. Synthetic stores and environment use temporary directories cleaned by the test and worker lifecycle.",
+    "memory": "Calendar metadata scales with distinct dates. For positive N, keep target rows for at most the earliest N candidate dates, including all conflicting references. Run files still scan all lines. Skips can precede date discovery, so preserve the strongest possible cause per target and candidate date. Unattributable component markers remain necessary for fail-closed volume evidence. Negative N retains legacy all-but-last slicing."
+  },
+  "residual_findings": []
+}

@@ -1,8 +1,8 @@
 # Real-query retrieval evaluation
 
 `run_retrieval_eval.py` scores queries that the live Search path recorded in
-`retrieval_query_log`, using labels from `retrieval_query_labels` and owner
-receipts. It writes to no store and generates no query set. The five-mode
+`retrieval_query_log`, using labels verified against owner receipts.
+It writes to no store and generates no query set. The five-mode
 comparison comes from `replay_rankings.py`, which re-ranks the same labelled
 batch read-only using the signed `replay_context` receipts persisted in
 `retrieval_query_log` (or an explicit `--replay-contexts` JSON file); without
@@ -21,12 +21,82 @@ python -m services.search.evaluation.run_retrieval_eval \
 
 ## Labels and scope
 
-A label is a returned source that the deciding owner cited, that a delivered
-usefulness outcome marked helpful, or that already exists in
-`retrieval_query_labels`. A source that was never returned cannot be labelled.
-Persona-private rows are read only under an explicit `--persona` scope with RLS.
+Inventory and evaluation count a source only when the deciding owner cited it
+or a verified Memory usefulness receipt marked it `helped`. The tenant, authorized
+persona, caller, unique event and exact request must match. The source must
+also appear in that request’s results. Retries for the same event are excluded,
+including duplicates visible beyond the read limit. A public log row without
+the subject persona cannot establish ownership. The request ID must match
+the one derived from the caller and event, and any search request ID recorded
+in the case file must agree.
+
+Persona outcome receipts and Memory usefulness marks must each carry a
+nonempty `decision_id` that exactly matches their map key. The evaluator
+also checks that Persona could have generated that ID from the query's
+tenant, persona, deciding packet and a decision index.
+For a Memory usefulness mark, only the first entry in `evidence_refs`
+identifies the deciding packet. Later snapshots cannot fill a missing
+or blank first entry.
+
+The log pairs hit IDs with source event IDs by position. A missing value
+cannot shift a citation to a neighboring hit. If the two arrays differ in
+length, only direct source event matches count. A reference that resolves
+to multiple sources disqualifies the request.
+
+The evaluator leaves manual annotations in `retrieval_query_labels` untouched
+and never reads them. A signed replay context establishes access for replay.
+It cannot establish relevance. Persona-private rows require an explicit
+`--persona` scope under RLS.
+
+## Read-only cohort inventory
+
+For `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113`, run this in the authorized
+environment before scheduling a five-mode comparison. Use the same tenant,
+persona scopes, owner sources and read limits as the intended evaluation.
+
+```bash
+python -m services.search.evaluation.run_retrieval_eval --inventory-only \
+  --tenant <tenant> --persona <authorized-persona> [--persona ...]
+```
+
+The inventory uses the normal RLS read, label recovery, eligibility filters,
+query grouping and minimum/diversity gate. It stops before replay and scoring.
+It ignores `--replay-contexts` and `--evidence-store` and requires no signing
+key. Standard output and an optional `--report` file contain the same aggregate
+JSON. Omit `--report` for stdout only.
+
+| Status | Exit | How to interpret the counts |
+| --- | --- | --- |
+| `inventory` | 0 | The read finished. Zero is a valid result. Check `reasons` even on exit 0. |
+| `inventory_partial` | 2 | Only observed counts are shown. The query or owner read was truncated, or an owner source was unavailable. |
+| `unavailable` | 2 | The inventory or report write failed. There are no counts to interpret. |
+
+`queries_scanned` counts requests. `qualified_queries` counts distinct eligible
+labelled identities, the same denominator as `comparison.batch_queries`.
+`required_queries` is currently 150. The reasons include `batch_below_threshold`,
+`templated_queries` or `label_mismatch` when applicable.
+
+`recorded_context_queries` counts identities where **every** request in the
+group has a nonempty persisted context object. `missing_context_queries` counts
+the rest, including mixed groups. Presence alone says nothing about signature
+validity, compatible scopes or replayability. The inventory makes no acceptance
+or model selection decision. Run the formal command without `--inventory-only`
+for signature checks, replay and scoring. Its `keyword_terms` refusals still apply.
 
 ## Report
+
+Every formal report carries `task_id=RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113`
+and `accepted=false`, including refusals and the `report_write_failed` message
+on stdout. Exit 0 still requires independent review. The aggregate
+`--inventory-only` output omits both fields.
+
+**Exposure bias.** Each complete or incomplete comparison includes
+`comparison.label_bias`. Only sources the original request returned can earn
+a label through an owner citation or a verified `helped` mark. A source that
+only appears during replay has unknown relevance and earns no credit, even
+if it would have helped. Recall@10 and nDCG@10 can therefore favor modes
+that reproduce the served ranking. Replaying the same queries across all
+five modes does not remove this bias.
 
 | Field | Meaning |
 | --- | --- |
@@ -194,6 +264,11 @@ and the keep or switch decision remain with
 Offline tests are wiring checks, not retrieval-quality or hosted evidence.
 
 ### Tests
+
+`services/search/tests/test_retrieval_eval_report_identity.py` checks the
+formal CLI's task ID, acceptance flag and bias disclosure using isolated
+owner citations. It covers complete and incomplete comparisons, missing DSN,
+failed report writes and the separate inventory format.
 
 `services/search/tests/test_retrieval_replay_context.py` checks the domain
 objects, signed JSON, `query_log_id` requirement, the existing `prepare` entry

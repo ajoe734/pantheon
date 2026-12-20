@@ -1,0 +1,71 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-7",
+  "parent_task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "base": "ed4d79d6727d23950af1d496318c7a25ab4bfd51",
+  "candidate_code_sha": "146bbf34d790297120beb32b249cd9bcaed23aa4",
+  "research_tree": "c251818c78294842ad777f6f9e61b04f931e5454",
+  "test_blob": "29228aedf552d4b0b307c5266e1c51e12024eddc",
+  "test": "services/research/tests/test_research_store_pinned_reads.py",
+  "integration": {
+    "baseline": "Fetched dev and verified ancestry of #9035 (research identity), #9036 (publication), #9042 (materialization), #9045 and #9046. The diff of ed4d79d672 against its first parent adds verification record writing and validation, tests, design notes, storage registration and evidence.",
+    "entry": "Run test_pinned_reads_and_search_receipts_survive_a_same_day_correction in the parent Research suite. LocalDirBackend and publish supply explicit version IDs to materialize. The resulting pinned root feeds DailyBarsReader and the all_governed_tw branch of build_gate_dataset_resolver while the cache pin is held.",
+    "inputs": "test_governed_market_dataset.build_store supplies 530 weekdays, 2024-11-13 through 2026-11-24, for 2330.TW and 6488.TWO. Only the test fixture row builder is decorated to attach synthetic TWSE and TPEx captures. Local suspension coverage and empty corporate actions let the real source checks run. The existing template_search_memory fixture isolates the RSS guard. No resolver, version marker, attestation verdict or attempt is stubbed.",
+    "oracle": "At 2026-11-25T06:00:00Z the settled window includes all 530 dates. Check every published daily_bars digest against the fixture inputs. Independently encode sorted date/digest pairs under days and the fixed MarketPolicy (480 bars, 730 calendar days) under policy as compact sorted JSON. Prefix the first 40 SHA-256 hex digits with gmd-2026-11-24-. Check both IDs, source references, the actual policy and all 1060 date, symbol and close triples on each read.",
+    "receipts": "TemplateDemandSearch runs the registered qlib_alpha158:KMID through SharedReplicationGate. Read the saved attempts back via ResearchDemandStore.list for four personas. The working directory produces a fresh working:<hostname> receipt. The first materialization reuses that result with its own published ID. Correcting both final closes from 629 to 700 produces a fresh second-version receipt. Reopening the first version reuses the original result with the first published ID and returns the original records.",
+    "immutability": "Compare path-to-SHA-256 inventories for each cache tree before and after reading, and for the original across rematerialization. Check every file and directory for absence of write permission bits."
+  },
+  "validation": {
+    "environment": "Python 3.12.3. A temporary CI venv was populated from the local uv cache with uv pip install --offline in branch-ci.yml order (root + quantlib + mlflow, then vectorbt, then statsmodels==0.15.0 ruptures==1.1.10 pytest-xdist==3.6.1). python -m pip check exited 0. All test runs used bwrap --bind / / --dev /dev --unshare-net --die-with-parent, with temporary test storage mounted as tmpfs under the worker TMPDIR.",
+    "focused": {
+      "command": "python -m pytest -q -p no:cacheprovider services/research/tests/test_research_store_pinned_reads.py --tb=short",
+      "passed": 1,
+      "skipped": 0,
+      "failed": 0,
+      "warnings": 29,
+      "seconds": 30.3,
+      "exit": 0
+    },
+    "research": {
+      "command": "python -m pytest -q -n 4 --dist=loadfile services/research",
+      "environment": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTEST_ADDOPTS='-rs --junitxml=<temporary report> -o cache_dir=<temporary cache>'",
+      "cases": 1890,
+      "passed": 1773,
+      "skipped": 117,
+      "failed": 0,
+      "errors": 0,
+      "subtests_passed": 10,
+      "warnings": 6262,
+      "seconds": 626.87,
+      "exit": 0,
+      "skip_reasons": {
+        "isolated RESEARCH_MEETING_TEST_DSN unavailable": 116,
+        "optional stable_baselines3 unavailable": 1
+      },
+      "junit": "1890 testcase elements. The new case ran in 27.003s with no skip, error or failure. The testsuite count of 1900 includes 10 subtests."
+    },
+    "additional_offline_check": {
+      "procedure": "Rebuild the same market and publish at NOW and NOW + 1 second. Independently SHA-256 hash the compact sorted fixture OHLCV, status, traded value and availability JSON, then each day's ordered [market, symbol, date, content_hash] tuples. All 530 per-day hashes in each version matched. Hash the days with an explicit policy dictionary and compare with the materialized whole-market resolver. Inventory every local backend file before and after the reads. All 1597 first-version files retained their SHA-256 after the second publication (1601 total files). Version IDs below are observed values, as publisher metadata can vary by host.",
+      "exit": 0,
+      "versions": [
+        {
+          "version": "dv-20261125T060000Z-tw-market-814d7056c668",
+          "final_close": 629.0,
+          "final_digest": "9bdb7c9ebf9ce32217a5ba3d0c29fecb3bb6e1906ab9b506fe3bcf61e934f8dc",
+          "snapshot": "gmd-2026-11-24-ea310f0d40666456dba509ec072082134cf90c75"
+        },
+        {
+          "version": "dv-20261125T060001Z-tw-market-6433b384b179",
+          "final_close": 700.0,
+          "final_digest": "da7e058fa944895630a1281cb6bfd8c224e63f155d0e71b68ef3049a1af499ab",
+          "snapshot": "gmd-2026-11-24-90432183cc88f01150a90e8127737067b6698291"
+        }
+      ]
+    }
+  },
+  "runtime_budget": "Test invocation only. Each observed version has 4 datasets, 1592 published files totalling 4072370 bytes, and 1594 materialized files including cache metadata. The test caps cache payloads at 64 MiB, evicts to zero after releasing pins and removes its TemporaryDirectory on exit. No new hosted jobs, writers, stored objects or bytes per day.",
+  "parent_follow_up": "Keep the cold and warm measurements in docs/deployment/evidence/RESEARCH-STORE-PINNED-READ-CACHE-20261217-DEV-4/evidence.json. The parent retains keyed digests, final integration, storage budget and external acceptance. No parent changes, deployment, hosted access or cloud reads.",
+  "residual_findings": [],
+  "review_binding": "The candidate SHA identifies the tested source commit. The next commit adds only this manifest. The governed handoff binds the final PR head and evidence blob for independent review. CI and review outcomes are tracked there."
+}

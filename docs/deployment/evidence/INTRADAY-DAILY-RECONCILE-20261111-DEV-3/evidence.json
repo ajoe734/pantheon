@@ -1,0 +1,51 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-3",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "base_commit": "ccdd30e041059e2589be53323ba93ef37b0bf98d",
+  "reproduction_commit": "31723506cb4553d663e6d32d279e980c6e9e948d",
+  "implementation_commit": "a0095dc93aecb9e2506aa7ce41b50773438ed09d",
+  "hosted_evidence": false,
+  "integration": {
+    "entry": "services/source_ingestion/intraday_reconcile.py readmit_after_refetch",
+    "caller_check": "At the base revision only test_intraday_reconcile.py directly invokes readmit_after_refetch. intraday_backfill._store_result normalizes KBar rows and calls put_symbol_day. run_post_close_session calls reconcile_day. Neither automatically resolves quarantine. Snapshot projection and the research loader consume read_reconciled_rows.",
+    "timestamp_contract": "FinMindTaiwanKBarAdapter.normalize_kbar_payload and IntradayStore serialize aware instants. Recovery requires an explicit zone, rejects precision loss and verifies quarantined_at < each fetched_at <= clock(). The maximum verified fetch still feeds the record and availability. Ordinary _parse_ts, _fetched_at, manifest fallback and the loader are unchanged.",
+    "parent_handoff": "Return the reviewed head, dev merge SHA and test results to INTRADAY-DAILY-RECONCILE-20261111 at the K3 recovery step before read_reconciled_rows. The parent retains its candidate, #9009 probe, authorization and hosted acceptance. No official data, SD §5 thresholds or hosted state changed."
+  },
+  "offline_reproduction": {
+    "setup": "Fresh temporary IntradayStore per case, symbol 2330 on 2026-11-10. Use test_intraday_reconcile._bars(close=120.0) against _official(close 104.0) to quarantine at 09:00Z. At 10:00Z call readmit_after_refetch with 271 corrected bars, then count replication_eligible rows from read_reconciled_rows.",
+    "cases": [
+      {
+        "input": "270 rows at 08:00Z and final row at 09:30Z",
+        "before": {"outcome": "pass", "eligible": 271},
+        "after": {"outcome": "fail", "eligible": 0}
+      },
+      {
+        "input": "09:30Z except row index 135 missing fetched_at",
+        "before": {"outcome": "pass", "eligible": 271},
+        "after": {"outcome": "fail", "eligible": 0}
+      },
+      {
+        "input": "all rows at 09:30Z",
+        "before": {"outcome": "pass", "eligible": 271},
+        "after": {"outcome": "pass", "eligible": 271, "bar_availability_ts": "2026-11-10T10:00:00Z"}
+      }
+    ],
+    "rejection_checks": "With a fresh raw envelope, require fail/refetch_not_after_quarantine, quarantined status, empty store and reconciled reads, unchanged file set, bytes and mtimes. Includes reversed order, stale, equal, missing, malformed, naive, overflow, future, empty and unverifiable quarantine cases.",
+    "positive_checks": "Reversed input, mixed valid fetch times, microseconds and a +08:00 timestamp equal to the decision time. Verify persisted maximum, individual stamps, row order and true availability."
+  },
+  "verification": {
+    "python": "3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir using a temporary directory",
+    "focused": "python -m pytest -q services/source_ingestion/tests/test_intraday_readmission_timestamps.py",
+    "baseline": "At reproduction_commit with unchanged product code, 14 failed and 3 passed (exit 1).",
+    "candidate": "At implementation_commit, 22 passed (exit 0), including five more boundary cases.",
+    "regression": "python -m pytest -q services/source_ingestion/tests/test_intraday_*.py --tb=short",
+    "result": "156 passed (exit 0) including reconciliation, backfill, store, snapshot projection and recovery. One StarletteDeprecationWarning from fastapi.testclient."
+  },
+  "runtime_budget": {
+    "cadence": "Existing explicit readmission calls only. No scheduled job or emitter added.",
+    "scale": "One timestamp check per row up to the first failure, 271 rows in a standard session. Zero additional persistent files, records or bytes per day at any universe size.",
+    "writes_and_cleanup": "Rejected timestamps cause zero writes. Valid batches use the existing raw, readmission and quarantine paths. No new storage cap or cleanup is needed. Existing disk guard, 730-day store retention and 90-day resolved quarantine expiry unchanged."
+  }
+}

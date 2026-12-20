@@ -1,0 +1,107 @@
+{
+  "task": "DEV-FIX-962C0F17FC3CCBB2",
+  "development_for": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "shared_problem": "regime-volatility-training-session-units",
+  "root_cause_class": "RC2",
+  "continues": "REGIME-MEDIUM-CADENCE-UNIT-FIX-20261126",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "scope": "Offline source fix, regression tests, and evidence manifest only. No hosted registration, approval, or deployment claimed.",
+  "reference": {
+    "dev_base": "0ffd14f5601498a3a66a0c9d1856bd7998cc457a",
+    "source_commit": "c3f2209a1e1c7f2120157e51bea2540add6d35ce",
+    "prior_pr": 7889
+  },
+  "reproduction_before_fix": {
+    "path": "build_volatility_inputs(horizon='medium') -> fit_and_validate -> register_regime_model",
+    "input": "synthetic_observations(3641, seed=0, with_breadth=False, with_chip=False, with_macro=False), decision_time='2035-01-01T00:00:00Z', default RegimeConfig()",
+    "observed": {
+      "cadence_sessions": 5,
+      "frame_rows": 728,
+      "report_status": "validated",
+      "report_passed": true,
+      "report_reason": "validation_passed",
+      "history_gate": {
+        "value": 3640.0,
+        "threshold": 2450.0,
+        "passed": true
+      },
+      "model_train_sessions": 728,
+      "model_dict_train_sessions": 728,
+      "register_artifact_state": "candidate",
+      "register_reason": "insufficient_training_history:728<2450"
+    }
+  },
+  "change": {
+    "services/research/regime/models.py": "Added keyword-only cadence_sessions: int = 1 to fit_volatility and computed train_sessions = int(rows_to_sessions(len(y), cadence_sessions)) instead of len(y); fails closed via _cadence when cadence_sessions < 1 while keeping the 100-row statistical floor in frame rows.",
+    "services/research/regime/validation.py": "Updated make_fit_fn for axis == 'volatility' to forward cadence_sessions=cadence_sessions into fit_volatility.",
+    "services/registry/regime/tests/test_evaluator.py": "Updated _built() to pass cadence_sessions=inputs.cadence_sessions to fit_volatility and added test_volatility_train_sessions_respects_cadence_without_double_converting_inference.",
+    "services/research/regime/tests/test_models.py": "Added test_fit_volatility_records_market_sessions_from_cadence_and_round_trips covering 728->3640, serialization/fingerprint round-trip, daily preservation, sparse calendar dates without date-span inference, and invalid cadence rejection.",
+    "services/research/regime/tests/test_validation.py": "Added test_fit_and_validate_passes_cadence_to_fit_volatility_and_folds covering fold slices (490 rows -> 2450), full 728-row fit (3640), and daily 3640-row fit.",
+    "services/research/regime/tests/test_registration.py": "Added offline registration tests covering 728 rows -> 3640 sessions with consistent metadata/serialization, separate validation/scope checks, 489-row (2445 < 2450) vs 490-row (2450 >= 2450) boundaries, and daily session preservation."
+  },
+  "preserved": [
+    "Daily volatility semantics (cadence_sessions=1 default keeps train_sessions == len(y))",
+    "Raw VolatilityModel payload structure, filtered/online inference rows, and fingerprints for daily models",
+    "Registration thresholds and governance checks (min_training_sessions=2450, report.passed, market_scope=='paper')",
+    "No date-span inference of missing observations or sessions",
+    "Registry evaluator inference conversion (rows_to_sessions applied once to inference durations/run-lengths)"
+  ],
+  "validation": {
+    "environment": "Worktree .venv-pantheon, Python 3.12.3, pytest 9.2.0, numpy 2.4.6, pandas 3.0.6, scipy 1.18.1, statsmodels 0.15.0, ruptures v1.1.10, OPENBLAS_NUM_THREADS=1, OMP_NUM_THREADS=1",
+    "commands": [
+      {
+        "command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv-pantheon/bin/python3 -m pytest -q services/research/regime/tests",
+        "exit": 0,
+        "passed": 67,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv-pantheon/bin/python3 -m pytest -q services/registry/regime/tests",
+        "exit": 0,
+        "passed": 51,
+        "failed": 0,
+        "skipped": 1,
+        "skip_reason": "test_store.py::test_postgres_backend_creates_both_tables_and_round_trips requires REGIME_TEST_POSTGRES_DSN (unset)"
+      },
+      {
+        "command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_regime_research_route.py services/research/statsmodels/test_adapter.py",
+        "exit": 0,
+        "passed": 33,
+        "failed": 0,
+        "skipped": 0
+      }
+    ],
+    "boundary_checks": {
+      "medium_728_rows": "train_sessions=3640, metadata.training_sessions=3640, metadata.model.train_sessions=3640, approved_for_paper when report.passed=True",
+      "medium_489_rows": "train_sessions=2445 (<2450), blocked with insufficient_training_history:2445<2450 even if report.passed forced True",
+      "medium_490_rows": "train_sessions=2450 (==2450), blocked by real report history_short:490<515; approves only with passing ValidationReport and paper scope",
+      "daily_preservation": "1699 rows -> 1699 sessions (blocked <2450); 2599 rows -> 2599 sessions (blocked on gates_failed); 3640 rows -> 3640 sessions"
+    }
+  },
+  "residual_audit": {
+    "grep_pattern": "fit_volatility|train_sessions|training_sessions|cadence_sessions|rows_to_sessions|sessions_to_rows",
+    "callers_checked": [
+      "services/research/regime/validation.py:make_fit_fn (updated to forward cadence_sessions)",
+      "services/registry/regime/tests/test_evaluator.py:_built (updated to forward inputs.cadence_sessions)",
+      "services/research/statsmodels/adapter/statsmodels_adapter.py:run_markov_switching (daily horizon='short', cadence_sessions=1 default)",
+      "services/research/statsmodels/test_adapter.py (daily horizon='short', cadence_sessions=1 default)",
+      "services/research/regime/tests/test_models.py (daily short tests + new cadence_sessions=5 tests)"
+    ]
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_storage_objects": 0,
+    "additional_bytes_per_day": 0,
+    "note": "Pure in-memory session-count multiplication during model construction."
+  },
+  "residual_findings": [
+    "fit_jump_axis in services/research/regime/models.py still records train_sessions=len(frame) without cadence_sessions; safe while trend and risk_appetite remain daily (cadence_sessions=1), but would need cadence_sessions if a multi-session jump axis is added later.",
+    "AxisInputs.sessions (features.py) and ValidationReport.sessions (validation.py) remain frame row counts per REGIME-MEDIUM-CADENCE-UNIT-FIX-20261126.",
+    "Offline verification only; hosted model training, validation, registration, and approval remain owned by REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115 after merge and accepted dev deployment."
+  ],
+  "parent_handoff": "Report back to REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115 after PR merge and accepted dev deployment so Research/Governance can re-verify medium volatility training_sessions and eligibility on hosted. Parent task, candidates, and hosted state were untouched; no hosted approval was performed."
+}

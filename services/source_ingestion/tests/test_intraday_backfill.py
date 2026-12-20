@@ -604,3 +604,68 @@ def test_credential_refusal_accounting_preserves_request_sent_and_safe_metadata(
     assert outcome["budget"]["used_this_hour"] == 1
     assert secret_token not in json.dumps(outcome)
     assert "tok999" not in json.dumps(outcome)
+
+
+@pytest.mark.parametrize("mode", ["daily_bars", "run_files"])
+def test_post_close_bounds_official_read_to_three_symbols_one_day(tmp_path, monkeypatch, mode):
+    import json
+    from datetime import timezone
+
+    from services.source_ingestion import daily_bars_reader, intraday_backfill
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.intraday_reconcile import OfficialDaily
+
+    if mode == "daily_bars":
+        pytest.importorskip("pyarrow")
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", mode)
+    root = tmp_path / "official"
+    day = "2026-11-10"
+    wanted = ["2330", "6488", "2317"]
+    for d in ("2026-11-09", day, "2026-11-11"):
+        bars = [dict(symbol=s, open=100, high=101, low=99, close=100, volume=271 * 5 * 1000)
+                for s in ("2330.TWSE", "6488.TPEX", "2317", "9999.TW")]
+        if mode == "daily_bars":
+            DailyBarsStore(root).write_day(d, [
+                dict(bar, market="TW", trade_date=d, source_id="s", lineage_ref="run",
+                     content_hash=f"{d}-{bar['symbol']}", adjusted=False) for bar in bars
+            ], ingest_run_id="run")
+        else:
+            # A single write partition can hold several trade dates.
+            path = root / "normalized/tw_price_daily/date=2026-11-12/run.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                for bar in bars:
+                    print(json.dumps(dict(bar, date=d, available_time=d)), file=handle)
+
+    full = OfficialDaily.from_snapshot(root)
+    assert len(full._rows) == 12
+    reads = []
+
+    class RecordingReader(daily_bars_reader.DailyBarsReader):
+        def list_symbols(self, *args, **kwargs):
+            pytest.fail("post-close enumerated the stored universe")
+
+        def _read_one_date(self, trade_date, symbols, columns=None):
+            reads.append((trade_date, symbols))
+            return super()._read_one_date(trade_date, symbols, columns)
+
+    monkeypatch.setattr(daily_bars_reader, "DailyBarsReader", RecordingReader)
+    reconcile = intraday_backfill.reconcile_day
+
+    def check_session(store, official, *args, **kwargs):
+        assert official.dates_present == {day}
+        assert official._rows == {(s, day): full.rows_for(s, day) for s in wanted}
+        return reconcile(store, official, *args, **kwargs)
+
+    monkeypatch.setattr(intraday_backfill, "reconcile_day", check_session)
+    fetcher = FakeFetcher()
+    result = intraday_backfill.run_post_close_session(
+        store=_store(tmp_path / "minutes"), fetcher=fetcher, symbols=["2330.TW", "6488.TWO", "2317.TWSE"],
+        session_date=date.fromisoformat(day), official_daily_root=root,
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=lambda: datetime(2026, 11, 10, 9, tzinfo=timezone.utc),
+    )
+    assert fetcher.calls == [(s, day) for s in wanted]
+    assert result.reconciliation_outcomes == {s: "pass" for s in wanted}
+    forms = sorted(f for s in wanted for f in daily_bars_reader.symbol_forms(s))
+    assert reads == ([(day, forms)] if mode == "daily_bars" else [])

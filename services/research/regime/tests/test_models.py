@@ -195,3 +195,28 @@ def test_volatility_inputs_declare_their_row_cadence():
     medium = F.build_volatility_inputs(obs, decision_time=DECISION_TIME, horizon="medium", config=config)
     assert short.cadence_sessions == 1 and len(short.frame) == 799
     assert medium.cadence_sessions == 5 and len(medium.frame) == 799 // 5
+
+
+def test_fit_volatility_records_market_sessions_from_cadence_and_round_trips():
+    frame_728 = VOL_FRAME.iloc[:728]
+    medium = M.fit_volatility(frame_728, horizon="medium", cadence_sessions=5)
+    assert type(medium.train_sessions) is int and medium.train_sessions == 3640
+    payload = medium.to_dict()
+    assert payload["train_sessions"] == 3640
+    reloaded = M.model_from_dict(payload)
+    assert type(reloaded.train_sessions) is int and reloaded.train_sessions == 3640
+    assert reloaded.fingerprint() == medium.fingerprint()
+
+    daily_default = M.fit_volatility(frame_728, horizon="short")
+    daily_explicit = M.fit_volatility(frame_728, horizon="short", cadence_sessions=1)
+    assert daily_default.train_sessions == 728 and daily_explicit.train_sessions == 728
+
+    # Session count comes from row cadence, never calendar span across sparse dates.
+    sparse_index = pd.date_range("2005-01-03", periods=200, freq="28D")
+    sparse_frame = pd.DataFrame({"return_pct": RET[:200] * 100}, index=sparse_index)
+    sparse_model = M.fit_volatility(sparse_frame, horizon="medium", cadence_sessions=5)
+    assert sparse_model.train_sessions == 1000
+
+    for bad_cadence in (0, -5):
+        with pytest.raises(M.RegimeModelError, match="cadence_sessions_invalid"):
+            M.fit_volatility(frame_728, horizon="medium", cadence_sessions=bad_cadence)

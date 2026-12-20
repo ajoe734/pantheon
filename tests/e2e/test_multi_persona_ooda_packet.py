@@ -7,7 +7,7 @@ End-to-end integration test that exercises the full MPO pipeline:
   4. Sponsor resolver (MPO-001-V2) produces a governance ConflictResolutionLog
      with classified_conflicts non-null and a sponsor-resolved allocation.
   5. A governance review memo is synthesized from the resolved packet.
-  6. The full evidence packet is written to support/evidence/MPO-003-V2/.
+  6. The full packet is written to the test's temporary directory.
 
 Acceptance criteria:
   - ≥2 personas participate in allocation synthesis.
@@ -15,7 +15,7 @@ Acceptance criteria:
   - classified_conflicts is non-null (weight_conflict present).
   - Persona registry health gate (MPO-002-V2) passes.
   - Governance review memo is non-empty.
-  - Evidence packet (full_packet.json) is written to canonical evidence path.
+  - All acceptance gates pass after reading back full_packet.json.
 """
 
 from __future__ import annotations
@@ -48,8 +48,6 @@ from services.persona.registry_health_gate import (  # noqa: E402
 )
 
 
-EVIDENCE_DIR = REPO_ROOT / "support" / "evidence" / "MPO-003-V2"
-FULL_PACKET_PATH = EVIDENCE_DIR / "full_packet.json"
 GENERATED_AT = "2026-05-20T00:00:00Z"
 PACKET_ID = "mpo-003-v2-full-e2e-packet"
 
@@ -226,11 +224,12 @@ def test_multi_persona_ooda_e2e_packet(tmp_path: Path) -> None:
     # ------------------------------------------------------------------
     # Phase 4: Sponsor resolution (MPO-001-V2)
     # ------------------------------------------------------------------
+    packet_path = tmp_path / "full_packet.json"
     resolved = resolve_sponsor(
         synthesis.artifact,
         store=store,
         source_conflict_resolution_log=synthesis.conflict_resolution_log,
-        conflict_evidence_ref="support/evidence/MPO-003-V2/full_packet.json",
+        conflict_evidence_ref=str(packet_path),
     )
 
     gov_log = resolved.conflict_resolution_log
@@ -308,11 +307,10 @@ def test_multi_persona_ooda_e2e_packet(tmp_path: Path) -> None:
         },
     }
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    FULL_PACKET_PATH.write_text(json.dumps(full_packet, indent=2, ensure_ascii=False))
+    packet_path.write_text(json.dumps(full_packet, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Final gate assertions against the written packet
-    written = json.loads(FULL_PACKET_PATH.read_text())
+    written = json.loads(packet_path.read_text(encoding="utf-8"))
     gates = written["acceptance_gates"]
     assert gates["min_2_personas"], "must have ≥2 personas"
     assert gates["sponsor_resolved"], "sponsor must be resolved"

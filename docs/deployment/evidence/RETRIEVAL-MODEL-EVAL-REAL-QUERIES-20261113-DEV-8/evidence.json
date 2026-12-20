@@ -1,0 +1,50 @@
+{
+  "task_id": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113-DEV-8",
+  "development_for": "RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "base_commit": "80c1416b3848f2ed4897375e04b8962ef0230e38",
+  "previous_delivery": {
+    "pr": 9006,
+    "merge_commit": "6946c32ac812be0b7deb8f59574669404eab0c0a",
+    "ancestor_verified": true
+  },
+  "scope": "Offline CLI and isolated tests only. No hosted access, real query data, deployment changes or parent task mutations.",
+  "hosted_evidence": false,
+  "reproduction": {
+    "command": "timeout 60 \"$py\" -m pytest -q services/search/tests/test_retrieval_eval_cohort_inventory.py --tb=short",
+    "before": "On the unmodified base, the first test installed 150 eligible labelled isolated requests and a pytest.fail guard on replay_batch. Calling main with --dsn unused --persona owner reached replay_batch at run_retrieval_eval.py:1992.",
+    "expected_failure_exit": 1,
+    "after": "Adding --inventory-only to the same invocation returned 150 qualified queries without entering replay. The final test also forbids comparison, context preparation, signing key access, ranking backend initialization and scoring."
+  },
+  "contract": {
+    "source": "Existing load_recorded_cohort, recover_owner_labels, _ineligible_reason, query_batch and validate_qualified_cohort.",
+    "count": "One eligible labelled identity per tenant, persona, workspace and exact query text. All requests in that group must have a nonempty persisted context object to count as recorded. No context verification, synthesis or external override.",
+    "output": "Only read status, counts and fixed reason codes. Valid zero differs from partial reads and unavailable inventory. An exit of 0 describes the read alone.",
+    "runtime": "On demand only, no scheduled job or new persistent writer. Existing bounds of 5000 requests and 2000 owner calls apply. One fixed-size aggregate schema on stdout, optionally copied to the existing caller-supplied --report destination. No managed files or retained bytes per day."
+  },
+  "verification": [
+    {
+      "command": "timeout 60 \"$py\" -m pytest -q -p no:cacheprovider -rs --tb=short services/search/tests/test_retrieval_eval_cohort_inventory.py",
+      "passed": 13,
+      "skipped": 0,
+      "exit": 0,
+      "coverage": "0/149/150, scope and label exclusions, owner citation and duplicate event, same/cross-mode repetition, diversity, mismatch, context presence, query and owner limits, source and report errors, aggregate-only output."
+    },
+    {
+      "command": "env -i PATH=\"$PATH\" HOME=\"$work\" TMPDIR=\"$TMPDIR\" IR_DATASETS_HOME=\"$work/ir\" MPLCONFIGDIR=\"$work/mpl\" NUMBA_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 timeout 460 \"$py\" -m pytest -q -p no:cacheprovider -rs --tb=short services/search/tests/test_retrieval_{eval_minimum_cohort,eval_replay,served_context}.py",
+      "passed": 61,
+      "skipped": 0,
+      "exit": 0,
+      "coverage": "Five modes, minimum and diversity refusals, keyword_terms refusal, missing and tampered receipts, isolated PostgreSQL/pgvector with fixed vectors.",
+      "warnings": ["Starlette test client deprecation", "Numba cast warning in ranx recall"]
+    },
+    {
+      "command": "timeout 55 \"$py\" scripts/ci_test_inventory.py check && timeout 65 \"$py\" scripts/check_test_wall_clock.py check",
+      "exit": 0
+    }
+  ],
+  "test_environment": "Temporary checkout-scoped Python 3.12 venv provisioned under TMPDIR, with ranx, jieba and pgvector constrained by services/search/requirements.lock. The regression fixtures label and remove their own local pgvector containers.",
+  "parent_handoff": "After independent review and integration, use the Read-only cohort inventory section of services/search/evaluation/README.md in the parent task's authorized environment. The parent retains real-data inventory, formal evaluation and external acceptance. Offline counts carry no model decision.",
+  "residual_findings": []
+}
