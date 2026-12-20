@@ -49,12 +49,10 @@ def _bars(symbol="2330", day=DAY, *, skip=(), close=104.0, vol=100, fetched=FETC
     return rows
 
 
-def _official(symbol="2330.TWSE", day=DAY, *, o=100.0, h=110.0, l=95.0, c=104.0, v=271 * 100 * 1000, avail="2026-11-10T06:30:00Z", market=None):
+def _official(symbol="2330", day=DAY, *, o=100.0, h=110.0, l=95.0, c=104.0, v=271 * 100 * 1000, avail="2026-11-10T06:30:00Z"):
     ref = {"path": "p.jsonl", "line": 1, "line_sha256": f"sha-{symbol}-{day}-{c}-{v}"}
-    if market is None and "." in symbol:
-        market = {"TWSE": "TWSE", "TPEX": "TPEX", "TWO": "TPEX"}.get(symbol.rpartition(".")[2].upper())
     return OfficialRow(symbol, day, *(Decimal(str(x)) for x in (o, h, l, c, v)),
-                       datetime.fromisoformat(avail.replace("Z", "+00:00")), ref, market=market)
+                       datetime.fromisoformat(avail.replace("Z", "+00:00")), ref)
 
 
 def _store(tmp_path):
@@ -1032,8 +1030,7 @@ def test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_o
         market_root,
         [
             {
-                "symbol": "2330", "symbol_canonical": "2330.TWSE", "date": DAY, "market": "TWSE",
-                "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": "2330", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": "2099-01-01T06:30:00Z",
             }
         ],
@@ -1053,8 +1050,7 @@ def test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_o
         market_root,
         [
             {
-                "symbol": "2330", "symbol_canonical": "2330.TWSE", "date": DAY, "market": "TWSE",
-                "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": "2330", "venue": "TWSE", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             }
         ],
@@ -1079,18 +1075,15 @@ def test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_ret
         market_root,
         [
             {
-                "symbol": "2317", "symbol_canonical": "2317.TWSE", "date": DAY, "market": "TWSE",
-                "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": "2317", "venue": "TWSE", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             },
             {
-                "symbol": "2330", "symbol_canonical": "2330.TWSE", "date": DAY, "market": "TWSE",
-                "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": "2330", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 150.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             },
             {
-                "symbol": "2454", "symbol_canonical": "2454.TWSE", "date": DAY, "market": "TWSE",
-                "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": "2454", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             },
         ],
@@ -1264,8 +1257,7 @@ def test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_
         m2,
         [
             {
-                "symbol": sym, "symbol_canonical": f"{sym}.TWSE", "date": DAY, "market": "TWSE",
-                "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": sym, "venue": "TWSE", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             }
             for sym in ("2317", "2330")
