@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -1365,6 +1366,7 @@ def _compact_journal_in_place(fd: int, *, path: Path) -> dict[tuple[str, str], i
 
 
 _READER_SWITCH_INTERVAL_SECONDS = 0.005
+_SQLITE_INITIALIZED_META_KEY = "sqlite_initialized"
 
 
 class _MinuteProjectionTxn:
@@ -1897,7 +1899,7 @@ class LatestMarketSnapshotStore:
             return self._sqlite_snapshots()
         snapshots = self._reload_journal()
         if self.store_mode == "dual":
-            self._dual_resync()
+            snapshots = self._dual_resync()
         return snapshots
 
     def _reload_journal(self) -> dict[tuple[str, str], LatestMarketSnapshot]:
@@ -1947,13 +1949,59 @@ class LatestMarketSnapshotStore:
             for start in range(0, len(deletes), 500):
                 self._backend.apply({}, deletes[start : start + 500])
 
+    def _sqlite_is_initialized(self) -> bool:
+        with _sqlite_errors("read"):
+            try:
+                rows = self._backend._rconn().execute(
+                    "SELECT v FROM snapshot_meta WHERE k=?",
+                    (_SQLITE_INITIALIZED_META_KEY,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise SnapshotStoreError(f"snapshot current store read failed: {exc}") from exc
+        return bool(rows)
+
+    def _mark_sqlite_initialized(self) -> None:
+        with _sqlite_errors("write"), self._backend.transaction() as tx:
+            tx._conn.execute(
+                "INSERT OR IGNORE INTO snapshot_meta(k, v) VALUES (?, '1')",
+                (_SQLITE_INITIALIZED_META_KEY,),
+            )
+
     def _seed_sqlite_from_journal(self) -> None:
-        """First start in ``sqlite`` mode: an empty database adopts the existing journal; otherwise SQLite is the record."""
+        """First start in ``sqlite`` mode: an uninitialized empty database adopts the existing journal;
+        once initialized (or already populated), SQLite is the record even when emptied by withdrawals."""
         with self._lock:
-            if self._backend.stats()["record_count"] > 0 or not self.path.exists():
+            if self._sqlite_is_initialized():
                 return
-            snapshots = self._reload_journal()  # a corrupt journal fails closed here
-            self._push_snapshots(snapshots)
+            if self._backend.stats()["record_count"] > 0:
+                self._mark_sqlite_initialized()
+                return
+            if not self.path.exists():
+                self._mark_sqlite_initialized()
+                return
+            snapshots = self._reload_journal()  # a corrupt journal fails closed before marking initialized
+            items = [(key, _snapshot_row(snap)) for key, snap in snapshots.items()]
+            with _sqlite_errors("write"):
+                if len(items) <= 500:
+                    with self._backend.transaction() as tx:
+                        already = tx._conn.execute(
+                            "SELECT v FROM snapshot_meta WHERE k=?",
+                            (_SQLITE_INITIALIZED_META_KEY,),
+                        ).fetchall()
+                        count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
+                        if not already and count == 0:
+                            for key, row in items:
+                                tx.put(key, row)
+                        tx._conn.execute(
+                            "INSERT OR IGNORE INTO snapshot_meta(k, v) VALUES (?, '1')",
+                            (_SQLITE_INITIALIZED_META_KEY,),
+                        )
+                    if items:
+                        self._backend.maintain()
+                else:
+                    if not self._sqlite_is_initialized() and self._backend.stats()["record_count"] == 0:
+                        self._push_snapshots(snapshots)
+                    self._mark_sqlite_initialized()
             self._latest_by_symbol = {}
             self._invalidate()
 
@@ -1962,23 +2010,85 @@ class LatestMarketSnapshotStore:
         with _sqlite_errors("read"):
             return journal, self._backend.digests()
 
-    def _dual_resync(self) -> None:
-        """Shadow phase: make SQLite equal the journal, then count what still differs (target 0)."""
-        with self._lock:
+    def _dual_resync(self) -> dict[tuple[str, str], LatestMarketSnapshot]:
+        """Shadow phase: re-verify the latest journal and align SQLite under the shared exclusive flock."""
+        def _sync_sqlite_to_published(published: Mapping[tuple[str, str], LatestMarketSnapshot]) -> None:
             try:
-                journal, stored = self._dual_digests()
+                journal = {key: _window_digest(snap.to_compact_dict()) for key, snap in published.items()}
+                with _sqlite_errors("read"):
+                    stored = self._backend.digests()
                 changed = {
                     key: snap
-                    for key, snap in self._latest_by_symbol.items()
+                    for key, snap in published.items()
                     if stored.get(key) != journal[key]
                 }
                 self._push_snapshots(changed, [key for key in stored if key not in journal])
-                journal, stored = self._dual_digests()
-                self._mismatch_count = sum(1 for key in journal.keys() | stored.keys() if journal.get(key) != stored.get(key))
+                with _sqlite_errors("read"):
+                    stored_after = self._backend.digests()
+                self._mismatch_count = sum(
+                    1
+                    for key in journal.keys() | stored_after.keys()
+                    if journal.get(key) != stored_after.get(key)
+                )
                 self._shadow_error = None
             except MarketSnapshotStateError as exc:
                 self._shadow_error = str(exc)
                 self._mismatch_count = max(self._mismatch_count, 1)
+
+        with self._lock:
+            try:
+                with self.path.open("rb") as handle:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                    try:
+                        snapshots = self._sync_locked(handle.fileno())
+                        _sync_sqlite_to_published(snapshots)
+                    finally:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                return dict(snapshots)
+            except FileNotFoundError:
+                self._latest_by_symbol = {}
+                self._invalidate()
+                try:
+                    with _sqlite_errors("read"):
+                        stored = self._backend.digests()
+                except MarketSnapshotStateError as exc:
+                    self._shadow_error = str(exc)
+                    self._mismatch_count = max(self._mismatch_count, 1)
+                    return {}
+                if not stored:
+                    self._mismatch_count = 0
+                    self._shadow_error = None
+                    return {}
+                try:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with self._open_exclusive(self.path) as handle:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                        try:
+                            snapshots = self._sync_locked(handle.fileno())
+                            _sync_sqlite_to_published(snapshots)
+                        finally:
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    return dict(snapshots)
+                except MarketSnapshotStateError:
+                    self._latest_by_symbol = {}
+                    self._invalidate()
+                    raise
+                except (OSError, UnicodeError) as exc:
+                    self._latest_by_symbol = {}
+                    self._invalidate()
+                    raise MarketSnapshotStateError(
+                        f"market snapshot log is unreadable: {self.path}"
+                    ) from exc
+            except MarketSnapshotStateError:
+                self._latest_by_symbol = {}
+                self._invalidate()
+                raise
+            except (OSError, UnicodeError) as exc:
+                self._latest_by_symbol = {}
+                self._invalidate()
+                raise MarketSnapshotStateError(
+                    f"market snapshot log is unreadable: {self.path}"
+                ) from exc
 
     def _shadow_apply(
         self, upserts: Mapping[tuple[str, str], LatestMarketSnapshot], deletes: Sequence[tuple[str, str]]

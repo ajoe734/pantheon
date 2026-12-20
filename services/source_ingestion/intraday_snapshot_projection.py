@@ -239,12 +239,14 @@ def _is_superseded_by_published_session(
     store: Any,
     intraday_store: IntradayStore,
     candidate: _VerifiedCandidate,
+    *,
+    exclude_owners: frozenset[str] = frozenset(),
 ) -> bool:
     c_ver = _record_version(candidate.rec)
     day = candidate.res.session_date
     for _sym, owners in _published_session_sources(store, candidate.bare, day):
         for owner in owners:
-            if owner is None or owner == candidate.source_symbol:
+            if owner is None or owner == candidate.source_symbol or owner in exclude_owners:
                 continue
             owner_rec = read_record(intraday_store, owner, day)
             if not _is_active_pass_record(owner_rec):
@@ -410,26 +412,48 @@ def project_reconciled_minute_snapshots(
             single_candidates: list[_VerifiedCandidate] = []
             for bare, day in sorted(grouped_by_bare_day):
                 group = grouped_by_bare_day[(bare, day)]
-                projected_symbols = {c.projected_symbol for c in group}
+                batch_sources = frozenset(c.source_symbol for c in group)
+                seen_all: set[tuple[str, str, str, str | None, str | None]] = set()
+                deduped_all: list[_VerifiedCandidate] = []
+                for c in group:
+                    dedupe_key = (
+                        c.source_symbol,
+                        c.projected_symbol,
+                        c.sha,
+                        c.res.reconciled_at,
+                        c.res.bar_availability_ts,
+                    )
+                    if dedupe_key not in seen_all:
+                        seen_all.add(dedupe_key)
+                        deduped_all.append(c)
+                if all(
+                    _is_superseded_by_published_session(
+                        txn, intraday_store, c, exclude_owners=batch_sources
+                    )
+                    for c in deduped_all
+                ):
+                    for c in deduped_all:
+                        withheld.append(
+                            {
+                                "symbol": c.source_symbol,
+                                "session_date": day,
+                                "reason": "superseded_by_newer_source",
+                            }
+                        )
+                    continue
+                projected_symbols = {c.projected_symbol for c in deduped_all}
                 if len(projected_symbols) > 1:
                     for c in group:
                         withheld.append({"symbol": bare, "session_date": day, "reason": "conflicting_official_market"})
                     conflicting_withdrawals.append((bare, day))
                     continue
-                seen_keys: set[tuple[str, str, str | None, str | None]] = set()
-                deduped: list[_VerifiedCandidate] = []
-                for c in group:
-                    dedupe_key = (c.source_symbol, c.sha, c.res.reconciled_at, c.res.bar_availability_ts)
-                    if dedupe_key not in seen_keys:
-                        seen_keys.add(dedupe_key)
-                        deduped.append(c)
-                projected_symbol = deduped[0].projected_symbol
-                if len(deduped) > 1:
-                    for c in deduped:
+                projected_symbol = deduped_all[0].projected_symbol
+                if len(deduped_all) > 1:
+                    for c in deduped_all:
                         withheld.append({"symbol": c.source_symbol, "session_date": day, "reason": "ambiguous_minute_sources"})
                     ambiguous_withdrawals.append((projected_symbol, day))
                     continue
-                single_candidates.append(deduped[0])
+                single_candidates.append(deduped_all[0])
 
             # 3. Withdrawals, supersede checks, and writes inside lock.
             tx_projected = 0

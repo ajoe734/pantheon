@@ -14,6 +14,7 @@ from hashlib import sha256
 import json
 import os
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -3107,6 +3108,11 @@ def test_interleaved_projection_stale_candidate_rechecked_under_lock_across_mode
         istore_b, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=store_b2
     )
     assert [r.outcome for r in res_pub] == ["pass"]
+    if mode == "sqlite":
+        # Wait for the initial throttled compat export so s.jsonl holds the stale 2330.TWSE snapshot
+        # before quarantine withdraws the last row from SQLite.
+        _wait_for_compat_export(store_b2)
+        assert "2330.TWSE" in store_b2.path.read_text(encoding="utf-8")
     for alias in ("2330", "2330.TWSE"):
         resp = _get(client_b, alias)
         assert resp.status_code == 200 and len(resp.json()["closes"]) == 60
@@ -3173,11 +3179,8 @@ def test_interleaved_projection_stale_candidate_rechecked_under_lock_across_mode
     _assert_1b("before_reload", check_fresh=False)
     store_a2.reload()
     store_b2.reload()
-    if mode == "sqlite":
-        # Clean shutdown flush: runtime.py sets export_min_interval_seconds=3600, so opening a new
-        # sqlite store on an empty DB without flushing first triggers pre-existing
-        # _seed_sqlite_from_journal() re-seeding from the stale compat export (tracked as residual).
-        store_b2.flush_export()
+    # Reopen directly without flush_export(): even in sqlite mode with export_min_interval_seconds=3600
+    # and a stale compat export still holding 2330.TWSE, the initialized empty DB must stay empty.
     _assert_1b("after_reload", check_fresh=True)
 
 
@@ -3332,3 +3335,592 @@ def test_dual_mode_shadow_apply_serialized_under_flock_across_instances(
         assert resp.json()["observed_at"] == res_b[0].bar_availability_ts
     for stale in ("2330.TWSE", "2330.TW"):
         assert _get(client, stale).status_code == 404, ("after_reload", stale)
+
+
+def _wait_for_compat_export(store: LatestMarketSnapshotStore, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        stats = store.snapshot_current_stats()
+        if stats.get("last_export_at") is not None and not store._export_lock.locked():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"compat export did not finish within {timeout}s: {store.snapshot_current_stats()}")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_out_of_batch_newer_source_protected_from_ambiguous_and_conflicting_withdrawals_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+
+    # Subcase A: Ambiguity protection when older shards rerun without the newer published owner.
+    module_a = _load_source_main(monkeypatch, tmp_path / "svc_a")
+    client_a = TestClient(module_a.app)
+    snap_a = module_a.runtime.latest_market_snapshot_store
+    istore_a = _store(tmp_path / "intraday_a")
+    off_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    istore_a.put_symbol_day("2330", DAY, _bars_with_penultimate_close("2330", DAY, penultimate=101.0, last=104.0))
+    istore_a.put_symbol_day(
+        "2330.TW", DAY, _bars_with_penultimate_close("2330.TW", DAY, penultimate=102.0, last=104.0)
+    )
+    istore_a.put_symbol_day(
+        "2330.TWSE", DAY, _bars_with_penultimate_close("2330.TWSE", DAY, penultimate=103.0, last=104.0)
+    )
+
+    res_0900 = reconcile_day(
+        istore_a, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_a
+    )
+    res_0902 = reconcile_day(
+        istore_a,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330.TW"],
+        clock=lambda: NOW + timedelta(minutes=2),
+        snapshot_store=snap_a,
+    )
+    res_0904 = reconcile_day(
+        istore_a,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=4),
+        snapshot_store=snap_a,
+    )
+    assert [r.outcome for r in res_0900] == ["pass"]
+    assert [r.outcome for r in res_0902] == ["pass"]
+    assert [r.outcome for r in res_0904] == ["pass"] and res_0904[0].official_market == "TWSE"
+    sha_0904 = res_0904[0].source_refs["minute"]["shard_sha256"]
+    expected_ref_a = f"intraday-store://{MINUTE_SNAPSHOT_DATASET}/{DAY}/2330.TWSE?sha256={sha_0904}"
+
+    if mode == "sqlite":
+        _wait_for_compat_export(snap_a)
+    lines_a = _journal_line_count(snap_a) if mode != "sqlite" else None
+    changes_a = snap_a._backend.total_changes() if mode != "journal" else None
+
+    rep_old_amb: dict[str, Any] = {}
+    res_old_amb = reconcile_day(
+        istore_a,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TW"],
+        clock=lambda: NOW + timedelta(minutes=7),
+        snapshot_store=snap_a,
+        projection_report=rep_old_amb,
+    )
+    assert [r.outcome for r in res_old_amb] == ["pass", "pass"]
+    assert all(r.unchanged is True for r in res_old_amb)
+    assert rep_old_amb["projected_symbol_days"] == 0
+    assert rep_old_amb["updated_snapshot_count"] == 0
+    assert rep_old_amb["withdrawn"] == []
+    assert rep_old_amb["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "superseded_by_newer_source"},
+        {"symbol": "2330.TW", "session_date": DAY, "reason": "superseded_by_newer_source"},
+    ]
+    if mode != "sqlite":
+        assert _journal_line_count(snap_a) == lines_a
+    if mode != "journal":
+        assert snap_a._backend.total_changes() == changes_a
+
+    def _assert_a_protected(stage: str) -> None:
+        fresh = LatestMarketSnapshotStore(snap_a.path, store_mode=mode)
+        for label, s in (("snap_a", snap_a), ("fresh", fresh)):
+            assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"], (mode, stage, label)
+            if mode == "dual":
+                assert s.snapshot_current_stats()["mismatch_count"] == 0, (mode, stage, label)
+        for alias in ("2330", "2330.TW", "2330.TWSE"):
+            resp = _get(client_a, alias)
+            assert resp.status_code == 200, (mode, stage, alias, resp.text)
+            body = resp.json()
+            assert body["closes"][-2] == 103.0
+            assert body["observed_at"] == res_0904[0].bar_availability_ts
+            assert body["lineage"]["content_refs"] == [expected_ref_a]
+        for wrong in ("2330.TPEX", "2330.TWO"):
+            assert _get(client_a, wrong).status_code == 404, (mode, stage, wrong)
+        assert len(read_reconciled_rows(istore_a, "2330.TWSE", DAY)) == 271
+
+    _assert_a_protected("before_reload")
+    snap_a.reload()
+    _assert_a_protected("after_reload")
+
+    # Subcase C: True same-batch ambiguity including the published owner still isolates and withdraws.
+    rep_true_amb: dict[str, Any] = {}
+    res_true_amb = reconcile_day(
+        istore_a,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330", "2330.TWSE"],
+        clock=lambda: NOW + timedelta(minutes=8),
+        snapshot_store=snap_a,
+        projection_report=rep_true_amb,
+    )
+    assert all(r.outcome == "pass" and r.unchanged is True for r in res_true_amb)
+    assert rep_true_amb["projected_symbol_days"] == 0
+    assert rep_true_amb["updated_snapshot_count"] == 0
+    assert rep_true_amb["withheld"] == [
+        {"symbol": "2330", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+        {"symbol": "2330.TWSE", "session_date": DAY, "reason": "ambiguous_minute_sources"},
+    ]
+    assert rep_true_amb["withdrawn"] == [
+        {"symbol": "2330.TWSE", "session_date": DAY, "outcome": "ambiguous_minute_sources"}
+    ]
+    for stage in ("before_reload", "after_reload"):
+        if stage == "after_reload":
+            snap_a.reload()
+        assert snap_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+        for alias in ("2330", "2330.TW", "2330.TWSE", "2330.TPEX", "2330.TWO"):
+            assert _get(client_a, alias).status_code == 404, (mode, stage, alias)
+        if mode == "dual":
+            assert snap_a.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Subcase B: Conflict protection when older conflicting-market shards rerun without newer published owner.
+    module_b = _load_source_main(monkeypatch, tmp_path / "svc_b")
+    client_b = TestClient(module_b.app)
+    snap_b = module_b.runtime.latest_market_snapshot_store
+    istore_b = _store(tmp_path / "intraday_b")
+    off_tpex = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_tpex",
+            [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    istore_b.put_symbol_day(
+        "2330.TWSE", DAY, _bars_with_penultimate_close("2330.TWSE", DAY, penultimate=101.5, last=104.0)
+    )
+    istore_b.put_symbol_day(
+        "2330.TPEX", DAY, _bars_with_penultimate_close("2330.TPEX", DAY, penultimate=102.5, last=104.0)
+    )
+    istore_b.put_symbol_day(
+        "2330", DAY, _bars_with_penultimate_close("2330", DAY, penultimate=103.5, last=104.0)
+    )
+    res_c_twse = reconcile_day(
+        istore_b, off_twse, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: NOW, snapshot_store=snap_b
+    )
+    res_c_tpex = reconcile_day(
+        istore_b,
+        off_tpex,
+        DAY,
+        CFG,
+        symbols=["2330.TPEX"],
+        clock=lambda: NOW + timedelta(minutes=2),
+        snapshot_store=snap_b,
+    )
+    res_c_bare = reconcile_day(
+        istore_b,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=4),
+        snapshot_store=snap_b,
+    )
+    assert [r.outcome for r in res_c_twse] == ["pass"] and res_c_twse[0].official_market == "TWSE"
+    assert [r.outcome for r in res_c_tpex] == ["pass"] and res_c_tpex[0].official_market == "TPEX"
+    assert [r.outcome for r in res_c_bare] == ["pass"] and res_c_bare[0].official_market == "TWSE"
+    sha_c_bare = res_c_bare[0].source_refs["minute"]["shard_sha256"]
+    expected_ref_b = f"intraday-store://{MINUTE_SNAPSHOT_DATASET}/{DAY}/2330?sha256={sha_c_bare}"
+
+    if mode == "sqlite":
+        _wait_for_compat_export(snap_b)
+    lines_b = _journal_line_count(snap_b) if mode != "sqlite" else None
+    changes_b = snap_b._backend.total_changes() if mode != "journal" else None
+
+    rep_conf_old = project_reconciled_minute_snapshots(
+        snap_b, [res_c_twse[0], res_c_tpex[0]], intraday_store=istore_b
+    )
+    assert rep_conf_old["projected_symbol_days"] == 0
+    assert rep_conf_old["updated_snapshot_count"] == 0
+    assert rep_conf_old["withdrawn"] == []
+    assert rep_conf_old["withheld"] == [
+        {"symbol": "2330.TPEX", "session_date": DAY, "reason": "superseded_by_newer_source"},
+        {"symbol": "2330.TWSE", "session_date": DAY, "reason": "superseded_by_newer_source"},
+    ]
+    if mode != "sqlite":
+        assert _journal_line_count(snap_b) == lines_b
+    if mode != "journal":
+        assert snap_b._backend.total_changes() == changes_b
+
+    for stage in ("before_reload", "after_reload"):
+        if stage == "after_reload":
+            snap_b.reload()
+        fresh_b = LatestMarketSnapshotStore(snap_b.path, store_mode=mode)
+        for label, s in (("snap_b", snap_b), ("fresh_b", fresh_b)):
+            assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"], (mode, stage, label)
+            if mode == "dual":
+                assert s.snapshot_current_stats()["mismatch_count"] == 0, (mode, stage, label)
+        for alias in ("2330", "2330.TW", "2330.TWSE"):
+            resp = _get(client_b, alias)
+            assert resp.status_code == 200, (mode, stage, alias, resp.text)
+            body = resp.json()
+            assert body["closes"][-2] == 103.5
+            assert body["observed_at"] == res_c_bare[0].bar_availability_ts
+            assert body["lineage"]["content_refs"] == [expected_ref_b]
+        for wrong in ("2330.TPEX", "2330.TWO"):
+            assert _get(client_b, wrong).status_code == 404, (mode, stage, wrong)
+        assert len(read_reconciled_rows(istore_b, "2330", DAY)) == 271
+
+
+def test_dual_mode_startup_and_reload_resync_share_flock_and_reverify_journal(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "dual")
+    bars = _bars("2330", DAY, close=104.0)
+    off_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_fail = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_fail",
+            [_line(_quote("2330.TWSE", day=DAY, close=150.0, high=150.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    # Subcase A: B.reload() reads journal, then A fails/quarantines/withdraws right before B._dual_resync().
+    module_a = _load_source_main(monkeypatch, tmp_path / "svc_a")
+    client_a = TestClient(module_a.app)
+    store_a = module_a.runtime.latest_market_snapshot_store
+    store_b = LatestMarketSnapshotStore(store_a.path, store_mode="dual")
+    istore_a = _store(tmp_path / "intraday_a")
+    istore_a.put_symbol_day("2330", DAY, bars)
+
+    res_pub_a = reconcile_day(
+        istore_a, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=store_a
+    )
+    assert [r.outcome for r in res_pub_a] == ["pass"]
+    store_b.reload()
+    assert _get(client_a, "2330").status_code == 200
+    assert _get(client_a, "2330.TWSE").status_code == 200
+
+    orig_resync_b = store_b._dual_resync
+    lines_after_fail: dict[str, int] = {}
+
+    def _interleaved_resync_b() -> Any:
+        res_fail = reconcile_day(
+            istore_a,
+            off_fail,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=store_a,
+        )
+        assert [r.outcome for r in res_fail] == ["fail"]
+        assert read_reconciled_rows(istore_a, "2330", DAY) == []
+        assert _get(client_a, "2330").status_code == 404
+        assert _get(client_a, "2330.TWSE").status_code == 404
+        lines_after_fail["count"] = _journal_line_count(store_a)
+        return orig_resync_b()
+
+    monkeypatch.setattr(store_b, "_dual_resync", _interleaved_resync_b)
+    reloaded = store_b.reload()
+    monkeypatch.setattr(store_b, "_dual_resync", orig_resync_b)
+    assert reloaded == {}
+    assert _journal_line_count(store_a) == lines_after_fail["count"]
+    assert read_reconciled_rows(istore_a, "2330", DAY) == []
+    for stage in ("after_interleaved_reload", "after_second_reload"):
+        if stage == "after_second_reload":
+            store_a.reload()
+            store_b.reload()
+        fresh_a = LatestMarketSnapshotStore(store_a.path, store_mode="dual")
+        for label, s in (("store_a", store_a), ("store_b", store_b), ("fresh_a", fresh_a)):
+            assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == [], (stage, label)
+            assert s.snapshot_current_stats()["mismatch_count"] == 0, (stage, label)
+        assert _get(client_a, "2330").status_code == 404, stage
+        assert _get(client_a, "2330.TWSE").status_code == 404, stage
+
+    # Subcase B: startup __init__ interleaving between _reload_journal() and _dual_resync().
+    module_b = _load_source_main(monkeypatch, tmp_path / "svc_b")
+    client_b = TestClient(module_b.app)
+    store_b1 = module_b.runtime.latest_market_snapshot_store
+    istore_b = _store(tmp_path / "intraday_b")
+    istore_b.put_symbol_day("2330", DAY, bars)
+    res_pub_b = reconcile_day(
+        istore_b, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=store_b1
+    )
+    assert [r.outcome for r in res_pub_b] == ["pass"]
+    assert _get(client_b, "2330.TWSE").status_code == 200
+
+    orig_cls_resync = LatestMarketSnapshotStore._dual_resync
+    triggered = {"done": False}
+
+    def _startup_interleaved_resync(self_store: LatestMarketSnapshotStore) -> Any:
+        if self_store.path == store_b1.path and not triggered["done"]:
+            triggered["done"] = True
+            res_fail = reconcile_day(
+                istore_b,
+                off_fail,
+                DAY,
+                CFG,
+                symbols=["2330"],
+                clock=lambda: NOW + timedelta(minutes=5),
+                snapshot_store=store_b1,
+            )
+            assert [r.outcome for r in res_fail] == ["fail"]
+            assert _get(client_b, "2330").status_code == 404
+            assert _get(client_b, "2330.TWSE").status_code == 404
+        return orig_cls_resync(self_store)
+
+    monkeypatch.setattr(LatestMarketSnapshotStore, "_dual_resync", _startup_interleaved_resync)
+    store_c = LatestMarketSnapshotStore(store_b1.path, store_mode="dual")
+    monkeypatch.setattr(LatestMarketSnapshotStore, "_dual_resync", orig_cls_resync)
+    assert triggered["done"] is True
+    assert store_c.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+    assert store_c.snapshot_current_stats()["mismatch_count"] == 0
+    assert store_b1.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+    assert store_b1.snapshot_current_stats()["mismatch_count"] == 0
+    assert _get(client_b, "2330").status_code == 404
+    assert _get(client_b, "2330.TWSE").status_code == 404
+
+    # Subcase C: multithreaded shared flock serialization between _dual_resync and reconcile_day withdrawal.
+    module_c = _load_source_main(monkeypatch, tmp_path / "svc_c")
+    client_c = TestClient(module_c.app)
+    store_c1 = module_c.runtime.latest_market_snapshot_store
+    store_c2 = LatestMarketSnapshotStore(store_c1.path, store_mode="dual")
+    istore_c = _store(tmp_path / "intraday_c")
+    istore_c.put_symbol_day("2330", DAY, bars)
+    res_pub_c = reconcile_day(
+        istore_c, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=store_c1
+    )
+    assert [r.outcome for r in res_pub_c] == ["pass"]
+    store_c2.reload()
+
+    in_resync = threading.Event()
+    release_b = threading.Event()
+    a_entered = threading.Event()
+    a_finished = threading.Event()
+    lock_held: list[bool] = []
+    errors: list[tuple[str, BaseException]] = []
+    orig_sync_c2 = store_c2._sync_locked
+
+    def _wrapped_sync_c2(fd: int) -> Any:
+        if not in_resync.is_set():
+            probe_fd = os.open(store_c2.path, os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_held.append(True)
+                else:
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    lock_held.append(False)
+            finally:
+                os.close(probe_fd)
+            in_resync.set()
+            release_b.wait(5.0)
+        return orig_sync_c2(fd)
+
+    orig_txn_c1 = store_c1.run_minute_projection_transaction
+
+    def _wrapped_txn_c1(fn: Any, *, may_write: bool = True) -> Any:
+        a_entered.set()
+        return orig_txn_c1(fn, may_write=may_write)
+
+    monkeypatch.setattr(store_c2, "_sync_locked", _wrapped_sync_c2)
+    monkeypatch.setattr(store_c1, "run_minute_projection_transaction", _wrapped_txn_c1)
+
+    def _run_resync_b() -> None:
+        try:
+            store_c2._dual_resync()
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(("B", exc))
+
+    def _run_fail_a() -> None:
+        try:
+            reconcile_day(
+                istore_c,
+                off_fail,
+                DAY,
+                CFG,
+                symbols=["2330"],
+                clock=lambda: NOW + timedelta(minutes=5),
+                snapshot_store=store_c1,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(("A", exc))
+        finally:
+            a_finished.set()
+
+    t_b = threading.Thread(target=_run_resync_b, name="dual-resync-b")
+    t_a = threading.Thread(target=_run_fail_a, name="dual-fail-a")
+    try:
+        t_b.start()
+        assert in_resync.wait(5.0), "store_c2 never entered _dual_resync lock"
+        t_a.start()
+        assert a_entered.wait(5.0), "store_c1 never entered projection transaction"
+        assert not a_finished.wait(0.15), "store_c1 bypassed flock while _dual_resync held it"
+    finally:
+        release_b.set()
+        t_b.join(timeout=10.0)
+        if t_a.ident is not None:
+            t_a.join(timeout=10.0)
+
+    assert not errors, errors
+    assert lock_held == [True]
+    for stage in ("before_reload", "after_reload"):
+        if stage == "after_reload":
+            store_c1.reload()
+            store_c2.reload()
+        assert store_c1.live_symbols(MINUTE_SNAPSHOT_DATASET) == [], stage
+        assert store_c2.live_symbols(MINUTE_SNAPSHOT_DATASET) == [], stage
+        assert store_c1.snapshot_current_stats()["mismatch_count"] == 0, stage
+        assert store_c2.snapshot_current_stats()["mismatch_count"] == 0, stage
+        assert _get(client_c, "2330").status_code == 404, stage
+        assert _get(client_c, "2330.TWSE").status_code == 404, stage
+
+
+def test_sqlite_mode_reopen_without_flush_distinguishes_first_migration_from_emptied_db(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    bars = _bars("2330", DAY, close=104.0)
+    off_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_fail = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_fail",
+            [_line(_quote("2330.TWSE", day=DAY, close=150.0, high=150.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    # Subcase A: runtime default export_min_interval_seconds=3600; withdraw last key without flush_export().
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "sqlite")
+    monkeypatch.delenv("MARKET_SNAPSHOT_EXPORT_INTERVAL_SECONDS", raising=False)
+    svc_dir = tmp_path / "svc_sqlite"
+    module_a = _load_source_main(monkeypatch, svc_dir)
+    client_a = TestClient(module_a.app)
+    store_a = module_a.runtime.latest_market_snapshot_store
+    assert store_a.export_min_interval_seconds == 3600.0
+    istore_a = _store(tmp_path / "intraday_a")
+    istore_a.put_symbol_day("2330", DAY, bars)
+
+    res_pub = reconcile_day(
+        istore_a, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=store_a
+    )
+    assert [r.outcome for r in res_pub] == ["pass"]
+    _wait_for_compat_export(store_a)
+    assert "2330.TWSE" in store_a.path.read_text(encoding="utf-8")
+
+    res_fail = reconcile_day(
+        istore_a,
+        off_fail,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=store_a,
+    )
+    assert [r.outcome for r in res_fail] == ["fail"]
+    assert store_a.snapshot_current_stats()["record_count"] == 0
+    assert _get(client_a, "2330").status_code == 404
+    assert _get(client_a, "2330.TWSE").status_code == 404
+    assert "2330.TWSE" in store_a.path.read_text(encoding="utf-8")  # throttled compat export is still stale
+
+    reopened = LatestMarketSnapshotStore(store_a.path, store_mode="sqlite", export_min_interval_seconds=3600)
+    assert reopened.snapshot_current_stats()["record_count"] == 0
+    assert reopened.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+    assert reopened.get("2330", MINUTE_SNAPSHOT_DATASET) is None
+    assert reopened.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
+    module_a2 = _load_source_main(monkeypatch, svc_dir)
+    client_a2 = TestClient(module_a2.app)
+    assert module_a2.runtime.latest_market_snapshot_store.snapshot_current_stats()["record_count"] == 0
+    assert _get(client_a2, "2330").status_code == 404
+    assert _get(client_a2, "2330.TWSE").status_code == 404
+
+    # Subcase B: legitimate first migration from journal is preserved, then emptying without flush stays empty.
+    mig_path = tmp_path / "mig" / "latest_market_snapshots.jsonl"
+    istore_b = _store(tmp_path / "intraday_b")
+    istore_b.put_symbol_day("2330", DAY, bars)
+    journal_writer = LatestMarketSnapshotStore(mig_path, store_mode="journal")
+    res_j = reconcile_day(
+        istore_b, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=journal_writer
+    )
+    assert [r.outcome for r in res_j] == ["pass"]
+    migrated = LatestMarketSnapshotStore(mig_path, store_mode="sqlite", export_min_interval_seconds=3600)
+    assert migrated.snapshot_current_stats()["record_count"] == 1
+    assert migrated.get("2330", MINUTE_SNAPSHOT_DATASET) is not None
+    assert migrated.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is not None
+    assert migrated.export_compat() is True
+    assert "2330.TWSE" in mig_path.read_text(encoding="utf-8")
+    res_b_fail = reconcile_day(
+        istore_b,
+        off_fail,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=migrated,
+    )
+    assert [r.outcome for r in res_b_fail] == ["fail"]
+    assert migrated.snapshot_current_stats()["record_count"] == 0
+    assert "2330.TWSE" in mig_path.read_text(encoding="utf-8")
+    reopened_b = LatestMarketSnapshotStore(mig_path, store_mode="sqlite", export_min_interval_seconds=3600)
+    assert reopened_b.snapshot_current_stats()["record_count"] == 0
+    assert reopened_b.get("2330", MINUTE_SNAPSHOT_DATASET) is None
+    assert reopened_b.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
+
+    # Subcase C: corrupt journal on uninitialized first migration fails closed and does not mark initialized.
+    corrupt_path = tmp_path / "corrupt" / "latest_market_snapshots.jsonl"
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_text('{"bad": true}\n', encoding="utf-8")
+    with pytest.raises(MarketSnapshotStateError):
+        LatestMarketSnapshotStore(corrupt_path, store_mode="sqlite")
+    corrupt_path.write_text(mig_path.read_text(encoding="utf-8"), encoding="utf-8")
+    recovered = LatestMarketSnapshotStore(corrupt_path, store_mode="sqlite")
+    assert recovered.snapshot_current_stats()["record_count"] == 1
+    assert recovered.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is not None
+
+    # Subcase D: dual -> sqlite upgrade with existing row marks initialized; emptying without flush stays empty.
+    dual_path = tmp_path / "upgrade" / "latest_market_snapshots.jsonl"
+    istore_d = _store(tmp_path / "intraday_d")
+    istore_d.put_symbol_day("2330", DAY, bars)
+    dual_writer = LatestMarketSnapshotStore(dual_path, store_mode="dual")
+    res_d = reconcile_day(
+        istore_d, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=dual_writer
+    )
+    assert [r.outcome for r in res_d] == ["pass"]
+    upgraded = LatestMarketSnapshotStore(dual_path, store_mode="sqlite", export_min_interval_seconds=3600)
+    assert upgraded.snapshot_current_stats()["record_count"] == 1
+    assert upgraded.export_compat() is True
+    assert "2330.TWSE" in dual_path.read_text(encoding="utf-8")
+    res_d_fail = reconcile_day(
+        istore_d,
+        off_fail,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=5),
+        snapshot_store=upgraded,
+    )
+    assert [r.outcome for r in res_d_fail] == ["fail"]
+    assert upgraded.snapshot_current_stats()["record_count"] == 0
+    assert "2330.TWSE" in dual_path.read_text(encoding="utf-8")
+    reopened_d = LatestMarketSnapshotStore(dual_path, store_mode="sqlite", export_min_interval_seconds=3600)
+    assert reopened_d.snapshot_current_stats()["record_count"] == 0
+    assert reopened_d.get("2330", MINUTE_SNAPSHOT_DATASET) is None
+    assert reopened_d.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
