@@ -1,0 +1,128 @@
+{
+  "task_id": "FIX-RD-CITED-TRUNCATION-20261220",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "RC4 / P07 demand citation readback. Offline source verification only. No deployment or hosted acceptance.",
+  "baseline": "161b693b065ed9dd2e04114235eb14be74a482bd",
+  "hosted_observations_before_change": [
+    {
+      "evidenceRun": {
+        "runAttempt": "1",
+        "runId": "50645718166",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/50645718166"
+      },
+      "generatedAt": "2026-12-20T15:55:26Z",
+      "servedPair": {
+        "backendSha": "6db7a371a04b82b6962c41cb53f0f67a8041f6c4",
+        "frontendSha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd"
+      },
+      "probeSource": "served-revision",
+      "probeRevision": "6db7a371a04b82b6962c41cb53f0f67a8041f6c4",
+      "checkoutRevision": "161b693b065ed9dd2e04114235eb14be74a482bd",
+      "artifact": "acceptance-state-verdict-50645718166-1/acceptance-state-verdict.json",
+      "sha256": "0f87072f70c8ee80228e90e1c7b320d0b0297c24911cdab3c903361e6a8b7be3",
+      "probe": {
+        "detail": {
+          "after": "2026-12-08T13:00:00+00:00",
+          "after_source": "constant",
+          "citation_counts": {
+            "non_search": 2,
+            "redacted": 0,
+            "test": 0,
+            "unresolved": 0,
+            "visible": 0
+          },
+          "cited": [],
+          "passed": false,
+          "references_truncated": true,
+          "research_demands_citing_after_release": 1,
+          "research_demands_citing_non_test_excerpt": 0,
+          "skipped": false
+        },
+        "exit_code": 1,
+        "id": "probe:case-file-research-demand-evidence",
+        "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208",
+        "seconds": 13.91,
+        "status": "failed"
+      }
+    },
+    {
+      "evidenceRun": {
+        "runAttempt": "1",
+        "runId": "50646719829",
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/50646719829"
+      },
+      "generatedAt": "2026-12-20T16:01:31Z",
+      "servedPair": {
+        "backendSha": "6db7a371a04b82b6962c41cb53f0f67a8041f6c4",
+        "frontendSha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd"
+      },
+      "probeSource": "served-revision",
+      "probeRevision": "6db7a371a04b82b6962c41cb53f0f67a8041f6c4",
+      "checkoutRevision": "161b693b065ed9dd2e04114235eb14be74a482bd",
+      "artifact": "acceptance-state-verdict-50646719829-1/acceptance-state-verdict.json",
+      "sha256": "f46ab47bf1797286421d12da7b208770cda604194807f2040ba50eb146e9db77",
+      "probe": {
+        "detail": {
+          "after": "2026-12-08T13:00:00+00:00",
+          "after_source": "constant",
+          "citation_counts": {
+            "non_search": 2,
+            "redacted": 0,
+            "test": 0,
+            "unresolved": 0,
+            "visible": 0
+          },
+          "cited": [],
+          "passed": false,
+          "references_truncated": true,
+          "research_demands_citing_after_release": 1,
+          "research_demands_citing_non_test_excerpt": 0,
+          "skipped": false
+        },
+        "exit_code": 1,
+        "id": "probe:case-file-research-demand-evidence",
+        "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208",
+        "seconds": 12.99,
+        "status": "failed"
+      }
+    }
+  ],
+  "diagnosis": [
+    "Both served-revision reports include #9082. They count two non-Search pairs for one demand in a truncated global list. The reports contain no original case or inline demand records. They cannot establish absence, redaction or the number of omitted Search citations on hosted dev.",
+    "The served revision and task baseline have identical cited read models, probe, Research main, demand and retrieval influence code. The BFF sorted all readers together and sliced to 500 before pagination.",
+    "The offline replay opens and reloads a demand through the existing Research fixture. Its saved Search item matches the inline cited_item_ids and the persisted influence record. With 501 newer meeting references, all five global pages return 500 distinct references without that item and no continuation. Before the fix the probe failed to find it. The filtered probe returns exactly that verified pair, while the default list retains the same limit and ordering.",
+    "Research validates the case subject and digest before selecting attached items. It saves the case and influence inline and reuses the original open demand on duplicate creation. The same-tenant owner list supplies these rows to the BFF. Missing Search IDs cannot be inferred from a snapshot or secondary index. No writer change was indicated."
+  ],
+  "contract": [
+    "GET /bff/management/evidence?scope=cited&cited_source=research_demands&page_size=100 selects one existing source before owner reads, sorting and capping. The request-local selection resets in finally. Identity, tenant checks, withheld rows, redaction and snapshot validation are unchanged.",
+    "Only visible verified non-test Search pairs strictly after 2026-12-08T13:00:00Z count with the unchanged override contract. A missing or ignored filter, denied source, inconsistent page total or page limit fails closed.",
+    "A partial read preserves observed pair counts and flags counts_complete=false with null demand totals. A verified positive still proves existence. A partial negative fails with incomplete_research_demand_citations. Only a complete read without post-cutoff citations can skip as no demand."
+  ],
+  "validation": [
+    {
+      "revision": "444066f3b1 (pre-fix replay)",
+      "command": "timeout 90 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/research/tests/test_research_demand_case_citations.py -k 'survives_other_sources or same_stored_search'",
+      "passed": 2,
+      "failed": 1,
+      "exit_code": 1,
+      "expected_failure": "test_saved_excerpt_survives_other_sources_filling_global_cap"
+    },
+    {
+      "command": "timeout 300 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/research/tests/test_research_demand_case_citations.py services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py services/control-plane/bff/tests/test_cited_evidence_list.py services/control-plane/bff/tests/test_bff_b3_management_evidence.py services/control-plane/bff/tests/test_evidence_redaction_fail_closed.py services/search/tests/test_case_file_collector_grant.py scripts/test_dev_acceptance_stage.py -k 'research_demand or retrieval_influence_case_file or cited_evidence_list or bff_b3_management_evidence or evidence_redaction_fail_closed or case_file_collector_grant or rd_case_file_probe'",
+      "environment": "Task-local interpreter from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
+      "passed": 161,
+      "deselected": 444,
+      "warnings": 483,
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": "Existing probe cadence and retention unchanged. No new job, cache, emitter or persistent writer. Zero added stored objects and bytes per day. Each filtered page uses one Research collection read, default 8s BFF deadline, 500-reference cap, 100 rows per page and up to 20 item lookups. The probe retains 50 pages maximum, 60s per request and at most 20 demand samples with five reference IDs each. Added counters are fixed size. In-memory tracking ends with each run.",
+  "residual_findings": [
+    "RC4 / P07 hosted attribution remains unknown. On a version serving this change the existing read-only probe can distinguish a filtered negative, truncation and redaction using the same viewer. If needed, an already authorized owner can compare same-tenant aggregate inline Search ID counts, original evidence group status and item count, and snapshot match counts. No credential change, backfill or new event is needed."
+  ]
+}
