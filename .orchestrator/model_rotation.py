@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from common import config_path, normalize_agent_id, resolved_coordinator_status_root
+from common import config_path, normalize_agent_id
 
 COOLDOWN_FILENAME = "model-rotation-cooldowns.json"
 DEFAULT_COOLDOWN_SECONDS = 900

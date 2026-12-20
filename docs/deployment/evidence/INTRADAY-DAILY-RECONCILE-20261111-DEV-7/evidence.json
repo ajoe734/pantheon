@@ -1,0 +1,271 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-7",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "previous_delivery": "INTRADAY-DAILY-RECONCILE-20261111-DEV-6",
+  "non_interference": {
+    "parent_task": "INTRADAY-DAILY-RECONCILE-20261111 retains its original delivery, PR #7288, external hosted acceptance obligations, and operator decisions untouched.",
+    "concurrent_task_untouched": "DEV-FIX-69A8F96939B2BDAD write scope (intraday_snapshot_projection.py, requirement_state.py, routers/ingest_operations.py, test_intraday_snapshot_projection.py, test_intraday_snapshot_symbol_identity.py) was not modified.",
+    "other_untouched_surfaces": "scripts/cleanup_market_run_files.py (reverted c06cb57175 allowlist entry; byte-identical to origin/dev), services/source_ingestion/intraday_reconcile.py, daily_bars_reader.py, configured.py, docs/operations/storage-manifest.json, and #9009 acceptance files were not modified. services/source_ingestion/intraday_store.py adds only the narrow bounded read-only read_verified_shard_rows helper and zero-file day_reconcile_lock context manager."
+  },
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "base_commit": "0673348d911e405d44629d05f124f644acf2c9d2",
+  "tested_source_commit": "a77be6cb95438e13b57986670527a8c4677c1fcf",
+  "hosted_evidence": false,
+  "reproduction_and_fix": {
+    "base_defect_reproduced": {
+      "commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
+      "scenario": "Isolated IntradayStore + controlled UTC clock running official run_post_close_session across consecutive trading days 2026-11-10 (official absent) and 2026-11-11 (official present for both 2026-11-10 and 2026-11-11, 2330.TWSE, available_time <= now).",
+      "day1_output": {
+        "status": "pending_official",
+        "official_daily_status": "unavailable",
+        "store_status": "accepted",
+        "outcomes": {
+          "2330": "pending_official"
+        },
+        "record_exists": false,
+        "reconciled_rows": 0,
+        "calls": [
+          [
+            "2330",
+            "2026-11-10"
+          ]
+        ]
+      },
+      "day2_output": {
+        "status": "reconciled",
+        "official_daily_status": "available",
+        "day2_outcomes": {
+          "2330": "pass"
+        },
+        "day1_record_exists": false,
+        "day1_reconciled_rows": 0,
+        "day1_store_status": "accepted",
+        "day2_record_exists": true,
+        "day2_reconciled_rows": 271,
+        "calls": [
+          [
+            "2330",
+            "2026-11-10"
+          ],
+          [
+            "2330",
+            "2026-11-11"
+          ]
+        ]
+      }
+    },
+    "fixed_behavior": [
+      "After reconciling session_date, run_post_close_session performs a bounded oldest-first recheck over up to pending_recheck_trading_days (default 5, max 10) prior governed trading days, capped at max_pending_recheck_symbol_days (default/max 200) symbol-days per run, with zero extra provider calls.",
+      "Single-pass official loading eliminates repeated full-store scans (PR #9066 review finding 1, updated rounds 6-7): run_files calls OfficialDaily._read_snapshot once over the union of session_date and pending_targets (reading each tw_price_daily and volume_components file once, matching pending_recheck_trading_days=0, while preserving cross-write-partition delayed rows and conflicts); daily_bars opens one shared DailyBarsReader via _open_daily_bars_reader (reusing DAILY_BARS.dataset without redundant normalized/tw_price_daily path assembly), lists trade_dates() once, reads each requested date partition via _load_daily_bars_single_day (validate_manifest=True on prior pending days; skipping unrelated historical partitions and non-pending middle days), and calls OfficialDaily._load_components once.",
+      "Two-stage bounded manifest-vs-shard verification replaces existence-only checks (PR #9066 review finding 2): Stage 1 validates manifest shape, accepted status, absent quarantine/reconcile records, positive int row_count, shard filename, 64-hex shard_sha256 and content_hash, and regular file size in (0, 1 MiB]. Stage 2 (hard-capped at max_symbol_days per run) reads <= 1 MiB + 1 compressed bytes, checks exact shard_sha256, decompresses <= 8 MiB + 1 bytes, parses non-blank JSONL, checks row_count, symbol/session_date identity, strictly sorted unique bar_start, first_bar_start/last_bar_start bounds, and content_hash. Inconsistent symbol-days are skipped with 0 record, quarantine, or snapshot writes and counted in pending_recheck.skipped_inconsistent_symbol_days.",
+      "Stage 2 bar timestamp and symbol-type validation (PR #9066 round-3 and round-4 review findings on acceptance 2, 3, and 4): _parse_taipei_session_minute enforces a strict ASCII raw-format/precision regex (_PENDING_BAR_TIMESTAMP, rejecting invalid offset minutes such as +07:60, offsets >= 24:00, offset seconds, sub-microsecond truncation such as .0000001+08:00, comma decimals, compact/week ISO forms, and lowercase t/z) before datetime.fromisoformat, catches both ValueError and OverflowError during Taipei and UTC timezone conversions (e.g., 9999-12-31T23:59:00Z and 0001-01-01T00:00:00+08:00), and requires both bar_start and bar_end on every row to be exact, whitespace-free, timezone-aware ISO-8601 timestamps on the exact Asia/Taipei minute of day_iso (second == 0, microsecond == 0), with bar_end == bar_start + 1 minute in UTC, strictly increasing bar_start both lexicographically and as UTC instants (rejecting mixed-offset duplicate instants such as 01:00Z vs 09:00+08:00), and row['symbol'] strictly a str matching safe_sym. Inconsistent prior symbol-days are counted in skipped_inconsistent_symbol_days and skipped with 0 record, quarantine, or snapshot writes while session_date and valid prior siblings continue reconciling normally (verified across both run_files and daily_bars readers plus replay).",
+      "Stage 2 fetch timestamp UTC conversion guard (PR #9066 round-5 review findings on acceptance 2 and 4): _verify_pending_shard_consistency checks every row's fetched_at via intraday_reconcile._parse_ts and only evaluates manifest entry stored_at when no row yielded a parsed fetched_at (matching intraday_reconcile._fetched_at fallback semantics verbatim), returning False on OverflowError (e.g., 0001-01-01T00:00:00+08:00, 9999-12-31T23:59:59-01:00, naive 0001-01-01T00:00:00) so overflowing prior symbol-days are skipped in skipped_inconsistent_symbol_days with 0 record, quarantine, manifest, or snapshot writes. Valid precision, unused overflowing stored_at when rows have valid fetched_at, and fetched_at_unknown pending behavior are preserved. Verified via unit boundary test and scheduled active-universe/schedule + run-scheduled + replay regressions across both run_files and daily_bars readers (valid sibling 2454 reconciles, DAY2 watermark advances to 2026-11-11).",
+      "Stage 0 whole-day prior manifest trust and writability guard (PR #9066 round-2 findings 1-2): _load_trusted_pending_manifest checks each prior manifest before loading official data or reconciling, rejecting unreadable/truncated/non-regular/oversized (>4 MiB) files, non-dict JSON, wrong schema_version/dataset/session_date identity, non-dict symbols, any corrupt or null sibling entry (non-canonical symbol, invalid status, non-bool int row_count < 0, malformed content_hash), and mismatched symbol_count/row_count/content_hash aggregates. Untrusted prior days are skipped entirely with 0 writes (preventing partial quarantine writes on sibling failure), recorded in pending_recheck.skipped_untrusted_manifest_days and compact_outcome().pending_recheck.skipped_untrusted_manifest_days, and never affect session_date or other valid prior days. Stage 1 also rejects symlinks on quarantine, record, and shard paths.",
+      "Reconciled prior days record real reconciled_at and bar_availability_ts (not backdated), and expose DEV-6 official_market ('TWSE' for 2330.TWSE, 'TPEX' for 6488.TPEX, null for coarse/unknown 2317.TW or conflicts/missing rows) on both reconciliation_official_markets and pending_recheck.official_markets_by_date.",
+      "status, reconciliation_summary, reconciliation_outcomes, and projection stay strictly scoped to session_date so configured.py watermark advancement remains truthful. session_date is reconciled before prior pending days so older catch-up writes 0 snapshot bytes when max_closes=60 and a newer session already projected.",
+      "Single-read minute shard verification consolidated in IntradayStore and scanner allowlist reverted (PR #9066 run 50572087236 Test sweep (shard 1) fix, updated rounds 6-7): reverted c06cb57175's 1-line SCAN_FALSE_POSITIVES entry in scripts/cleanup_market_run_files.py (byte-identical to origin/dev) and added strictly read-only IntradayStore.read_verified_shard_rows (O_NOFOLLOW single bounded read, compressed/decompressed caps, sha256, gzip/JSONL parse, row_count, str symbol/session_date/bar_start ordering, bounds, content_hash, and quarantine isolation all on the exact same bytes). Removed direct shard open and unused gzip/hashlib/io/json/zlib/_content_of imports from intraday_backfill.py (looks_like_run_file_reader == False, _SCAN_OPEN == 0 matches). The temporary capture-root subclass used during that CI fix was subsequently removed in round 6; round 7 uses _open_daily_bars_reader + one shared DailyBarsReader reusing DAILY_BARS.dataset, reader_store.bars_dir, and reader_store.manifest_dir without redundant normalized/tw_price_daily path assembly.",
+      "Per-symbol live pending-state guard against stale snapshots and interleaved writes (PR #9066 round-6 finding 1, acceptance 2, 3, 4): _collect_pending_recheck_targets captures manifest entry fingerprint and regular-file shard stat key around Stage 2 verification (_PendingShardTarget, keeping _verify_pending_shard_consistency signature unchanged). Before each pending symbol-day call to reconcile_day, run_post_close_session re-loads the live trusted manifest (and re-loads whenever manifest lstat changes), re-verifies the exact same unquarantined, un-reconciled pending shard, and skips changed targets with 0 writes, 0 unlinks, and 0 snapshot withdrawals (tracked in skipped_state_changed_symbol_days). Defense-in-depth _is_official_pending_before_shard_read runs pending official results with write=False and snapshot_store=None. deferred_symbol_days and cap_reached now derive from total_pending_candidates - selected_symbol_days so skipped state-changed or official-error targets never falsely trigger cap_reached.",
+      "Per-prior-day daily_bars read-error isolation (PR #9066 round-6 finding 2, acceptance 2, 3, 4): _load_official_daily_batch loads session_date unguarded (preserving exact fail-closed ReconcileError protection on the current session) and isolates each prior pending day's OfficialDailyUnavailableError or read/parse error (ReconcileError, OSError, ValueError, KeyError, TypeError, AttributeError, pyarrow.ArrowException) into skipped_official_error_days with 0 writes to that prior day while session_date and other valid prior days continue reconciling and the scheduled watermark advances. Verified across both run_files and daily_bars readers including interleaved replay pass preservation, interleaved quarantine/shard-replacement/pass-vs-conflict skipping, corrupt prior manifest and parquet isolation vs current-day ReconcileError, and scheduled owner path replay.",
+      "Zero-file cross-thread and cross-process day reconciliation lock (PR #9066 round-6 reopen, acceptance 2, 3): added strictly read-only IntradayStore.day_reconcile_lock(session_date) pairing a ref-counted in-process RLock (keyed by os.path.realpath(root) and session_date) with a non-creating fcntl.flock(LOCK_EX) on the existing day_dir directory descriptor (ENOENT/ENOTDIR/ELOOP leave fd=None; zero lock files created on disk). Rejected symlinked day_dir in _load_trusted_pending_manifest, wrapped current-day reconcile_day in day_reconcile_lock(day_iso), and in the pending recheck loop evaluated active_clock() and _is_official_pending_before_shard_read outside the lock before holding day_reconcile_lock(pending_day_iso) across live manifest load/reload, _is_same_pending_target, and reconcile_day (so a stale snapshot skips changed targets with zero writes, unlinks, or snapshot withdrawals). Verified with independent-store concurrent thread clock interleaving and strict mutual-exclusion tests across both run_files and daily_bars modes plus a cross-process flock subprocess probe confirming zero extra files.",
+      "Single DailyBarsReader and single daily_bars/_manifest listing per run (PR #9066 round-6 reopen, acceptance 5): added _load_daily_bars_single_day preserving OfficialDaily._from_daily_bars semantics (Decimal integral quantization, market claims, available_time fallback, line_sha256, content_digest, manifest-change guard) and updated _load_official_daily_batch (daily_bars mode) to instantiate one DailyBarsReader, call trade_dates() once, reuse it across session_date and all prior pending days (shutting down _pool in finally), keep session_date unguarded, isolate prior-day errors into skipped_official_error_days, and call OfficialDaily._load_components once. Verified reader_inits==1 and daily_bars/_manifest iterdir listings==1 for lookback=0, two pending prior days, and non-contiguous gap day.",
+      "Prior daily_bars manifest identity, file list, and aggregate validation (PR #9066 round-7 reopen, acceptance 2, 4): added _is_positive_int and _validate_prior_daily_bars_manifest validating schema_version (v1/v2), dataset, trade_date, key_fields, generation, content_digest, row_count/symbol_count/bytes aggregates, optional columns (preserving daily_bars_manifest.v1 compatibility), non-empty files list, per-file market/path/partition/duplicate/size/symlink/bounds/kind, and file aggregate equality. Enabled validate_manifest=True (with manifest lstat regular-file and <=4 MiB cap) for prior pending days only in _load_official_daily_batch while keeping session_date unguarded; contradictory prior partitions raise ReconcileError and are isolated into skipped_official_error_days with 0 writes to that prior day while session_date and valid prior days reconcile. Replaced hardcoded provenance path and redundant normalized/tw_price_daily path assembly with _open_daily_bars_reader (DAILY_BARS.dataset) and reader_store.bars_dir.name/manifest_dir.name. Verified by 17 new tests: exact empty-files/nonzero-stats repro + repair replay (0 extra provider calls), 14 parametrized identity/stats/path contradictions with valid sibling MON and current DAY2, valid-partition missing-symbol still quarantining as no_official_row, and legacy v1 manifest recheck pass.",
+      "Prior daily_bars Parquet footer metadata verification and narrow Decimal conversion isolation (PR #9066 round-8 reopen, acceptance 2, 4): added bounded caps _MAX_PRIOR_DAILY_BARS_FILES=256 and _MAX_PRIOR_DAILY_BARS_ROW_GROUPS=2048 and updated _validate_prior_daily_bars_manifest to inspect pq.ParquetFile(entry_path).metadata only (no data-page decoding, no open() calls), re-verify regular-file stat keys before/after reading, and verify num_rows, non-empty row groups, required columns (market, symbol, trade_date, close), market/trade_date/symbol row-group statistics, exact file min_symbol/max_symbol bounds, and close null_count/finite stats matching kind (status_only all-null vs price non-null finite) before DailyBarsReader can exclude any file. Added isolate_numeric_errors=False on _load_daily_bars_single_day (True only for prior pending days in _load_official_daily_batch) catching DecimalException solely around OHLCV quantize and wrapping as ReconcileError so prior close/volume=1e30 isolates only that day into skipped_official_error_days with 0 writes while session_date keeps exact decimal.InvalidOperation propagation. Verified by 14 new tests: TWSE+TPEX conflict control, TPEX manifest-only bounds/kind tamper -> conflict on replay, single TWSE manifest-only bounds/kind tamper -> pass on replay (never no_official_row), 4 Parquet/cap contradictions + replay, valid status_only preservation, prior close/volume=1e30 isolated + repair replay (0 extra provider requests), and current-day close=1e30 raising InvalidOperation for lookback 0 and 5.",
+      "Prior daily_bars version-aware manifest columns and Parquet schema/type validation (PR #9066 round-9 reopen, acceptance 2, 4): added _PRIOR_DAILY_BARS_V1_RECONCILE_COLUMNS (market, symbol, trade_date, OHLCV, content_hash), _PRIOR_DAILY_BARS_V2_RECONCILE_COLUMNS (adding available_time), and Arrow type sets in intraday_backfill.py. Updated _validate_prior_daily_bars_manifest to require non-empty unique trimmed columns on v2 manifests, reject duplicate Parquet column names, require exact schema-set match against declared manifest columns when present, require all version-specific reconciliation columns, and check Arrow column types (string/large_string for market/symbol/trade_date/content_hash; floating/integer/decimal for OHLCV; timestamp/string/large_string for available_time) from footer metadata (pf.metadata and pf.schema_arrow, zero data-page decoding, zero open() calls) without restricting null_count on non-key/non-close columns. Contradictions isolate only that prior day into skipped_official_error_days with 0 writes while preserving valid v1 manifests, present null-valued columns, current-day unguarded behavior, and other days. Verified by 17 new tests (127 total in focused file): exact available_time->available_date rename (4643 B unchanged) isolated then pending at 08:00Z and pass at 12:30Z on replay; 5 single-TWSE OHLCV/content_hash renames isolated then pass; 2 dual-market TPEX-only volume/high renames isolated then official_row_conflict on replay; 8 v2/v1 schema declaration and Arrow type contradictions isolated then pass; and valid null-valued columns plus current-day rename preservation (lookback 0 and 5), all with 0 extra provider requests on replay.",
+      "Prior daily_bars timestamp decode OverflowError isolation (PR #9066 round-10 reopen, acceptance 2, 4): added keyword-only isolate_decode_errors=False to _load_daily_bars_single_day (enabled only for prior pending days in _load_official_daily_batch; current session_date stays False so exact OverflowError propagation is preserved). Wrapped solely the _reconcile_read_daily_bars_range call to convert built-in OverflowError raised by daily_bars_reader.py:155 table.to_pylist() into ReconcileError, keeping _is_isolated_prior_daily_bars_error free of global OverflowError handling. Out-of-range prior days record skipped_official_error_days[day]='official_daily_read_error' and remain accepted/pending with zero record, quarantine, manifest, or snapshot writes while valid sibling MON and current DAY2 reconcile and the scheduled watermark advances. Verified by 8 new offline tests (135 total in focused file) covering both upper (253402300800000000) and lower (-62135596800000001) timestamp bounds on the scheduled owner path (with repair replay at 0 extra provider calls), direct run_post_close_session, and current-day OverflowError preservation for lookback 0 and 5."
+    ],
+    "scanner_failure_reproduced_and_resolved": {
+      "ci_run_id": 50572087236,
+      "ci_head_sha": "69039fad7263d0bbad9729826435466895913eed",
+      "failed_jobs": [
+        "Test sweep (shard 1) job 156046399648 step 5 (Run sweep shard): scripts/test_cleanup_market_run_files.py::test_every_run_file_reader_in_the_code_is_listed AssertionError ['services/source_ingestion/intraday_backfill.py']",
+        "Service suites job 156051987953 step 2 (Require every leg to succeed): rollup failure caused solely by Test sweep (shard 1)",
+        "Smoke acceptance job 156046399636: cancelled when subsequent push superseded the run"
+      ],
+      "direct_daily_read_audit": "Zero direct tw_price_daily run-file reads in intraday_backfill.py or intraday_store.py; run_files mode delegates to OfficialDaily._read_snapshot in services/source_ingestion/intraday_reconcile.py (listed in KNOWN_RUN_FILE_READERS with switched=True), and daily_bars mode reads governed Parquet partitions through one shared DailyBarsReader via _open_daily_bars_reader + _load_daily_bars_single_day (using DAILY_BARS.dataset, bars_dir, and manifest_dir) plus OfficialDaily._load_components.",
+      "local_reproduction_after_revert": "After removing c06cb57175's line from scripts/cleanup_market_run_files.py, pytest scripts/test_cleanup_market_run_files.py -k test_every_run_file_reader_in_the_code_is_listed reproduced the exact AssertionError ['services/source_ingestion/intraday_backfill.py'].",
+      "resolution": "Moved bounded single-read tw_price_1m shard verification and parsing into IntradayStore.read_verified_shard_rows (intraday_store.py remains in SCAN_FALSE_POSITIVES on origin/dev with looks_like_run_file_reader == True) and removed direct shard open and redundant normalized/tw_price_daily path assembly from intraday_backfill.py (looks_like_run_file_reader == False, _SCAN_OPEN == 0), reusing DAILY_BARS.dataset and DailyBarsReader.bars_dir/manifest_dir via _open_daily_bars_reader. scripts/cleanup_market_run_files.py is byte-identical to origin/dev and excluded from PR diff."
+    },
+    "dev6_market_field_verification": "Verified against merged PR #9065 (104fe995cf): both run_files and daily_bars modes return official_market='TWSE' (2330.TWSE), 'TPEX' (6488.TPEX), null (2317.TW, conflicts, no_official_row), and 'TWSE' on resolved tolerance fail (2412.TWSE)."
+  },
+  "bounds_and_contract": {
+    "entry_point": "services.source_ingestion.intraday_backfill.run_post_close_session",
+    "constants": {
+      "DEFAULT_PENDING_RECHECK_TRADING_DAYS": 5,
+      "MAX_PENDING_RECHECK_TRADING_DAYS": 10,
+      "DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS": 200,
+      "MAX_PENDING_RECHECK_SYMBOL_DAYS": 200,
+      "_MAX_PENDING_MANIFEST_BYTES": 4194304,
+      "_MAX_PENDING_SHARD_COMPRESSED_BYTES": 1048576,
+      "_MAX_PENDING_SHARD_DECOMPRESSED_BYTES": 8388608,
+      "DEFAULT_MAX_VERIFIED_MANIFEST_BYTES": 4194304,
+      "DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES": 1048576,
+      "DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES": 8388608,
+      "_MAX_PRIOR_DAILY_BARS_FILES": 256,
+      "_MAX_PRIOR_DAILY_BARS_ROW_GROUPS": 2048
+    },
+    "store_read_verified_shard_rows": "IntradayStore.read_verified_shard_rows(symbol, session_date, *, manifest_entry=None, max_compressed_bytes=1 MiB, max_decompressed_bytes=8 MiB) validates positive caps (ValueError otherwise), safe symbol/date, manifest regular file <=4 MiB when manifest_entry is omitted, accepted status, absent non-symlink quarantine path, positive non-bool int row_count, exact shard filename, lowercase 64-hex shard_sha256 and content_hash, and performs a single O_NOFOLLOW os.open + fstat regular-file bounded read (<= max_compressed_bytes + 1). Compressed shard_sha256 verification, bounded gzip decompression (<= max_decompressed_bytes + 1), UTF-8 JSONL parsing, row_count, dict rows, str symbol/session_date/non-empty bar_start, strict lexicographic bar_start ordering, first/last bar bounds, and content_hash all operate on the exact same bytes (no TOCTOU, strictly read-only).",
+    "calendar_walk": "_prior_governed_trading_days walks backwards via governed _trading_day_gate up to max(lookback_trading_days * 6, 35) calendar steps, returning chronological oldest-first trading days (crosses weekends and Taiwan holidays such as 2026-10-09 without directory listing).",
+    "provably_pending_predicate": [
+      "Stage 0 (per prior day before official loading/reconciliation): manifest is a regular non-symlink file with 0 < size <= 4 MiB, parses as a JSON dict with exact schema_version ('tw_price_1m_manifest.v1'), dataset ('tw_price_1m'), and session_date (== day_iso), dict symbols whose keys are all canonical safe symbol strings and whose entries are all dicts with status in COMPLETE_STATUSES, non-bool int row_count >= 0, content_hash None or lowercase 64-hex, and exact symbol_count, row_count, and content_hash aggregate integrity.",
+      "Stage 1 (O(1) per entry): entry is Mapping, status == 'accepted', absent non-symlink quarantine and reconciliation record files, positive non-bool int row_count, entry.shard == shard_path.name, valid lowercase 64-hex shard_sha256 and content_hash, regular non-symlink shard file with 0 < size <= 1 MiB.",
+      "Stage 2 (hard-capped at max_symbol_days verifications/run): delegates single-read no-follow shard verification and JSONL parsing to IntradayStore.read_verified_shard_rows (bounded read <= 1 MiB + 1, exact shard_sha256 match, gzip decompress <= 8 MiB + 1 non-empty, valid UTF-8 JSONL rows matching row_count, isinstance(symbol, str) with symbol.upper() == safe_sym, session_date == day_iso, non-empty str bar_start strictly sorted lexicographically, first_bar_start/last_bar_start match when present, and exact content_hash match on the exact same bytes), then validates reconciliation/projection timestamps on those exact rows: bar_start and bar_end matching strict ASCII ISO-8601 format/precision regex _PENDING_BAR_TIMESTAMP (offset hours 00..23, minutes 00..59, at most 6 fractional digits plus trailing zeros, no offset seconds/comma decimals/compact or week forms/lowercase t or z), parsed and converted to Asia/Taipei and UTC without ValueError or OverflowError, on the exact Taipei minute of day_iso (second == 0, microsecond == 0) with bar_end == bar_start + 1m in UTC, strictly increasing bar_start as UTC instants, and every row fetched_at plus the actually-used manifest stored_at fallback (only when no row yields a parsed fetched_at) converting to UTC via intraday_reconcile._parse_ts without OverflowError."
+    ],
+    "manifest_key_preservation": "Exact manifest symbol key is preserved when invoking _load_official_daily_batch and reconcile_day, so venue-qualified keys (e.g., 2330.TWSE) still detect cross-market conflict against opposite-market official rows (2330.TPEX).",
+    "fail_closed_invariants": [
+      "Invalid pending_recheck_trading_days (<0 or >10) or max_pending_recheck_symbol_days (<0 or >200) raises SourceEvidenceError with 0 provider calls.",
+      "run_files reader available_time contract: provisional collector closes (collector_close.provisional=true / official=false), absent partitions, future OR missing available_time, and pending volume components remain pending_official with 0 writes.",
+      "daily_bars reader available_time contract (PR #9066 round-2 finding 3): absent partitions, future available_time (> now), and pending volume components remain pending_official with 0 writes; missing/null available_time preserves the existing OfficialDaily._from_daily_bars selector fallback to {trade_date}T06:30:00Z (14:30+08:00) and resolves to pass when now >= 06:30Z (tested separately from run_files; selector rule unchanged).",
+      "Untrusted prior-day manifests (unreadable/truncated JSON, non-object JSON, wrong identity, non-dict symbols, any corrupt/null sibling entry, or aggregate integrity mismatch) skip that entire prior day before official loading/reconciliation, record {day: reason} in skipped_untrusted_manifest_days, perform 0 quarantine/record/manifest/snapshot writes (preventing partial quarantine writes), and never affect session_date or other valid prior days; individual inconsistent symbol-days on valid manifests skip only that symbol-day (skipped_inconsistent_symbol_days); corrupt official files propagate fail-closed (only OfficialDailyUnavailableError degrades to pending_official)."
+    ],
+    "result_extension": "PostCloseIntradayResult adds backward-compatible defaulted fields reconciliation_official_markets and pending_recheck (including skipped_inconsistent_symbol_days, skipped_untrusted_manifest_days, skipped_official_error_days, and skipped_state_changed_symbol_days); compact_outcome().pending_recheck retains an O(1)-size summary including skipped_untrusted_manifest_days and skipped_official_error_days (each bounded to <=10 prior days), skipped_inconsistent_symbol_days, and skipped_state_changed_symbol_days (no per-symbol maps)."
+  },
+  "verification": {
+    "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow from $PANTHEON_DEPENDENCY_PYTHON.",
+    "cleanup_reader_scan": {
+      "command": "python -m pytest -q scripts/test_cleanup_market_run_files.py --tb=short",
+      "passed": 60,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 12.88,
+      "exit": 0
+    },
+    "focused": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_pending_official_recheck.py --tb=short",
+      "passed": 135,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 225.38,
+      "exit": 0,
+      "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
+    },
+    "regression": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_readmission_timestamps.py services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py --tb=short",
+      "passed": 202,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 268.76,
+      "exit": 0,
+      "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
+    },
+    "acceptance_compat": {
+      "command": "python -m pytest -q acceptance/test_intraday_hosted.py --tb=short",
+      "passed": 348,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 224.52,
+      "exit": 0
+    },
+    "ci_guards": {
+      "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check && python -m pytest -q scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py --tb=short",
+      "passed": 44,
+      "skipped": 0,
+      "failed": 0,
+      "duration_seconds": 8.12,
+      "exit": 0
+    },
+    "total_tests_passed": 789,
+    "diff_name_only_contract": {
+      "command": "git diff origin/dev...HEAD --name-only",
+      "files": [
+        "docs/deployment/evidence/INTRADAY-DAILY-RECONCILE-20261111-DEV-7/evidence.json",
+        "services/source_ingestion/intraday_backfill.py",
+        "services/source_ingestion/intraday_store.py",
+        "services/source_ingestion/tests/test_intraday_pending_official_recheck.py"
+      ],
+      "scripts_cleanup_market_run_files_unchanged_vs_origin_dev": true,
+      "exit": 0
+    },
+    "diff_check": {
+      "command": "git diff origin/dev...HEAD --check",
+      "exit": 0
+    },
+    "diff_budget": {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit": 0
+    }
+  },
+  "runtime_budget": {
+    "manifest_reference": "docs/operations/storage-manifest.json lines 7812-7838 ('Scheduled post-close Taiwan 1-minute KBar writer (tw-finmind-kbar-1m -> K2 IntradayStore, K3 intraday_reconcile, K4 tw_price_1m snapshot projection)')",
+    "new_scheduler_or_writer": false,
+    "cadence": "Unchanged: runs at most once per governed TW trading session at/after 15:50 Asia/Taipei inside existing run_post_close_session; 0 prior manifest reads on non_trading_day and not_yet_published early returns.",
+    "measured_offline_200_symbols": {
+      "fixture": "200 uniform symbols (0001..0200, 271 bars/symbol, run_files mode, isolated IntradayStore + temp LatestMarketSnapshotStore, max_closes=60; offline measurement, not hosted).",
+      "steady_state_5_prior_days_passed": {
+        "prior_manifest_size_bytes": 101271,
+        "prior_manifest_reads": 5,
+        "prior_manifest_read_bytes": 506355,
+        "stage2_shard_reads": 0,
+        "extra_official_daily_scans": 0,
+        "writes_bytes": 0,
+        "compact_outcome_bytes": 1244,
+        "compact_outcome_bytes_with_recheck_disabled": 1240
+      },
+      "catchup_200_pass_while_current_day_pending": {
+        "day1_manifest_size_bytes": 101271,
+        "day1_manifest_reads": 802,
+        "day1_manifest_read_bytes": 81219342,
+        "day1_manifest_writes": 0,
+        "manifest_reread_breakdown": "1 _collect_pending_recheck_targets + 1 live _load_trusted_pending_manifest + 200 per-symbol reconcile_day + 200 reconcile_symbol_day + 200 store.read_rows + 200 read_reconciled_rows (total 802 reads; measured on 3bd4721fdf)",
+        "day1_shard_reads": 800,
+        "day1_shard_read_bytes": 1511860,
+        "day1_shard_reads_observed_open_hook": 600,
+        "day1_shard_read_bytes_observed_open_hook": 1133895,
+        "shard_read_breakdown": "200 IntradayStore.read_verified_shard_rows (O_NOFOLLOW single read) + 200 store.read_rows + 200 _file_sha (io.open) + 200 _read_gz_lines (377,965 B/pass; 0 extra passes vs prior baseline)",
+        "day1_reconciled_json_total_bytes": 332892,
+        "snapshot_journal_bytes": 3883600,
+        "snapshot_sqlite_mode_index_bytes": 169984,
+        "snapshot_sqlite_mode_detail": "current.sqlite3=137,216 B, -shm=32,768 B, -wal=0 B; exported JSONL=3,883,600 B (runtime.py throttles export with MARKET_SNAPSHOT_EXPORT_INTERVAL_SECONDS default 3600s)",
+        "compact_outcome_bytes": 1306,
+        "compact_outcome_bytes_note": "Re-measured on 3bd4721fdf with 200-symbol snapshot store and 200 passing catch-up symbol-days."
+      },
+      "catchup_200_pass_after_newer_day_projected": {
+        "store_mode": "journal",
+        "max_closes": 60,
+        "snapshot_journal_before_bytes": 3883600,
+        "snapshot_journal_after_bytes": 3883600,
+        "snapshot_journal_delta_bytes": 0,
+        "updated_snapshot_count": 0
+      },
+      "catchup_200_fail_quarantined_while_current_day_pending": {
+        "day1_manifest_size_before_bytes": 101271,
+        "day1_manifest_size_after_bytes": 64871,
+        "day1_manifest_reads": 1001,
+        "day1_manifest_read_bytes": 83263271,
+        "day1_manifest_writes": 200,
+        "day1_manifest_write_bytes": 16596000,
+        "manifest_io_note": "200 atomic in-place rewrites during quarantine_symbol_day; 1 manifest file retained on disk (shrinks as quarantined entries drop bar bounds and shard_sha256)",
+        "day1_shard_reads": 400,
+        "day1_shard_read_bytes": 755930,
+        "shard_read_breakdown": "200 IntradayStore.read_verified_shard_rows + 200 store.read_rows (377,965 B/pass)",
+        "day1_quarantine_json_total_bytes": 387092,
+        "snapshot_journal_delta_bytes": 0
+      }
+    },
+    "upper_bound_per_run": {
+      "extra_provider_requests": 0,
+      "extra_full_store_official_scans": 0,
+      "official_daily_reads": "run_files: 1 pass over tw_price_daily and 1 pass over volume_components (same as disabled). daily_bars: 1 DailyBarsReader instance and 1 daily_bars/_manifest directory listing (same as pending_recheck_trading_days=0), <=11 requested date partitions (1 current + <=10 prior, skipping non-pending middle days and unrelated dates) + 1 volume_components pass; 0 lock files / 0 new persistent storage.",
+      "stage1_prior_manifest_scans": "<=10 files (~1.01-1.31 MiB at 101-130.5 KiB/manifest for uniform-realistic 200-symbol sessions)",
+      "stage2_shard_verifications": "<=200 shards/run (hard byte caps 1 MiB compressed / 8 MiB decompressed per shard; theoretical ceiling 200 MiB compressed / 1.6 GiB decompressed; normal 271-bar shards ~378-636 KiB compressed/200)",
+      "manifest_reread_and_rewrite_ceiling": "Single pending day with 200 symbols (per-symbol live state guard): all-pass <=802 manifest reads (~77.46 MiB, 0 writes); all-quarantine <=1001 manifest reads (~79.41 MiB) and <=200 atomic rewrites (~15.83 MiB write I/O, 1 file retained in-place). Sparse 200 pending symbol-days across 10 prior days: <=820 manifest reads on all-pass.",
+      "reconciled_or_quarantine_writes": "<=200 reconciled JSON (~333 KiB uniform / ~570 KiB realistic) or <=200 quarantine JSON (~308 KiB), merely deferred from their original day.",
+      "snapshot_writes": "0 B when newer session already projected with max_closes=60 or when all rechecked rows fail. Up to 200 appends (~3.88-3.91 MiB in journal mode; bounded .current.sqlite3 in sqlite mode) when current session is pending_official or max_closes > 271 prepends older bars."
+    },
+    "growth_per_day": "Net steady-state disk delta: 0 B/day for raw/normalized/reconciled/quarantine/snapshot stores (delayed symbol-days reconcile once instead of never); compact_outcome() inside existing connector_config.jsonl stays fixed O(1) (1,244 B steady / 1,306 B catch-up, independent of symbol count; skipped_untrusted_manifest_days and skipped_official_error_days each bounded to <=10 days). Total daily growth remains dominated by existing manifest entry (~1.80 MiB/day IntradayStore combined; latest_market_snapshots.jsonl bounded to max_closes=60 in sqlite mode).",
+    "cap": "MAX_PENDING_RECHECK_TRADING_DAYS=10 (default 5); MAX_PENDING_RECHECK_SYMBOL_DAYS=200 (default 200); DEFAULT_MAX_VERIFIED_MANIFEST_BYTES=_MAX_PENDING_MANIFEST_BYTES=4 MiB; DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES=_MAX_PENDING_SHARD_COMPRESSED_BYTES=1 MiB; DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES=_MAX_PENDING_SHARD_DECOMPRESSED_BYTES=8 MiB; existing INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION=200, FINMIND_KBAR_HOURLY_SELF_LIMIT=4500, DISK_FLOOR_BYTES=20 GiB, MAX_OFFICIAL_ROW_REFS=8, and atomic in-place overwrite per (symbol, session_date) unchanged.",
+    "cleanup": "Unchanged from docs/operations/storage-manifest.json: atomic in-place overwrite per symbol-day; 730-day rolling raw/normalized retention via IntradayStore.prune() (not invoked by scheduled post-close runs) and 90-day resolved quarantine expiry (QUARANTINE_RESOLVED_EXPIRY_DAYS=90). Existing disclosed RC3 follow-ups remain unchanged: normalized/tw_price_1m_reconciled/ retention, _logs/tw_price_1m_prune.jsonl, connector_config.jsonl, and journal-mode latest_market_snapshots.jsonl."
+  },
+  "handoff_and_reintegration": {
+    "parent_task": "INTRADAY-DAILY-RECONCILE-20261111",
+    "next_step_after_merge": "After independent review by Codex2, CI, and normal merge to dev, the parent task INTRADAY-DAILY-RECONCILE-20261111 continues on the existing scheduled weekday post-close runs (no manual backfill or forced provider calls) to observe hosted resolution of delayed official daily rows and accumulate the required two-week real pass rate."
+  },
+  "residual_findings": [
+    {
+      "class": "RC1 required-check reliability",
+      "scope": "outside_task_scope",
+      "source": "PR #9066 prior head e3324b6e4a, GitHub Actions run 50566546084 job 156028905522 (Service suites (postgres))",
+      "detail": "Four postgres service suite groups did not run due to '/usr/bin/python3: No module named pytest' in the CI container environment (reported by Codex2 review). Flagged for coordinator tracking; not modified by this task."
+    }
+  ]
+}

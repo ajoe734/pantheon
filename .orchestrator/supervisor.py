@@ -1211,7 +1211,7 @@ def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, An
             assistant_dev_bridge_allowed_repositories(config)
         ),
     }
-    persona_gap_pump = run_persona_tool_gap_pump(repo_root, settings, state)
+    run_persona_tool_gap_pump(repo_root, settings, state)
     result = drain_task_packet_inbox(
         repo_root=str(repo_root),
         inbox_dir=settings.get("inbox_path") or settings.get("inbox_dir"),
@@ -2012,6 +2012,11 @@ def review_decision_intent_replay_eligible(
 
 
 
+def _provider_delivery_mode(config: dict[str, Any], provider_id: str) -> str:
+    provider = provider_config_for(config, provider_id)
+    return str(provider.get("delivery_mode") or provider_id).strip().lower()
+
+
 def idle_delivery_health_refresh_targets(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -2081,6 +2086,9 @@ def idle_delivery_health_refresh_targets(
                 or not endpoint.provider_id
                 or not endpoint.account_id
             ):
+                continue
+            # Antigravity usage is requested by dispatch or recovery, never by idle polling.
+            if _provider_delivery_mode(config, endpoint.provider_id) == "antigravity":
                 continue
             _reason, target = rewrite_dispatch_admission.health_gate_for_endpoint(
                 endpoint_id=endpoint_id,
@@ -2656,60 +2664,39 @@ def probe_demanded_delivery_health(
     """
 
     max_refresh = delivery_health_settings(config)["refresh_max_per_cycle"]
-    endpoint_ids: list[str] = []
-    demand_flags: dict[str, bool] = {}
+    # Bound distinct endpoints, but merge later requests for an admitted one.
+    requests: dict[str, bool] = {}
     for raw in demands:
-        if not isinstance(raw, Mapping) or str(raw.get("scope") or "") != "endpoint":
+        if not isinstance(raw, Mapping) or raw.get("scope") != "endpoint":
             continue
         endpoint_id = normalize_agent_id(str(raw.get("id") or ""))
-        if endpoint_id and endpoint_id not in endpoint_ids:
-            endpoint_ids.append(endpoint_id)
-            if raw.get("check_capacity"):
-                demand_flags[endpoint_id] = True
-        elif endpoint_id and raw.get("check_capacity"):
-            demand_flags[endpoint_id] = True
-        if len(endpoint_ids) >= max_refresh:
-            break
+        if endpoint_id and (endpoint_id in requests or len(requests) < max_refresh):
+            requests[endpoint_id] = requests.get(endpoint_id, False) or bool(raw.get("check_capacity"))
 
     health = runtime_delivery_health(state) if state is not None else {}
-    accounts = health.get("accounts", {}) if isinstance(health, Mapping) else {}
-
     observations: list[dict[str, Any]] = []
-    for endpoint_id in endpoint_ids:
+    for endpoint_id, check_capacity in requests.items():
         provider_id = agent_provider_key(config, endpoint_id)
-        account_id = agent_account_id(config, endpoint_id)
+        account_id = provider_account_id(config, provider_id)
         if not provider_id or not account_id:
             continue
-        account_entry = (
-            rewrite_provider_health.account_health_entry(health, account_id)
-            if isinstance(health, Mapping)
-            else {}
-        )
-        if account_entry.get("state") == "unknown" and isinstance(health, Mapping):
-            accounts_bucket = health.get("accounts", {})
-            if isinstance(accounts_bucket, Mapping):
-                for k in accounts_bucket:
-                    if normalize_agent_id(str(k)) == account_id:
-                        account_entry = rewrite_provider_health.account_health_entry(health, str(k))
+        delivery_mode = _provider_delivery_mode(config, provider_id)
+        if delivery_mode == "claude_cli" and not check_capacity:
+            account = rewrite_provider_health.account_health_entry(health, account_id)
+            if account["state"] == "unknown":
+                for key in health.get("accounts", {}):
+                    if normalize_agent_id(key) == account_id:
+                        account = rewrite_provider_health.account_health_entry(health, key)
                         break
-        needs_capacity = (
-            demand_flags.get(endpoint_id, False)
-            or account_entry.get("state") != "healthy"
-            or account_entry.get("reason_kind") in (
-                "quota_terminal",
-                "quota",
-                "quota_reached",
-                "capacity",
-                "capacity_retryable",
+            check_capacity = (
+                account["state"] != "healthy"
+                or account.get("reason_kind") in {
+                    "quota_terminal", "quota", "quota_reached", "capacity", "capacity_retryable",
+                }
+                or bool(account.get("quota_reset_at"))
             )
-            or bool(account_entry.get("quota_reset_at"))
-        )
         probe_kwargs: dict[str, Any] = {"force": True}
-        provider_cfg = (config.get("providers", {}) or {}).get(provider_id, {}) or {}
-        delivery_mode = str(provider_cfg.get("delivery_mode") or provider_id).strip().lower()
-        if delivery_mode == "antigravity" or (
-            needs_capacity and (delivery_mode == "claude_cli" or demand_flags.get(endpoint_id, False))
-        ):
+        if check_capacity or delivery_mode == "antigravity":
             probe_kwargs["check_capacity"] = True
         probe = _safe_phase(
             f"probe_delivery_health:{endpoint_id}",
@@ -4119,7 +4106,6 @@ def process_queue(
         event_id = event.get("event_id")
         if not event_id:
             continue
-        existing_record = state.get("queue", {}).get("events", {}).get(event_id, {})
         record = queue_status(state, event_id)
         event_key = str(event.get("event_key") or "")
         if event_key and record.get("event_key") != event_key:
@@ -6061,7 +6047,6 @@ def worker_lease_progress_is_fresh(
     worker: dict[str, Any],
     now: datetime | None = None,
 ) -> bool:
-    settings = worker_runtime_settings(config)
     now_dt = now or datetime.now(timezone.utc)
     # A worker legitimately blocked on an unresolved tool-use approval has no
     # observable progress signal by design for as long as the approval stays
@@ -9786,31 +9771,6 @@ def worker_prepared_review_head(worker: dict[str, Any]) -> bool:
     }
 
 
-def owner_worker_canonical_handoff_status(
-    config: dict[str, Any],
-    worker: dict[str, Any],
-    task: dict[str, Any] | None,
-    *,
-    activity_events: list[dict[str, Any]] | None = None,
-) -> str | None:
-    """Return the canonical outcome reached by this exact owner worker.
-
-    Once an owned implementation run advances its task to review, reviewer
-    approval, or done, that task transition is the worker's durable outcome.
-    Failure-log scanning and assignment mismatch handling must not reinterpret
-    the old owner process as a missing result after responsibility has moved to
-    the reviewer.
-    """
-
-    return canonical_worker_terminal_status(
-        config,
-        worker,
-        task,
-        activity_events=activity_events,
-        required_role="owner",
-    )
-
-
 def _coerce_observed_worker_task_generation(raw_gen: Any) -> int | None:
     """Parse a worker-observed task generation without ever guessing one.
 
@@ -13373,33 +13333,12 @@ def poll_worker_completion_stage(
                 )
                 return {"changed": True, "stop": True}
             return {"changed": False, "stop": True}
-        generic_failure_summary = summarize_failure_reason(
-            GENERIC_WORKER_EXIT_REASON,
-            str(worker.get("provider") or worker.get("agent_id") or ""),
-        )
-        raw_ref = write_failure_evidence(
+        write_failure_evidence(
             config,
             worker=worker,
             reason=GENERIC_WORKER_EXIT_REASON,
             failure_kind="generic_exit",
         )
-        worker["status"] = "failed"
-        worker["last_event_at"] = utc_now()
-        worker["last_error"] = GENERIC_WORKER_EXIT_REASON
-        write_activity_log(
-            config,
-            {
-                "type": "worker_failed",
-                "provider": worker.get("provider"),
-                "task_id": worker.get("task_id"),
-                "message": worker["last_error"],
-                "worker_run_id": worker["run_id"],
-                "pr_url": worker.get("pr_url"),
-                "session_url": worker.get("session_url"),
-            },
-        )
-        finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
-        return {"changed": True, "stop": True}
 
     worker["status"] = "failed"
     worker["last_event_at"] = utc_now()
@@ -17843,10 +17782,6 @@ def explain_dispatch_for_task(
 
     status = status if isinstance(status, dict) else load_status(config)
     settings = ready_dispatch_settings(config)
-    schema = config.get("schema", {})
-    tasks_path = schema.get("tasks_path", "tasks")
-    task_id_field = schema.get("task_id_field", "id")
-    tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
     task_map = task_index_from_status(config, status)
     task = task_map.get(task_id)
     if task is None:
@@ -18402,13 +18337,9 @@ def run_once(
             THIS_DIR.parent,
             quiet=quiet,
         )
-        probe_targets = list(queued_health_refresh_demand)
-        for target in dispatch_plan.get("health_refresh_targets", []):
-            if target not in probe_targets:
-                probe_targets.append(target)
         delivery_health_observations = probe_demanded_delivery_health(
             config,
-            probe_targets,
+            [*queued_health_refresh_demand, *dispatch_plan.get("health_refresh_targets", [])],
             quiet=quiet,
             state=maintenance_runtime_snapshot,
         )

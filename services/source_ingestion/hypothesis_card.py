@@ -170,6 +170,11 @@ def hypothesis_card_model_schema() -> dict[str, Any]:
         "type": "object",
         "additionalProperties": False,
         "required": ["is_abstained", "hypothesis_card"],
+        # Reject contradictory answers before the client normalizes either
+        # a null card or an abstention flag into a reusable abstention.
+        "if": {"properties": {"is_abstained": {"const": True}}},
+        "then": {"properties": {"hypothesis_card": {"type": "null"}}},
+        "else": {"properties": {"hypothesis_card": {"type": "object"}}},
         "properties": {
             "is_abstained": {"type": "boolean"},
             "abstention_reason": {"type": ["string", "null"], "maxLength": ABSTENTION_REASON_MAX_CHARS},

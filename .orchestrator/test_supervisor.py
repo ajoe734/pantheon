@@ -6308,6 +6308,22 @@ class AccountHealthAndRecoveryContractTests(unittest.TestCase):
         self.assertEqual(observations[0]["endpoint_id"], "codex")
         probe.assert_called_once_with(self.config, "codex", force=True)
 
+    def test_duplicate_capacity_request_survives_endpoint_limit(self) -> None:
+        self.config["delivery_health"] = {"refresh_max_per_cycle": 1}
+        requests = [
+            {"scope": "endpoint", "id": "codex"},
+            {"scope": "endpoint", "id": "codex2"},
+            {"scope": "endpoint", "id": "codex", "check_capacity": True},
+        ]
+        with mock.patch.object(supervisor, "probe_provider_auth", return_value={"ready": True}) as probe:
+            supervisor.probe_demanded_delivery_health(self.config, requests, quiet=True)
+        probe.assert_called_once_with(self.config, "codex", force=True, check_capacity=True)
+
+    def test_idle_refresh_skips_antigravity_even_on_a_custom_provider(self) -> None:
+        self.config["providers"]["codex2"]["delivery_mode"] = "antigravity"
+        targets = supervisor.idle_delivery_health_refresh_targets(self.config, {})
+        self.assertEqual(targets, [{"scope": "endpoint", "id": "codex"}])
+
     def test_probe_demanded_delivery_health_checks_capacity_when_account_has_quota_failure(self) -> None:
         self.config["agents"]["claude"] = {
             "display_name": "Claude",
@@ -12568,8 +12584,7 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
             )
         )
 
-        # A required_role="owner" caller (e.g. owner_worker_canonical_handoff_status)
-        # must not be satisfied by a reviewer's reopen either.
+        # A reviewer reopening a task cannot satisfy an owner-only handoff.
         self.assertIsNone(
             supervisor.canonical_worker_terminal_status(
                 config,

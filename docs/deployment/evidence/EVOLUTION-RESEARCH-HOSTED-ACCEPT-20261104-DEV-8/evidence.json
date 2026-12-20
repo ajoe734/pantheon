@@ -1,0 +1,176 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-8",
+  "development_for": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "previous_delivery": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-7",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "scope": "RC2 offline Research retrain candidate verification. The original task retains its delivery, hosted verification and real human approval. No hosted access or changes to the parent candidate.",
+  "base_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
+  "dev7_merge": "80c1416b3848f2ed4897375e04b8962ef0230e38",
+  "tested_source_sha": "8c2779f67c35ebeeeaa3d37a201cd26c16fe93ab",
+  "source_blobs": {
+    "scripts/test_run_evolution_program_simulation.py": "3754c902c6bfb9f7e79d8a0af72b8fee08bcbbfd",
+    "services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py": "3990ca60c2d5f79f0688a2cd7077257ccfe39287",
+    "services/research/alpha_replication/evolution_search.py": "be1d0947afba60cb0d90b6dd8004310abe89691c",
+    "services/research/alpha_replication/test_evolution_executor_case_file.py": "06d8666fcfdd19d19385ac65d2fe751bf4585b60",
+    "services/research/main.py": "bbfb93cd8a1feab01f4f81819484e316aa562bc1",
+    "services/research/tests/test_retrain_executor_real_auth.py": "abb3dcaea0eeb652bbde0d0773a1045e826fdcf3"
+  },
+  "ownership": "At dispatch, the only active task declaring services/research/main.py was DEV-8. MEMORY-WRITEBACK-WIRING-20261112 was blocked. Its d0397ad1cc ancestor and Memory code remain intact.",
+  "original_receipt": {
+    "pr": 8908,
+    "merge_sha": "bae4c159b88f58e566475eca797f52abe372f2fc",
+    "path": "docs/deployment/evidence/EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV/evidence.json",
+    "blob": "91e956b30f651bfb655a08b32b3a9091ec3c609e",
+    "section": "simulations.better",
+    "decision_id": "evo-sweep-inc-drift-db1ab5760150",
+    "run_id": "rrun-20261214-001",
+    "oos": "artifact-sim-isolated-20261107-v1-retrain-2ada480473",
+    "registry": "artifact-sim-isolated-20261107-v1-retrain-c357d4eb53",
+    "version": "1.1.0"
+  },
+  "reproduction": {
+    "commit": "b79abe59236c74ceb0a67cf48c3363b1f38381bf",
+    "command": "timeout 240 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no services/research/tests/test_retrain_executor_real_auth.py -k existing_candidate",
+    "exit": 1,
+    "observed": "Before the fix both initial-read and after-409 returned candidate_created for a different decision and lookback. Same-ID content conflicts alone return 400. The regression takes the version with a sibling, observes a real 409 and inserts the foreign ID before the executor GET.",
+    "review_reopen": {
+      "reviewed_head": "aa13b8994144f19bec7891e415d4c9e4bd8ac8d7",
+      "initial_suite": "Both reviewer modules returned exit 1 with 5 failures and 27 passes.",
+      "test_anchor": "e1c92e7cca78f2f3baebefeff8399fb4cfe8cc4c",
+      "command": "timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/red.xml\" services/research/tests/test_retrain_executor_real_auth.py -k approved_child",
+      "exit": 1,
+      "observed": "Both pool and non-pool restarts incorrectly rejected the approved child before the repair."
+    },
+    "prior_fixture_failures": {
+      "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-review\" MPLCONFIGDIR=\"$TMPDIR/mpl-review\" timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/review.xml\" services/research/alpha_replication/test_evolution_executor_case_file.py services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py",
+      "exit": 1,
+      "passed": 29,
+      "skipped": 0,
+      "seconds": 100.329,
+      "by_module": {
+        "services.research.alpha_replication.test_evolution_executor_case_file": 20,
+        "services.control-plane.bff.tests.test_evolution_program_approval_dispatch": 9
+      },
+      "failures": [
+        "test_retrain_child_keeps_context_in_registry_and_across_retry",
+        "test_human_approved_program_runs_a_real_retrain_through_the_existing_chain",
+        "test_bff_runs_carry_the_structured_outcome_fields_the_research_run_recorded[candidate_created-1.5-controls0-candidate_created-candidate_passed_gate_and_beat_baseline-art-e2e-v1-retrain-child]"
+      ],
+      "junit_sha256": "55a4dcdd67ee5c4347dfd268530a361a8b26d0de60251a7a8d7dd76621f61103",
+      "tested_source_sha": "e944c56edfc2db5758f13e1f31f9df0daabf48a9"
+    },
+    "simulation_first_attempt": {
+      "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-simulation\" MPLCONFIGDIR=\"$TMPDIR/mpl-simulation\" timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/simulation.xml\" scripts/test_run_evolution_program_simulation.py",
+      "exit": 1,
+      "passed": 19,
+      "skipped": 0,
+      "seconds": 225.511,
+      "by_module": {
+        "scripts.test_run_evolution_program_simulation": 19
+      },
+      "junit_sha256": "dec552c7f49b72b134fd44acf56fb84965a59fbb2f4b24d4b20a13a98db8fdf7",
+      "errors": 12,
+      "observed": "The shared better_retrain setup exceeded the existing 150-second wait during simultaneous cold runs. Repeated the entire module using the same Numba cache and unchanged timeouts. Only the subsequent successful batch counts toward validation."
+    }
+  },
+  "verification": [
+    "The non-pool OOS child ID uses the first ten SHA-256 hex digits of decision_id + '|retrain'. Registry /mutate uses decision_id alone. Preserve both formulas. Rebuild the exact judged revision with build_child_artifact, using the parent, decision, Training session, proof and proposed controls.",
+    "Check the Research run verdict and the existing tenant-bound backtest record for decision, status and checksum. On initial read the persisted checksum pins the returned version. After a 409 bind to the attempted revision and recheck the backtest digest. An absent ID allows a new version and fresh judgment.",
+    "For every readback, including normal POST and startup, compare the complete artifact checksum after changing only the expected top-level ID. Check envelope ID, candidate or approved state, tenant, family, version, lineage and producer. HTTP can serialize optional lineage fields as null. The non-pool Training proof alone cannot satisfy OOS.",
+    "Pool registration keeps one ID and requires case metadata and a Registry-verified producer binding to the same backtest, artifact and evaluation digest. An active run cannot report stale success after a rejected replay. Previously completed runs and historical receipts are unchanged.",
+    "A fresh proposal outside the mutation controls yields no_candidate. Invalid readback versions and retired children yield evaluation_rejected. A verified approved revision can resume after pool admission or non-pool approval. Preserve existing registration receipts and record the observed state on a new attempt."
+  ],
+  "coverage": [
+    "Real loopback Registry and Training, controlled proposal and counting OOS gate with a temporary backtest store. Real 409 collision and reallocation. A separate replay matrix controls 404/409 timing and changes one binding at a time on actual readback. Restart before and after writeback preserves a single evaluation and registration.",
+    "The isolated better/worse simulation exercises the real non-pool vectorbt path and the two ID formulas. Ten self-consistent altered envelopes are rejected by the same runtime verifier. The real rejected OOS test leaves the Registry unchanged.",
+    "Pool retrain readback uses a controlled envelope. Producer verification, backtest owner readback and pool integration have separate tests. These tests do not certify a hosted pool admission.",
+    "A controlled approved Registry response exercises startup and a second attempt in isolated stores for both paths. Each checks the parent and child with GET only, preserves the ID and one writeback, and adds no evaluation. Missing pool proof fields still reject after approval.",
+    "The case-file fixture uses a controlled verdict and the Research backtest and owner stores. Its Registry double checks the submitted evaluation digest, checksum, decision and producer against the stored run before returning the entry on POST and GET. The retry preserves the case, candidate and admission target with one evaluation and one POST across both attempts.",
+    "The BFF /mutate double uses Registry mutation and registration builders. Both success scenarios calculate the expected child ID from the original decision. Evolution and BFF readback must agree with Research, including absent candidate IDs after refusal."
+  ],
+  "environment": {
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "vectorbt": "1.1.1",
+    "setup": "py=$(python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)\" --print-python) && export NUMBA_CACHE_DIR=\"$TMPDIR/numba\" MPLCONFIGDIR=\"$TMPDIR/mpl\" PYTHONDONTWRITEBYTECODE=1"
+  },
+  "validations": [
+    {
+      "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-case\" MPLCONFIGDIR=\"$TMPDIR/mpl-case\" timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/case.xml\" services/research/alpha_replication/test_evolution_executor_case_file.py",
+      "exit": 0,
+      "passed": 21,
+      "skipped": 0,
+      "seconds": 48.372,
+      "by_module": {
+        "services.research.alpha_replication.test_evolution_executor_case_file": 21
+      },
+      "junit_sha256": "5f517bfa4c21265aa6d4b804a0dca2d1bfb55f58bbea6dfb61fc8c93e08a5bd1"
+    },
+    {
+      "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-bff\" MPLCONFIGDIR=\"$TMPDIR/mpl-bff\" timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/bff.xml\" services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py",
+      "exit": 0,
+      "passed": 11,
+      "skipped": 0,
+      "seconds": 200.216,
+      "by_module": {
+        "services.control-plane.bff.tests.test_evolution_program_approval_dispatch": 11
+      },
+      "junit_sha256": "09d72bbafe620e692f76ce224e1ffbf703483f6829c3ec59016dbaf7da543035"
+    },
+    {
+      "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-research\" MPLCONFIGDIR=\"$TMPDIR/mpl-research\" timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/research.xml\" services/research/tests/test_retrain_oos_gate.py services/research/tests/test_retrain_search_update.py services/research/tests/test_retrain_executor_real_auth.py",
+      "exit": 0,
+      "passed": 54,
+      "skipped": 0,
+      "seconds": 380.155,
+      "by_module": {
+        "services.research.tests.test_retrain_oos_gate": 1,
+        "services.research.tests.test_retrain_search_update": 5,
+        "services.research.tests.test_retrain_executor_real_auth": 48
+      },
+      "junit_sha256": "c48cb3ccb22d73acba525e29c4f5be3f72a1abe8f16d4d0856e326a9529bd298"
+    },
+    {
+      "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-simulation\" MPLCONFIGDIR=\"$TMPDIR/mpl-simulation\" timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/simulation-retry.xml\" scripts/test_run_evolution_program_simulation.py",
+      "exit": 0,
+      "passed": 31,
+      "skipped": 0,
+      "seconds": 114.358,
+      "by_module": {
+        "scripts.test_run_evolution_program_simulation": 31
+      },
+      "junit_sha256": "055eddc11d353b562b9afea98c77f43190b296d8cebf309f375da7cc3166a49a"
+    },
+    {
+      "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-owner-pool\" MPLCONFIGDIR=\"$TMPDIR/mpl-owner-pool\" timeout 600 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/owner-pool.xml\" services/research/tests/test_backtest_owner_readback.py services/research/alpha_replication/test_evolution_search.py services/research/tests/test_evolution_gate_executor.py services/research/tests/test_pool_evolution_integration.py",
+      "exit": 0,
+      "passed": 45,
+      "skipped": 0,
+      "seconds": 456.289,
+      "by_module": {
+        "services.research.tests.test_backtest_owner_readback": 7,
+        "services.research.alpha_replication.test_evolution_search": 21,
+        "services.research.tests.test_evolution_gate_executor": 8,
+        "services.research.tests.test_pool_evolution_integration": 9
+      },
+      "junit_sha256": "256326c02b15020d164ed39fe0f19071234d5a44c826321c51495bae54977f44"
+    }
+  ],
+  "runtime_budget": "No new recurring job, emitter or persistent writer. Zero new hosted records or files per day. Reuse the existing run checkpoint, verdict and backtest/owner stores. Temporary loopback fixtures and JUnit reports are confined to the worker TMPDIR.",
+  "residual_findings": [],
+  "rejoin": "After Antigravity2 independent review, required CI and supervisor integration, return the exact dev merge SHA to EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 at _execute_retrain / _register_retrain_candidate. The parent must verify the serving release and real decision, OOS backtest, Registry candidate and replay on hosted under its existing authority. No human decision or hosted acceptance is inferred here.",
+  "combined_review_rerun": {
+    "command": "NUMBA_CACHE_DIR=\"$TMPDIR/numba-bff\" MPLCONFIGDIR=\"$TMPDIR/mpl-review\" timeout 480 \"$py\" -m pytest -q --tb=short --disable-warnings -p no:cacheprovider --show-capture=no --junitxml=\"$TMPDIR/review.xml\" services/research/alpha_replication/test_evolution_executor_case_file.py services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py",
+    "exit": 0,
+    "passed": 32,
+    "skipped": 0,
+    "seconds": 100.688,
+    "by_module": {
+      "services.research.alpha_replication.test_evolution_executor_case_file": 21,
+      "services.control-plane.bff.tests.test_evolution_program_approval_dispatch": 11
+    },
+    "junit_sha256": "fbd9c7ad357e7556ef65c6b970a90d5131d8d89c56f4f7e97abfb9a16c0cee82"
+  },
+  "validation_scope": "162 distinct local tests. The combined reviewer rerun repeats the same 32 tests and is excluded from that total. The retrain and simulation batches began on the synced base before the fixture commit. Their runtime and regression source blobs match the tested tree."
+}
