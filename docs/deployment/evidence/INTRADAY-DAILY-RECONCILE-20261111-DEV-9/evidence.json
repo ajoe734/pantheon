@@ -1,0 +1,35 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-9",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "Offline test fixtures and assertions only. No production, acceptance, shared _official default, hosted data, job or writer changes.",
+  "environment": "Python 3.12.3 with separate checkout-specific environments provisioned by scripts/dev/provision_python_distribution.py under TMPDIR.",
+  "focused_nodes": [
+    "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_on_arrival",
+    "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_retry",
+    "services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors",
+    "services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted"
+  ],
+  "dev": {
+    "base": "99a0c513ce81f4f8ced6bca9b2ace355fd3259ee",
+    "dev8_merge": "46f81b390d03467176ae9efc11b62c669b0ae0f0",
+    "observation": "For the four focused nodes, a temporary wrapper called project_reconciled_minute_snapshots unchanged and recorded (symbol, outcome, official_market) from results and projected_symbol_days from its report. The full suite ran without the wrapper.",
+    "before": "4 passed, exit 0. Every passing result had official_market=None, yet dev projected the bare keys.",
+    "after": "4 passed, exit 0. Passing results carried TWSE for 2330 on arrival, 2317 on both quarantine runs, 2317 and 2330 on resume, and 2330 in Paper. Both pending runs still projected zero. The failed 2330 and quarantined 2454 retained null markets.",
+    "regression_command": "timeout 900 python -m pytest -q services/source_ingestion/tests/test_intraday_reconcile.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py --tb=short --durations=5",
+    "regression_result": "179 passed, 0 skipped, 1 Starlette TestClient deprecation warning in 94.77s, exit 0. Includes unknown and conflicting market coverage.",
+    "guards": "python scripts/ci_test_inventory.py check and python scripts/check_test_wall_clock.py check both exited 0."
+  },
+  "snapshot_compatibility": {
+    "task_id": "DEV-FIX-69A8F96939B2BDAD",
+    "commit": "b255d0c51f3a19d13d51b427bf396dc5e824434d",
+    "evidence_blob": "1096be64858095fd392776b48d5a831d532f8b44",
+    "method": "Export the exact commit with git archive into a temporary directory. Both original test blobs match the dev base. Run the focused nodes there, then replace only those two files in the copy with their DEV-9 versions and rerun. The original branch and commit were read only.",
+    "command": "timeout 180 python -m pytest -q --tb=short services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_on_arrival services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_retry services/source_ingestion/tests/test_intraday_reconcile.py::test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors services/execution/lean_runtime/test_intraday_paper_grading.py::test_real_reconciled_projection_with_closing_auction_bar_is_admitted",
+    "before": "4 failed, exit 1. The scheduled bare-code 1m lookups returned 404 instead of 200. Paper received None from snap.get.",
+    "venue_only": "3 passed, 1 failed, exit 1. The unqualified to_public_dict() exposed stored 2330.TWSE to the 2330 binding, which correctly rejected the mismatch.",
+    "after": "4 passed, 0 skipped, 1 Starlette TestClient deprecation warning in 9.95s, exit 0. Paper passes requested_symbol='2330' to the public serializer as in market_snapshot_admission.py and asserts the bare public symbol. The 13:31 close, 13:32 rejection, retry, frequency and quarantine assertions remain intact."
+  },
+  "handoff": "After integration, report the full dev merge SHA to DEV-FIX-69A8F96939B2BDAD for sync and rerun of all seven out_of_scope_legacy_test_fixtures in its original evidence.json. This compatibility run covers only the four nodes above. The two backfill cases and journal tombstone case remain with the snapshot task. Hosted acceptance stays with INTRADAY-DAILY-RECONCILE-20261111."
+}
