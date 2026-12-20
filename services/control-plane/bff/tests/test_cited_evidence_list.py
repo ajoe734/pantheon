@@ -643,7 +643,8 @@ def test_redaction_reused_for_caller_without_capability(store, owners):
     assert owners["registry_reads"] == []  # nor artifact owner reads
 
 
-def test_research_demand_requires_own_tenant_and_excludes_conflicting_snapshots(store, owners):
+@pytest.mark.parametrize("params", [{}, {"cited_source": "research_demands"}])
+def test_research_demand_requires_own_tenant_and_excludes_conflicting_snapshots(store, owners, params):
     base = owners["demands"][0]
     meta = base["retrieval_influence"]["metadata"]
     owners["demands"].extend([
@@ -653,10 +654,39 @@ def test_research_demand_requires_own_tenant_and_excludes_conflicting_snapshots(
          "retrieval_influence": {"metadata": {**meta, "tenant_id": "tenant-b"}}},
         {**base, "demand_id": "foreign-case", "case_file": {"subject": {"tenant_id": "tenant-b"}}},
     ])
-    body = _cited(store, page_size=100)
+    body = _cited(store, page_size=100, **params)
     by = _rows(body)[POOL]["cited_by"]
     assert [c["entity_ref"] for c in by if c["entity_type"] == "research_demand"] == ["dem-1"]
     assert body["data"]["sources"]["research_demands"]["withheld_count"] >= 4
+
+
+def test_cited_demand_filter_keeps_limits_and_redaction_and_skips_other_sources(store, owners):
+    refs = [f"evidence:search_excerpt:evi-{i:016x}" for i in range(501)]
+    owners["demands"][0]["retrieval_influence"]["metadata"]["cited_item_ids"] = refs
+    params = {"cited_source": "research_demands", "page_size": 100}
+    first = _cited(store, **params)
+    assert set(first["data"]["sources"]) == {"research_demands"}
+    assert first["data"]["summary"]["references_truncated"] and first["page_info"]["total"] == 500
+    assert first["meta"]["cost"]["owner_calls"] == 1
+    assert len(store.item_reads) == first["meta"]["cost"]["item_reads"] == 20
+    assert list(_rows(first)) == sorted(refs, reverse=True)[:100]
+    second = _cited(store, headers=VIEWER, page_token=first["page_info"]["next_page_token"], **params)
+    assert list(_rows(second)) == sorted(refs, reverse=True)[100:200]
+    assert all(row["redacted"] for row in second["data"]["items"])
+    assert "search_excerpt_status" not in str(second) and len(store.item_reads) == 20
+    assert owners["detail_calls"] == 0 and not owners["gov_auth_seen"]
+    assert set(_cited(store)["data"]["sources"]) == set(cited_evidence.SOURCE_KEYS)
+
+
+@pytest.mark.parametrize("params", [
+    {"scope": "cited", "cited_source": "meeting_positions"},
+    {"scope": "ingested", "cited_source": "research_demands"},
+    {"scope": "cited", "ref_id": KO, "cited_source": "research_demands"},
+])
+def test_cited_demand_filter_rejects_invalid_combinations(store, owners, params):
+    res = _client(store).get("/bff/management/evidence", params=params, headers=ADMIN)
+    assert res.status_code in (400, 422)
+    assert owners["detail_calls"] == 0 and not store.item_reads
 
 
 def test_without_scope_answer_is_unchanged_ingested_list(store, owners):

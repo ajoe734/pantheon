@@ -5668,7 +5668,20 @@ def command_milestone(state: dict[str, Any], args: list[str]) -> None:
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
-    if actor not in {
+    proof = None
+    if actor == "Orchestrator":
+        if (track, status) != ("hosted", "done"):
+            raise SystemExit("Only a verified Dev hosted milestone may be completed")
+        from rewrite import dev_closeout
+        proof = dev_closeout.admit(sys.modules[__name__], state, task, "resume_integration")
+        receipt = proof["deployment"]
+        evidence = [
+            f"https://github.com/{task['integration_receipt']['repository']}/actions/runs/"
+            f"{receipt['run']}/attempts/{receipt['attempt']}",
+            "merge:" + proof["merge"], "backend:" + receipt["backend_sha"],
+            "frontend:" + receipt["frontend_sha"], *proof["required"],
+        ]
+    elif actor not in {
         canonical_agent_name(task.get("owner")),
         canonical_agent_name(task.get("reviewer")),
         "Human/Ops",
@@ -5677,7 +5690,8 @@ def command_milestone(state: dict[str, Any], args: list[str]) -> None:
             f"Only the owner ({task.get('owner')}), reviewer ({task.get('reviewer')}), "
             f"or Human/Ops can update {track} for {task_id}"
         )
-    evidence = parse_delimited_env("TASK_MILESTONE_EVIDENCE")
+    if proof is None:
+        evidence = parse_delimited_env("TASK_MILESTONE_EVIDENCE")
     if status == "done" and not evidence:
         raise SystemExit(
             "A done milestone requires TASK_MILESTONE_EVIDENCE with one or more "
@@ -5707,6 +5721,7 @@ def command_milestone(state: dict[str, Any], args: list[str]) -> None:
             "ts": timestamp,
             "agent": actor,
             "type": "completion_milestone",
+            **({"actor": actor, "evidence": evidence, "receipt": receipt} if proof else {}),
             "task_id": task_id,
             "track": track,
             "status": status,
@@ -6823,8 +6838,13 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
 
-    # Automatic recovery cannot release a hold or reverse a human decision.
-    if actor == "Orchestrator":
+    # Only the atomic hosted closeout can resume a blocked approval.
+    close_hosted = actor == "Orchestrator" and task.get("status") == "blocked"
+    if close_hosted:
+        if not getattr(_EXTERNAL_MUTATION_PREFLIGHT_LOCAL, "value", None):
+            raise SystemExit("Cannot release a hold without verified Dev closeout evidence")
+        consume_external_mutation_preflight("resume_integration", task)
+    elif actor == "Orchestrator":
         if task.get("status") != "review_approved" or any(task.get(k) for k in (
             "paused", "manual_hold", "operator_hold", "operator_pause", "waiting_for",
             "operator_authorization_required", "dispatch_hold_reason", "operator_acceptance",
@@ -6865,6 +6885,8 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
                 restoration = _plan_approved_assignment_restoration(
                     state, task, task_id, audit_events, audit_approval
                 )
+    if close_hosted and (restoration or audit_approval is None or audit_approval.is_operator_acceptance):
+        raise SystemExit("Dev closeout requires the original independent approval")
     if restoration is None:
         validate_task_lifecycle_transition(task, "resume_integration")
     delivery = task.get(DELIVERY_BINDING_KEY)
@@ -6910,6 +6932,8 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
         )
         _validate_approved_assignment_restoration_scope(state, task, task_id)
 
+    if close_hosted:
+        command_milestone(state, [task_id, "hosted", "done", message])
     timestamp = iso_now()
     was_blocked = str(task.get("status") or "").strip().lower() == "blocked"
     if restoration is not None:
@@ -7271,7 +7295,12 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can block {task_id}")
-    validate_blocker_reason(state, task, args[3:])
+    scope = args[3:4] == ["artifact-contract"]
+    if scope:
+        if waiting_for != "Human/Ops" or not args[4:] or len(set(args[4:])) != len(args[4:]):
+            raise SystemExit("Use blocker <task> <reason> Human/Ops artifact-contract <paths...>")
+    else:
+        validate_blocker_reason(state, task, args[3:])
     timestamp = iso_now()
     apply_task_lifecycle_transition(task, "block")
     task["waiting_for"] = waiting_for
@@ -7286,6 +7315,8 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
         "status": "open",
         "created_at": timestamp,
     }
+    if scope:
+        blocker.update(requested_artifacts=args[4:], task_generation=task_assignment_generation(task))
     if len(args) == 5 and args[3].strip().lower() == "task_dependency":
         blocker.update(
             blocker_kind="task_dependency", dependency_id=args[4].strip(),
@@ -7997,8 +8028,9 @@ def _validated_reconcile_delivery(task: dict[str, Any]) -> dict[str, Any]:
     repository_slug_value = repository_slug(config, repository_id)
     if not repository_slug_value:
         raise SystemExit("Cannot reconcile task: a single delivery repository is required.")
+    governed = current_actor() == "Orchestrator"
     requested_slug = normalize_github_repo_slug(
-        _required_reconcile_env("RECONCILE_DELIVERY_REPOSITORY")
+        repository_slug_value if governed else _required_reconcile_env("RECONCILE_DELIVERY_REPOSITORY")
     )
     expected_slug = normalize_github_repo_slug(repository_slug_value)
     if requested_slug != expected_slug:
@@ -8007,7 +8039,7 @@ def _validated_reconcile_delivery(task: dict[str, Any]) -> dict[str, Any]:
             f"({requested_slug} != {expected_slug})."
         )
     delivery_root = _validated_git_root(
-        _required_reconcile_env("RECONCILE_DELIVERY_ROOT"),
+        str(STATUS_ROOT) if governed else _required_reconcile_env("RECONCILE_DELIVERY_ROOT"),
         label="RECONCILE_DELIVERY_ROOT",
     )
     actual_slug = normalize_github_repo_slug(
@@ -8022,12 +8054,12 @@ def _validated_reconcile_delivery(task: dict[str, Any]) -> dict[str, Any]:
             "Cannot reconcile task: delivery checkout origin does not match task artifacts "
             f"({actual_slug} != {expected_slug})."
         )
-    delivery_target_ref = str(
+    delivery_target_ref = "origin/dev" if governed else str(
         os.environ.get("RECONCILE_DELIVERY_TARGET_REF") or "origin/dev"
     ).strip()
     delivery_commit, delivery_target_sha = _merged_commit(
         delivery_root,
-        _required_reconcile_env("RECONCILE_DELIVERY_COMMIT"),
+        task["review_binding"]["head_sha"] if governed else _required_reconcile_env("RECONCILE_DELIVERY_COMMIT"),
         delivery_target_ref,
         label="delivery",
     )
@@ -9122,12 +9154,16 @@ def command_reconcile_merged_done(state: dict[str, Any], args: list[str]) -> Non
         raise SystemExit("Usage: reconcile_merged_done <task-id> <message>")
     task_id, message = args[0], args[1]
     actor = current_actor()
-    ensure_agent(actor)
+    if actor != "Orchestrator":
+        ensure_agent(actor)
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     current_reviewer = canonical_agent_name(task.get("reviewer"))
-    if actor != "Human/Ops" and actor != current_reviewer:
+    if actor == "Orchestrator":
+        from rewrite import dev_closeout
+        dev_closeout.admit(sys.modules[__name__], state, task, "reconcile_merged_done")
+    elif actor != "Human/Ops" and actor != current_reviewer:
         raise SystemExit(
             "Only Human/Ops or the task's current reviewer "
             f"({current_reviewer or 'unknown'}) can reconcile an already-merged "
@@ -9223,6 +9259,7 @@ def command_reconcile_merged_done(state: dict[str, Any], args: list[str]) -> Non
             "ts": timestamp,
             "agent": actor,
             "type": "reconcile_merged_done",
+            **({"actor": actor, "merge": preflight["merge"]} if actor == "Orchestrator" else {}),
             "task_id": task_id,
             "message": message,
             "delivery": delivery,
@@ -9698,7 +9735,8 @@ def prepare_external_mutation_preflight(
     if str(task.get("id") or "") != task_id:
         raise SystemExit(f"Unknown task: {task_id}")
     actor = current_actor()
-    ensure_agent(actor)
+    if not (command == "reconcile_merged_done" and actor == "Orchestrator"):
+        ensure_agent(actor)
     existing_intent = pending_review_decision_intent(task)
     if existing_intent is not None:
         if command in {"approve", "operator_accept", "reopen"} and _review_intent_request_matches(
@@ -9975,7 +10013,10 @@ def prepare_external_mutation_preflight(
             raise SystemExit(
                 "Only explicit local Human/Ops may close an operator-accepted exact head"
             )
-        if not operator_accepted and actor != "Human/Ops" and actor != current_reviewer:
+        if actor == "Orchestrator":
+            from rewrite import dev_closeout
+            payload.update(dev_closeout.prepare(sys.modules[__name__], task, command))
+        elif not operator_accepted and actor != "Human/Ops" and actor != current_reviewer:
             raise SystemExit(
                 "Only Human/Ops or the task's current reviewer "
                 f"({current_reviewer or 'unknown'}) can reconcile an already-merged "
@@ -10003,14 +10044,14 @@ def prepare_external_mutation_preflight(
                 )
             delivery = validate_merged_tooling_done(task)
             verdict_ref = None
-        elif not os.environ.get("RECONCILE_EVIDENCE_FILE", "").strip() and (
+        elif actor == "Orchestrator" or not os.environ.get("RECONCILE_EVIDENCE_FILE", "").strip() and (
             canonical_agent_name(task.get("owner")) == "Human/Ops"
             or (
                 local_human_ops_requested()
                 and str(task.get("status") or "").strip() == "review_approved"
             )
         ):
-            if actor != "Human/Ops" or not local_human_ops_requested():
+            if actor != "Orchestrator" and (actor != "Human/Ops" or not local_human_ops_requested()):
                 raise SystemExit(
                     "Only explicit local Human/Ops may close a Human/Ops-owned review_approved task"
                 )
