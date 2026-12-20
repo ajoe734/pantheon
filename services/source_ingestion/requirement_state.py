@@ -2139,12 +2139,26 @@ class LatestMarketSnapshotStore:
                         "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                         (_SQLITE_DUAL_MINUTE_SIG_META_KEY, dual_minute_sig),
                     )
+                    tx._conn.execute(
+                        "DELETE FROM snapshot_meta WHERE k=?",
+                        (_SQLITE_INITIALIZED_META_KEY,),
+                    )
                 if items or deletes:
                     self._backend.maintain()
                 return
             if items and deletes and len(items) + len(deletes) <= 500:
                 self._backend.apply(dict(items), deletes)
                 return
+            if dual_minute_sig is not None:
+                with self._backend.transaction() as tx:
+                    tx._conn.execute(
+                        "INSERT OR IGNORE INTO snapshot_meta(k, v) VALUES (?, '')",
+                        (_SQLITE_DUAL_MINUTE_SIG_META_KEY,),
+                    )
+                    tx._conn.execute(
+                        "DELETE FROM snapshot_meta WHERE k=?",
+                        (_SQLITE_INITIALIZED_META_KEY,),
+                    )
             for start in range(0, len(items), 500):
                 self._backend.apply(dict(items[start : start + 500]))
             for start in range(0, len(deletes), 500):
@@ -2154,6 +2168,10 @@ class LatestMarketSnapshotStore:
                     tx._conn.execute(
                         "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                         (_SQLITE_DUAL_MINUTE_SIG_META_KEY, dual_minute_sig),
+                    )
+                    tx._conn.execute(
+                        "DELETE FROM snapshot_meta WHERE k=?",
+                        (_SQLITE_INITIALIZED_META_KEY,),
                     )
 
     @staticmethod
@@ -2392,6 +2410,10 @@ class LatestMarketSnapshotStore:
                 "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                 (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
             )
+            tx._conn.execute(
+                "DELETE FROM snapshot_meta WHERE k=?",
+                (_SQLITE_DUAL_MINUTE_SIG_META_KEY,),
+            )
 
     @contextmanager
     def _seed_journal_lock(self):
@@ -2468,8 +2490,10 @@ class LatestMarketSnapshotStore:
                     handle.close()
 
     def _seed_sqlite_from_journal(self) -> None:
-        """First start in ``sqlite`` mode: an uninitialized empty database adopts the existing journal;
-        once initialized (or already populated), SQLite is the record even when emptied by withdrawals."""
+        """First start in ``sqlite`` mode: an uninitialized empty database or ``dual`` shadow
+        (``dual_minute_journal_sig`` present) verifies and reconciles against the locked journal;
+        once initialized (or already populated without dual metadata), SQLite is the record even
+        when emptied by withdrawals."""
         with self._lock:
             try:
                 if self._sqlite_is_initialized():
@@ -2484,6 +2508,7 @@ class LatestMarketSnapshotStore:
                             retry_lock = False
                             with _sqlite_errors("write"), self._backend.transaction() as tx:
                                 state = self._sqlite_init_state(tx._conn)
+                                dual_sig = self._sqlite_dual_minute_sig(tx._conn)
                                 if state == _SQLITE_INITIALIZED_DONE:
                                     return
                                 if state == _SQLITE_INITIALIZED_SEEDING:
@@ -2492,6 +2517,13 @@ class LatestMarketSnapshotStore:
                                     else:
                                         raise MarketSnapshotStateError(
                                             f"market snapshot initial seed is incomplete and journal is missing: {self.path}"
+                                        )
+                                elif dual_sig is not None:
+                                    if self.path.exists():
+                                        retry_lock = True
+                                    else:
+                                        raise MarketSnapshotStateError(
+                                            f"market snapshot dual shadow cannot verify freshness because journal is missing: {self.path}"
                                         )
                                 else:
                                     count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
@@ -2506,10 +2538,11 @@ class LatestMarketSnapshotStore:
                                 continue
                         with _sqlite_errors("write"), self._backend.transaction() as tx:
                             state = self._sqlite_init_state(tx._conn)
+                            dual_sig = self._sqlite_dual_minute_sig(tx._conn)
                             if state == _SQLITE_INITIALIZED_DONE:
                                 return
                             count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
-                            if state is None and count > 0:
+                            if state is None and dual_sig is None and count > 0:
                                 tx._conn.execute(
                                     "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                                     (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
@@ -2523,20 +2556,27 @@ class LatestMarketSnapshotStore:
                             raise MarketSnapshotStateError(
                                 f"market snapshot log is unreadable: {self.path}"
                             ) from exc
-                        items = [(key, _snapshot_row(snap)) for key, snap in snapshots.items()]
-                        expected_digests = {key: row[0] for key, row in items}
+                        expected_digests = {
+                            key: _window_digest(snap.to_compact_dict())
+                            for key, snap in snapshots.items()
+                        }
                         with _sqlite_errors("read"):
                             stored_digests = self._backend.digests()
-                        changed_items = [(key, row) for key, row in items if stored_digests.get(key) != row[0]]
+                        changed_items = [
+                            (key, _snapshot_row(snap))
+                            for key, snap in snapshots.items()
+                            if stored_digests.get(key) != expected_digests[key]
+                        ]
                         extra_deletes = [key for key in stored_digests if key not in expected_digests]
                         with _sqlite_errors("write"):
                             if len(changed_items) + len(extra_deletes) <= 500:
                                 with self._backend.transaction() as tx:
                                     state = self._sqlite_init_state(tx._conn)
+                                    dual_sig = self._sqlite_dual_minute_sig(tx._conn)
                                     if state == _SQLITE_INITIALIZED_DONE:
                                         return
                                     count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
-                                    if state is None and count > 0:
+                                    if state is None and dual_sig is None and count > 0:
                                         tx._conn.execute(
                                             "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                                             (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
@@ -2560,15 +2600,20 @@ class LatestMarketSnapshotStore:
                                         "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                                         (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
                                     )
+                                    tx._conn.execute(
+                                        "DELETE FROM snapshot_meta WHERE k=?",
+                                        (_SQLITE_DUAL_MINUTE_SIG_META_KEY,),
+                                    )
                                 if changed_items or extra_deletes:
                                     self._backend.maintain()
                             else:
                                 with self._backend.transaction() as tx:
                                     state = self._sqlite_init_state(tx._conn)
+                                    dual_sig = self._sqlite_dual_minute_sig(tx._conn)
                                     if state == _SQLITE_INITIALIZED_DONE:
                                         return
                                     count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
-                                    if state is None and count > 0:
+                                    if state is None and dual_sig is None and count > 0:
                                         tx._conn.execute(
                                             "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                                             (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
@@ -2604,6 +2649,10 @@ class LatestMarketSnapshotStore:
                                         "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
                                         (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
                                     )
+                                    tx._conn.execute(
+                                        "DELETE FROM snapshot_meta WHERE k=?",
+                                        (_SQLITE_DUAL_MINUTE_SIG_META_KEY,),
+                                    )
                         return
                 if not self._sqlite_is_initialized():
                     raise MarketSnapshotWriteBusy(
@@ -2634,7 +2683,9 @@ class LatestMarketSnapshotStore:
                 sig_str = self._format_journal_signature(self._journal_signature)
                 if changed or deletes:
                     self._push_snapshots(changed, deletes, dual_minute_sig=sig_str)
-                elif sig_str is not None and self._sqlite_dual_minute_sig() != sig_str:
+                elif sig_str is not None and (
+                    self._sqlite_dual_minute_sig() != sig_str or self._sqlite_init_state() is not None
+                ):
                     self._push_snapshots({}, (), dual_minute_sig=sig_str)
                 with _sqlite_errors("read"):
                     stored_after = self._backend.digests()
@@ -2674,11 +2725,11 @@ class LatestMarketSnapshotStore:
                     return {}
                 if not stored:
                     try:
-                        if self._sqlite_dual_minute_sig() is not None:
+                        if self._sqlite_dual_minute_sig() is not None or self._sqlite_init_state() is not None:
                             with _sqlite_errors("write"), self._backend.transaction() as tx:
                                 tx._conn.execute(
-                                    "DELETE FROM snapshot_meta WHERE k=?",
-                                    (_SQLITE_DUAL_MINUTE_SIG_META_KEY,),
+                                    "DELETE FROM snapshot_meta WHERE k IN (?, ?)",
+                                    (_SQLITE_DUAL_MINUTE_SIG_META_KEY, _SQLITE_INITIALIZED_META_KEY),
                                 )
                     except MarketSnapshotStateError as exc:
                         self._shadow_error = str(exc)

@@ -64,7 +64,7 @@ from services.source_ingestion.tests.test_intraday_reconcile import (
     _quote,
     _store,
 )
-from services.source_ingestion.snapshot_current_store import SqliteSnapshotBackend
+from services.source_ingestion.snapshot_current_store import SqliteSnapshotBackend, SnapshotWriteBusy
 from services.source_ingestion.tests.test_latest_market_snapshot import _ingest_prices, _load_source_main
 from services.source_ingestion.tw_close_reconcile import taipei_date
 
@@ -9059,3 +9059,343 @@ def test_upgrade_p2_raw_alias_cleanup_reconcile_withdraw_and_delete_symbols(
         assert _sqlite_minute_keys(s3_sqlite) == ["2603.TPEX", "8358.TWSE"]
     if mode == "dual":
         assert s3.snapshot_current_stats()["mismatch_count"] == 0
+
+
+def test_dual_to_sqlite_first_adoption_reconciles_lagging_shadow_and_preserves_invariants(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """PR #9080 reopen P1 (AC1/2/3): first dual -> sqlite startup reconciles lagging shadows and preserves invariants."""
+    day0 = "2026-11-09"
+    bars_2330 = _bars("2330", DAY, close=104.0)
+    assert len(bars_2330) == 271
+
+    def _official(name: str, symbol: str, *, day: str = DAY, close: float = 104.0) -> OfficialDaily:
+        return OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / name,
+                [_line(_quote(symbol, day=day, close=close, high=max(110.0, close), low=95.0, open=100.0))],
+                day=day,
+            ),
+            reader="run_files",
+        )
+
+    def _read_meta(sqlite_path: Path) -> dict[str, str]:
+        conn = sqlite3.connect(sqlite_path)
+        try:
+            return {
+                str(k): str(v)
+                for k, v in conn.execute("SELECT k, v FROM snapshot_meta").fetchall()
+            }
+        finally:
+            conn.close()
+
+    def _seed_daily(snap: LatestMarketSnapshotStore, symbol: str = "2330.TWSE", *, close: float = 104.0) -> None:
+        rec = _daily_record(symbol, day=DAY, close=close)
+        snap.append_normalized_records([rec], ingest_run_id=f"daily-{symbol}", dataset=DAILY_SNAPSHOT_DATASET)
+
+    def _run_under_busy(snap: LatestMarketSnapshotStore, action: Any) -> Any:
+        snap._shadow_error = None
+        assert snap._backend.busy_timeout_ms == 2000
+        assert int(snap._backend._connect().execute("PRAGMA busy_timeout").fetchone()[0]) == 2000
+        blocker = sqlite3.connect(snap.sqlite_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            return action()
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+
+    def _statuses(client: TestClient, aliases: tuple[str, ...]) -> list[int]:
+        return [_get(client, alias, "1m").status_code for alias in aliases]
+
+    def _open_dual(svc_dir: Path) -> tuple[Any, TestClient, LatestMarketSnapshotStore]:
+        monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "dual")
+        monkeypatch.delenv("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", raising=False)
+        mod = _load_source_main(monkeypatch, svc_dir)
+        return mod, TestClient(mod.app), mod.runtime.latest_market_snapshot_store
+
+    def _open_sqlite(svc_dir: Path) -> tuple[Any, TestClient, LatestMarketSnapshotStore]:
+        monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "sqlite")
+        monkeypatch.delenv("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", raising=False)
+        mod = _load_source_main(monkeypatch, svc_dir)
+        return mod, TestClient(mod.app), mod.runtime.latest_market_snapshot_store
+
+    def _close_store(snap: LatestMarketSnapshotStore) -> None:
+        if snap._backend is not None:
+            snap._backend.close()
+
+    all_aliases = ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO")
+    off_twse_ok = _official("off_twse_ok", "2330.TWSE", close=104.0)
+    off_twse_fail = _official("off_twse_fail", "2330.TWSE", close=150.0)
+    off_tpex_ok = _official("off_tpex_ok", "2330.TPEX", close=104.0)
+
+    # (A) Lagging dual shadow after quarantine fail/withdrawal -> first sqlite startup (no dual repair).
+    svc_a = tmp_path / "svc_a_quarantine"
+    _, client_a_dual, snap_a_dual = _open_dual(svc_a)
+    _seed_daily(snap_a_dual)
+    istore_a = _store(tmp_path / "intraday_a")
+    istore_a.put_symbol_day("2330", DAY, bars_2330)
+    res_a0 = reconcile_day(istore_a, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_a_dual)
+    assert [r.outcome for r in res_a0] == ["pass"] and res_a0[0].official_market == "TWSE"
+    assert _statuses(client_a_dual, all_aliases) == [200, 200, 200, 404, 404]
+
+    res_a1 = _run_under_busy(
+        snap_a_dual,
+        lambda: reconcile_day(
+            istore_a, off_twse_fail, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=1), snapshot_store=snap_a_dual
+        ),
+    )
+    assert [r.outcome for r in res_a1] == ["fail"]
+    assert "2000 ms" in (snap_a_dual._shadow_error or ""), snap_a_dual._shadow_error
+    assert snap_a_dual._latest_by_symbol.get(("2330.TWSE", MINUTE_SNAPSHOT_DATASET)) is None
+    assert _statuses(client_a_dual, ("2330", "2330.TWSE", "2330.TW")) == [404, 404, 404]
+    assert _sqlite_minute_keys(snap_a_dual.sqlite_path) == ["2330.TWSE"]
+    meta_a_pre = _read_meta(snap_a_dual.sqlite_path)
+    assert "dual_minute_journal_sig" in meta_a_pre and "sqlite_initialized" not in meta_a_pre
+    jpath_a = snap_a_dual.path
+    spath_a = snap_a_dual.sqlite_path
+    _close_store(snap_a_dual)
+
+    _, client_a_sql, snap_a_sql = _open_sqlite(svc_a)
+    assert snap_a_sql.path == jpath_a and snap_a_sql.sqlite_path == spath_a
+    assert _statuses(client_a_sql, all_aliases) == [404, 404, 404, 404, 404]
+    assert snap_a_sql.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+    assert _sqlite_minute_keys(spath_a) == []
+    assert _get(client_a_sql, "2330.TWSE", "1d").status_code == 200
+    meta_a_post = _read_meta(spath_a)
+    assert meta_a_post.get("sqlite_initialized") == "1"
+    assert "dual_minute_journal_sig" not in meta_a_post
+    assert [k for k, _ds in snap_a_sql.reload() if _ds == MINUTE_SNAPSHOT_DATASET] == []
+    _close_store(snap_a_sql)
+
+    _, client_a_restart, snap_a_restart = _open_sqlite(svc_a)
+    assert _statuses(client_a_restart, all_aliases) == [404, 404, 404, 404, 404]
+    assert _sqlite_minute_keys(snap_a_restart.sqlite_path) == []
+    assert _get(client_a_restart, "2330.TWSE", "1d").status_code == 200
+    _close_store(snap_a_restart)
+
+    # (B) Lagging dual shadow after TWSE -> TPEx supersede -> first sqlite startup (no dual repair).
+    svc_b = tmp_path / "svc_b_switch"
+    _, client_b_dual, snap_b_dual = _open_dual(svc_b)
+    _seed_daily(snap_b_dual)
+    istore_b = _store(tmp_path / "intraday_b")
+    istore_b.put_symbol_day("2330", DAY, bars_2330)
+    res_b0 = reconcile_day(istore_b, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_b_dual)
+    assert [r.outcome for r in res_b0] == ["pass"] and res_b0[0].official_market == "TWSE"
+
+    res_b1 = _run_under_busy(
+        snap_b_dual,
+        lambda: reconcile_day(
+            istore_b, off_tpex_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=1), snapshot_store=snap_b_dual
+        ),
+    )
+    assert [r.outcome for r in res_b1] == ["pass"] and res_b1[0].official_market == "TPEX"
+    assert "2000 ms" in (snap_b_dual._shadow_error or ""), snap_b_dual._shadow_error
+    assert _statuses(client_b_dual, all_aliases) == [200, 404, 404, 200, 200]
+    assert _sqlite_minute_keys(snap_b_dual.sqlite_path) == ["2330.TWSE"]
+    meta_b_pre = _read_meta(snap_b_dual.sqlite_path)
+    assert "dual_minute_journal_sig" in meta_b_pre and "sqlite_initialized" not in meta_b_pre
+    spath_b = snap_b_dual.sqlite_path
+    _close_store(snap_b_dual)
+
+    _, client_b_sql, snap_b_sql = _open_sqlite(svc_b)
+    assert _statuses(client_b_sql, all_aliases) == [200, 404, 404, 200, 200]
+    ids_b = {_get(client_b_sql, alias, "1m").json()["snapshot_id"] for alias in ("2330", "2330.TPEX", "2330.TWO")}
+    assert len(ids_b) == 1
+    assert _sqlite_minute_keys(spath_b) == ["2330.TPEX"]
+    assert _get(client_b_sql, "2330.TWSE", "1d").status_code == 200
+    meta_b_post = _read_meta(spath_b)
+    assert meta_b_post.get("sqlite_initialized") == "1"
+    assert "dual_minute_journal_sig" not in meta_b_post
+    assert [k for k, _ds in snap_b_sql.reload() if _ds == MINUTE_SNAPSHOT_DATASET] == ["2330.TPEX"]
+    _close_store(snap_b_sql)
+
+    _, client_b_restart, snap_b_restart = _open_sqlite(svc_b)
+    assert _statuses(client_b_restart, all_aliases) == [200, 404, 404, 200, 200]
+    assert _sqlite_minute_keys(snap_b_restart.sqlite_path) == ["2330.TPEX"]
+    assert _get(client_b_restart, "2330.TWSE", "1d").status_code == 200
+    _close_store(snap_b_restart)
+
+    # Control 1: No-lock dual TWSE -> TPEx -> sqlite switch.
+    svc_c1 = tmp_path / "svc_c1_nolock"
+    _, _, snap_c1_dual = _open_dual(svc_c1)
+    _seed_daily(snap_c1_dual)
+    istore_c1 = _store(tmp_path / "intraday_c1")
+    istore_c1.put_symbol_day("2330", DAY, bars_2330)
+    assert [r.outcome for r in reconcile_day(istore_c1, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_c1_dual)] == ["pass"]
+    assert [r.outcome for r in reconcile_day(istore_c1, off_tpex_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=1), snapshot_store=snap_c1_dual)] == ["pass"]
+    assert snap_c1_dual.snapshot_current_stats()["mismatch_count"] == 0
+    _close_store(snap_c1_dual)
+
+    _, client_c1_sql, snap_c1_sql = _open_sqlite(svc_c1)
+    assert _statuses(client_c1_sql, all_aliases) == [200, 404, 404, 200, 200]
+    assert _sqlite_minute_keys(snap_c1_sql.sqlite_path) == ["2330.TPEX"]
+    assert _read_meta(snap_c1_sql.sqlite_path).get("sqlite_initialized") == "1"
+    _close_store(snap_c1_sql)
+    _, client_c1_re, snap_c1_re = _open_sqlite(svc_c1)
+    assert _statuses(client_c1_re, all_aliases) == [200, 404, 404, 200, 200]
+    _close_store(snap_c1_re)
+
+    # Control 2: dual.reload() before switch heals lagging shadow before sqlite adoption.
+    svc_c2 = tmp_path / "svc_c2_reload"
+    _, _, snap_c2_dual = _open_dual(svc_c2)
+    istore_c2 = _store(tmp_path / "intraday_c2")
+    istore_c2.put_symbol_day("2330", DAY, bars_2330)
+    assert [r.outcome for r in reconcile_day(istore_c2, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_c2_dual)] == ["pass"]
+    _run_under_busy(
+        snap_c2_dual,
+        lambda: reconcile_day(istore_c2, off_twse_fail, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=1), snapshot_store=snap_c2_dual),
+    )
+    assert "2000 ms" in (snap_c2_dual._shadow_error or "")
+    snap_c2_dual.reload()
+    assert snap_c2_dual.snapshot_current_stats()["mismatch_count"] == 0
+    _close_store(snap_c2_dual)
+
+    _, client_c2_sql, snap_c2_sql = _open_sqlite(svc_c2)
+    assert _statuses(client_c2_sql, all_aliases) == [404, 404, 404, 404, 404]
+    assert _sqlite_minute_keys(snap_c2_sql.sqlite_path) == []
+    _close_store(snap_c2_sql)
+
+    # Control 3: Corrupt or missing journal during first dual shadow adoption fails closed.
+    svc_c3 = tmp_path / "svc_c3_corrupt_missing"
+    _, _, snap_c3_dual = _open_dual(svc_c3)
+    istore_c3 = _store(tmp_path / "intraday_c3")
+    istore_c3.put_symbol_day("2330", DAY, bars_2330)
+    assert [r.outcome for r in reconcile_day(istore_c3, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_c3_dual)] == ["pass"]
+    _run_under_busy(
+        snap_c3_dual,
+        lambda: reconcile_day(istore_c3, off_twse_fail, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=1), snapshot_store=snap_c3_dual),
+    )
+    assert "2000 ms" in (snap_c3_dual._shadow_error or "")
+    jpath_c3 = snap_c3_dual.path
+    spath_c3 = snap_c3_dual.sqlite_path
+    _close_store(snap_c3_dual)
+    saved_journal_c3 = jpath_c3.read_bytes()
+
+    jpath_c3.write_text('{"corrupt": true}\n', encoding="utf-8")
+    with pytest.raises(MarketSnapshotStateError):
+        LatestMarketSnapshotStore(jpath_c3, store_mode="sqlite")
+    assert "sqlite_initialized" not in _read_meta(spath_c3)
+
+    jpath_c3.unlink()
+    with pytest.raises(MarketSnapshotStateError, match="dual shadow cannot verify freshness"):
+        LatestMarketSnapshotStore(jpath_c3, store_mode="sqlite")
+    assert "sqlite_initialized" not in _read_meta(spath_c3)
+
+    jpath_c3.write_bytes(saved_journal_c3)
+    snap_c3_ok = LatestMarketSnapshotStore(jpath_c3, store_mode="sqlite")
+    assert _sqlite_minute_keys(spath_c3) == []
+    assert _read_meta(spath_c3).get("sqlite_initialized") == "1"
+    assert "dual_minute_journal_sig" not in _read_meta(spath_c3)
+    _close_store(snap_c3_ok)
+
+    # Control 4: Pre-existing legacy sqlite DB (no sqlite_initialized, no dual watermark) with stale export keeps SQLite authority.
+    svc_c4 = tmp_path / "svc_c4_legacy_sqlite"
+    _, _, snap_c4 = _open_sqlite(svc_c4)
+    _seed_daily(snap_c4, "2330.TWSE", close=104.0)
+    assert snap_c4.export_compat() is True
+    stale_export_c4 = snap_c4.path.read_text(encoding="utf-8")
+    _seed_daily(snap_c4, "2330.TWSE", close=222.0)
+    snap_c4.path.write_text(stale_export_c4, encoding="utf-8")
+    conn_c4 = sqlite3.connect(snap_c4.sqlite_path, isolation_level=None)
+    try:
+        conn_c4.execute("DELETE FROM snapshot_meta WHERE k IN ('sqlite_initialized', 'dual_minute_journal_sig')")
+    finally:
+        conn_c4.close()
+    _close_store(snap_c4)
+
+    _, client_c4_re, snap_c4_re = _open_sqlite(svc_c4)
+    assert _get(client_c4_re, "2330.TWSE", "1d").json()["closes"][-1] == 222.0
+    assert _read_meta(snap_c4_re.sqlite_path).get("sqlite_initialized") == "1"
+    # Emptying initialized DB with stale compat export stays empty on restart.
+    snap_c4_re.withdraw_symbols(["2330.TWSE"], dataset=DAILY_SNAPSHOT_DATASET)
+    assert snap_c4_re.snapshot_current_stats()["record_count"] == 0
+    _close_store(snap_c4_re)
+    _, client_c4_empty, snap_c4_empty = _open_sqlite(svc_c4)
+    assert snap_c4_empty.snapshot_current_stats()["record_count"] == 0
+    assert _get(client_c4_empty, "2330.TWSE", "1d").status_code == 404
+    _close_store(snap_c4_empty)
+
+    # Control 5: sqlite -> dual (busy quarantine) -> sqlite rollback & re-upgrade clears sqlite_initialized and reconciles.
+    svc_c5 = tmp_path / "svc_c5_roundtrip"
+    _, _, snap_c5_sql0 = _open_sqlite(svc_c5)
+    istore_c5 = _store(tmp_path / "intraday_c5")
+    istore_c5.put_symbol_day("2330", DAY, bars_2330)
+    assert [r.outcome for r in reconcile_day(istore_c5, off_twse_ok, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_c5_sql0)] == ["pass"]
+    assert snap_c5_sql0.export_compat() is True
+    assert _read_meta(snap_c5_sql0.sqlite_path).get("sqlite_initialized") == "1"
+    _close_store(snap_c5_sql0)
+
+    _, _, snap_c5_dual = _open_dual(svc_c5)
+    meta_c5_dual = _read_meta(snap_c5_dual.sqlite_path)
+    assert "sqlite_initialized" not in meta_c5_dual and "dual_minute_journal_sig" in meta_c5_dual
+    _run_under_busy(
+        snap_c5_dual,
+        lambda: reconcile_day(istore_c5, off_twse_fail, DAY, CFG, symbols=["2330"], clock=lambda: NOW + timedelta(minutes=1), snapshot_store=snap_c5_dual),
+    )
+    assert "2000 ms" in (snap_c5_dual._shadow_error or "")
+    assert _sqlite_minute_keys(snap_c5_dual.sqlite_path) == ["2330.TWSE"]
+    _close_store(snap_c5_dual)
+
+    _, client_c5_sql1, snap_c5_sql1 = _open_sqlite(svc_c5)
+    assert _statuses(client_c5_sql1, all_aliases) == [404, 404, 404, 404, 404]
+    assert _sqlite_minute_keys(snap_c5_sql1.sqlite_path) == []
+    meta_c5_final = _read_meta(snap_c5_sql1.sqlite_path)
+    assert meta_c5_final.get("sqlite_initialized") == "1"
+    assert "dual_minute_journal_sig" not in meta_c5_final
+    _close_store(snap_c5_sql1)
+
+    # Control 6: Bounded >500-key dual shadow failure after batch 1 leaves pending '' watermark and reconciles cleanly.
+    svc_c6 = tmp_path / "svc_c6_multibatch"
+    svc_c6.mkdir(parents=True, exist_ok=True)
+    jpath_c6 = svc_c6 / "latest_market_snapshots.jsonl"
+    with jpath_c6.open("w", encoding="utf-8") as handle:
+        for idx in range(501):
+            sym = f"D{idx:04d}.TWSE"
+            snap = LatestMarketSnapshot(
+                symbol=sym,
+                points=(
+                    MarketSnapshotPoint(
+                        event_time=f"{day0}T05:30:00Z",
+                        close=round(10.0 + idx * 0.01, 2),
+                        source_id="twse-openapi-stock-day-all",
+                        connector_id="tw-twse-price-history",
+                        content_ref=f"twse://openapi/STOCK_DAY_ALL/{sym}/{day0}/{'a' * 64}",
+                        ingest_run_id="seed-daily-501",
+                        market="TW",
+                    ),
+                ),
+                observed_at=f"{day0}T10:00:00Z",
+            )
+            handle.write(LatestMarketSnapshotStore._envelope_line(snap.to_dict()) + "\n")
+    orig_apply = SqliteSnapshotBackend.apply
+    c6_calls = {"count": 0}
+    c6_sqlite = Path(str(jpath_c6) + ".current.sqlite3")
+
+    def _fail_batch2(self: SqliteSnapshotBackend, upserts: Any, deletes: Any = ()) -> dict[str, int]:
+        res = orig_apply(self, upserts, deletes)
+        if self.path == c6_sqlite:
+            c6_calls["count"] += 1
+            if c6_calls["count"] == 1:
+                raise SnapshotWriteBusy("simulated batch 2 busy")
+        return res
+
+    monkeypatch.setattr(SqliteSnapshotBackend, "apply", _fail_batch2)
+    try:
+        snap_c6_dual = LatestMarketSnapshotStore(jpath_c6, store_mode="dual")
+    finally:
+        monkeypatch.setattr(SqliteSnapshotBackend, "apply", orig_apply)
+    assert snap_c6_dual.snapshot_current_stats()["record_count"] == 500
+    meta_c6_mid = _read_meta(c6_sqlite)
+    assert meta_c6_mid.get("dual_minute_journal_sig") == ""
+    assert "sqlite_initialized" not in meta_c6_mid
+    _close_store(snap_c6_dual)
+
+    snap_c6_sql = LatestMarketSnapshotStore(jpath_c6, store_mode="sqlite")
+    assert snap_c6_sql.snapshot_current_stats()["record_count"] == 501
+    meta_c6_done = _read_meta(c6_sqlite)
+    assert meta_c6_done.get("sqlite_initialized") == "1"
+    assert "dual_minute_journal_sig" not in meta_c6_done
+    _close_store(snap_c6_sql)
