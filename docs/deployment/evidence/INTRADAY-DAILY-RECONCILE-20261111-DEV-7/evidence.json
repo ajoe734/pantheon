@@ -10,7 +10,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex2",
   "base_commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
-  "tested_source_commit": "fafa12fa4245899ea193b49d740f8b27f79787b3",
+  "tested_source_commit": "b34098e6207a5963951d7a259eea246fa668481c",
   "hosted_evidence": false,
   "reproduction_and_fix": {
     "base_defect_reproduced": {
@@ -41,7 +41,7 @@
       "After reconciling session_date, run_post_close_session performs a bounded oldest-first recheck over up to pending_recheck_trading_days (default 5, max 10) prior governed trading days, capped at max_pending_recheck_symbol_days (default/max 200) symbol-days per run, with zero extra provider calls.",
       "Single-pass official loading eliminates repeated full-store scans (PR #9066 review finding 1): run_files calls OfficialDaily._read_snapshot once over the union of session_date and pending_targets (reading each tw_price_daily and volume_components file once, matching pending_recheck_trading_days=0, while preserving cross-write-partition delayed rows and conflicts); daily_bars reads each requested date partition via _DailyBarsWithoutComponents (skipping unrelated historical partitions and non-pending middle days so _read_daily_bars_range never hits gap-day ReconcileError) plus one OfficialDaily._load_components pass.",
       "Two-stage bounded manifest-vs-shard verification replaces existence-only checks (PR #9066 review finding 2): Stage 1 validates manifest shape, accepted status, absent quarantine/reconcile records, positive int row_count, shard filename, 64-hex shard_sha256 and content_hash, and regular file size in (0, 1 MiB]. Stage 2 (hard-capped at max_symbol_days per run) reads <= 1 MiB + 1 compressed bytes, checks exact shard_sha256, decompresses <= 8 MiB + 1 bytes, parses non-blank JSONL, checks row_count, symbol/session_date identity, strictly sorted unique bar_start, first_bar_start/last_bar_start bounds, and content_hash. Inconsistent symbol-days are skipped with 0 record, quarantine, or snapshot writes and counted in pending_recheck.skipped_inconsistent_symbol_days.",
-      "Stage 2 bar timestamp and symbol-type validation (PR #9066 round-3 review findings on acceptance 2 and 3): _parse_taipei_session_minute requires both bar_start and bar_end on every row to be exact, whitespace-free, timezone-aware ISO-8601 timestamps on the exact Asia/Taipei minute of day_iso (second == 0, microsecond == 0), with bar_end == bar_start + 1 minute in UTC, strictly increasing bar_start both lexicographically and as UTC instants (rejecting mixed-offset duplicate instants such as 01:00Z vs 09:00+08:00), and row['symbol'] strictly a str matching safe_sym. Inconsistent prior symbol-days are counted in skipped_inconsistent_symbol_days and skipped with 0 record, quarantine, or snapshot writes (no KeyError on missing bar_end and no newer-snapshot overwrite on cross-day bar_end).",
+      "Stage 2 bar timestamp and symbol-type validation (PR #9066 round-3 and round-4 review findings on acceptance 2, 3, and 4): _parse_taipei_session_minute enforces a strict ASCII raw-format/precision regex (_PENDING_BAR_TIMESTAMP, rejecting invalid offset minutes such as +07:60, offsets >= 24:00, offset seconds, sub-microsecond truncation such as .0000001+08:00, comma decimals, compact/week ISO forms, and lowercase t/z) before datetime.fromisoformat, catches both ValueError and OverflowError during Taipei and UTC timezone conversions (e.g., 9999-12-31T23:59:00Z and 0001-01-01T00:00:00+08:00), and requires both bar_start and bar_end on every row to be exact, whitespace-free, timezone-aware ISO-8601 timestamps on the exact Asia/Taipei minute of day_iso (second == 0, microsecond == 0), with bar_end == bar_start + 1 minute in UTC, strictly increasing bar_start both lexicographically and as UTC instants (rejecting mixed-offset duplicate instants such as 01:00Z vs 09:00+08:00), and row['symbol'] strictly a str matching safe_sym. Inconsistent prior symbol-days are counted in skipped_inconsistent_symbol_days and skipped with 0 record, quarantine, or snapshot writes while session_date and valid prior siblings continue reconciling normally (verified across both run_files and daily_bars readers plus replay).",
       "Stage 0 whole-day prior manifest trust and writability guard (PR #9066 round-2 findings 1-2): _load_trusted_pending_manifest checks each prior manifest before loading official data or reconciling, rejecting unreadable/truncated/non-regular/oversized (>4 MiB) files, non-dict JSON, wrong schema_version/dataset/session_date identity, non-dict symbols, any corrupt or null sibling entry (non-canonical symbol, invalid status, non-bool int row_count < 0, malformed content_hash), and mismatched symbol_count/row_count/content_hash aggregates. Untrusted prior days are skipped entirely with 0 writes (preventing partial quarantine writes on sibling failure), recorded in pending_recheck.skipped_untrusted_manifest_days and compact_outcome().pending_recheck.skipped_untrusted_manifest_days, and never affect session_date or other valid prior days. Stage 1 also rejects symlinks on quarantine, record, and shard paths.",
       "Reconciled prior days record real reconciled_at and bar_availability_ts (not backdated), and expose DEV-6 official_market ('TWSE' for 2330.TWSE, 'TPEX' for 6488.TPEX, null for coarse/unknown 2317.TW or conflicts/missing rows) on both reconciliation_official_markets and pending_recheck.official_markets_by_date.",
       "status, reconciliation_summary, reconciliation_outcomes, and projection stay strictly scoped to session_date so configured.py watermark advancement remains truthful. session_date is reconciled before prior pending days so older catch-up writes 0 snapshot bytes when max_closes=60 and a newer session already projected."
@@ -63,7 +63,7 @@
     "provably_pending_predicate": [
       "Stage 0 (per prior day before official loading/reconciliation): manifest is a regular non-symlink file with 0 < size <= 4 MiB, parses as a JSON dict with exact schema_version ('tw_price_1m_manifest.v1'), dataset ('tw_price_1m'), and session_date (== day_iso), dict symbols whose keys are all canonical safe symbol strings and whose entries are all dicts with status in COMPLETE_STATUSES, non-bool int row_count >= 0, content_hash None or lowercase 64-hex, and exact symbol_count, row_count, and content_hash aggregate integrity.",
       "Stage 1 (O(1) per entry): entry is Mapping, status == 'accepted', absent non-symlink quarantine and reconciliation record files, positive non-bool int row_count, entry.shard == shard_path.name, valid lowercase 64-hex shard_sha256 and content_hash, regular non-symlink shard file with 0 < size <= 1 MiB.",
-      "Stage 2 (hard-capped at max_symbol_days verifications/run): bounded read <= 1 MiB + 1, exact shard_sha256 match, gzip decompress <= 8 MiB + 1 (non-empty), valid UTF-8 JSONL rows matching row_count, isinstance(symbol, str) with symbol.upper() == safe_sym, session_date == day_iso, bar_start and bar_end exact whitespace-free timezone-aware ISO-8601 timestamps on the exact Taipei minute of day_iso (second == 0, microsecond == 0) with bar_end == bar_start + 1m in UTC, strictly sorted unique bar_start both lexicographically and as UTC instants, first_bar_start/last_bar_start match when present, and exact content_hash match."
+      "Stage 2 (hard-capped at max_symbol_days verifications/run): bounded read <= 1 MiB + 1, exact shard_sha256 match, gzip decompress <= 8 MiB + 1 (non-empty), valid UTF-8 JSONL rows matching row_count, isinstance(symbol, str) with symbol.upper() == safe_sym, session_date == day_iso, bar_start and bar_end matching strict ASCII ISO-8601 format/precision regex _PENDING_BAR_TIMESTAMP (offset hours 00..23, minutes 00..59, at most 6 fractional digits plus trailing zeros, no offset seconds/comma decimals/compact or week forms/lowercase t or z), parsed and converted to Asia/Taipei and UTC without ValueError or OverflowError, on the exact Taipei minute of day_iso (second == 0, microsecond == 0) with bar_end == bar_start + 1m in UTC, strictly sorted unique bar_start both lexicographically and as UTC instants, first_bar_start/last_bar_start match when present, and exact content_hash match."
     ],
     "manifest_key_preservation": "Exact manifest symbol key is preserved when invoking _load_official_daily_batch and reconcile_day, so venue-qualified keys (e.g., 2330.TWSE) still detect cross-market conflict against opposite-market official rows (2330.TPEX).",
     "fail_closed_invariants": [
@@ -78,10 +78,10 @@
     "environment": "Python 3.12.3 via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d ($TMPDIR), PyArrow from $PANTHEON_DEPENDENCY_PYTHON.",
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_pending_official_recheck.py --tb=short",
-      "passed": 53,
+      "passed": 60,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 22.27,
+      "duration_seconds": 26.44,
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
@@ -90,7 +90,7 @@
       "passed": 202,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 75.03,
+      "duration_seconds": 73.52,
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
@@ -99,7 +99,7 @@
       "passed": 348,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 48.19,
+      "duration_seconds": 47.13,
       "exit": 0
     },
     "ci_guards": {
@@ -107,10 +107,10 @@
       "passed": 44,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 2.1,
+      "duration_seconds": 2.05,
       "exit": 0
     },
-    "total_tests_passed": 647,
+    "total_tests_passed": 654,
     "diff_check": {"command": "git diff origin/dev...HEAD --check", "exit": 0},
     "diff_budget": {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit": 0}
   },
