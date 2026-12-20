@@ -272,10 +272,16 @@ class CompilerStore:
 
     def record_outcome(self, card_key: str, status: str, reason: str = "", dataset: str = "", fingerprint: str = "") -> None:
         with self._tx() as c:
-            c.execute(
-                "INSERT OR REPLACE INTO compile_outcomes VALUES(?,?,?,?,?,?)",
-                (card_key, status, reason[:500], dataset, fingerprint, _now()),
-            )
+            self._write_outcome(c, card_key, status, reason, dataset, fingerprint)
+
+    @staticmethod
+    def _write_outcome(
+        c: sqlite3.Connection, card_key: str, status: str, reason: str, dataset: str, fingerprint: str,
+    ) -> None:
+        c.execute(
+            "INSERT OR REPLACE INTO compile_outcomes VALUES(?,?,?,?,?,?)",
+            (card_key, status, reason[:500], dataset, fingerprint, _now()),
+        )
 
     def retire_fixed_shape_outcome(self, card: Mapping[str, Any]) -> bool:
         """Retire only the historical defect cache during a marked queue recompile.
@@ -296,7 +302,11 @@ class CompilerStore:
             return c.execute("DELETE FROM compile_outcomes WHERE card_key=?", (key,)).rowcount == 1
 
     def add_rule(self, fingerprint: str, artifact: Mapping[str, Any], card_key: str) -> tuple[bool, int]:
-        """Returns (created, support_count). Same card_key never double counts."""
+        """Commit the rule and its replay status together. Return (created, support_count).
+
+        A fingerprint without its first COMPILED outcome would make a retry
+        look like additional support and suppress delivery of the first seed.
+        """
         with self._tx() as c:
             row = c.execute("SELECT support_count FROM rule_drafts WHERE fingerprint=?", (fingerprint,)).fetchone()
             if row is None:
@@ -305,15 +315,20 @@ class CompilerStore:
                     (fingerprint, json.dumps(artifact, sort_keys=True), 1, _now(), _now()),
                 )
                 c.execute("INSERT INTO draft_support VALUES(?,?)", (fingerprint, card_key))
-                return True, 1
-            cur = c.execute("INSERT OR IGNORE INTO draft_support VALUES(?,?)", (fingerprint, card_key))
-            if cur.rowcount:
-                c.execute(
-                    "UPDATE rule_drafts SET support_count=support_count+1, updated=? WHERE fingerprint=?",
-                    (_now(), fingerprint),
-                )
-            n = c.execute("SELECT support_count FROM rule_drafts WHERE fingerprint=?", (fingerprint,)).fetchone()[0]
-            return False, int(n)
+                status, support = COMPILED, 1
+            else:
+                cur = c.execute("INSERT OR IGNORE INTO draft_support VALUES(?,?)", (fingerprint, card_key))
+                if cur.rowcount:
+                    c.execute(
+                        "UPDATE rule_drafts SET support_count=support_count+1, updated=? WHERE fingerprint=?",
+                        (_now(), fingerprint),
+                    )
+                status = SUPPORT_ADDED
+                support = c.execute(
+                    "SELECT support_count FROM rule_drafts WHERE fingerprint=?", (fingerprint,)
+                ).fetchone()[0]
+            self._write_outcome(c, card_key, status, "", "", fingerprint)
+            return status == COMPILED, int(support)
 
     def count_needs_data(
         self, dataset: str, card_key: str, *, tenant_id: str = "", market: str = "", market_reason: str = "",
@@ -877,7 +892,6 @@ class HypothesisCompiler:
         fp = rule_fingerprint({k: artifact[k] for k in ("screen_fingerprint", "entry_fingerprint")})
         created, support = self._store.add_rule(fp, artifact, key)
         status = COMPILED if created else SUPPORT_ADDED
-        self._store.record_outcome(key, status, "", "", fp)
         if self._ledger is not None:
             self._ledger.record(sid, status, fp, usage=usage)
         return CompileOutcome(status, fingerprint=fp, support_count=support, artifact=artifact)

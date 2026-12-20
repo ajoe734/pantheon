@@ -1815,6 +1815,53 @@ def _compiler_queue_worker(
     return worker, queue, store, ledger, compiler, clock
 
 
+def test_retry_after_compile_outcome_write_failure_delivers_first_rule(tmp_path, monkeypatch):
+    """A failed outcome write must not turn the first rule into duplicate support."""
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+
+    clock = [START]
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: time.strftime("%Y-%m-%d", time.gmtime(clock[0])))
+    answers = iter([
+        {"is_abstained": False, "hypothesis_card": _card(testability="testable")},
+        _proposal(), _proposal(),
+    ])
+
+    def transport(payload):
+        return {"output": {"structured_data": next(answers)}}
+
+    worker, queue, seeds, ledger, compiler, _ = _compiler_queue_worker(tmp_path, transport, clock=clock)
+    job = worker.enqueue_from_source_record(_source(tenant_id="tenant-test"))
+    with sqlite3.connect(tmp_path / "compiler.sqlite") as db:
+        db.execute("""CREATE TRIGGER fail_outcome BEFORE INSERT ON compile_outcomes
+                      BEGIN SELECT RAISE(ABORT, 'outcome unavailable'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="outcome unavailable"):
+            worker.run_pending()
+        db.execute("DROP TRIGGER fail_outcome")
+    assert not seeds.list_all()
+    before_retry = compiler.store.drafts()
+
+    # Recover the started lease, wait out its backoff and replay the saved card.
+    clock[0] = _epoch(queue.get("src-1").lease_expires_at) + 1
+    worker.run_pending()
+    clock[0] = _epoch(queue.get("src-1").next_attempt_at) + 1
+    worker.run_pending()
+    retried = queue.get("src-1", job.source_digest)
+    assert retried.status == "done", retried.skip_reason
+    assert not before_retry
+    assert ledger.calls_today() == 3 and ledger.summary()["compile_calls"] == 2
+    assert [e["outcome"] for e in ledger.events("src-1")] == ["card", "compiled"]
+    draft, = compiler.store.drafts()
+    seed, = seeds.list_all()
+    assert draft["support_count"] == 1
+    assert _card_with_origin(seed)["factor_rule_v1"]["rule_fingerprint"] == draft["fingerprint"]
+    summary = read_discovery_summary(
+        queue_path=queue.path, ledger_path=tmp_path / "l.sqlite", tenant_id="tenant-test", now=clock[0],
+    )
+    card, = summary["hypothesis_cards"]["newest"]
+    assert card["source_digest"] == job.source_digest and card["claim_status"] == "ok"
+
+
 def test_refetch_of_deferred_card_is_not_a_duplicate_of_an_older_card(tmp_path, monkeypatch):
     """A delivered, B extracted at the daily limit, then B refetched before compilation."""
     from services.source_ingestion.discovery_summary import read_discovery_summary
