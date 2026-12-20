@@ -13,6 +13,7 @@ section 4.2 and 5.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -411,6 +412,20 @@ def _sector_limit_for_key(limit: Any, sector_key: str | None) -> Decimal | None:
     return None
 
 
+def _store_version(base: Path, pattern: str = "date=*.json") -> str:
+    """Version the ordered relative names and stored bytes, independent of the root."""
+    from services.source_ingestion.daily_bars_store import file_sha256
+
+    if not base.is_dir():
+        raise FileNotFoundError(base)
+    version = hashlib.sha256()
+    for path in sorted(base.glob(pattern)):
+        version.update(path.relative_to(base).as_posix().encode())
+        version.update(b"\0")
+        version.update(file_sha256(path).encode())
+    return version.hexdigest()
+
+
 def read_industry_classifications(
     root: str | Path,
     *,
@@ -437,7 +452,7 @@ def read_industry_classifications(
         INDUSTRY_CLASSIFICATION_DATASET,
         str(base.resolve()),
         str(target_day or ""),
-        tuple(sorted((p.name, p.stat().st_mtime_ns) for p in base.glob("date=*"))),
+        _store_version(base, "date=*/*.jsonl"),
     )
     hit, full_map = _fact_cache_get(cache_key)
     if not hit:
@@ -481,7 +496,7 @@ def read_avg_daily_volume(
     positive volume bar, and also when the store cannot be read (missing store, missing pyarrow, corrupt
     store, reader limit): that logs one warning with the error class and the symbol and is not cached.
     Makes no network call. A result is kept in ``_MARKET_FACT_CACHE`` under a key that carries the
-    modification time of the store's manifest directory, so a day added or rewritten gives a new key.
+    content digest of the store's manifests, so a day added or rewritten gives a new key.
     """
     if root is None or not str(root).strip() or not str(underlying or "").strip() or window_days <= 0:
         return None
@@ -493,7 +508,7 @@ def read_avg_daily_volume(
             _as_date(as_of_trading_day).isoformat() if as_of_trading_day not in (None, "") else "9999-12-31"
         )
         root_path = Path(root)
-        store_version = (root_path / "daily_bars" / "_manifest").stat().st_mtime_ns
+        store_version = _store_version(root_path / "daily_bars" / "_manifest")
         cache_key = ("avg_daily_volume", str(root_path.resolve()), code, end_date_str, int(window_days), store_version)
         hit, cached = _fact_cache_get(cache_key)
         if hit:

@@ -1,0 +1,68 @@
+{
+  "task_id": "FIX-STATE-PROBE-INPUTS-20261220",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register": "RC1 WP1.2 state verdict collection, RC2 hosted owner evidence and isolated paper Persona prerequisites.",
+  "scope": "Offline verification only. No credential lookup, hosted product calls, deployment, shared data writes, changes to trading, review decision or hosted acceptance claim.",
+  "base_sha": "ebd0ee381f40fe1959f3e78b8c76897be74e4a22",
+  "tested_source_sha": "65df8bad80b6f675386656415312f362905ac2dd",
+  "incident": {
+    "workflow": "https://github.com/ajoe734/pantheon/actions/runs/50587336489/attempts/1",
+    "checkout_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
+    "task_reported_pair": {
+      "frontend_prefix": "35dba195",
+      "backend_prefix": "0673348d"
+    },
+    "provenance": "GitHub run metadata confirmed a successful advisory workflow. Pair prefixes and missing sources come from the task brief. No protected artifact or hosted read was used to infer the clipped reasons.",
+    "upstream": "Checked dev and open PRs before editing. #9012 concerns retrain candidate ownership. #8931 already runs both verifiers. The DEV-5 builder reduces previously authorized captures only.",
+    "reproduction": "On 0673348d91, discover_probes_in + split_probes + run_state with a fixed pair and a recording runner passed all three synthetic inputs (owner token, export path and Persona list) to 10 of 10 local probes. With a 3500-character suffix, _run kept 2000 characters and lost both the exit-77 no_fresh_governed_decision and exit-1 last_search_stale codes. Regressions exercise subprocess output, container transport and the served entry points."
+  },
+  "input_contract": [
+    "dev-state-probes-acceptance.yml runs dev_acceptance_stage.py state --pin-served-source with the existing viewer and SSH transport. No approved owner export, owner endpoint grant or isolated Persona roster is configured there. Workflow, permissions and schedule are unchanged.",
+    "The existing caller supplies ACCEPTANCE_BACKEND_SHA and ACCEPTANCE_FRONTEND_SHA alongside any authorized private inputs before discovery. Compare both against the served pair and require the pinned backend revision, expected executable location and task owner. Missing or mismatched binding withholds inputs and records a fixed reason. The declarations bind the invocation. They cannot prove operator authorization or create provenance for the contents of a file.",
+    "The owner probe alone may receive the existing export path and owner read settings. The profile probe alone may receive the explicit roster. Each runs with isolated Python when given private inputs. Other probes and container transport receive neither. Configured profile detail exposes status and fixed codes only.",
+    "Readback preserves tenant verification and the shared 300-second observation window. The existing verifiers and export builder remain unchanged. All five items pass on synthetic loopback owner reads. Missing owners remain missing with exit 1, stale evidence cannot pass, and an absent, invalid or mismatched isolated list keeps exit 77.",
+    "Before clipping, read at most 8388608 characters of the first report line for diagnostics. Publish at most 12 unique allowlisted reasonCodes per affected row. Retain existing reason, exit_code, advisory verdict and the redacted 2000-character detail bound. Performance and natural sample rules are unchanged."
+  ],
+  "residual_findings": [
+    {
+      "owner_chain": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+      "gap": "AC1/2 need RESEARCH_ALPHA_OWNER_EXPORT from authorized tenant-scoped tasks, runs, entries and any required lineage personas from the same release and window. AC3/4/6 need authorized Evolution and Postmortems GET bases EVOLUTION_RECOUNT_OWNER_URL and EVOLUTION_RECOUNT_POSTMORTEMS_URL with the corresponding _TOKEN where required. No viewer substitution or new credentials. Hosted items remain unproven."
+    },
+    {
+      "owner_chain": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123",
+      "gap": "RC2 records no operator-named isolated paper acceptance Personas. ACCEPTANCE_EXPECTED_PERSONA_IDS needs one to three distinct approved targets bound to the pair. No default or provisioning. Keep the probe skipped without them."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Existing successful dev deploy follow-ups, weekday 11:30 UTC and manual runs. One replaced state verdict per run, 30-day Actions artifact expiry, no new writer or schedule.",
+    "bounds": "At 18 declared state probes, at most three carry reasonCodes, duplicated once in failed when applicable. At most 12 fixed ASCII codes per row, at most 148 characters per code. Including indentation, duplicate rows, input diagnostics and compact profile detail, growth is below 16 KiB per current run, or 16 KiB times daily run count per day. Existing MAX_CHECKS=200 and DETAIL_LIMIT=2000 remain intact.",
+    "reads": "No added network reads. Owner readback retains one login, 1000 GETs, 25 pages, 8 MiB per body/export, 240 s deadline. Profile retains 24 requests, 8 MiB bodies and 180 s. Stage timeout remains 300 s per probe."
+  },
+  "validation_context": "Provisioned with scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. First two batches ran before rebase. git diff --exit-code cbe56c0c77 HEAD -- scripts acceptance .github/workflows/dev-state-probes-acceptance.yml confirmed identical files after rebase. The last batch ran on the rebased source. Excluded the separate paper ledger replacement continuity group.",
+  "validations": [
+    {
+      "command": "timeout 180 \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py scripts/test_acceptance_workflows_truthful.py acceptance/test_persona_risk_profile_change.py acceptance/test_discovery_pipeline_day.py acceptance/test_paper_risk_journey.py acceptance/test_paper_risk_journey_day.py",
+      "exit": 0,
+      "passed": 207,
+      "deprecation_warnings": 2
+    },
+    {
+      "command": "timeout 240 \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_evolution_research_owner_readback.py scripts/test_build_research_alpha_owner_export.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
+      "exit": 0,
+      "passed": 332,
+      "deprecation_warnings": 3
+    },
+    {
+      "command": "timeout 380 \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_stage.py -k 'not paper_ledger_replacement_continuity'",
+      "exit": 0,
+      "passed": 140,
+      "deprecation_warnings": 1,
+      "deselected": 294
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit": 0
+    }
+  ]
+}
