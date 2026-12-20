@@ -2,7 +2,7 @@
   "task_id": "DEV-FIX-69A8F96939B2BDAD",
   "origin_task": "INTRADAY-DAILY-RECONCILE-20261111",
   "common_issue": "intraday-snapshot-symbol-identity",
-  "status": "ready_for_independent_review",
+  "status": "blocked_pending_out_of_scope_acceptance_fixture",
   "hosted_evidence": false,
   "base_commit": "161b693b065ed9dd2e04114235eb14be74a482bd",
   "previous_base": "4090ffd7fb69f97d81fd37ec825776c740285069",
@@ -10,11 +10,11 @@
   "dev6_merge_commit": "104fe995cf77652c19ec29157152cb05b483b9a8",
   "dev9_merge_commit": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
   "preserved_anchor_commit": "bae467d6588c08fef8987e85ca2fd178c437dbae",
-  "preserved_anchor_commits": ["803a0751c17cb9348c800e668f9421490b1d043f", "b255d0c51f3a19d13d51b427bf396dc5e824434d", "4c7c3f1ffc6897362b002673f564ad2d91a09180", "bae467d6588c08fef8987e85ca2fd178c437dbae", "66038b22be9ef26e76bea32e05ec1140e04a3103", "6ff971ef7de39387873f9a6fbc5bb209f693915d", "a2f771c0520a2ee2defa476e0b4fb797bc94e9d9", "d9dd9692e3df958f53d1eeab6145bba9f62b4f98", "479a13a6392e4d051cf2b705dde405b339eeadc0", "30043696c73672d1f415bf0debf0f270677f0500", "38feed81ac1db164c07c32cedd7fc6b4300a36c6", "50ae2fb867adeadeecebad274f72619b81d87b77", "53eb1ff98e867b7568bc1474f56f407cf9ed2356", "3c10265c687454d9cfbac5425e65deaaf7ef4301", "b0596d5be1886d46ea99755ce5424120e1deafca", "51451b59a56cad4228489f6c7e9074403eeeb8c9", "62aa131e2894492120bc1ccd33e0508b271353da", "0f3fa73b3ba3b1e9324164d9748ca11b5ce8a5a2", "cb023dee18493ce0188a5fbc084bba9e406c3c9d", "e78ef260d33a5774321f71921a137afcb04457bf", "4f3982bf9600a5e4a73bd187bff30781db1d1220"],
+  "preserved_anchor_commits": ["803a0751c17cb9348c800e668f9421490b1d043f", "b255d0c51f3a19d13d51b427bf396dc5e824434d", "4c7c3f1ffc6897362b002673f564ad2d91a09180", "bae467d6588c08fef8987e85ca2fd178c437dbae", "66038b22be9ef26e76bea32e05ec1140e04a3103", "6ff971ef7de39387873f9a6fbc5bb209f693915d", "a2f771c0520a2ee2defa476e0b4fb797bc94e9d9", "d9dd9692e3df958f53d1eeab6145bba9f62b4f98", "479a13a6392e4d051cf2b705dde405b339eeadc0", "30043696c73672d1f415bf0debf0f270677f0500", "38feed81ac1db164c07c32cedd7fc6b4300a36c6", "50ae2fb867adeadeecebad274f72619b81d87b77", "53eb1ff98e867b7568bc1474f56f407cf9ed2356", "3c10265c687454d9cfbac5425e65deaaf7ef4301", "b0596d5be1886d46ea99755ce5424120e1deafca", "51451b59a56cad4228489f6c7e9074403eeeb8c9", "62aa131e2894492120bc1ccd33e0508b271353da", "0f3fa73b3ba3b1e9324164d9748ca11b5ce8a5a2", "cb023dee18493ce0188a5fbc084bba9e406c3c9d", "e78ef260d33a5774321f71921a137afcb04457bf", "4f3982bf9600a5e4a73bd187bff30781db1d1220", "0729b4712f4719441703dfcf8063c767100928a4"],
   "merge_commit": "a8ec5a68215d90c9e395d2454386b0d3911e5da0",
   "review_remediation": {
     "reopened_pr": 9080,
-    "reopened_heads": ["66038b22be9ef26e76bea32e05ec1140e04a3103", "6ff971ef7de39387873f9a6fbc5bb209f693915d", "d9dd9692e3df958f53d1eeab6145bba9f62b4f98", "479a13a6392e4d051cf2b705dde405b339eeadc0", "30043696c73672d1f415bf0debf0f270677f0500", "38feed81ac1db164c07c32cedd7fc6b4300a36c6", "53eb1ff98e867b7568bc1474f56f407cf9ed2356", "3c10265c687454d9cfbac5425e65deaaf7ef4301", "b0596d5be1886d46ea99755ce5424120e1deafca", "51451b59a56cad4228489f6c7e9074403eeeb8c9", "62aa131e2894492120bc1ccd33e0508b271353da", "0f3fa73b3ba3b1e9324164d9748ca11b5ce8a5a2", "cb023dee18493ce0188a5fbc084bba9e406c3c9d", "e78ef260d33a5774321f71921a137afcb04457bf", "4f3982bf9600a5e4a73bd187bff30781db1d1220"],
+    "reopened_heads": ["66038b22be9ef26e76bea32e05ec1140e04a3103", "6ff971ef7de39387873f9a6fbc5bb209f693915d", "d9dd9692e3df958f53d1eeab6145bba9f62b4f98", "479a13a6392e4d051cf2b705dde405b339eeadc0", "30043696c73672d1f415bf0debf0f270677f0500", "38feed81ac1db164c07c32cedd7fc6b4300a36c6", "53eb1ff98e867b7568bc1474f56f407cf9ed2356", "3c10265c687454d9cfbac5425e65deaaf7ef4301", "b0596d5be1886d46ea99755ce5424120e1deafca", "51451b59a56cad4228489f6c7e9074403eeeb8c9", "62aa131e2894492120bc1ccd33e0508b271353da", "0f3fa73b3ba3b1e9324164d9748ca11b5ce8a5a2", "cb023dee18493ce0188a5fbc084bba9e406c3c9d", "e78ef260d33a5774321f71921a137afcb04457bf", "4f3982bf9600a5e4a73bd187bff30781db1d1220", "0729b4712f4719441703dfcf8063c767100928a4"],
     "reviewer": "Codex",
     "findings": [
       {
@@ -146,6 +146,11 @@
         "id": "dual-cross-instance-stale-read-and-unrelated-write-sync",
         "reopened_head": "4f3982bf9600a5e4a73bd187bff30781db1d1220",
         "fix": "Added durable cross-instance SQLite minute-sync watermark (_SQLITE_DUAL_MINUTE_SIG_META_KEY='dual_minute_journal_sig' in existing snapshot_meta; schema_version and snapshot_current_store.py unchanged) in requirement_state.py: _push_snapshots(..., dual_minute_sig=...) commits row changes + watermark atomically (<=500 keys) or in a final txn (>500 keys); tracked watermark across _dual_resync, compact, _shadow_apply (kept 2-arg), _shadow_reconcile_targets (global minute diff when watermark lags, non-minute intraday too), and _shadow_apply_with_minute_sync (daily/non-minute dual writes); captured pre_write_sig at all 4 dual write entry points; refactored dual tw_price_1m get() to _dual_get_minute keeping single-SELECT fast path and healthy multi-instance SQLite reads without resync while syncing the journal non-blocking on self._lock when the watermark lags (preserving corrupt-reload fallback). Added test_dual_busy_cross_instance_no_stale_read_before_and_after_unrelated_writes covering quarantine + 2317.TWSE minute, TWSE->TPEX + 2317.TWSE minute, TPEX->TWSE + 2317.TWSE daily, multi-day double-busy, and healthy multi-instance no-resync control (no reload)."
+      },
+      {
+        "id": "dual-minute-live-symbols-consistency",
+        "reopened_head": "0729b4712f4719441703dfcf8063c767100928a4",
+        "fix": "Extracted _journal_live_symbols and added _dual_live_symbols_minute in requirement_state.py routing dual tw_price_1m live_symbols() through the same durable dual_minute_journal_sig watermark, non-blocking journal sync, healthy multi-instance SQLite fast path (no resync or false mismatch_count increment when sqlite_sig matches disk), and corrupt-journal SQLite fallback as _dual_get_minute. Added test_dual_busy_cross_instance_live_symbols_and_retention_consistency and healthy-control live_symbols/mismatch_count assertions (99 cases total)."
       }
     ]
   },
@@ -159,18 +164,8 @@
       "outcome": "pass",
       "result_symbol": "2330",
       "official_market": "TWSE",
-      "live_symbols_tw_price_1m": [
-        "2330"
-      ],
-      "projection_report": {
-        "schema_version": "tw_price_1m_snapshot_projection.v1",
-        "dataset": "tw_price_1m",
-        "projected_symbol_days": 1,
-        "updated_snapshot_count": 1,
-        "withheld": [],
-        "withdrawn": [],
-        "skipped_outcome_counts": {}
-      },
+      "live_symbols_tw_price_1m": ["2330"],
+      "projection_report": {"schema_version": "tw_price_1m_snapshot_projection.v1", "dataset": "tw_price_1m", "projected_symbol_days": 1, "updated_snapshot_count": 1, "withheld": [], "withdrawn": [], "skipped_outcome_counts": {}},
       "get_latest_1m": {
         "2330": {"http_status": 200, "symbol": "2330"},
         "2330.TWSE": {"http_status": 404, "symbol": null},
@@ -183,23 +178,14 @@
     },
     "after": {
       "method": "Offline probe after fix: 271 bars each for 2330 (official 2330.TWSE, close 104.0), 6488 (official 6488.TWO, close 108.0), and 2317 (official bare 2317 with coarse market='TW', close 104.0) through reconcile_day(..., snapshot_store=...) and GET /api/source-ingest/snapshots/latest?frequency=1m.",
-      "results": {
-        "2330": {"outcome": "pass", "official_market": "TWSE"},
-        "6488": {"outcome": "pass", "official_market": "TPEX"},
-        "2317": {"outcome": "pass", "official_market": null}
-      },
-      "live_symbols_tw_price_1m": [
-        "2330.TWSE",
-        "6488.TPEX"
-      ],
+      "results": {"2330": {"outcome": "pass", "official_market": "TWSE"}, "6488": {"outcome": "pass", "official_market": "TPEX"}, "2317": {"outcome": "pass", "official_market": null}},
+      "live_symbols_tw_price_1m": ["2330.TWSE", "6488.TPEX"],
       "projection_report": {
         "schema_version": "tw_price_1m_snapshot_projection.v1",
         "dataset": "tw_price_1m",
         "projected_symbol_days": 2,
         "updated_snapshot_count": 2,
-        "withheld": [
-          {"symbol": "2317", "session_date": "2026-11-10", "reason": "unknown_official_market"}
-        ],
+        "withheld": [{"symbol": "2317", "session_date": "2026-11-10", "reason": "unknown_official_market"}],
         "withdrawn": [],
         "skipped_outcome_counts": {}
       },
@@ -230,10 +216,10 @@
   },
   "implementation": {
     "services/source_ingestion/intraday_snapshot_projection.py": "Added _projected_symbol(res), _VerifiedCandidate pre-grouping verification, and _is_superseded_by_published_session version guard with exclude_owners so out-of-batch newer active published owners are protected before conflict/ambiguity withdrawals as well as single writes. Updated ambiguous_withdrawals to record (bare, day) and withdraw all concrete live minute keys for bare (venue-qualified first) so multi-source ambiguity after a market switch also clears stale old-market same-day points while preserving other dates and zero-write reruns. Runs inside store.run_minute_projection_transaction (may_write=bool(raw_passed)); #9009 trust boundary documented. Added note_shadow_target calls in non-venue-suffixed _withdraw_result, ambiguous_withdrawals, and active-shard-owned explicit _withdraw_result so dual-mode retries reconcile SQLite same-bare residuals against the committed journal without broadening journal explicit-market withdrawal. Added _max_bar_availability_ts for chronological UTC observed_at selection.",
-    "services/source_ingestion/requirement_state.py": "Enforced proven .TWSE/.TPEX and explicit exchange contradiction rejection strictly for tw_price_1m (daily/other unchanged). Added _MinuteProjectionTxn, run_minute_projection_transaction, shared _collect_normalized_records, replace_sessions, minute observed_at digest inclusion with legacy fallback, monotonic retained-row observed_at, single-SELECT _sqlite_get_bare_minute (sqlite/dual, lock-free), _sqlite_tx_keys, flock-serialized shadow apply, _dual_resync shared flock re-verification, _SQLITE_INITIALIZED_META_KEY ('seeding'/'1') with _seed_journal_lock, microsecond-preserving tw_price_1m observed_at, atomic _published_journal_state, _shadow_dirty_minute_bares, and durable cross-instance dual_minute_journal_sig watermark in existing snapshot_meta (schema_version unchanged) across _push_snapshots, _dual_resync, compact, _shadow_apply (kept 2-arg), _shadow_reconcile_targets, _shadow_apply_with_minute_sync, and all 4 dual write entry points. Dual tw_price_1m get() uses _dual_get_minute keeping single-SELECT fast path and healthy multi-instance SQLite reads without resync while non-blocking journal sync prevents stale reads before/after unrelated writes (corrupt-reload fallback preserved).",
+    "services/source_ingestion/requirement_state.py": "Enforced proven .TWSE/.TPEX and explicit exchange contradiction rejection strictly for tw_price_1m (daily/other unchanged). Added _MinuteProjectionTxn, run_minute_projection_transaction, shared _collect_normalized_records, replace_sessions, minute observed_at digest inclusion with legacy fallback, monotonic retained-row observed_at, single-SELECT _sqlite_get_bare_minute (sqlite/dual, lock-free), _sqlite_tx_keys, flock-serialized shadow apply, _dual_resync shared flock re-verification, _SQLITE_INITIALIZED_META_KEY ('seeding'/'1') with _seed_journal_lock, microsecond-preserving tw_price_1m observed_at, atomic _published_journal_state, _shadow_dirty_minute_bares, and durable cross-instance dual_minute_journal_sig watermark in existing snapshot_meta (schema_version unchanged) across _push_snapshots, _dual_resync, compact, _shadow_apply (kept 2-arg), _shadow_reconcile_targets, _shadow_apply_with_minute_sync, and all 4 dual write entry points. Dual tw_price_1m get() uses _dual_get_minute keeping single-SELECT fast path and healthy multi-instance SQLite reads without resync while non-blocking journal sync prevents stale reads before/after unrelated writes (corrupt-reload fallback preserved). Added _journal_live_symbols and _dual_live_symbols_minute so dual tw_price_1m live_symbols() matches _dual_get_minute across instances without reload/retry (healthy SQLite fast path avoids false mismatch_count increment; corrupt-journal SQLite fallback and daily/other modes unchanged).",
     "services/source_ingestion/routers/ingest_operations.py": "Moved snapshot.to_public_dict(requested_symbol=symbol) inside the existing try/except (MarketSnapshotStateError, RequirementStateError) block so any mismatched snapshot fails cleanly with 503 instead of 500. Route isolation for 1d, 1m, derived (5m/15m/30m/60m -> 404 not_stored_derive_on_read), and unsupported (2m -> 422) is unchanged.",
     "services/source_ingestion/tests/test_intraday_snapshot_projection.py": "Updated local fixture helper to _official_twse (OfficialRow with explicit .TWSE and market='TWSE') and added bare/valid alias equivalence and wrong-market 404 assertions.",
-    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "End-to-end tests across run_files/daily_bars and journal/sqlite/dual (98 cases) covering TWSE/TPEx unification, unknown/coarse/conflicting withholding, direct write rejections, quarantine withdrawal & readmit_after_refetch recovery, withdraw/delete_symbols & ambiguous dual-venue fail-closed reads, legacy bare reload, to_public_dict, daily/frequency invariance, market_snapshot_writer_samples(), prior PR #9080 regressions, 7 interleaved race regressions, out-of-batch newer-source protection, dual shared-flock _dual_resync regressions, sqlite reopen-without-flush regressions, 2-mode bare-minute single-SELECT/WAL interleaving regressions, multi-batch initial seed protection & busy recovery, bidirectional ambiguity old-market withdrawal + other-date (max_closes=600) + newer-oob + zero-write rerun + reload regressions (3 modes), dual withdraw_symbols real 2000ms busy retry cleanup regressions, 2 real 2000ms busy dual-mode retry regression tests without reload, 3-mode test_minute_observed_at_preserves_subsecond_precision_and_pit_admission, test_dual_busy_switch_then_new_market_fail_and_bare_quarantine_no_stale_read, and test_dual_busy_cross_instance_no_stale_read_before_and_after_unrelated_writes (quarantine + 2317.TWSE minute, TWSE->TPEX + 2317.TWSE minute, TPEX->TWSE + 2317.TWSE daily, multi-day double-busy, and healthy multi-instance no-resync control). Autouse _close_sqlite_snapshot_backends closes SQLite backends per test.",
+    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "End-to-end tests across run_files/daily_bars and journal/sqlite/dual (99 cases) covering TWSE/TPEx unification, unknown/coarse/conflicting withholding, direct write rejections, quarantine withdrawal & readmit_after_refetch recovery, withdraw/delete_symbols & ambiguous dual-venue fail-closed reads, legacy bare reload, to_public_dict, daily/frequency invariance, market_snapshot_writer_samples(), prior PR #9080 regressions, 7 interleaved race regressions, out-of-batch newer-source protection, dual shared-flock _dual_resync regressions, sqlite reopen-without-flush regressions, 2-mode bare-minute single-SELECT/WAL interleaving regressions, multi-batch initial seed protection & busy recovery, bidirectional ambiguity old-market withdrawal + other-date (max_closes=600) + newer-oob + zero-write rerun + reload regressions (3 modes), dual withdraw_symbols real 2000ms busy retry cleanup regressions, 2 real 2000ms busy dual-mode retry regression tests without reload, 3-mode test_minute_observed_at_preserves_subsecond_precision_and_pit_admission, test_dual_busy_switch_then_new_market_fail_and_bare_quarantine_no_stale_read, and test_dual_busy_cross_instance_no_stale_read_before_and_after_unrelated_writes (quarantine + 2317.TWSE minute, TWSE->TPEX + 2317.TWSE minute, TPEX->TWSE + 2317.TWSE daily, multi-day double-busy, and healthy multi-instance no-resync control). Autouse _close_sqlite_snapshot_backends closes SQLite backends per test. Added test_dual_busy_cross_instance_live_symbols_and_retention_consistency (busy first projection 030001.TWSE + RetentionSweeper._plan_snapshot + lock-free read + delete, reverse busy withdraw_symbols(['2330']) + daily invariance + retry heal, busy TWSE->TPEX switch, healthy no-resync control with mismatch_count==0, corrupt-journal fallback) and healthy-control live_symbols assertion.",
     "services/source_ingestion/tests/test_intraday_reconcile.py": "Adopted origin/dev (DEV-9 PR #9078, 498a4b5e14) plus 1-line tightening at L970 removing .replace(microsecond=0) so test_scheduled_active_universe_post_close_connects_k1_k2_k3_and_projection_idempotently asserts exact equality between snap_body['observed_at'] and rec1['bar_availability_ts'].",
     "services/source_ingestion/tests/test_intraday_backfill.py": "Fixture-only update: added explicit symbol_canonical/market='TWSE' to positive official rows in test_post_close_session_runs_single_session_only_and_normalizes_symbols and test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal.",
     "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py": "Fixture-only update: updated tw_price_1m SourceRecord metadata in test_compaction_keeps_tombstones_in_force to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' while keeping bare withdraw_sessions('2330', ...), get('2330', ...), compaction line-count, and reload assertions intact.",
@@ -242,15 +228,7 @@
   "caller_audit": {
     "searched": "services/, scripts/, acceptance/",
     "symbols": ["project_reconciled_minute_snapshots", "withdraw_sessions", "withdraw_symbols", "delete_symbols", "MINUTE_SNAPSHOT_DATASET", "tw_price_1m", "to_public_dict", "_live_symbols_cache"],
-    "findings": [
-      "Only writer of tw_price_1m latest snapshots is services/source_ingestion/intraday_snapshot_projection.py:project_reconciled_minute_snapshots (called from intraday_reconcile.reconcile_day with snapshot_store).",
-      "No non-test caller outside requirement_state.py, intraday_snapshot_projection.py, and routers/ingest_operations.py reads or writes tw_price_1m latest snapshots.",
-      "No external reference to _live_symbols_cache exists outside services/source_ingestion/requirement_state.py.",
-      "services/execution/market_snapshot_admission.py calls snap.to_public_dict(requested_symbol=expected_symbol) and remains compatible (proven venue-qualified symbols carry intrinsic market).",
-      "scripts/delete_expired_warrants.py uses its own report key 'delete_symbols' (unrelated to LatestMarketSnapshotStore.delete_symbols).",
-      "services/source_ingestion/retention.py calls snapshot_store.delete_symbols(..., reason='expired') and benefits from consistent bare-code minute deletion across journal/dual/sqlite.",
-      "services/source_ingestion/snapshot_universe.py calls store.withdraw_symbols(drop, ...) for daily dataset (behavior unchanged)."
-    ]
+    "findings": ["Only writer of tw_price_1m latest snapshots is services/source_ingestion/intraday_snapshot_projection.py:project_reconciled_minute_snapshots (called from intraday_reconcile.reconcile_day with snapshot_store).", "No non-test caller outside requirement_state.py, intraday_snapshot_projection.py, and routers/ingest_operations.py reads or writes tw_price_1m latest snapshots.", "No external reference to _live_symbols_cache exists outside services/source_ingestion/requirement_state.py.", "services/execution/market_snapshot_admission.py calls snap.to_public_dict(requested_symbol=expected_symbol) and remains compatible (proven venue-qualified symbols carry intrinsic market).", "scripts/delete_expired_warrants.py uses its own report key 'delete_symbols' (unrelated to LatestMarketSnapshotStore.delete_symbols).", "services/source_ingestion/retention.py calls snapshot_store.delete_symbols(..., reason='expired') and benefits from consistent bare-code minute deletion across journal/dual/sqlite.", "services/source_ingestion/snapshot_universe.py calls store.withdraw_symbols(drop, ...) for daily dataset (behavior unchanged)."]
   },
   "writer_budget": {
     "store": "existing LatestMarketSnapshotStore (docs/operations/storage-manifest.json: latest_market_snapshots.jsonl / market_snapshot_current); offline only, no hosted acceptance",
@@ -282,46 +260,46 @@
   "verification": {
     "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (Python 3.12.3).",
     "batch_1a_symbol_identity": {
-      "verified_at_state": "5a97b02637 (4f3982bf96 + durable cross-instance dual_minute_journal_sig watermark & stale-read freshness guard)",
+      "verified_at_state": "c25b5ba6e6",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py --tb=short",
-      "passed": 98,
+      "passed": 99,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 190.64,
+      "duration_seconds": 207.56,
       "exit_code": 0,
-      "note": "Includes new test_dual_busy_cross_instance_no_stale_read_before_and_after_unrelated_writes (also verified 1/1 in 24.42s)."
+      "note": "Includes test_dual_busy_cross_instance_live_symbols_and_retention_consistency and targeted 3-test run (37.36s)."
     },
     "batch_1b_intraday_and_grading": {
-      "verified_at_state": "5a97b02637",
+      "verified_at_state": "c25b5ba6e6",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
       "passed": 236,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 72.24,
+      "duration_seconds": 71.87,
       "exit_code": 0
     },
     "batch_2a_snapshot_isolation_and_state": {
-      "verified_at_state": "5a97b02637",
+      "verified_at_state": "c25b5ba6e6",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_latest_market_snapshot_state.py services/source_ingestion/tests/test_latest_market_snapshot_compaction.py services/source_ingestion/tests/test_market_snapshot_compact_encoding.py services/source_ingestion/tests/test_market_snapshot_incremental_read.py services/source_ingestion/tests/test_snapshot_frequency_isolation.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py services/source_ingestion/tests/test_collector_provisional_open.py --tb=short",
       "passed": 129,
       "failed": 0,
       "skipped": 1,
-      "duration_seconds": 59.40,
+      "duration_seconds": 57.65,
       "exit_code": 0
     },
     "batch_2b_sqlite_and_lock_free": {
-      "verified_at_state": "5a97b02637",
+      "verified_at_state": "c25b5ba6e6",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_current_record_store.py -k \"unchanged or row_changed or withdrawals or delete or dual or seed or adopts or rollback or corrupt or export or health or hooks or probe or equality or budget_row\" --tb=short && .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_read_lock_free.py -k \"partial_batch or never_mutated or no_in_place_mutation or does_not_take or independent_encoding or error_path\" --tb=short",
       "passed": 31,
       "failed": 0,
       "skipped": 0,
       "duration_seconds": 72.02,
       "exit_code": 0,
-      "note": "25 passed, 14 deselected in 67.60s (test_snapshot_current_record_store.py) + 6 passed, 3 deselected in 4.42s (test_snapshot_read_lock_free.py)."
+      "note": "25+6=31 passed in 65.60s; test_retention.py (sqlite-only) 29 passed/1 skipped in 351.36s."
     },
     "batch_3_protocol_and_guards": {
-      "verified_at_state": "5a97b02637 (origin/dev 161b693b06; diff_budget/trailers/protected-4+L970/git diff --check verified)",
-      "command": "market_snapshot_writer_samples() + scripts/ci_test_inventory.py check + scripts/check_test_wall_clock.py check + scripts/git/diff_budget.py --base origin/dev + scripts/git/check_commit_trailers.py --range origin/dev..HEAD + git diff --check origin/dev + zero diff on intraday_reconcile.py/snapshot_current_store.py/test_intraday_reconciliation_market_result.py/test_intraday_paper_grading.py + 1-line L970 tightening on test_intraday_reconcile.py",
+      "verified_at_state": "c25b5ba6e6 (base 161b693b06; protected-5 zero diff + test_intraday_reconcile.py L970)",
+      "command": "market_snapshot_writer_samples() + scripts/ci_test_inventory.py check + scripts/check_test_wall_clock.py check + scripts/git/diff_budget.py --base origin/dev + scripts/git/check_commit_trailers.py --range origin/dev..HEAD + git diff --check origin/dev + zero diff on intraday_reconcile.py/snapshot_current_store.py/test_intraday_reconciliation_market_result.py/test_intraday_paper_grading.py/acceptance/",
       "protocol_keys": 13,
       "duration_seconds": 33,
       "exit_code": 0
@@ -368,11 +346,24 @@
       "resolution": "Resolved via merged origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14): replace(_official(), market='TWSE'), assert results[0].official_market == 'TWSE', to_public_dict(requested_symbol='2330'), assert public['symbol'] == '2330'; zero diff vs origin/dev; passed in Batch 1 on 69be01eb68."
     }
   ],
-  "out_of_scope_legacy_test_fixtures": [],
-  "requested_artifact_contract_additions": [],
+  "out_of_scope_legacy_test_fixtures": [
+    {
+      "file": "acceptance/test_intraday_hosted_native_records.py",
+      "failure_site": "acceptance/test_intraday_hosted_native_records.py:632 (_setup_readmitted_d_day -> add_readmitted_day:160 -> acceptance/test_intraday_hosted.py:45 bare official() with market=None)",
+      "symptom": "12 failed (89 deselected, 8.23s) with ['pass'] == ['pass'] and 0 == 1 (unknown_official_market, projected_symbol_days==0); all 12 pass on base 161b693b06.",
+      "ci_impact": "REQUIRED: scripts/ci_test_inventory.py places acceptance/test_intraday_hosted_native_records.py in sweep_files (True) shard 0; .github/workflows/branch-ci.yml:1140-1173 includes test-sweep in required Service suites. PR #9080 run 50647114915 (head 4f3982bf96) failed both Test sweep (shard 0) and Service suites.",
+      "node_ids": ["acceptance/test_intraday_hosted_native_records.py::test_rc2_case4_readmitted_d_day_real_k4_snapshot_lineage_passes", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_shape_b_and_two_day_mixed_lineage_passes", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_lineage_with_quarantined_shard_sha_or_wrong_sha_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_resolved_after_decision_time_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_resolved_before_refetch_or_reconcile_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_missing_original_raw_or_shard_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_quarantine_detail_minute_hash_conflict_is_rejected", "acceptance/test_intraday_hosted_native_records.py::test_combined_native_patterns_pass_through_formal_cli_entrypoint", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_original_raw_before_publication_and_backfill_incoming_before_publication_rejected_cli", "acceptance/test_intraday_hosted_native_records.py::test_readmitted_d_day_fake_detail_minute_and_mixed_sidecar_source_refs_rejected_cli", "acceptance/test_intraday_hosted_native_records.py::test_round16_same_official_avail_and_initial_stored_at_cli", "acceptance/test_intraday_hosted_native_records.py::test_round17_raw_envelope_normalization_stats_cli"]
+    }
+  ],
+  "requested_artifact_contract_additions": [
+    {
+      "artifact": "pantheon:acceptance/test_intraday_hosted_native_records.py",
+      "owner_action": "Human/Ops either expand artifact-contract on DEV-FIX-69A8F96939B2BDAD to permit localized market='TWSE' alignment on the readmitted positive fixture (without modifying #9009, relaxing assertions, or defaulting markets), or land the fix under owning chain INTRADAY-HOSTED-ACCEPTANCE-20261111 on dev, then reopen."
+    }
+  ],
   "residual_findings": [
-    "Remediated Codex PR #9080 head 4f3982bf9600a5e4a73bd187bff30781db1d1220: added durable cross-instance dual_minute_journal_sig watermark in existing snapshot_meta (schema_version and snapshot_current_store.py unchanged), synced SQLite minute state on unrelated minute/non-minute/daily dual writes when watermark lags, and refactored dual tw_price_1m get() to _dual_get_minute keeping single-SELECT fast path and healthy multi-instance SQLite reads without resync while preventing stale reads before/after unrelated writes (corrupt-reload fallback preserved). Added test_dual_busy_cross_instance_no_stale_read_before_and_after_unrelated_writes. All 4 protected files remain zero-diff vs origin/dev (161b693b06); test_intraday_reconcile.py keeps the 1-line L970 tightening.",
-    "Trust boundary & out-of-scope CI finding: _result_matches_record cannot verify ReconciliationResult.official_market for bare symbols against the sidecar because #9009 (test_intraday_reconciliation_market_result.py:175) omits official_market from the persisted sidecar schema (#9009 untouched). On PR #9080 run 50647114915 (head 4f3982bf96), non-required check Test sweep (shard 0) failed 12 tests in acceptance/test_intraday_hosted_native_records.py all at _setup_readmitted_d_day:632 (projected_symbol_days==0) because acceptance/test_intraday_hosted.py:45 official() constructs bare OfficialRow without market='TWSE'. acceptance/ is outside this task's artifacts contract and was not modified; requires owner/operator artifact-contract decision or follow-up fixture alignment under its owning chain.",
-    "Offline verification on 5a97b02637 (base origin/dev 161b693b06): 98 symbol-identity passed (190.64s; new cross-instance test also 1/1 in 24.42s), 236 intraday/grading passed (72.24s), 129 state/isolation passed/1 skipped (59.40s), 31 sqlite/lock-free passed (67.60s + 4.42s), total 494 passed/1 skipped/0 failed; protocol witness (13 keys), inventory ok, wall-clock ok, diff_budget/trailers/git diff --check ok, 4 protected files zero diff + 1-line L970 tightening in test_intraday_reconcile.py. Offline only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance."
+    "Remediated Codex PR #9080 reopen at head 0729b4712f4719441703dfcf8063c767100928a4 (P2 AC2/4): extracted _journal_live_symbols and added _dual_live_symbols_minute in requirement_state.py so dual tw_price_1m live_symbols() matches _dual_get_minute and RetentionSweeper._plan_snapshot across instances without reload/retry, keeping healthy multi-instance SQLite reads resync-free with zero false mismatch_count increments and corrupt-journal fallback intact. Added test_dual_busy_cross_instance_live_symbols_and_retention_consistency and healthy-control assertions. All 5 protected paths (intraday_reconcile.py, snapshot_current_store.py, test_intraday_reconciliation_market_result.py, test_intraday_paper_grading.py, acceptance/) remain zero-diff vs base 161b693b06; test_intraday_reconcile.py keeps the 1-line L970 tightening.",
+    "P1 AC5 BLOCKING out-of-scope fixture (correcting prior 'non-required' wording): scripts/ci_test_inventory.py assigns acceptance/test_intraday_hosted_native_records.py to test-sweep shard 0 (in_sweep_files=True, shard_of=0), and .github/workflows/branch-ci.yml:1140-1173 includes test-sweep as a REQUIRED leg of Service suites. PR #9080 run 50647114915 (head 4f3982bf96) failed both Test sweep (shard 0) and Service suites. All 12 tests calling _setup_readmitted_d_day fail at line 632 (['pass'] == ['pass'] and 0 == 1) because add_readmitted_day:160 calls acceptance/test_intraday_hosted.py:45 bare official() with market=None (unknown_official_market, projected_symbol_days==0); base 161b693b06 passes. acceptance/ is outside artifacts contract and was not modified; #9009 trust boundary (official_market omitted from sidecar schema per test_intraday_reconciliation_market_result.py:175) remains unchanged.",
+    "Offline verification on c25b5ba6e6 (base 161b693b06): 99 symbol-identity passed (207.56s), 236 intraday/grading passed (71.87s), 129 state/isolation passed/1 skipped (57.65s), 31 sqlite/lock-free passed (65.60s), 29 retention passed/1 skipped (sqlite-only, 351.36s); total 524 passed/2 skipped/0 failed; protocol witness (13 keys), inventory ok, wall-clock ok, diff_budget/trailers/git diff --check ok. Offline only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance."
   ]
 }
