@@ -1,6 +1,7 @@
 """Offline cache contracts using POSIX files, hard links and process locks."""
 import fcntl
 import hashlib
+import json
 import multiprocessing
 import os
 from contextlib import contextmanager
@@ -230,3 +231,62 @@ def test_reject_paths_outside_the_selected_dataset(tmp_path, dataset, rel):
         with cache.materialize(version, backend, tmp_path / "cache", [dataset]):
             pytest.fail("invalid path")
     assert not (tmp_path / "cache").exists()
+
+
+@pytest.fixture
+def market_publication(tmp_path):
+    from services.source_ingestion.research_store.backends import LocalDirBackend
+    from services.source_ingestion.research_store.publish import publish
+    from services.source_ingestion.tests.test_survivorship_attestation import _build_dual_run_files_and_keyed_store
+
+    working, days = _build_dual_run_files_and_keyed_store(tmp_path / "working")
+    backend = LocalDirBackend(tmp_path / "published")
+    version = publish(working, backend, reason="initial_import").version_id
+    yield working, days, backend, version
+    if (tmp_path / "cache").exists():
+        cache.evict_cache(tmp_path / "cache", 0)
+
+
+def test_verified_pin_reuses_published_keyed_survivorship(tmp_path, market_publication, monkeypatch):
+    from services.source_ingestion import daily_bars_store as bars, survivorship_attestation as att
+    from services.source_ingestion.research_store.verify import verify
+
+    working, days, backend, version = market_publication
+    expected = att.attest_daily_bars_window_full(working, days)
+    assert expected["includes_delisted"] and expected["suspended"]["gaps"]
+    root = tmp_path / "cache"
+    assert verify(backend, cache.DEFAULT_FAMILY, version, root, verifier="offline-ci")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("pinned summaries must not require partition reads or a rebuild")
+
+    keyed = [f"keyed/{name}" for name in (att.HOLIDAY_DATASET, att.SUSPENSION_DATASET, att.STATUS_CAPTURE_DATASET)]
+    with cache.materialize("latest-verified", backend, root, ["daily_bars", "lineage", *keyed]) as pinned:
+        assert pinned.name == version
+        assert not (pinned / "normalized").exists()
+        monkeypatch.setattr(bars.KeyedDatasetStore, "_read_partition", unexpected)
+        for dataset in keyed:
+            manifests = list((working / dataset / "_manifest").glob("date=*.json"))
+            assert manifests
+            for original in manifests:
+                path = pinned / original.relative_to(working)
+                assert path.read_bytes() == original.read_bytes()
+                doc = json.loads(path.read_bytes())
+                assert bars.valid_keyed_survivorship_summary(doc, base_dir=pinned / dataset) is not None
+        assert att.attest_daily_bars_window(pinned, days) == expected
+
+
+@pytest.mark.parametrize("held", [None, "0" * 64])
+def test_verification_requires_list_metadata_even_when_bytes_match(tmp_path, market_publication, monkeypatch, held):
+    from services.source_ingestion.research_store.backends import ContentMismatch
+    from services.source_ingestion.research_store.manifest import object_name, version_name
+    from services.source_ingestion.research_store.verify import verify
+
+    _, _, backend, version = market_publication
+    manifest = json.loads((backend.root / version_name(cache.DEFAULT_FAMILY, version)).read_bytes())
+    name = object_name(manifest["datasets"]["lineage"]["list_sha256"])
+    real = backend.held_sha256
+    monkeypatch.setattr(backend, "held_sha256", lambda obj: held if obj == name else real(obj))
+    with pytest.raises(ContentMismatch, match=name):
+        verify(backend, cache.DEFAULT_FAMILY, version, tmp_path / "cache", verifier="offline-ci")
+    assert not backend.list("verified/")
