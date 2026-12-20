@@ -28,13 +28,14 @@
     "Added optional string workflow_dispatch inputs to .github/workflows/dev-state-probes-acceptance.yml: isolated_persona_ids, expected_bff_sha, and expected_fe_sha, each with required: false and default: ''.",
     "No real or example Persona IDs, defaults, schedules, secrets, permissions, or job-level/step-level env keys were added. step['env'] remains unchanged to preserve the existing --prepare-owner-inputs contract verified by scripts/test_dev_acceptance_stage.py.",
     "Inputs are read directly from GITHUB_EVENT_PATH using isolated python3 (-I -B) only when GITHUB_EVENT_NAME == 'workflow_dispatch' and GITHUB_REF == 'refs/heads/dev'.",
+    "Immediately after the conditional parse block (outside the if) and before launching dev_acceptance_stage.py state, the step unconditionally runs unset GITHUB_EVENT_PATH so neither the stage nor any non-target or unapproved probe can inherit the raw event payload path.",
     "Before exporting ACCEPTANCE_EXPECTED_PERSONA_IDS, the step splits isolated_persona_ids per line and then on commas, emits ::add-mask::<token> to fd 3 (the outer Actions log stream) longest-first and flushes fd 3 before passing NUL-delimited KEY\\0VAL\\0 pairs over the FIFO.",
     "On workflow_run, schedule, non-dev refs, blank inputs, or malformed event JSON, the step unsets ambient ACCEPTANCE_EXPECTED_PERSONA_IDS, ACCEPTANCE_BACKEND_SHA, and ACCEPTANCE_FRONTEND_SHA, preserving --prepare-owner-inputs auto-binding for owner reads.",
     "Missing pair SHAs are never synthesized or defaulted. Existing _state_inputs isolation, exact served-pair checks, isolated Python execution, and verdict redaction remain enforced in scripts/dev_acceptance_stage.py (unchanged)."
   ],
   "deterministic_results": {
-    "workflow_contract": "Static checks verify no forbidden/example Persona IDs, unchanged contents:read permissions and secrets set, unchanged owner env vars, no GITHUB_SHA/GITHUB_ENV in step run, and optional empty-default dispatch inputs. Real bash execution of the extracted state step verifies positive delivery + ::add-mask:: masking (including multiline input splitting per line), ambient cleanup on workflow_run/schedule/non-dev ref/blank/malformed JSON, and no synthesis of missing pair SHAs.",
-    "served_source_and_isolation": "Served-source regressions verify missing, partial, and mismatched pair SHAs and invalid/duplicate/>3 Persona IDs skip probe:persona-risk-profile-change with exit 77 and zero login requests. End-to-end run_state(..., prepare_owner_inputs=True) confirms only probe:persona-risk-profile-change receives ACCEPTANCE_EXPECTED_PERSONA_IDS, positive synthetic isolated paper fixtures pass with detail {'status':'passed','codes':[]} and zero Persona IDs in the verdict, unverified approval receipt and live account fail with allowlisted reasonCodes and zero Persona IDs in the verdict, only GET plus POST /bff/auth/dev-login occur, and empty inputs preserve owner auto-binding.",
+    "workflow_contract": "Static checks verify no forbidden/example Persona IDs, unchanged contents:read permissions and secrets set, unchanged owner env vars, no GITHUB_SHA/GITHUB_ENV in step run, and optional empty-default dispatch inputs. Real bash execution of the extracted state step verifies positive delivery + ::add-mask:: masking (including multiline input splitting per line), ambient cleanup on workflow_run/schedule/non-dev ref/blank/malformed JSON/missing GITHUB_EVENT_PATH, no synthesis of missing pair SHAs, and GITHUB_EVENT_PATH absent from the launched stage environment in every case.",
+    "served_source_and_isolation": "Served-source regressions verify missing, partial, and mismatched pair SHAs and invalid/duplicate/>3 Persona IDs skip probe:persona-risk-profile-change with exit 77 and zero login requests. In test_isolated_profile_served_inputs_are_scoped_redacted_and_read_only, all four probes execute through the offline HTTP stub (zero live requests to bff.invalid) with FIXTURE_RESPONSES scoped solely to probe:persona-risk-profile-change; only the target receives ACCEPTANCE_EXPECTED_PERSONA_IDS, positive synthetic isolated paper fixtures pass with detail {'status':'passed','codes':[]} and zero Persona IDs in the verdict, unverified approval receipt and live account fail with allowlisted reasonCodes and zero Persona IDs in the verdict, and only GET plus POST /bff/auth/dev-login occur. End-to-end bash-to-run_state(..., prepare_owner_inputs=True) tests across matched dev dispatch, mismatched BFF/FE SHA, missing SHA, non-dev ref, workflow_run, and schedule confirm neither the stage nor any of the 5 probes inherits GITHUB_EVENT_PATH, and only matched dev workflow_dispatch delivers ACCEPTANCE_EXPECTED_PERSONA_IDS to probe:persona-risk-profile-change (all other cases skip with exit 77 and zero HTTP requests). Empty inputs preserve owner auto-binding.",
     "probe_controls": "Focused acceptance/test_persona_risk_profile_change.py tests verify live/advisory scope rejection, missing request_id, unverified/mismatched risk_policy_ref owner readback, mismatched approvalId/policyVersion, pending guard allowing risk increase, read-only main(), and exit 77 with zero HTTP requests when unset/blank.",
     "owner_workflow_regression": "Unmodified scripts/test_dev_acceptance_stage.py (excluding the separate paper_ledger_replacement_continuity group) passed 156/156, including test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step and test_workflow_owner_inputs_are_bound_scoped_and_ephemeral."
   },
@@ -50,35 +51,45 @@
     }
   ],
   "base_sha": "161b693b065ed9dd2e04114235eb14be74a482bd",
-  "tested_source_sha": "15e54fa912be844d82d31ae9292c38a780e24d78",
+  "tested_source_sha": "892e8cd86f50acaac96400eeb22c5fdbe386b872",
   "source_blobs": {
-    ".github/workflows/dev-state-probes-acceptance.yml": "46cdf0b7eb6878cdccf8da7ca4ce6810340cc14e",
-    "scripts/test_acceptance_workflows_truthful.py": "f06fd325e2a8a814673d6f7195b3eac365760325",
-    "scripts/test_dev_acceptance_served_imports.py": "50ed76891c661a9662fd7d54c8660ba6ef206763",
+    ".github/workflows/dev-state-probes-acceptance.yml": "966b2a3abaf9fc7ab44e400234cea556f095c390",
+    "scripts/test_acceptance_workflows_truthful.py": "12a44ae475d75fa1ef004213d9d963444acaefa5",
+    "scripts/test_dev_acceptance_served_imports.py": "84b99e3b9e90d772c9a890d1082593b39014960d",
     "acceptance/test_persona_risk_profile_change.py": "36c1903d5787077488b5b13159cfecd93001bee1"
   },
   "validation_context": "py is the checkout interpreter provisioned into a temporary venv under $TMPDIR via scripts/dev/provision_python_distribution.py --venv-dir with PYTHONDONTWRITEBYTECODE=1. All validations below ran at tested_source_sha.",
   "validations": [
     {
-      "command": "timeout -k 10s 180s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py acceptance/test_persona_risk_profile_change.py acceptance/test_paper_risk_policy_binding.py scripts/test_dev_state_probe_shallow_ancestry.py",
-      "passed": 147,
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 180s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py acceptance/test_persona_risk_profile_change.py acceptance/test_paper_risk_policy_binding.py scripts/test_dev_state_probe_shallow_ancestry.py",
+      "passed": 155,
       "exit": 0,
-      "duration_seconds": 26.65
+      "duration_seconds": 26.46
     },
     {
-      "command": "timeout -k 10s 420s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_stage.py -k \"not paper_ledger_replacement_continuity\"",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 420s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_stage.py -k \"not paper_ledger_replacement_continuity\"",
       "passed": 156,
       "deselected": 294,
       "warnings": 1,
       "exit": 0,
-      "duration_seconds": 36.33
+      "duration_seconds": 34.64
     },
     {
       "command": "git diff --check origin/dev...HEAD",
       "exit": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit": 0,
+      "totals": {
+        "production": "+66/-0",
+        "test": "+645/-16",
+        "docs/evidence": "+84/-0"
+      }
     }
   ],
   "earlier_runs": [
-    "Initial focused run on 03d37fbbb8 failed 11 tests in scripts/test_dev_acceptance_served_imports.py due to test-harness bugs (request log shared across all 4 probes, and duplicating evolution-research-owner-readback in acceptance/state_probes.json); fixed in test file and passed 28/28, then full batch 1 passed 146/146 and batch 2 passed 156/156 before plan review caught the multiline ::add-mask:: edge case fixed in 15e54fa912."
+    "Initial focused run on 03d37fbbb8 failed 11 tests in scripts/test_dev_acceptance_served_imports.py due to test-harness bugs (request log shared across all 4 probes, and duplicating evolution-research-owner-readback in acceptance/state_probes.json); fixed in test file and passed 28/28, then full batch 1 passed 146/146 and batch 2 passed 156/156 before plan review caught the multiline ::add-mask:: edge case fixed in 15e54fa912.",
+    "PR #9096 @13870c5618 reopened by Codex2 for two findings: (1) GITHUB_EVENT_PATH remained inherited by dev_acceptance_stage.py and non-target/unapproved probes after parsing dispatch inputs; (2) test_isolated_profile_served_inputs_are_scoped_redacted_and_read_only mocked only the target probe and placed FIXTURE_RESPONSES in base_env, letting the other three probes attempt POST bff.invalid /bff/auth/dev-login. Fixed in 892e8cd86f by unconditionally running unset GITHUB_EVENT_PATH before starting the stage, adding missing_event_path and 7-case bash-to-run_state isolation tests, routing all probes through offline, and scoping FIXTURE_RESPONSES to persona-risk-profile-change only."
   ]
 }
