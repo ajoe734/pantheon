@@ -25,7 +25,8 @@
     "50ae2fb867adeadeecebad274f72619b81d87b77",
     "53eb1ff98e867b7568bc1474f56f407cf9ed2356",
     "3c10265c687454d9cfbac5425e65deaaf7ef4301",
-    "b0596d5be1886d46ea99755ce5424120e1deafca"
+    "b0596d5be1886d46ea99755ce5424120e1deafca",
+    "51451b59a56cad4228489f6c7e9074403eeeb8c9"
   ],
   "merge_commit": "318d4077e797595c5ca6a0de352e5af0f975d850",
   "review_remediation": {
@@ -39,7 +40,8 @@
       "38feed81ac1db164c07c32cedd7fc6b4300a36c6",
       "53eb1ff98e867b7568bc1474f56f407cf9ed2356",
       "3c10265c687454d9cfbac5425e65deaaf7ef4301",
-      "b0596d5be1886d46ea99755ce5424120e1deafca"
+      "b0596d5be1886d46ea99755ce5424120e1deafca",
+      "51451b59a56cad4228489f6c7e9074403eeeb8c9"
     ],
     "reviewer": "Codex",
     "findings": [
@@ -137,6 +139,11 @@
         "id": "sqlite-bare-minute-single-snapshot-read",
         "reopened_head": "b0596d5be1886d46ea99755ce5424120e1deafca",
         "fix": "Replaced two-query _resolve_minute_key_sqlite + _sqlite_get in requirement_state.py with single-SELECT _sqlite_get_bare_minute using a PRIMARY KEY prefix range scan (symbol >= bare.'.' AND symbol < bare.'/' AND dataset='tw_price_1m') on _rconn() so bare-code uniqueness resolution and row fetch share one SQLite WAL read snapshot in both sqlite and dual modes (lock-free, no backend.keys, no per-market probing; EXPLAIN QUERY PLAN uses sqlite_autoindex_snapshot_current_1). Also added _sqlite_tx_keys for open write-transaction key scans in delete_symbols/withdraw_sessions/withdraw_symbols and loaded minute projection rows in one SELECT on tx._conn in run_minute_projection_transaction. Added 2-mode API interleaving regression (sqlite, dual) covering single-SELECT tracing, deterministic mid-SELECT WAL interleaving (select_started + 5th progress callback after OP_Transaction), lock-free read under reader._lock + writer BEGIN IMMEDIATE, and concurrent multi-threaded API interleaving."
+      },
+      {
+        "id": "sqlite-multibatch-initial-seed-protection",
+        "reopened_head": "51451b59a56cad4228489f6c7e9074403eeeb8c9",
+        "fix": "Guarded multi-batch (>500 key) SQLite initial journal->SQLite seeding using existing snapshot_meta sqlite_initialized states ('seeding' / '1', schema_version unchanged, snapshot_current_store.py untouched) plus a bounded cross-instance exclusive flock on self.path (_seed_journal_lock with busy_timeout_ms, inode check, and same-thread re-entrancy rejection returning retryable MarketSnapshotWriteBusy). _seed_sqlite_from_journal closes the backend on init failure, reads the journal via _sync_locked(handle.fileno()) under the lock, diffs against SQLite digests, commits 'seeding' before any multi-batch apply, verifies exact actual_digests == expected_digests in the final transaction before marking '1', fails closed if the journal is missing while 'seeding', and preserves dual->sqlite upgrade and emptied-after-init non-resurrection. Added test_sqlite_multibatch_first_seed_cross_instance_and_busy_recovery covering 500/501/502 controls, concurrent startup wait + re-entrant/short-timeout busy, real 2000ms BEGIN IMMEDIATE busy failure + two restarts recovery (checked via busy_timeout_ms/PRAGMA/error message for wall-clock lint), >500 emptied-after-init and dual->sqlite upgrade, and missing-journal fail-closed."
       }
     ]
   },
@@ -214,10 +221,10 @@
   },
   "implementation": {
     "services/source_ingestion/intraday_snapshot_projection.py": "Added _projected_symbol(res), _VerifiedCandidate pre-grouping verification, and _is_superseded_by_published_session version guard with exclude_owners so out-of-batch newer active published owners are protected before conflict/ambiguity withdrawals as well as single writes. Executes sidecar verification, hash-verified row loading, grouping, supersede checks, _withdraw_result, and writes inside store.run_minute_projection_transaction (may_write=bool(raw_passed)). Documented the #9009 sidecar official_market trust boundary.",
-    "services/source_ingestion/requirement_state.py": "Enforced proven .TWSE/.TPEX and explicit exchange contradiction rejection strictly for tw_price_1m while keeping daily/other dataset precedence unchanged. Added _MinuteProjectionTxn, run_minute_projection_transaction (single SELECT on tx._conn in sqlite mode), shared _collect_normalized_records, replace_sessions, minute observed_at digest inclusion with legacy fallback, and monotonic retained-row observed_at. Replaced two-query _resolve_minute_key_sqlite with single-SELECT _sqlite_get_bare_minute (PRIMARY KEY prefix range scan on _rconn() so uniqueness check and row fetch share one WAL read snapshot in sqlite and dual modes, lock-free, no per-market probing) and added _sqlite_tx_keys for write-transaction scans in delete_symbols/withdraw_sessions/withdraw_symbols. Serialized directory fsync and _shadow_apply under flock(LOCK_EX), updated _dual_resync to share the exclusive flock and re-verify the latest journal inside the lock for startup and reload(), and added _SQLITE_INITIALIZED_META_KEY in snapshot_meta so _seed_sqlite_from_journal distinguishes first migration from emptied initialized DBs without flush_export(). Kept get/live_symbols lock-free.",
+    "services/source_ingestion/requirement_state.py": "Enforced proven .TWSE/.TPEX and explicit exchange contradiction rejection strictly for tw_price_1m while keeping daily/other dataset precedence unchanged. Added _MinuteProjectionTxn, run_minute_projection_transaction (single SELECT on tx._conn in sqlite mode), shared _collect_normalized_records, replace_sessions, minute observed_at digest inclusion with legacy fallback, and monotonic retained-row observed_at. Replaced two-query _resolve_minute_key_sqlite with single-SELECT _sqlite_get_bare_minute (PRIMARY KEY prefix range scan on _rconn() in sqlite and dual modes, lock-free, no per-market probing) and added _sqlite_tx_keys for write-transaction scans in delete_symbols/withdraw_sessions/withdraw_symbols. Serialized directory fsync and _shadow_apply under flock(LOCK_EX), updated _dual_resync to share the exclusive flock and re-verify the latest journal inside the lock for startup and reload(), and added _SQLITE_INITIALIZED_META_KEY ('seeding'/'1') with _seed_journal_lock (bounded exclusive flock on self.path, inode check, same-thread re-entrancy guard), backend close on failed init seed, _sync_locked read under lock, digest diff/verification before marking '1', and missing-journal fail-closed while 'seeding'. Kept get/live_symbols lock-free.",
     "services/source_ingestion/routers/ingest_operations.py": "Moved snapshot.to_public_dict(requested_symbol=symbol) inside the existing try/except (MarketSnapshotStateError, RequirementStateError) block so any mismatched snapshot fails cleanly with 503 instead of 500. Route isolation for 1d, 1m, derived (5m/15m/30m/60m -> 404 not_stored_derive_on_read), and unsupported (2m -> 422) is unchanged.",
     "services/source_ingestion/tests/test_intraday_snapshot_projection.py": "Updated local fixture helper to _official_twse (OfficialRow with explicit .TWSE and market='TWSE') and added bare/valid alias equivalence and wrong-market 404 assertions.",
-    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "End-to-end tests across run_files/daily_bars and journal/sqlite/dual (86 cases) covering TWSE/TPEx unification, unknown/coarse/conflicting withholding, direct write rejections, quarantine withdrawal & readmit_after_refetch recovery, withdraw/delete_symbols & ambiguous dual-venue fail-closed reads, legacy bare reload, to_public_dict, daily/frequency invariance, market_snapshot_writer_samples(), prior PR #9080 regressions, 7 interleaved race regressions (Subcase 1b no longer calls flush_export()), out-of-batch newer-source protection from ambiguity/conflict withdrawals (3 modes), dual startup/reload/multithreaded shared-flock _dual_resync regressions, sqlite reopen-without-flush migration vs emptied DB regressions, and 2-mode bare-minute API single-SELECT / mid-SELECT WAL interleaving / lock-free / concurrent interleaving regressions. Autouse _close_sqlite_snapshot_backends closes SQLite backends per test.",
+    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": "End-to-end tests across run_files/daily_bars and journal/sqlite/dual (87 cases) covering TWSE/TPEx unification, unknown/coarse/conflicting withholding, direct write rejections, quarantine withdrawal & readmit_after_refetch recovery, withdraw/delete_symbols & ambiguous dual-venue fail-closed reads, legacy bare reload, to_public_dict, daily/frequency invariance, market_snapshot_writer_samples(), prior PR #9080 regressions, 7 interleaved race regressions, out-of-batch newer-source protection, dual startup/reload/multithreaded shared-flock _dual_resync regressions, sqlite reopen-without-flush regressions, 2-mode bare-minute API single-SELECT / mid-SELECT WAL interleaving / lock-free / concurrent interleaving regressions, and test_sqlite_multibatch_first_seed_cross_instance_and_busy_recovery (500/501/502 controls, concurrent startup wait + re-entrant/short-timeout busy, real 2000ms BEGIN IMMEDIATE busy failure + two restarts recovery, >500 emptied-after-init & dual->sqlite upgrade, missing-journal fail-closed). Autouse _close_sqlite_snapshot_backends closes SQLite backends per test.",
     "services/source_ingestion/tests/test_intraday_reconcile.py": "Adopted origin/dev (INTRADAY-DAILY-RECONCILE-20261111-DEV-9 PR #9078, 498a4b5e14) cleanly with zero diff vs origin/dev: preserves the shared _official() default and keeps DEV-9's explicit venue='TWSE' fixtures on positive official rows while leaving failed/quarantined rows' null markets intact.",
     "services/source_ingestion/tests/test_intraday_backfill.py": "Fixture-only update: added explicit symbol_canonical/market='TWSE' to positive official rows in test_post_close_session_runs_single_session_only_and_normalizes_symbols and test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal.",
     "services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py": "Fixture-only update: updated tw_price_1m SourceRecord metadata in test_compaction_keeps_tombstones_in_force to symbol='2330.TWSE', symbol_canonical='2330.TWSE', market='TWSE' while keeping bare withdraw_sessions('2330', ...), get('2330', ...), compaction line-count, and reload assertions intact.",
@@ -266,47 +273,47 @@
   "verification": {
     "environment": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py (Python 3.12.3).",
     "batch_1a_symbol_identity": {
-      "verified_at_state": "1218d94700 (b0596d5be1 + merge aaf657bde0 + atomic SQLite bare minute read & 2-mode API interleaving test)",
+      "verified_at_state": "d5a8452286 (51451b59a5 + sqlite multi-batch initial seed guard & recovery regression)",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py --tb=short",
-      "passed": 86,
+      "passed": 87,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 94.63,
+      "duration_seconds": 106.98,
       "exit_code": 0,
-      "note": "Includes test_bare_minute_api_read_atomic_snapshot_during_exchange_correction[sqlite] and [dual] (targeted check also passed 2 passed, 84 deselected in 12.40s)."
+      "note": "Includes test_sqlite_multibatch_first_seed_cross_instance_and_busy_recovery (re-verified individually after wall-clock lint fix replacing elapsed>=1.9 with busy_timeout_ms/PRAGMA/error-message checks: 1 passed, 86 deselected in 19.38s; initial targeted 4-test run also passed in 24.96s)."
     },
     "batch_1b_intraday_and_grading": {
-      "verified_at_state": "1218d94700 (production requirement_state.py unchanged since run)",
+      "verified_at_state": "d5a8452286",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_store.py services/execution/lean_runtime/test_intraday_paper_grading.py services/source_ingestion/tests/test_latest_market_snapshot_journal_bounded.py --tb=short",
       "passed": 236,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 76.4,
+      "duration_seconds": 67.29,
       "exit_code": 0
     },
     "batch_2a_snapshot_isolation_and_state": {
-      "verified_at_state": "1218d94700 (production requirement_state.py unchanged since run)",
+      "verified_at_state": "d5a8452286",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_latest_market_snapshot_state.py services/source_ingestion/tests/test_latest_market_snapshot_compaction.py services/source_ingestion/tests/test_market_snapshot_compact_encoding.py services/source_ingestion/tests/test_market_snapshot_incremental_read.py services/source_ingestion/tests/test_snapshot_frequency_isolation.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py services/source_ingestion/tests/test_collector_provisional_open.py --tb=short",
       "passed": 129,
       "failed": 0,
       "skipped": 1,
-      "duration_seconds": 58.22,
+      "duration_seconds": 57.38,
       "exit_code": 0
     },
     "batch_2b_sqlite_and_lock_free": {
-      "verified_at_state": "1218d94700 (production requirement_state.py unchanged since run)",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_current_record_store.py -k \"unchanged or row_changed or withdrawals or delete or dual or seed or adopts or rollback or corrupt or export or health or hooks or probe\" --tb=short && .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_read_lock_free.py -k \"partial_batch or never_mutated or no_in_place_mutation or does_not_take or independent_encoding or error_path\" --tb=short",
-      "passed": 30,
+      "verified_at_state": "d5a8452286",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_current_record_store.py -k \"unchanged or row_changed or withdrawals or delete or dual or seed or adopts or rollback or corrupt or export or health or hooks or probe or equality or budget_row\" --tb=short && .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_read_lock_free.py -k \"partial_batch or never_mutated or no_in_place_mutation or does_not_take or independent_encoding or error_path\" --tb=short",
+      "passed": 31,
       "failed": 0,
       "skipped": 0,
-      "duration_seconds": 11.78,
+      "duration_seconds": 67.93,
       "exit_code": 0
     },
     "batch_3_protocol_and_guards": {
-      "verified_at_state": "1218d94700 (diff_budget/protected-5/git diff --check re-verified post-merge 318d4077e7)",
+      "verified_at_state": "d5a8452286 (diff_budget/protected-5/git diff --check re-verified after evidence update)",
       "command": "market_snapshot_writer_samples() + scripts/ci_test_inventory.py check + scripts/check_test_wall_clock.py check + scripts/git/diff_budget.py --base origin/dev + git diff --check + zero diff on intraday_reconcile.py/snapshot_current_store.py/test_intraday_reconcile.py/test_intraday_reconciliation_market_result.py/test_intraday_paper_grading.py",
       "protocol_keys": 13,
-      "duration_seconds": 31,
+      "duration_seconds": 30,
       "exit_code": 0
     },
     "prior_anchor_verified": {
@@ -354,8 +361,8 @@
   "out_of_scope_legacy_test_fixtures": [],
   "requested_artifact_contract_additions": [],
   "residual_findings": [
-    "Remediated Codex PR #9080 head b0596d5be1886d46ea99755ce5424120e1deafca finding: replaced two-query _resolve_minute_key_sqlite + _sqlite_get with single-SELECT _sqlite_get_bare_minute (PRIMARY KEY prefix range scan on _rconn(), EXPLAIN QUERY PLAN uses sqlite_autoindex_snapshot_current_1) so bare-code uniqueness and row fetch share one SQLite WAL read snapshot in sqlite and dual modes without waiting on writer locks or probing markets. Also moved write-transaction key scans to tx._conn via _sqlite_tx_keys and loaded minute projection rows in one SELECT on tx._conn. Added 2-mode API interleaving regressions covering single-SELECT trace, deterministic mid-SELECT WAL interleaving (complete pre-correction 200 then 404, isolated aliases), lock-free bare read under reader._lock + writer BEGIN IMMEDIATE, and concurrent multi-threaded API interleaving. snapshot_current_store.py and all 5 protected files remain unchanged vs origin/dev.",
+    "Remediated Codex PR #9080 head 51451b59a56cad4228489f6c7e9074403eeeb8c9 finding: protected multi-batch (>500 key) SQLite initial journal->SQLite seeding with existing snapshot_meta sqlite_initialized ('seeding'/'1') and bounded exclusive flock on self.path (_seed_journal_lock with busy_timeout_ms, inode check, same-thread re-entrancy rejection returning retryable MarketSnapshotWriteBusy), backend close on failed init seed, _sync_locked read under lock, exact digest verification before marking '1', and missing-journal fail-closed while 'seeding'. Added test_sqlite_multibatch_first_seed_cross_instance_and_busy_recovery covering 500/501/502 controls, concurrent startup wait + re-entrant/short-timeout busy, real 2000ms BEGIN IMMEDIATE busy failure + two restarts recovery, >500 emptied-after-init & dual->sqlite upgrade, and missing-journal fail-closed. snapshot_current_store.py and all 5 protected files remain unchanged vs origin/dev.",
     "Trust boundary (non-official caller risk noted by Codex): _result_matches_record cannot verify ReconciliationResult.official_market for bare symbols against the sidecar because #9009 (test_intraday_reconciliation_market_result.py:175) omits official_market from the persisted sidecar schema. #9009 files were not modified; extending the sidecar schema requires explicit scope approval.",
-    "Offline verification on 1218d94700 (merged cleanly with origin/dev 6db7a371a0 as 318d4077e7): 86 symbol-identity passed, 236 intraday/grading passed, 129 state/isolation passed/1 skipped, 30 sqlite/lock-free passed, protocol witness (13 keys), inventory, wall-clock, diff_budget, protected-5 zero diff, and git diff --check exit 0. Offline only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance."
+    "Offline verification on d5a8452286 (based on origin/dev 6db7a371a0): 87 symbol-identity passed (targeted multibatch re-run 1 passed after wall-clock lint fix), 236 intraday/grading passed, 129 state/isolation passed/1 skipped, 31 sqlite/lock-free passed (incl. 10,700-key equality/budget_row/S0 seeding), protocol witness (13 keys), inventory ok, wall-clock ok, diff_budget exit 0, protected-5 zero diff, and git diff --check exit 0. Offline only (hosted_evidence=false); parent task INTRADAY-DAILY-RECONCILE-20261111 retains hosted acceptance."
   ]
 }
