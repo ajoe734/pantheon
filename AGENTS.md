@@ -58,6 +58,23 @@ complete. A feature chain ships with an executable read-only acceptance probe;
 a manual Human/Ops hosted acceptance task is the fallback only when no probe
 can exist.
 
+### No Natural-Event Waiting Gates (Operator Decision 2026-12-20)
+
+Do not set waiting for unscheduled or rare natural runtime events ("missing
+natural evidence" / "wait for natural occurrence") as a blocking acceptance or
+closeout condition on tasks. Confirm code correctness first through
+deterministic verification: unit, integration, or replay tests, isolated
+simulations, independent peer review, required CI checks, and—when hosted
+verification is required—executable deterministic probes and healthy
+steady-service checks on the deployed exact version.
+
+Passive observation of future natural occurrences on hosted dev is
+non-blocking operational monitoring, not a task closeout gate. Do not hold a
+merged, reviewed, deterministically verified, healthy task in `blocked` /
+`external_wait` solely because no natural sample has occurred yet. This rule
+does not permit forged or synthetic evidence or misreporting `merged` work as
+`accepted` without running the deterministic checks.
+
 ### Runtime Budget
 
 A task that adds or changes a recurring job, an emitter or a persistent writer
