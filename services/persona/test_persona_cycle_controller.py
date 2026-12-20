@@ -4967,9 +4967,14 @@ def test_20261211_six_refused_native_calls_produce_no_success_or_verdict(system)
     controller, state, owner, _ = system
     state["answer"] = {"proposals": []}
     state["record_override"] = lambda rec: {
-        **rec, "profile_revision": "persona-tool-profile-v3:ae7b25e09afd",
+        **rec, "tenant_id": TENANT_A, "profile_revision": "persona-tool-profile-v3:ae7b25e09afd",
         "calls": [{"id": i, "tool": "tool_call", "outcome": "refused", "reason": "tool_call_target_required",
-                   "measurement": {"outcome_category": "refused", "work_ref": f"work:{i}"}}
+                   "measurement": {"outcome": "refused", "outcome_category": "refused", "work_ref": f"work:{i}",
+                                   "source_kind": "broker_receipt", "producer": "openclaw-gateway-adapter",
+                                   "source_event_id": f"broker:{rec['run_ref']}:{i}", "attempt_id": str(i),
+                                   "run_ref": rec["run_ref"], "run_id": rec["run_id"], "effective_tool": "tool_call",
+                                   "tenant_id": TENANT_A, "persona_id": rec["persona_id"],
+                                   "profile_revision": "persona-tool-profile-v3:ae7b25e09afd"}}
                   for i in range(172, 178)]}
     now = datetime(2026, 12, 11, 11, 5, tzinfo=timezone.utc)
     job = {**run(1), "runAtMs": int(now.replace(hour=10, minute=4, second=35).timestamp() * 1000)}
@@ -4979,6 +4984,10 @@ def test_20261211_six_refused_native_calls_produce_no_success_or_verdict(system)
     assert cycle["failure_reason"] == "tool_record_unavailable:no_proposal_submitted"
     assert cycle["tool_use"]["tool_call_by_target"] == {}
     assert cycle["tool_use"]["tool_measurements_summary"]["outcome_counts"] == {"refused": 6}
+    assert cycle["tool_use"]["measurement_delivery"]["added"] == 6
+    view = controller.owners.tool_measurement_owner.get_measurements(
+        persona_id=persona["persona_id"], tenant_id=TENANT_A)
+    assert view["aggregates"]["failed_works"] == 6 and view["aggregates"]["successful_works"] == 0
     day = evaluate_persona_day(persona["persona_id"], lifecycle_state="paper_owner", cron_jobs=None,
                                packets=[packet], now=now)
     assert day["capability_status"] == "cycle_not_run" and day["capabilities"] == {}
