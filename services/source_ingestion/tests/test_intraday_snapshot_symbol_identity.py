@@ -3924,3 +3924,290 @@ def test_sqlite_mode_reopen_without_flush_distinguishes_first_migration_from_emp
     assert reopened_d.snapshot_current_stats()["record_count"] == 0
     assert reopened_d.get("2330", MINUTE_SNAPSHOT_DATASET) is None
     assert reopened_d.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
+
+
+@pytest.mark.parametrize("mode", ("sqlite", "dual"))
+def test_bare_minute_api_read_atomic_snapshot_during_exchange_correction(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    day0 = "2026-11-09"
+    bars_day0 = _bars("2330", day0, close=102.0)
+    bars_day1 = _bars("2330", DAY, close=104.0)
+    off_twse_day0 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_twse_d0",
+            [_line(_quote("2330.TWSE", day=day0, close=102.0, high=110.0, low=95.0, open=100.0))],
+            day=day0,
+        ),
+        reader="run_files",
+    )
+    off_twse_day1 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_twse_d1",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_tpex_day1 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_tpex_d1",
+            [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    def _assert_explicit_aliases(client: TestClient, expected_twse_day0_only: bool) -> None:
+        twse_resp = _get(client, "2330.TWSE")
+        tw_resp = _get(client, "2330.TW")
+        assert twse_resp.status_code == 200 and tw_resp.status_code == 200
+        if expected_twse_day0_only:
+            for resp in (twse_resp, tw_resp):
+                body = resp.json()
+                assert body["event_time"] == "2026-11-09T05:31:00Z"
+                assert body["closes"][-1] == 102.0
+                assert len(body["closes"]) == 271
+            for alias in ("2330.TPEX", "2330.TWO"):
+                tpex_resp = _get(client, alias)
+                assert tpex_resp.status_code == 200, (mode, alias, tpex_resp.text)
+                body = tpex_resp.json()
+                assert body["event_time"] == "2026-11-10T05:31:00Z"
+                assert body["closes"][-1] == 104.0
+                assert len(body["closes"]) == 271
+        else:
+            for resp in (twse_resp, tw_resp):
+                body = resp.json()
+                assert body["event_time"] == "2026-11-10T05:31:00Z"
+                assert body["closes"][-1] == 104.0
+                assert len(body["closes"]) == 542
+            for alias in ("2330.TPEX", "2330.TWO"):
+                assert _get(client, alias).status_code == 404
+
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    reader = module.runtime.latest_market_snapshot_store
+    reader.max_closes = 600
+    writer = LatestMarketSnapshotStore(reader.path, store_mode=mode, max_closes=600)
+    istore = _store(tmp_path / "intraday")
+    istore.put_symbol_day("2330", day0, bars_day0)
+    istore.put_symbol_day("2330", DAY, bars_day1)
+
+    reconcile_day(
+        istore, off_twse_day0, day0, CFG, symbols=["2330"], clock=lambda: NOW - timedelta(days=1), snapshot_store=writer
+    )
+    reconcile_day(
+        istore, off_twse_day1, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=writer
+    )
+    reader.reload()
+
+    # 1. Prove bare-code GET performs a single SQLite SELECT with no backend.keys and no per-market probing.
+    selects: list[str] = []
+    seen_conns: list[Any] = []
+    orig_keys = reader._backend.keys
+    orig_rconn = reader._backend._rconn
+
+    def _forbid_keys(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail(f"bare-code minute read must not call backend.keys({args}, {kwargs})")
+
+    def _traced_rconn() -> Any:
+        conn = orig_rconn()
+        if conn not in seen_conns:
+            seen_conns.append(conn)
+        conn.set_trace_callback(lambda stmt: selects.append(stmt) if "SELECT" in stmt.upper() else None)
+        return conn
+
+    reader._backend.keys = _forbid_keys
+    reader._backend._rconn = _traced_rconn
+    try:
+        before_resp = _get(client, "2330")
+    finally:
+        reader._backend.keys = orig_keys
+        reader._backend._rconn = orig_rconn
+        for conn in seen_conns:
+            conn.set_trace_callback(None)
+    assert before_resp.status_code == 200, before_resp.text
+    before_body = before_resp.json()
+    assert before_body["event_time"] == "2026-11-10T05:31:00Z"
+    assert before_body["closes"][-1] == 104.0
+    assert len(before_body["closes"]) == 542
+    assert len(selects) == 1, selects
+    assert "TWSE" not in selects[0] and "TPEX" not in selects[0], selects[0]
+
+    # 2. Deterministic mid-SELECT WAL interleaving: writer commits TWSE->TPEX correction while reader runs SELECT.
+    interleave_fired = False
+    select_started = False
+    select_progress_calls = 0
+    writer_report: dict[str, Any] = {}
+    writer_errors: list[BaseException] = []
+    hooked_conns: list[Any] = []
+
+    def _commit_correction() -> None:
+        try:
+            reconcile_day(
+                istore,
+                off_tpex_day1,
+                DAY,
+                CFG,
+                symbols=["2330"],
+                clock=lambda: NOW + timedelta(minutes=5),
+                snapshot_store=writer,
+                projection_report=writer_report,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            writer_errors.append(exc)
+
+    def _trace_cb(stmt: str) -> None:
+        nonlocal select_started
+        upper = stmt.upper()
+        if "SELECT" in upper and "SNAPSHOT_CURRENT" in upper:
+            select_started = True
+
+    def _progress_cb() -> int:
+        nonlocal interleave_fired, select_progress_calls
+        if not select_started:
+            return 0
+        select_progress_calls += 1
+        # Wait until the 5th callback after SELECT starts so OP_Transaction (opcode 22) has pinned the WAL snapshot.
+        if select_progress_calls >= 5 and not interleave_fired:
+            interleave_fired = True
+            for conn in hooked_conns:
+                conn.set_progress_handler(None, 0)
+                conn.set_trace_callback(None)
+            t = threading.Thread(target=_commit_correction, name="mid-select-correction")
+            t.start()
+            t.join(timeout=10.0)
+            if t.is_alive():
+                writer_errors.append(TimeoutError("writer correction thread hung"))
+        return 0
+
+    def _hooked_rconn() -> Any:
+        conn = orig_rconn()
+        if conn not in hooked_conns:
+            hooked_conns.append(conn)
+        if not interleave_fired:
+            conn.set_trace_callback(_trace_cb)
+            conn.set_progress_handler(_progress_cb, 1)
+        return conn
+
+    reader._backend._rconn = _hooked_rconn
+    try:
+        mid_resp = _get(client, "2330")
+    finally:
+        reader._backend._rconn = orig_rconn
+        for conn in hooked_conns:
+            conn.set_progress_handler(None, 0)
+            conn.set_trace_callback(None)
+
+    assert interleave_fired, "SQLite progress handler never fired during bare-code SELECT"
+    assert not writer_errors, writer_errors
+    assert writer_report["withdrawn"] == [{"symbol": "2330", "session_date": DAY, "outcome": "superseded_market"}]
+    assert mid_resp.status_code == 200, mid_resp.text
+    mid_body = mid_resp.json()
+    assert mid_body["event_time"] == "2026-11-10T05:31:00Z"
+    assert mid_body["closes"][-1] == 104.0
+    assert len(mid_body["closes"]) == 542
+
+    # Subsequent bare-code read sees the committed dual-venue ambiguity (404); explicit aliases stay isolated.
+    assert _get(client, "2330").status_code == 404
+    _assert_explicit_aliases(client, expected_twse_day0_only=True)
+    reader.reload()
+    assert _get(client, "2330").status_code == 404
+    _assert_explicit_aliases(client, expected_twse_day0_only=True)
+    if mode == "dual":
+        assert reader.snapshot_current_stats()["mismatch_count"] == 0
+
+    # 3. Lock-free bare read under reader._lock + writer BEGIN IMMEDIATE, plus real concurrent API interleaving.
+    module_c = _load_source_main(monkeypatch, tmp_path / "svc_conc")
+    reader_c = module_c.runtime.latest_market_snapshot_store
+    reader_c.max_closes = 600
+    writer_c = LatestMarketSnapshotStore(reader_c.path, store_mode=mode, max_closes=600)
+    istore_c = _store(tmp_path / "intraday_conc")
+    istore_c.put_symbol_day("2330", day0, bars_day0)
+    istore_c.put_symbol_day("2330", DAY, bars_day1)
+
+    reconcile_day(
+        istore_c,
+        off_twse_day0,
+        day0,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW - timedelta(days=1),
+        snapshot_store=writer_c,
+    )
+    reconcile_day(
+        istore_c, off_twse_day1, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=writer_c
+    )
+    reader_c.reload()
+
+    lock_read_result: dict[str, Any] = {}
+    writer_conn = writer_c._backend._connect()
+    with reader_c._lock:
+        writer_conn.execute("BEGIN IMMEDIATE")
+        try:
+            def _locked_read() -> None:
+                try:
+                    snap = reader_c.get("2330", MINUTE_SNAPSHOT_DATASET)
+                    lock_read_result["snap"] = snap
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                    lock_read_result["error"] = exc
+
+            t_lock = threading.Thread(target=_locked_read, name="lock-free-bare-read")
+            t_lock.start()
+            t_lock.join(timeout=1.5)
+            assert not t_lock.is_alive(), "bare-code SQLite read blocked on writer lock"
+        finally:
+            writer_conn.execute("ROLLBACK")
+    assert "error" not in lock_read_result, lock_read_result.get("error")
+    locked_snap = lock_read_result["snap"]
+    assert locked_snap is not None
+    assert locked_snap.points[-1].event_time == "2026-11-10T05:31:00Z"
+    assert locked_snap.points[-1].close == 104.0
+    assert len(locked_snap.points) == 542
+
+    stop = threading.Event()
+    observed: list[tuple[int, str | None, float | None, int | None]] = []
+    reader_errors: list[BaseException] = []
+
+    def _concurrent_reader() -> None:
+        thread_client = TestClient(module_c.app)
+        try:
+            while not stop.is_set():
+                resp = _get(thread_client, "2330")
+                if resp.status_code == 200:
+                    body = resp.json()
+                    observed.append(
+                        (200, body["event_time"], body["closes"][-1], len(body["closes"]))
+                    )
+                else:
+                    observed.append((resp.status_code, None, None, None))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            reader_errors.append(exc)
+
+    t_reader = threading.Thread(target=_concurrent_reader, name="concurrent-bare-api-reader")
+    t_reader.start()
+    try:
+        for step, off in enumerate((off_tpex_day1, off_twse_day1, off_tpex_day1), start=1):
+            reconcile_day(
+                istore_c,
+                off,
+                DAY,
+                CFG,
+                symbols=["2330"],
+                clock=lambda s=step: NOW + timedelta(minutes=5 * s),
+                snapshot_store=writer_c,
+            )
+            time.sleep(0.02)
+    finally:
+        stop.set()
+        t_reader.join(timeout=10.0)
+
+    assert not reader_errors, reader_errors
+    assert observed, "concurrent API reader recorded no responses"
+    allowed = {(200, "2026-11-10T05:31:00Z", 104.0, 542), (404, None, None, None)}
+    invalid = [item for item in observed if item not in allowed]
+    assert not invalid, f"torn or invalid bare-code responses observed: {invalid[:10]}"
+    client_c = TestClient(module_c.app)
+    assert _get(client_c, "2330").status_code == 404
+    _assert_explicit_aliases(client_c, expected_twse_day0_only=True)

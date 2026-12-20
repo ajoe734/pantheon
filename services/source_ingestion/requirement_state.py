@@ -1932,6 +1932,42 @@ class LatestMarketSnapshotStore:
         with _sqlite_errors("read"):
             return {key: _snapshot_from_row(key, row) for key, row in self._backend.iter_records()}
 
+    @staticmethod
+    def _sqlite_tx_keys(tx: Any, dataset: str) -> list[tuple[str, str]]:
+        """Read live keys for ``dataset`` from the open write transaction connection."""
+        try:
+            rows = tx._conn.execute(
+                "SELECT symbol, dataset FROM snapshot_current WHERE dataset=? ORDER BY symbol",
+                (dataset,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise SnapshotStoreError(f"snapshot current store read failed: {exc}") from exc
+        return [(s, d) for s, d in rows]
+
+    def _sqlite_get_bare_minute(self, bare: str) -> LatestMarketSnapshot | None:
+        """Resolve bare-code uniqueness and fetch the row in one SQLite WAL read snapshot."""
+        prefix = f"{bare}."
+        upper = f"{bare}/"
+        with _sqlite_errors("read"):
+            try:
+                rows = self._backend._rconn().execute(
+                    "SELECT symbol, digest, record, observed_at FROM snapshot_current"
+                    " WHERE symbol >= ? AND symbol < ? AND dataset = ?"
+                    " ORDER BY symbol",
+                    (prefix, upper, MINUTE_SNAPSHOT_DATASET),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise SnapshotStoreError(f"snapshot current store read failed: {exc}") from exc
+        matches = [
+            (sym, (digest, bytes(record), observed_at))
+            for sym, digest, record, observed_at in rows
+            if _is_proven_tw_minute_symbol(sym) and _minute_symbol_parts(sym)[0] == bare
+        ]
+        if len(matches) != 1:
+            return None
+        sym, row = matches[0]
+        return _snapshot_from_row((sym, MINUTE_SNAPSHOT_DATASET), row)
+
     def _sqlite_get(self, key: tuple[str, str]) -> LatestMarketSnapshot | None:
         with _sqlite_errors("read"):
             row = self._backend.get(*key)
@@ -2127,7 +2163,7 @@ class LatestMarketSnapshotStore:
                                     targets.add(lookup)
                                 else:
                                     if minute_live is None:
-                                        minute_live = [sym for sym, _ds in self._backend.keys(dataset)]
+                                        minute_live = [sym for sym, _ds in self._sqlite_tx_keys(tx, dataset)]
                                     targets.update(_expand_minute_target_symbols(minute_live, lookup))
                             for target in sorted(targets):
                                 if tx.delete((target, dataset)):
@@ -2283,16 +2319,6 @@ class LatestMarketSnapshotStore:
             )
         return matches[0] if len(matches) == 1 else None
 
-    def _resolve_minute_key_sqlite(self, bare: str) -> str | None:
-        with _sqlite_errors("read"):
-            keys = self._backend.keys(MINUTE_SNAPSHOT_DATASET)
-        matches = [
-            sym
-            for sym, _ds in keys
-            if _is_proven_tw_minute_symbol(sym) and _minute_symbol_parts(sym)[0] == bare
-        ]
-        return matches[0] if len(matches) == 1 else None
-
     def get(self, symbol: str, dataset: str = DAILY_SNAPSHOT_DATASET) -> LatestMarketSnapshot | None:
         """Latest snapshot for ``symbol`` in ``dataset`` (default: daily; never crosses datasets).
 
@@ -2307,14 +2333,12 @@ class LatestMarketSnapshotStore:
         lookup = _market_snapshot_lookup_symbol(symbol)
         if key_dataset == MINUTE_SNAPSHOT_DATASET and "." not in lookup:
             if self.store_mode == "sqlite":
-                resolved = self._resolve_minute_key_sqlite(lookup)
-                return None if resolved is None else self._sqlite_get((resolved, key_dataset))
+                return self._sqlite_get_bare_minute(lookup)
             if self.store_mode == "dual":
                 published = self._latest_by_symbol
                 j_key = self._resolve_minute_key_journal(published, lookup)
                 journal_view = None if j_key is None else published.get((j_key, key_dataset))
-                s_key = self._resolve_minute_key_sqlite(lookup)
-                current = None if s_key is None else self._sqlite_get((s_key, key_dataset))
+                current = self._sqlite_get_bare_minute(lookup)
                 if (current is None) != (journal_view is None) or (
                     current is not None and current.to_dict() != journal_view.to_dict()
                 ):
@@ -2390,7 +2414,7 @@ class LatestMarketSnapshotStore:
                 changed = False
                 with _sqlite_errors("withdrawal"), self._backend.transaction() as tx:
                     if dataset == MINUTE_SNAPSHOT_DATASET and "." not in lookup:
-                        live = [sym for sym, _ds in self._backend.keys(dataset)]
+                        live = [sym for sym, _ds in self._sqlite_tx_keys(tx, dataset)]
                         targets = _expand_minute_target_symbols(live, symbol)
                     else:
                         targets = [lookup]
@@ -2525,7 +2549,7 @@ class LatestMarketSnapshotStore:
             with self._lock:
                 with _sqlite_errors("withdrawal"), self._backend.transaction() as tx:
                     if dataset == MINUTE_SNAPSHOT_DATASET:
-                        minute_live = [sym for sym, _ds in self._backend.keys(dataset)]
+                        minute_live = [sym for sym, _ds in self._sqlite_tx_keys(tx, dataset)]
                         targets = sorted(
                             {
                                 target
@@ -2949,12 +2973,18 @@ class LatestMarketSnapshotStore:
         if self.store_mode == "sqlite":
             with self._lock:
                 with _sqlite_errors("projection"), self._backend.transaction() as tx:
-                    keys = self._backend.keys(MINUTE_SNAPSHOT_DATASET)
-                    current: dict[tuple[str, str], LatestMarketSnapshot] = {}
-                    for key in keys:
-                        row = tx.get(key)
-                        if row is not None:
-                            current[key] = _snapshot_from_row(key, row)
+                    try:
+                        rows = tx._conn.execute(
+                            "SELECT symbol, dataset, digest, record, observed_at FROM snapshot_current"
+                            " WHERE dataset=? ORDER BY symbol",
+                            (MINUTE_SNAPSHOT_DATASET,),
+                        ).fetchall()
+                    except sqlite3.Error as exc:
+                        raise SnapshotStoreError(f"snapshot current store read failed: {exc}") from exc
+                    current: dict[tuple[str, str], LatestMarketSnapshot] = {
+                        (sym, ds): _snapshot_from_row((sym, ds), (digest, bytes(record), observed_at))
+                        for sym, ds, digest, record, observed_at in rows
+                    }
                     txn = _MinuteProjectionTxn(self, current, tx=tx, allow_writes=True)
                     result = fn(txn)
                 if txn.changed:
