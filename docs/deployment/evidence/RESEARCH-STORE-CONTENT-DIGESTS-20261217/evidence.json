@@ -3,10 +3,10 @@
   "owner": "Codex",
   "assigned_reviewer": "Claude",
   "register_class": "RC3",
-  "baseline_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
-  "tested_head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
-  "head_scope": "PR #9034 retains 34a0de75fcbe5d98593f22c2428c8af6595f24a8 as first parent of the tested merge with dev. The handoff binds the subsequent evidence commit. Each validation row identifies its actual test commit. git diff --exit-code 5991bcda49 70e3b75b29 -- services/execution services/trade_journey/test_canonical_paper_lifecycle_integration.py confirmed identical execution and LEAN suite inputs in these paths.",
-  "environment": "Local Linux synthetic files and isolated disposable PostgreSQL. No hosted or cloud data access. The service retries used a task-local PYTHONPYCACHEPREFIX. The source ingestion runner used scripts.disposable_container.postgres_container with the local postgres:16-alpine image. Both disposable databases were removed.",
+  "baseline_sha": "ebd0ee381f40fe1959f3e78b8c76897be74e4a22",
+  "tested_head_sha": "6d7cbe69b29359ac51d3ebc4f3b88af9b2f2e237",
+  "head_scope": "PR #9034 retains 34a0de75fcbe5d98593f22c2428c8af6595f24a8 and merged dev at 70e3b75b29 before the full ingestion and Research runs. A second merge at 6d7cbe69b2 incorporated #9066 and #9070. git diff --exit-code verified all PR files except this evidence remained identical across the two merges. The later run covers the new intraday test file and focused regressions. Each validation row identifies its actual commit. The execution tree and canonical paper integration test are identical to 5991bcda49. The handoff binds the subsequent evidence-only commit.",
+  "environment": "Local Linux, Python 3.12, task-local virtual environments and bytecode cache, no hosted data or cloud operations. The four ingestion shards used scripts.disposable_container.postgres_container with local postgres:16-alpine, removed on exit. Research used an isolated venv with branch-ci.yml dependencies, pip check successful, network disabled using bwrap --unshare-net. Extended local foreground timeouts of 3900 s for ingestion and 3000 s for Research. No CI limits changed.",
   "changes": [
     "Keep day and keyed row content_digest and the governed gmd- formula unchanged. Add SHA-256 of compressed bytes to file entries. The v2 binding signs the ordered file entries including sizes and SHA-256.",
     "For v1, check the exact old signature before and after hashing. A normal summary read attempts an atomic manifest replacement under the existing nonblocking lock after checking the current manifest again. Read-only mounts and lock contention keep an in-memory result until a later read or rebuild. Attestation converts in memory only. The probe performs no conversion.",
@@ -134,6 +134,50 @@
       "head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
       "exit_code": 0,
       "summary": "Before and after upgrade each exited 0. 1500 valid old became 1500 valid content, zero invalid both times."
+    },
+    {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$TMPDIR/ingest-report.json\"",
+      "head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
+      "exit_code": 0,
+      "summary": "5411 passed, 10 skipped of 5421 collected, 2657.1 s for the shards. No case exceeded 300 s.",
+      "shards": [
+        {
+          "shard": 0,
+          "passed": 819,
+          "skipped": 2,
+          "slowest_seconds": 82.736
+        },
+        {
+          "shard": 1,
+          "passed": 2081,
+          "skipped": 2,
+          "slowest_seconds": 134.772
+        },
+        {
+          "shard": 2,
+          "passed": 1087,
+          "skipped": 2,
+          "slowest_seconds": 269.113
+        },
+        {
+          "shard": 3,
+          "passed": 1424,
+          "skipped": 4,
+          "slowest_seconds": 161.945
+        }
+      ]
+    },
+    {
+      "command": "\"$R\" -m pytest -q -n 4 --dist=loadfile services/research --junitxml=\"$TMPDIR/research.xml\"",
+      "head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
+      "exit_code": 0,
+      "summary": "1773 passed, 117 skipped, 6262 warnings, 10 subtests passed in 1529.12s. R is the separate Research venv Python."
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_intraday_pending_official_recheck.py services/source_ingestion/tests/test_history_availability.py::test_hosted_shape_builder_matches_write_day services/source_ingestion/tests/test_store_copy_content_binding.py services/research/tests/test_card_gate_evaluation_ready.py::test_the_claim_lease_outlasts_the_slowest_evaluation_and_a_hung_one_turns_unhealthy --junitxml=\"$TMPDIR/combined.xml\"",
+      "head_sha": "6d7cbe69b29359ac51d3ebc4f3b88af9b2f2e237",
+      "exit_code": 0,
+      "summary": "143 passed, 5 warnings in 126.39s. Network disabled. Includes 135 tests added by dev and the 8 focused tests."
     }
   ],
   "initial_batches": {
@@ -159,50 +203,50 @@
       "tw_broker_top",
       "tw_broker_branch_detail"
     ],
-    "method": "Fresh Python 3.12 process per phase, same local store in place. Before uses daily_bars_store.py from git show at baseline_sha. Upgrade, first and after use measurement_sha. Wall time by perf_counter, peak RSS by getrusage(RUSAGE_SELF). 21 consecutive loads per steady-state median. Upgrade includes publication and fsync. First is a single load immediately after upgrade. Source ingestion tests ran concurrently.",
+    "method": "Fresh Python 3.12 process per phase, same local store in place. Before uses daily_bars_store.py from git show at baseline_sha. Upgrade, first and after use measurement_sha. Wall time by perf_counter, peak RSS by getrusage(RUSAGE_SELF). 21 consecutive loads per steady-state median. Upgrade includes publication and fsync. First is a single load immediately after upgrade. After all service tests exited, repeat the original sequence in the baseline tree from the interleaved comparison. The probe verified 1500 v1 summaries before and 1500 v2 summaries after.",
     "measurements": [
       {
         "mode": "before",
-        "median_ms": 447.616,
-        "first_ms": 355.557,
-        "peak_rss_KiB": 45604,
+        "median_ms": 163.851,
+        "first_ms": 175.769,
+        "peak_rss_KiB": 45744,
         "samples": 21,
-        "min_ms": 349.4,
-        "max_ms": 699.056,
-        "samples_sha256": "9dbe1e31ad2b245adb0fa48898bcae9abde4391442101057a62d8534470b9a83"
+        "min_ms": 151.691,
+        "max_ms": 191.538,
+        "samples_sha256": "f955a5783252eb2f5a207ff8c2beb927b041e722257c12eecb71a74d5104d593"
       },
       {
         "mode": "upgrade",
-        "median_ms": 28578.13,
-        "first_ms": 28578.13,
-        "peak_rss_KiB": 45316,
+        "median_ms": 12965.671,
+        "first_ms": 12965.671,
+        "peak_rss_KiB": 45664,
         "samples": 1,
-        "min_ms": 28578.13,
-        "max_ms": 28578.13,
-        "samples_sha256": "584e461aca9ef5bf251a0049f33b217f861ce88957e36ed8fa4cf2ab21c76fd8"
+        "min_ms": 12965.671,
+        "max_ms": 12965.671,
+        "samples_sha256": "6485586f253b4bd08e52101ce66e9992c7d63c77cea2289bde713c9dfaa6c6c6"
       },
       {
         "mode": "first",
-        "median_ms": 1218.89,
-        "first_ms": 1218.89,
-        "peak_rss_KiB": 45272,
+        "median_ms": 324.658,
+        "first_ms": 324.658,
+        "peak_rss_KiB": 45716,
         "samples": 1,
-        "min_ms": 1218.89,
-        "max_ms": 1218.89,
-        "samples_sha256": "ef93846ede5f5d55ceb5160cad86935a32466df04892f566f32fbf2ec61bafcd"
+        "min_ms": 324.658,
+        "max_ms": 324.658,
+        "samples_sha256": "3812cfaf7da0bf8e2dcc53cf7f3a7c500a07ffbb8bef1199af69ba13c62395e0"
       },
       {
         "mode": "after",
-        "median_ms": 525.443,
-        "first_ms": 416.348,
-        "peak_rss_KiB": 45436,
+        "median_ms": 174.424,
+        "first_ms": 192.401,
+        "peak_rss_KiB": 45672,
         "samples": 21,
-        "min_ms": 416.348,
-        "max_ms": 1022.525,
-        "samples_sha256": "22ab620abb47d47af9eab03af51acdf41b37484d3796719ddd32bc2c89846b64"
+        "min_ms": 158.784,
+        "max_ms": 193.692,
+        "samples_sha256": "19107782a9111d31ceee61a65278b07c104d0f8afa0f22773f0d506d267e1af7"
       }
     ],
-    "median_overhead_percent": 17.387,
+    "median_overhead_percent": 6.453,
     "limit_percent": 10,
     "probe_after": {
       "invalid": 0,
@@ -211,7 +255,6 @@
       "valid_old": 0,
       "valid_total": 1500
     },
-    "sequential_exit_code": 1,
     "probe_before": {
       "invalid": 0,
       "invalid_reasons": {},
@@ -246,7 +289,56 @@
       "exit_code": 0,
       "method": "Two separate Python processes, one active at a time, reading matching 5000-partition trees with identical hard-linked parts. The baseline process removes the new SHA-256 fields from its own auxiliary manifests and restores v1 signatures using the original binding function after linking. Two warmups each, then 24 cycles of before, after, after, before. Each load must yield exactly 500 summaries per auxiliary dataset with partition decoding forbidden. Median CPU time uses process_time. RSS is the process high-water mark."
     },
-    "interpretation": "The sequential measurement exceeded 10% with widely varying sample durations. To control for changing load on the shared host, the interleaved test alternated which version ran first and held the part bytes fixed. Both wall and CPU medians were lower with v2 in this comparison. No threshold or implementation changed between runs."
+    "interpretation": "Concurrent service tests coincided with a noisy sequential result above 10%. Both the alternating comparison and the sequential repeat after the suites exited met the 10% steady-state limit. The one-time migration and first post-migration load are shown separately. The implementation and threshold stayed fixed throughout.",
+    "baseline_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
+    "concurrent_run": {
+      "measurements": [
+        {
+          "mode": "before",
+          "median_ms": 447.616,
+          "first_ms": 355.557,
+          "peak_rss_KiB": 45604,
+          "samples": 21,
+          "min_ms": 349.4,
+          "max_ms": 699.056,
+          "samples_sha256": "9dbe1e31ad2b245adb0fa48898bcae9abde4391442101057a62d8534470b9a83"
+        },
+        {
+          "mode": "upgrade",
+          "median_ms": 28578.13,
+          "first_ms": 28578.13,
+          "peak_rss_KiB": 45316,
+          "samples": 1,
+          "min_ms": 28578.13,
+          "max_ms": 28578.13,
+          "samples_sha256": "584e461aca9ef5bf251a0049f33b217f861ce88957e36ed8fa4cf2ab21c76fd8"
+        },
+        {
+          "mode": "first",
+          "median_ms": 1218.89,
+          "first_ms": 1218.89,
+          "peak_rss_KiB": 45272,
+          "samples": 1,
+          "min_ms": 1218.89,
+          "max_ms": 1218.89,
+          "samples_sha256": "ef93846ede5f5d55ceb5160cad86935a32466df04892f566f32fbf2ec61bafcd"
+        },
+        {
+          "mode": "after",
+          "median_ms": 525.443,
+          "first_ms": 416.348,
+          "peak_rss_KiB": 45436,
+          "samples": 21,
+          "min_ms": 416.348,
+          "max_ms": 1022.525,
+          "samples_sha256": "22ab620abb47d47af9eab03af51acdf41b37484d3796719ddd32bc2c89846b64"
+        }
+      ],
+      "median_overhead_percent": 17.387,
+      "sequential_exit_code": 1,
+      "method": "Fresh Python 3.12 process per phase, same local store in place. Before uses daily_bars_store.py from git show at baseline_sha. Upgrade, first and after use measurement_sha. Wall time by perf_counter, peak RSS by getrusage(RUSAGE_SELF). 21 consecutive loads per steady-state median. Upgrade includes publication and fsync. First is a single load immediately after upgrade. Source ingestion tests ran concurrently."
+    },
+    "exit_code": 0
   },
   "runtime_budget": {
     "cadence": "Inline at existing generation publication, legacy summarization or once per authenticated old keyed manifest on demand. No new recurring work, stores, files, caches or queues. Repeated unchanged v2 reads and writes add zero bytes.",
@@ -274,18 +366,17 @@
     "hosted": "Coordinator after dev deployment must observe exit 0 and valid_total >= 705 (2026-12-16). No hosted probe was run by this worker."
   },
   "residual_findings": [
-    "Full source ingestion validation is incomplete. The 2100 second repeat timed out with shards 0 and 3 unfinished. Shards 1 and 2 reported 1903 passes and 3 skips. The separate 178 targeted tests passed. These totals overlap.",
     "services/source_ingestion/snapshot_universe.py:101 falls back to file time only for historical rows lacking a parseable ingest, observation, availability or creation time.",
     "services/source_ingestion/connectors/us_paid_broker.py:75 supplies file time to broker readbacks without recorded timestamps, outside this store task.",
     "The fast path trusts recorded SHA-256 for immutable committed parts of the declared size. Missing and resized parts fail. An out-of-protocol same-size overwrite without manifest replacement requires a separate byte integrity audit. The v1 stat check still rejects an in-place overwrite before migration."
   ],
   "inventory": {
     "command": "git grep -nE '\\b(st_mtime(_ns)?|st_ctime(_ns)?|st_ino|getmtime|getctime)\\b' REV -- services/source_ingestion services/research services/execution/lean_runtime/instrument_candidates.py",
-    "base_matching_lines": 129,
-    "tested_head_matching_lines": 121,
+    "base_matching_lines": 132,
+    "tested_head_matching_lines": 124,
     "getmtime_or_getctime_matches": 0,
     "coverage": "Base and tested commit line numbers grouped by symbol and disposition. Includes tests, comments and fixtures. Changed includes uses narrowed to memo, compatibility or fallback only.",
-    "groups": 61,
+    "groups": 62,
     "items": [
       {"file": "services/execution/lean_runtime/instrument_candidates.py", "classification": "changed", "reason": "Ordered relative paths and SHA-256 over industry lists or daily manifests.", "base": {"st_mtime_ns": [440, 496]}},
       {"file": "services/research/alpha_replication/replication_controller.py", "classification": "left", "reason": "In-memory incremental seed counter reset on journal replacement.", "base": {"st_ino": [41, 59]}, "tested_head": {"st_ino": [41, 59]}},
@@ -300,6 +391,7 @@
       {"file": "services/source_ingestion/daily_bars_reader.py", "classification": "left", "reason": "Process-local calendar, parsed manifest, Parquet metadata, presence and listing memo invalidation.", "base": {"st_mtime_ns": [77, 90, 108, 220, 468]}, "tested_head": {"st_mtime_ns": [77, 90, 108, 220, 468]}},
       {"file": "services/source_ingestion/daily_bars_store.py", "classification": "changed", "reason": "Content-bound v2. The exact old stat tuple is used only to authenticate v1 before migration.", "base": {"st_mtime_ns": [2031], "st_ctime_ns": [2031]}, "tested_head": {"st_mtime_ns": [2059], "st_ctime_ns": [2059]}},
       {"file": "services/source_ingestion/daily_bars_store.py", "classification": "changed", "reason": "Legacy lineage now uses size and SHA-256.", "base": {"st_mtime_ns": [90], "st_ctime_ns": [90]}},
+      {"file": "services/source_ingestion/intraday_backfill.py", "classification": "left", "reason": "In-process change detection during concurrent reads of pending shards, daily manifests and Parquet metadata.", "base": {"st_ctime_ns": [830, 1093, 1255], "st_ino": [830, 1093, 1255], "st_mtime_ns": [830, 1093, 1255]}, "tested_head": {"st_ctime_ns": [830, 1093, 1255], "st_ino": [830, 1093, 1255], "st_mtime_ns": [830, 1093, 1255]}},
       {"file": "services/source_ingestion/intraday_reconcile.py", "classification": "left", "reason": "Parquet metadata cache checks size and mtime before reusing row group bounds.", "base": {"st_mtime_ns": [2441]}, "tested_head": {"st_mtime_ns": [2441]}},
       {"file": "services/source_ingestion/market_data_storage.py", "classification": "changed", "reason": "Keep mtime for operational age expiry. Count and byte eviction order uses partition and run name.", "base": {"st_mtime_ns": [553]}, "tested_head": {"st_mtime_ns": [552]}},
       {"file": "services/source_ingestion/market_data_storage.py", "classification": "changed", "reason": "Order industry lists by observation time and run name.", "base": {"st_mtime_ns": [359]}},
@@ -350,13 +442,14 @@
       {"file": "services/source_ingestion/tests/test_tw_corporate_action_intake.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [224, 226]}, "tested_head": {"st_mtime_ns": [224, 226]}}
     ]
   },
-  "pr_base_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
+  "pr_base_sha": "ebd0ee381f40fe1959f3e78b8c76897be74e4a22",
   "rebased_implementation_sha": "00ea596787a265a83cdcd8dcf20f13412f94102a",
   "rebased_measurement_sha": "72f17d47fe5a0cc85b75291f779a8f457bd39b71",
   "resume": {
     "first_failure": "https://github.com/ajoe734/pantheon/actions/runs/50053429314/attempts/1/job/154305778356#step:5:1",
     "diagnosis": "Research suite, 1 failed, 1747 passed, 117 skipped. test_card_gate_evaluation_ready.py:581 sampled the heartbeat after 0.2 s and saw 1797510970.199543 both times. dev commit a15ff780da55dacf0b8f3fe9b48ebb51366ecafd waits for the first save to finish. The original failed test passes on the combined head.",
     "prior_measurement": "PR #9034 at 34a0de75fc measured +5.879% on the prior baseline 582a677dd31f7605f5d07a36059440d186381770. The same daily_bars_store.py blob is present at the new base.",
-    "same_size_check": "On a separate copy of one holiday part, verify with and without the recorded SHA-256. Flip the first byte without changing length. With no recorded hash the old summary fails on a streaming read. With the updated digest in the file entry the old summary fails without rehashing (file_sha256 patched to raise). Both assertions passed. See residuals for immutable generation assumptions."
+    "same_size_check": "On a separate copy of one holiday part, verify with and without the recorded SHA-256. Flip the first byte without changing length. With no recorded hash the old summary fails on a streaming read. With the updated digest in the file entry the old summary fails without rehashing (file_sha256 patched to raise). Both assertions passed. See residuals for immutable generation assumptions.",
+    "prior_timeout": "The earlier 2100 s local timeout remains recorded in validation. The repeat ran all four shards from a fresh collection because dev added new test files. Counts from overlapping runs are never added together."
   }
 }
