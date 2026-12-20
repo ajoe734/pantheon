@@ -2395,6 +2395,12 @@ def _rd_row(ref_id, kind, demands, redacted=False, *, verified=False):
                           **({"search_excerpt_status": "verified"} if verified else {})} for d, t in demands]}
 
 
+def _rd_page(rows, *, total=None, token=None, truncated=False):
+    return {"data": {"items": rows, "summary": {"complete": not truncated, "references_truncated": truncated},
+                     "sources": {"research_demands": {"status": "ok", "truncated": False}}},
+            "page_info": {"next_page_token": token, "total": len(rows) if total is None else total}}
+
+
 def test_rd_case_file_probe_passes_on_post_release_non_test_excerpt_and_sends_no_search():
     module = _rd_probe()
     after = module._instant("2026-12-08T13:00:00Z")
@@ -2407,12 +2413,13 @@ def test_rd_case_file_probe_passes_on_post_release_non_test_excerpt_and_sends_no
 
     def fetch(path):
         seen.append(path)
-        return {"data": {"items": rows, "summary": {}}, "page_info": {"next_page_token": None}}
+        return _rd_page(rows)
     report = module.run(fetch, after)
     assert report["passed"] and not report["skipped"]
     assert report["cited"] == [{"demand_id": "rd-new", "excerpt_ref_ids": ["evidence:search_excerpt:ko-news-1"],
                                 "excerpt_count": 1}]
-    assert seen == [module.PATH] and all("/api/search" not in p for p in seen)
+    assert seen == ["/bff/management/evidence?scope=cited&cited_source=research_demands&page_size=100"]
+    assert report["counts_complete"]
 
 
 def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
@@ -2428,7 +2435,7 @@ def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
     out = ce.compose_cited_evidence(ctx, readers={"research_demands": lambda c: ce.SourceResult(citations=cits, read_count=2)})
     items = out["items"] if "items" in out else out["data"]["items"]
     assert {r["ref_kind"] for r in items} == {"knowledge_object", "evidence_item"}
-    report = module.run(lambda path: {"data": {"items": items, "summary": {}}, "page_info": {}}, after)
+    report = module.run(lambda path: out, after)
     assert not report["passed"] and report["citation_counts"]["unresolved"] == 2
     for citation in cits:
         citation.search_excerpt_status = "verified"
@@ -2440,7 +2447,7 @@ def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
 def test_rd_case_file_probe_skips_without_post_release_citation_and_fails_without_excerpt():
     module = _rd_probe()
     after = module._instant("2026-12-08T13:00:00Z")
-    page = lambda rows: (lambda path: {"data": {"items": rows}, "page_info": {}})
+    page = lambda rows: (lambda path: _rd_page(rows))
     none_yet = module.run(page([_rd_row("evidence:search_excerpt:x", "search_excerpt",
                                         [("rd-old", "2026-12-07T01:00:00Z")])]), after)
     assert none_yet["skipped"] and not none_yet["passed"] and none_yet["reason"] == module.NO_DEMAND
@@ -2452,14 +2459,52 @@ def test_rd_case_file_probe_skips_without_post_release_citation_and_fails_withou
 def test_rd_case_file_probe_paginates_and_fails_closed_when_demand_source_not_ok():
     module = _rd_probe()
     after = module._instant("2026-12-08T13:00:00Z")
-    pages = {None: {"data": {"items": []}, "page_info": {"next_page_token": "t2"}},
-             "t2": {"data": {"items": [_rd_row("evidence:search_excerpt:k", "search_excerpt",
-                                               [("rd-new", "2026-12-09T01:00:00Z")], verified=True)]}, "page_info": {}}}
-    report = module.run(lambda path: pages[path.split("page_token=")[1] if "page_token=" in path else None], after)
+    pages = {module.PATH: _rd_page([_rd_row("facts:other:1", "other", [])], total=2, token="t2"),
+             module.PATH + "&page_token=t2": _rd_page([
+                 _rd_row("evidence:search_excerpt:k", "search_excerpt",
+                         [("rd-new", "2026-12-09T01:00:00Z")], verified=True)], total=2)}
+    report = module.run(pages.__getitem__, after)
     assert report["passed"]
-    bad = {"data": {"items": [], "summary": {"incomplete": True, "sources_not_ok": ["research_demands"]}}}
+    bad = _rd_page([])
+    bad["data"]["summary"].update(incomplete=True, sources_not_ok=["research_demands"])
     with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
         module.run(lambda path: bad, after)
+
+
+@pytest.mark.parametrize("has_demand", [False, True])
+def test_rd_case_file_probe_incomplete_negative_never_means_absence(has_demand):
+    module = _rd_probe()
+    rows = [_rd_row("facts:other:1", "other", [("rd-one", "2026-12-09T01:00:00Z")])] if has_demand else []
+    page = _rd_page(rows, truncated=True)
+    report = module.run(lambda _: page, module._instant(module.FIXED_AFTER))
+    assert not report["passed"] and not report["skipped"] and not report["counts_complete"]
+    assert report["reason"] == "incomplete_research_demand_citations"
+    assert report["research_demands_citing_after_release"] is None
+    assert report["research_demands_citing_non_test_excerpt"] is None
+    assert report["observed_demands_citing_after_release"] == int(has_demand)
+
+
+def test_rd_case_file_probe_rejects_ignored_filter_missing_pages_and_excess_reads():
+    module = _rd_probe()
+    after = module._instant(module.FIXED_AFTER)
+    page = _rd_page([])
+    page["data"]["sources"]["meeting_positions"] = {"status": "ok"}
+    with pytest.raises(RuntimeError, match="research_demands_scope_unconfirmed"):
+        module.run(lambda _: page, after)
+    with pytest.raises(RuntimeError, match="research_demands_scope_unconfirmed"):
+        module.run(lambda _: {"data": {"items": []}}, after)
+    with pytest.raises(RuntimeError, match="inconsistent_cited_pagination"):
+        module.run(lambda _: _rd_page([], total=1), after)
+
+    seen = []
+
+    def fetch(path):
+        seen.append(path)
+        return _rd_page([_rd_row(f"facts:other:{len(seen)}", "other", [])], total=51, token=str(len(seen)))
+
+    with pytest.raises(RuntimeError, match="pagination_exceeded"):
+        module.run(fetch, after)
+    assert len(seen) == 50
 
 
 def test_rd_case_file_probe_is_executable_owned_and_skips_without_variables():

@@ -7,7 +7,7 @@ SCAN-20261208) the research demand case file (case-file-rd-*) reads Search with 
 This probe passes when at least one research demand created after the cut-off cites a non-test
 ``search_excerpt`` item.
 
-Existing read-only product read only: GET /bff/management/evidence?scope=cited (every page), whose
+Existing read-only product read: GET /bff/management/evidence?scope=cited&cited_source=research_demands, whose
 ``research_demand`` citations come from the recorded ``retrieval_influence.metadata.cited_item_ids`` of each
 demand. It never sends a Search query, never creates a demand and never reads a credential other than the viewer
 login exchange. The cut-off is FIXED_AFTER (the operator decision instant; research demand case files returned
@@ -15,9 +15,10 @@ login exchange. The cut-off is FIXED_AFTER (the operator decision instant; resea
 (ISO-8601) overrides it and an invalid one fails (exit 1). The report states the instant and its source.
 Output lists counts and verified visible reference ids only, never excerpt text, tokens or environment values.
 Each post-cutoff demand/reference pair counts once. Redacted counts refer to Search-shaped rows only.
-Exit 0 passed, 1 failed (a read failed, or an invalid override, or demands after the cut-off exist and none cites
-an excerpt), 77 skipped (BFF URL or
-viewer credential missing, or no research demand cites anything after the cut-off yet).
+Incomplete counts are observations only. One verified pair still proves existence,
+but an incomplete negative cannot establish absence or skip as no demand.
+Exit 0 passed, 1 failed (read failure, invalid override, incomplete negative or no qualifying excerpt),
+77 skipped (missing configuration or a complete read with no post-cutoff citations).
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ FIXED_AFTER = "2026-12-08T13:00:00Z"
 NO_DEMAND = "no_natural_research_demand_citation_after_release"
 TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
 MAX_PAGES = 50
-PATH = "/bff/management/evidence?scope=cited&page_size=100"
+PATH = "/bff/management/evidence?scope=cited&cited_source=research_demands&page_size=100"
 
 
 def _instant(value):
@@ -79,19 +80,35 @@ def _classification(row, by):
 
 def _pages(fetch):
     token = None
+    received = 0
+    total = None
     for _ in range(MAX_PAGES):
         body = fetch(PATH + ("&page_token=" + urllib.parse.quote(token, safe="") if token else ""))
         data = body.get("data") if isinstance(body, dict) else None
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
             raise RuntimeError("invalid_cited_page")
-        summary = data.get("summary") or {}
-        demands = (data.get("sources") or {}).get("research_demands")
-        if ("research_demands" in (summary.get("sources_not_ok") or [])
-                or (demands is not None and demands.get("status") != "ok")):
+        summary = data.get("summary")
+        sources = data.get("sources")
+        # Older BFFs ignore unknown query parameters and return the global list.
+        if not isinstance(sources, dict) or set(sources) != {"research_demands"}:
+            raise RuntimeError("research_demands_scope_unconfirmed")
+        demands = sources["research_demands"]
+        if (not isinstance(summary, dict) or not isinstance(demands, dict)
+                or demands.get("status") != "ok" or "research_demands" in (summary.get("sources_not_ok") or [])):
             raise RuntimeError("research_demands_source_not_ok")
-        yield data["items"], summary
-        info = body.get("page_info") if isinstance(body.get("page_info"), dict) else {}
+        info = body.get("page_info")
+        if not isinstance(info, dict) or type(info.get("total")) is not int:
+            raise RuntimeError("invalid_cited_page")
+        if total is None:
+            total = info["total"]
+        received += len(data["items"])
         token = info.get("next_page_token")
+        if (info["total"] != total or received > total or bool(token) != (received < total)
+                or (token is not None and not isinstance(token, str))):
+            raise RuntimeError("inconsistent_cited_pagination")
+        complete = (summary.get("complete") is True and not summary.get("incomplete")
+                    and demands.get("truncated") is False and summary.get("references_truncated") is False)
+        yield data["items"], summary, complete
         if not token:
             return
     raise RuntimeError("pagination_exceeded")
@@ -101,7 +118,9 @@ def run(fetch, after, source="constant"):
     demands_after, cited, seen = set(), {}, set()
     counts = dict(redacted=0, test=0, non_search=0, unresolved=0, visible=0)
     truncated = False
-    for rows, summary in _pages(fetch):
+    complete = True
+    for rows, summary, page_complete in _pages(fetch):
+        complete &= page_complete
         truncated |= bool(summary.get("references_truncated"))
         for row in rows:
             if not isinstance(row, dict):
@@ -126,14 +145,19 @@ def run(fetch, after, source="constant"):
                 if category == "visible":
                     cited.setdefault(demand, set()).add(row["ref_id"])
     report = {"after": after.isoformat(), "after_source": source,
-              "citation_counts": counts, "references_truncated": truncated,
-              "research_demands_citing_after_release": len(demands_after),
-              "research_demands_citing_non_test_excerpt": len(cited),
+              "citation_counts": counts, "references_truncated": truncated, "counts_complete": complete,
+              "research_demands_citing_after_release": len(demands_after) if complete else None,
+              "research_demands_citing_non_test_excerpt": len(cited) if complete else None,
               "cited": [{"demand_id": d, "excerpt_ref_ids": sorted(ids)[:5], "excerpt_count": len(ids)}
                         for d, ids in sorted(cited.items())[:20]]}
     report["passed"] = bool(cited)
-    report["skipped"] = not demands_after
-    if report["skipped"]:
+    report["skipped"] = complete and not demands_after
+    if not complete:
+        report["observed_demands_citing_after_release"] = len(demands_after)
+        report["observed_demands_citing_non_test_excerpt"] = len(cited)
+        if not cited:
+            report["reason"] = "incomplete_research_demand_citations"
+    elif report["skipped"]:
         report["reason"] = NO_DEMAND
     return report
 

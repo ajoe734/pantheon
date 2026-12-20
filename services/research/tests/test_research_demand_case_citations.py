@@ -218,22 +218,28 @@ def test_probe_counts_distinct_post_cutoff_pairs_across_pages_without_disclosing
     first = [boundary, row("hidden", redacted=True), row("fixture"), alias, missing,
              row("wrong", source_owner="other"),
              row("other", ref_id="facts:other:x", cited_as=["facts:other:x"], source_owner="registry")]
-    page = {"data": {"items": first}, "page_info": {}}
+    page = {"data": {"items": first, "summary": {"complete": True, "references_truncated": False},
+                     "sources": {"research_demands": {"status": "ok", "truncated": False}}},
+            "page_info": {"total": len(first)}}
     failed = module["run"](lambda _: page, after)
     assert not failed["passed"] and not failed["skipped"] and failed["cited"] == []
     assert failed["citation_counts"] == dict(redacted=1, test=1, unresolved=3, non_search=1, visible=0)
-    page["page_info"]["next_page_token"] = "offset+1"
-    second = {"data": {"items": [*first, row("news")], "summary": {"references_truncated": True}}}
+    page["page_info"].update(next_page_token="offset+1", total=2 * len(first) + 1)
+    second = deepcopy(page)
+    second["page_info"]["next_page_token"] = None
+    second["data"]["items"].append(row("news"))
+    second["data"]["summary"] = {"complete": False, "references_truncated": True}
     paths = {module["PATH"]: page, module["PATH"] + "&page_token=offset%2B1": second}
     report = module["run"](paths.__getitem__, after)
-    assert report["passed"] and report["references_truncated"]
+    assert report["passed"] and report["references_truncated"] and not report["counts_complete"]
+    assert report["observed_demands_citing_non_test_excerpt"] == 1
     assert report["citation_counts"] == {**failed["citation_counts"], "visible": 1}
     assert report["cited"][0]["excerpt_ref_ids"] == ["evidence:search_excerpt:news"]
     assert "hidden" not in str(report) and "fixture" not in str(report)
     second["data"]["sources"] = {"research_demands": {"status": "denied"}}
     with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
         module["run"](paths.__getitem__, after)
-    second["data"].pop("sources")
+    second["data"]["sources"] = page["data"]["sources"]
     second["data"]["summary"] = {"incomplete": True, "sources_not_ok": ["research_demands"]}
     with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
         module["run"](paths.__getitem__, after)
