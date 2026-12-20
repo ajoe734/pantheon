@@ -4,7 +4,13 @@ Packet and binding shapes follow what the owners write: services/persona/pool_au
 (act.receipts, act.discovery[].actions with only action/match_id/status) and
 services/control-plane/bff/persona_pool_publisher.py (the runtime binding runs the envelope artifact).
 """
+import io
+import json
+import urllib.request
 from datetime import date, datetime, timezone
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 from acceptance import persona_pool_refill_day as probe
 from acceptance.discovery_pipeline_day import ReadFailed
@@ -28,7 +34,8 @@ def packet(pid, day, *, version=18, demands=("rd-1",), count=0, short=("no_live_
 
 
 def body(packets, status=None):
-    return {"items": packets, "meta": {"surfaces": {"ooda_packets": status or OK_SURFACE}}}
+    return {"items": packets, "data": packets, "page_info": {"total": len(packets), "next_page_token": None},
+            "meta": {"surfaces": {"ooda_packets": status or OK_SURFACE}}}
 
 
 def bindings_body(rows, status=None):
@@ -223,6 +230,60 @@ def test_check_reads_are_bounded():
         return bindings_body([]) if "runtime-bindings" in path else {"status": "queued"}
     probe.check(fetch, NOW)
     assert len(paths) <= 4 and any("evolution-decisions/op-1" in p for p in paths)
+
+
+def test_large_packet_window_matches_single_read(monkeypatch):
+    from services.control_plane.bff.control_loops.service import ControlLoopsService
+
+    # The server returns both items and data. Only the last in-window row
+    # proves the stalled demand. The next row must never affect the verdict.
+    rows = [{"packet_id": f"other-{i}"} for i in range(201)]
+    rows[0] = packet("a", "2026-12-09", discovery=[])
+    rows[19] = packet("b", "2026-12-09", short=(), members=2)
+    rows[20] = packet("b", "2026-12-09", publication=DEAD)
+    rows[20]["packet_id"] = "older-same-day"
+    rows[20]["producer"]["cron_run_at_ms"] -= 1000
+    rows[180] = packet("c", "2026-12-08")
+    rows[199] = packet("a", "2026-12-04", discovery=[])
+    rows[200] = packet("excluded", "2026-12-03", publication=DEAD)
+    for row in rows:
+        row["case_file_view"] = {"text": "x" * (24 * 1024)}
+
+    class Store:
+        def list_ooda_packets(self, **filters):
+            return rows
+
+        def dataset_source(self, dataset):
+            return "service"
+
+    service = ControlLoopsService(read_store=Store())
+    reads = []
+
+    def offline(req, timeout):
+        query = parse_qs(urlsplit(req.full_url).query)
+        size = int(query["page_size"][0])
+        token = query.get("page_token", [None])[0]
+        page = service.list_ooda_packets(status=None, stage=None, strategy_id=None, runtime_id=None,
+                                         evolution_program_id=None, page_token=token, page_size=size)
+        raw = json.dumps(page).encode()
+        reads.append((size, token, len(raw)))
+        return io.BytesIO(raw)
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    base = "https://offline.invalid"
+    old = urllib.request.Request(base + "/bff/ooda/packets?page_size=200")
+    with pytest.raises(ReadFailed, match="response_too_large"):
+        probe._request(old)
+    assert reads.pop()[2] > probe.MAX_RESPONSE_BYTES == 8 * 1024 * 1024
+    report = probe.check(lambda path: bindings_body([]), NOW, fetch_page=lambda path, timeout:
+                         probe._packet_page(urllib.request.Request(base + path), timeout))
+    assert [(size, token) for size, token, _ in reads] == [
+        (20, str(offset) if offset else None) for offset in range(0, 200, 20)]
+    assert all(size < probe.MAX_RESPONSE_BYTES for _, _, size in reads)
+    assert report == run(rows[:200])
+    assert report["failed_personas"] == ["a"] and report["out_of_scope"] == ["b"]
+    assert stage(report, "a", "search_attempted")["reason"] == "stalled:no_search_attempt"
+    assert stage(report, "c", "demand_open")["evidence_ref"] == "packet:c-2026-12-08"
 
 
 def test_main_skips_without_env(monkeypatch):
