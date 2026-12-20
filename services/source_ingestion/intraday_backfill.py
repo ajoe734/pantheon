@@ -18,15 +18,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-import gzip
-import hashlib
-import io
-import json
 from pathlib import Path
 import re
 import stat
 from typing import Any, Callable, Mapping, Sequence
-import zlib
 
 from .connectors.base import SourceEvidenceError
 from .connectors.finmind_taiwan import (
@@ -62,6 +57,9 @@ from .intraday_reconcile import (
 from .intraday_store import (
     COMPLETE_STATUSES,
     DATASET as _STORE_DATASET,
+    DEFAULT_MAX_VERIFIED_MANIFEST_BYTES,
+    DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES,
+    DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES,
     DiskBudgetExhausted,
     IntradayStore,
     IntradayStoreError,
@@ -71,7 +69,6 @@ from .intraday_store import (
     STATUS_PROVIDER_EMPTY,
     STATUS_QUARANTINED,
     _canonical as _store_canonical,
-    _content_of as _store_content_of,
     _safe_date as _store_safe_date,
     _safe_symbol as _store_safe_symbol,
     _sha256 as _store_sha256,
@@ -86,9 +83,9 @@ DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_PENDING_RECHECK_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_CONSECUTIVE_FETCH_ERRORS = 5
 _HEX_SHA256_CHARS = frozenset("0123456789abcdef")
-_MAX_PENDING_MANIFEST_BYTES = 4 * 1024 * 1024  # 4 MiB
-_MAX_PENDING_SHARD_COMPRESSED_BYTES = 1 * 1024 * 1024  # 1 MiB
-_MAX_PENDING_SHARD_DECOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB
+_MAX_PENDING_MANIFEST_BYTES = DEFAULT_MAX_VERIFIED_MANIFEST_BYTES
+_MAX_PENDING_SHARD_COMPRESSED_BYTES = DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES
+_MAX_PENDING_SHARD_DECOMPRESSED_BYTES = DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES
 _TW_EQUITY_SUFFIXES = (".TWSE", ".TWO", ".TW", ".TPEX")
 POST_CLOSE_OUTCOME_SCHEMA = "tw_price_1m_post_close_outcome.v1"
 
@@ -740,47 +737,19 @@ def _verify_pending_shard_consistency(
     day_iso: str,
     entry: Mapping[str, Any],
 ) -> bool:
-    """Verify shard bytes, gzip/JSONL integrity, row count, bar/fetch timestamps, ordering, and hashes against manifest."""
-    try:
-        safe_sym = _store_safe_symbol(symbol)
-        shard_path = store.shard_path(safe_sym, day_iso)
-    except IntradayStoreError:
+    """Verify shard integrity via IntradayStore and validate reconciliation/projection timestamps."""
+    rows = store.read_verified_shard_rows(
+        symbol,
+        day_iso,
+        manifest_entry=entry,
+        max_compressed_bytes=_MAX_PENDING_SHARD_COMPRESSED_BYTES,
+        max_decompressed_bytes=_MAX_PENDING_SHARD_DECOMPRESSED_BYTES,
+    )
+    if rows is None:
         return False
-    try:
-        with shard_path.open("rb") as handle:
-            raw_bytes = handle.read(_MAX_PENDING_SHARD_COMPRESSED_BYTES + 1)
-    except OSError:
-        return False
-    if not raw_bytes or len(raw_bytes) > _MAX_PENDING_SHARD_COMPRESSED_BYTES:
-        return False
-    if hashlib.sha256(raw_bytes).hexdigest() != entry["shard_sha256"]:
-        return False
-    try:
-        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as handle:
-            decompressed = handle.read(_MAX_PENDING_SHARD_DECOMPRESSED_BYTES + 1)
-    except (OSError, EOFError, zlib.error):
-        return False
-    if not decompressed or len(decompressed) > _MAX_PENDING_SHARD_DECOMPRESSED_BYTES:
-        return False
-    try:
-        text = decompressed.decode("utf-8")
-        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
-    except (UnicodeDecodeError, ValueError):
-        return False
-    if not rows or len(rows) != int(entry["row_count"]):
-        return False
-    prev_bar_start: str | None = None
     prev_start_utc: datetime | None = None
     has_row_fetched_at = False
-    content_items: list[list[Any]] = []
     for row in rows:
-        if not isinstance(row, Mapping):
-            return False
-        raw_sym = row.get("symbol")
-        if not isinstance(raw_sym, str) or raw_sym.upper() != safe_sym:
-            return False
-        if row.get("session_date") != day_iso:
-            return False
         bar_start = row.get("bar_start")
         start_taipei = _parse_taipei_session_minute(bar_start, day_iso)
         if start_taipei is None:
@@ -792,11 +761,8 @@ def _verify_pending_shard_consistency(
         start_utc = start_taipei.astimezone(timezone.utc)
         if end_taipei.astimezone(timezone.utc) - start_utc != timedelta(minutes=1):
             return False
-        if prev_bar_start is not None and bar_start <= prev_bar_start:
-            return False
         if prev_start_utc is not None and start_utc <= prev_start_utc:
             return False
-        prev_bar_start = bar_start
         prev_start_utc = start_utc
         try:
             fetched_ts = _reconcile_parse_ts(row.get("fetched_at"))
@@ -804,18 +770,11 @@ def _verify_pending_shard_consistency(
             return False
         if fetched_ts is not None:
             has_row_fetched_at = True
-        content_items.append([bar_start, *_store_content_of(row)])
     if not has_row_fetched_at:
         try:
             _reconcile_parse_ts(entry.get("stored_at"))
         except OverflowError:
             return False
-    if "first_bar_start" in entry and rows[0]["bar_start"] != entry["first_bar_start"]:
-        return False
-    if "last_bar_start" in entry and rows[-1]["bar_start"] != entry["last_bar_start"]:
-        return False
-    if _store_sha256(_store_canonical(content_items)) != entry["content_hash"]:
-        return False
     return True
 
 
@@ -864,12 +823,6 @@ def _collect_pending_recheck_targets(
     return selected, total_candidates, skipped_inconsistent, skipped_untrusted_manifests
 
 
-class _DailyBarsWithoutComponents(OfficialDaily):
-    @staticmethod
-    def _load_components(root: Path, selection: Any = None) -> list[Any]:
-        return []
-
-
 def _load_official_daily_batch(
     official_daily_root: str | Path,
     *,
@@ -897,8 +850,16 @@ def _load_official_daily_batch(
             selection=union_selection,
         )
     if reader == "daily_bars":
+        resolved_roots: list[Path] = []
+
+        class _DailyBarsCapturingRoot(OfficialDaily):
+            @staticmethod
+            def _load_components(root: Path, selection: Any = None) -> list[Any]:
+                resolved_roots.append(root)
+                return []
+
         parts = [
-            _DailyBarsWithoutComponents.from_snapshot(
+            _DailyBarsCapturingRoot.from_snapshot(
                 official_daily_root,
                 reader="daily_bars",
                 session_date=req_day,
@@ -906,12 +867,7 @@ def _load_official_daily_batch(
             )
             for req_day, req_syms in day_requests
         ]
-        base = Path(official_daily_root)
-        snapshot_root = (
-            base.parent.parent
-            if (base.name == "tw_price_daily" and base.parent.name == "normalized")
-            else base
-        )
+        snapshot_root = resolved_roots[0] if resolved_roots else Path(official_daily_root)
         components = OfficialDaily._load_components(snapshot_root, union_selection)
         merged_rows = [row for part in parts for bucket in part._rows.values() for row in bucket]
         merged_dates = {d for part in parts for d in part.dates_present}

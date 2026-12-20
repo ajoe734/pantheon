@@ -27,8 +27,10 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -68,6 +70,10 @@ STATUS_NON_TRADING_DAY = "non_trading_day"
 COMPLETE_STATUSES = frozenset(
     {STATUS_ACCEPTED, STATUS_QUARANTINED, STATUS_PROVIDER_EMPTY, STATUS_NON_TRADING_DAY}
 )
+DEFAULT_MAX_VERIFIED_MANIFEST_BYTES = 4 * 1024 * 1024  # 4 MiB
+DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES = 1 * 1024 * 1024  # 1 MiB
+DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB
+_HEX_SHA256_CHARS = frozenset("0123456789abcdef")
 
 
 class IntradayStoreError(RuntimeError):
@@ -98,6 +104,10 @@ def _sha256(data: bytes | str) -> str:
     if isinstance(data, str):
         data = data.encode("utf-8")
     return hashlib.sha256(data).hexdigest()
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_SHA256_CHARS for ch in value)
 
 
 def _gz_bytes(lines: Iterable[str]) -> bytes:
@@ -305,6 +315,127 @@ class IntradayStore:
             return []
         path = self.shard_path(symbol, session_date)
         return _read_gz_lines(path) if path.exists() else []
+
+    def read_verified_shard_rows(
+        self,
+        symbol: str,
+        session_date: str,
+        *,
+        manifest_entry: Mapping[str, Any] | None = None,
+        max_compressed_bytes: int = DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES,
+        max_decompressed_bytes: int = DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES,
+    ) -> list[dict[str, Any]] | None:
+        """Read and verify one accepted shard from a single bounded read, or return ``None``.
+
+        Guarantees that the compressed hash check, bounded gzip decompression, JSONL parsing,
+        and structural/content-hash checks all operate on the exact same bytes (no TOCTOU,
+        no symlink traversal, strictly read-only).
+        """
+        if max_compressed_bytes < 1:
+            raise ValueError("max_compressed_bytes must be >= 1")
+        if max_decompressed_bytes < 1:
+            raise ValueError("max_decompressed_bytes must be >= 1")
+        try:
+            sym = _safe_symbol(symbol)
+            day = _safe_date(session_date)
+            shard_path = self.shard_path(sym, day)
+        except IntradayStoreError:
+            return None
+        if manifest_entry is None:
+            m_path = self.manifest_path(day)
+            try:
+                m_stat = m_path.lstat()
+            except OSError:
+                return None
+            if not stat.S_ISREG(m_stat.st_mode) or m_stat.st_size <= 0 or m_stat.st_size > DEFAULT_MAX_VERIFIED_MANIFEST_BYTES:
+                return None
+            try:
+                manifest = self.read_manifest(day)
+            except (OSError, IntradayStoreError):
+                return None
+            if not isinstance(manifest, Mapping) or not isinstance(manifest.get("symbols"), Mapping):
+                return None
+            entry = manifest["symbols"].get(sym)
+        else:
+            entry = manifest_entry
+        if not isinstance(entry, Mapping) or entry.get("status") != STATUS_ACCEPTED:
+            return None
+        q_path = self.quarantine_path(sym, day)
+        if q_path.is_symlink() or q_path.exists():
+            return None
+        row_count = entry.get("row_count")
+        if not isinstance(row_count, int) or isinstance(row_count, bool) or row_count <= 0:
+            return None
+        if entry.get("shard") != shard_path.name:
+            return None
+        if not _is_valid_sha256_hex(entry.get("shard_sha256")):
+            return None
+        if not _is_valid_sha256_hex(entry.get("content_hash")):
+            return None
+        try:
+            st_path = shard_path.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(st_path.st_mode) or st_path.st_size <= 0 or st_path.st_size > max_compressed_bytes:
+            return None
+        try:
+            fd = os.open(shard_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return None
+        try:
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            return None
+        try:
+            with handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    return None
+                raw_bytes = handle.read(max_compressed_bytes + 1)
+        except OSError:
+            return None
+        if not raw_bytes or len(raw_bytes) > max_compressed_bytes:
+            return None
+        if _sha256(raw_bytes) != entry["shard_sha256"]:
+            return None
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gz_handle:
+                decompressed = gz_handle.read(max_decompressed_bytes + 1)
+        except (OSError, EOFError, zlib.error):
+            return None
+        if not decompressed or len(decompressed) > max_decompressed_bytes:
+            return None
+        try:
+            text = decompressed.decode("utf-8")
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not rows or len(rows) != row_count:
+            return None
+        prev_bar_start: str | None = None
+        content_items: list[list[Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            raw_sym = row.get("symbol")
+            if not isinstance(raw_sym, str) or raw_sym.upper() != sym:
+                return None
+            if row.get("session_date") != day:
+                return None
+            bar_start = row.get("bar_start")
+            if not isinstance(bar_start, str) or not bar_start:
+                return None
+            if prev_bar_start is not None and bar_start <= prev_bar_start:
+                return None
+            prev_bar_start = bar_start
+            content_items.append([bar_start, *_content_of(row)])
+        if "first_bar_start" in entry and rows[0]["bar_start"] != entry["first_bar_start"]:
+            return None
+        if "last_bar_start" in entry and rows[-1]["bar_start"] != entry["last_bar_start"]:
+            return None
+        if _sha256(_canonical(content_items)) != entry["content_hash"]:
+            return None
+        return rows
 
     # ---- writes ----
     def put_symbol_day(

@@ -2124,3 +2124,200 @@ def test_scheduled_owner_path_skips_prior_fetched_at_overflow_and_advances_water
         assert record_path(store, sym, DAY2).read_bytes() == raw
     assert record_path(store, "2454", DAY1).read_bytes() == day1_2454_rec_before
     assert rt.latest_market_snapshot_store.get("2330", "tw_price_1m") == snap_2330_before
+
+
+def test_intraday_store_read_verified_shard_rows_integrity_and_bounds(tmp_path):
+    """IntradayStore.read_verified_shard_rows verifies bytes, bounds, isolation, and content read-only."""
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+    from services.source_ingestion.intraday_store import _canonical, _content_of, _gz_bytes, _sha256
+
+    store = _store(tmp_path / "intraday")
+    adapter = FinMindTaiwanKBarAdapter()
+    fetcher = _CloseFetcher({("2330", DAY1): {"close": 100.0}})
+    payload, meta = fetcher.fetch_kbar("2330", DAY1)
+    norm = adapter.normalize_kbar_payload(payload, symbol="2330", session_date=DAY1, fetched_at=meta["fetched_at"])
+    rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+    store.put_symbol_day("2330", DAY1, rows)
+
+    manifest_before = store.manifest_path(DAY1).read_bytes()
+    shard_before = store.shard_path("2330", DAY1).read_bytes()
+    manifest = store.read_manifest(DAY1)
+    entry = dict(manifest["symbols"]["2330"])
+
+    # Valid reads: both manifest_entry=None and explicit manifest_entry, strictly read-only.
+    got_auto = store.read_verified_shard_rows("2330", DAY1)
+    got_explicit = store.read_verified_shard_rows("2330", DAY1, manifest_entry=entry)
+    assert got_auto == got_explicit
+    assert len(got_auto) == 271
+    assert got_auto[0]["symbol"] == "2330" and got_auto[0]["session_date"] == DAY1
+    assert store.manifest_path(DAY1).read_bytes() == manifest_before
+    assert store.shard_path("2330", DAY1).read_bytes() == shard_before
+    assert not store.quarantine_path("2330", DAY1).exists()
+
+    # Invalid bounds raise ValueError.
+    with pytest.raises(ValueError):
+        store.read_verified_shard_rows("2330", DAY1, max_compressed_bytes=0)
+    with pytest.raises(ValueError):
+        store.read_verified_shard_rows("2330", DAY1, max_decompressed_bytes=0)
+
+    # Size caps fail closed without mutation.
+    assert store.read_verified_shard_rows("2330", DAY1, max_compressed_bytes=len(shard_before) - 1) is None
+    raw_len = len(gzip.decompress(shard_before))
+    assert store.read_verified_shard_rows("2330", DAY1, max_decompressed_bytes=raw_len - 1) is None
+
+    # Manifest-level mismatches.
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "status": STATUS_QUARANTINED}) is None
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "row_count": 270}) is None
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "row_count": True}) is None
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "shard": "OTHER.jsonl.gz"}) is None
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "first_bar_start": "2026-11-10T09:01:00+08:00"}) is None
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "last_bar_start": "2026-11-10T13:29:00+08:00"}) is None
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "content_hash": "0" * 64}) is None
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry={**entry, "shard_sha256": "0" * 64}) is None
+
+    # Row-level invariants (re-hashed shard so failure proves structural check, not hash mismatch).
+    def _rewrite_with_rows(bad_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        payload_bytes = _gz_bytes(_canonical(r) for r in bad_rows)
+        ch = _sha256(_canonical([[r["bar_start"], *_content_of(r)] for r in bad_rows]))
+        store.shard_path("2330", DAY1).write_bytes(payload_bytes)
+        return {
+            **entry,
+            "row_count": len(bad_rows),
+            "first_bar_start": bad_rows[0]["bar_start"],
+            "last_bar_start": bad_rows[-1]["bar_start"],
+            "content_hash": ch,
+            "shard_sha256": _sha256(payload_bytes),
+        }
+
+    bad_sym = [dict(r) for r in rows]
+    bad_sym[0]["symbol"] = "2454"
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=_rewrite_with_rows(bad_sym)) is None
+
+    bad_sym_type = [dict(r) for r in rows]
+    bad_sym_type[0]["symbol"] = 2330
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=_rewrite_with_rows(bad_sym_type)) is None
+
+    bad_day = [dict(r) for r in rows]
+    bad_day[0]["session_date"] = DAY2
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=_rewrite_with_rows(bad_day)) is None
+
+    unsorted = list(rows)
+    unsorted[0], unsorted[1] = unsorted[1], unsorted[0]
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=_rewrite_with_rows(unsorted)) is None
+
+    dup = list(rows)
+    dup[1] = dict(dup[0])
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=_rewrite_with_rows(dup)) is None
+
+    # Tampered shard bytes vs original entry.
+    store.shard_path("2330", DAY1).write_bytes(shard_before + b"x")
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=entry) is None
+
+    # Symlink shard path rejected.
+    target = tmp_path / "outside.jsonl.gz"
+    target.write_bytes(shard_before)
+    shard_path = store.shard_path("2330", DAY1)
+    shard_path.unlink()
+    shard_path.symlink_to(target)
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=entry) is None
+
+    # Restore real shard, then verify quarantine file and symlink quarantine path reject read.
+    shard_path.unlink()
+    shard_path.write_bytes(shard_before)
+    q_path = store.quarantine_path("2330", DAY1)
+    q_path.parent.mkdir(parents=True, exist_ok=True)
+    q_path.write_text("{}\n", encoding="utf-8")
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=entry) is None
+    q_path.unlink()
+    q_target = tmp_path / "q.json"
+    q_target.write_text("{}\n", encoding="utf-8")
+    q_path.symlink_to(q_target)
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=entry) is None
+    q_path.unlink()
+
+    # Manifest/shard/quarantine unchanged after restoration check.
+    assert store.read_verified_shard_rows("2330", DAY1, manifest_entry=entry) == got_explicit
+    assert store.manifest_path(DAY1).read_bytes() == manifest_before
+
+
+def test_daily_bars_direct_dataset_dir_resolves_components_root_once(tmp_path, monkeypatch):
+    """Direct normalized/tw_price_daily root resolves volume_components once via OfficialDaily."""
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    store = _store(tmp_path / "intraday")
+    market_root = tmp_path / "market"
+    direct_daily_root = market_root / "normalized" / "tw_price_daily"
+    direct_daily_root.mkdir(parents=True, exist_ok=True)
+    comp_dir = market_root / "normalized" / "tw_price_daily_volume_components" / f"date={DAY2}"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    comp_lines = [
+        json.dumps(
+            {
+                "source_id": "tw-vol-comp",
+                "metadata": {
+                    "body": {
+                        "symbol": "2330.TWSE",
+                        "date": DAY1,
+                        "market": "TWSE",
+                        "category": category,
+                        "volume": 0,
+                        "unit": "shares",
+                        "available_time": f"{DAY2}T07:00:00Z",
+                    }
+                },
+            }
+        )
+        for category in ("intraday_odd", "afterhours_odd", "afterhours_fixed", "block")
+    ]
+    (comp_dir / "components.jsonl").write_text("\n".join(comp_lines) + "\n", encoding="utf-8")
+    fetcher = _CloseFetcher({("2330", DAY1): {"close": 100.0}, ("2330", DAY2): {"close": 101.0}})
+    budget = KBarHourlyBudget()
+
+    r1 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY1,
+        official_daily_root=direct_daily_root,
+        budget=budget,
+        clock=_clock(f"{DAY1}T08:00:00Z"),
+    )
+    assert r1.status == "pending_official"
+
+    _write_official_rows(
+        market_root,
+        DAY1,
+        [{"symbol": "2330.TWSE", "close": 100.0, "volume": STD_VOLUME, "available_time": f"{DAY2}T07:00:00Z"}],
+        mode="daily_bars",
+    )
+    _write_official_rows(
+        market_root,
+        DAY2,
+        [{"symbol": "2330.TWSE", "close": 101.0, "volume": STD_VOLUME, "available_time": f"{DAY2}T07:00:00Z"}],
+        mode="daily_bars",
+    )
+
+    comp_calls: list[Path] = []
+    orig_load_components = intraday_reconcile.OfficialDaily._load_components
+
+    def spy_load_components(root: Path, selection: Any = None):
+        comp_calls.append(Path(root))
+        return orig_load_components(root, selection)
+
+    monkeypatch.setattr(intraday_reconcile.OfficialDaily, "_load_components", staticmethod(spy_load_components))
+
+    r2 = run_post_close_session(
+        store=store,
+        fetcher=fetcher,
+        symbols=["2330"],
+        session_date=DAY2,
+        official_daily_root=direct_daily_root,
+        budget=budget,
+        clock=_clock(f"{DAY2}T08:00:00Z"),
+    )
+    assert r2.status == "reconciled"
+    assert r2.reconciliation_outcomes == {"2330": "pass"}
+    assert r2.pending_recheck["rechecked_days"] == [DAY1]
+    assert r2.pending_recheck["outcomes_by_date"][DAY1] == {"2330": "pass"}
+    assert r2.pending_recheck["official_markets_by_date"][DAY1] == {"2330": "TWSE"}
+    assert comp_calls == [market_root]
+    assert fetcher.calls == [("2330", DAY1), ("2330", DAY2)]
