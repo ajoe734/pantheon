@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -145,6 +146,7 @@ def add_readmitted_day(
     quarantine_time=None,
     refetch_time=None,
     resolve_time=None,
+    official_market=None,
 ):
     """Quarantine a bad initial fetch and recover it via real readmit_after_refetch."""
     q_ts = datetime.fromisoformat(quarantine_time or f"{day}T09:00:00+00:00")
@@ -158,6 +160,8 @@ def add_readmitted_day(
     try:
         store.put_symbol_day(symbol, day, [{**b, "fetched_at": f"{day}T08:00:00Z"} for b in bad_rows], raw_envelope=init_env)
         off_row = official(symbol, day)
+        if official_market is not None:
+            off_row = replace(off_row, market=official_market)
         off = OfficialDaily([off_row], [day])
         q_res = reconcile_symbol_day(store, off, symbol, day, CFG, clock=lambda: q_ts)
         assert q_res.outcome == "fail"
@@ -616,7 +620,7 @@ def _setup_readmitted_d_day(root):
 
             shutil.rmtree(rel)
 
-    off, _, res_ts = add_readmitted_day(store, SYMBOL, D)
+    off, _, res_ts = add_readmitted_day(store, SYMBOL, D, official_market="TWSE")
     snap_store = LatestMarketSnapshotStore(root / "_tmp_snap.jsonl")
     proj_report = {}
     results = reconcile_day(
