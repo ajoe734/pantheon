@@ -9,6 +9,7 @@ frequency invariance, to_public_dict checks, and protocol witness compatibility.
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from datetime import timedelta
 from pathlib import Path
@@ -23,17 +24,22 @@ from services.source_ingestion.intraday_reconcile import (
     OfficialRow,
     ReconciliationResult,
     load_config,
+    read_reconciled_rows,
     readmit_after_refetch,
     reconcile_day,
 )
 from services.source_ingestion.intraday_snapshot_projection import project_reconciled_minute_snapshots
 from services.source_ingestion.requirement_state import (
     DAILY_SNAPSHOT_DATASET,
+    MARKET_SNAPSHOT_CHECKSUM_ALGORITHM,
+    MARKET_SNAPSHOT_COMPACT_SCHEMA_VERSION,
+    MARKET_SNAPSHOT_SCHEMA_VERSION,
     MINUTE_SNAPSHOT_DATASET,
     LatestMarketSnapshot,
     LatestMarketSnapshotStore,
     MarketSnapshotPoint,
     MarketSnapshotStateError,
+    _canonical_json,
     _checksum,
     market_snapshot_writer_samples,
 )
@@ -867,3 +873,422 @@ def test_protocol_witness_samples_remain_valid() -> None:
     samples = market_snapshot_writer_samples()
     assert "tw_price_1m" in samples and "tw_price_1m_withdrawal" in samples
     assert "2330.TWSE" in samples["tw_price_1m"]
+
+
+def _bars_with_penultimate_close(symbol: str, day: str = DAY, *, penultimate: float, last: float = 104.0):
+    rows = _bars(symbol, day, close=last)
+    rows[-2]["close"] = penultimate
+    return rows
+
+
+def _crafted_contradictory_v1_state(
+    *,
+    symbol: str = "2330.TWSE",
+    point_market: str = "TPEX",
+    snapshot_market: str | None = None,
+    day: str = DAY,
+) -> dict[str, Any]:
+    point = MarketSnapshotPoint(
+        event_time=f"{day}T05:31:00Z",
+        close=104.0,
+        source_id="finmind:TaiwanStockKBar",
+        connector_id="tw-finmind-kbar-1m",
+        content_ref=f"intraday-store://tw_price_1m/{day}/{symbol}?sha256={'a' * 64}",
+        ingest_run_id="r-crafted",
+        market=point_market,
+    )
+    lineage = {
+        "source_ids": [point.source_id],
+        "connector_ids": [point.connector_id],
+        "content_refs": [point.content_ref],
+        "ingest_run_ids": [point.ingest_run_id],
+    }
+    canonical: dict[str, Any] = {
+        "schema_version": MARKET_SNAPSHOT_SCHEMA_VERSION,
+        "symbol": symbol,
+        "event_time": point.event_time,
+        "closes": [point.close],
+        "lineage": lineage,
+        "points": [point.to_dict()],
+    }
+    if snapshot_market is not None:
+        canonical["market"] = snapshot_market
+    canonical["dataset"] = MINUTE_SNAPSHOT_DATASET
+    snapshot_id = f"mss-{sha256(_canonical_json(canonical).encode('utf-8')).hexdigest()[:24]}"
+    state: dict[str, Any] = {
+        "schema_version": MARKET_SNAPSHOT_SCHEMA_VERSION,
+        "snapshot_id": snapshot_id,
+        "symbol": symbol,
+        "event_time": point.event_time,
+        "observed_at": f"{day}T09:00:00Z",
+        "closes": [point.close],
+        "lineage": lineage,
+        "points": [point.to_dict()],
+        "dataset": MINUTE_SNAPSHOT_DATASET,
+    }
+    if snapshot_market is not None:
+        state["market"] = snapshot_market
+    return state
+
+
+def _crafted_contradictory_v2_state(
+    *,
+    symbol: str = "2330.TWSE",
+    point_market: str = "TPEX",
+    snapshot_market: str | None = None,
+    day: str = DAY,
+) -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "schema_version": MARKET_SNAPSHOT_COMPACT_SCHEMA_VERSION,
+        "symbol": symbol,
+        "observed_at": f"{day}T09:00:00Z",
+        "sources": ["finmind:TaiwanStockKBar"],
+        "connectors": ["tw-finmind-kbar-1m"],
+        "runs": ["r-crafted"],
+        "markets": [point_market],
+        "points": [
+            [
+                f"{day}T05:31:00Z",
+                104.0,
+                0,
+                0,
+                f"intraday-store://tw_price_1m/{day}/{symbol}?sha256={'a' * 64}",
+                0,
+                0,
+            ]
+        ],
+        "dataset": MINUTE_SNAPSHOT_DATASET,
+    }
+    if snapshot_market is not None:
+        state["market"] = snapshot_market
+    return state
+
+
+def _journal_line_for_state(state: dict[str, Any]) -> str:
+    return json.dumps(
+        {
+            "state": state,
+            "checksum_algorithm": MARKET_SNAPSHOT_CHECKSUM_ALGORITHM,
+            "checksum": _checksum(state),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_suffixed_shard_projects_exact_source_without_bare_fallback_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "intraday")
+
+    bars = _bars_with_penultimate_close("2330.TWSE", DAY, penultimate=102.0, last=104.0)
+    istore.put_symbol_day("2330.TWSE", DAY, bars)
+    assert not istore.shard_path("2330", DAY).exists()
+
+    off = OfficialDaily([_official_with_market("2330.TWSE", market="TWSE")], [DAY])
+    report: dict[str, Any] = {}
+    results = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW,
+        snapshot_store=snap,
+        projection_report=report,
+    )
+    assert [r.outcome for r in results] == ["pass"]
+    assert results[0].official_market == "TWSE"
+    assert len(read_reconciled_rows(istore, "2330.TWSE", DAY)) == 271
+    assert report["projected_symbol_days"] == 1
+    assert report["updated_snapshot_count"] == 1
+
+    expected_sha = results[0].source_refs["minute"]["shard_sha256"]
+    expected_ref = f"intraday-store://tw_price_1m/{DAY}/2330.TWSE?sha256={expected_sha}"
+
+    def _assert_served() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+        base_resp = _get(client, "2330")
+        assert base_resp.status_code == 200, (mode, base_resp.text)
+        base_body = base_resp.json()
+        assert base_body["closes"][-2] == 102.0
+        assert base_body["closes"][-1] == 104.0
+        assert base_body["observed_at"] == results[0].bar_availability_ts
+        assert base_body["lineage"]["content_refs"] == [expected_ref]
+        for alias in ("2330.TWSE", "2330.TW"):
+            alias_resp = _get(client, alias)
+            assert alias_resp.status_code == 200, (mode, alias, alias_resp.text)
+            alias_body = alias_resp.json()
+            assert alias_body["symbol"] == alias
+            assert _body_without_symbol(alias_body) == _body_without_symbol(base_body)
+        for bad in ("2330.TPEX", "2330.TWO"):
+            assert _get(client, bad).status_code == 404, (mode, bad)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_served()
+    snap.reload()
+    _assert_served()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_coexisting_bare_shard_never_cross_contaminates_suffixed_projection_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "intraday")
+
+    # Separate bare shard (penultimate close 100.5) reconciled earlier without snapshot projection.
+    bare_bars = _bars("2330", DAY, close=104.0)
+    assert bare_bars[-2]["close"] == 100.5
+    istore.put_symbol_day("2330", DAY, bare_bars)
+    off = OfficialDaily([_official_with_market("2330.TWSE", market="TWSE")], [DAY])
+    res_bare = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW - timedelta(minutes=10),
+    )
+    assert [r.outcome for r in res_bare] == ["pass"]
+
+    # Suffixed shard (penultimate close 102.0) reconciled now with snapshot projection.
+    twse_bars = _bars_with_penultimate_close("2330.TWSE", DAY, penultimate=102.0, last=104.0)
+    istore.put_symbol_day("2330.TWSE", DAY, twse_bars)
+    res_twse = reconcile_day(
+        istore,
+        off,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: NOW,
+        snapshot_store=snap,
+    )
+    assert [r.outcome for r in res_twse] == ["pass"]
+    assert res_twse[0].official_market == "TWSE"
+
+    bare_sha = res_bare[0].source_refs["minute"]["shard_sha256"]
+    twse_sha = res_twse[0].source_refs["minute"]["shard_sha256"]
+    assert bare_sha != twse_sha
+    assert res_twse[0].bar_availability_ts != res_bare[0].bar_availability_ts
+    expected_ref = f"intraday-store://tw_price_1m/{DAY}/2330.TWSE?sha256={twse_sha}"
+
+    def _assert_same_source() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+        for alias in ("2330", "2330.TWSE", "2330.TW"):
+            resp = _get(client, alias)
+            assert resp.status_code == 200, (mode, alias, resp.text)
+            body = resp.json()
+            assert body["closes"][-2] == 102.0
+            assert body["closes"][-1] == 104.0
+            assert body["observed_at"] == res_twse[0].bar_availability_ts
+            assert body["lineage"]["content_refs"] == [expected_ref]
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_same_source()
+    snap.reload()
+    _assert_same_source()
+
+    # Tampering the 2330.TWSE shard must withhold and withdraw without falling back to bare 2330.
+    shard_twse = istore.shard_path("2330.TWSE", DAY)
+    shard_twse.write_bytes(shard_twse.read_bytes() + b"x")
+    assert len(read_reconciled_rows(istore, "2330", DAY)) == 271
+    report = project_reconciled_minute_snapshots(snap, res_twse, intraday_store=istore)
+    assert report["projected_symbol_days"] == 0
+    assert report["withheld"] == [{"symbol": "2330.TWSE", "session_date": DAY}]
+
+    def _assert_withdrawn() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+        for alias in ("2330", "2330.TWSE", "2330.TW"):
+            assert _get(client, alias).status_code == 404, (mode, alias)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_withdrawn()
+    snap.reload()
+    _assert_withdrawn()
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("encoding", ("v1", "v2"))
+def test_contradictory_point_market_rejected_roundtrip_and_reload_across_modes(
+    tmp_path: Path, mode: str, encoding: str
+) -> None:
+    # Direct construction rejections across snapshot market variants and both venues.
+    for sym, bad_point_market, snap_market in (
+        ("2330.TWSE", "TPEX", None),
+        ("2330.TWSE", "TPEX", "TW"),
+        ("2330.TWSE", "TPEX", "TWSE"),
+        ("6488.TPEX", "TWSE", None),
+        ("6488.TPEX", "TAIFEX", "TW"),
+    ):
+        with pytest.raises(MarketSnapshotStateError, match="contradicts"):
+            LatestMarketSnapshot(
+                symbol=sym,
+                points=(
+                    MarketSnapshotPoint(
+                        event_time=f"{DAY}T05:31:00Z",
+                        close=104.0,
+                        source_id="finmind:TaiwanStockKBar",
+                        connector_id="tw-finmind-kbar-1m",
+                        content_ref=f"intraday-store://tw_price_1m/{DAY}/{sym}?sha256={'a' * 64}",
+                        ingest_run_id="r-bad",
+                        market=bad_point_market,
+                    ),
+                ),
+                observed_at=f"{DAY}T09:00:00Z",
+                market=snap_market,
+                dataset=MINUTE_SNAPSHOT_DATASET,
+            )
+
+    # Crafted valid-checksum v1/v2 payloads must fail roundtrip and reload without serving TPEX point.
+    if encoding == "v1":
+        state = _crafted_contradictory_v1_state(symbol="2330.TWSE", point_market="TPEX", snapshot_market=None)
+        with pytest.raises(MarketSnapshotStateError, match="contradicts symbol venue"):
+            LatestMarketSnapshot.from_dict(state)
+    else:
+        state = _crafted_contradictory_v2_state(symbol="2330.TWSE", point_market="TPEX", snapshot_market=None)
+        with pytest.raises(MarketSnapshotStateError, match="contradicts symbol venue"):
+            LatestMarketSnapshot.from_compact_dict(state)
+
+    bad_path = tmp_path / f"bad-{mode}-{encoding}.jsonl"
+    bad_path.write_text(_journal_line_for_state(state) + "\n", encoding="utf-8")
+    with pytest.raises(MarketSnapshotStateError, match="contradicts symbol venue"):
+        LatestMarketSnapshotStore(bad_path, store_mode=mode)
+
+    if mode != "sqlite":
+        clean_path = tmp_path / f"reload-{mode}-{encoding}.jsonl"
+        store = LatestMarketSnapshotStore(clean_path, store_mode=mode)
+        store.append_normalized_records(
+            [_minute_record("2330.TWSE", extra={"market": "TWSE"})],
+            ingest_run_id="r-good",
+            dataset=MINUTE_SNAPSHOT_DATASET,
+        )
+        assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is not None
+        with clean_path.open("a", encoding="utf-8") as handle:
+            handle.write(_journal_line_for_state(state) + "\n")
+        with pytest.raises(MarketSnapshotStateError, match="contradicts symbol venue"):
+            store.reload()
+        assert store._latest_by_symbol == {}
+        if mode == "journal":
+            assert store.get("2330", MINUTE_SNAPSHOT_DATASET) is None
+            assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None
+        else:
+            # Dual mode serves from SQLite which was never resynced with the rejected journal line;
+            # the crafted TPEX point must never appear and journal/SQLite mismatch is counted.
+            for lookup in ("2330", "2330.TWSE"):
+                served = store.get(lookup, MINUTE_SNAPSHOT_DATASET)
+                assert served is not None
+                assert all(pt.ingest_run_id == "r-good" for pt in served.points)
+                assert all(pt.close == 100.0 for pt in served.points)
+            assert store.snapshot_current_stats()["mismatch_count"] >= 1
+            # Re-opening the store against the corrupted journal fails closed.
+            with pytest.raises(MarketSnapshotStateError, match="contradicts symbol venue"):
+                LatestMarketSnapshotStore(clean_path, store_mode=mode)
+
+    # Positive controls: matching explicit exchange and coarse 'TW' roundtrip cleanly in v1 and v2.
+    for ok_market in ("TWSE", "TW"):
+        ok_snap = LatestMarketSnapshot(
+            symbol="2330.TWSE",
+            points=(
+                MarketSnapshotPoint(
+                    event_time=f"{DAY}T05:31:00Z",
+                    close=104.0,
+                    source_id="finmind:TaiwanStockKBar",
+                    connector_id="tw-finmind-kbar-1m",
+                    content_ref=f"intraday-store://tw_price_1m/{DAY}/2330.TWSE?sha256={'a' * 64}",
+                    ingest_run_id="r-ok",
+                    market=ok_market,
+                ),
+            ),
+            observed_at=f"{DAY}T09:00:00Z",
+            dataset=MINUTE_SNAPSHOT_DATASET,
+        )
+        assert LatestMarketSnapshot.from_dict(ok_snap.to_dict()) == ok_snap
+        assert LatestMarketSnapshot.from_compact_dict(ok_snap.to_compact_dict()) == ok_snap
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_mixed_market_parameters_reject_conflicts_and_accept_compatible_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+
+    rejected_cases = (
+        {"default_market": "TW", "connector": SimpleNamespace(metadata={"market": "TWSE"})},
+        {"default_market": "TPEX", "connector": SimpleNamespace(metadata={"market": "TWSE"})},
+        {"default_market": "TWSE", "connector": SimpleNamespace(metadata={"market": "TPEX"})},
+        {"record_context": [("rc-1", "TW")], "connector": SimpleNamespace(metadata={"market": "TWSE"})},
+        {"record_context": [("rc-1", "TPEX")], "default_market": "TWSE"},
+        {"record_context": [("rc-1", None)], "connector": SimpleNamespace(metadata={"market": "TWSE"})},
+    )
+    for kw in rejected_cases:
+        batch = snap.append_normalized_records(
+            [_minute_record("6488.TPEX")],
+            ingest_run_id="mix-bad",
+            dataset=MINUTE_SNAPSHOT_DATASET,
+            **kw,
+        )
+        assert batch["accepted_record_count"] == 0, (mode, kw)
+        assert batch["updated_snapshot_count"] == 0, (mode, kw)
+
+    def _assert_rejected() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+        for q in ("6488", "6488.TPEX", "6488.TWO", "6488.TWSE"):
+            assert _get(client, q).status_code == 404, (mode, q)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_rejected()
+    snap.reload()
+    _assert_rejected()
+
+    # Compatible mixed parameters succeed.
+    compat_1 = snap.append_normalized_records(
+        [_minute_record("6488.TPEX", minute_utc="01:01:00Z", close=500.0)],
+        ingest_run_id="mix-ok-1",
+        default_market="TW",
+        connector=SimpleNamespace(metadata={"market": "TPEX"}),
+        dataset=MINUTE_SNAPSHOT_DATASET,
+    )
+    assert compat_1["accepted_record_count"] == 1
+    assert compat_1["updated_snapshot_count"] == 1
+
+    compat_2 = snap.append_normalized_records(
+        [_minute_record("6488.TPEX", minute_utc="01:02:00Z", close=501.0)],
+        ingest_run_id="mix-ok-2",
+        record_context=[("rc-1", "TW")],
+        default_market="TW",
+        connector=SimpleNamespace(metadata={"market": "TPEX"}),
+        dataset=MINUTE_SNAPSHOT_DATASET,
+    )
+    assert compat_2["accepted_record_count"] == 1
+    assert compat_2["updated_snapshot_count"] == 1
+
+    def _assert_accepted() -> None:
+        assert snap.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["6488.TPEX"]
+        for alias in ("6488", "6488.TPEX", "6488.TWO"):
+            resp = _get(client, alias)
+            assert resp.status_code == 200, (mode, alias, resp.text)
+            assert resp.json()["closes"] == [500.0, 501.0]
+        assert _get(client, "6488.TWSE").status_code == 404
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_accepted()
+    snap.reload()
+    _assert_accepted()

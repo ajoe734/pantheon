@@ -757,16 +757,28 @@ class LatestMarketSnapshot:
         derived_market = next(iter(point_markets)) if point_markets else None
 
         target_market: str | None = None
-        if (
-            self.dataset == MINUTE_SNAPSHOT_DATASET
-            and self.market is not None
-            and _is_proven_tw_minute_symbol(self.symbol)
-        ):
-            explicit_exchange = _minute_explicit_exchange(self.market)
-            if explicit_exchange is not None and explicit_exchange != _minute_symbol_parts(self.symbol)[1]:
+        if self.dataset == MINUTE_SNAPSHOT_DATASET:
+            expected_venue = (
+                _minute_explicit_exchange(self.symbol.rsplit(".", 1)[1])
+                if "." in self.symbol
+                else None
+            )
+            explicit_self = _minute_explicit_exchange(self.market) if self.market is not None else None
+            if expected_venue is not None and explicit_self is not None and explicit_self != expected_venue:
                 raise MarketSnapshotStateError(
                     f"explicit snapshot market {self.market!r} contradicts symbol venue {self.symbol!r}"
                 )
+            for pm in point_markets:
+                explicit_pm = _minute_explicit_exchange(pm)
+                if explicit_pm is not None:
+                    if expected_venue is not None and explicit_pm != expected_venue:
+                        raise MarketSnapshotStateError(
+                            f"explicit point market {pm!r} contradicts symbol venue {self.symbol!r}"
+                        )
+                    if explicit_self is not None and explicit_pm != explicit_self:
+                        raise MarketSnapshotStateError(
+                            f"explicit snapshot market {self.market!r} contradicts point market {pm!r}"
+                        )
         if self.market is not None:
             try:
                 target_market = canonical_market_context(self.market, symbols=[self.symbol])
@@ -2269,6 +2281,7 @@ class LatestMarketSnapshotStore:
         *,
         ingest_run_id: str,
         default_market: str | None = None,
+        extra_markets: Sequence[str | None] = (),
         dataset: str = DAILY_SNAPSHOT_DATASET,
     ) -> tuple[str, MarketSnapshotPoint, dict[str, Any] | None] | None:
         metadata = getattr(record, "metadata", None)
@@ -2328,13 +2341,16 @@ class LatestMarketSnapshotStore:
                         return None
 
             # Market context extraction with contradiction rejection
-            candidate_markets = []
-            if row.get("market"):
-                candidate_markets.append(str(row["market"]).strip())
-            if metadata.get("market"):
-                candidate_markets.append(str(metadata["market"]).strip())
-            if default_market:
-                candidate_markets.append(str(default_market).strip())
+            candidate_markets = [
+                str(m).strip()
+                for m in (
+                    row.get("market"),
+                    metadata.get("market"),
+                    default_market,
+                    *extra_markets,
+                )
+                if m not in (None, "")
+            ]
 
             if dataset == MINUTE_SNAPSHOT_DATASET:
                 for m in candidate_markets:
@@ -2515,10 +2531,11 @@ class LatestMarketSnapshotStore:
             observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             field_name="observed_at",
         )
-        if default_market is None and connector is not None:
+        connector_market: str | None = None
+        if connector is not None:
             conn_meta = getattr(connector, "metadata", None)
-            if isinstance(conn_meta, Mapping) and conn_meta.get("market"):
-                default_market = str(conn_meta["market"]).strip()
+            if isinstance(conn_meta, Mapping) and conn_meta.get("market") not in (None, ""):
+                connector_market = str(conn_meta["market"])
 
         grouped: dict[str, list[tuple[MarketSnapshotPoint, dict[str, Any] | None]]] = {}
         accepted_record_count = 0
@@ -2529,15 +2546,23 @@ class LatestMarketSnapshotStore:
         for index, record in enumerate(records):
             if bool(getattr(record, "is_rejected", False)):
                 continue
-            rec_run_id, rec_market = (
-                (_market_snapshot_text(record_context[index][0], field_name="ingest_run_id"), record_context[index][1])
-                if record_context is not None
-                else (run_id, default_market)
-            )
+            if record_context is not None:
+                rec_run_id = _market_snapshot_text(record_context[index][0], field_name="ingest_run_id")
+                rec_market = record_context[index][1]
+                rec_extra: tuple[str | None, ...] = (default_market, connector_market)
+            elif default_market not in (None, ""):
+                rec_run_id = run_id
+                rec_market = default_market
+                rec_extra = (connector_market,)
+            else:
+                rec_run_id = run_id
+                rec_market = connector_market
+                rec_extra = ()
             candidate = self._point_from_record(
                 record,
                 ingest_run_id=rec_run_id,
                 default_market=rec_market,
+                extra_markets=rec_extra,
                 dataset=dataset,
             )
             if candidate is None:

@@ -24,7 +24,7 @@ from .intraday_reconcile import (
     _venue_market,
     read_reconciled_rows,
 )
-from .intraday_store import DATASET, IntradayStore
+from .intraday_store import DATASET, IntradayStore, _safe_symbol
 from .requirement_state import MINUTE_SNAPSHOT_DATASET, LatestMarketSnapshotStore
 
 SCHEMA_VERSION = "tw_price_1m_snapshot_projection.v1"
@@ -112,9 +112,10 @@ def project_reconciled_minute_snapshots(
             withheld.append({"symbol": bare, "session_date": res.session_date, "reason": "unknown_official_market"})
             _withdraw(store, res, withdrawn)
             continue
-        rows = read_reconciled_rows(intraday_store, bare, res.session_date)
-        if not rows or any(_bare(r["symbol"]) != bare for r in rows):  # tampered, withheld, waived or mismatched: never project
-            withheld.append({"symbol": bare, "session_date": res.session_date})
+        source_symbol = _safe_symbol(res.symbol)
+        rows = read_reconciled_rows(intraday_store, source_symbol, res.session_date)
+        if not rows or any(str(r.get("symbol") or "").strip().upper() != source_symbol for r in rows):  # tampered, withheld, waived or mismatched: never project
+            withheld.append({"symbol": source_symbol, "session_date": res.session_date})
             _withdraw(store, res, withdrawn)
             continue
         if store.withdraw_sessions(
@@ -130,9 +131,15 @@ def project_reconciled_minute_snapshots(
                     "outcome": "superseded_market",
                 }
             )
-        minute_ref = (res.source_refs or {}).get("minute") or {}
-        sha = minute_ref.get("shard_sha256") or minute_ref.get("readmitted_rows_sha256") or "unknown"
-        content_ref = f"intraday-store://{DATASET}/{res.session_date}/{bare}?sha256={sha}"
+        source_refs = res.source_refs or {}
+        minute_ref = source_refs.get("minute") or {}
+        sha = (
+            minute_ref.get("shard_sha256")
+            or minute_ref.get("readmitted_rows_sha256")
+            or source_refs.get("readmitted_rows_sha256")
+            or "unknown"
+        )
+        content_ref = f"intraday-store://{DATASET}/{res.session_date}/{source_symbol}?sha256={sha}"
         observed_at = max(str(r["bar_availability_ts"]) for r in rows)
         batch = store.append_normalized_records(
             [_record(r, symbol=projected_symbol, content_ref=content_ref) for r in rows],
