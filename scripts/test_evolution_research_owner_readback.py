@@ -180,6 +180,7 @@ def served():
 
 def _env(url: str, world: World, tmp_path: Path, *, evolution=True, postmortems=True, research=True) -> dict:
     env = {"PATH": os.environ["PATH"], "NO_PROXY": "127.0.0.1", "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer",
+           "ACCEPTANCE_BACKEND_SHA": world.backend_sha, "ACCEPTANCE_FRONTEND_SHA": SHA_FE,
            "ACCEPTANCE_VIEWER_CLIENT_SECRET": SECRET}
     if evolution:
         env.update(EVOLUTION_RECOUNT_OWNER_URL=f"{url}/evo", EVOLUTION_RECOUNT_OWNER_TOKEN=OWNER_TOKEN)
@@ -198,7 +199,10 @@ def _state_entries(dirs=None):
 
 def _run(url: str, env: dict):
     probe = [p for p in _state_entries()[1] if p["id"] == PROBE_ID]
-    outcome = stage.run_state(state_probes=probe, fe_url=url, bff_url=url, base_env=env)
+    # The loopback pair serves the fixture's own probe. A real cross-revision git
+    # extraction is exercised separately in test_served_revision_supplies_the_probe_and_its_verifiers.
+    outcome = stage.run_state(state_probes=[], fe_url=url, bff_url=url, base_env=env,
+                              resolve_probes=lambda sha: (probe, {}, {"probeRevision": sha}))
     row = next(r for r in outcome["results"] if r["id"] == PROBE_ID)
     assert len(row["detail"]) < stage.DETAIL_LIMIT
     return outcome, row, json.loads(row["detail"])
@@ -206,6 +210,21 @@ def _run(url: str, env: dict):
 
 def _statuses(report):
     return {name: report["items"][name]["status"] for name in ITEMS}
+
+
+@pytest.mark.parametrize("key,value,reason", [
+    ("ACCEPTANCE_BACKEND_SHA", "", "input_pair_missing"),
+    ("ACCEPTANCE_BACKEND_SHA", "c" * 40, "input_pair_mismatch"),
+    ("ACCEPTANCE_FRONTEND_SHA", "a" * 40, "input_pair_mismatch"),
+])
+def test_unbound_inputs_never_reach_owner_reads(served, tmp_path, key, value, reason):
+    world, url = served
+    env = _env(url, world, tmp_path)
+    outcome, row, report = _run(url, {**env, key: value})
+    assert (outcome["status"], row["exit_code"], row["reason"]) == ("failed", 1, reason)
+    assert _statuses(report) == dict.fromkeys(ITEMS, "missing")
+    assert set(report["needs"]) == {"evolution_owner", "postmortem_owner", "research_export"}
+    assert not any(path.startswith(("/evo/", "/pm/", "/bff/research-tasks/")) for _, path in world.calls)
 
 
 def test_formal_state_entry_is_the_only_caller_and_release_mode_never_runs_it():
