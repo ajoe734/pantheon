@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -399,6 +400,24 @@ INTERNAL_ID_PATTERNS = (
     re.compile(r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b"),
     re.compile(r"(?i)\b[0-9a-f]{12,}\b"),
 )
+# ASCII-bounded counterparts for scrubbing so CJK characters adjacent to an internal id are preserved.
+_SCRUB_ID_PATTERNS = (
+    re.compile(r"(?i)(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8,}[a-z0-9-]*(?![A-Za-z0-9_])"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])(?:persona|strategy|artifact|meeting|casefile|backtest|demand|packet|decision|run|pcb)[-_:][A-Za-z0-9_:-]{3,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])\d{4}-?W\d{2}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])MT-\d(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+(?![A-Za-z0-9_])"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])[0-9a-f]{12,}(?![A-Za-z0-9_])"),
+)
+_EXCHANGE_PREFIX_RE = re.compile(r"^(?:TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*", re.I)
+_PAREN_UNDERLYING_RE = re.compile(r"\(\s*([0-9]{4,6}[A-Z]?|[A-Z]{1,5})(?:\.[A-Z]{2,5})?\s*\)")
+_QUESTION_SUFFIX_CODE_RE = re.compile(r"(?<![\d.])([0-9]{4,6}[A-Z]?)\.(?:TWSE|TPEX|TWO|TW)\b", re.I)
+_QUESTION_PREFIX_CODE_RE = re.compile(
+    r"(?:TWSE|TPEX|TPE|TW|OTC|代號|代碼|股號|證券代號|stock code|ticker)\s*:?\s*([0-9]{4,6}[A-Z]?)(?![0-9A-Za-z])",
+    re.I,
+)
+_QUESTION_PAREN_CODE_RE = re.compile(r"\(\s*([0-9]{4,6}[A-Z]?)(?:\.[A-Z]{2,5})?\s*\)", re.I)
+_QUESTION_BARE_CODE_RE = re.compile(r"(?<![A-Za-z0-9.])([0-9]{4,6}[A-Z]?)(?![A-Za-z0-9.])")
 
 
 def contains_internal_id(text: Any) -> bool:
@@ -407,8 +426,11 @@ def contains_internal_id(text: Any) -> bool:
 
 def _scrub_internal_ids(text: Any) -> str:
     out = str(text or "")
-    for pattern in INTERNAL_ID_PATTERNS:
+    for pattern in _SCRUB_ID_PATTERNS:
         out = pattern.sub(" ", out)
+    if contains_internal_id(out):
+        for pattern in INTERNAL_ID_PATTERNS:
+            out = pattern.sub(" ", out)
     return " ".join(out.replace("()", " ").split())
 
 
@@ -425,10 +447,89 @@ def _security_names_by_code() -> Mapping[str, str]:
     return out
 
 
+def _security_codes_by_name() -> dict[str, str]:
+    return {name: code for code, name in _security_names_by_code().items()}
+
+
+@lru_cache(maxsize=4)
+def _security_name_collisions_for(path_str: str) -> tuple[str, ...]:
+    try:
+        raw = json.loads(Path(path_str).read_text(encoding="utf-8")).get("name_collisions") or ()
+    except (OSError, ValueError, AttributeError):
+        return ()
+    return tuple(str(p).strip() for p in raw if str(p).strip())
+
+
 def normalize_underlying(value: Any) -> str:
-    """``2330.TWSE`` -> ``2330``; anything that is not a plausible bare security code -> ""."""
-    code = str(value or "").strip().split(".")[0].upper()
-    return code if _CODE_RE.match(code) else ""
+    """Normalize tickers, exchange prefixes, full-width text, and L2 Chinese names to a bare security code."""
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not raw:
+        return ""
+    stripped = _EXCHANGE_PREFIX_RE.sub("", raw).strip()
+    code = stripped.split(".")[0].strip().upper()
+    if _CODE_RE.match(code):
+        return code
+    zh_name = stripped.replace("臺", "台")
+    codes_by_name = _security_codes_by_name()
+    if zh_name in codes_by_name:
+        return codes_by_name[zh_name]
+    match = _PAREN_UNDERLYING_RE.search(stripped.upper())
+    return match.group(1) if match else ""
+
+
+def _mask_span(text: str, start: int, end: int) -> str:
+    return text[:start] + (" " * (end - start)) + text[end:]
+
+
+def _is_probable_year(code: str) -> bool:
+    return len(code) == 4 and code.isdigit() and 1900 <= int(code) <= 2099
+
+
+def _extract_question_underlyings(typed: str) -> list[str]:
+    """Extract security codes mentioned by name or code in a typed question (collision- and year-safe)."""
+    text = unicodedata.normalize("NFKC", str(typed or ""))
+    if not text:
+        return []
+    collisions = _security_name_collisions_for(str(_SECURITY_VOCABULARY))
+    masked = text
+    masked_zh = text.replace("臺", "台")
+    for phrase in collisions:
+        norm_phrase = unicodedata.normalize("NFKC", phrase)
+        if norm_phrase in masked:
+            masked = masked.replace(norm_phrase, " " * len(norm_phrase))
+        zh_phrase = norm_phrase.replace("臺", "台")
+        if zh_phrase in masked_zh:
+            masked_zh = masked_zh.replace(zh_phrase, " " * len(zh_phrase))
+    hits: list[tuple[int, str]] = []
+    known_codes = set(_security_names_by_code())
+    codes_by_name = _security_codes_by_name()
+    for name in sorted(codes_by_name, key=len, reverse=True):
+        code = codes_by_name[name]
+        start = 0
+        while True:
+            idx = masked_zh.find(name, start)
+            if idx < 0:
+                break
+            hits.append((idx, code))
+            masked_zh = _mask_span(masked_zh, idx, idx + len(name))
+            start = idx + len(name)
+    for m in _QUESTION_SUFFIX_CODE_RE.finditer(masked):
+        hits.append((m.start(1), m.group(1).upper()))
+    for m in _QUESTION_PREFIX_CODE_RE.finditer(masked):
+        hits.append((m.start(1), m.group(1).upper()))
+    for m in _QUESTION_PAREN_CODE_RE.finditer(masked):
+        code = m.group(1).upper()
+        if code in known_codes or not _is_probable_year(code):
+            hits.append((m.start(1), code))
+    for m in _QUESTION_BARE_CODE_RE.finditer(masked):
+        code = m.group(1).upper()
+        if code.startswith("00") or (code in known_codes and not _is_probable_year(code)):
+            hits.append((m.start(1), code))
+    out: list[str] = []
+    for _pos, code in sorted(hits, key=lambda pair: pair[0]):
+        if code not in out:
+            out.append(code)
+    return out
 
 
 def _mechanism_terms(kind: str) -> list:
@@ -441,13 +542,22 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
                             persona_instruments: Optional[Callable[[], Sequence[str]]] = None) -> dict:
     """The one place the Search evidence question is built (all composing call sites).
 
-    Underlyings: the subject, then registry entries already read by the facts group, then - only when both are
-    empty - the persona record (``persona_instruments`` is called at most once).  Returns ``{"query": "", ...,
-    "missing": [...]}`` when neither an underlying nor a mechanism is known: the caller then sends nothing.
+    Underlyings: the subject, then any names/codes mentioned in the typed question, then registry entries already
+    read by the facts group, then - only when all of those are empty - the persona record (``persona_instruments``
+    is called at most once).  Returns ``{"query": "", ..., "missing": [...]}`` when neither an underlying nor a
+    mechanism is known: the caller then sends nothing.
     """
+    raw_typed = (
+        _scrub_internal_ids(" ".join(unicodedata.normalize("NFKC", str(subject.question or "")).split()))[:200]
+        if subject.question
+        else ""
+    )
+    question_codes = _extract_question_underlyings(raw_typed) if raw_typed else []
+    typed = raw_typed if (len(raw_typed.replace(" ", "")) >= 4 or question_codes) else ""
     codes: list = []
     source = ""
-    for label, values in (("subject", subject.underlyings), ("registry", registry_underlyings)):
+    for label, values in (("subject", subject.underlyings), ("subject", question_codes),
+                          ("registry", registry_underlyings)):
         for v in values:
             c = normalize_underlying(v)
             if c and c not in codes:
@@ -463,9 +573,6 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
     kinds = list(dict.fromkeys(str(k).strip() for k in registry_mechanisms if str(k).strip()))[:2]
     mechanism_words = list(dict.fromkeys(w for k in kinds for w in _mechanism_terms(k)))
     phrases = [" ".join(str(k).lower().replace("-", "_").split("_")) for k in kinds]
-    typed = _scrub_internal_ids(" ".join(str(subject.question or "").split()))[:200] if subject.question else ""
-    if len(typed.replace(" ", "")) < 4:
-        typed = ""
     out: dict = {"version": QUESTION_VERSION, "query": "", "keyword_terms": [], "underlyings": codes,
                  "mechanism_terms": mechanism_words, "underlying_source": source}
     if not codes and not mechanism_words:
@@ -1326,6 +1433,153 @@ def _persona_instruments_reader(owners: Owners, subject: Subject) -> Callable[[]
     return read
 
 
+_EVIDENCE_TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
+_TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid"})
+
+
+def _is_test_excerpt(item: Mapping[str, Any]) -> bool:
+    blob = " ".join(
+        str(item.get(k) or "") for k in ("item_id", "id", "source_id", "text", "summary", "excerpt")
+    ).lower()
+    return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
+
+
+def _normalize_page_ref(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith(("http://", "https://")):
+        try:
+            parts = urllib.parse.urlsplit(raw)
+            scheme = parts.scheme.lower()
+            host = (parts.hostname or "").lower()
+            if host:
+                port = parts.port
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+                    netloc = f"{host}:{port}"
+                else:
+                    netloc = host
+                if parts.username is not None:
+                    auth = urllib.parse.quote(parts.username, safe="")
+                    if parts.password is not None:
+                        auth += ":" + urllib.parse.quote(parts.password, safe="")
+                    netloc = f"{auth}@{netloc}"
+                path = parts.path
+                if path and path != "/":
+                    path = path.rstrip("/") or "/"
+                query_pairs = [
+                    (k, v)
+                    for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+                    if k.lower() not in _TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
+                ]
+                query_pairs.sort()
+                query = urllib.parse.urlencode(query_pairs)
+                # Preserve URL fragments so distinct forum/board post fragments stay separate pages.
+                return urllib.parse.urlunsplit((scheme, netloc, path, query, parts.fragment))
+        except ValueError:
+            return raw
+    return raw
+
+
+def _evidence_page_key(item: Mapping[str, Any]) -> str:
+    citations = item.get("citations")
+    first_citation = citations[0] if isinstance(citations, list) and citations else None
+    for value in (item.get("page_ref"), first_citation, item.get("source_id")):
+        norm = _normalize_page_ref(value)
+        if norm:
+            return "ref:" + norm
+    return "item:" + str(item.get("item_id") or "")
+
+
+def _evidence_text_key(item: Mapping[str, Any]) -> str:
+    return " ".join(str(item.get("excerpt") or "").lower().split())
+
+
+def _matched_evidence_term(excerpt: str, terms: Sequence[str]) -> Optional[str]:
+    body = str(excerpt or "").lower()
+    return next((t for t in terms if t and t.lower() in body), None)
+
+
+def _first_non_empty_text(*values: Any) -> Any:
+    first_present: Any = None
+    for val in values:
+        if val is None:
+            continue
+        if first_present is None:
+            first_present = val
+        if not isinstance(val, str) or val.strip():
+            return val
+    return "" if first_present is None else first_present
+
+
+def _select_evidence_excerpt(raw: Any, limit: int, terms: Sequence[str]) -> str:
+    s = raw if isinstance(raw, str) else json.dumps(raw, sort_keys=True, default=str, ensure_ascii=False)
+    s = " ".join(s.split())
+    if len(s) <= limit:
+        return s
+    prefix = _clip(s, limit)
+    if not terms or _matched_evidence_term(prefix, terms) is not None:
+        return prefix
+    lowered = s.lower()
+    found: Optional[tuple[int, int]] = None
+    for term in terms:
+        t_low = term.lower()
+        if not t_low:
+            continue
+        pos = lowered.find(t_low)
+        if pos >= 0 and (found is None or pos < found[0]):
+            found = (pos, len(term))
+    if found is None:
+        return prefix
+    hit_pos, hit_len = found
+    if limit < hit_len + 2:
+        return prefix
+    inner = limit - 2
+    start = max(0, hit_pos - max(0, (inner - hit_len) // 3))
+    if start + inner >= len(s):
+        end = len(s)
+        start = max(0, end - (limit - 1))
+    else:
+        end = start + inner
+    window = ("…" if start > 0 else "") + s[start:end] + ("…" if end < len(s) else "")
+    if len(window) <= limit and _matched_evidence_term(window, terms) is not None:
+        return window
+    return prefix
+
+
+def _select_evidence_items(candidates: Sequence[dict], terms: Sequence[str]) -> list[dict]:
+    def rank(pair: tuple[int, dict]) -> tuple[int, int, float, int]:
+        idx, item = pair
+        score = item.get("retrieval_score")
+        valid_score = (
+            float(score)
+            if isinstance(score, (int, float)) and not isinstance(score, bool) and score == score
+            else float("-inf")
+        )
+        return (
+            1 if _is_test_excerpt(item) else 0,
+            0 if _matched_evidence_term(str(item.get("excerpt") or ""), terms) is not None else 1,
+            -valid_score,
+            idx,
+        )
+
+    selected: list[dict] = []
+    seen_pages: set[str] = set()
+    seen_texts: set[str] = set()
+    for _idx, item in sorted(enumerate(candidates), key=rank):
+        page_key = _evidence_page_key(item)
+        text_key = _evidence_text_key(item)
+        if page_key in seen_pages or (text_key and text_key in seen_texts):
+            continue
+        seen_pages.add(page_key)
+        if text_key:
+            seen_texts.add(text_key)
+        selected.append(item)
+    return selected
+
+
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
               facts: Optional[_Group] = None) -> None:
     question = build_evidence_question(
@@ -1373,16 +1627,43 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
         g.missing("search_gateway", exc.reason)
         return
     mode = str(resp.get("retrieval_mode") or "unreported")
+    terms = [str(t) for t in [*question["keyword_terms"], *question["mechanism_terms"]] if t]
+    candidates: list[dict] = []
     for res in resp.get("results") or []:
-        for m in res.get("matched_items") or []:
-            sid = m.get("object_id") or m.get("evidence_id") or m.get("id") or res.get("result_id")
-            g.items.append(_item("evidence", "search_excerpt", "search", sid,
-                                 m.get("excerpt") or m.get("text") or m.get("summary") or res.get("answer_context"),
-                                 score=res.get("relevance_score"), mode=mode, budgets=budgets,
-                                 citations=list(res.get("citations") or []),
-                                 evidence_bundle_id=res.get("evidence_bundle_id"),
-                                 subject_fields={"search_query": query},
-                                 page_ref=_page_ref(m, res)))
+        matched_list = list(res.get("matched_items") or [])
+        if (
+            not matched_list
+            and isinstance(res.get("answer_context"), str)
+            and res["answer_context"].strip()
+            and res.get("result_id")
+        ):
+            matched_list = [{}]
+        for m in matched_list:
+            sid = (
+                m.get("object_id")
+                or m.get("knowledge_object_id")
+                or m.get("evidence_id")
+                or m.get("evidence_item_id")
+                or m.get("id")
+                or res.get("result_id")
+            )
+            raw_excerpt = _first_non_empty_text(
+                m.get("excerpt"), m.get("text"), m.get("summary"), res.get("answer_context")
+            )
+            excerpt = _select_evidence_excerpt(raw_excerpt, budgets.max_excerpt_chars, terms)
+            raw_citations = res.get("citations")
+            citations = (
+                list(raw_citations)
+                if isinstance(raw_citations, (list, tuple)) and raw_citations
+                else ([m["citation_label"]] if m.get("citation_label") else [])
+            )
+            candidates.append(_item("evidence", "search_excerpt", "search", sid, excerpt,
+                                    score=res.get("relevance_score"), mode=mode, budgets=budgets,
+                                    citations=citations,
+                                    evidence_bundle_id=res.get("evidence_bundle_id"),
+                                    subject_fields={"search_query": query},
+                                    page_ref=_page_ref(m, res)))
+    g.items.extend(_select_evidence_items(candidates, terms))
     if resp.get("results_incomplete") is True:
         raw_reason = str(resp.get("incomplete_reason") or "").strip()
         reason_code = (
