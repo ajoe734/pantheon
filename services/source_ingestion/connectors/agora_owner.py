@@ -48,6 +48,7 @@ from .base import (
 from .bounded_reader import read_bounded_response
 
 AGORA_PLATFORM_SOURCE_CONNECTOR_ID = "agora-platform-source"
+AGORA_PLATFORM_HOLDER_ID = "persona-source-ingest-agora-platform"
 AGORA_OWNER_ADAPTER_TOKEN = "AgoraOwnerAdapter.records_from_payload"
 AGORA_PLATFORM_SOURCE_DATASET = "agora_platform_records"
 AGORA_PLATFORM_SOURCE_SCHEMA_HASH = "agora_platform_record.v1"
@@ -1072,17 +1073,51 @@ def _agora_owner_handler(
 
 def load_agora_platform_source_desired_state(
     desired_state_path: Optional[Path | str] = None,
+    *,
+    payload: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Load the governed Agora platform source desired-state declaration from default_desired_state.json."""
+    """Admit one deployment-owned, research-only binding from the controller's file snapshot."""
+    from ..persona_source_reconciler import _requirements
+
     register_agora_provider_adapter()
-    target_path = (
-        Path(desired_state_path)
-        if desired_state_path is not None
-        else Path(__file__).resolve().parent.parent / "default_desired_state.json"
-    )
-    payload = json.loads(target_path.read_text(encoding="utf-8"))
-    platform_sources = payload.get("platform_sources") or []
-    return [dict(item) for item in platform_sources if isinstance(item, Mapping)]
+    if payload is None:
+        path = (Path(desired_state_path) if desired_state_path is not None
+                else Path(__file__).resolve().parent.parent / "default_desired_state.json")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("platform_sources", []), list):
+        raise SourceEvidenceError("platform_sources must be a list")
+
+    fields = {"persona_id", "name", "created_at", "mandate", "provenance", "lifecycle_state",
+              "status", "enabled", "required_data_sources"}
+    gates = ("require_connector_approved", "require_schedule_active", "require_source_health_ok", "no_live_capital")
+    bindings: dict[str, dict[str, Any]] = {}
+    for item in payload.get("platform_sources", []):
+        if (not isinstance(item, Mapping) or set(item) - fields
+                or item.get("persona_id") != AGORA_PLATFORM_HOLDER_ID or item.get("provenance") != "agora"):
+            raise SourceEvidenceError("invalid Agora platform source authority")
+        lifecycle = item.get("lifecycle_state")
+        status = item.get("status", "active")
+        enabled = item.get("enabled", True)
+        if (not isinstance(enabled, bool) or lifecycle not in ("research_only", "disabled", "retired", "archived")
+                or status not in ("active", "enabled", "disabled", "retired", "archived")):
+            raise SourceEvidenceError("invalid Agora platform source lifecycle")
+        if not enabled or lifecycle != "research_only" or status not in ("active", "enabled"):
+            continue
+        requirements = _requirements(item)
+        if not requirements:
+            raise SourceEvidenceError("missing Agora platform source requirement")
+        for req in requirements:
+            if (req.connector_candidates != (AGORA_PLATFORM_SOURCE_CONNECTOR_ID,)
+                    or req.dataset != AGORA_PLATFORM_SOURCE_DATASET or req.market != "GLOBAL"
+                    or req.source_class != "live_pull" or req.cadence != "hourly"
+                    or sorted(req.policy_gates) != sorted(gates)):
+                raise SourceEvidenceError("invalid Agora platform source binding or policy gates")
+            # Use the reconciler's normalized identity, independent of display text and gate order.
+            requirement = req.to_dict()
+            del requirement["persona_id"], requirement["idempotency_key"]
+            requirement["policy_gates"] = list(gates)
+            bindings.setdefault(req.idempotency_key, {**item, "required_data_sources": [requirement]})
+    return list(bindings.values())
 
 
 def register_agora_provider_adapter() -> None:

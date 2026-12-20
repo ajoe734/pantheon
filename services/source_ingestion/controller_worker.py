@@ -39,6 +39,13 @@ from .connectors.collector_bundle import (
     COLLECTOR_REQUEST_READ_BUDGET_SECONDS,
     LATEST_CLOSE_PERSISTED_ROWS_PER_PULL,
 )
+from .connectors.agora_owner import (
+    AGORA_PLATFORM_HOLDER_ID,
+    AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
+    AGORA_PLATFORM_SOURCE_DATASET,
+    load_agora_platform_source_desired_state,
+)
+from .connectors.base import SourceEvidenceError
 
 
 DEFAULT_DESIRED_STATE_PATH = Path(__file__).with_name("default_desired_state.json")
@@ -302,6 +309,16 @@ def _personas_from_payload(payload: Any) -> tuple[dict[str, Any], ...]:
             )
         persona = _normalize_persona(item)
         persona_id = str(persona["persona_id"])
+        # Only the deployment's platform_sources may bind the internal owner adapter.
+        if persona_id.strip() == AGORA_PLATFORM_HOLDER_ID:
+            raise ControllerTickError("desired_state_validate", "reserved Agora platform holder")
+        for req in persona["required_data_sources"]:
+            candidates = req.get("connector_candidates", [])
+            if not isinstance(candidates, list):
+                raise ControllerTickError("desired_state_validate", "connector_candidates must be a list")
+            if (str(req.get("dataset")).strip().lower() == AGORA_PLATFORM_SOURCE_DATASET
+                    or any(str(c).strip() == AGORA_PLATFORM_SOURCE_CONNECTOR_ID for c in candidates)):
+                raise ControllerTickError("desired_state_validate", "Agora platform binding is deployment-only")
         if persona_id in seen_persona_ids:
             raise ControllerTickError("desired_state_validate", f"duplicate persona_id in desired state: {persona_id}")
         seen_persona_ids.add(persona_id)
@@ -348,6 +365,14 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
     except (OSError, json.JSONDecodeError) as exc:
         raise ControllerTickError("desired_state_read", f"desired-state file is unreadable: {path}") from exc
     static_authority = str(static_payload.get("authority") or f"file://{path}") if isinstance(static_payload, Mapping) else f"file://{path}"
+    platform_sources = ()
+    if isinstance(static_payload, Mapping) and "platform_sources" in static_payload:
+        try:
+            platform_sources = tuple(load_agora_platform_source_desired_state(payload=static_payload))
+        except SourceEvidenceError as exc:
+            raise ControllerTickError("desired_state_validate", "invalid platform_sources declaration") from exc
+        if not any(key in static_payload for key in ("personas", "data", "items")):
+            static_payload = []
     default_personas = _personas_from_payload(static_payload)
 
     url = str(os.getenv("SOURCE_INGEST_DESIRED_STATE_URL") or "").strip()
@@ -359,6 +384,8 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
                 timeout_seconds=timeout_seconds,
                 allow_list=True,
             )
+            if isinstance(owner_payload, Mapping) and "platform_sources" in owner_payload:
+                raise ControllerTickError("desired_state_validate", "platform_sources is deployment-only")
             owner_personas = _personas_from_payload(owner_payload)
         except ControllerTickError as exc:
             raise ControllerTickError("persona_owner_read", f"persona owner read failed: {exc}") from exc
@@ -367,6 +394,11 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
 
         active_personas = [p for p in owner_personas if _is_active_persona(p)]
         combined: list[dict[str, Any]] = [dict(p) for p in default_personas]
+        if not combined and any(
+            str(req.get("source_class")).strip().lower() == "live_pull"
+            for p in active_personas for req in p["required_data_sources"]
+        ):
+            combined.append({"persona_id": DEPLOYMENT_REQUIREMENT_HOLDER_ID, "required_data_sources": []})
         holder_idx = next(
             (i for i, p in enumerate(combined) if str(p.get("persona_id")) == DEPLOYMENT_REQUIREMENT_HOLDER_ID),
             0 if combined else None,
@@ -392,11 +424,13 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
         authority = static_authority
         transport = "deployment_file"
 
-    normalized = [persona for persona in personas]
+    # Append only after the owner merge. The platform holder must never be
+    # selected as a fallback for a public requirement, even in a platform-only file.
+    personas += platform_sources
     return personas, {
         "authority": authority,
         "transport": transport,
-        "sha256": _digest(normalized),
+        "sha256": _digest(list(personas)),
         "persona_count": len(personas),
         "requirement_count": sum(len(persona.get("required_data_sources") or []) for persona in personas),
         "read_at": utc_now(),
