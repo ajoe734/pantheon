@@ -255,3 +255,32 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                             capture_output=True, env={"BFF_DATA_DIR": str(tmp_path / "unused")})
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["runs"]["total"] == 3
+
+
+def _served_cli(raw, cwd, *, image="a" * 40, **overrides):
+    capture = dict(backend_sha="a" * 40, frontend_sha="b" * 40, tenant_id="tenant-a", reads=raw)
+    capture.update(overrides)
+    return subprocess.run(
+        [sys.executable, "-I", "-B", builder.__file__, "--authorized", "--tenant-id", "tenant-a",
+         "--served-pair", "a" * 40, "b" * 40],
+        input=json.dumps(capture), text=True, cwd=cwd, timeout=35, capture_output=True, env={"GIT_SHA": image},
+    )
+
+
+def test_served_builder_exports_only_verified_tenant_rows(raw, tmp_path):
+    result = _served_cli(raw, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == builder.build_export(raw, "tenant-a")
+    assert not list(tmp_path.iterdir())
+    for value in ("private", "outside", "external", "backend_sha", "frontend_sha"):
+        assert value not in result.stdout
+
+
+@pytest.mark.parametrize("overrides", [
+    {"image": ""}, {"image": "c" * 40}, {"backend_sha": "c" * 40}, {"frontend_sha": "c" * 40},
+    {"tenant_id": "private-other"}, {"extra": "private"}, {"reads": {}},
+])
+def test_served_builder_rejects_unbound_capture(raw, tmp_path, overrides):
+    result = _served_cli(raw, tmp_path, **overrides)
+    assert result.returncode == 1 and not result.stdout
+    assert "private" not in result.stderr
