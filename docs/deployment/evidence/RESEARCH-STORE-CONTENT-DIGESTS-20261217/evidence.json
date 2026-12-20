@@ -3,9 +3,9 @@
   "owner": "Codex",
   "assigned_reviewer": "Claude",
   "register_class": "RC3",
-  "baseline_sha": "582a677dd31f7605f5d07a36059440d186381770",
-  "tested_head_sha": "5991bcda49096ff09ebdeb8510bcff4bf0fcaffc",
-  "head_scope": "The service commands below ran on the listed implementation commits. Rebase incorporated only unrelated discovery acceptance tests and evidence. git diff --exit-code verified identical services, scripts and storage registration at the rebased implementation head. The PR handoff binds the subsequent evidence-only commit.",
+  "baseline_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
+  "tested_head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
+  "head_scope": "PR #9034 retains 34a0de75fcbe5d98593f22c2428c8af6595f24a8 as first parent of the tested merge with dev. The handoff binds the subsequent evidence commit. Each validation row identifies its actual test commit. git diff --exit-code 5991bcda49 70e3b75b29 -- services/execution services/trade_journey/test_canonical_paper_lifecycle_integration.py confirmed identical execution and LEAN suite inputs in these paths.",
   "environment": "Local Linux synthetic files and isolated disposable PostgreSQL. No hosted or cloud data access. The service retries used a task-local PYTHONPYCACHEPREFIX. The source ingestion runner used scripts.disposable_container.postgres_container with the local postgres:16-alpine image. Both disposable databases were removed.",
   "changes": [
     "Keep day and keyed row content_digest and the governed gmd- formula unchanged. Add SHA-256 of compressed bytes to file entries. The v2 binding signs the ordered file entries including sizes and SHA-256.",
@@ -110,6 +110,30 @@
       },
       "exit_code": 0,
       "head_sha": "00ea596787a265a83cdcd8dcf20f13412f94102a"
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_history_availability.py::test_hosted_shape_builder_matches_write_day services/source_ingestion/tests/test_store_copy_content_binding.py services/research/tests/test_card_gate_evaluation_ready.py::test_the_claim_lease_outlasts_the_slowest_evaluation_and_a_hung_one_turns_unhealthy",
+      "head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
+      "exit_code": 0,
+      "summary": "8 passed, 5 warnings in 15.35s. These focused checks overlap the service suites."
+    },
+    {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest",
+      "head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
+      "exit_code": 0,
+      "summary": "11 passed"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-final.json\"",
+      "head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
+      "exit_code": 0,
+      "summary": "397 entries, 0 failures"
+    },
+    {
+      "command": "python3 scripts/probe_research_store_content_digests.py SYNTHETIC_STORE_ROOT",
+      "head_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
+      "exit_code": 0,
+      "summary": "Before and after upgrade each exited 0. 1500 valid old became 1500 valid content, zero invalid both times."
     }
   ],
   "initial_batches": {
@@ -120,7 +144,7 @@
   "scope_notes": "Two related files beyond the initial list are necessary. tests/daily_bars_hosted_shape.py generates manifest entries for date-rewritten Parquet. docs/operations/storage-manifest.json registers the existing writer budgets and schema proof.",
   "copy_test": "The real writers create daily bars and three auxiliary datasets. The test includes legacy lineage, copies with shutil.copytree, touches all files and changes timestamps, and compares daily and keyed bindings, window evidence, gmd- ID, authority keys, store version and snapshot time. It forbids keyed row reads, part rehashes and authority rescans. It also checks a changed part and independently constructs v1 bindings.",
   "performance": {
-    "measurement_sha": "a63ed41f19a33991790ebda42a205f6dea4b5ef7",
+    "measurement_sha": "70e3b75b296fb4de29086145ddd38af71ba1d97d",
     "command": "Load candidate_pool_market_feed._iter_aux_keyed_summaries for all three SURVIVORSHIP_AUX_KEYED_DATASETS in sorted order. Count every result and fail on any KeyedDatasetStore._read_partition call.",
     "fixture": "500 consecutive dates from 2025-01-01, one synthetic TWSE row per date and dataset. Use the baseline KeyedDatasetStore.write_records to create 5000 partitions. Only the three auxiliary datasets produce survivorship summaries, 1500 in total.",
     "datasets": [
@@ -135,50 +159,50 @@
       "tw_broker_top",
       "tw_broker_branch_detail"
     ],
-    "method": "Fresh Python process per phase, same local store in place. Before uses daily_bars_store.py from git show at baseline_sha. Upgrade, first and after use measurement_sha. The measured keyed writer and loader are unchanged at tested_head_sha. Wall time by perf_counter, peak RSS by getrusage(RUSAGE_SELF). 21 consecutive loads per steady-state median. Upgrade includes atomic publication and fsync. First is a separate single load immediately after upgrade. Other service tests ran concurrently.",
+    "method": "Fresh Python 3.12 process per phase, same local store in place. Before uses daily_bars_store.py from git show at baseline_sha. Upgrade, first and after use measurement_sha. Wall time by perf_counter, peak RSS by getrusage(RUSAGE_SELF). 21 consecutive loads per steady-state median. Upgrade includes publication and fsync. First is a single load immediately after upgrade. Source ingestion tests ran concurrently.",
     "measurements": [
       {
         "mode": "before",
-        "median_ms": 217.655,
-        "first_ms": 289.305,
-        "peak_rss_KiB": 45464,
+        "median_ms": 447.616,
+        "first_ms": 355.557,
+        "peak_rss_KiB": 45604,
         "samples": 21,
-        "min_ms": 170.615,
-        "max_ms": 289.305,
-        "samples_sha256": "967611bed65559197167ed5e541b36e038c06c4bf21cedd171113ceddf85b30b"
+        "min_ms": 349.4,
+        "max_ms": 699.056,
+        "samples_sha256": "9dbe1e31ad2b245adb0fa48898bcae9abde4391442101057a62d8534470b9a83"
       },
       {
         "mode": "upgrade",
-        "median_ms": 14681.754,
-        "first_ms": 14681.754,
-        "peak_rss_KiB": 45568,
+        "median_ms": 28578.13,
+        "first_ms": 28578.13,
+        "peak_rss_KiB": 45316,
         "samples": 1,
-        "min_ms": 14681.754,
-        "max_ms": 14681.754,
-        "samples_sha256": "d6ecb21134724cb5688933b39014613843780480514f6eae0b14b8656616c599"
+        "min_ms": 28578.13,
+        "max_ms": 28578.13,
+        "samples_sha256": "584e461aca9ef5bf251a0049f33b217f861ce88957e36ed8fa4cf2ab21c76fd8"
       },
       {
         "mode": "first",
-        "median_ms": 465.567,
-        "first_ms": 465.567,
-        "peak_rss_KiB": 45476,
+        "median_ms": 1218.89,
+        "first_ms": 1218.89,
+        "peak_rss_KiB": 45272,
         "samples": 1,
-        "min_ms": 465.567,
-        "max_ms": 465.567,
-        "samples_sha256": "5c76b6f2a3db076cbc0f91308fa29bd01c8f3d20c7b13fe8bd7bd11de382991c"
+        "min_ms": 1218.89,
+        "max_ms": 1218.89,
+        "samples_sha256": "ef93846ede5f5d55ceb5160cad86935a32466df04892f566f32fbf2ec61bafcd"
       },
       {
         "mode": "after",
-        "median_ms": 230.452,
-        "first_ms": 206.793,
-        "peak_rss_KiB": 45440,
+        "median_ms": 525.443,
+        "first_ms": 416.348,
+        "peak_rss_KiB": 45436,
         "samples": 21,
-        "min_ms": 168.025,
-        "max_ms": 298.693,
-        "samples_sha256": "cdccbd7881ba17e071e8a48ebf5d54310bad98eab048396782068671657d32af"
+        "min_ms": 416.348,
+        "max_ms": 1022.525,
+        "samples_sha256": "22ab620abb47d47af9eab03af51acdf41b37484d3796719ddd32bc2c89846b64"
       }
     ],
-    "median_overhead_percent": 5.879,
+    "median_overhead_percent": 17.387,
     "limit_percent": 10,
     "probe_after": {
       "invalid": 0,
@@ -186,7 +210,43 @@
       "valid_content": 1500,
       "valid_old": 0,
       "valid_total": 1500
-    }
+    },
+    "sequential_exit_code": 1,
+    "probe_before": {
+      "invalid": 0,
+      "invalid_reasons": {},
+      "valid_content": 0,
+      "valid_old": 1500,
+      "valid_total": 1500
+    },
+    "interleaved": {
+      "measurements": [
+        {
+          "mode": "before",
+          "median_ms": 358.95,
+          "median_cpu_ms": 276.722,
+          "peak_rss_KiB": 44176,
+          "samples": 48,
+          "min_ms": 269.151,
+          "max_ms": 710.471,
+          "samples_sha256": "8bd275661d542ea8843840200b7a36a50fa9310c0612b7403a070f39dd89cccb"
+        },
+        {
+          "mode": "after",
+          "median_ms": 334.188,
+          "median_cpu_ms": 268.11249999999995,
+          "peak_rss_KiB": 43276,
+          "samples": 48,
+          "min_ms": 243.659,
+          "max_ms": 712.234,
+          "samples_sha256": "fea30ec246091e7a4a7e5f858d973b902786708df052533b96417fa18854eb91"
+        }
+      ],
+      "median_overhead_percent": -6.898,
+      "exit_code": 0,
+      "method": "Two separate Python processes, one active at a time, reading matching 5000-partition trees with identical hard-linked parts. The baseline process removes the new SHA-256 fields from its own auxiliary manifests and restores v1 signatures using the original binding function after linking. Two warmups each, then 24 cycles of before, after, after, before. Each load must yield exactly 500 summaries per auxiliary dataset with partition decoding forbidden. Median CPU time uses process_time. RSS is the process high-water mark."
+    },
+    "interpretation": "The sequential measurement exceeded 10% with widely varying sample durations. To control for changing load on the shared host, the interleaved test alternated which version ran first and held the part bytes fixed. Both wall and CPU medians were lower with v2 in this comparison. No threshold or implementation changed between runs."
   },
   "runtime_budget": {
     "cadence": "Inline at existing generation publication, legacy summarization or once per authenticated old keyed manifest on demand. No new recurring work, stores, files, caches or queues. Repeated unchanged v2 reads and writes add zero bytes.",
@@ -221,16 +281,16 @@
   ],
   "inventory": {
     "command": "git grep -nE '\\b(st_mtime(_ns)?|st_ctime(_ns)?|st_ino|getmtime|getctime)\\b' REV -- services/source_ingestion services/research services/execution/lean_runtime/instrument_candidates.py",
-    "base_matching_lines": 113,
-    "tested_head_matching_lines": 105,
+    "base_matching_lines": 129,
+    "tested_head_matching_lines": 121,
     "getmtime_or_getctime_matches": 0,
     "coverage": "Base and tested commit line numbers grouped by symbol and disposition. Includes tests, comments and fixtures. Changed includes uses narrowed to memo, compatibility or fallback only.",
-    "groups": 53,
+    "groups": 61,
     "items": [
       {"file": "services/execution/lean_runtime/instrument_candidates.py", "classification": "changed", "reason": "Ordered relative paths and SHA-256 over industry lists or daily manifests.", "base": {"st_mtime_ns": [440, 496]}},
       {"file": "services/research/alpha_replication/replication_controller.py", "classification": "left", "reason": "In-memory incremental seed counter reset on journal replacement.", "base": {"st_ino": [41, 59]}, "tested_head": {"st_ino": [41, 59]}},
       {"file": "services/research/alpha_replication/test_replication_controller.py", "classification": "left", "reason": "Checks refresh of stale controller state in a test.", "base": {"st_mtime": [1356]}, "tested_head": {"st_mtime": [1356]}},
-      {"file": "services/research/tests/test_card_gate_evaluation_ready.py", "classification": "left", "reason": "Tests liveness heartbeat updates and expiry.", "base": {"st_mtime": [578, 581, 583, 585]}, "tested_head": {"st_mtime": [578, 581, 583, 585]}},
+      {"file": "services/research/tests/test_card_gate_evaluation_ready.py", "classification": "left", "reason": "Tests liveness heartbeat updates and expiry.", "base": {"st_mtime_ns": [577, 592, 594, 596]}, "tested_head": {"st_mtime_ns": [577, 592, 594, 596]}},
       {"file": "services/source_ingestion/candidate_pool_market_feed.py", "classification": "left", "reason": "Process-local partition memo only. A miss recomputes data.", "base": {"st_mtime_ns": [103]}, "tested_head": {"st_mtime_ns": [103]}},
       {"file": "services/source_ingestion/configured.py", "classification": "left", "reason": "Configuration reload hint, unrelated to market content.", "base": {"st_ino": [224], "st_mtime_ns": [224]}, "tested_head": {"st_ino": [224], "st_mtime_ns": [224]}},
       {"file": "services/source_ingestion/connectors/collector_bundle.py", "classification": "left", "reason": "Operational raw bundle retention by age.", "base": {"st_mtime_ns": [3739, 3742]}, "tested_head": {"st_mtime_ns": [3739, 3742]}},
@@ -240,22 +300,25 @@
       {"file": "services/source_ingestion/daily_bars_reader.py", "classification": "left", "reason": "Process-local calendar, parsed manifest, Parquet metadata, presence and listing memo invalidation.", "base": {"st_mtime_ns": [77, 90, 108, 220, 468]}, "tested_head": {"st_mtime_ns": [77, 90, 108, 220, 468]}},
       {"file": "services/source_ingestion/daily_bars_store.py", "classification": "changed", "reason": "Content-bound v2. The exact old stat tuple is used only to authenticate v1 before migration.", "base": {"st_mtime_ns": [2031], "st_ctime_ns": [2031]}, "tested_head": {"st_mtime_ns": [2059], "st_ctime_ns": [2059]}},
       {"file": "services/source_ingestion/daily_bars_store.py", "classification": "changed", "reason": "Legacy lineage now uses size and SHA-256.", "base": {"st_mtime_ns": [90], "st_ctime_ns": [90]}},
+      {"file": "services/source_ingestion/intraday_reconcile.py", "classification": "left", "reason": "Parquet metadata cache checks size and mtime before reusing row group bounds.", "base": {"st_mtime_ns": [2441]}, "tested_head": {"st_mtime_ns": [2441]}},
       {"file": "services/source_ingestion/market_data_storage.py", "classification": "changed", "reason": "Keep mtime for operational age expiry. Count and byte eviction order uses partition and run name.", "base": {"st_mtime_ns": [553]}, "tested_head": {"st_mtime_ns": [552]}},
       {"file": "services/source_ingestion/market_data_storage.py", "classification": "changed", "reason": "Order industry lists by observation time and run name.", "base": {"st_mtime_ns": [359]}},
       {"file": "services/source_ingestion/price_adjustment.py", "classification": "left", "reason": "Local SQLite reader freshness hint beside the database change counters.", "base": {"st_mtime_ns": [432]}, "tested_head": {"st_mtime_ns": [432]}},
       {"file": "services/source_ingestion/registry/jsonl_store.py", "classification": "left", "reason": "JSONL journal replay, append and replacement detection.", "base": {"st_ino": [9, 213, 358, 402, 524, 568], "st_mtime_ns": [9, 213, 358, 402, 524, 568]}, "tested_head": {"st_ino": [9, 213, 358, 402, 524, 568], "st_mtime_ns": [9, 213, 358, 402, 524, 568]}},
       {"file": "services/source_ingestion/requirement_state.py", "classification": "left", "reason": "Incremental JSONL replay and replacement detection.", "base": {"st_ino": [1360, 1380, 1424], "st_mtime_ns": [1360]}, "tested_head": {"st_ino": [1360, 1380, 1424], "st_mtime_ns": [1360]}},
+      {"file": "services/source_ingestion/research_store/materialize.py", "classification": "left", "reason": "Local hard-link accounting and safe object reclamation use device and inode. Version directory times order cache eviction only.", "base": {"st_ino": [112, 131, 159], "st_mtime_ns": [139]}, "tested_head": {"st_ino": [112, 131, 159], "st_mtime_ns": [139]}},
+      {"file": "services/source_ingestion/research_store/publish.py", "classification": "left", "reason": "The disposable hash cache uses size, inode and mtime for reuse and skips recent writes. Published versions use content hashes.", "base": {"st_ino": [111, 121], "st_mtime_ns": [111, 118, 121]}, "tested_head": {"st_ino": [111, 121], "st_mtime_ns": [111, 118, 121]}},
       {"file": "services/source_ingestion/runtime.py", "classification": "changed", "reason": "Removed time-based coverage selection. Inode and time hints are local only. Persisted run keys contain name, length and SHA-256.", "base": {"st_ino": [668, 695], "st_mtime_ns": [668, 676, 695, 697, 698]}, "tested_head": {"st_ino": [695], "st_mtime_ns": [695]}},
       {"file": "services/source_ingestion/runtime.py", "classification": "left", "reason": "In-process parsed symbol or bars authority memo invalidation only.", "base": {"st_ino": [430, 637], "st_mtime_ns": [430, 637]}, "tested_head": {"st_ino": [449, 660], "st_mtime_ns": [449, 660]}},
       {"file": "services/source_ingestion/runtime.py", "classification": "left", "reason": "Scheduler journal reload hint.", "base": {"st_ino": [388], "st_mtime_ns": [388]}, "tested_head": {"st_ino": [390], "st_mtime_ns": [390]}},
       {"file": "services/source_ingestion/scheduler.py", "classification": "left", "reason": "Schedule backup TTL and journal reload tracking.", "base": {"st_mtime": [548, 549, 550], "st_ino": [1141, 1836], "st_mtime_ns": [1141, 1836]}, "tested_head": {"st_mtime": [548, 549, 550], "st_ino": [1141, 1836], "st_mtime_ns": [1141, 1836]}},
       {"file": "services/source_ingestion/security_listing.py", "classification": "left", "reason": "Process-local allowlist parse cache.", "base": {"st_mtime_ns": [503]}, "tested_head": {"st_mtime_ns": [503]}},
       {"file": "services/source_ingestion/snapshot_universe.py", "classification": "changed", "reason": "Use recorded ingest, observation, availability or creation time. Retain mtime only without a usable record time.", "base": {"st_mtime": [423]}, "tested_head": {"st_mtime": [101]}},
-      {"file": "services/source_ingestion/survivorship_attestation.py", "classification": "changed", "reason": "Content-bound evidence. Stat tuples retained only for memo invalidation and concurrent-change detection.", "base": {"st_mtime_ns": [87], "st_ctime_ns": [87]}, "tested_head": {"st_mtime_ns": [87], "st_ctime_ns": [87]}},
+      {"file": "services/source_ingestion/survivorship_attestation.py", "classification": "changed", "reason": "Content-bound evidence. Stat tuples retained only for memo invalidation and concurrent-change detection.", "base": {"st_ctime_ns": [87], "st_mtime_ns": [87]}, "tested_head": {"st_ctime_ns": [87], "st_mtime_ns": [87]}},
       {"file": "services/source_ingestion/test_service.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_ino": [2724, 2752]}, "tested_head": {"st_ino": [2724, 2752]}},
       {"file": "services/source_ingestion/tests/fixtures/requirement_state_e7ec353.py", "classification": "left", "reason": "Frozen historical fixture for incremental replay.", "base": {"st_ino": [1042], "st_mtime_ns": [1042]}, "tested_head": {"st_ino": [1042], "st_mtime_ns": [1042]}},
-      {"file": "services/source_ingestion/tests/test_collector_bundle_connector.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [2975, 2982, 2990, 3960, 3960], "st_ino": [3959, 3959]}, "tested_head": {"st_mtime_ns": [2975, 2982, 2990, 3960, 3960], "st_ino": [3959, 3959]}},
-      {"file": "services/source_ingestion/tests/test_controller_worker.py", "classification": "left", "reason": "Verifies that append invalidates local symbol reuse even if the parent directory timestamp stays fixed.", "base": {"st_mtime_ns": [4634, 4654, 4654, 4654, 4659, 4664]}, "tested_head": {"st_mtime_ns": [4634, 4654, 4654, 4654, 4659, 4664]}},
+      {"file": "services/source_ingestion/tests/test_collector_bundle_connector.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [2975, 2982, 2990, 3960], "st_ino": [3959]}, "tested_head": {"st_mtime_ns": [2975, 2982, 2990, 3960], "st_ino": [3959]}},
+      {"file": "services/source_ingestion/tests/test_controller_worker.py", "classification": "left", "reason": "Verifies that append invalidates local symbol reuse even if the parent directory timestamp stays fixed.", "base": {"st_mtime_ns": [4634, 4654, 4659, 4664]}, "tested_head": {"st_mtime_ns": [4634, 4654, 4659, 4664]}},
       {"file": "services/source_ingestion/tests/test_daily_bars_reader.py", "classification": "left", "reason": "Injects reader cache entries to test range limits.", "base": {"st_mtime_ns": [73, 75]}, "tested_head": {"st_mtime_ns": [73, 75]}},
       {"file": "services/source_ingestion/tests/test_daily_bars_store.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [78, 80, 1113, 1116]}, "tested_head": {"st_mtime_ns": [78, 80, 1113, 1116]}},
       {"file": "services/source_ingestion/tests/test_datasets_keyed_write.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [86, 92, 403, 415]}, "tested_head": {"st_mtime_ns": [86, 92, 403, 415]}},
@@ -265,24 +328,35 @@
       {"file": "services/source_ingestion/tests/test_history_availability.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [34]}, "tested_head": {"st_mtime_ns": [34]}},
       {"file": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_ino": [143, 145]}, "tested_head": {"st_ino": [143, 145]}},
       {"file": "services/source_ingestion/tests/test_ingest_schedule_slim_backup.py", "classification": "left", "reason": "Asserts operational backup expiry.", "base": {"st_mtime": [107]}, "tested_head": {"st_mtime": [107]}},
+      {"file": "services/source_ingestion/tests/test_intraday_official_market_identity.py", "classification": "left", "reason": "Checks that reads leave files unchanged.", "base": {"st_mtime_ns": [53]}, "tested_head": {"st_mtime_ns": [53]}},
       {"file": "services/source_ingestion/tests/test_intraday_readmission_timestamps.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [36]}, "tested_head": {"st_mtime_ns": [36]}},
       {"file": "services/source_ingestion/tests/test_intraday_reconcile.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [208, 212]}, "tested_head": {"st_mtime_ns": [208, 212]}},
       {"file": "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [21]}, "tested_head": {"st_mtime_ns": [21]}},
       {"file": "services/source_ingestion/tests/test_intraday_store.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [52, 56]}, "tested_head": {"st_mtime_ns": [52, 56]}},
-      {"file": "services/source_ingestion/tests/test_jsonl_registry_store.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [24, 24]}, "tested_head": {"st_mtime_ns": [24, 24]}},
+      {"file": "services/source_ingestion/tests/test_jsonl_registry_store.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [24]}, "tested_head": {"st_mtime_ns": [24]}},
       {"file": "services/source_ingestion/tests/test_latest_market_snapshot_compaction.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_ino": [147, 150, 239, 241]}, "tested_head": {"st_ino": [147, 150, 239, 241]}},
       {"file": "services/source_ingestion/tests/test_market_data_storage.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [274, 278]}, "tested_head": {"st_mtime_ns": [274, 278]}},
       {"file": "services/source_ingestion/tests/test_market_snapshot_incremental_read.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_ino": [170, 179]}, "tested_head": {"st_ino": [170, 179]}},
       {"file": "services/source_ingestion/tests/test_pin_source.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [66, 68]}, "tested_head": {"st_mtime_ns": [66, 68]}},
+      {"file": "services/source_ingestion/tests/test_research_store_cache_budget.py", "classification": "left", "reason": "Counts shared hard links once when measuring local cache usage.", "base": {"st_ino": [45, 59]}, "tested_head": {"st_ino": [45, 59]}},
+      {"file": "services/source_ingestion/tests/test_research_store_materialize_integration.py", "classification": "left", "reason": "Checks inode stability of materialized objects.", "base": {"st_ino": [81, 82]}, "tested_head": {"st_ino": [81, 82]}},
+      {"file": "services/source_ingestion/tests/test_research_store_publish.py", "classification": "left", "reason": "Adjusts file ages to exercise publication cache invalidation.", "base": {"st_mtime_ns": [324, 348]}, "tested_head": {"st_mtime_ns": [324, 348]}},
+      {"file": "services/source_ingestion/tests/test_research_store_verification_records.py", "classification": "left", "reason": "Checks that verification leaves the target unchanged.", "base": {"st_ino": [64], "st_mtime_ns": [64]}, "tested_head": {"st_ino": [64], "st_mtime_ns": [64]}},
       {"file": "services/source_ingestion/tests/test_retention.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_ino": [506]}, "tested_head": {"st_ino": [506]}},
       {"file": "services/source_ingestion/tests/test_snapshot_min_closes_window.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [65]}, "tested_head": {"st_mtime_ns": [65]}},
-      {"file": "services/source_ingestion/tests/test_store_copy_content_binding.py", "classification": "left", "reason": "Independent reproduction of the pre-deploy v1 signature for compatibility tests only.", "tested_head": {"st_mtime_ns": [119], "st_ctime_ns": [119]}},
-      {"file": "services/source_ingestion/tests/test_strategy_seed_store.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [700, 700]}, "tested_head": {"st_mtime_ns": [700, 700]}},
+      {"file": "services/source_ingestion/tests/test_store_copy_content_binding.py", "classification": "left", "reason": "Independent reproduction of the pre-deploy v1 signature for compatibility tests only.", "tested_head": {"st_ctime_ns": [119], "st_mtime_ns": [119]}},
+      {"file": "services/source_ingestion/tests/test_strategy_seed_store.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [700]}, "tested_head": {"st_mtime_ns": [700]}},
       {"file": "services/source_ingestion/tests/test_survivorship_attestation.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [359, 366, 588, 599, 879, 895]}, "tested_head": {"st_mtime_ns": [359, 366, 588, 599, 879, 895]}},
       {"file": "services/source_ingestion/tests/test_tw_corporate_action_intake.py", "classification": "left", "reason": "Test-only checks of file replacement, idempotency or absence of writes.", "base": {"st_mtime_ns": [224, 226]}, "tested_head": {"st_mtime_ns": [224, 226]}}
     ]
   },
-  "pr_base_sha": "1ad62036539fc016f70905b218a8888fb80e9276",
+  "pr_base_sha": "0673348d911e405d44629d05f124f644acf2c9d2",
   "rebased_implementation_sha": "00ea596787a265a83cdcd8dcf20f13412f94102a",
-  "rebased_measurement_sha": "72f17d47fe5a0cc85b75291f779a8f457bd39b71"
+  "rebased_measurement_sha": "72f17d47fe5a0cc85b75291f779a8f457bd39b71",
+  "resume": {
+    "first_failure": "https://github.com/ajoe734/pantheon/actions/runs/50053429314/attempts/1/job/154305778356#step:5:1",
+    "diagnosis": "Research suite, 1 failed, 1747 passed, 117 skipped. test_card_gate_evaluation_ready.py:581 sampled the heartbeat after 0.2 s and saw 1797510970.199543 both times. dev commit a15ff780da55dacf0b8f3fe9b48ebb51366ecafd waits for the first save to finish. The original failed test passes on the combined head.",
+    "prior_measurement": "PR #9034 at 34a0de75fc measured +5.879% on the prior baseline 582a677dd31f7605f5d07a36059440d186381770. The same daily_bars_store.py blob is present at the new base.",
+    "same_size_check": "On a separate copy of one holiday part, verify with and without the recorded SHA-256. Flip the first byte without changing length. With no recorded hash the old summary fails on a streaming read. With the updated digest in the file entry the old summary fails without rehashing (file_sha256 patched to raise). Both assertions passed. See residuals for immutable generation assumptions."
+  }
 }
