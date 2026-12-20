@@ -1073,10 +1073,8 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
         shared=False,
         nonblocking=True,
     )
-    acquired = False
     try:
         lock_manager.__enter__()
-        acquired = True
     except LockContentionError:
         # We hit lock contention.
         # Construct a skip/contention result without writing to the locked state files.
@@ -1227,7 +1225,6 @@ def _run_watchdog_locked(config: dict[str, Any], *, restart: bool = False, dry_r
     pressure_reasons = resource_pressure_reasons(resource, settings, state_error)
     if settings.get("enabled", True):
         early_close_cleared_pressure_circuit(watchdog_state, now, pressure_reasons)
-    restart_counts = restart_attempt_counts(attempts, now, settings)
     decision = "observe_only"
     reason = str(health.get("reason") or "healthy")
     new_pid: int | None = None

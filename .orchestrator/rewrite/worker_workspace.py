@@ -3200,17 +3200,6 @@ def _open_no_follow_abs_dir(
                 pass
 
 
-def _open_no_follow_dir(
-    name: str | Path,
-    *,
-    dir_fd: int | None = None,
-) -> tuple[int | None, str | None]:
-    if dir_fd is not None:
-        return _open_no_follow_dir_component(str(name), dir_fd=dir_fd)
-    fd, _chain, err = _open_no_follow_abs_dir(Path(name))
-    return fd, err
-
-
 def _open_and_validate_codex_worker_home_root(
     base_root: Path,
     config: Mapping[str, Any] | None,
