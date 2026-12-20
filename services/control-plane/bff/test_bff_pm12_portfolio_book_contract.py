@@ -1851,8 +1851,46 @@ def _with_default_tw_provenance(marks):
     return normalized
 
 
-def _projected_paper_summary(*, marks, binding_id="rb-alpha", extra_events=()):
-    """Producer-shaped fill + valuation events through the real projection store."""
+_SHORT_2330_ROW = {  # the runtime's ledger_book_from_state row for the short 2330.TW the fill below opens
+    "instrument_id": "eq:2330", "symbol": "2330.TW", "normalised_underlying": "2330", "kind": "cash_share",
+    "contract": None, "contract_month": None, "multiplier": 1.0, "quantity": -1.0,
+    "average_entry_price": 2400.0, "costs": 0.0, "realized_pnl": 0.0, "status": "open",
+    "opened_session": "2026-10-21", "last_fill_session": "2026-10-21"}
+
+
+def _published_book(rows, *, revision=1, binding_id="rb-alpha", fill_count=1, cash=1_000_000.0):
+    """account_facts as the runtime publishes them: positions [] means flat, never an absent list."""
+    return {
+        "initial_cash": 1_000_000.0, "cash": cash, "fill_count": fill_count, "ledger_revision": revision,
+        "realized_pnl": 0.0, "total_costs": 0.0, "positions": [dict(r) for r in rows],
+        "binding_lineage": [binding_id], "turnover_by_session": {}, "unavailable_reason": None}
+
+
+def _book_row(symbol, quantity, average_price, *, realized_pnl=0.0, costs=0.0, instrument_id=None, kind="cash_share",
+              contract=None, contract_month=None, multiplier=1.0):
+    """One open row as the runtime's ledger_book_from_state publishes it (realized_pnl is gross of costs)."""
+    code = symbol.split(".")[0]
+    return {
+        "instrument_id": instrument_id or f"eq:{code}", "symbol": symbol, "normalised_underlying": code,
+        "kind": kind, "contract": contract, "contract_month": contract_month, "multiplier": multiplier,
+        "quantity": quantity, "average_entry_price": average_price, "costs": costs, "realized_pnl": realized_pnl,
+        "status": "open", "opened_session": "2026-11-05", "last_fill_session": "2026-11-05"}
+
+
+def _book_event(scope, rows, *, revision, fill_count, at, binding_id, cash=1_000_000.0):
+    return {
+        **scope, "event_id": f"evt-book-{revision}", "event_type": "runtime_state_snapshot", "created_at": at,
+        "metrics": {"state_snapshot": 1},
+        "metadata": {"account_facts": _published_book(rows, revision=revision, binding_id=binding_id,
+                                                      fill_count=fill_count, cash=cash)}}
+
+
+def _projected_paper_summary(*, marks, binding_id="rb-alpha", extra_events=(), book_rows=(_SHORT_2330_ROW,)):
+    """Producer-shaped fill + valuation events through the real projection store.
+
+    Positions come only from the ledger book the runtime publishes on its heartbeat; ``book_rows=None``
+    publishes no book at all.
+    """
     from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
 
     base = {
@@ -1908,7 +1946,10 @@ def _projected_paper_summary(*, marks, binding_id="rb-alpha", extra_events=()):
             "event_type": "heartbeat",
             "created_at": "2026-10-21T03:00:00Z",
             "metrics": {"heartbeat": 1},
-            "metadata": {},
+            "metadata": (
+                {"account_facts": _published_book(book_rows, binding_id=binding_id)}
+                if book_rows is not None else {}
+            ),
         }
     )
     return summary
@@ -1949,10 +1990,10 @@ def test_portfolio_holdings_carry_projected_mark_and_signed_market_value(monkeyp
     assert item["mark_status"] == "available"
     assert item["last_mark_at"] == as_of
     assert item["last_mark_at"] != summary["collected_at"]
-    # Nothing unsupported is invented.
+    # Cost comes from the published book row; the currency the fill never carried is not invented.
     assert item["currency"] is None
-    assert item["average_price"] is None
-    assert item["unrealized_pnl"] is None
+    assert item["average_price"] == 2400.0
+    assert item["unrealized_pnl"] == -5.0  # short 1 at 2400, marked 2405
     assert item["mark_unavailable_reason"] is None
     assert item["last_known_mark_price"] is None
 
@@ -2408,7 +2449,7 @@ def _alpha_holdings_response(monkeypatch, summary):
 
 
 def test_portfolio_holdings_explicit_flat_book_has_no_synthetic_holding_or_incident(monkeypatch) -> None:
-    summary = _projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL])
+    summary = _projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL], book_rows=(), )
     # Producer-shaped nonzero-to-flat: explicit empty rows and an explicit zero count.
     assert summary["positions"] == []
     assert summary["position_count"] == 0
@@ -2426,7 +2467,7 @@ def test_portfolio_holdings_explicit_flat_book_has_no_synthetic_holding_or_incid
 
 
 def test_portfolio_holdings_missing_positions_field_is_not_a_flat_book(monkeypatch) -> None:
-    summary = dict(_projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL]))
+    summary = dict(_projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL], book_rows=(), ))
     summary.pop("positions")
     summary.pop("position_count")
     (item,) = _alpha_holdings(monkeypatch, summary)
@@ -2434,14 +2475,14 @@ def test_portfolio_holdings_missing_positions_field_is_not_a_flat_book(monkeypat
     assert any(i["code"] == "MISSING_HOLDING_ROW" for i in item["source_issues"])
 
     # Empty rows without an explicit zero count are not evidence of a flat book either.
-    summary_no_count = dict(_projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL]))
+    summary_no_count = dict(_projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL], book_rows=(), ))
     summary_no_count.pop("position_count")
     (item,) = _alpha_holdings(monkeypatch, summary_no_count)
     assert any(i["code"] == "MISSING_HOLDING_ROW" for i in item["source_issues"])
 
 
 def test_portfolio_holdings_explicit_flat_book_keeps_stale_telemetry_diagnostic(monkeypatch) -> None:
-    summary = dict(_projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL]))
+    summary = dict(_projected_paper_summary(marks=None, extra_events=[_CLOSING_FILL], book_rows=(), ))
     summary["stale"] = True
     body = _alpha_holdings_response(monkeypatch, summary)
     assert body["data"]["items"] == []
@@ -2564,7 +2605,6 @@ def test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar
         "collected_at": "2026-10-25T21:41:42Z",
         "_binding_latest_event_at": "2026-10-25T21:41:42Z",
         "executed_trade_count": 2,
-        "_positions_by_symbol": {"2330.TW": -2.0},
         "_marks_by_symbol": {
             "2330.TW": {
                 "as_of": "2026-10-22T00:00:00Z",
@@ -2756,6 +2796,18 @@ def test_portfolio_holdings_reproduces_h12_76062_owner_dto_and_governed_calendar
     store._summaries[_summary_key(saved_76062_owner_dto)] = json.loads(json.dumps(saved_76062_owner_dto))
     for ev in emitter.events:
         projected_76062 = store.project_event(ev)
+    # The book the runtime publishes for that account (short 2 at 2400, cash 104800): the only source of positions.
+    projected_76062 = store.project_event({
+        "event_id": "evt-h12-book", "event_type": "runtime_state_snapshot",
+        "created_at": "2026-10-25T21:41:45Z", "runtime_id": h12_runtime_id, "binding_id": h12_binding_id,
+        "deployment_stage": "paper", "environment": "paper", "metrics": {"state_snapshot": 1},
+        "metadata": {"account_facts": {
+            "initial_cash": 100000.0, "cash": 104800.0, "fill_count": 2, "ledger_revision": 7,
+            "realized_pnl": 0.0, "total_costs": 0.0,
+            "positions": [{**_SHORT_2330_ROW, "quantity": -2.0, "opened_session": "2026-10-20",
+                           "last_fill_session": "2026-10-21"}],
+            "binding_lineage": [h12_binding_id], "turnover_by_session": {}, "unavailable_reason": None}},
+    })
 
     post_body = _holdings_for(monkeypatch, [h12_runtime], {h12_runtime_id: projected_76062})
     (post_item,) = post_body["data"]["items"]
@@ -2878,6 +2930,11 @@ def test_portfolio_holdings_projects_cost_unrealized_realized_currency_and_broke
                 },
             }
         )
+    store.project_event(_book_event(
+        {"tenant_id": "tenant-dev", "environment": "paper", "deployment_stage": "paper",
+         "runtime_id": runtime_id, "binding_id": binding_id},
+        [_book_row("2317.TWSE", -3.0, 720.5 / 3, realized_pnl=-5.5)],
+        revision=5, fill_count=5, at="2026-11-05T01:30:00Z", binding_id=binding_id))
     projected = store.project_event(
         {
             "event_id": "evt-c98-pnl-5",
@@ -3009,6 +3066,13 @@ def test_portfolio_holdings_value_stock_future_with_multiplier_beside_cash_share
             }
         )
 
+    store.project_event(_book_event(
+        scope,
+        [_book_row("2330.TWSE", -5.0, 2299.0),
+         _book_row("2330.TWSE", 2.0, 2300.0, instrument_id=future_id, kind="stock_future", contract="QFF",
+                   contract_month="202611", multiplier=100.0, costs=50.0, realized_pnl=-50.0)],
+        revision=2, fill_count=2, at="2026-11-05T01:30:00Z", binding_id=binding_id))
+
     def _ref(symbol, price):
         return {
             "symbol": symbol,
@@ -3038,14 +3102,14 @@ def test_portfolio_holdings_value_stock_future_with_multiplier_beside_cash_share
     monkeypatch.setattr(pm12_service, "_default_utc_now", lambda: "2026-11-05T05:00:00Z")
     body = _holdings_for(monkeypatch, [runtime_record], {runtime_id: summary})
     items = {item["instrument_id"] or item["symbol"]: item for item in body["data"]["items"]}
-    assert set(items) == {"2330.TWSE", future_id}
+    assert set(items) == {"eq:2330", future_id}  # the book row carries the cash share's own instrument id
     # Two rows on one underlying must not share a holding id.
     assert len({item["holding_id"] for item in body["data"]["items"]}) == 2
 
-    cash = items["2330.TWSE"]
+    cash = items["eq:2330"]
     assert cash["quantity"] == -5.0
     assert cash["multiplier"] == 1.0
-    assert cash["instrument_kind"] is None
+    assert cash["instrument_kind"] == "cash_share"  # the book row states its kind; the fill never did
     assert cash["market_value"] == -11200.0
     assert cash["unrealized_pnl"] == 295.0
     assert cash["margin_reserved"] is None
@@ -3155,6 +3219,12 @@ def test_portfolio_holdings_carry_decision_reason_from_trade_decision_events(mon
                 "metadata": {**base_meta, **fill_meta, "ledger_fill_count": n},
             }
         )
+    summary = store.project_event(_book_event(
+        scope,
+        [_book_row("2330", 43.0, 2285.0, instrument_id="eq:2330"),
+         _book_row("2330", 2.0, 97.1, instrument_id=future_id, kind="stock_future", contract="SRF",
+                   contract_month="202611", multiplier=100.0)],
+        revision=2, fill_count=2, at="2026-11-10T07:01:50Z", binding_id=binding_id))
     monkeypatch.setattr(pm12_service, "_default_utc_now", lambda: "2026-11-10T07:30:00Z")
     body = _holdings_for(monkeypatch, [runtime_record], {runtime_id: summary})
     items = {item["instrument_id"]: item for item in body["data"]["items"]}
@@ -3176,6 +3246,9 @@ def test_portfolio_holdings_carry_decision_reason_from_trade_decision_events(mon
             "metadata": {**base_meta, "symbol": "2317.TWSE", "ledger_fill_count": 1},
         }
     )
+    bare_summary = bare.project_event(_book_event(
+        scope, [_book_row("2317.TWSE", 3.0, 241.5)], revision=1, fill_count=1,
+        at="2026-11-10T07:01:45Z", binding_id=binding_id))
     bare_body = _holdings_for(monkeypatch, [runtime_record], {runtime_id: bare_summary})
     (bare_item,) = bare_body["data"]["items"]
     assert bare_item["reason_code"] is None
@@ -3322,6 +3395,11 @@ def test_portfolio_holdings_net_realized_plus_unrealized_equals_ledger_net_pnl(m
             },
         }
     )
+    store.project_event(_book_event(
+        scope,
+        [_book_row("0050.TWSE", 2.0, 97.1, instrument_id=future_id, kind="stock_future", contract="SRF",
+                   contract_month="202611", multiplier=1000.0, costs=19.884, realized_pnl=0.0)],
+        revision=1, fill_count=1, at="2026-11-10T07:30:00Z", binding_id=binding_id, cash=99980.116))
     summary = store.project_event(
         {
             **scope,
@@ -3410,6 +3488,9 @@ def test_portfolio_holdings_selects_serving_binding_for_shared_runtime_in_both_o
             },
         }
     )
+    store.project_event(_book_event(
+        cash_scope, [_book_row("2330.TWSE", 10.0, 2300.0, costs=32.0, realized_pnl=0.0)],
+        revision=1, fill_count=1, at="2026-11-20T00:30:00Z", binding_id=rb_cash_retired, cash=76968.0))
     cash_summary = store.project_event(
         {
             **cash_scope,
@@ -3467,6 +3548,11 @@ def test_portfolio_holdings_selects_serving_binding_for_shared_runtime_in_both_o
             },
         }
     )
+    store.project_event(_book_event(
+        future_scope,
+        [_book_row("0050.TWSE", 2.0, 97.1, instrument_id=future_id, kind="stock_future", contract="SRF",
+                   contract_month="202611", multiplier=1000.0, costs=19.884, realized_pnl=0.0)],
+        revision=1, fill_count=1, at="2026-11-20T00:30:00Z", binding_id=rb_future_active, cash=99980.116))
     future_summary = store.project_event(
         {
             **future_scope,
@@ -3762,6 +3848,12 @@ def test_portfolio_holdings_serving_binding_preserves_terminal_only_flat_multi_i
             },
         }
     )
+    store.project_event(_book_event(
+        multi_scope,
+        [_book_row("2330.TWSE", -5.0, 2299.0),
+         _book_row("2330.TWSE", 2.0, 2300.0, instrument_id=future_id, kind="stock_future", contract="QFF",
+                   contract_month="202611", multiplier=100.0)],
+        revision=2, fill_count=2, at="2026-11-05T02:30:00Z", binding_id="rb-multi-active"))
     # Foreign-tenant event on the same runtime_id must never leak into tenant-dev.
     store.project_event(
         {
@@ -3783,7 +3875,7 @@ def test_portfolio_holdings_serving_binding_preserves_terminal_only_flat_multi_i
     multi_summary = store.get(rt_multi, tenant_id="tenant-dev")
     assert multi_summary is not None
     assert {p.get("instrument_id") or p.get("symbol") for p in multi_summary["positions"]} == {
-        "2330.TWSE",
+        "eq:2330",
         future_id,
     }
 

@@ -214,6 +214,8 @@ def test_real_pool_health_reads_a_real_summary_idle_and_active(tmp_path):
     seed["metadata"]["mark_refs"] = []
     seed["metrics"]["valuation_mark_count"] = 0
     seed["metrics"]["cash"] = 100000.0
+    # The runtime publishes the never-filled book (no positions, fill_count 0): that is what makes the account flat.
+    idle.project_event(_idle_state_snapshot(start, runtime="rt-idle", created=f"{start}T01:00:00Z"))
     idle.project_event(seed)
     for d in _weekdays(21)[1:]:
         beat = _event("heartbeat", created_at=f"{d}T06:00:00Z")
@@ -314,17 +316,32 @@ def test_owner_stamps_closing_positions_at_marks_and_policy_facts_on_the_valuati
     assert base["gross_notional"] is None and base["nulls_base"]["gross_notional"] == "position_mark_missing"
 
 
+OPEN_ROW = {  # the runtime's open 2330.TW row as ledger_book_from_state publishes it
+    "instrument_id": "eq:2330", "symbol": "2330.TW", "normalised_underlying": "2330", "kind": "cash_share",
+    "contract": None, "contract_month": None, "multiplier": 1.0, "quantity": 10.0,
+    "average_entry_price": 100.0, "costs": 0.0, "realized_pnl": 0.0, "status": "open",
+    "opened_session": "2026-10-29", "last_fill_session": "2026-10-29"}
+
+
 def _idle_state_snapshot(day, *, runtime="rt-3252fa75", binding="rtb-paper-001", created=None,
                          initial_cash=100000.0, cash=100000.0, fill_count=0,
-                         limit=0.10, risk_off=0.10, digest="e" * 64, effective_at=None):
-    event = _event("runtime_state_snapshot", created_at=created or f"{day.isoformat()}T01:00:00Z")
+                         limit=0.10, risk_off=0.10, digest="e" * 64, effective_at=None, positions=(),
+                         account_facts=None):
+    created = created or f"{day.isoformat()}T01:00:00Z"
+    event = _event("runtime_state_snapshot", created_at=created)
+    # The runtime's published book: flat means it lists no positions (never an absent list).
+    clock = [int(part) for part in created[11:19].split(":")]
+    revision = day.toordinal() * 100000 + clock[0] * 3600 + clock[1] * 60 + clock[2]
     event.update(runtime_id=runtime, binding_id=binding, event_id=f"rss-{runtime}-{day}")
     event["metrics"] = {"state_snapshot": 1}
     event["metadata"].update({
         "runtime_package": "paper_execution_runtime",
         "performance_telemetry": {"status": "no_fills" if fill_count == 0 else "unchanged", "fill_count": fill_count},
         "member_virtual_books": [],
-        "account_facts": {"initial_cash": initial_cash, "cash": cash, "fill_count": fill_count},
+        "account_facts": account_facts if account_facts is not None else {
+            "initial_cash": initial_cash, "cash": cash, "fill_count": fill_count, "ledger_revision": revision,
+            "realized_pnl": 0.0, "total_costs": 0.0, "positions": [dict(r) for r in positions],
+            "binding_lineage": [binding], "turnover_by_session": {}, "unavailable_reason": None},
         "risk_policy_facts": {
             "risk_policy_id": "rp-paper-low-v2",
             "risk_policy_version": "2.0",
@@ -546,6 +563,7 @@ def test_owner_valuation_wins_over_idle_row_and_filled_pool_writes_no_row_before
         cash=99000.0,
         fill_count=1,
         limit=0.20,
+        positions=(OPEN_ROW,),
     )
     open_store.project_event(open_snap)
     open_row = open_store.get("rt-open")["pool_risk_snapshots"][0]
@@ -1007,3 +1025,46 @@ def test_history_read_is_taken_from_the_unclipped_rows_not_the_served_view(tmp_p
     summary = next(iter(store._summaries.values()))
     assert len(prs.served_view(summary)["pool_risk_snapshots"]) == 20
     assert len(prs.equity_history(summary)) == 40
+
+
+def test_account_with_a_published_book_keeps_its_pool_risk_rows_unchanged(tmp_path):
+    """Acceptance 10: an account whose book lists no positions is flat; its row is the same one as before."""
+    store = make(tmp_path)
+    day = date(2026, 11, 25)
+    # never filled: published book with positions [] and fill_count 0
+    store.project_event(_idle_state_snapshot(day, runtime="rt-never", created=f"{day}T06:00:00Z"))
+    never = rows_of(store, "rt-never")
+    assert len(never) == 1
+    assert never[0]["equity"] == 100000.0 and never[0]["equity_basis"] == "flat_never_filled_initial_cash"
+    assert never[0]["gross_notional"] == 0.0 and never[0]["gross_exposure"] == 0.0
+    # filled and closed: book lists no positions with fill_count 2 -> flat from the book cash
+    store.project_event(_idle_state_snapshot(day, runtime="rt-closed", created=f"{day}T06:00:00Z",
+                                             cash=99990.01, fill_count=2))
+    closed = rows_of(store, "rt-closed")
+    assert closed[0]["equity"] == 99990.01 and closed[0]["equity_basis"] == "flat_cash_ledger"
+    assert closed[0]["gross_exposure"] == 0.0
+
+
+def test_account_with_an_unavailable_book_writes_no_flat_row(tmp_path):
+    store = make(tmp_path)
+    day = date(2026, 11, 25)
+    refused = {"initial_cash": None, "cash": None, "fill_count": None, "ledger_revision": None, "realized_pnl": None,
+               "total_costs": None, "positions": None, "binding_lineage": None, "turnover_by_session": None,
+               "unavailable_reason": "paper_ledger_persist_error"}
+    store.project_event(_idle_state_snapshot(day, runtime="rt-refused", created=f"{day}T06:00:00Z",
+                                             account_facts=refused))
+    hb = _event("heartbeat", created_at=f"{day}T06:30:00Z")
+    hb.update(runtime_id="rt-refused", event_id="hb-refused")
+    store.project_event(hb)
+    summary = store.get("rt-refused")
+    assert summary["positions_status"] == "unavailable"
+    assert summary["positions"] == [] and summary["position_count"] is None
+    for row in summary["pool_risk_snapshots"]:  # at most the null row; never a flat valuation
+        assert row["equity"] is None and row["gross_notional"] is None
+        assert row["equity_basis"] == "owner_valuation_missing"
+    # a runtime that published no book at all is not flat either
+    bare = _event("heartbeat", created_at=f"{day}T06:00:00Z")
+    bare.update(runtime_id="rt-nobook", event_id="hb-nobook")
+    store.project_event(bare)
+    for row in store.get("rt-nobook").get("pool_risk_snapshots") or []:
+        assert row["equity"] is None and row["equity_basis"] == "owner_valuation_missing"
