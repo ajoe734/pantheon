@@ -79,13 +79,6 @@
   "g": "refusal without stored book kept as placeholder ledger_book (revision None, empty facts), replaced by first real book",
   "h": "corporate_action_quote_pending hold, both orders; limitation: if the adjusted quote arrived before a book whose quantity moved without a fill, the quote is held until the next quote"
  },
- "test_runs": {
-  "command_env": "scratch venv with pytest, flask, fastapi, httpx, asyncpg (the worker image has none); PostgreSQL absent",
-  "passed": "services/telemetry (all but test_heartbeat_retention.py) + lean_runtime/test_paper_runtime.py + test_expression_inputs.py + scripts/test_check_storage_manifest.py + bff/tests/test_trading_performance_ledger_book.py: 1091 passed, 13 skipped, 31 deselected, 339 subtests passed. Earlier batch: bff test_bff_pm12_positions_unavailable + test_bff_pm12_portfolio_book_contract + trade_journey canonical lifecycle + acceptance/test_paper_ledger_published_positions: 155 passed, 0 failed.",
-  "not_run": "services/telemetry/test_heartbeat_retention.py (31 tests, needs a PostgreSQL cluster; its only change in this task is the removal of the backfill call expectation, retention rules are not changed).",
-  "failed": 0,
-  "xfailed": 0
- },
  "budget": "see budget_measured_offline; no new job, writer, table or file.",
  "rollback_note": "see rollback_check: verified by running the previous release code (26c14c45df) on the file written by the new code, offline.",
  "storage_manifest": "removed the order-fact recovery entry (named deleted _recover_order_facts / paper_order_history); md note updated; check_storage_manifest tests pass",
@@ -236,5 +229,66 @@
   ]
  },
  "converted_tests": "Financial and data rules were kept by publishing a runtime book (real PaperExecutionAlgorithm.published_ledger_book() or the real row shape): positions/cash/fill_count, label maps, series, counters, pool_risk_snapshot flat decision, verified_forward refusal cases, split in both orders, retired-file load, no-book unavailable reasons, trading_performance reason without book. Changed assertions: retired positions_source \"recompute\" -> ledger_book / ledger_book_unavailable with reason; positions asserted from book rows instead of fills; no assertion on a rule that remains was loosened. CI rework: bff/pm12/test_holdings_serving_binding.py built holdings from fills only; its two fixtures now also publish a runtime_state_snapshot book with the same rows, quantity, price, costs and cash; assertions unchanged.",
- "reports_note": "earlier sub-agent working reports (which still counted 1 xfailed / 2 failed tests) were removed from this file; current results are in test_runs."
+ "reports_note": "See resume_20261220 for current results and outstanding scope blockers. test_runs_20261215 contains the earlier validation.",
+ "resume_20261220": {
+  "sync": "Merged origin/dev 0673348d911e405d44629d05f124f644acf2c9d2 into PR #8994 at 59462a9146c348cb041f5d71f18da27cd9702e34. #8958 and #8986 were already ancestors of 3121f70718. No production change in this resume.",
+  "ci_run_49676843021_attempt_1": {
+   "head": "3121f70718e4e1a71900c0bee036a08fe560b5c3",
+   "smoke_step_18_and_misc_step_6": "Jobs 153018302699 and 153018614431 failed services/execution/lean_runtime/test_futures_session_inputs.py::ProducerRuntimeFuturesWiringIntegrationTests::test_summary_projection_and_drift_see_futures_valuation at line 1149. Reproduced after sync. The runtime book contains two ssf:SRF:202611 contracts. None of the ten projected events includes account_facts. The summary returns ledger_book_missing, leaving no row for valuation assertions.",
+   "sweep_shard_0_step_5": "Job 153018614374 failed acceptance/test_pool_risk_snapshot_day.py::test_never_filled_runtime_with_heartbeats_and_one_state_snapshot_passes_check at line 254. Reproduced after sync. The snapshot supplies initial_cash, cash and fill_count only. Without a ledger revision and explicit empty positions the summary cannot establish a flat account. Equity is None instead of 100000.0.",
+   "scope_blocker": "Both test files are missing from the canonical artifacts. Request both paths for fixture updates to publish the runtime book and retain all valuation assertions. No changes to those files or fallback logic.",
+   "local_reproduction": "pytest -q --tb=short -ra on both node IDs above plus services/control-plane/bff/pm12/test_holdings_serving_binding.py returned 1. Both CI failures reproduced and all four PM12 tests passed."
+  },
+  "four_account_comparison": {
+   "method": "Offline RecordedBookReplay.replay(i), i=0..3, against the task and the same inputs with origin/dev runtime_summary.py and pool_risk_snapshot.py plus its pool_policy.json. Compared the union of served keys including nested values. Each replay starts with heartbeat and snapshot only, without the fill stream. The stored SHA-256 regression against 53435be0a8 is a separate baseline.",
+   "differences": "Only three added keys on each cold replay. _counted_fill_total is 0 because no fills were ingested. executed_trade_count and total_trades take the published fill count per AC7. All common keys match exactly, including ledger_book.paper_account, positions, ledger_cash and one pool_risk_snapshots row per account.",
+   "runtime_fill_count_open_rows_before_keys_after_keys": [
+    [
+     "rt-3252fa75",
+     6,
+     0,
+     48,
+     51
+    ],
+    [
+     "rt-3b65a843",
+     8,
+     0,
+     48,
+     51
+    ],
+    [
+     "rt-ad81501b",
+     8,
+     0,
+     48,
+     51
+    ],
+    [
+     "rt-persona-paper-9a93b9d77c9fb6cbafb8",
+     1,
+     1,
+     49,
+     52
+    ]
+   ]
+  },
+  "focused": "48 passed, 35 subtests passed. Includes both split orders, missing, superseded and refused books, binding proof, other-account and duplicate fills, cold replay, retired state migration, paper history routes and optional pool equity history.",
+  "residual": "The pre-existing TestMainRoutes.test_runtime_summary_include_pool_equity_history_and_unknown_include returns 404 in a selection with no preceding lean-worker-1 event. Including test_paper_heartbeat_updates_runtime_summary_route supplies the shared class fixture and restores 200. History tests left unchanged.",
+  "hosted_pending": "After release the operator checks startup for removed-recovery warnings and runs acceptance/probes/paper-ledger-published-positions for every live account. The coordinator records the first subsequent pool publish. No hosted access.",
+  "declared_regressions": {
+   "command": "python -m pytest -v --tb=short -rs --durations=8 services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py services/telemetry/test_runtime_summary_positions_from_ledger.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_trade_episode_projection.py services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_heartbeat_retention.py services/telemetry/test_main_routes.py services/telemetry/test_pool_risk_snapshot.py services/control-plane/bff/tests/test_trading_performance_ledger_book.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/execution/lean_runtime/test_expression_inputs.py services/execution/lean_runtime/test_paper_runtime.py services/trade_journey/test_canonical_paper_lifecycle_integration.py acceptance/test_paper_ledger_published_positions.py services/control-plane/bff/pm12/test_holdings_serving_binding.py scripts/test_check_storage_manifest.py",
+   "result": "Exit 0 in 651.58 seconds. 879 passed, 319 subtests passed, 47 warnings, one opt-in benchmark skipped. All four PM12 tests and all 31 PostgreSQL heartbeat retention tests passed. scripts/check_storage_manifest.py passed for 397 entries. git diff --check passed.",
+   "additional_sweep": "An additional run including the entire services/telemetry directory together with the non-telemetry tests above reached the 420 second timeout (exit 124). No pass claimed for the broader suite.",
+   "opt_in": "PANTHEON_RUN_PERSIST_COST_BENCHMARK=1 python -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py::TestRuntimeSummaryPersistCost::test_ac5_local_measurement_4mb_store_cpu_and_write_bytes_before_and_after exited 1. After-mode CPU was 0.192 cores against a limit below 0.1. No thresholds changed.",
+   "cpu_followup": "Separate run_local_persist_cost_benchmark() calls using each revision's telemetry and its own fixture, same environment. In delta mode, dev 0673348d91 used 0.1124 cores on 4,124,741 bytes and task 59462a9146 used 0.1087 cores on 4,238,769 bytes. Both exceeded 0.1. Both wrote 0.0544 MiB/s with 40 delta appends and zero full rewrites over 12 s. These offline samples with different fixture sizes do not establish a CPU regression or satisfy the opt-in threshold."
+  }
+ },
+ "test_runs_20261215": {
+  "command_env": "scratch venv with pytest, flask, fastapi, httpx, asyncpg (the worker image has none); PostgreSQL absent",
+  "passed": "services/telemetry (all but test_heartbeat_retention.py) + lean_runtime/test_paper_runtime.py + test_expression_inputs.py + scripts/test_check_storage_manifest.py + bff/tests/test_trading_performance_ledger_book.py: 1091 passed, 13 skipped, 31 deselected, 339 subtests passed. Earlier batch: bff test_bff_pm12_positions_unavailable + test_bff_pm12_portfolio_book_contract + trade_journey canonical lifecycle + acceptance/test_paper_ledger_published_positions: 155 passed, 0 failed.",
+  "not_run": "services/telemetry/test_heartbeat_retention.py (31 tests, needs a PostgreSQL cluster; its only change in this task is the removal of the backfill call expectation, retention rules are not changed).",
+  "failed": 0,
+  "xfailed": 0
+ }
 }
