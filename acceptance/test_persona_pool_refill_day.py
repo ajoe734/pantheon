@@ -31,7 +31,8 @@ def packet(pid, day, *, version=18, demands=("rd-1",), count=0, short=("no_live_
             "act": {"discovery": discovery if discovery is not None else
                     [{"demand_id": d, "matched": 0, "reason": SEED, "actions": []} for d in demands],
                     "receipts": receipts or [], "publication": publication or {"status": "unchanged"}}}
-    return {"packet_id": f"{pid}-{day}", "persona_ids": [pid], "producer": {"cron_run_at_ms": ts}, "pool_autonomy": pool}
+    return {"packet_id": f"{pid}-{day}", "tenant_id": "t1", "persona_ids": [pid],
+            "producer": {"cron_run_at_ms": ts}, "pool_autonomy": pool}
 
 
 def body(packets, status=None):
@@ -68,11 +69,17 @@ def candidate_cycles(pid="p1", member="art-1"):
                "request_id": "rq-1", "decision_id": "d-1"}
     admit = {"route": probe.ADMIT_ROUTE, "action": "admit", "status": "applied", "pool_version": 19,
              "consultation_memo_id": "memo-1"}
-    return [
+    cycles = [
         packet(pid, "2026-12-04", count=1, receipts=[consult]),
         packet(pid, "2026-12-08", count=1, receipts=[admit],
                decide={"kind": "admit_trial", "candidate": {"artifact_ref": member}}),
-    ], {"data": {"published": {"19": {"pool_version": 19, "status": "published", "members": [{"artifact_ref": member}],
+    ]
+    for cycle in cycles:
+        cycle["pool_autonomy"]["orient"]["registration_trace"] = {
+            "tenant_id": "t1", "demands": {"rd-1": [
+                {"status": "approved", "attempt_id": member, "registry_id": member, "candidate_ref": member,
+                 "approval_decision_id": "apv-1", "baseline_ref": "apv-1"}]}}
+    return cycles, {"data": {"published": {"19": {"pool_version": 19, "status": "published", "members": [{"artifact_ref": member}],
                                       "envelope_artifact_id": "env-1", "envelope_version": "v7"}}}}
 
 
@@ -180,6 +187,78 @@ def test_registration_failure_repeated_is_stalled_without_reason_text():
     assert st["status"] == "failed" and st["reason"].startswith("stalled:registration_failed:register_candidate")
     assert st["values"]["reason_readable"] is False
     assert stage(run([packet("p1", d, discovery=fail) for d in days[-3:]]), "p1", "registered")["status"] == "pending"
+
+
+@pytest.mark.parametrize("action", probe.TICKET_ACTIONS)
+@pytest.mark.parametrize("count", [0, 1])
+def test_ticket_and_unrelated_count_are_not_registration(action, count):
+    discovery = [{"demand_id": "rd-1", "matched": 1, "actions": [
+        {"action": action, "match_id": "m1", "status": "already_exists"}]}]
+    rows = [packet("p1", day, count=count, discovery=discovery) for day in ("2026-12-02", "2026-12-08")]
+    report = run(rows)
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["values"]["action"]["match_id"] == "m1"
+    assert reg["reason"] == ("unreadable:registration_readback" if count else "stalled:search_only")
+    assert stage(report, "p1", "candidate_visible")["status"] != "passed"
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, a: t.update(tenant_id="foreign"),
+    lambda t, a: t["demands"].update({"other": t["demands"].pop("rd-1")}),
+    lambda t, a: a.update(attempt_id="foreign"),
+    lambda t, a: a.update(candidate_ref="foreign"),
+    lambda t, a: a.update(baseline_ref="foreign"),
+    lambda t, a: a.update(approval_decision_id=""),
+    lambda t, a: a.pop("candidate_ref"),
+    lambda t, a: t["demands"]["rd-1"].append(a),
+])
+def test_mismatched_or_partial_trace_fails_closed(change):
+    packets, _ = candidate_cycles()
+    trace = packets[-1]["pool_autonomy"]["orient"]["registration_trace"]
+    change(trace, trace["demands"]["rd-1"][0])
+    report = run(packets)
+    assert stage(report, "p1", "registered")["reason"] == "unreadable:registration_identity_mismatch"
+    assert stage(report, "p1", "candidate_visible")["status"] != "passed"
+    assert "foreign" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_registration_does_not_imply_candidate_sync(count):
+    packets, _ = candidate_cycles()
+    for row in packets:
+        orient = row["pool_autonomy"]["orient"]
+        orient["candidate_count"] = count
+        orient["registration_trace"]["demands"]["rd-1"][0]["candidate_ref"] = None
+    report = run(packets)
+    assert stage(report, "p1", "registered")["status"] == "passed"
+    assert stage(report, "p1", "candidate_visible")["reason"] == "registered_not_visible"
+    assert report["verdict"] != "passed"
+
+
+def test_no_visible_candidate_with_zero_count_or_unrelated_admission():
+    packets, _ = candidate_cycles()
+    packets[-1]["pool_autonomy"]["orient"]["candidate_count"] = 0
+    assert stage(run(packets), "p1", "candidate_visible")["status"] == "failed"
+    packets[-1]["pool_autonomy"]["orient"]["candidate_count"] = 1
+    packets[-1]["pool_autonomy"]["decide"]["candidate"]["artifact_ref"] = "other"
+    assert stage(run(packets), "p1", "admitted")["reason"] == "admission_candidate_mismatch"
+
+
+def test_all_personas_have_reasons_in_state_probe_tail():
+    rows = []
+    for pid, outcome in (("p1", "registration_refused"), ("p2", "missing_readback"), ("p3", "approved")):
+        for day in ("2026-12-02", "2026-12-08"):
+            row = packet(pid, day)
+            attempt = {"status": outcome, "attempt_id": "art-1"}
+            if outcome == "approved":
+                attempt.update(registry_id="art-1", candidate_ref=None, approval_decision_id="a", baseline_ref="a")
+            row["pool_autonomy"]["orient"]["registration_trace"] = {
+                "tenant_id": "t1", "demands": {"rd-1": [attempt]}}
+            rows.append(row)
+    tail = probe.render(run(rows))[-2000:]
+    assert "STALLED p1 at registered reason=stalled:registration_refused" in tail
+    assert "STALLED p2 at registered reason=unreadable:registration_readback" in tail
+    assert "STALLED p3 at candidate_visible reason=stalled:registered_not_visible" in tail
 
 
 def test_unreadable_stage_fails_never_skipped():
