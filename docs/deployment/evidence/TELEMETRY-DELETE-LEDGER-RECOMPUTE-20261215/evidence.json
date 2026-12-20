@@ -229,7 +229,16 @@
   ]
  },
  "converted_tests": "Financial and data rules were kept by publishing a runtime book (real PaperExecutionAlgorithm.published_ledger_book() or the real row shape): positions/cash/fill_count, label maps, series, counters, pool_risk_snapshot flat decision, verified_forward refusal cases, split in both orders, retired-file load, no-book unavailable reasons, trading_performance reason without book. Changed assertions: retired positions_source \"recompute\" -> ledger_book / ledger_book_unavailable with reason; positions asserted from book rows instead of fills; no assertion on a rule that remains was loosened. CI rework: bff/pm12/test_holdings_serving_binding.py built holdings from fills only; its two fixtures now also publish a runtime_state_snapshot book with the same rows, quantity, price, costs and cash; assertions unchanged.",
- "reports_note": "See resume_20261220 for current results and outstanding scope blockers. test_runs_20261215 contains the earlier validation.",
+ "reports_note": "The artifact contract now includes both fixtures. See fixture_validation_20261220 for the rerun after the earlier scope blocker in resume_20261220.",
+ "fixture_validation_20261220": {
+  "base": "PR #8994 retained c84cbac2a3cedc513bc78414588feda800878e84 and merged dev 99a0c513ce81f4f8ced6bca9b2ace355fd3259ee at f95ce1a7b271323e5c02be85bf134cdf69b133be.",
+  "reproduction": "Run 50589979417 failed Smoke step 18, misc step 6 and sweep shard 0 step 5. On f95ce1a7b2, pytest -q --tb=short on the two node IDs in ci_run_49676843021_attempt_1 exited 1. The futures row was absent and idle equity was null. Both passed after the fixture changes.",
+  "futures": "The test emits runtime_state_snapshot with the service's full _account_facts() after opening and before valuation. Added assertions for ledger_book as source and quantity 2. The original PnL, mark, freshness and drift checks remain.",
+  "idle": "The never-filled account publishes revision 1 with explicit empty positions and the complete zero-fill account facts. All equity, exposure, policy and probe assertions remain. test_account_with_an_unavailable_book_writes_no_flat_row covers refused and absent books.",
+  "audit": "The worker_commit record for 3fea355881aab0dd0b26d74e319d9c1d5a547924 matches the two test paths in scope and staged. No production or writer changes in this revision.",
+  "command": "python -m pytest -q --tb=short -ra services/execution/lean_runtime/test_futures_session_inputs.py acceptance/test_pool_risk_snapshot_day.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_facts_without_recompute.py services/control-plane/bff/pm12/test_holdings_serving_binding.py",
+  "result": "Exit 0 with 157 tests and 65 subtests passed, 3 deprecation warnings. Storage manifest passed with 397 entries. Hosted checks and first pool publish remain pending."
+ },
  "resume_20261220": {
   "sync": "Merged origin/dev 0673348d911e405d44629d05f124f644acf2c9d2 into PR #8994 at 59462a9146c348cb041f5d71f18da27cd9702e34. #8958 and #8986 were already ancestors of 3121f70718. No production change in this resume.",
   "ci_run_49676843021_attempt_1": {
