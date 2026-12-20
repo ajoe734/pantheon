@@ -335,8 +335,8 @@ def entries(*ids):
 
 
 def setup_search(tmp_path, *, templates=None, family_budget=500, run_budget=50, gate=None,
-                 memory_limit_bytes=2 * 1024**3):
-    store = ResearchDemandStore(tmp_path / 'demands.json')
+                 memory_limit_bytes=2 * 1024**3, now=None):
+    store = ResearchDemandStore(tmp_path / 'demands.json', now=now)
     demand = store.open('tenant-a', BODY)
     gate = gate or SharedReplicationGate(trial_counter_path=tmp_path / 'trials.json',
                                          backtest_run_store=SharedBacktestRunStore(tmp_path / 'runs.json'))
