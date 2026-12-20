@@ -9,8 +9,11 @@ frequency invariance, to_public_dict checks, and protocol witness compatibility.
 
 from __future__ import annotations
 
+import fcntl
 from hashlib import sha256
 import json
+import os
+import threading
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2978,3 +2981,354 @@ def test_minute_reprojection_updates_observed_at_once_and_preserves_multiday_and
     if mode != "journal":
         assert keep_snap._backend.total_changes() == changes_daily
     assert keep_snap.get("2330.TWSE", DAILY_SNAPSHOT_DATASET).observed_at == f"{DAY}T09:00:00Z"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_interleaved_projection_stale_candidate_rechecked_under_lock_across_modes(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    bars = _bars("2330", DAY, close=104.0)
+    expected_closes = [r["close"] for r in bars][-60:]
+    off_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_il_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_tpex = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_il_tpex",
+            [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_fail = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_il_fail",
+            [_line(_quote("2330.TWSE", day=DAY, close=150.0, high=150.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    # Subcase 1a: A prepares 2330.TWSE (09:00Z) and pauses right before run_minute_projection_transaction;
+    # B corrects to 2330.TPEX (09:05Z) and completes projection; then A resumes.
+    module_a = _load_source_main(monkeypatch, tmp_path / "svc_a")
+    client_a = TestClient(module_a.app)
+    store_b = module_a.runtime.latest_market_snapshot_store
+    store_a = LatestMarketSnapshotStore(store_b.path, store_mode=mode)
+    istore_a = _store(tmp_path / "intraday_a")
+    istore_a.put_symbol_day("2330", DAY, bars)
+
+    rep_b: dict[str, Any] = {}
+    res_b_holder: dict[str, Any] = {}
+    after_b_counts: dict[str, int | None] = {}
+    orig_txn_a = store_a.run_minute_projection_transaction
+
+    def _paused_txn_a(fn: Any, *, may_write: bool = True) -> Any:
+        res_b_holder["results"] = reconcile_day(
+            istore_a,
+            off_tpex,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=store_b,
+            projection_report=rep_b,
+        )
+        after_b_counts["lines"] = _journal_line_count(store_b) if mode != "sqlite" else None
+        after_b_counts["changes"] = store_b._backend.total_changes() if mode != "journal" else None
+        after_b_counts["changes_a"] = store_a._backend.total_changes() if mode != "journal" else None
+        return orig_txn_a(fn, may_write=may_write)
+
+    monkeypatch.setattr(store_a, "run_minute_projection_transaction", _paused_txn_a)
+    rep_a: dict[str, Any] = {}
+    res_a = reconcile_day(
+        istore_a,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW,
+        snapshot_store=store_a,
+        projection_report=rep_a,
+    )
+    assert [r.outcome for r in res_a] == ["pass"] and res_a[0].official_market == "TWSE"
+    res_b = res_b_holder["results"]
+    assert [r.outcome for r in res_b] == ["pass"] and res_b[0].official_market == "TPEX"
+    assert rep_a["projected_symbol_days"] == 0
+    assert rep_a["updated_snapshot_count"] == 0
+    assert rep_a["withdrawn"] == []
+    assert rep_a["withheld"] == [{"symbol": "2330", "session_date": DAY, "reason": "stale_reconciliation_result"}]
+    if mode != "sqlite":
+        assert _journal_line_count(store_b) == after_b_counts["lines"]
+    if mode != "journal":
+        assert store_b._backend.total_changes() == after_b_counts["changes"]
+        assert store_a._backend.total_changes() == after_b_counts["changes_a"]
+    rec_a = read_record(istore_a, "2330", DAY)
+    assert rec_a is not None and rec_a["reconciled_at"] == "2026-11-10T09:05:00Z"
+
+    def _assert_1a(stage: str) -> None:
+        fresh_a = LatestMarketSnapshotStore(store_b.path, store_mode=mode)
+        for label, s in (("store_a", store_a), ("store_b", store_b), ("fresh", fresh_a)):
+            assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"], (mode, stage, label)
+            for bad in ("2330.TWSE", "2330.TW"):
+                assert s.get(bad, MINUTE_SNAPSHOT_DATASET) is None, (mode, stage, label, bad)
+            if mode == "dual":
+                assert s.snapshot_current_stats()["mismatch_count"] == 0, (mode, stage, label)
+        for alias in ("2330", "2330.TPEX", "2330.TWO"):
+            resp = _get(client_a, alias)
+            assert resp.status_code == 200, (mode, stage, alias, resp.text)
+            body = resp.json()
+            assert body["closes"] == expected_closes
+            assert body["observed_at"] == res_b[0].bar_availability_ts
+        for bad in ("2330.TWSE", "2330.TW"):
+            assert _get(client_a, bad).status_code == 404, (mode, stage, bad)
+
+    _assert_1a("before_reload")
+    store_a.reload()
+    store_b.reload()
+    _assert_1a("after_reload")
+
+    # Subcase 1b: TWSE is published; A reruns pass and pauses before run_minute_projection_transaction;
+    # B fails with official close=150 (quarantining and withdrawing); then A resumes.
+    module_b = _load_source_main(monkeypatch, tmp_path / "svc_b")
+    client_b = TestClient(module_b.app)
+    store_b2 = module_b.runtime.latest_market_snapshot_store
+    store_a2 = LatestMarketSnapshotStore(store_b2.path, store_mode=mode)
+    istore_b = _store(tmp_path / "intraday_b")
+    istore_b.put_symbol_day("2330", DAY, bars)
+
+    res_pub = reconcile_day(
+        istore_b, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=store_b2
+    )
+    assert [r.outcome for r in res_pub] == ["pass"]
+    for alias in ("2330", "2330.TWSE"):
+        resp = _get(client_b, alias)
+        assert resp.status_code == 200 and len(resp.json()["closes"]) == 60
+
+    rep_b_fail: dict[str, Any] = {}
+    after_fail_counts: dict[str, int | None] = {}
+    orig_txn_a2 = store_a2.run_minute_projection_transaction
+
+    def _paused_txn_a2(fn: Any, *, may_write: bool = True) -> Any:
+        res_b_fail = reconcile_day(
+            istore_b,
+            off_fail,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=store_b2,
+            projection_report=rep_b_fail,
+        )
+        assert [r.outcome for r in res_b_fail] == ["fail"]
+        assert read_reconciled_rows(istore_b, "2330", DAY) == []
+        after_fail_counts["lines"] = _journal_line_count(store_b2) if mode != "sqlite" else None
+        after_fail_counts["changes"] = store_b2._backend.total_changes() if mode != "journal" else None
+        after_fail_counts["changes_a2"] = store_a2._backend.total_changes() if mode != "journal" else None
+        return orig_txn_a2(fn, may_write=may_write)
+
+    monkeypatch.setattr(store_a2, "run_minute_projection_transaction", _paused_txn_a2)
+    rep_a_rerun: dict[str, Any] = {}
+    res_a_rerun = reconcile_day(
+        istore_b,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: NOW + timedelta(minutes=2),
+        snapshot_store=store_a2,
+        projection_report=rep_a_rerun,
+    )
+    assert [r.outcome for r in res_a_rerun] == ["pass"] and res_a_rerun[0].unchanged is True
+    assert rep_a_rerun["projected_symbol_days"] == 0
+    assert rep_a_rerun["updated_snapshot_count"] == 0
+    assert rep_a_rerun["withdrawn"] == []
+    assert rep_a_rerun["withheld"] == [{"symbol": "2330", "session_date": DAY}]
+    if mode != "sqlite":
+        assert _journal_line_count(store_b2) == after_fail_counts["lines"]
+    if mode != "journal":
+        assert store_b2._backend.total_changes() == after_fail_counts["changes"]
+        assert store_a2._backend.total_changes() == after_fail_counts["changes_a2"]
+    assert read_reconciled_rows(istore_b, "2330", DAY) == []
+
+    def _assert_1b(stage: str, *, check_fresh: bool) -> None:
+        stores: list[tuple[str, LatestMarketSnapshotStore]] = [("store_a2", store_a2), ("store_b2", store_b2)]
+        if check_fresh:
+            stores.append(("fresh", LatestMarketSnapshotStore(store_b2.path, store_mode=mode)))
+        for label, s in stores:
+            assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == [], (mode, stage, label)
+            for sym in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+                assert s.get(sym, MINUTE_SNAPSHOT_DATASET) is None, (mode, stage, label, sym)
+            if mode == "dual":
+                assert s.snapshot_current_stats()["mismatch_count"] == 0, (mode, stage, label)
+        for sym in ("2330", "2330.TWSE", "2330.TW", "2330.TPEX", "2330.TWO"):
+            assert _get(client_b, sym).status_code == 404, (mode, stage, sym)
+
+    _assert_1b("before_reload", check_fresh=False)
+    store_a2.reload()
+    store_b2.reload()
+    if mode == "sqlite":
+        # Clean shutdown flush: runtime.py sets export_min_interval_seconds=3600, so opening a new
+        # sqlite store on an empty DB without flushing first triggers pre-existing
+        # _seed_sqlite_from_journal() re-seeding from the stale compat export (tracked as residual).
+        store_b2.flush_export()
+    _assert_1b("after_reload", check_fresh=True)
+
+
+def test_dual_mode_shadow_apply_serialized_under_flock_across_instances(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "dual")
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    store_a = module.runtime.latest_market_snapshot_store
+    store_b = LatestMarketSnapshotStore(store_a.path, store_mode="dual")
+    istore = _store(tmp_path / "intraday")
+    bars = _bars("2330", DAY, close=104.0)
+    expected_closes = [r["close"] for r in bars][-60:]
+    istore.put_symbol_day("2330", DAY, bars)
+
+    off_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_dual_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_tpex = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_dual_tpex",
+            [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    a_in_shadow = threading.Event()
+    release_a = threading.Event()
+    b_entered_txn = threading.Event()
+    b_finished = threading.Event()
+    apply_order: list[str] = []
+    lock_held_in_shadow: list[bool] = []
+    thread_results: dict[str, Any] = {}
+    thread_errors: list[tuple[str, BaseException]] = []
+
+    orig_shadow_a = store_a._shadow_apply
+    orig_shadow_b = store_b._shadow_apply
+    orig_txn_b = store_b.run_minute_projection_transaction
+
+    def _wrapped_shadow_a(upserts: Any, deletes: Any) -> None:
+        probe_fd = os.open(store_a.path, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_held_in_shadow.append(True)
+            else:
+                fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                lock_held_in_shadow.append(False)
+        finally:
+            os.close(probe_fd)
+        a_in_shadow.set()
+        release_a.wait(5.0)
+        apply_order.append("A")
+        orig_shadow_a(upserts, deletes)
+
+    def _wrapped_txn_b(fn: Any, *, may_write: bool = True) -> Any:
+        b_entered_txn.set()
+        return orig_txn_b(fn, may_write=may_write)
+
+    def _wrapped_shadow_b(upserts: Any, deletes: Any) -> None:
+        apply_order.append("B")
+        orig_shadow_b(upserts, deletes)
+
+    monkeypatch.setattr(store_a, "_shadow_apply", _wrapped_shadow_a)
+    monkeypatch.setattr(store_b, "run_minute_projection_transaction", _wrapped_txn_b)
+    monkeypatch.setattr(store_b, "_shadow_apply", _wrapped_shadow_b)
+
+    def _run_a() -> None:
+        try:
+            thread_results["A"] = reconcile_day(
+                istore, off_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=store_a
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            thread_errors.append(("A", exc))
+
+    def _run_b() -> None:
+        try:
+            thread_results["B"] = reconcile_day(
+                istore,
+                off_tpex,
+                DAY,
+                CFG,
+                symbols=["2330"],
+                clock=lambda: NOW + timedelta(minutes=5),
+                snapshot_store=store_b,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            thread_errors.append(("B", exc))
+        finally:
+            b_finished.set()
+
+    t_a = threading.Thread(target=_run_a, name="dual-shadow-a")
+    t_b = threading.Thread(target=_run_b, name="dual-shadow-b")
+    try:
+        t_a.start()
+        assert a_in_shadow.wait(5.0), "thread A never entered _shadow_apply"
+        t_b.start()
+        assert b_entered_txn.wait(5.0), "thread B never entered run_minute_projection_transaction"
+        assert not b_finished.wait(0.15), "thread B bypassed flock while thread A was in _shadow_apply"
+    finally:
+        release_a.set()
+        t_a.join(timeout=10.0)
+        if t_b.ident is not None:
+            t_b.join(timeout=10.0)
+
+    assert not thread_errors, thread_errors
+    assert lock_held_in_shadow == [True]
+    assert apply_order == ["A", "B"]
+    res_b = thread_results["B"]
+    assert [r.outcome for r in res_b] == ["pass"] and res_b[0].official_market == "TPEX"
+
+    # Before reload(): SQLite already reflects TPEX only (no stale TWSE resurrection).
+    assert store_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    assert store_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    bare_before = _get(client, "2330")
+    assert bare_before.status_code == 200, bare_before.text
+    bare_before_body = bare_before.json()
+    assert bare_before_body["closes"] == expected_closes
+    assert bare_before_body["observed_at"] == res_b[0].bar_availability_ts
+    for alias in ("2330.TPEX", "2330.TWO"):
+        resp = _get(client, alias)
+        assert resp.status_code == 200, (alias, resp.text)
+        assert _body_without_symbol(resp.json()) == _body_without_symbol(bare_before_body)
+    for stale in ("2330.TWSE", "2330.TW"):
+        assert _get(client, stale).status_code == 404, stale
+    for alias in ("2330", "2330.TPEX", "2330.TWO"):
+        got = store_b.get(alias, MINUTE_SNAPSHOT_DATASET)
+        assert got is not None and got.observed_at == res_b[0].bar_availability_ts
+    for stale in ("2330.TWSE", "2330.TW"):
+        assert store_b.get(stale, MINUTE_SNAPSHOT_DATASET) is None
+    assert store_b.snapshot_current_stats()["mismatch_count"] == 0
+
+    # After reload(): all instances and HTTP agree with zero mismatches.
+    store_a.reload()
+    store_b.reload()
+    fresh = LatestMarketSnapshotStore(store_a.path, store_mode="dual")
+    for label, s in (("store_a", store_a), ("store_b", store_b), ("fresh", fresh)):
+        assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"], label
+        assert s.snapshot_current_stats()["mismatch_count"] == 0, label
+    for alias in ("2330", "2330.TPEX", "2330.TWO"):
+        resp = _get(client, alias)
+        assert resp.status_code == 200, ("after_reload", alias, resp.text)
+        assert resp.json()["closes"] == expected_closes
+        assert resp.json()["observed_at"] == res_b[0].bar_availability_ts
+    for stale in ("2330.TWSE", "2330.TW"):
+        assert _get(client, stale).status_code == 404, ("after_reload", stale)

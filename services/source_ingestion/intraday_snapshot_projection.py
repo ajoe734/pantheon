@@ -315,10 +315,10 @@ def project_reconciled_minute_snapshots(
 ) -> dict[str, Any]:
     """Project reconciled ``pass`` symbol-days into the minute-keyed latest snapshot store.
 
-    All snapshot reads, supersede checks, withdrawals, and writes execute inside one
-    ``store.run_minute_projection_transaction`` so decisions cannot observe stale state
-    relative to the locked commit.  See module docstring for the ``#9009`` sidecar
-    ``official_market`` trust boundary.
+    Sidecar verification, hash-verified row loading, grouping, supersede checks,
+    withdrawals, and writes all execute inside one ``store.run_minute_projection_transaction``
+    so decisions cannot observe stale sidecar or snapshot state relative to the locked
+    commit.  See module docstring for the ``#9009`` sidecar ``official_market`` trust boundary.
     """
     raw_passed: list[ReconciliationResult] = []
     non_passed: list[ReconciliationResult] = []
@@ -333,89 +333,105 @@ def project_reconciled_minute_snapshots(
             non_passed.append(res)
     raw_passed.sort(key=lambda r: (r.session_date, _safe_symbol(r.symbol), str(r.official_market or "")))
 
-    # 1. Verification pass: exclude stale, invalid, unknown-market, and unreadable-row results
-    #    before grouping so they never fabricate conflicts or ambiguities with active sources.
-    deferred_withdrawals: list[tuple[ReconciliationResult, str]] = []
-    grouped_by_bare_day: dict[tuple[str, str], list[_VerifiedCandidate]] = {}
-    for res in raw_passed:
-        source_symbol = _safe_symbol(res.symbol)
-        bare = _bare(res.symbol)
-        day = res.session_date
-        rec = read_record(intraday_store, source_symbol, day)
-        projected_symbol = _projected_symbol(res)
-        if _is_active_pass_record(rec):
-            assert rec is not None
-            if not _result_matches_record(res, rec, source_symbol):
-                withheld.append(
-                    {
-                        "symbol": source_symbol,
-                        "session_date": day,
-                        "reason": "stale_reconciliation_result",
-                    }
-                )
-                continue
-            if projected_symbol is None:
-                withheld.append({"symbol": bare, "session_date": day, "reason": "unknown_official_market"})
-                deferred_withdrawals.append((res, "unknown_official_market"))
-                continue
-            rows = read_reconciled_rows(intraday_store, source_symbol, day)
-            if not rows or any(str(r.get("symbol") or "").strip().upper() != source_symbol for r in rows):
-                withheld.append({"symbol": source_symbol, "session_date": day})
-                deferred_withdrawals.append((res, "withheld"))
-                continue
-            grouped_by_bare_day.setdefault((bare, day), []).append(
-                _VerifiedCandidate(
-                    res=res,
-                    source_symbol=source_symbol,
-                    bare=bare,
-                    projected_symbol=projected_symbol,
-                    sha=str(rec["shard_sha256"]),
-                    rec=rec,
-                    rows=rows,
-                )
-            )
-        else:
-            if projected_symbol is None:
-                withheld.append({"symbol": bare, "session_date": day, "reason": "unknown_official_market"})
-                deferred_withdrawals.append((res, "unknown_official_market"))
-            else:
-                withheld.append({"symbol": source_symbol, "session_date": day})
-                deferred_withdrawals.append((res, "withheld"))
-
-    # 2. Pure grouping pass: split verified candidates into conflict/ambiguity withdrawals
-    #    and single candidates before acquiring the snapshot projection lock.
-    conflicting_withdrawals: list[tuple[str, str]] = []
-    ambiguous_withdrawals: list[tuple[str, str]] = []
-    single_candidates: list[_VerifiedCandidate] = []
-    for bare, day in sorted(grouped_by_bare_day):
-        group = grouped_by_bare_day[(bare, day)]
-        projected_symbols = {c.projected_symbol for c in group}
-        if len(projected_symbols) > 1:
-            for c in group:
-                withheld.append({"symbol": bare, "session_date": day, "reason": "conflicting_official_market"})
-            conflicting_withdrawals.append((bare, day))
-            continue
-        seen_keys: set[tuple[str, str, str | None, str | None]] = set()
-        deduped: list[_VerifiedCandidate] = []
-        for c in group:
-            dedupe_key = (c.source_symbol, c.sha, c.res.reconciled_at, c.res.bar_availability_ts)
-            if dedupe_key not in seen_keys:
-                seen_keys.add(dedupe_key)
-                deduped.append(c)
-        projected_symbol = deduped[0].projected_symbol
-        if len(deduped) > 1:
-            for c in deduped:
-                withheld.append({"symbol": c.source_symbol, "session_date": day, "reason": "ambiguous_minute_sources"})
-            ambiguous_withdrawals.append((projected_symbol, day))
-            continue
-        single_candidates.append(deduped[0])
-
-    # 3. Single locked snapshot transaction: supersede checks, withdrawals, and writes
-    #    all operate on the same synced snapshot view.
+    # Single locked snapshot transaction: sidecar verification, hash-verified row loading,
+    # grouping, supersede checks, withdrawals, and writes all operate under the lock.
     projected = 0
     updated = 0
-    if conflicting_withdrawals or ambiguous_withdrawals or single_candidates or non_passed or deferred_withdrawals:
+    if raw_passed or non_passed:
         def _apply(txn: Any) -> tuple[int, int]:
+            # 1. Verification pass inside lock: exclude stale, invalid, unknown-market, and
+            #    unreadable-row results before grouping so they never fabricate conflicts or
+            #    ambiguities with active sources.
+            deferred_withdrawals: list[tuple[ReconciliationResult, str]] = []
+            grouped_by_bare_day: dict[tuple[str, str], list[_VerifiedCandidate]] = {}
+            for res in raw_passed:
+                source_symbol = _safe_symbol(res.symbol)
+                bare = _bare(res.symbol)
+                day = res.session_date
+                rec = read_record(intraday_store, source_symbol, day)
+                projected_symbol = _projected_symbol(res)
+                if _is_active_pass_record(rec):
+                    assert rec is not None
+                    if not _result_matches_record(res, rec, source_symbol):
+                        withheld.append(
+                            {
+                                "symbol": source_symbol,
+                                "session_date": day,
+                                "reason": "stale_reconciliation_result",
+                            }
+                        )
+                        continue
+                    if projected_symbol is None:
+                        withheld.append({"symbol": bare, "session_date": day, "reason": "unknown_official_market"})
+                        deferred_withdrawals.append((res, "unknown_official_market"))
+                        continue
+                    rows = read_reconciled_rows(intraday_store, source_symbol, day)
+                    if not rows or any(
+                        str(r.get("symbol") or "").strip().upper() != source_symbol
+                        or r.get("reconciled_at") != rec.get("reconciled_at")
+                        for r in rows
+                    ):
+                        rec_now = read_record(intraday_store, source_symbol, day)
+                        if _is_active_pass_record(rec_now) and not _result_matches_record(res, rec_now, source_symbol):
+                            withheld.append(
+                                {
+                                    "symbol": source_symbol,
+                                    "session_date": day,
+                                    "reason": "stale_reconciliation_result",
+                                }
+                            )
+                            continue
+                        withheld.append({"symbol": source_symbol, "session_date": day})
+                        deferred_withdrawals.append((res, "withheld"))
+                        continue
+                    grouped_by_bare_day.setdefault((bare, day), []).append(
+                        _VerifiedCandidate(
+                            res=res,
+                            source_symbol=source_symbol,
+                            bare=bare,
+                            projected_symbol=projected_symbol,
+                            sha=str(rec["shard_sha256"]),
+                            rec=rec,
+                            rows=rows,
+                        )
+                    )
+                else:
+                    if projected_symbol is None:
+                        withheld.append({"symbol": bare, "session_date": day, "reason": "unknown_official_market"})
+                        deferred_withdrawals.append((res, "unknown_official_market"))
+                    else:
+                        withheld.append({"symbol": source_symbol, "session_date": day})
+                        deferred_withdrawals.append((res, "withheld"))
+
+            # 2. Pure grouping pass inside lock: split verified candidates into
+            #    conflict/ambiguity withdrawals and single candidates.
+            conflicting_withdrawals: list[tuple[str, str]] = []
+            ambiguous_withdrawals: list[tuple[str, str]] = []
+            single_candidates: list[_VerifiedCandidate] = []
+            for bare, day in sorted(grouped_by_bare_day):
+                group = grouped_by_bare_day[(bare, day)]
+                projected_symbols = {c.projected_symbol for c in group}
+                if len(projected_symbols) > 1:
+                    for c in group:
+                        withheld.append({"symbol": bare, "session_date": day, "reason": "conflicting_official_market"})
+                    conflicting_withdrawals.append((bare, day))
+                    continue
+                seen_keys: set[tuple[str, str, str | None, str | None]] = set()
+                deduped: list[_VerifiedCandidate] = []
+                for c in group:
+                    dedupe_key = (c.source_symbol, c.sha, c.res.reconciled_at, c.res.bar_availability_ts)
+                    if dedupe_key not in seen_keys:
+                        seen_keys.add(dedupe_key)
+                        deduped.append(c)
+                projected_symbol = deduped[0].projected_symbol
+                if len(deduped) > 1:
+                    for c in deduped:
+                        withheld.append({"symbol": c.source_symbol, "session_date": day, "reason": "ambiguous_minute_sources"})
+                    ambiguous_withdrawals.append((projected_symbol, day))
+                    continue
+                single_candidates.append(deduped[0])
+
+            # 3. Withdrawals, supersede checks, and writes inside lock.
             tx_projected = 0
             tx_updated = 0
             for bare, day in conflicting_withdrawals:
@@ -488,7 +504,7 @@ def project_reconciled_minute_snapshots(
 
         projected, updated = store.run_minute_projection_transaction(
             _apply,
-            may_write=bool(single_candidates),
+            may_write=bool(raw_passed),
         )
     return {
         "schema_version": SCHEMA_VERSION,

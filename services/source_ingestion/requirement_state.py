@@ -1939,6 +1939,9 @@ class LatestMarketSnapshotStore:
         """Write rows in transactions of at most 500 keys (a collector batch)."""
         items = [(key, _snapshot_row(snap)) for key, snap in snapshots.items()]
         with _sqlite_errors("write"):
+            if items and deletes and len(items) + len(deletes) <= 500:
+                self._backend.apply(dict(items), deletes)
+                return
             for start in range(0, len(items), 500):
                 self._backend.apply(dict(items[start : start + 500]))
             for start in range(0, len(deletes), 500):
@@ -2866,16 +2869,15 @@ class LatestMarketSnapshotStore:
                                 handle.write(raw_line + "\n")
                                 self._note_line(key, note_line)
                             self._commit_locked(handle, current)
+                            if not file_preexisted:
+                                directory_fd = os.open(self.path.parent, os.O_RDONLY)
+                                try:
+                                    os.fsync(directory_fd)
+                                finally:
+                                    os.close(directory_fd)
+                            self._shadow_apply(txn.upserts, sorted(txn.deletes))
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                if txn.pending_lines:
-                    if not file_preexisted:
-                        directory_fd = os.open(self.path.parent, os.O_RDONLY)
-                        try:
-                            os.fsync(directory_fd)
-                        finally:
-                            os.close(directory_fd)
-                    self._shadow_apply(txn.upserts, sorted(txn.deletes))
                 return result
             except MarketSnapshotStateError:
                 self._latest_by_symbol = {}
@@ -2990,14 +2992,15 @@ class LatestMarketSnapshotStore:
                             self._note_line((symbol, dataset), line)
                             updated.append(candidate)
                         self._commit_locked(handle, current)
+                        if not file_preexisted:
+                            directory_fd = os.open(self.path.parent, os.O_RDONLY)
+                            try:
+                                os.fsync(directory_fd)
+                            finally:
+                                os.close(directory_fd)
+                        self._shadow_apply({(snap.symbol, snap.dataset): snap for snap in updated}, ())
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                if not file_preexisted:
-                    directory_fd = os.open(self.path.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
             except MarketSnapshotStateError:
                 self._latest_by_symbol = {}
                 self._invalidate()
@@ -3007,7 +3010,6 @@ class LatestMarketSnapshotStore:
                 raise MarketSnapshotStateError(
                     f"market snapshot append failed: {self.path}"
                 ) from exc
-            self._shadow_apply({(snap.symbol, snap.dataset): snap for snap in updated}, ())
 
         return self._batch_result(run_id, accepted_record_count, updated, skipped_non_member)
 
