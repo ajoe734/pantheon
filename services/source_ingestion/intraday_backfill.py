@@ -18,7 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
+import math
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -98,6 +99,8 @@ _HEX_SHA256_CHARS = frozenset("0123456789abcdef")
 _MAX_PENDING_MANIFEST_BYTES = DEFAULT_MAX_VERIFIED_MANIFEST_BYTES
 _MAX_PENDING_SHARD_COMPRESSED_BYTES = DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES
 _MAX_PENDING_SHARD_DECOMPRESSED_BYTES = DEFAULT_MAX_VERIFIED_SHARD_DECOMPRESSED_BYTES
+_MAX_PRIOR_DAILY_BARS_FILES = 256
+_MAX_PRIOR_DAILY_BARS_ROW_GROUPS = 2048
 _TW_EQUITY_SUFFIXES = (".TWSE", ".TWO", ".TW", ".TPEX")
 POST_CLOSE_OUTCOME_SCHEMA = "tw_price_1m_post_close_outcome.v1"
 
@@ -938,10 +941,13 @@ def _collect_pending_recheck_targets(
     return selected, total_candidates, skipped_inconsistent, skipped_untrusted_manifests
 
 
-def _validate_prior_daily_bars_manifest(reader_store: Any, safe_day: str, manifest: Any) -> None:
-    """Validate identity, aggregate stats, and listed files for a prior ``daily_bars`` manifest."""
-    from .daily_bars_store import DAILY_BARS, DAILY_BARS_SCHEMA_VERSIONS, STATUS_ONLY_KIND
+def _validate_prior_daily_bars_manifest(
+    reader_store: Any, safe_day: str, manifest: Any
+) -> dict[Path, tuple[int, int, int, int, int]]:
+    """Validate identity, aggregate stats, listed files, and Parquet metadata for a prior ``daily_bars`` manifest."""
+    from .daily_bars_store import DAILY_BARS, DAILY_BARS_SCHEMA_VERSIONS, STATUS_ONLY_KIND, _require_pyarrow
 
+    _, pq = _require_pyarrow()
     if not isinstance(manifest, Mapping):
         raise ReconcileError(f"daily bars manifest for {safe_day} is not a mapping")
     schema_version = manifest.get("schema_version")
@@ -983,10 +989,16 @@ def _validate_prior_daily_bars_manifest(reader_store: Any, safe_day: str, manife
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise ReconcileError(f"daily bars manifest for {safe_day} has empty or invalid files list")
+    if len(files) > _MAX_PRIOR_DAILY_BARS_FILES:
+        raise ReconcileError(
+            f"daily bars manifest for {safe_day} exceeds file limit ({len(files)} > {_MAX_PRIOR_DAILY_BARS_FILES})"
+        )
     seen_paths: set[str] = set()
     file_rows_sum = 0
     file_bytes_sum = 0
     max_distinct_symbols = 0
+    total_row_groups = 0
+    validated_file_stats: dict[Path, tuple[int, int, int, int, int]] = {}
     for entry in files:
         if not isinstance(entry, Mapping):
             raise ReconcileError(f"daily bars manifest for {safe_day} has non-mapping file entry")
@@ -1047,11 +1059,104 @@ def _validate_prior_daily_bars_manifest(reader_store: Any, safe_day: str, manife
             raise ReconcileError(f"daily bars file missing or unreadable for {safe_day}: {rel_path}") from exc
         if not stat.S_ISREG(st.st_mode) or st.st_size != entry_bytes:
             raise ReconcileError(f"daily bars file size mismatch for {safe_day}: {rel_path}")
+        st_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        pf = pq.ParquetFile(entry_path)
+        metadata = pf.metadata
+        if _regular_file_stat_key(entry_path) != st_key:
+            raise ReconcileError(f"daily bars file changed during metadata check for {safe_day}: {rel_path}")
+        if metadata is None or metadata.num_rows != entry_rows or metadata.num_row_groups <= 0:
+            raise ReconcileError(f"daily bars Parquet metadata mismatch for {safe_day}: {rel_path}")
+        total_row_groups += metadata.num_row_groups
+        if total_row_groups > _MAX_PRIOR_DAILY_BARS_ROW_GROUPS:
+            raise ReconcileError(
+                f"daily bars manifest for {safe_day} exceeds row-group limit "
+                f"({total_row_groups} > {_MAX_PRIOR_DAILY_BARS_ROW_GROUPS})"
+            )
+        schema_names = list(metadata.schema.names)
+        required_cols = ("market", "symbol", "trade_date", "close")
+        if any(col not in schema_names for col in required_cols):
+            raise ReconcileError(f"daily bars Parquet missing required columns for {safe_day}: {rel_path}")
+        market_idx = schema_names.index("market")
+        symbol_idx = schema_names.index("symbol")
+        trade_date_idx = schema_names.index("trade_date")
+        close_idx = schema_names.index("close")
+        rg_rows_sum = 0
+        file_min_sym: str | None = None
+        file_max_sym: str | None = None
+        for rg_idx in range(metadata.num_row_groups):
+            rg = metadata.row_group(rg_idx)
+            rg_rows = rg.num_rows
+            if rg_rows <= 0:
+                raise ReconcileError(f"daily bars Parquet has empty row group for {safe_day}: {rel_path}")
+            rg_rows_sum += rg_rows
+            mkt_stats = rg.column(market_idx).statistics
+            if (
+                mkt_stats is None
+                or not mkt_stats.has_null_count
+                or mkt_stats.null_count != 0
+                or not mkt_stats.has_min_max
+                or mkt_stats.min != market
+                or mkt_stats.max != market
+            ):
+                raise ReconcileError(f"daily bars Parquet market stats mismatch for {safe_day}: {rel_path}")
+            date_stats = rg.column(trade_date_idx).statistics
+            if (
+                date_stats is None
+                or not date_stats.has_null_count
+                or date_stats.null_count != 0
+                or not date_stats.has_min_max
+                or date_stats.min != safe_day
+                or date_stats.max != safe_day
+            ):
+                raise ReconcileError(f"daily bars Parquet trade_date stats mismatch for {safe_day}: {rel_path}")
+            sym_stats = rg.column(symbol_idx).statistics
+            if (
+                sym_stats is None
+                or not sym_stats.has_null_count
+                or sym_stats.null_count != 0
+                or not sym_stats.has_min_max
+                or not isinstance(sym_stats.min, str)
+                or not isinstance(sym_stats.max, str)
+                or not sym_stats.min
+                or not sym_stats.max
+                or sym_stats.min > sym_stats.max
+            ):
+                raise ReconcileError(f"daily bars Parquet symbol stats invalid for {safe_day}: {rel_path}")
+            if file_min_sym is None or sym_stats.min < file_min_sym:
+                file_min_sym = sym_stats.min
+            if file_max_sym is None or sym_stats.max > file_max_sym:
+                file_max_sym = sym_stats.max
+            close_stats = rg.column(close_idx).statistics
+            if close_stats is None or not close_stats.has_null_count:
+                raise ReconcileError(f"daily bars Parquet close stats missing for {safe_day}: {rel_path}")
+            if kind == STATUS_ONLY_KIND:
+                if close_stats.null_count != rg_rows or close_stats.has_min_max:
+                    raise ReconcileError(
+                        f"daily bars Parquet status_only close stats mismatch for {safe_day}: {rel_path}"
+                    )
+            else:
+                if (
+                    close_stats.null_count != 0
+                    or not close_stats.has_min_max
+                    or isinstance(close_stats.min, bool)
+                    or isinstance(close_stats.max, bool)
+                    or not isinstance(close_stats.min, (int, float))
+                    or not isinstance(close_stats.max, (int, float))
+                    or not math.isfinite(close_stats.min)
+                    or not math.isfinite(close_stats.max)
+                ):
+                    raise ReconcileError(f"daily bars Parquet price close stats mismatch for {safe_day}: {rel_path}")
+        if rg_rows_sum != entry_rows:
+            raise ReconcileError(f"daily bars Parquet row-group count mismatch for {safe_day}: {rel_path}")
+        if file_min_sym != min_sym or file_max_sym != max_sym:
+            raise ReconcileError(f"daily bars Parquet symbol bounds mismatch for {safe_day}: {rel_path}")
+        validated_file_stats[entry_path] = st_key
         file_rows_sum += entry_rows
         file_bytes_sum += entry_bytes
         max_distinct_symbols += 1 if min_sym == max_sym else entry_rows
     if file_rows_sum != row_count or file_bytes_sum != total_bytes or symbol_count > max_distinct_symbols:
         raise ReconcileError(f"daily bars manifest for {safe_day} disagrees with file aggregates")
+    return validated_file_stats
 
 
 def _load_daily_bars_single_day(
@@ -1064,6 +1169,7 @@ def _load_daily_bars_single_day(
     max_symbols: int,
     daily_bars_error_cls: type[Exception],
     validate_manifest: bool = False,
+    isolate_numeric_errors: bool = False,
 ) -> tuple[list[_ReconcileOfficialRow], bool, int]:
     """Load one day from an already-initialized ``DailyBarsReader`` with ``_from_daily_bars`` semantics."""
     safe_day = _store_safe_date(day_iso)
@@ -1073,6 +1179,9 @@ def _load_daily_bars_single_day(
     bare_targets = frozenset(_reconcile_bare_symbol(s) for s in req_symbols)
     rows: list[_ReconcileOfficialRow] = []
     skipped = 0
+    m_path: Path | None = None
+    m_stat_key: tuple[int, int, int, int, int] | None = None
+    validated_file_stats: dict[Path, tuple[int, int, int, int, int]] = {}
     try:
         if validate_manifest:
             m_path = reader_store.manifest_dir / f"date={safe_day}.json"
@@ -1086,9 +1195,10 @@ def _load_daily_bars_single_day(
                 or m_stat.st_size > _MAX_PENDING_MANIFEST_BYTES
             ):
                 raise ReconcileError(f"daily bars manifest invalid file or size for {safe_day}")
+            m_stat_key = (m_stat.st_dev, m_stat.st_ino, m_stat.st_size, m_stat.st_mtime_ns, m_stat.st_ctime_ns)
         manifest = reader_store._manifest(safe_day)
         if validate_manifest:
-            _validate_prior_daily_bars_manifest(reader_store, safe_day, manifest)
+            validated_file_stats = _validate_prior_daily_bars_manifest(reader_store, safe_day, manifest)
         manifests = {safe_day: manifest}
         digest = manifest.get("content_digest")
         if canonical_forms:
@@ -1108,7 +1218,12 @@ def _load_daily_bars_single_day(
                     if any(v is None for v in vals):
                         skipped += 1
                         continue
-                    vals = [v.quantize(Decimal(1)) if v == v.to_integral_value() else v for v in vals]
+                    try:
+                        vals = [v.quantize(Decimal(1)) if v == v.to_integral_value() else v for v in vals]
+                    except DecimalException as exc:
+                        if isolate_numeric_errors:
+                            raise ReconcileError(f"daily bars numeric conversion failed for {safe_day}: {exc}") from exc
+                        raise
                     if day not in manifests:
                         raise ReconcileError(f"unexpected daily bars date during reconciliation: {day}")
                     ident = f"{bar['market']}|{bar['symbol']}|{day}|{bar.get('content_hash')}"
@@ -1141,6 +1256,12 @@ def _load_daily_bars_single_day(
                     )
         if reader_store._manifest(safe_day) != manifest:
             raise ReconcileError(f"daily bars changed during reconciliation for {safe_day}")
+        if validate_manifest:
+            if m_path is None or _regular_file_stat_key(m_path) != m_stat_key:
+                raise ReconcileError(f"daily bars manifest changed during reconciliation for {safe_day}")
+            for file_path, expected_st in validated_file_stats.items():
+                if _regular_file_stat_key(file_path) != expected_st:
+                    raise ReconcileError(f"daily bars file changed during reconciliation for {safe_day}")
     except daily_bars_error_cls as exc:
         raise ReconcileError(f"daily bars read refused: {exc}") from exc
     return rows, True, skipped
@@ -1237,6 +1358,7 @@ def _load_official_daily_batch(
                         max_symbols=MAX_SYMBOLS,
                         daily_bars_error_cls=DailyBarsError,
                         validate_manifest=True,
+                        isolate_numeric_errors=True,
                     )
                 except OfficialDailyUnavailableError:
                     skipped_official_error_days[req_day] = "official_daily_unavailable"
