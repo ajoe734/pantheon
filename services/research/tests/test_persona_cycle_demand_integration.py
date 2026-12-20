@@ -627,6 +627,13 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
         for d in dates[-20:]
     ]
 
+    from urllib.error import HTTPError
+    from services.research.tests.test_research_single_owner_routes import _InMemoryStore
+    from services.research.write_owner import ResearchWriteOwner
+
+    tickets = ResearchWriteOwner(tickets_store=_InMemoryStore(), experiments_store=_InMemoryStore(),
+                                 notes_store=_InMemoryStore())
+    monkeypatch.setattr(env.research, "_write_owner", tickets)
     memory, http = [], []
 
     def transport(method, service, path, tenant, body=None):
@@ -639,6 +646,8 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
                 json=body,
                 headers=research_headers,
             )
+            if path.startswith("/api/research/tickets/") and resp.status_code == 404:
+                raise HTTPError(path, 404, "ticket not found", {}, None)
             assert resp.status_code in (200, 201), resp.text
             if path.endswith("/persona-demands/reconcile"):
                 for t in list(threading.enumerate()):
@@ -684,6 +693,12 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
         dataset_loader=governed_dataset_loader(gov_env),
         env=gov_env,
     )
+    # Hold the external-text match fixed while Research runs its independent template search.
+    monkeypatch.setattr(ports, "discover_for_demand", lambda persona, demand: {
+        "matches": [{"match_id": "m1", "matched_object_id": "seed-1", "matched_object_type": "seed",
+                     "score": 49, "recommended_action": {"type": "create_research_ticket", "reason": "research"}}],
+        "excluded": [], "candidates_considered": 1,
+    })
     controller = PersonaCycleController(
         None,
         StubOwners(pool, books, observations),
@@ -720,8 +735,12 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
     open_demands = env.research.research_demand_store.list(TENANT, PID, "open")
     assert len(open_demands) == 1
     demand_id = open_demands[0]["demand_id"]
+    action, = open_demands[0]["discovery"]["actions"]
+    assert (action["action"], action["status"]) == ("create_research_ticket", "created")
+    ticket_id = action["ticket_id"]
+    tickets.patch_research_ticket(ticket_id, patch={"status": "closed"}, actor_id="fixture")
 
-    # Day 2: reconcile triggers template search -> gate pass -> registration -> pool cycle sees candidate & decides admit_trial.
+    # Day 2 reads the registered template despite the already executed ticket action.
     cycle2 = day(2)["pool_autonomy"]
     demand_row = env.research.research_demand_store.list(TENANT, PID)[0]
     attempts = demand_row["discovery"]["template_search"]["attempts"]
@@ -733,11 +752,18 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
     # default-screened template candidate counts as one family trial (#8483), charged once
     assert attempt_receipt["family_trial_count"] == 1
 
+    assert cycle2["act"]["discovery"][0]["actions"] == []
+    trace = cycle2["orient"]["registration_trace"]
+    assert trace["tenant_id"] == TENANT
+    registered, = trace["demands"][demand_id]
+    assert ticket_id != artifact_id
+    assert registered["attempt_id"] == registered["candidate_ref"] == artifact_id
+    assert registered["approval_decision_id"] == attempt_receipt["registration"]["approval_decision_id"]
     assert cycle2["decide"]["kind"] == "admit_trial", (cycle2["decide"], cycle2["orient"])
     assert cycle2["decide"]["candidate_ref"] == artifact_id
     assert cycle2["act"]["receipts"][0]["status"] == "consultation_opened"
 
-    # Risk officer publishes approving consultation memo; Day 3 admits the registered template candidate as a trial member.
+    # Day 3 still has to pass the pool policy after an approving consultation memo.
     persona_ids = [
         p["persona_id"]
         for p in next(iter(consult.requests.values()))["metadata"]["panel"]["participants"]
@@ -758,4 +784,7 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
     day(4)
     final_demand = env.research.research_demand_store.list(TENANT, PID)[0]
     assert final_demand["status"] == "open" and final_demand.get("satisfied_by") is None
+    assert final_demand["discovery"]["actions"] == [action]
+    assert http.count(("POST", "research", "/api/research/tickets")) == 1
+    assert tickets.get_research_ticket(ticket_id)["status"] == "closed"
 

@@ -891,6 +891,9 @@ class HttpPoolCyclePorts(PoolPublishPort):
     def reconcile_demands(self, persona, members):
         out = self._call("POST", "research", "/api/research/persona-demands/reconcile", persona,
                          {"persona_id": persona["persona_id"], "members": members})
+        if any(d.get("tenant_id") != persona["tenant_id"] or d.get("persona_id") != persona["persona_id"]
+               for d in out["demands"]):
+            raise RuntimeError("research_demand_scope_mismatch")
         return out["demands"]
 
     def open_demand(self, persona, body):
@@ -1041,7 +1044,17 @@ class HttpPoolCyclePorts(PoolPublishPort):
     @staticmethod
     def _is_not_found(exc):
         code = getattr(exc, "code", None) or getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
-        return code == 404 or isinstance(exc, LookupError)
+        return code == 404
+
+    @staticmethod
+    def _check_ticket(ticket, ticket_id, persona):
+        # Ordinary Research tickets expose the owner and deterministic request id.
+        # Neither a lifecycle transition nor a linked artifact is a gate decision.
+        if (not isinstance(ticket, Mapping) or ticket.get("ticket_id") != ticket_id
+                or ticket.get("owner") != persona["persona_id"]
+                or ticket.get("tenant_id", persona["tenant_id"]) != persona["tenant_id"]
+                or not isinstance(ticket.get("status"), str) or not ticket["status"].strip()):
+            raise RuntimeError("research_ticket_receipt_invalid")
 
     def execute_match_action(self, persona, demand, match):
         """Execute a recommended action through its existing owner (paper/research only)."""
@@ -1056,8 +1069,8 @@ class HttpPoolCyclePorts(PoolPublishPort):
         except Exception as exc:  # noqa: BLE001 - only a confirmed absence (404) may create; the owner overwrites a repeated id
             if not self._is_not_found(exc):
                 raise
-            existing = None
-        if existing:
+        else:
+            self._check_ticket(existing, ticket_id, persona)
             return {"owner": "research:tickets", "status": "already_exists", "ticket_id": ticket_id}
         datasets = sorted(d["dataset"] for d in match.get("missing_data", []))
         subject = f"{match.get('matched_object_type')} {match.get('matched_object_id')}" if match.get("matched_object_id") else "demand datasets " + ",".join(datasets)
@@ -1067,7 +1080,10 @@ class HttpPoolCyclePorts(PoolPublishPort):
             "description": (f"Persona {persona['persona_id']} is short on {demand['short_measure']}. Action {action}"
                             f" (score {match.get('score')}): {match['recommended_action'].get('reason')} "
                             f"Datasets: {datasets or 'n/a'}. Demand evidence: {demand.get('evidence_ref')}.")})
-        receipt = {"owner": "research:tickets", "status": done_status, "ticket_id": (ticket or {}).get("ticket_id", ticket_id)}
+        self._check_ticket(ticket, ticket_id, persona)
+        if ticket["status"] != "open":
+            raise RuntimeError("research_ticket_creation_unconfirmed")
+        receipt = {"owner": "research:tickets", "status": done_status, "ticket_id": ticket_id}
         if datasets:
             receipt["datasets"] = datasets
         return receipt
