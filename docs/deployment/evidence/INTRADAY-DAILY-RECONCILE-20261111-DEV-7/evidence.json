@@ -10,7 +10,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex2",
   "base_commit": "0673348d911e405d44629d05f124f644acf2c9d2",
-  "tested_source_commit": "db4184386d846ed1f46c2f5c872dc65f8627a346",
+  "tested_source_commit": "45589cd7f2f773177a65c179e21fbc6b83eb8797",
   "hosted_evidence": false,
   "reproduction_and_fix": {
     "base_defect_reproduced": {
@@ -70,7 +70,8 @@
       "Zero-file cross-thread and cross-process day reconciliation lock (PR #9066 round-6 reopen, acceptance 2, 3): added strictly read-only IntradayStore.day_reconcile_lock(session_date) pairing a ref-counted in-process RLock (keyed by os.path.realpath(root) and session_date) with a non-creating fcntl.flock(LOCK_EX) on the existing day_dir directory descriptor (ENOENT/ENOTDIR/ELOOP leave fd=None; zero lock files created on disk). Rejected symlinked day_dir in _load_trusted_pending_manifest, wrapped current-day reconcile_day in day_reconcile_lock(day_iso), and in the pending recheck loop evaluated active_clock() and _is_official_pending_before_shard_read outside the lock before holding day_reconcile_lock(pending_day_iso) across live manifest load/reload, _is_same_pending_target, and reconcile_day (so a stale snapshot skips changed targets with zero writes, unlinks, or snapshot withdrawals). Verified with independent-store concurrent thread clock interleaving and strict mutual-exclusion tests across both run_files and daily_bars modes plus a cross-process flock subprocess probe confirming zero extra files.",
       "Single DailyBarsReader and single daily_bars/_manifest listing per run (PR #9066 round-6 reopen, acceptance 5): added _load_daily_bars_single_day preserving OfficialDaily._from_daily_bars semantics (Decimal integral quantization, market claims, available_time fallback, line_sha256, content_digest, manifest-change guard) and updated _load_official_daily_batch (daily_bars mode) to instantiate one DailyBarsReader, call trade_dates() once, reuse it across session_date and all prior pending days (shutting down _pool in finally), keep session_date unguarded, isolate prior-day errors into skipped_official_error_days, and call OfficialDaily._load_components once. Verified reader_inits==1 and daily_bars/_manifest iterdir listings==1 for lookback=0, two pending prior days, and non-contiguous gap day.",
       "Prior daily_bars manifest identity, file list, and aggregate validation (PR #9066 round-7 reopen, acceptance 2, 4): added _is_positive_int and _validate_prior_daily_bars_manifest validating schema_version (v1/v2), dataset, trade_date, key_fields, generation, content_digest, row_count/symbol_count/bytes aggregates, optional columns (preserving daily_bars_manifest.v1 compatibility), non-empty files list, per-file market/path/partition/duplicate/size/symlink/bounds/kind, and file aggregate equality. Enabled validate_manifest=True (with manifest lstat regular-file and <=4 MiB cap) for prior pending days only in _load_official_daily_batch while keeping session_date unguarded; contradictory prior partitions raise ReconcileError and are isolated into skipped_official_error_days with 0 writes to that prior day while session_date and valid prior days reconcile. Replaced hardcoded provenance path and redundant normalized/tw_price_daily path assembly with _open_daily_bars_reader (DAILY_BARS.dataset) and reader_store.bars_dir.name/manifest_dir.name. Verified by 17 new tests: exact empty-files/nonzero-stats repro + repair replay (0 extra provider calls), 14 parametrized identity/stats/path contradictions with valid sibling MON and current DAY2, valid-partition missing-symbol still quarantining as no_official_row, and legacy v1 manifest recheck pass.",
-      "Prior daily_bars Parquet footer metadata verification and narrow Decimal conversion isolation (PR #9066 round-8 reopen, acceptance 2, 4): added bounded caps _MAX_PRIOR_DAILY_BARS_FILES=256 and _MAX_PRIOR_DAILY_BARS_ROW_GROUPS=2048 and updated _validate_prior_daily_bars_manifest to inspect pq.ParquetFile(entry_path).metadata only (no data-page decoding, no open() calls), re-verify regular-file stat keys before/after reading, and verify num_rows, non-empty row groups, required columns (market, symbol, trade_date, close), market/trade_date/symbol row-group statistics, exact file min_symbol/max_symbol bounds, and close null_count/finite stats matching kind (status_only all-null vs price non-null finite) before DailyBarsReader can exclude any file. Added isolate_numeric_errors=False on _load_daily_bars_single_day (True only for prior pending days in _load_official_daily_batch) catching DecimalException solely around OHLCV quantize and wrapping as ReconcileError so prior close/volume=1e30 isolates only that day into skipped_official_error_days with 0 writes while session_date keeps exact decimal.InvalidOperation propagation. Verified by 14 new tests: TWSE+TPEX conflict control, TPEX manifest-only bounds/kind tamper -> conflict on replay, single TWSE manifest-only bounds/kind tamper -> pass on replay (never no_official_row), 4 Parquet/cap contradictions + replay, valid status_only preservation, prior close/volume=1e30 isolated + repair replay (0 extra provider requests), and current-day close=1e30 raising InvalidOperation for lookback 0 and 5."
+      "Prior daily_bars Parquet footer metadata verification and narrow Decimal conversion isolation (PR #9066 round-8 reopen, acceptance 2, 4): added bounded caps _MAX_PRIOR_DAILY_BARS_FILES=256 and _MAX_PRIOR_DAILY_BARS_ROW_GROUPS=2048 and updated _validate_prior_daily_bars_manifest to inspect pq.ParquetFile(entry_path).metadata only (no data-page decoding, no open() calls), re-verify regular-file stat keys before/after reading, and verify num_rows, non-empty row groups, required columns (market, symbol, trade_date, close), market/trade_date/symbol row-group statistics, exact file min_symbol/max_symbol bounds, and close null_count/finite stats matching kind (status_only all-null vs price non-null finite) before DailyBarsReader can exclude any file. Added isolate_numeric_errors=False on _load_daily_bars_single_day (True only for prior pending days in _load_official_daily_batch) catching DecimalException solely around OHLCV quantize and wrapping as ReconcileError so prior close/volume=1e30 isolates only that day into skipped_official_error_days with 0 writes while session_date keeps exact decimal.InvalidOperation propagation. Verified by 14 new tests: TWSE+TPEX conflict control, TPEX manifest-only bounds/kind tamper -> conflict on replay, single TWSE manifest-only bounds/kind tamper -> pass on replay (never no_official_row), 4 Parquet/cap contradictions + replay, valid status_only preservation, prior close/volume=1e30 isolated + repair replay (0 extra provider requests), and current-day close=1e30 raising InvalidOperation for lookback 0 and 5.",
+      "Prior daily_bars version-aware manifest columns and Parquet schema/type validation (PR #9066 round-9 reopen, acceptance 2, 4): added _PRIOR_DAILY_BARS_V1_RECONCILE_COLUMNS (market, symbol, trade_date, OHLCV, content_hash), _PRIOR_DAILY_BARS_V2_RECONCILE_COLUMNS (adding available_time), and Arrow type sets in intraday_backfill.py. Updated _validate_prior_daily_bars_manifest to require non-empty unique trimmed columns on v2 manifests, reject duplicate Parquet column names, require exact schema-set match against declared manifest columns when present, require all version-specific reconciliation columns, and check Arrow column types (string/large_string for market/symbol/trade_date/content_hash; floating/integer/decimal for OHLCV; timestamp/string/large_string for available_time) from footer metadata (pf.metadata and pf.schema_arrow, zero data-page decoding, zero open() calls) without restricting null_count on non-key/non-close columns. Contradictions isolate only that prior day into skipped_official_error_days with 0 writes while preserving valid v1 manifests, present null-valued columns, current-day unguarded behavior, and other days. Verified by 17 new tests (127 total in focused file): exact available_time->available_date rename (4643 B unchanged) isolated then pending at 08:00Z and pass at 12:30Z on replay; 5 single-TWSE OHLCV/content_hash renames isolated then pass; 2 dual-market TPEX-only volume/high renames isolated then official_row_conflict on replay; 8 v2/v1 schema declaration and Arrow type contradictions isolated then pass; and valid null-valued columns plus current-day rename preservation (lookback 0 and 5), all with 0 extra provider requests on replay."
     ],
     "scanner_failure_reproduced_and_resolved": {
       "ci_run_id": 50572087236,
@@ -125,15 +126,15 @@
       "passed": 60,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 8.61,
+      "duration_seconds": 8.84,
       "exit": 0
     },
     "focused": {
       "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_pending_official_recheck.py --tb=short",
-      "passed": 110,
+      "passed": 127,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 61.27,
+      "duration_seconds": 70.17,
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
@@ -142,7 +143,7 @@
       "passed": 202,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 90.50,
+      "duration_seconds": 90.60,
       "exit": 0,
       "warning": "One StarletteDeprecationWarning from fastapi.testclient using httpx."
     },
@@ -151,7 +152,7 @@
       "passed": 348,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 57.07,
+      "duration_seconds": 57.62,
       "exit": 0
     },
     "ci_guards": {
@@ -159,10 +160,10 @@
       "passed": 44,
       "skipped": 0,
       "failed": 0,
-      "duration_seconds": 2.66,
+      "duration_seconds": 2.54,
       "exit": 0
     },
-    "total_tests_passed": 764,
+    "total_tests_passed": 781,
     "diff_name_only_contract": {
       "command": "git diff origin/dev...HEAD --name-only",
       "files": [
