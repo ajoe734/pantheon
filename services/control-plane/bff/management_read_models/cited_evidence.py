@@ -57,6 +57,7 @@ import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, wait as futures_wait
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote
@@ -73,6 +74,10 @@ MAX_ITEM_READS = 20
 MEETING_DETAIL_CAP = 30
 MEETING_DETAIL_PARALLEL = 4
 SOURCE_RESERVE_SECONDS = 0.25
+
+# Set and reset within the synchronous management read. Never mutate the
+# process-wide reader map or let unrelated sources consume the filtered cap.
+cited_source: ContextVar[Optional[str]] = ContextVar("cited_source", default=None)
 
 SOURCE_KEYS: Tuple[str, ...] = (
     "meeting_proposals",
@@ -1025,6 +1030,9 @@ def compose_cited_evidence(
 ) -> Dict[str, Any]:
     """Compose the cited list. Never turns a source failure into an empty ok list."""
     readers = dict(readers if readers is not None else DEFAULT_SOURCE_READERS)
+    source = cited_source.get()
+    if source is not None:
+        readers = {source: readers[source]}
     snap = ctx.snapshot_at
     results = _run_sources(ctx, readers)
 
