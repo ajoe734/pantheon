@@ -2635,9 +2635,10 @@ def _state_run(tmp_path, fetch):
         {"stage": "hypothesis_cards", "status": "failed", "reason": "no_verified_hypothesis_card_last_24h:private"},
         {"stage": "template_search", "status": "failed", "reason": "last_search_unavailable:private"},
         {"stage": "gate_attempts", "status": "failed", "reason": "private_code"},
+        {"stage": "templates_evaluated", "status": "failed", "reason": "unreadable:templates_evaluated:private"},
         {"stage": "private_stage", "status": "failed", "reason": "unreadable"},
     ]}, ["hypothesis_cards:no_verified_hypothesis_card_last_24h", "template_search:last_search_unavailable",
-         "gate_attempts:other"]),
+         "gate_attempts:other", "templates_evaluated:unreadable:templates_evaluated"]),
 ])
 def test_state_reasons_survive_real_subprocess_clipping(tmp_path, name, exit_code, report, expected):
     secret = "private-viewer-secret"
@@ -2681,6 +2682,8 @@ def test_private_state_inputs_are_scoped_to_pinned_entry_points():
     def runner(argv, received, timeout):
         name = "probe:" + Path(argv[-1]).name
         seen[name] = stage.PRIVATE_INPUTS.intersection(received)
+        if seen[name]:
+            assert argv[1:4] == ["-I", "-S", "-B"]
         if name == stage.PROFILE_PROBE:
             return 1, json.dumps({"failed": ["private-A"], "personas": {
                 "private-A": {"failed": ["persona_scope_invalid"], "pool_id": "private-pool"},
@@ -2703,6 +2706,11 @@ def test_private_state_inputs_are_scoped_to_pinned_entry_points():
             for bad in (dict(p, owner="OTHER"), dict(p, path=Path("other") / p["path"].name)):
                 assert stage._state_inputs(bad, env, IDENT, SHA_A) == ({}, "input_source_unverified")
             assert stage._state_inputs(p, env, IDENT, None) == ({}, "input_source_unverified")
+        if p["id"] == stage.OWNER_PROBE:
+            unpaired = {**env, "EVOLUTION_RECOUNT_OWNER_URL": "/"}
+            inputs, _ = stage._state_inputs(p, unpaired, IDENT, SHA_A)
+            assert "EVOLUTION_RECOUNT_OWNER_TOKEN" not in inputs
+            assert "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN" in inputs
 
 
 def test_state_mode_runs_listed_probes_against_served_pair(tmp_path):

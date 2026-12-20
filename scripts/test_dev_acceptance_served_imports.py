@@ -137,7 +137,7 @@ def test_empty_reads_reach_real_verdicts(repo, tmp_path):
         assert (p["status"], p["exit_code"]) == ("failed", 1)
         assert findings.pop(p["id"]) in p["detail"], p
         if p["id"] == "probe:discovery-pipeline":
-            assert "external_records:surface_missing" in p["reasonCodes"]
+            assert "external_records:surface_missing:alpha_factory" in p["reasonCodes"]
         if p["id"] == "probe:paper-risk-journey":
             assert "historical_identity_mismatch" in p["reasonCodes"]
     assert not findings

@@ -594,6 +594,14 @@ DISCOVERY_CODES = frozenset("""
     no_gate_result_in_window gate_attempts_without_result loop_health_payload_invalid
     distillation_state_unobserved distillation_state_stale dead_letter_count_not_reported unresolved_dead_letters
 """.split())
+DISCOVERY_DETAILS = frozenset("""
+    alpha_factory loop_health ritual_events_since_switch collected_text_records llm_calls_today
+    alpha_factory_llm_calls alpha_factory_hypothesis_cards alpha_factory_templates alpha_factory_demands
+    alpha_factory_runs templates_evaluated passes observation_truncated observation_missing
+    observation_missing_for_switch_override ledger_event_timestamp_invalid release_switch_time_missing
+    release_switch_time_invalid count_invalid mandate_universe_missing dataset_unavailable
+    survivorship_limited below_threshold no_passing_gate_result reason_not_recorded
+""".split())
 RISK_CODES = frozenset("""
     no_fresh_governed_decision no_fresh_pre_broker_rejection_with_amounts
     no_fresh_broker_position_cash_reconciled_fill served_pair_mismatch deployment_cutoff_in_future
@@ -644,8 +652,13 @@ def _reason_codes(probe_id, output):
                 continue
             stage, reason = row.get("stage"), row.get("reason")
             if isinstance(stage, str) and stage in DISCOVERY_STAGES and isinstance(reason, str):
-                code = reason.partition(":")[0]
-                add(stage + ":" + (code if code in DISCOVERY_CODES else "other"))
+                code, *details = reason.split(":", 3)
+                parts = [stage, code if code in DISCOVERY_CODES else "other"]
+                for part in details[:2]:
+                    if part not in DISCOVERY_DETAILS:
+                        break
+                    parts.append(part)
+                add(":".join(parts))
     else:
         # Policy binding prefixes a finding with a Persona ID. Profile change instead
         # lists IDs at the top level and the actual findings inside each Persona.
@@ -672,8 +685,9 @@ def _state_inputs(probe, env, identity, revision):
     inputs = {key: env[key] for key in keys if env.get(key, "").strip()}
     if not inputs:
         return {}, ""
+    name = probe["id"].removeprefix("probe:")
     if (revision != identity["backend_sha"] or probe["owner"] != owner
-            or not Path(probe["path"]).match(f'{directory}/{probe["id"].removeprefix("probe:")}')):
+            or not Path(probe["path"]).match(f"{directory}/{name}")):
         return {}, "input_source_unverified"
     if not (env.get("ACCEPTANCE_BACKEND_SHA") and env.get("ACCEPTANCE_FRONTEND_SHA")):
         return {}, "input_pair_missing"
@@ -683,6 +697,9 @@ def _state_inputs(probe, env, identity, revision):
         ids = [v.strip() for v in inputs[PERSONA_IDS].split(",")]
         if not all(ids) or len(set(ids)) != len(ids) or len(ids) > 3:
             return {}, "invalid_isolated_personas"
+    for prefix in ("EVOLUTION_RECOUNT_OWNER", "EVOLUTION_RECOUNT_POSTMORTEMS"):
+        if not inputs.get(prefix + "_URL", "").rstrip("/"):
+            inputs.pop(prefix + "_TOKEN", None)
     return inputs, ""
 
 
@@ -729,16 +746,16 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
             continue
         started = clock()
         argv = [str(probe["path"])]
-        if probe.get("isolated_python"):
+        inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
+        if probe.get("isolated_python") or inputs:
             # These stdlib-only entry points insert their extracted root themselves. Ignore
             # PYTHONPATH and site (including editable installs of a different checkout).
             argv = [sys.executable, "-I", "-S", "-B", *argv]
-        inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
         code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
         codes = []
         if code and probe["id"] in ("probe:paper-risk-journey", "probe:discovery-pipeline", PROFILE_PROBE):
-            codes = _reason_codes(probe["id"], output)
+            codes = [c for c in _reason_codes(probe["id"], output) if redact(c, base_env) == c]
         if PERSONA_IDS in inputs:
             # The raw profile report contains pool, approval and Persona IDs, including on success.
             # Project before redaction so distinct Persona keys never collapse to one JSON key.
