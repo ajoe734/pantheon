@@ -2547,3 +2547,434 @@ def test_older_shard_rerun_never_clobbers_newer_published_session_allowing_newer
     _assert_b_twse_corrected()
     snap.reload()
     _assert_b_twse_corrected()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_shared_path_stale_store_never_clobbers_or_withdraws_across_modes(
+    tmp_path: Path, mode: str
+) -> None:
+    t_0900 = NOW
+    t_0902 = NOW + timedelta(minutes=2)
+    t_0905 = NOW + timedelta(minutes=5)
+
+    # Subcase A: A publishes 2330.TWSE (09:00Z), B publishes 2330.TPEX (09:02Z),
+    # A reruns original TWSE (unchanged=True) at 09:05Z WITHOUT reload().
+    path_a = tmp_path / f"shared-a-{mode}.jsonl"
+    store_a = LatestMarketSnapshotStore(path_a, store_mode=mode)
+    store_b = LatestMarketSnapshotStore(path_a, store_mode=mode)
+    istore_a = _store(tmp_path / "intraday-shared-a")
+    istore_a.put_symbol_day("2330.TWSE", DAY, _bars("2330.TWSE", DAY, close=104.0))
+    istore_a.put_symbol_day("2330.TPEX", DAY, _bars("2330.TPEX", DAY, close=104.0))
+    off_twse = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_shared_twse",
+            [_line(_quote("2330.TWSE", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_tpex = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_shared_tpex",
+            [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    res_a1 = reconcile_day(
+        istore_a, off_twse, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: t_0900, snapshot_store=store_a
+    )
+    assert [r.outcome for r in res_a1] == ["pass"] and res_a1[0].reconciled_at == "2026-11-10T09:00:00Z"
+
+    res_b1 = reconcile_day(
+        istore_a, off_tpex, DAY, CFG, symbols=["2330.TPEX"], clock=lambda: t_0902, snapshot_store=store_b
+    )
+    assert [r.outcome for r in res_b1] == ["pass"] and res_b1[0].reconciled_at == "2026-11-10T09:02:00Z"
+    tpex_sha = res_b1[0].source_refs["minute"]["shard_sha256"]
+    expected_tpex_ref = f"intraday-store://tw_price_1m/{DAY}/2330.TPEX?sha256={tpex_sha}"
+
+    lines_before_a = _journal_line_count(store_a) if mode != "sqlite" else None
+    changes_before_a = store_a._backend.total_changes() if mode != "journal" else None
+    rep_a_rerun: dict[str, Any] = {}
+    res_a_rerun = reconcile_day(
+        istore_a,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330.TWSE"],
+        clock=lambda: t_0905,
+        snapshot_store=store_a,
+        projection_report=rep_a_rerun,
+    )
+    assert [r.outcome for r in res_a_rerun] == ["pass"] and res_a_rerun[0].unchanged is True
+    assert rep_a_rerun["projected_symbol_days"] == 0
+    assert rep_a_rerun["updated_snapshot_count"] == 0
+    assert rep_a_rerun["withdrawn"] == []
+    assert rep_a_rerun["withheld"] == [
+        {"symbol": "2330.TWSE", "session_date": DAY, "reason": "superseded_by_newer_source"}
+    ]
+    if mode != "sqlite":
+        assert _journal_line_count(store_a) == lines_before_a
+    if mode != "journal":
+        assert store_a._backend.total_changes() == changes_before_a
+
+    fresh_a = LatestMarketSnapshotStore(path_a, store_mode=mode)
+    for label, s in (("store_a", store_a), ("store_b", store_b), ("reloaded", fresh_a)):
+        assert "2330.TPEX" in s.live_symbols(MINUTE_SNAPSHOT_DATASET), (mode, label)
+        assert "2330.TWSE" not in s.live_symbols(MINUTE_SNAPSHOT_DATASET), (mode, label)
+        for alias in ("2330", "2330.TPEX", "2330.TWO"):
+            got = s.get(alias, MINUTE_SNAPSHOT_DATASET)
+            assert got is not None, (mode, label, alias)
+            assert got.observed_at == res_b1[0].bar_availability_ts, (mode, label, alias)
+            assert got.lineage["content_refs"] == [expected_tpex_ref], (mode, label, alias)
+        for bad in ("2330.TWSE", "2330.TW"):
+            assert s.get(bad, MINUTE_SNAPSHOT_DATASET) is None, (mode, label, bad)
+        if mode == "dual":
+            assert s.snapshot_current_stats()["mismatch_count"] == 0, (mode, label)
+
+    # Subcase B: fresh empty A/B; only B publishes 2330.TWSE; A gets minute_missing for bare 2330 WITHOUT reload().
+    path_b = tmp_path / f"shared-b-{mode}.jsonl"
+    empty_a = LatestMarketSnapshotStore(path_b, store_mode=mode)
+    writer_b = LatestMarketSnapshotStore(path_b, store_mode=mode)
+    istore_b = _store(tmp_path / "intraday-shared-b")
+    istore_b.put_symbol_day("2330.TWSE", DAY, _bars("2330.TWSE", DAY, close=104.0))
+
+    res_b_pub = reconcile_day(
+        istore_b, off_twse, DAY, CFG, symbols=["2330.TWSE"], clock=lambda: t_0900, snapshot_store=writer_b
+    )
+    assert [r.outcome for r in res_b_pub] == ["pass"]
+    twse_sha = res_b_pub[0].source_refs["minute"]["shard_sha256"]
+    expected_twse_ref = f"intraday-store://tw_price_1m/{DAY}/2330.TWSE?sha256={twse_sha}"
+
+    lines_before_b = _journal_line_count(empty_a) if mode != "sqlite" else None
+    changes_before_b = empty_a._backend.total_changes() if mode != "journal" else None
+    rep_b_miss: dict[str, Any] = {}
+    res_a_miss = reconcile_day(
+        istore_b,
+        off_twse,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0905,
+        snapshot_store=empty_a,
+        projection_report=rep_b_miss,
+    )
+    assert [r.outcome for r in res_a_miss] == ["minute_missing"]
+    assert rep_b_miss["projected_symbol_days"] == 0
+    assert rep_b_miss["updated_snapshot_count"] == 0
+    assert rep_b_miss["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(empty_a) == lines_before_b
+    if mode != "journal":
+        assert empty_a._backend.total_changes() == changes_before_b
+
+    fresh_b = LatestMarketSnapshotStore(path_b, store_mode=mode)
+    for label, s in (("empty_a", empty_a), ("writer_b", writer_b), ("reloaded", fresh_b)):
+        assert s.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"], (mode, label)
+        for alias in ("2330", "2330.TWSE", "2330.TW"):
+            got = s.get(alias, MINUTE_SNAPSHOT_DATASET)
+            assert got is not None, (mode, label, alias)
+            assert got.observed_at == res_b_pub[0].bar_availability_ts, (mode, label, alias)
+            assert got.lineage["content_refs"] == [expected_twse_ref], (mode, label, alias)
+        for bad in ("2330.TPEX", "2330.TWO"):
+            assert s.get(bad, MINUTE_SNAPSHOT_DATASET) is None, (mode, label, bad)
+        if mode == "dual":
+            assert s.snapshot_current_stats()["mismatch_count"] == 0, (mode, label)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_minute_reprojection_updates_observed_at_once_and_preserves_multiday_and_daily_semantics(
+    tmp_path: Path, monkeypatch: Any, mode: str
+) -> None:
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", mode)
+    module = _load_source_main(monkeypatch, tmp_path / "svc")
+    client = TestClient(module.app)
+    snap = module.runtime.latest_market_snapshot_store
+    istore = _store(tmp_path / "intraday")
+
+    t_0900 = NOW
+    t_0906 = NOW + timedelta(minutes=6)
+    t_0910 = NOW + timedelta(minutes=10)
+
+    # Subcase A: 271 bars 2330 + 2330.TWSE; only official available_time changes 06:30Z -> 09:04Z.
+    istore.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    off_v1 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_avail_v1",
+            [
+                _line(
+                    _quote(
+                        "2330.TWSE",
+                        day=DAY,
+                        close=104.0,
+                        high=110.0,
+                        low=95.0,
+                        open=100.0,
+                        available_time=f"{DAY}T06:30:00Z",
+                    )
+                )
+            ],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    off_v2 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_avail_v2",
+            [
+                _line(
+                    _quote(
+                        "2330.TWSE",
+                        day=DAY,
+                        close=104.0,
+                        high=110.0,
+                        low=95.0,
+                        open=100.0,
+                        available_time=f"{DAY}T09:04:00Z",
+                    )
+                )
+            ],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    rep1: dict[str, Any] = {}
+    res1 = reconcile_day(
+        istore, off_v1, DAY, CFG, symbols=["2330"], clock=lambda: t_0900, snapshot_store=snap, projection_report=rep1
+    )
+    assert [r.outcome for r in res1] == ["pass"] and res1[0].unchanged is False
+    assert res1[0].bar_availability_ts == f"{DAY}T09:00:00Z"
+    assert rep1["updated_snapshot_count"] == 1
+    assert _get(client, "2330").json()["observed_at"] == f"{DAY}T09:00:00Z"
+
+    rep2: dict[str, Any] = {}
+    res2 = reconcile_day(
+        istore, off_v2, DAY, CFG, symbols=["2330"], clock=lambda: t_0906, snapshot_store=snap, projection_report=rep2
+    )
+    assert [r.outcome for r in res2] == ["pass"] and res2[0].unchanged is False
+    assert res2[0].bar_availability_ts == f"{DAY}T09:06:00Z"
+    assert rep2["updated_snapshot_count"] == 1
+    assert rep2["withdrawn"] == []
+
+    def _assert_obs_0906() -> None:
+        for alias in ("2330", "2330.TW", "2330.TWSE"):
+            resp = _get(client, alias)
+            assert resp.status_code == 200, (mode, alias, resp.text)
+            assert resp.json()["observed_at"] == f"{DAY}T09:06:00Z", (mode, alias)
+        for bad in ("2330.TPEX", "2330.TWO"):
+            assert _get(client, bad).status_code == 404, (mode, bad)
+        if mode == "dual":
+            assert snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    _assert_obs_0906()
+    snap.reload()
+    _assert_obs_0906()
+
+    # Identical rerun at 09:10Z writes zero and keeps 09:06Z.
+    lines_before_rerun = _journal_line_count(snap) if mode != "sqlite" else None
+    changes_before_rerun = snap._backend.total_changes() if mode != "journal" else None
+    rep3: dict[str, Any] = {}
+    res3 = reconcile_day(
+        istore, off_v2, DAY, CFG, symbols=["2330"], clock=lambda: t_0910, snapshot_store=snap, projection_report=rep3
+    )
+    assert [r.outcome for r in res3] == ["pass"] and res3[0].unchanged is True
+    assert res3[0].bar_availability_ts == f"{DAY}T09:06:00Z"
+    assert rep3["updated_snapshot_count"] == 0
+    assert rep3["withdrawn"] == []
+    if mode != "sqlite":
+        assert _journal_line_count(snap) == lines_before_rerun
+    if mode != "journal":
+        assert snap._backend.total_changes() == changes_before_rerun
+    snap.reload()
+    _assert_obs_0906()
+
+    # Subcase B1: evicted historical day (max_closes=60) never bumps observed_at of retained newer day.
+    day2 = "2026-11-11"
+    evict_path = tmp_path / f"evict-{mode}.jsonl"
+    evict_snap = LatestMarketSnapshotStore(evict_path, max_closes=60, store_mode=mode)
+    istore_ev = _store(tmp_path / "intraday-evict")
+    istore_ev.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    istore_ev.put_symbol_day("2330", day2, _bars("2330", day2, close=110.0))
+    off_d2 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_evict_d2",
+            [
+                _line(
+                    _quote(
+                        "2330.TWSE",
+                        day=day2,
+                        close=110.0,
+                        high=110.0,
+                        low=95.0,
+                        open=100.0,
+                        available_time=f"{day2}T06:30:00Z",
+                    )
+                )
+            ],
+            day=day2,
+        ),
+        reader="run_files",
+    )
+    reconcile_day(istore_ev, off_v1, DAY, CFG, symbols=["2330"], clock=lambda: t_0900, snapshot_store=evict_snap)
+    res_ev_d2 = reconcile_day(
+        istore_ev,
+        off_d2,
+        day2,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0900 + timedelta(days=1),
+        snapshot_store=evict_snap,
+    )
+    assert [r.outcome for r in res_ev_d2] == ["pass"]
+    ev_d2_obs = res_ev_d2[0].bar_availability_ts
+    assert ev_d2_obs == f"{day2}T09:00:00Z"
+
+    lines_before_ev = _journal_line_count(evict_snap) if mode != "sqlite" else None
+    changes_before_ev = evict_snap._backend.total_changes() if mode != "journal" else None
+    rep_ev_old: dict[str, Any] = {}
+    res_ev_old = reconcile_day(
+        istore_ev,
+        off_v2,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0900 + timedelta(days=1, minutes=30),
+        snapshot_store=evict_snap,
+        projection_report=rep_ev_old,
+    )
+    assert [r.outcome for r in res_ev_old] == ["pass"] and res_ev_old[0].unchanged is False
+    assert rep_ev_old["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(evict_snap) == lines_before_ev
+    if mode != "journal":
+        assert evict_snap._backend.total_changes() == changes_before_ev
+    evict_snap.reload()
+    got_ev = evict_snap.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET)
+    assert got_ev is not None and got_ev.observed_at == ev_d2_obs
+    assert all(taipei_date(pt.event_time) == day2 for pt in got_ev.points)
+    if mode == "dual":
+        assert evict_snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Subcase B2: retained multi-day (max_closes=600) preserves monotonic observed_at without backdating.
+    keep_path = tmp_path / f"keep-{mode}.jsonl"
+    keep_snap = LatestMarketSnapshotStore(keep_path, max_closes=600, store_mode=mode)
+    istore_keep = _store(tmp_path / "intraday-keep")
+    istore_keep.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    istore_keep.put_symbol_day("2330", day2, _bars("2330", day2, close=110.0))
+    off_d1_v3 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_keep_d1_v3",
+            [
+                _line(
+                    _quote(
+                        "2330.TWSE",
+                        day=DAY,
+                        close=104.0,
+                        high=110.0,
+                        low=95.0,
+                        open=100.0,
+                        available_time=f"{day2}T09:20:00Z",
+                    )
+                )
+            ],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+    reconcile_day(istore_keep, off_v1, DAY, CFG, symbols=["2330"], clock=lambda: t_0900, snapshot_store=keep_snap)
+    reconcile_day(
+        istore_keep,
+        off_d2,
+        day2,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0900 + timedelta(days=1),
+        snapshot_store=keep_snap,
+    )
+    # Earlier DAY1 update (09:06Z < DAY2 09:00Z) keeps DAY2's observed_at with 0 writes.
+    lines_keep_early = _journal_line_count(keep_snap) if mode != "sqlite" else None
+    changes_keep_early = keep_snap._backend.total_changes() if mode != "journal" else None
+    rep_keep_early: dict[str, Any] = {}
+    reconcile_day(
+        istore_keep,
+        off_v2,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0906,
+        snapshot_store=keep_snap,
+        projection_report=rep_keep_early,
+    )
+    assert rep_keep_early["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(keep_snap) == lines_keep_early
+    if mode != "journal":
+        assert keep_snap._backend.total_changes() == changes_keep_early
+    assert keep_snap.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET).observed_at == f"{day2}T09:00:00Z"
+
+    # Later DAY1 update (DAY2 09:30Z > DAY2 09:00Z) advances observed_at once keeping both days.
+    rep_keep_late: dict[str, Any] = {}
+    reconcile_day(
+        istore_keep,
+        off_d1_v3,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0900 + timedelta(days=1, minutes=30),
+        snapshot_store=keep_snap,
+        projection_report=rep_keep_late,
+    )
+    assert rep_keep_late["updated_snapshot_count"] == 1
+    keep_snap.reload()
+    got_keep = keep_snap.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET)
+    assert got_keep is not None and len(got_keep.points) == 542
+    assert got_keep.observed_at == f"{day2}T09:30:00Z"
+
+    # Identical rerun at DAY2 09:40Z writes zero and keeps DAY2 09:30Z.
+    lines_keep_idem = _journal_line_count(keep_snap) if mode != "sqlite" else None
+    changes_keep_idem = keep_snap._backend.total_changes() if mode != "journal" else None
+    rep_keep_idem: dict[str, Any] = {}
+    res_keep_idem = reconcile_day(
+        istore_keep,
+        off_d1_v3,
+        DAY,
+        CFG,
+        symbols=["2330"],
+        clock=lambda: t_0900 + timedelta(days=1, minutes=40),
+        snapshot_store=keep_snap,
+        projection_report=rep_keep_idem,
+    )
+    assert [r.outcome for r in res_keep_idem] == ["pass"] and res_keep_idem[0].unchanged is True
+    assert rep_keep_idem["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(keep_snap) == lines_keep_idem
+    if mode != "journal":
+        assert keep_snap._backend.total_changes() == changes_keep_idem
+    if mode == "dual":
+        assert keep_snap.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Subcase C: tw_price_daily identical re-ingest with later observed_at still writes zero across all 3 modes.
+    daily_rec = [_daily_record("2330.TWSE", day=DAY, close=104.0)]
+    d1 = keep_snap.append_normalized_records(
+        daily_rec,
+        ingest_run_id="daily-obs-idem",
+        observed_at=f"{DAY}T09:00:00Z",
+        dataset=DAILY_SNAPSHOT_DATASET,
+    )
+    assert d1["updated_snapshot_count"] == 1
+    lines_daily = _journal_line_count(keep_snap) if mode != "sqlite" else None
+    changes_daily = keep_snap._backend.total_changes() if mode != "journal" else None
+    d2 = keep_snap.append_normalized_records(
+        daily_rec,
+        ingest_run_id="daily-obs-idem",
+        observed_at=f"{DAY}T12:00:00Z",
+        dataset=DAILY_SNAPSHOT_DATASET,
+    )
+    assert d2["updated_snapshot_count"] == 0
+    if mode != "sqlite":
+        assert _journal_line_count(keep_snap) == lines_daily
+    if mode != "journal":
+        assert keep_snap._backend.total_changes() == changes_daily
+    assert keep_snap.get("2330.TWSE", DAILY_SNAPSHOT_DATASET).observed_at == f"{DAY}T09:00:00Z"

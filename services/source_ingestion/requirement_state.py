@@ -1188,8 +1188,12 @@ class MarketSnapshotWriteBusy(MarketSnapshotStateError):
     retryable = True
 
 
-def _window_digest(compact: Mapping[str, Any]) -> str:
-    """sha256 of the canonical window; ``observed_at`` is not part of the window."""
+def _window_digest(compact: Mapping[str, Any], *, include_observed_at: bool | None = None) -> str:
+    """sha256 of the canonical window; ``observed_at`` is included for minute snapshots only."""
+    if include_observed_at is None:
+        include_observed_at = compact.get("dataset") == MINUTE_SNAPSHOT_DATASET
+    if include_observed_at:
+        return sha256(_canonical_json(compact).encode("utf-8")).hexdigest()
     body = {key: value for key, value in compact.items() if key != "observed_at"}
     return sha256(_canonical_json(body).encode("utf-8")).hexdigest()
 
@@ -1206,7 +1210,13 @@ def _snapshot_from_row(key: tuple[str, str], row: tuple[str, bytes, str]) -> "La
         state = json.loads(zlib.decompress(blob).decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
     except (json.JSONDecodeError, _DuplicateJsonKey, zlib.error, UnicodeError) as exc:
         raise MarketSnapshotStateError(f"market snapshot record is malformed for {key[0]}/{key[1]}: {exc}") from exc
-    if not isinstance(state, Mapping) or not hmac.compare_digest(digest, _window_digest(state)):
+    if not isinstance(state, Mapping):
+        raise MarketSnapshotStateError(f"market snapshot record checksum mismatch for {key[0]}/{key[1]}")
+    digest_ok = hmac.compare_digest(digest, _window_digest(state))
+    if not digest_ok and state.get("dataset") == MINUTE_SNAPSHOT_DATASET:
+        # Backward-compatible read of pre-existing SQLite minute rows digested without observed_at.
+        digest_ok = hmac.compare_digest(digest, _window_digest(state, include_observed_at=False))
+    if not digest_ok:
         raise MarketSnapshotStateError(f"market snapshot record checksum mismatch for {key[0]}/{key[1]}")
     snapshot = LatestMarketSnapshot.from_dict(state)
     if (snapshot.symbol, snapshot.dataset) != key or snapshot.observed_at != observed_at:
@@ -1355,6 +1365,205 @@ def _compact_journal_in_place(fd: int, *, path: Path) -> dict[tuple[str, str], i
 
 
 _READER_SWITCH_INTERVAL_SECONDS = 0.005
+
+
+class _MinuteProjectionTxn:
+    """Single-lock, single-snapshot view used by ``project_reconciled_minute_snapshots``.
+
+    Reads, supersede checks, withdrawals, and writes inside a projection callback all observe
+    and mutate the same synced snapshot state so a stale instance never acts on outdated memory.
+    """
+
+    def __init__(
+        self,
+        store: "LatestMarketSnapshotStore",
+        current: dict[tuple[str, str], LatestMarketSnapshot],
+        *,
+        tx: Any | None = None,
+        allow_writes: bool = True,
+    ) -> None:
+        self._store = store
+        self._current = current
+        self._tx = tx
+        self._allow_writes = allow_writes
+        self.changed = False
+        self.pending_lines: list[tuple[tuple[str, str], str | None, str]] = []
+        self.upserts: dict[tuple[str, str], LatestMarketSnapshot] = {}
+        self.deletes: set[tuple[str, str]] = set()
+
+    def live_symbols(self, dataset: str = MINUTE_SNAPSHOT_DATASET) -> list[str]:
+        key_dataset = _snapshot_dataset(dataset)
+        return sorted(sym for (sym, ds) in self._current if ds == key_dataset)
+
+    def get(self, symbol: str, dataset: str = MINUTE_SNAPSHOT_DATASET) -> LatestMarketSnapshot | None:
+        key_dataset = _snapshot_dataset(dataset)
+        lookup = _market_snapshot_lookup_symbol(symbol)
+        if key_dataset == MINUTE_SNAPSHOT_DATASET and "." not in lookup:
+            matches = sorted(
+                sym
+                for (sym, ds) in self._current
+                if ds == MINUTE_SNAPSHOT_DATASET
+                and _is_proven_tw_minute_symbol(sym)
+                and _minute_symbol_parts(sym)[0] == lookup
+            )
+            return self._current.get((matches[0], key_dataset)) if len(matches) == 1 else None
+        return self._current.get((lookup, key_dataset))
+
+    def withdraw_sessions(
+        self,
+        symbol: str,
+        dataset: str,
+        session_dates: Iterable[str],
+        *,
+        observed_at: str | None = None,
+        exclude_symbols: Iterable[str] | None = None,
+    ) -> bool:
+        dataset = _snapshot_dataset(dataset)
+        if dataset != MINUTE_SNAPSHOT_DATASET:
+            raise MarketSnapshotStateError("minute projection transaction only supports tw_price_1m")
+        days = {str(day) for day in session_dates}
+        excluded = (
+            {_market_snapshot_lookup_symbol(sym) for sym in exclude_symbols}
+            if exclude_symbols
+            else set()
+        )
+        observed = _market_snapshot_timestamp(
+            observed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            field_name="observed_at",
+        )
+        taipei = timezone(timedelta(hours=8))
+
+        def _session(point: MarketSnapshotPoint) -> str:
+            parsed = datetime.fromisoformat(point.event_time.replace("Z", "+00:00"))
+            return parsed.astimezone(taipei).date().isoformat()
+
+        live = [sym for (sym, ds) in self._current if ds == dataset]
+        targets = _expand_minute_target_symbols(live, symbol)
+        if excluded:
+            targets = [
+                target
+                for target in targets
+                if _market_snapshot_lookup_symbol(target) not in excluded
+            ]
+        changed = False
+        for target in targets:
+            key = (target, dataset)
+            prior = self._current.get(key)
+            if prior is None or not any(_session(pt) in days for pt in prior.points):
+                continue
+            kept = tuple(pt for pt in prior.points if _session(pt) not in days)
+            candidate = (
+                LatestMarketSnapshot(
+                    symbol=prior.symbol,
+                    points=kept,
+                    observed_at=observed,
+                    calendar_evidence=prior.calendar_evidence,
+                    market=prior.market,
+                    dataset=dataset,
+                )
+                if kept
+                else None
+            )
+            if self._tx is not None:
+                if candidate is None:
+                    self._tx.delete(key)
+                    self._current.pop(key, None)
+                else:
+                    self._tx.put(key, _snapshot_row(candidate))
+                    self._current[key] = candidate
+                self.changed = True
+                changed = True
+                continue
+            if not self._allow_writes:
+                raise MarketSnapshotStateError("cannot withdraw minute snapshot without an open journal")
+            if candidate is not None:
+                state = candidate.to_dict()
+                self._current[key] = candidate
+                self.upserts[key] = candidate
+                self.deletes.discard(key)
+            else:
+                state = {
+                    "schema_version": MARKET_SNAPSHOT_SCHEMA_VERSION,
+                    "symbol": prior.symbol,
+                    "dataset": dataset,
+                    "observed_at": observed,
+                    "withdrawn": True,
+                }
+                self._current.pop(key, None)
+                self.upserts.pop(key, None)
+                self.deletes.add(key)
+            line = self._store._envelope_line(state)
+            self.pending_lines.append((key, None if candidate is None else line, line))
+            self.changed = True
+            changed = True
+        return changed
+
+    def append_normalized_records(
+        self,
+        records: Sequence[Any],
+        *,
+        ingest_run_id: str,
+        observed_at: str | None = None,
+        default_market: str | None = None,
+        connector: Any | None = None,
+        dataset: str = MINUTE_SNAPSHOT_DATASET,
+        record_context: Sequence[tuple[str, str | None]] | None = None,
+        enforce_admission: bool = True,
+        replace_sessions: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
+        dataset = _snapshot_dataset(dataset)
+        if dataset != MINUTE_SNAPSHOT_DATASET:
+            raise MarketSnapshotStateError("minute projection transaction only supports tw_price_1m")
+        (
+            run_id,
+            observed,
+            replace_days,
+            grouped,
+            accepted_record_count,
+            skipped_non_member,
+        ) = self._store._collect_normalized_records(
+            records,
+            ingest_run_id=ingest_run_id,
+            observed_at=observed_at,
+            default_market=default_market,
+            connector=connector,
+            dataset=dataset,
+            record_context=record_context,
+            enforce_admission=enforce_admission,
+            replace_sessions=replace_sessions,
+        )
+        if not grouped:
+            return self._store._batch_result(run_id, 0, (), skipped_non_member)
+        if self._tx is None and not self._allow_writes:
+            raise MarketSnapshotStateError("cannot write minute snapshot without an open journal")
+        project_kwargs = {"replace_sessions": replace_days} if replace_days else {}
+        updated: list[LatestMarketSnapshot] = []
+        for symbol in sorted(grouped):
+            key = (symbol, dataset)
+            candidate = self._store._project_symbol(
+                symbol,
+                self._current.get(key),
+                grouped[symbol],
+                dataset,
+                observed,
+                **project_kwargs,
+            )
+            if candidate is None:
+                continue
+            if self._tx is not None:
+                if self._tx.put(key, _snapshot_row(candidate)):
+                    self._current[key] = candidate
+                    self.changed = True
+                    updated.append(candidate)
+                continue
+            line = self._store._envelope_line(candidate.to_dict())
+            self.pending_lines.append((key, line, line))
+            self._current[key] = candidate
+            self.upserts[key] = candidate
+            self.deletes.discard(key)
+            self.changed = True
+            updated.append(candidate)
+        return self._store._batch_result(run_id, accepted_record_count, updated, skipped_non_member)
 
 
 class LatestMarketSnapshotStore:
@@ -2472,22 +2681,30 @@ class LatestMarketSnapshotStore:
             if not replace_sessions or taipei_date(point.event_time) not in replace_sessions
         }
         reconciled: list[dict[str, Any]] = []
+        incoming_event_times: set[str] = set()
         for point, calendar_evidence in incoming:
             # A newer normalized record for an already-seen trading day replaces that day's
             # lineage. This keeps closes chronologically distinct while retaining the exact
             # official record selected by the latest successful ingest run.
             self._merge_point(points_by_event_time, symbol, point, calendar_evidence, reconciled)
+            merged = points_by_event_time.get(point.event_time)
+            if merged is not None and merged[0] is point:
+                incoming_event_times.add(point.event_time)
         points_with_evidence = tuple(
             sorted(points_by_event_time.values(), key=lambda item: item[0].key)[-self.max_closes :]
         )
         points = tuple(point for point, _evidence in points_with_evidence)
+        incoming_retained = any(point.event_time in incoming_event_times for point, _ev in points_with_evidence)
         # Collector closes carry no calendar evidence; keep the newest governed
         # evidence rather than letting a collector point erase it.
         calendar_evidence = next((ev for _pt, ev in reversed(points_with_evidence) if ev is not None), None)
         # PIT: out-of-order/idempotent reprojection must never relabel retained newer points
-        # as available earlier.
+        # as available earlier (or bump observed_at for evicted historical sessions).
         snapshot_observed = observed
-        if dataset != DAILY_SNAPSHOT_DATASET and prior is not None and prior.observed_at > observed:
+        if dataset == MINUTE_SNAPSHOT_DATASET:
+            if prior is not None and (not incoming_retained or prior.observed_at > observed):
+                snapshot_observed = prior.observed_at
+        elif dataset != DAILY_SNAPSHOT_DATASET and prior is not None and prior.observed_at > observed:
             snapshot_observed = prior.observed_at
         candidate = LatestMarketSnapshot(
             symbol=symbol,
@@ -2507,11 +2724,12 @@ class LatestMarketSnapshotStore:
             and prior.calendar_evidence == candidate.calendar_evidence
             and prior.market == candidate.market
             and prior.close_reconciliation == candidate.close_reconciliation
+            and (dataset != MINUTE_SNAPSHOT_DATASET or prior.observed_at == candidate.observed_at)
         ):
             return None
         return candidate
 
-    def append_normalized_records(
+    def _collect_normalized_records(
         self,
         records: Sequence[Any],
         *,
@@ -2523,15 +2741,14 @@ class LatestMarketSnapshotStore:
         record_context: Sequence[tuple[str, str | None]] | None = None,
         enforce_admission: bool = True,
         replace_sessions: Iterable[str] | None = None,
-    ) -> dict[str, Any]:
-        """Project normalized stored closes into one bounded snapshot per (symbol, dataset).
-
-        ``record_context`` (seeding only) gives each record its own (ingest_run_id, default_market)
-        so a replay of stored partitions builds the same points a live run would have built.
-        With ``enforce_admission`` the daily projection keeps only symbols the active-universe
-        admission hook accepts; seeding passes ``False`` because the caller already admitted it.
-        """
-
+    ) -> tuple[
+        str,
+        str,
+        frozenset[str],
+        dict[str, list[tuple[MarketSnapshotPoint, dict[str, Any] | None]]],
+        int,
+        set[str],
+    ]:
         dataset = _snapshot_dataset(dataset)
         if dataset in DERIVED_ON_READ_SNAPSHOT_DATASETS and not _PROTOCOL_WITNESS_ACTIVE:
             raise MarketSnapshotStateError(
@@ -2607,17 +2824,114 @@ class LatestMarketSnapshotStore:
                 continue
             grouped.setdefault(symbol, []).append((point, calendar_evidence))
             accepted_record_count += 1
+        return run_id, observed, replace_days, grouped, accepted_record_count, skipped_non_member
+
+    def run_minute_projection_transaction(
+        self,
+        fn: Callable[[_MinuteProjectionTxn], Any],
+        *,
+        may_write: bool = True,
+    ) -> Any:
+        """Run minute-projection checks, withdrawals, and writes on one locked, synced snapshot view."""
+        if self.store_mode == "sqlite":
+            with self._lock:
+                with _sqlite_errors("projection"), self._backend.transaction() as tx:
+                    keys = self._backend.keys(MINUTE_SNAPSHOT_DATASET)
+                    current: dict[tuple[str, str], LatestMarketSnapshot] = {}
+                    for key in keys:
+                        row = tx.get(key)
+                        if row is not None:
+                            current[key] = _snapshot_from_row(key, row)
+                    txn = _MinuteProjectionTxn(self, current, tx=tx, allow_writes=True)
+                    result = fn(txn)
+                if txn.changed:
+                    self._backend.maintain()
+                    self._export_after_write()
+                return result
+        with self._lock:
+            try:
+                if not self.path.exists() and not may_write:
+                    return fn(_MinuteProjectionTxn(self, {}, allow_writes=False))
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                file_preexisted = self.path.exists()
+                with self._open_exclusive(self.path) as handle:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                    try:
+                        current = self._current_locked(handle)
+                        txn = _MinuteProjectionTxn(self, current, allow_writes=True)
+                        result = fn(txn)
+                        if txn.pending_lines:
+                            handle.seek(0, os.SEEK_END)
+                            for key, note_line, raw_line in txn.pending_lines:
+                                handle.write(raw_line + "\n")
+                                self._note_line(key, note_line)
+                            self._commit_locked(handle, current)
+                    finally:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                if txn.pending_lines:
+                    if not file_preexisted:
+                        directory_fd = os.open(self.path.parent, os.O_RDONLY)
+                        try:
+                            os.fsync(directory_fd)
+                        finally:
+                            os.close(directory_fd)
+                    self._shadow_apply(txn.upserts, sorted(txn.deletes))
+                return result
+            except MarketSnapshotStateError:
+                self._latest_by_symbol = {}
+                self._invalidate()
+                raise
+            except (OSError, UnicodeError) as exc:
+                self._invalidate()
+                raise MarketSnapshotStateError(
+                    f"market snapshot projection failed: {self.path}"
+                ) from exc
+
+    def append_normalized_records(
+        self,
+        records: Sequence[Any],
+        *,
+        ingest_run_id: str,
+        observed_at: str | None = None,
+        default_market: str | None = None,
+        connector: Any | None = None,
+        dataset: str = DAILY_SNAPSHOT_DATASET,
+        record_context: Sequence[tuple[str, str | None]] | None = None,
+        enforce_admission: bool = True,
+        replace_sessions: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
+        """Project normalized stored closes into one bounded snapshot per (symbol, dataset).
+
+        ``record_context`` (seeding only) gives each record its own (ingest_run_id, default_market)
+        so a replay of stored partitions builds the same points a live run would have built.
+        With ``enforce_admission`` the daily projection keeps only symbols the active-universe
+        admission hook accepts; seeding passes ``False`` because the caller already admitted it.
+        """
+
+        dataset = _snapshot_dataset(dataset)
+        (
+            run_id,
+            observed,
+            replace_days,
+            grouped,
+            accepted_record_count,
+            skipped_non_member,
+        ) = self._collect_normalized_records(
+            records,
+            ingest_run_id=ingest_run_id,
+            observed_at=observed_at,
+            default_market=default_market,
+            connector=connector,
+            dataset=dataset,
+            record_context=record_context,
+            enforce_admission=enforce_admission,
+            replace_sessions=replace_sessions,
+        )
 
         if not grouped:
-            return {
-                "schema_version": MARKET_SNAPSHOT_BATCH_SCHEMA_VERSION,
-                "ingest_run_id": run_id,
-                "accepted_record_count": 0,
-                "updated_snapshot_count": 0,
-                "snapshots": [],
-                **({"non_member_symbol_count": len(skipped_non_member)} if skipped_non_member else {}),
-            }
+            return self._batch_result(run_id, 0, (), skipped_non_member)
 
+        project_kwargs = {"replace_sessions": replace_days} if replace_days else {}
         updated: list[LatestMarketSnapshot] = []
         if self.store_mode == "sqlite":
             with self._lock:
@@ -2635,7 +2949,7 @@ class LatestMarketSnapshotStore:
                         grouped[symbol],
                         dataset,
                         observed,
-                        replace_sessions=replace_days,
+                        **project_kwargs,
                     )
                     if candidate is not None:
                         prepared[key] = (row[0] if row else None, candidate, _snapshot_row(candidate))
@@ -2665,7 +2979,7 @@ class LatestMarketSnapshotStore:
                                 grouped[symbol],
                                 dataset,
                                 observed,
-                                replace_sessions=replace_days,
+                                **project_kwargs,
                             )
                             if candidate is None:
                                 continue
