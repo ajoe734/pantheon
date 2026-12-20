@@ -111,20 +111,21 @@ def probe(demand_route, monkeypatch):
     return run
 
 
-def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_demand, probe):
-    demand = open_demand(_news)
+@pytest.mark.parametrize(("source_id", "kind"), [(KO, "knowledge_object"), ("finding-1", "evidence_item")])
+def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_demand, probe, source_id, kind):
+    demand = open_demand(lambda request_id: _news(request_id, source_id))
     item, = demand["case_file"]["groups"]["evidence"]["items"]
-    ref = f"evidence:search_excerpt:{KO}"
-    assert (item["item_id"], item["source_owner"], item["source_id"]) == (ref, "search", KO)
+    ref = f"evidence:search_excerpt:{source_id}"
+    assert (item["item_id"], item["source_owner"], item["source_id"]) == (ref, "search", source_id)
     assert item["excerpt"] == "台積電 (2330) 月營收"
     assert item["citations"] == ["news-2330"] and item["evidence_bundle_id"] == "bundle-news"
     assert item["page_ref"] == "urn:news:2330"
     influence = demand["retrieval_influence"]
-    assert influence["selected_evidence_refs"] == [KO]
+    assert influence["selected_evidence_refs"] == [source_id]
     assert ref in influence["metadata"]["cited_item_ids"]
 
     visible, (row,) = probe("operator")
-    assert row["ref_kind"] == "knowledge_object" and row["cited_as"] == [ref]
+    assert row["ref_kind"] == kind and row["cited_as"] == [ref]
     assert row["cited_by"][0]["search_excerpt_status"] == "verified"
     assert item["excerpt"] not in str(row)
     assert visible["passed"] and visible["cited"] == [
@@ -135,7 +136,7 @@ def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_deman
     assert "search_excerpt_status" not in str(row) and item["excerpt"] not in str(row)
     assert not withheld["passed"] and withheld["research_demands_citing_non_test_excerpt"] == 0
     assert withheld["citation_counts"]["redacted"] == 1
-    assert KO not in str(withheld) and demand["demand_id"] not in str(withheld)
+    assert source_id not in str(withheld) and demand["demand_id"] not in str(withheld)
 
 
 def test_shared_ref_does_not_verify_another_demand(open_demand, probe, monkeypatch):
@@ -174,7 +175,8 @@ def test_probe_counts_distinct_post_cutoff_pairs_across_pages_without_disclosing
     missing.pop("redacted")
     alias = row("alias", ref_id="evi-alias")
     first = [boundary, row("hidden", redacted=True), row("fixture"), alias, missing,
-             row("wrong", source_owner="other"), row("other", ref_id="facts:other:x", cited_as=["facts:other:x"])]
+             row("wrong", source_owner="other"),
+             row("other", ref_id="facts:other:x", cited_as=["facts:other:x"], source_owner="registry")]
     page = {"data": {"items": first}, "page_info": {}}
     failed = module["run"](lambda _: page, after)
     assert not failed["passed"] and not failed["skipped"] and failed["cited"] == []
@@ -187,6 +189,10 @@ def test_probe_counts_distinct_post_cutoff_pairs_across_pages_without_disclosing
     assert report["citation_counts"] == {**failed["citation_counts"], "visible": 1}
     assert report["cited"][0]["excerpt_ref_ids"] == ["evidence:search_excerpt:news"]
     assert "hidden" not in str(report) and "fixture" not in str(report)
+    second["data"]["sources"] = {"research_demands": {"status": "denied"}}
+    with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
+        module["run"](paths.__getitem__, after)
+    second["data"].pop("sources")
     second["data"]["summary"] = {"incomplete": True, "sources_not_ok": ["research_demands"]}
     with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
         module["run"](paths.__getitem__, after)

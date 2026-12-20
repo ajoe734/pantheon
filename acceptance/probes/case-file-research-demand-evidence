@@ -60,7 +60,8 @@ def _classification(row, by):
     if not isinstance(ref, str) or not ref.strip():
         return "unresolved"
     if not ref.startswith(prefix):
-        if isinstance(aliases, list) and any(isinstance(a, str) and a.startswith(prefix) for a in aliases):
+        if row.get("source_owner") == "search" or (
+                isinstance(aliases, list) and any(isinstance(a, str) and a.startswith(prefix) for a in aliases)):
             return "unresolved"
         return "non_search"
     if row.get("redacted") is True:
@@ -84,7 +85,9 @@ def _pages(fetch):
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
             raise RuntimeError("invalid_cited_page")
         summary = data.get("summary") or {}
-        if "research_demands" in (summary.get("sources_not_ok") or []):
+        demands = (data.get("sources") or {}).get("research_demands")
+        if ("research_demands" in (summary.get("sources_not_ok") or [])
+                or (demands is not None and demands.get("status") != "ok")):
             raise RuntimeError("research_demands_source_not_ok")
         yield data["items"], summary
         info = body.get("page_info") if isinstance(body.get("page_info"), dict) else {}
