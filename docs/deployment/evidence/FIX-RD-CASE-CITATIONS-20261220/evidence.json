@@ -1,0 +1,95 @@
+{
+  "task_id": "FIX-RD-CASE-CITATIONS-20261220",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "RC4 case-file research evidence, P07. Offline regression and diagnosis only. No product or hosted changes.",
+  "hosted_observation": {
+    "run": {
+      "runAttempt": "1",
+      "runId": "50587336489",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/50587336489"
+    },
+    "served_pair": {
+      "backendSha": "0673348d911e405d44629d05f124f644acf2c9d2",
+      "frontendSha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd"
+    },
+    "artifact": "acceptance-state-verdict-50587336489-1/acceptance-state-verdict.json",
+    "sha256": "c88c0438b7fc32a149f35724267f84b8922e004943a3bc73f40449ac9a39916c",
+    "probe": "acceptance/probes/case-file-research-demand-evidence",
+    "exit_code": 1,
+    "detail": {
+      "after": "2026-12-08T13:00:00+00:00",
+      "after_source": "constant",
+      "cited": [],
+      "passed": false,
+      "research_demands_citing_after_release": 1,
+      "research_demands_citing_non_test_excerpt": 0,
+      "skipped": false
+    },
+    "earlier_runs_with_identical_probe_detail": [
+      "49581640183",
+      "49762948269",
+      "50036085217",
+      "50342908451"
+    ],
+    "limit": "The aggregate contains no failing demand ID, evidence group, Search response or redaction breakdown. Equal counts do not establish a common demand or a common cause."
+  },
+  "diagnosis": [
+    "Search gateway returns the knowledge object ID in result_id and matched_items[].knowledge_object_id. The text is answer_context. The composer uses result_id and keeps citations, evidence_bundle_id and content_ref as page_ref.",
+    "Research retained the complete evidence:search_excerpt:ko-evi-… item ID in retrieval_influence.metadata.cited_item_ids and the object ID in selected_evidence_refs across both store reloads. No Research ID loss reproduced.",
+    "The cited reader uses the inline ID list from GET /api/research/persona-demands. Removing just the Search ID from the offline response leaves no Search row even with the case and secondary index intact.",
+    "The workflow supplies the dev viewer identity. The BFF defaults ordinary knowledge object references to artifact.read. A viewer lacks this capability. The probe counts cited_by even on redacted rows and excludes those rows from its excerpt count. This reproduces the aggregate even with a valid stored excerpt.",
+    "A duplicate open demand for the same tenant, persona and measure reuses its original snapshot. A later Search recovery does not refresh it. No replay, backfill or new demand was requested on hosted dev."
+  ],
+  "source_checks": [
+    "#8638 added the dedicated Research Search reader. #8780 wired the real question. #8950 documents earlier timeouts and does not establish the cause here.",
+    ".github/workflows/dev-state-probes-acceptance.yml, services/control-plane/bff/auth/policy.py (_DEV_LOGIN_IDENTITY_DEFS), management_read_models/service.py (get_cited_evidence, _ROLE_CAPABILITY_MAP), models.py (EVIDENCE_CAPABILITY_MAP)",
+    "services/search/gateway.py, services/knowledge/case_file.py (_evidence), services/research/research_demand.py (_attach_case_file), services/research/retrieval_influence.py (demand_case_file_influence), services/control-plane/bff/management_read_models/cited_evidence.py (read_research_demands)"
+  ],
+  "offline_replay": {
+    "test": "services/research/tests/test_research_demand_case_citations.py",
+    "boundary": "Local Research POST and GET, temporary stores, controlled owner responses, real Search DTOs, Research-only BFF source and real ManagementService policy. The probe runs with an offline page. No login or network read against hosted services.",
+    "same_saved_demand": {
+      "operator": {
+        "demands": 1,
+        "eligible": 1
+      },
+      "viewer": {
+        "demands": 1,
+        "eligible": 0,
+        "redacted": true,
+        "required_capability": "artifact.read"
+      }
+    },
+    "negative_controls": {
+      "test_marker": "Visible ko-l12-e2e-1 is excluded by the probe.",
+      "missing_search_id": "No inference from the case or selected_evidence_refs.",
+      "no_question": "No instruments or mechanism, zero Search calls.",
+      "no_results_or_all_filtered": "One Search call, empty evidence and no Search IDs. A test_origin rejection count is indistinguishable from zero hits after composition.",
+      "unavailable": "Search 403, owner_timeout:8s and search_incomplete:refill_time_budget_exceeded remain distinct in the evidence group and influence metadata."
+    }
+  },
+  "validation": [
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/research/tests/test_research_demand_case_citations.py services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py",
+      "passed": 41,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/control-plane/bff/tests/test_cited_evidence_list.py services/search/tests/test_case_file_collector_grant.py scripts/test_dev_acceptance_stage.py -k 'cited_evidence_list or case_file_collector_grant or rd_case_file_probe'",
+      "passed": 57,
+      "deselected": 423,
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    "RC4 / P07 acceptance and BFF owners need an authorized read-only way to verify eligible citations under existing policy. The configured viewer cannot verify typical ko-evi references. Preserve redaction and do not count withheld rows as successes.",
+    "RC4 composer / Search owners need the original request outcome to separate no hits from policy filtering. The stored empty group omits rejected_by_reason. Shared composer remains with FIX-CASE-RELEVANCE-20261220."
+  ],
+  "missing_hosted_evidence": [
+    "For the same natural demand, correlate demand_id and created_at with case_file.groups.evidence status, reason, unavailable, truncated and item IDs, inline cited_item_ids and any store error. Compare to scope=cited ref_id, cited_by, redacted, required_capability and summary truncation under authorized access.",
+    "If no excerpt was attached, use existing Search records for case-file-<demand_id> or source_event_id to check result count, rejection reasons, incomplete reason and owner error or latency. A no_question case also needs the persona instruments read outcome.",
+    "A hosted pass still requires at least one visible non-test Search excerpt on a natural demand strictly after the fixed cut-off. No hosted acceptance claimed."
+  ],
+  "runtime_budget": "No new jobs, reads or writers in production or hosted dev. Unchanged Search top_k 8, default timeout 8s, case limits 8 items per group, 400 excerpt characters, 12000 total. Probe remains 50 pages of 100, 60s per request. BFF caps 500 references and 20 item reads per page."
+}

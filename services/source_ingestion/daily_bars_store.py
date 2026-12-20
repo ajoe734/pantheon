@@ -80,14 +80,26 @@ SESSION_CLOSE_TAIPEI = (13, 30)
 _TAIPEI_TZ = timezone(timedelta(hours=8))
 
 
-def _file_sig_list(path: Path | None) -> list[int] | None:
+def file_sha256(path: Path) -> str:
+    """Digest the stored bytes (including compression), with bounded memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(256 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def file_content_signature(path: Path | None, recorded: Mapping[str, Any] | None = None) -> tuple[int, str] | None:
+    """Immutable generation files have write-time digests. Older files require one streaming read."""
     if path is None:
         return None
     try:
-        st = path.stat()
+        size = path.stat().st_size
+        if isinstance(recorded, dict) and size == recorded.get("bytes") and recorded.get("sha256"):
+            return size, recorded["sha256"]
+        return size, file_sha256(path)
     except FileNotFoundError:
         return None
-    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
 def survivorship_manifest_binding(manifest: Mapping[str, Any], *, lineage_path: Path | None = None) -> str:
@@ -100,7 +112,7 @@ def survivorship_manifest_binding(manifest: Mapping[str, Any], *, lineage_path: 
         "lineage_refs": manifest.get("lineage_refs"),
     }
     if not isinstance(manifest.get("lineage_captures"), dict):
-        payload["lineage_signature"] = _file_sig_list(lineage_path)
+        payload["lineage_signature"] = file_content_signature(lineage_path, manifest.get("lineage_file"))
     return _sha(payload)
 
 
@@ -1015,7 +1027,7 @@ class DailyBarsStore:
                 new_paths.append(final)
                 entry = {
                     "path": final.relative_to(self.bars_dir).as_posix(), "market": market,
-                    "rows": len(chunk), "bytes": final.stat().st_size,
+                    "rows": len(chunk), "bytes": final.stat().st_size, "sha256": file_sha256(final),
                     "min_symbol": chunk[0]["symbol"], "max_symbol": chunk[-1]["symbol"],
                 }
                 if status_only:
@@ -1359,7 +1371,9 @@ class DailyBarsStore:
                     runs: Mapping[str, Mapping[str, Any]] = {rid: {"captures": caps} for rid, caps in bound.items()}
                 else:
                     try:
-                        doc = json.loads(lineage_path.read_text(encoding="utf-8"))
+                        raw = lineage_path.read_bytes()
+                        doc = json.loads(raw)
+                        manifest["lineage_file"] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
                     except FileNotFoundError:
                         doc = {}
                     except ValueError as exc:
@@ -1946,7 +1960,8 @@ SURVIVORSHIP_AUX_KEYED_DATASETS = frozenset({
     "tw_trading_holidays",
     "tw_market_status_capture",
 })
-KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION = "keyed_survivorship_summary.v1"
+LEGACY_KEYED_SUMMARY = "keyed_survivorship_summary.v1"
+KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION = "keyed_survivorship_summary.v2"
 _HOLIDAY_ENDPOINT = {
     "TWSE": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?",
     "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?",
@@ -2009,49 +2024,49 @@ def _suspension_coverage_record(
     }
 
 
-def _keyed_manifest_file_signatures(manifest: Mapping[str, Any], base_dir: Path) -> list[list[Any]] | None:
-    files = manifest.get("files")
-    if not isinstance(files, list):
-        return None
-    sigs: list[list[Any]] = []
-    for entry in files:
-        if not isinstance(entry, Mapping):
-            return None
-        rel = entry.get("path")
-        expected_bytes = entry.get("bytes")
-        if not isinstance(rel, str) or not rel or isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int):
-            return None
-        path = base_dir / rel
-        try:
-            st = path.stat()
-        except FileNotFoundError:
-            return None
-        if st.st_size != expected_bytes:
-            return None
-        sigs.append([rel, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
-    return sigs
-
-
 def keyed_survivorship_summary_binding(
     manifest: Mapping[str, Any],
     *,
     base_dir: Path | None = None,
+    legacy: bool = False,
 ) -> str | None:
-    """Bind a keyed partition's ``survivorship_summary`` to manifest content and on-disk part signatures."""
-    payload: dict[str, Any] = {
-        "dataset": manifest.get("dataset"),
-        "partition": manifest.get("partition"),
-        "key_fields": manifest.get("key_fields"),
-        "row_count": manifest.get("row_count"),
-        "bytes": manifest.get("bytes"),
-        "files": manifest.get("files"),
-        "content_digest": manifest.get("content_digest"),
-    }
+    """Sign the file list including each immutable part's size and SHA-256.
+
+    v1's additional stat signatures are reproduced exclusively to authenticate
+    old summaries before migration. A missing or truncated part fails closed.
+    """
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        return None
+    payload = {k: manifest.get(k) for k in (
+        "dataset", "partition", "key_fields", "row_count", "bytes", "content_digest",
+    )}
+    signed_files = []
     if base_dir is not None:
-        sigs = _keyed_manifest_file_signatures(manifest, base_dir)
-        if sigs is None:
-            return None
-        payload["file_signatures"] = sigs
+        signatures = []
+        for entry in files:
+            if not isinstance(entry, dict):
+                return None
+            rel, size = entry.get("path"), entry.get("bytes")
+            if not isinstance(rel, str) or not rel or type(size) is not int:
+                return None
+            path = base_dir / rel
+            try:
+                st = path.stat()
+                if st.st_size != size:
+                    return None
+                if legacy:
+                    signatures.append([rel, size, st.st_mtime_ns, st.st_ctime_ns])
+                elif "sha256" not in entry:
+                    entry = {**entry, "sha256": file_sha256(path)}
+                elif not isinstance(entry["sha256"], str) or len(entry["sha256"]) != 64:
+                    return None
+            except FileNotFoundError:
+                return None
+            signed_files.append(entry)
+        if legacy:
+            payload["file_signatures"] = signatures
+    payload["files"] = files if base_dir is None else signed_files
     return _sha(payload)
 
 
@@ -2167,24 +2182,36 @@ def valid_keyed_survivorship_summary(
     manifest: Mapping[str, Any] | None,
     *,
     base_dir: Path | None = None,
+    upgrade: bool = True,
 ) -> dict[str, Any] | None:
-    """Return the manifest's ``survivorship_summary`` only when fresh and bound to current partition content."""
-    if not isinstance(manifest, Mapping):
+    """Authenticate before upgrading v1. Read-only diagnostics pass upgrade=False."""
+    summary = manifest.get("survivorship_summary") if isinstance(manifest, Mapping) else None
+    if not isinstance(summary, Mapping):
         return None
+    if upgrade and base_dir is not None and summary.get("schema_version") == LEGACY_KEYED_SUMMARY:
+        upgraded = upgrade_keyed_manifest(manifest, base_dir, persist=True)
+        return upgraded["survivorship_summary"] if upgraded else None
+    return _validated_summary(manifest, base_dir)
+
+
+def _validated_summary(manifest: Mapping[str, Any], base_dir: Path | None) -> dict[str, Any] | None:
     dataset = str(manifest.get("dataset") or "")
     if dataset not in SURVIVORSHIP_AUX_KEYED_DATASETS:
         return None
     summary = manifest.get("survivorship_summary")
     if not isinstance(summary, Mapping):
         return None
-    if summary.get("schema_version") != KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION:
+    legacy = summary.get("schema_version") == LEGACY_KEYED_SUMMARY
+    if legacy and base_dir is None:
+        return None
+    if not legacy and summary.get("schema_version") != KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION:
         return None
     if summary.get("dataset") != dataset or summary.get("partition") != manifest.get("partition"):
         return None
     digest = manifest.get("content_digest")
     if not isinstance(digest, str) or not digest or summary.get("content_digest") != digest:
         return None
-    expected_binding = keyed_survivorship_summary_binding(manifest, base_dir=base_dir)
+    expected_binding = keyed_survivorship_summary_binding(manifest, base_dir=base_dir, legacy=legacy)
     if expected_binding is None or summary.get("binding_digest") != expected_binding:
         return None
     if dataset == "tw_trading_suspension":
@@ -2197,6 +2224,46 @@ def valid_keyed_survivorship_summary(
         if not isinstance(summary.get("observations"), list):
             return None
     return dict(summary)
+
+
+def upgrade_keyed_manifest(
+    manifest: Mapping[str, Any], base_dir: Path, *, persist: bool = False,
+) -> dict[str, Any] | None:
+    """Rebind authenticated v1 data without decoding rows. Never replace a newer generation."""
+    summary = _validated_summary(manifest, base_dir)
+    if not summary or summary["schema_version"] != LEGACY_KEYED_SUMMARY:
+        return None
+    partition = _partition_value(manifest.get("partition"))
+    dataset = summary["dataset"]
+    if not partition or partition != manifest["partition"] or dataset != base_dir.name:
+        return None
+    store = KeyedDatasetStore(base_dir.parent.parent, KEYED_DATASETS[dataset])
+    if store.base != base_dir:
+        return None
+    try:
+        paths = store.committed_part_paths(manifest)
+        files = [{**entry, "sha256": file_sha256(path)} for entry, path in zip(manifest["files"], paths)]
+    except (FileNotFoundError, KeyedDatasetError):
+        return None
+    updated = {**manifest, "files": files}
+    updated["survivorship_summary"] = {
+        **summary, "schema_version": KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION,
+        "binding_digest": keyed_survivorship_summary_binding(updated, base_dir=base_dir),
+    }
+    if updated["survivorship_summary"]["binding_digest"] is None or _validated_summary(manifest, base_dir) is None:
+        return None
+    if persist:
+        try:
+            # Reuse the writer's lock and atomic publication protocol. On a read-only
+            # mount or a busy writer the in-memory upgrade is still usable.
+            with (store.manifest_dir / ".lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if (store.read_manifest(partition) == manifest and
+                        _validated_summary(manifest, base_dir)):
+                    store._write_manifest_atomic(partition, updated)
+        except OSError:
+            pass
+    return updated
 
 
 class KeyedDatasetError(DailyBarsError):
@@ -2486,11 +2553,14 @@ class KeyedDatasetStore:
                         merged[key] = item
                 digest = _sha(sorted([list(k), v["_hash"]] for k, v in merged.items()))
                 if manifest and manifest.get("content_digest") == digest and manifest.get("key_fields") == list(decl.key_fields):
-                    if not wants_summary or valid_keyed_survivorship_summary(manifest, base_dir=self.base) is not None:
+                    summary = _validated_summary(manifest, self.base) if wants_summary else None
+                    if not wants_summary or (summary and summary["schema_version"] == KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION):
                         self.counters["days_unchanged"] += 1
                         return False, self._partition_ref(manifest)
                     # Content unchanged but summary missing/stale: refresh manifest atomically under lock.
                     refreshed = dict(manifest)
+                    refreshed["files"] = [{**entry, "sha256": file_sha256(self.base / entry["path"])}
+                                          for entry in manifest["files"]]
                     refreshed["survivorship_summary"] = build_keyed_survivorship_summary(
                         decl.dataset, partition, refreshed, merged.values(), base_dir=self.base,
                     )
@@ -2518,7 +2588,8 @@ class KeyedDatasetStore:
                 new_manifest: dict[str, Any] = {
                     "schema_version": KEYED_SCHEMA_VERSION, "dataset": decl.dataset, "key_fields": list(decl.key_fields),
                     "partition": partition, "generation": generation, "row_count": len(merged), "bytes": size,
-                    "files": [{"path": final.relative_to(self.base).as_posix(), "rows": len(merged), "bytes": size}],
+                    "files": [{"path": final.relative_to(self.base).as_posix(), "rows": len(merged), "bytes": size,
+                               "sha256": file_sha256(final)}],
                     "content_digest": digest,
                 }
                 if wants_summary:
