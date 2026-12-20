@@ -287,16 +287,17 @@ def test_old_card_does_not_count_as_new():
 @pytest.mark.parametrize("checked_at,card_ok,search_ok", [
     ("2026-12-19T11:25:00", True, True),    # Saturday
     ("2026-12-20T11:25:00", True, True),    # Sunday, Dev State Probes #50618630794
-    ("2026-12-21T10:16:00", True, True),    # Exactly 24 weekday hours
-    ("2026-12-21T10:16:01", False, True),
-    ("2026-12-22T10:16:00", False, True),   # Exactly 48 weekday hours
-    ("2026-12-22T10:16:01", False, False),
+    ("2026-12-21T10:16:44", True, True),    # Exactly 24 weekday hours
+    ("2026-12-21T10:16:45", False, True),
+    ("2026-12-22T10:16:44", False, True),   # Exactly 48 weekday hours
+    ("2026-12-22T10:16:45", False, False),
 ])
 def test_friday_discovery_freshness_across_weekend(checked_at, card_ok, search_ok):
     now = datetime.fromisoformat(checked_at).replace(tzinfo=timezone.utc)
     board = good_board()
-    board["data"]["discovered"][0]["since"] = "2026-12-18T10:16:00Z"
-    board["data"]["scaffolded"][0]["latest_at"] = "2026-12-18T10:16:00Z"
+    # The incident records the search time. The matching card is synthetic.
+    board["data"]["discovered"][0]["since"] = "2026-12-18T10:16:44Z"
+    board["data"]["scaffolded"][0]["latest_at"] = "2026-12-18T10:16:44Z"
     count(board, "hypothesis_cards_today", status="ok", value=0)
     cards = dpd.stage_hypothesis_cards(board, now)
     search = dpd.stage_template_search(board, now)
@@ -307,6 +308,18 @@ def test_friday_discovery_freshness_across_weekend(checked_at, card_ok, search_o
         ("passed", "last_search_answered") if search_ok else ("failed", "last_search_stale")
     )
     assert dpd.stage_no_fallback_drafts(board, now)["values"]["drafts_last_24h"] == 0
+
+
+def test_weekend_output_expires_only_after_the_full_weekday_budget():
+    board = good_board()
+    board["data"]["discovered"][0]["since"] = "2026-12-20T12:00:00Z"
+    board["data"]["scaffolded"][0]["latest_at"] = "2026-12-20T12:00:00Z"
+    tuesday = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    wednesday = tuesday + timedelta(days=1)
+    assert dpd.stage_hypothesis_cards(board, tuesday)["status"] == "passed"
+    assert dpd.stage_hypothesis_cards(board, tuesday + timedelta(seconds=1))["status"] == "failed"
+    assert dpd.stage_template_search(board, wednesday)["status"] == "passed"
+    assert dpd.stage_template_search(board, wednesday + timedelta(seconds=1))["status"] == "failed"
 
 
 def test_weekend_does_not_excuse_missing_cards_or_already_stale_output():
