@@ -1,0 +1,79 @@
+{
+  "task_id": "FIX-DISCOVERY-CARD-YIELD-20261220",
+  "class": "RC2 WP2.1 strategy discovery",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_dev_sha": "6cc999ade7e817b1886be635de875150edf5ea70",
+  "runtime_commit": "ccfea87cf54697dfce983d77eaf81646f5b2b2d4",
+  "scope": "Offline reproduction with fixed model replies, local SQLite and isolated seed files. No hosted calls, deployment, cache invalidation, historical redrive or change to approval criteria.",
+  "incident": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50618630794/attempts/1",
+    "artifact": "17363247812 / acceptance-state-verdict.json / probe:discovery-pipeline",
+    "generated_at": "2026-12-20T11:28:36Z",
+    "served_backend_and_probe": "46f81b390d03467176ae9efc11b62c669b0ae0f0",
+    "served_frontend": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "release_switched_at": "2026-12-20T10:52:57Z",
+    "reason": "hypothesis_cards:no_verified_hypothesis_card_last_24h",
+    "drafts_last_24h": 0,
+    "verified_last_24h": 0,
+    "visible_24h_closures_in_truncated_detail": {
+      "no_hypothesis": 136,
+      "l2_irrelevant": 43,
+      "l2_admission_denied": 3,
+      "superseded_by_newer_version": 1
+    },
+    "service_utc_day": {
+      "distinct_sources": 20,
+      "extraction_calls_per_source": 1.35,
+      "compile_calls": 2,
+      "unsent_calls": 0
+    },
+    "limits": "Latest Dev State Probes at inspection. Run 50608518134 served a different backend (6b44928a). No subtraction between releases. The UTC-day service counters include other times and potentially other tenants. Two compile calls do not establish two successful rules. Tenant closures mix prefilters, model answers and reuse. The report omits the start of the reason breakdown and contains no row-level delivery proof.",
+    "attribution": "One reproducible loss before compilation. The report alone cannot establish whether this path occurred on hosted dev or distinguish missing admissible inputs from refusals, duplicate support or undelivered cards. No verified draft in the sample does not establish that all candidates lacked data.",
+    "minimum_redacted_followup": "For the served tenant and probe window, separate pre-switch rows. Group by pseudonymous source and version digest with queue timestamps, state, typed reason, superseding and claimed delivery job IDs. Include input digest, reused event ID, verified card equality or hash for the reused and referenced done versions, compiler status or deferral, seed presence and processed_at. Check the newest 500 done rows and 50 external card sample against claim_status. For suspected false skips include only the linked earlier versions even if outside the window. No raw text or credentials required."
+  },
+  "regression": {
+    "test": "test_refetch_of_deferred_card_is_not_a_duplicate_of_an_older_card",
+    "baseline": "Run the new test against the base worker. Exit 1 at replacement.status. It skipped B as hypothesis_card_reused for L2 event 3, citing A's distill-5059c153a962dc65f1b438c5. Only A had a seed. A is older than 24h when the replacement is processed.",
+    "cause": "The input cache correctly returned B. The delivery check accepted any done job for that source. A new version had superseded the deferred B job, leaving no job to compile B.",
+    "fix": "On reused cards compare the actual verified ledger card of each same-tenant, same-source done version by its digest. Stop at a match. Earlier deliveries survive source payload pruning. Otherwise keep the existing budget, compiler, support deduplication, materialization and delivery path.",
+    "day_one": "One source, two distinct inputs. Two extractions, one compilation, one done, one attempts_deferred at the three-call limit.",
+    "after_86401_seconds": "Refetch supersedes the waiting row. Zero new extractions, one compilation, one additional rule and seed. Owner reports one today, two total and claim_status ok on the replacement digest.",
+    "after_pruning": "Three payloads pruned after eight more days. Refetching B then A identifies their respective delivery jobs with no calls and no extra seeds. Four source calls in all.",
+    "abstention_control": "test_abstention_reused_across_days_only_until_input_changes spends one call for a genuine abstention, zero on unchanged text after 86401 seconds, one extraction and one compilation for changed input. The citation matches the new text.",
+    "tenant_control": "test_card_delivery_lookup_is_scoped_to_tenant_and_source checks a positive match, the same source in another tenant and another source in the original tenant."
+  },
+  "offline_cohort": {
+    "method": "At START with ledger day 2027-01-15 run _compiler_queue_worker and _process_each from test_hypothesis_extraction for tenant-test. Use _source with distinct IDs except input. In order use raw social, empty body, LOTTERY, prohibited license, input brief 'Stocks with rising monthly revenue.', same brief revision 2, bad quote, compiler refusal, input BODY revision 3, same BODY revision 4. Supply ABSTAIN, testable _card with absent span 'invented', valid testable _card, not_expressible, valid testable _card and _proposal in transport order. Use each card's own source ID.",
+    "queue_versions": 10,
+    "prefiltered_without_calls": {"not_extractable_record_kind": 1, "no_text": 1, "irrelevant": 1, "admission_denied": 1},
+    "reused_without_calls": {"abstention": 1, "delivered_card": 1},
+    "fresh_extractions": {"genuine_abstention": 1, "citation_rejected": 1, "verified_card": 2},
+    "compile_calls": {"not_expressible": 1, "compiled": 1},
+    "calls": {"extraction": 4, "compile": 2, "distinct_sources": 3, "extraction_calls_per_source": 1.333},
+    "terminal": {"skipped": 9, "done": 1, "rule_drafts": 1, "seeds": 1},
+    "interpretation": "Four no_hypothesis closures came from two prefilters, one genuine model abstention and one reuse.",
+    "window": "Feed read_discovery_summary with the fixed switch time above through BFF _card_item, _count and _llm_per_source into stage_hypothesis_cards. At START there is one draft and one verified. At +86400 both remain one with zero UTC-day calls and cards. At +86401 both are zero and the stage fails as expected. A separate tenant at START sees zero cards and the shared service calls. Local replay and assertions exited 0."
+  },
+  "runtime_budget": {
+    "change": "Read-only decision at the existing worker tick. No new writer, persisted fields, job or storage allocation. SQLite EXPLAIN confirmed a source_id search on distillation_outbox_source_version_idx and a job_id primary key lookup. At most one ledger point read per same-tenant done version of that source until a match.",
+    "cost": "Existing 60s controller cadence and default shared cap 400 calls per UTC day. Three per source per day, six total with a compile slot reserved. A previously suppressed eligible refetch can use an existing compile slot and create a normal draft if accepted. No extra extraction or forced retry. The incident report cannot quantify hosted frequency.",
+    "retention": "No new bytes per record. Existing input_answers limit 12000 rows with 30-day pruning on writes. Queue payloads pruned after seven days. Existing ledger, compiler and seed retention remains under RC3 WP3.1 in the storage manifest."
+  },
+  "validation": {
+    "environment": "scripts/dev/provision_python_distribution.py --venv-dir under worker TMPDIR. Separate temporary directories for each pytest suite.",
+    "suite_prefix": "timeout 480 python -m pytest -q --disable-warnings --tb=short -p no:cacheprovider",
+    "batches": [
+      {"files": "services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py", "passed": 208, "exit_code": 0},
+      {"files": "services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_discovery_summary.py acceptance/test_discovery_pipeline_day.py", "passed": 264, "exit_code": 0},
+      {"files": "services/source_ingestion/tests/test_hypothesis_extraction.py", "passed": 202, "exit_code": 0}
+    ],
+    "sequence": "The first two suites started on 7c23d24a0b before pinning the SQLite source index. The extraction suite ran on ccfea87cf5. Reran the relevant paths with the final tenant isolation test below. Counts overlap.",
+    "final_focus": {
+      "command": "timeout 240 python -m pytest -q --disable-warnings --tb=short -p no:cacheprovider services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_distillation_controller.py -k 'card_delivery_lookup or refetch_of_deferred_card or abstention_reused_across_days or reused_card_creates_no_second or unchanged_extraction_input or changed_extraction_input or fifth_call_card or adapter_invalid_card_retry or fabricated_citation or older_pending_and_retry_wait or retry_without_committed_seed or retry_keeps_committed_seed or defers_compiler_before_deadline or tick_with_only_extraction_tick_budget'",
+      "passed": 16,
+      "exit_code": 0
+    }
+  },
+  "residual_findings_outside_scope": []
+}
