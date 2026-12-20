@@ -131,6 +131,7 @@ SCAN_FALSE_POSITIVES: dict[str, str] = {
     "services/training-session/source_dataset_authority.py": "reads storage refs of run records, not run files",
     "services/source_ingestion/controller_worker.py": "status string 'normalized', not a path",
     "services/source_ingestion/finmind_broker_backfill.py": "documents where rows are written; reads none",
+    "services/source_ingestion/intraday_backfill.py": "opens tw_price_1m shards only; tw_price_daily reads go through OfficialDaily",
     "services/source_ingestion/intraday_store.py": "tw_price_1m store; never reads tw_price_daily",
     "services/source_ingestion/runtime.py": "status string 'normalized', not a path",
     "services/source_ingestion/scheduler.py": "compacts receipt storage_refs (raw_refs/normalized_refs lists); opens no run file",
