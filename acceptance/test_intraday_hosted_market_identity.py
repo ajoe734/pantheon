@@ -144,3 +144,52 @@ def test_bare_decision_preserves_producer_market(root):
     change(root, "decision", lambda r: r["metadata"].update(raw_symbol="2330.TWO"))
     assert observe(root, "2330.TPEX")[0] == 0
     assert observe(root, "2330.TWSE")[0] == 1
+
+
+@pytest.mark.parametrize("value", ["2330.TAIFEX", "2330.unknown", "2330.TWSE.TPEX", "2330.TPEX "])
+def test_invalid_equity_cannot_borrow_native_shard(root, value):
+    code, report = observe(root, value)
+    assert code == 1
+    assert report["checks"]["live_intraday"]["reason"] == "invalid_equity_symbol"
+
+
+def test_optional_layers_cannot_select_market_for_ambiguous_observation(root):
+    qualify(root, "2330.TWSE")
+    _add_native_pcb_only_chain(root, "c2")
+    qualify(root, "2330.TPEX", "c2")
+    code, report = observe(root, SYMBOL, symbol_canonical="2330.TWSE", metadata={"symbol": "2330.TWSE"})
+    assert code == 1
+    assert report["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable"
+
+
+def test_native_only_proof_does_not_get_default_exchange(root):
+    code, report = observe(root, SYMBOL)
+    assert code == 0
+    assert report["checks"]["chain:c1"]["market"] is None
+    assert report["checks"]["live_intraday"]["market"] is None
+    change(root, "decision", lambda r: r["metadata"].update(raw_symbol="2330.TW"))
+    assert observe(root, "2330.TWSE")[0] == 1
+
+
+def test_bare_decision_with_validated_components_binds_exchange(root):
+    basis_record(root, T, with_components)
+    code, report = observe(root, "2330.TWSE", metadata={"exchange": "TSE"})
+    assert code == 0
+    assert report["checks"]["chain:c1"]["market"] == "TWSE"
+    assert observe(root, "2330.TPEX")[0] == 1
+
+
+@pytest.mark.parametrize("day", [D, T])
+def test_sidecar_cannot_relabel_bare_store_key(root, day):
+    qualify(root, "2330.TWSE")
+    edit(root / RECDIR_REL / day / "2330.json", symbol="2330.TPEX")
+    code, report = observe(root, "2330.TWSE")
+    assert code == 1
+    assert report["checks"]["chain:c1"]["reason"] == "record_identity_mismatch"
+
+
+def test_missing_inner_symbol_cannot_be_replaced_by_envelope(root):
+    qualify(root, "2330.TWSE")
+    code, report = observe(root, None, metadata={"symbol": "2330.TWSE"})
+    assert code == 1
+    assert "live_intraday.json:observation.symbol" in report["missing"]

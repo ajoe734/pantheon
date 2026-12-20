@@ -2147,18 +2147,21 @@ class InstrumentIdentity:
     """Accumulate exchange evidence without assigning the adapter's default venue to bare tickers."""
 
     def __init__(self, symbol):
-        self.market = None
-        self.code = self._code(symbol)
-        self.add_symbol(symbol)
+        self.code, self.market = self.parse(symbol)
 
     @staticmethod
-    def _code(symbol):
+    def parse(symbol):
         try:
             code = native(symbol)
         except ValueError as exc:
             raise Unproven("invalid_equity_symbol") from exc
         need(code.isalnum(), "invalid_equity_symbol")
-        return code
+        # native() validates the suffix. TW alone is country-level evidence
+        # under the intraday reconciliation contract.
+        suffix = symbol.rpartition(".")[2].upper() if "." in symbol else None
+        market = _normalize_market(suffix)
+        need(suffix in (None, "TW") or market is not None, "invalid_equity_symbol")
+        return code, market
 
     def add_market(self, market, reason="symbol_mismatch"):
         if market is not None:
@@ -2166,21 +2169,16 @@ class InstrumentIdentity:
             self.market = market
 
     def add_symbol(self, symbol, reason="symbol_mismatch"):
-        need(self._code(symbol) == self.code, reason)
-        # native() already validated the suffix. TW denotes Taiwan in the
-        # intraday source contract and does not prove a listing venue.
-        suffix = symbol.rpartition(".")[2].upper() if "." in symbol else None
-        if suffix and suffix != "TW":
-            market = _normalize_market(suffix)
-            need(market is not None, "invalid_equity_symbol")
-            self.add_market(market, reason)
+        code, market = self.parse(symbol)
+        need(code == self.code, reason)
+        self.add_market(market, reason)
 
     def check_layer(self, layer, reason="symbol_mismatch"):
         """Optional annotations may contradict a verified identity, never supply missing proof."""
         for key in ("symbol", "raw_symbol", "symbol_canonical"):
             if layer.get(key) is not None:
-                other = InstrumentIdentity(layer[key])
-                need(other.code == self.code and other.market in (None, self.market), reason)
+                code, market = self.parse(layer[key])
+                need(code == self.code and market in (None, self.market), reason)
         for key in ("market", "venue", "exchange"):
             if layer.get(key) is not None:
                 value = text(layer[key], reason)
@@ -2544,6 +2542,8 @@ def check_chain(chain, store, now, official_conflicts=None):
         need(record.get("decision_id") == did, "decision_id_mismatch")
     for record in (pending, settled):
         instrument.add_symbol(record["symbol"])
+    if "symbol" in graded:
+        need(graded["symbol"] is not None, "symbol_mismatch")
     not_replay(decision, pending, settled, graded)
     for rec in (decision, pending["decision_out"], settled["decision_out"]):
         need(isinstance(rec, dict), "decision_out_invalid")
@@ -2706,16 +2706,15 @@ def check_live(root, identities=(), now=None):
     # the envelope, its metadata, the observation and its metadata: any identity they carry must be one value
     layers = (live, meta_of(live), obs, meta_of(obs))
     observed = InstrumentIdentity(obs["symbol"])
-    for layer in layers:
-        if layer.get("symbol") is not None:
-            observed.add_symbol(layer["symbol"], "identity_conflict")
     for k in ("tenant_id", "binding_id"):
         need(ids(k, live, obs) == obs[k], "identity_conflict")
     key = (obs["tenant_id"], obs["binding_id"], observed.code)
     markets = {market for tenant, binding, code, market, _ in identities if (tenant, binding, code) == key}
     # Native-only receipts can match each other. An explicit observation
     # cannot confer its own venue on an unqualified chain.
-    if observed.market is None and len(markets) == 1:
+    if observed.market is None:
+        if len(markets) != 1:
+            raise Unproven("live_observation_not_traceable", "live_intraday.json:observation.<passed chain identity>")
         observed.add_market(next(iter(markets)))
     for layer in layers:
         observed.check_layer(layer, "identity_conflict")
@@ -2751,7 +2750,7 @@ def check_live(root, identities=(), now=None):
         target_pids |= known_pids_by_pcb.get((obs_tenant, known_pcb), set())
 
     traceable = (
-        observed.market in markets and (observed.market is not None or len(markets) == 1)
+        observed.market in markets
         and len(target_pcbs) <= 1
         and len(target_pids) <= 1
         and (pcb is None or target_pcbs == {pcb})
@@ -2762,7 +2761,7 @@ def check_live(root, identities=(), now=None):
     )
     if not traceable:
         raise Unproven("live_observation_not_traceable", "live_intraday.json:observation.<passed chain identity>")
-    return {"code": NO_LIVE, "source_ref": text(obs["source_ref"], "live_source_invalid")}
+    return {"code": NO_LIVE, "source_ref": text(obs["source_ref"], "live_source_invalid"), "market": observed.market}
 
 
 # ------------------------------------------------------------------ report
