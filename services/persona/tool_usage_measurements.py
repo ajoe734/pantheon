@@ -62,6 +62,7 @@ REPLAY_RECEIPT_SCHEMA_VERSION = "persona_tool_replay_receipt.v1"
 
 # Strict bounded caps inside existing persona.personas metadata (0 new tables/jobs).
 MAX_RECEIPT_RECORDS_PER_PERSONA = 200
+MAX_RECEIPTS_PER_BATCH = 50
 MAX_WORK_SUMMARIES_PER_PERSONA = 100
 MAX_REPLAY_RECEIPTS_PER_PERSONA = 100
 MAX_EVIDENCE_REFS_PER_RECEIPT = 16
@@ -1312,8 +1313,8 @@ class PersistentToolMeasurementOwner:
             )
         if not receipts:
             raise ToolMeasurementError("empty_receipts", 422, "at least one owner receipt is required")
-        if len(receipts) > 50:
-            raise ToolMeasurementError("batch_too_large", 422, "maximum 50 receipts per request")
+        if len(receipts) > MAX_RECEIPTS_PER_BATCH:
+            raise ToolMeasurementError("batch_too_large", 422, f"maximum {MAX_RECEIPTS_PER_BATCH} receipts per request")
 
         normalized_batch = [
             validate_and_normalize_receipt(
@@ -1327,8 +1328,6 @@ class PersistentToolMeasurementOwner:
 
         for _attempt in range(self._max_cas_retries):
             persona = self._load_persona(persona_id, tenant_id)
-            meta = copy.deepcopy(dict(persona.get("metadata") or {}))
-            expected_meta = copy.deepcopy(meta)
             state = self._extract_state(persona)
             existing_receipts = list(state["receipts"])
             existing_by_key = {_receipt_dedup_key(r): r for r in existing_receipts}
@@ -1405,7 +1404,10 @@ class PersistentToolMeasurementOwner:
             try:
                 committed, _ = self._persona_owner.try_metadata_cas(
                     persona_id,
-                    guard=lambda snap: self._extract_state(snap.model_dump(mode="json")) == expected_state,
+                    guard=lambda snap: (
+                        snap.tenant_id == tenant_id
+                        and self._extract_state(snap.model_dump(mode="json")) == expected_state
+                    ),
                     metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: bounded},
                     actor_id=actor_id,
                 )
@@ -1876,6 +1878,7 @@ __all__ = [
     "MAX_EVIDENCE_REFS_PER_RECEIPT",
     "MAX_REASON_CHARS",
     "MAX_RECEIPT_RECORDS_PER_PERSONA",
+    "MAX_RECEIPTS_PER_BATCH",
     "MAX_REPLAY_RECEIPTS_PER_PERSONA",
     "MAX_WORK_SUMMARIES_PER_PERSONA",
     "OUTCOME_CATEGORIES",
