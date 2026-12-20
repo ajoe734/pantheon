@@ -58,7 +58,8 @@ from services.source_ingestion.connectors.finmind_taiwan import (
 from services.research.intraday_bars import IntradayBarsError, aggregate_session
 from services.source_ingestion.intraday_backfill import kbar_publication_time
 from services.source_ingestion.intraday_reconcile import (
-    OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, _recovery_timestamp, aggregate_minutes, evaluate_aggregate,
+    OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, _normalize_market, _recovery_timestamp,
+    aggregate_minutes, evaluate_aggregate,
     load_config, read_reconciled_rows, RECORD_SCHEMA)
 from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
 from services.source_ingestion.intraday_store import (
@@ -288,6 +289,7 @@ def check_mount(root, expected_host=None, expected_store_path=None, now=None):
 
 # ------------------------------------------------------------------ sessions
 def native(symbol):
+    """Storage key only. A bare lookup code cannot establish an exchange."""
     return normalize_underlying_code(text(symbol, "missing_symbol"))
 
 
@@ -346,7 +348,7 @@ def read_original_record(store_root, day, symbol):
     if gaps:
         raise Unproven("invalid_or_missing_time", ", ".join(gaps))
     need(rec.get("schema_version") == RECORD_SCHEMA, "reconciliation_schema_mismatch")
-    need(rec.get("session_date") == day and native(rec.get("symbol")) == native(symbol), "record_identity_mismatch")
+    need(rec.get("session_date") == day and rec.get("symbol") == symbol, "record_identity_mismatch")
     stamp_ts = recovery_ts if rec.get("kind") == "readmitted" else ts
     for k in ("fetched_at", "reconciled_at", "bar_availability_ts", "official_available_at"):
         stamp_ts(rec[k])
@@ -462,7 +464,7 @@ def check_store_origin(store, symbol, day, fetched):
         need(raw.resolve().parent == raw_dir and raw.name.startswith(symbol + ".raw"), "raw_source_identity")
         header, raw_rows = read_raw_envelope(raw, str(rel))
         no_replay_marks(header, *raw_rows)  # original rows, before normalization; shared by D, D+1 and the count
-        need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == symbol
+        need(header.get("dataset") == FINMIND_KBAR_DATASET and header.get("symbol") == symbol
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == ref.get("hash") == _stable_hash({"rows": raw_rows}), "raw_source_hash_mismatch")
         need(type(header.get("raw_row_count")) is int and header.get("raw_row_count") == len(raw_rows),
@@ -686,7 +688,7 @@ def readmitted_rows(store, symbol, day):
         for k in ("bar_start", "fetched_at"):
             if r.get(k) in (None, ""):
                 raise Unproven("invalid_or_missing_time", f"{label}:row[{i}].{k}")
-        need(native(r.get("symbol")) == symbol and r.get("session_date") == day, "readmitted_row_identity_mismatch")
+        need(r.get("symbol") == symbol and r.get("session_date") == day, "readmitted_row_identity_mismatch")
         need(r["bar_start"] not in seen_starts, "duplicate_bar_start_in_refetch")
         seen_starts.add(r["bar_start"])
         recovery_ts(r["bar_start"])
@@ -729,7 +731,7 @@ def check_readmitted_raw(store, code, day, stored, fetched, q_at, now, *, prior_
         rel = raw_resolved.relative_to(store_root).as_posix()
         header, raw_rows = read_raw_envelope(raw, rel)
         no_replay_marks(header, *raw_rows)
-        need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == code
+        need(header.get("dataset") == FINMIND_KBAR_DATASET and header.get("symbol") == code
              and header.get("session_date") == day, "raw_source_identity")
         want_hash = header.get("response_content_hash")
         need(isinstance(want_hash, str) and want_hash and want_hash == _stable_hash({"rows": raw_rows})
@@ -812,7 +814,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         need(raw_path.resolve().parent == raw_dir and raw_path.name.startswith(code + ".raw"), "raw_source_identity")
         header, raw_rows = read_raw_envelope(raw_path, rel)
         no_replay_marks(header, *raw_rows)
-        need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == code
+        need(header.get("dataset") == FINMIND_KBAR_DATASET and header.get("symbol") == code
              and header.get("session_date") == day, "raw_source_identity")
         need(header.get("response_content_hash") == want_hash == _stable_hash({"rows": raw_rows}),
              "raw_source_hash_mismatch")
@@ -893,7 +895,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             for k in ("bar_start", "fetched_at"):
                 if r.get(k) in (None, ""):
                     raise Unproven("invalid_or_missing_time", f"{shard_rel}:row[{i}].{k}")
-            need(native(r.get("symbol")) == code and r.get("session_date") == day,
+            need(r.get("symbol") == code and r.get("session_date") == day,
                  "quarantine_shard_identity_mismatch")
             need(not any(isinstance(r.get(k), bool) for k in CONTENT_FIELDS),
                  "readmit_quarantine_binding_mismatch")
@@ -1005,7 +1007,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
         need(isinstance(row, dict) and not row.get("waived") and row.get("replication_eligible") is not False,
              "waived_not_evidence")
         need(row.get("dataset", DATASET) == DATASET, "not_minute_data")
-        need(native(row.get("symbol")) == code and row.get("session_date") == day,
+        need(row.get("symbol") == code and row.get("session_date") == day,
              "quarantine_incoming_row_identity_mismatch")
         need(isinstance(row.get("bar_start"), str) and bool(row["bar_start"])
              and recovery_ts(row["bar_start"]).astimezone(TAIPEI_TZ).date().isoformat() == day,
@@ -1039,7 +1041,7 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
             rel = prior_resolved.relative_to(store_root).as_posix()
             header, raw_rows = read_raw_envelope(prior_raw, rel)
             no_replay_marks(header, *raw_rows)
-            need(header.get("dataset") == FINMIND_KBAR_DATASET and native(header.get("symbol")) == code
+            need(header.get("dataset") == FINMIND_KBAR_DATASET and header.get("symbol") == code
                  and header.get("session_date") == day, "raw_source_identity")
             want_h = header.get("response_content_hash")
             need(isinstance(want_h, str) and want_h and want_h == _stable_hash({"rows": raw_rows})
@@ -1445,7 +1447,7 @@ def check_readmitted_origin(store, code, day, rec, fetched, reconciled, now, *, 
     no_replay_marks(qrec)
     text(qrec.get("reason"), "quarantine_without_reason")
     need(qrec.get("schema_version") == QUARANTINE_SCHEMA, "quarantine_not_formal_record")
-    need(qrec.get("session_date") == day and native(qrec.get("symbol")) == code, "quarantine_identity_mismatch")
+    need(qrec.get("session_date") == day and qrec.get("symbol") == code, "quarantine_identity_mismatch")
     need(qrec.get("waived") is not True, "waived_not_evidence")
     need(qrec.get("quarantined_at") == rec["quarantine_quarantined_at"]
          and qrec.get("resolved_at") == rec["quarantine_resolved_at"], "readmit_quarantine_binding_mismatch")
@@ -1942,6 +1944,7 @@ def check_sessions(store_root, now=None):
             need(is_trading_day(day), "not_a_trading_day")
             rec = read_json(path, "reconciliation_record")
             key = (day, native(symbol))
+            need(symbol == key[1], "record_identity_mismatch")
             need(key not in seen, "duplicate_symbol_day")
             seen.add(key)
             sidecars[key] = rec
@@ -1965,6 +1968,7 @@ def check_sessions(store_root, now=None):
             need(rec.get("schema_version") == QUARANTINE_SCHEMA, "quarantine_not_formal_record")
             no_replay_marks(rec)
             code = native(path.stem)
+            need(path.stem == code, "quarantine_identity_mismatch")
             sidecar = Path(store_root) / RECONCILED_DIR / day / (code + ".json")
             sidecar_rec = read_json(sidecar, "reconciliation_record") if sidecar.is_file() else None
             paired_sidecar = sidecar_rec if sidecar_rec is not None else sidecars.get((day, code))
@@ -1980,7 +1984,7 @@ def check_sessions(store_root, now=None):
                 continue  # waived quarantines are not evidence (counted under waived_symbol_days elsewhere)
             q_at = recovery_ts(rec.get("quarantined_at"))
             need(q_at > session_bounds(date.fromisoformat(day))[0], "quarantine_before_session")
-            need(rec.get("session_date") == day and native(rec.get("symbol")) == code,
+            need(rec.get("session_date") == day and rec.get("symbol") == code,
                  "quarantine_identity_mismatch")
             need(date.fromisoformat(day).isoformat() == day and is_trading_day(day), "quarantine_not_trading_day")
             need(now is None or q_at <= now, "quarantine_not_yet_recorded")
@@ -2139,6 +2143,57 @@ def meta_of(record):
     return record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
 
 
+class InstrumentIdentity:
+    """Accumulate exchange evidence without assigning the adapter's default venue to bare tickers."""
+
+    def __init__(self, symbol):
+        self.market = None
+        self.code = self._code(symbol)
+        self.add_symbol(symbol)
+
+    @staticmethod
+    def _code(symbol):
+        try:
+            code = native(symbol)
+        except ValueError as exc:
+            raise Unproven("invalid_equity_symbol") from exc
+        need(code.isalnum(), "invalid_equity_symbol")
+        return code
+
+    def add_market(self, market, reason="symbol_mismatch"):
+        if market is not None:
+            need(self.market in (None, market), reason)
+            self.market = market
+
+    def add_symbol(self, symbol, reason="symbol_mismatch"):
+        need(self._code(symbol) == self.code, reason)
+        # native() already validated the suffix. TW denotes Taiwan in the
+        # intraday source contract and does not prove a listing venue.
+        suffix = symbol.rpartition(".")[2].upper() if "." in symbol else None
+        if suffix and suffix != "TW":
+            market = _normalize_market(suffix)
+            need(market is not None, "invalid_equity_symbol")
+            self.add_market(market, reason)
+
+    def check_layer(self, layer, reason="symbol_mismatch"):
+        """Optional annotations may contradict a verified identity, never supply missing proof."""
+        for key in ("symbol", "raw_symbol", "symbol_canonical"):
+            if layer.get(key) is not None:
+                other = InstrumentIdentity(layer[key])
+                need(other.code == self.code and other.market in (None, self.market), reason)
+        for key in ("market", "venue", "exchange"):
+            if layer.get(key) is not None:
+                value = text(layer[key], reason)
+                market = _normalize_market(value)
+                need(value.upper() == "TW" or (market is not None and market == self.market), reason)
+
+    def check_day(self, rec):
+        # check_volume_basis has already verified every category, source and market.
+        # ReconciliationResult.official_market is not persisted in the sidecar.
+        for component in rec["source_refs"]["volume_basis"]["components"]:
+            self.add_market(component["market"])
+
+
 def ids(key, *records):
     """Every value a layer carries for one identity field; two different values conflict."""
     values = [r.get(key) for rec in records for r in (rec, meta_of(rec)) if r.get(key) is not None]
@@ -2274,7 +2329,7 @@ def check_release_binding(settled, binding, tenant, decision, pending, chain, pl
     return have_persona[0] if have_persona else None
 
 
-def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
+def check_origin(chain, decision, pending, settled, plan, tenant, persona, did, instrument):
     """Native producer record: decision.json, both decision_out copies and the plan agree; nothing is filled in."""
     need(pending["binding_id"] == settled["binding_id"], "binding_id_mismatch")
     text(pending["binding_id"], "binding_id_mismatch")
@@ -2285,9 +2340,11 @@ def check_origin(chain, decision, pending, settled, plan, tenant, persona, did):
     need(isinstance(out, dict) and isinstance(out.get("metadata"), dict), "decision_out_invalid")
     not_replay(out, settled["decision_out"])
     out_meta, dmeta = meta_of(out), meta_of(decision)
-    need(out["decision_id"] == did and native(out["symbol"]) == native(decision["symbol"]), "decision_out_identity")
+    need(out["decision_id"] == did, "decision_out_identity")
+    instrument.add_symbol(out["symbol"], "decision_out_identity")
     for meta in (dmeta, out_meta):  # producer's raw_symbol is the original market-input symbol
-        need(meta.get("raw_symbol") is None or native(meta["raw_symbol"]) == native(decision["symbol"]), "decision_out_identity")
+        if meta.get("raw_symbol") is not None:
+            instrument.add_symbol(meta["raw_symbol"], "decision_out_identity")
     need(out["tenant_id"] == tenant == out_meta["tenant_id"], "decision_out_tenant")
     # one strategy original: the producer's decision_id is hashed from these artifact fields, so all copies must carry one
     sd = settled["decision_out"]
@@ -2369,9 +2426,10 @@ def lineage_gaps(chain, decision, pending, settled):
         raise Unproven("missing_native_fields", gaps)
 
 
-def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, decided, available,
+def check_snapshot_origin(chain, store, decision, out, instrument, d_day, decided, available,
                           *, official_conflicts=None):
     """The producer's K4 snapshot stamps, each layer cross-checked against every symbol-day the snapshot cites."""
+    code = instrument.code
     gaps, sources = [], {}
     for label, rec in (("decision.json", decision), ("pending.json:decision_out", out)):
         meta = meta_of(rec)
@@ -2402,7 +2460,8 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, deci
         for content in lineage["content_refs"]:
             hit = CONTENT_REF.fullmatch(content) if isinstance(content, str) else None
             need(hit is not None, "snapshot_content_ref_invalid")
-            need(native(hit.group(2)) == code and hit.group(1) <= d_day, "snapshot_lineage_other_symbol_or_day")
+            instrument.add_symbol(hit.group(2), "snapshot_lineage_other_symbol_or_day")
+            need(hit.group(1) <= d_day, "snapshot_lineage_other_symbol_or_day")
             got[hit.group(1)] = hit.group(3)
         need(len(got) == len(lineage["content_refs"]) and d_day in got, "snapshot_lineage_other_symbol_or_day")
         # intraday_reconcile projects with the default run id of each cited day; any other run is unrelated
@@ -2414,9 +2473,10 @@ def check_snapshot_origin(chain, store, decision, out, code, d_day, symbol, deci
         need(is_trading_day(day), "snapshot_lineage_not_trading_day")
         # every cited day must itself be a real, passed, unwaived, non-replay reconciled day that was readable
         # at the decision time; the other 20 sessions can never stand in for it.
-        rows = day_rows(store, symbol, day, decided, official_conflicts=official_conflicts)
+        rows = day_rows(store, code, day, decided, official_conflicts=official_conflicts)
         need(max(ts(r["bar_availability_ts"]) for r in rows) <= available, "snapshot_day_after_observation")
         rec = read_original_record(store.root, day, code)
+        instrument.check_day(rec)
         if rec.get("kind") == "readmitted":
             expected_sha = readmitted_sha_of(rec, day, code)
             rpath = readmit_rows_path(store, code, day)
@@ -2478,10 +2538,12 @@ def check_chain(chain, store, now, official_conflicts=None):
     tenant, persona = person(decision, f"{chain.name}/decision.json")
     graded_at = ts(graded.get("graded_at"))
     did, symbol = text(decision.get("decision_id"), "missing_decision_id"), text(decision.get("symbol"), "missing_symbol")
-    code = native(symbol)
+    instrument = InstrumentIdentity(symbol)
+    code = instrument.code
     for record in (pending, settled, graded):
         need(record.get("decision_id") == did, "decision_id_mismatch")
-        need(native(record.get("symbol", symbol) if record is graded else record["symbol"]) == code, "symbol_mismatch")
+    for record in (pending, settled):
+        instrument.add_symbol(record["symbol"])
     not_replay(decision, pending, settled, graded)
     for rec in (decision, pending["decision_out"], settled["decision_out"]):
         need(isinstance(rec, dict), "decision_out_invalid")
@@ -2501,14 +2563,15 @@ def check_chain(chain, store, now, official_conflicts=None):
     need(freq in INTRADAY_FREQUENCIES, "not_intraday_frequency")
     frequency_minutes(freq)
     lineage_gaps(chain, decision, pending, settled)
-    check_origin(chain, decision, pending, settled, plan, tenant, persona, did)
+    check_origin(chain, decision, pending, settled, plan, tenant, persona, did, instrument)
     embedded = decision.get("intraday_settlement")  # producer's own copy; never a substitute for pending.json
     if embedded is not None:
         need(isinstance(embedded, dict), "embedded_pending_invalid")
         no_replay_marks(embedded)
         if "fill" not in embedded:
             raise Unproven("missing_native_fields", [f"{chain.name}/decision.json:intraday_settlement.fill"])
-        need(embedded.get("decision_id") == did and native(embedded.get("symbol")) == code, "embedded_pending_identity")
+        need(embedded.get("decision_id") == did, "embedded_pending_identity")
+        instrument.add_symbol(embedded.get("symbol"), "embedded_pending_identity")
         need(str(embedded.get("direction")).upper() == str(pending["direction"]).upper(), "embedded_pending_direction")
         need(embedded.get("status") == STATUS_PENDING and embedded.get("settlement_mode") == SETTLEMENT_MODE
              and "fill" in embedded and embedded["fill"] is None, "embedded_pending_state")
@@ -2518,7 +2581,6 @@ def check_chain(chain, store, now, official_conflicts=None):
     for record in (pending, settled, graded, settled["fill"]):
         same_identity(record, tenant, origin_persona_id, origin_pcb, pending["binding_id"])
     need(settled["fill"].get("decision_id") in (None, did), "decision_id_mismatch")
-    need(settled["fill"].get("symbol") in (None,) or native(settled["fill"]["symbol"]) == code, "symbol_mismatch")
     check_release_binding(settled, pending["binding_id"], tenant, decision, pending, chain, plan, graded_at)
     release_obj = settled.get("release_binding")
     release_binding_id = release_obj["binding_id"] if isinstance(release_obj, dict) else None
@@ -2546,7 +2608,7 @@ def check_chain(chain, store, now, official_conflicts=None):
     need(available <= decided < submission_cutoff(date.fromisoformat(t_day)), "decision_window")
     need(ts(plan["execution_target_bar_start"]) == session_bounds(date.fromisoformat(t_day))[0], "target_bar_start")
     # D data: the decided bucket's own recorded availability, never earlier than its row stamps.
-    d_bars = session_bars(day_rows(store, symbol, d_day, now, official_conflicts=official_conflicts), freq, code, d_day)
+    d_bars = session_bars(day_rows(store, code, d_day, now, official_conflicts=official_conflicts), freq, code, d_day)
     end = ts(plan["bar_event_time"])
     d_bar = [b for b in d_bars if ts(b["bar_end"]) == end and b.get("partial") is not True]
     need(len(d_bar) == 1 and ts(d_bar[0]["bar_availability_ts"]) == available, "decision_bar_availability_mismatch")
@@ -2557,10 +2619,10 @@ def check_chain(chain, store, now, official_conflicts=None):
         need(ts(meta["market_input_bar"]) == end and ts(data["event_time"]) == end
              and ts(meta["market_input_event_time"]) == end, "decision_bar_identity_mismatch")
         need(number(data["close"]) == number(d_bar[0]["close"]), "decision_price_not_d_bucket_close")
-    check_snapshot_origin(chain, store, decision, pending["decision_out"], code, d_day, symbol, decided, available,
+    check_snapshot_origin(chain, store, decision, pending["decision_out"], instrument, d_day, decided, available,
                           official_conflicts=official_conflicts)
     # Step 5: fill only from the real, reconciled D+1 first bucket of the planned frequency.
-    t_rows = day_rows(store, symbol, t_day, now, official_conflicts=official_conflicts)
+    t_rows = day_rows(store, code, t_day, now, official_conflicts=official_conflicts)
     t_bars = session_bars(t_rows, freq, code, t_day)
     first = native_bar(t_bars, session_bounds(date.fromisoformat(t_day))[0])
     need(settled.get("status") == STATUS_SETTLED and settled.get("settlement_mode") == SETTLEMENT_MODE, "not_delayed_simulated")
@@ -2587,6 +2649,14 @@ def check_chain(chain, store, now, official_conflicts=None):
     need(graded.get("entry_open") == fill["price"] and graded.get("exit_close") == horizon.get("close"), "grade_not_from_observed_bars")
     need(graded_at >= ts(horizon["bar_availability_ts"]) and graded_at >= observed, "graded_before_horizon_available")
     t_rec = read_original_record(store.root, t_day, code)
+    instrument.check_day(t_rec)
+    for record in (decision, pending, settled, graded, fill, pending["decision_out"], embedded):
+        if record is not None:
+            instrument.check_layer(record)
+            instrument.check_layer(meta_of(record))
+    for record in (decision, pending["decision_out"]):
+        instrument.check_layer(meta_of(record)["market_data"])
+        instrument.check_layer(meta_of(record)["market_input_lineage"])
     need((recovery_ts if t_rec.get("kind") == "readmitted" else ts)(t_rec["bar_availability_ts"]) <= graded_at,
          "graded_before_horizon_available")
     if t_rec.get("kind") == "readmitted":
@@ -2602,7 +2672,7 @@ def check_chain(chain, store, now, official_conflicts=None):
     return {"decision_id": did, "tenant_id": tenant, "persona": persona, "binding_id": pending["binding_id"],
             "replacement_binding_id": release_binding_id,
             "persona_id": chain_persona_id, "persona_capital_binding_id": chain_pcb,
-            "symbol": symbol, "decision_day": d_day, "target_day": t_day, "fill_price": fill["price"],
+            "symbol": symbol, "market": instrument.market, "decision_day": d_day, "target_day": t_day, "fill_price": fill["price"],
             "price_observed_at": fill["price_observed_at"], "graded_at": graded["graded_at"]}
 
 
@@ -2635,13 +2705,20 @@ def check_live(root, identities=(), now=None):
     need(seen <= decided and seen.astimezone(TAIPEI_TZ).date() == decided.astimezone(TAIPEI_TZ).date(), "live_observation_conflict")
     # the envelope, its metadata, the observation and its metadata: any identity they carry must be one value
     layers = (live, meta_of(live), obs, meta_of(obs))
-    for k in ("tenant_id", "binding_id", "symbol", "persona_id", "persona_capital_binding_id"):
-        found = {native(r[k]) if k == "symbol" else r[k] for r in layers if r.get(k) is not None}
-        need(len(found) <= 1, "identity_conflict")
+    observed = InstrumentIdentity(obs["symbol"])
+    for layer in layers:
+        if layer.get("symbol") is not None:
+            observed.add_symbol(layer["symbol"], "identity_conflict")
     for k in ("tenant_id", "binding_id"):
         need(ids(k, live, obs) == obs[k], "identity_conflict")
-    need(native(ids("symbol", live, obs)) == native(obs["symbol"]), "identity_conflict")
-    key = (obs["tenant_id"], obs["binding_id"], native(obs["symbol"]))
+    key = (obs["tenant_id"], obs["binding_id"], observed.code)
+    markets = {market for tenant, binding, code, market, _ in identities if (tenant, binding, code) == key}
+    # Native-only receipts can match each other. An explicit observation
+    # cannot confer its own venue on an unqualified chain.
+    if observed.market is None and len(markets) == 1:
+        observed.add_market(next(iter(markets)))
+    for layer in layers:
+        observed.check_layer(layer, "identity_conflict")
     carried = {k: ids(k, live, obs) for k in ("persona_id", "persona_capital_binding_id")}
     for k, v in carried.items():
         if v is not None:
@@ -2651,7 +2728,7 @@ def check_live(root, identities=(), now=None):
     known_pids_by_binding = {}
     known_pids_by_pcb = {}
     for ident in identities:
-        c_tenant, c_binding, _c_sym, c_pairs = ident
+        c_tenant, c_binding, _c_sym, _market, c_pairs = ident
         c_ids = dict(c_pairs)
         c_pid = c_ids.get("persona_id")
         c_pcb = c_ids.get("persona_capital_binding_id")
@@ -2674,7 +2751,7 @@ def check_live(root, identities=(), now=None):
         target_pids |= known_pids_by_pcb.get((obs_tenant, known_pcb), set())
 
     traceable = (
-        any(ident[:3] == key for ident in identities)
+        observed.market in markets and (observed.market is not None or len(markets) == 1)
         and len(target_pcbs) <= 1
         and len(target_pids) <= 1
         and (pcb is None or target_pcbs == {pcb})
@@ -2772,7 +2849,7 @@ def evaluate(root, *, expected_backend=None, expected_frontend=None, expected_ho
             "reason": None}
     else:
         report["checks"]["chain"] = {"status": "unproven", "reason": "store_missing"}
-    idents = {(c["tenant_id"], c["binding_id"], native(c["symbol"]),
+    idents = {(c["tenant_id"], c["binding_id"], native(c["symbol"]), c["market"],
                (("persona_id", c["persona_id"]),
                 ("persona_capital_binding_id", c["persona_capital_binding_id"]),
                 ("replacement_binding_id", c.get("replacement_binding_id"))))
