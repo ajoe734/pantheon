@@ -750,6 +750,7 @@ def _state_inputs(probe, env, identity, revision, *, prepare=False):
     for prefix in ("EVOLUTION_RECOUNT_OWNER", "EVOLUTION_RECOUNT_POSTMORTEMS"):
         if not inputs.get(prefix + "_URL", "").rstrip("/"):
             inputs.pop(prefix + "_TOKEN", None)
+            inputs.pop(prefix + "_URL", None)
     return inputs, ""
 
 
@@ -815,6 +816,10 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
                 inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = file.name
             code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
+        if prepare and reason:
+            # Preserve the probe's exit code and per-item diagnostics, but a
+            # successful exit cannot attest to missing or unverified inputs.
+            status = "failed"
         codes = []
         if code and probe["id"] in ("probe:paper-risk-journey", "probe:discovery-pipeline", PROFILE_PROBE):
             codes = [c for c in _reason_codes(probe["id"], output) if redact(c, base_env) == c]
@@ -1320,18 +1325,27 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
                     "detail": f"served revision probe source unavailable: {redact(str(exc), base_env)}",
                     "results": []}
 
-    def prepare_owner(probe, revision):
-        inputs, reason = _state_inputs(probe, owner_env, identity, revision, prepare=True)
-        if reason:
-            return {}, None, reason
-        # Pinning and earlier probes can take minutes. Check again before any private read.
+    def owner_pair_error():
         try:
             current = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
         except Exception:
-            return {}, None, "input_pair_unreadable"
-        if current != before:
-            return {}, None, "input_pair_mismatch"
+            return "input_pair_unreadable"
+        return "" if current == before else "input_pair_mismatch"
+
+    def prepare_owner(probe, revision):
+        inputs, reason = _state_inputs(probe, owner_env, identity, revision, prepare=True)
+        # Pinning and earlier probes can take minutes. Verify before the read
+        # and again after login/SSH, before releasing anything to the probe.
+        reason = reason or owner_pair_error()
+        if reason:
+            return {}, None, reason
         export, reason = _research_export(owner_env, identity, container_transport)
+        if owner_env.get(OWNER_CAPTURE) and owner_env.get(OWNER_TENANT):
+            pair_error = owner_pair_error()
+            if pair_error:
+                return {}, None, pair_error
+        if not reason and not {"EVOLUTION_RECOUNT_OWNER_URL", "EVOLUTION_RECOUNT_POSTMORTEMS_URL"} <= inputs.keys():
+            reason = "owner_url_missing"
         return inputs, export, reason
 
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,

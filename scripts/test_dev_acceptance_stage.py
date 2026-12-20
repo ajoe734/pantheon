@@ -12705,7 +12705,8 @@ def test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step():
 
 
 @pytest.mark.parametrize("bad", ["revision", "frontend", "backend", "changed", "unreadable", "owner", "path",
-                                 "no_url", "no_capture", "ssh_failed", "partial", "ok"])
+                                 "no_url", "no_capture", "ssh_failed", "partial", "other_tenant", "mid_capture",
+                                 "partial_pair", "ok"])
 def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, monkeypatch):
     import base64
     root = Path(stage.__file__).resolve().parents[1]
@@ -12722,6 +12723,8 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
     if bad in ("frontend", "backend"):
         env.update(ACCEPTANCE_BACKEND_SHA=SHA_A, ACCEPTANCE_FRONTEND_SHA=SHA_B)
         env["ACCEPTANCE_" + bad.upper() + "_SHA"] = "c" * 40
+    if bad == "partial_pair":
+        env["ACCEPTANCE_BACKEND_SHA"] = SHA_A
     if bad == "no_url":
         del env["EVOLUTION_RECOUNT_OWNER_URL"]
         env["EVOLUTION_RECOUNT_POSTMORTEMS_URL"] = "///"
@@ -12738,6 +12741,8 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
             raise OSError("sensitive-capture-content")
         if bad == "partial":
             return 0, "sensitive-capture-content", "sensitive-capture-content"
+        if bad == "other_tenant":
+            return 0, payload.replace("private-tenant", "other-tenant"), ""
         return 0, payload, "sensitive-capture-content"
 
     def runner(argv, received_env, timeout):
@@ -12754,12 +12759,15 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
             assert stat.S_IMODE(file.stat().st_mode) == 0o600
             assert file.read_text() == payload
             paths.append(file)
-        return 1, " ".join(received_env.values())
+        # Even a successful process cannot attest to reads the stage withheld.
+        return 0, " ".join(received_env.values())
 
     reads = []
 
     def fetch(url):
         reads.append(url)
+        if bad == "mid_capture" and calls and len(reads) <= 6:
+            return _served(frontend="d" * 40)(url)
         if len(reads) > 2:
             if bad == "unreadable":
                 raise OSError("private-secret")
@@ -12774,9 +12782,12 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
     verdict = stage.build_state_verdict(outcome, state={}, run={})
     assert "private-" not in json.dumps(verdict) and "sensitive-capture-content" not in json.dumps(verdict)
     assert all(str(p) not in json.dumps(verdict) and not p.exists() for p in paths)
+    assert verdict["acceptance"] == ("passed" if bad == "ok" else
+                                     "pending" if bad in ("changed", "unreadable") else "failed")
+    assert verdict["probes"][0]["status"] == ("passed" if bad == "ok" else "failed")
     inputs = stage.PRIVATE_INPUTS.intersection(received[0])
     assert not {stage.OWNER_TENANT, stage.OWNER_CAPTURE} & inputs
-    assert bool(calls) == (bad in ("ok", "no_url", "ssh_failed", "partial"))
+    assert bool(calls) == (bad in ("ok", "no_url", "ssh_failed", "partial", "other_tenant", "mid_capture"))
     if calls:
         (command, stdin_text, transport_env), = calls
         assert not transport_env and stdin_text == "/private-capture.json\n"
@@ -12786,7 +12797,7 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         assert inputs == set(stage.OWNER_INPUTS)
     elif bad == "no_url":
         assert not any(k.endswith("_TOKEN") for k in inputs)
-    elif bad in ("no_capture", "ssh_failed", "partial"):
+    elif bad in ("no_capture", "ssh_failed", "partial", "other_tenant"):
         assert inputs == set(stage.OWNER_INPUTS[1:])
         assert verdict["probes"][0]["reason"].startswith("owner_capture_")
     else:
