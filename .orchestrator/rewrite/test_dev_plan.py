@@ -19,6 +19,7 @@ import ai_status as api
 import common
 from rewrite import task_state_store as store
 from rewrite.dev_plan import apply_dev_plan
+from rewrite import dev_closeout as closeout
 
 
 def row(key, **kwargs):
@@ -711,7 +712,10 @@ def test_directory_handoff_requires_settled_matching_allocation(sandbox):
 def test_directory_handoff_keeps_other_conflicts(sandbox):
     prior = awaiting_hosted()
     changes = {"artifacts": ["tests/test_new.py"]}
-    refused(sandbox(row("a"), prior), {"artifacts": ["tests/test_new.py", "tests/test_previous.py"]})
+    sandbox(row("a"), prior)
+    with transaction() as (state, _):
+        revise(state, {"artifacts": ["tests/test_new.py", "tests/test_previous.py"]})
+        assert state["tasks"][1] == prior
     refused(sandbox(row("a"), prior, handoffs=[{"task_id": "prior", "status": "pending",
                                                 "from": "Codex", "to": "Antigravity"}]), changes)
     refused(sandbox(row("a"), prior, blockers=[dict(task_id="prior", status="open", owner="Codex",
@@ -1481,3 +1485,219 @@ def test_external_board_refuses_unsafe_resume(sandbox, monkeypatch, tmp_path, de
     with pytest.raises(ValueError, match=reason):
         commit(**changes)
     assert [p.read_bytes() for p in files] == before
+
+
+def scope(key, path):
+    task = row(key, status="blocked", waiting_for="Human/Ops")
+    request = dict(task_id=key, owner=task["owner"], task_generation=1, message="add coverage",
+                   requested_artifacts=[path], status="open", created_at=api.iso_now(), waiting_for="Human/Ops")
+    return task, request
+
+
+def config(tmp_path):
+    return dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
+                live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
+                scope="artifacts", work=str(api.STATUS_ROOT))
+
+
+def manager(monkeypatch):
+    if not os.getenv("DEV_PLAN_BOARD_DIR"):
+        pytest.skip("requires the installed development Supervisor adapter")
+    monkeypatch.syspath_prepend(os.environ["DEV_PLAN_BOARD_DIR"])
+    import board
+    return board
+
+
+@pytest.mark.parametrize("path", ["tests/test_previous.py", "docs/operations/storage-manifest.json"])
+def test_requested_scope_transaction(sandbox, monkeypatch, tmp_path, path):
+    task, issue = scope("consumer", path)
+    prior = awaiting_hosted()
+    if path not in prior["artifacts"]:
+        prior["artifacts"].append(path)
+    journal = sandbox(task, prior, blockers=[issue])
+    monkeypatch.setattr(api, "repository_local_path", lambda *a: api.STATUS_ROOT)
+    target = api.STATUS_ROOT / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.touch()
+    with transaction() as (state, events):
+        revise(state, {"artifacts": task["artifacts"]+[path]}, resolve_scope=True)
+        assert events[0]["type"] == "dev_plan_revised"
+        assert events[0]["changes"]["status"] == ["blocked", "in_progress"]
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][1] == prior
+    assert "waiting_for" not in saved["tasks"][0] and saved["blockers"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("change", ["manual_hold", "operator_pause", "credential_gate", "product_decision",
+                                    "different", "missing", "multiple", "live", "unmerged", "active"])
+def test_scope_refuses_other_decisions(sandbox, monkeypatch, change):
+    path = "tests/test_previous.py"
+    task, issue = scope("consumer", path)
+    prior = awaiting_hosted()
+    issues = [issue]
+    runtime = {}
+    if change == "different":
+        issue["requested_artifacts"] = ["tests/test_other.py"]
+    elif change == "multiple":
+        issues.append(dict(issue, message="needs approval"))
+    elif change == "live":
+        task["work_class"] = change
+    elif change == "unmerged":
+        prior.pop("integration_receipt")
+    elif change == "active":
+        runtime["queue"] = {"events": {"e": {"intent": {"task_id": prior["id"]}, "status": "queued"}}}
+    elif change != "missing":
+        task[change] = True
+    journal = sandbox(task, prior, blockers=issues, runtime=runtime)
+    monkeypatch.setattr(api, "repository_local_path", lambda *a: api.STATUS_ROOT)
+    if change != "missing":
+        (api.STATUS_ROOT / "tests").mkdir()
+        (api.STATUS_ROOT / path).touch()
+    before = store.load_snapshot(journal)
+    with pytest.raises((ValueError, SystemExit)), transaction() as (state, events):
+        revise(state, {"artifacts": task["artifacts"]+[path]}, resolve_scope=True)
+    assert store.load_snapshot(journal) == before and not events
+
+
+def test_manager_resumes_owner_request(sandbox, monkeypatch, tmp_path):
+    board = manager(monkeypatch)
+    from plan import digest, revision
+    task = row("consumer", status="in_progress")
+    path = "tests/test_previous.py"
+    journal = sandbox(task, awaiting_hosted())
+    monkeypatch.setattr(api, "repository_local_path", lambda *a: api.STATUS_ROOT)
+    (api.STATUS_ROOT / "tests").mkdir()
+    (api.STATUS_ROOT / path).touch()
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", "Codex")
+        api.command_blocker(state, ["consumer", "test missing", "Human/Ops", "artifact-contract", path])
+        api.sync_all(state, refresh_views=False)
+    before = api.load_state()
+    plan = dict(id="consumer", include=[path], resume=True, next="Run test", reason="Scope repaired",
+                cleared={"1-"+digest(before["blockers"][0])[:12]: "test scope verified"})
+    board.commit(config(tmp_path), {"consumer":revision(before, "consumer")}, [plan])
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["status"] == "in_progress" and saved["blockers"][0]["status"] == "resolved"
+
+
+def approved(monkeypatch, human=False):
+    if human:
+        # Archive indexing requires HEAD inside the disposable Git fixture.
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "archive fixture"], cwd=api.STATUS_ROOT, check=True)
+    task = awaiting_hosted()
+    task["artifacts"].append("acceptance/probes/round-trip")
+    if human:
+        task.update(owner="Human/Ops", status="review_approved")
+        task.pop("waiting_for")
+        task.pop("completion_tracks")
+    events = [dict(task_id="prior", agent="Antigravity", type="review_approved",
+                   review_binding=task["review_binding"], ts=api.iso_now())]
+    api._github_review_bridge_module()
+    import canonical_review_gate_ci as gate
+    monkeypatch.setattr(api, "_activity_events_across_sources", lambda *a, **k: iter(events))
+    monkeypatch.setattr(api, "_merged_commit", lambda root, head, *a, **k: (head, "c"*40))
+    monkeypatch.setattr(api, "_task_commit_agents", lambda *a, **k: [("a"*40, task["owner"], api.iso_now())])
+    monkeypatch.setattr(api, "run_git_command", lambda *a, **k: "https://github.com/ajoe734/pantheon.git")
+    monkeypatch.setattr(gate, "review_proof_tag_exists", lambda **k: True)
+    monkeypatch.setattr(gate, "inspect_proof_tag", lambda **k: SimpleNamespace(status="confirmed_absent"))
+    proof = dict(run=11, attempt=2, stack="healthy", backend_sha="c"*40, frontend_sha="e"*40,
+                 release_artifact=91, verdict_artifact=92, workflow_sha="d"*40, deployment_verdict="passed",
+                 probes={"check:deployed-pair-identity":"passed", "probe:round-trip":"passed"})
+    return task, proof, events
+
+
+def apply(state, task, receipt):
+    command = closeout.route(task)
+    args = [task["id"], "Restore approved delivery"]
+    if command == "resume_integration":
+        proof = closeout.prepare(api, task, command, lambda _: receipt)
+    else:
+        proof = api.prepare_external_mutation_preflight(command, task, args)
+    with api.bound_external_mutation_preflight(proof):
+        getattr(api, "command_"+command)(state, args)
+
+
+@pytest.mark.parametrize("human", [False, True])
+def test_verified_closeout(sandbox, monkeypatch, human):
+    task, receipt, _ = approved(monkeypatch, human)
+    journal = sandbox(task)
+    with transaction() as (state, events):
+        apply(state, task, receipt)
+        assert events[0]["actor"] == "Orchestrator"
+        if not human:
+            assert events[0]["receipt"]["run"] == 11 and events[-1]["type"] == "integration_resumed"
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    if human:
+        assert not saved["tasks"] and api.load_archived_snapshot("prior")["task"]["status"] == "done"
+    else:
+        item = saved["tasks"][0]
+        assert item["status"] == "review_approved" and item["owner"] == task["owner"]
+        assert item["completion_tracks"]["hosted"]["status"] == "done"
+        assert saved["handoffs"][-1]["to"] == item["owner"]
+
+
+@pytest.mark.parametrize("human", [False, True])
+@pytest.mark.parametrize("case", ["live", "manual_hold", "operator_hold", "operator_pause", "reopen",
+                                  "tag", "same_family", "unlanded", "reviewer_authored_head", "staging"])
+def test_reserved_closeout(sandbox, monkeypatch, human, case):
+    task, receipt, events = approved(monkeypatch, human)
+    if case == "live":
+        task["work_class"] = "live"
+    elif case == "staging":
+        task["environment"] = "staging"
+    elif case == "reopen":
+        events.append(dict(events[0], type="reopen"))
+    elif case == "tag":
+        import canonical_review_gate_ci as gate
+        monkeypatch.setattr(gate, "review_proof_tag_exists", lambda **k: False)
+    elif case == "same_family":
+        monkeypatch.setattr(api, "_task_commit_agents", lambda *a, **kw: [("a"*40, "Antigravity2", "")])
+    elif case == "unlanded":
+        task["integration_receipt"]["result"] = "unknown"
+    else:
+        task[case] = True
+    journal = sandbox(task)
+    before = store.load_snapshot(journal)
+    with pytest.raises((ValueError, SystemExit, RuntimeError)), transaction() as (state, audit):
+        apply(state, task, receipt)
+    assert store.load_snapshot(journal) == before and not audit
+
+
+def test_human_owner_cannot_bypass_hosted_wait(sandbox, monkeypatch):
+    task, receipt, _ = approved(monkeypatch, True)
+    task["completion_tracks"] = {"hosted": {"status": "external_wait"}}
+    sandbox(task)
+    with pytest.raises((ValueError, SystemExit)), transaction() as (state, events):
+        apply(state, task, receipt)
+    assert not events
+
+
+@pytest.mark.parametrize("case", ["failed", "skipped", "missing", "unhealthy", "unbound"])
+def test_deployment_receipt_refused(sandbox, monkeypatch, case):
+    task, receipt, _ = approved(monkeypatch)
+    if case == "unbound":
+        task["artifacts"].pop()
+    elif case == "unhealthy":
+        receipt["stack"] = case
+    elif case == "missing":
+        receipt["probes"].pop("probe:round-trip")
+    else:
+        receipt["probes"]["probe:round-trip"] = case
+    sandbox(task)
+    with pytest.raises(ValueError), transaction() as (state, events):
+        apply(state, task, receipt)
+    assert not events
+
+
+@pytest.mark.parametrize("human", [False, True])
+def test_live_adapter_closeout(sandbox, monkeypatch, tmp_path, human):
+    manager(monkeypatch)
+    import merged_recovery
+    task, receipt, _ = approved(monkeypatch, human)
+    sandbox(task)
+    monkeypatch.setattr(merged_recovery.evidence, "verified_dev_deployment", lambda *a: receipt)
+    result = merged_recovery.poll_taskstore(config(tmp_path), api.load_state(), {"workers":{}}, lambda: None)
+    assert result["prior"]["status"] == ("done" if human else "review_approved"), result
