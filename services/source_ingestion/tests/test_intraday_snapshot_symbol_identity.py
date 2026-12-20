@@ -13,6 +13,7 @@ import fcntl
 from hashlib import sha256
 import json
 import os
+import sqlite3
 import threading
 import time
 from datetime import timedelta
@@ -44,6 +45,7 @@ from services.source_ingestion.requirement_state import (
     LatestMarketSnapshotStore,
     MarketSnapshotPoint,
     MarketSnapshotStateError,
+    MarketSnapshotWriteBusy,
     _canonical_json,
     _checksum,
     market_snapshot_writer_samples,
@@ -4211,3 +4213,351 @@ def test_bare_minute_api_read_atomic_snapshot_during_exchange_correction(
     client_c = TestClient(module_c.app)
     assert _get(client_c, "2330").status_code == 404
     _assert_explicit_aliases(client_c, expected_twse_day0_only=True)
+
+
+def test_sqlite_multibatch_first_seed_cross_instance_and_busy_recovery(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    day0 = "2026-11-09"
+    bars_day0 = _bars("2330", day0, close=102.0)
+    bars_day1 = _bars("2330", DAY, close=104.0)
+    off_twse_day0 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_twse_d0",
+            [_line(_quote("2330.TWSE", day=day0, close=102.0, high=110.0, low=95.0, open=100.0))],
+            day=day0,
+        ),
+        reader="run_files",
+    )
+    off_tpex_day1 = OfficialDaily.from_snapshot(
+        _write_run_files(
+            tmp_path / "off_tpex_d1",
+            [_line(_quote("2330.TPEX", day=DAY, close=104.0, high=110.0, low=95.0, open=100.0))],
+            day=DAY,
+        ),
+        reader="run_files",
+    )
+
+    def _build_journal(svc_dir: Path, daily_count: int) -> tuple[Path, list[str]]:
+        svc_dir.mkdir(parents=True, exist_ok=True)
+        journal_path = svc_dir / "latest_market_snapshots.jsonl"
+        daily_symbols = [f"D{i:04d}.TWSE" for i in range(daily_count)]
+        with journal_path.open("w", encoding="utf-8") as handle:
+            for idx, sym in enumerate(daily_symbols):
+                snap = LatestMarketSnapshot(
+                    symbol=sym,
+                    points=(
+                        MarketSnapshotPoint(
+                            event_time=f"{day0}T05:30:00Z",
+                            close=round(10.0 + idx * 0.01, 2),
+                            source_id="twse-openapi-stock-day-all",
+                            connector_id="tw-twse-price-history",
+                            content_ref=f"twse://openapi/STOCK_DAY_ALL/{sym}/{day0}/{'a' * 64}",
+                            ingest_run_id="seed-daily",
+                            market="TW",
+                        ),
+                    ),
+                    observed_at=f"{day0}T10:00:00Z",
+                )
+                handle.write(LatestMarketSnapshotStore._envelope_line(snap.to_dict()) + "\n")
+        jstore = LatestMarketSnapshotStore(journal_path, store_mode="journal")
+        istore = _store(tmp_path / f"intraday_{svc_dir.name}")
+        istore.put_symbol_day("2330", day0, bars_day0)
+        istore.put_symbol_day("2330", DAY, bars_day1)
+        res0 = reconcile_day(
+            istore,
+            off_twse_day0,
+            day0,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW - timedelta(days=1),
+            snapshot_store=jstore,
+        )
+        res1 = reconcile_day(
+            istore,
+            off_tpex_day1,
+            DAY,
+            CFG,
+            symbols=["2330"],
+            clock=lambda: NOW,
+            snapshot_store=jstore,
+        )
+        assert [r.outcome for r in res0] == ["pass"]
+        assert [r.outcome for r in res1] == ["pass"]
+        assert len(jstore.reload()) == daily_count + 2
+        return journal_path, daily_symbols
+
+    def _read_init_meta(sqlite_path: Path) -> str | None:
+        conn = sqlite3.connect(sqlite_path)
+        try:
+            rows = conn.execute("SELECT v FROM snapshot_meta WHERE k='sqlite_initialized'").fetchall()
+            return rows[0][0] if rows else None
+        finally:
+            conn.close()
+
+    def _read_record_count(sqlite_path: Path) -> int:
+        conn = sqlite3.connect(sqlite_path)
+        try:
+            return int(conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0])
+        finally:
+            conn.close()
+
+    def _assert_api_404_200_200(client: TestClient, label: str) -> None:
+        assert _get(client, "2330").status_code == 404, label
+        twse_resp = _get(client, "2330.TWSE")
+        tpex_resp = _get(client, "2330.TPEX")
+        assert twse_resp.status_code == 200, (label, twse_resp.text)
+        assert tpex_resp.status_code == 200, (label, tpex_resp.text)
+        assert twse_resp.json()["closes"][-1] == 102.0, label
+        assert tpex_resp.json()["closes"][-1] == 104.0, label
+
+    # Baseline journal readback for 501-key fixture.
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "journal")
+    svc_base = tmp_path / "svc_journal_base"
+    _build_journal(svc_base, 499)
+    mod_base = _load_source_main(monkeypatch, svc_base)
+    _assert_api_404_200_200(TestClient(mod_base.app), "journal_baseline_501")
+
+    # Subcase A: Uninterrupted 500 / 501 / 502 key controls in sqlite mode.
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "sqlite")
+    for daily_count in (498, 499, 500):
+        total = daily_count + 2
+        svc_dir = tmp_path / f"svc_ctrl_{total}"
+        _build_journal(svc_dir, daily_count)
+        mod = _load_source_main(monkeypatch, svc_dir)
+        store = mod.runtime.latest_market_snapshot_store
+        assert store.snapshot_current_stats()["record_count"] == total, total
+        assert store._sqlite_is_initialized() is True, total
+        _assert_api_404_200_200(TestClient(mod.app), f"ctrl_{total}")
+
+    # Subcase B: Concurrent SQLite runtime startup between Batch 1 real commit and Batch 2 (501 keys).
+    svc_conc = tmp_path / "svc_conc_seed"
+    journal_conc, _ = _build_journal(svc_conc, 499)
+    sqlite_conc = Path(str(journal_conc) + ".current.sqlite3")
+    orig_apply = SqliteSnapshotBackend.apply
+    orig_backend_init = SqliteSnapshotBackend.__init__
+    short_timeout_tls = threading.local()
+    batch1_paused = threading.Event()
+    release_batch2 = threading.Event()
+    reentrant_error: list[BaseException] = []
+    batch1_state: dict[str, Any] = {}
+    apply_calls = {"count": 0}
+    thread_a_id = threading.get_ident()
+
+    def _timeout_init(self: SqliteSnapshotBackend, *args: Any, **kwargs: Any) -> None:
+        override = getattr(short_timeout_tls, "ms", None)
+        if override is not None:
+            kwargs["busy_timeout_ms"] = override
+        orig_backend_init(self, *args, **kwargs)
+
+    def _pause_after_batch1(self: SqliteSnapshotBackend, upserts: Any, deletes: Any = ()) -> dict[str, int]:
+        res = orig_apply(self, upserts, deletes)
+        if self.path == sqlite_conc and threading.get_ident() == thread_a_id:
+            apply_calls["count"] += 1
+            if apply_calls["count"] == 1:
+                batch1_state["record_count"] = _read_record_count(sqlite_conc)
+                batch1_state["init_meta"] = _read_init_meta(sqlite_conc)
+                # Same-thread re-entrant startup fails closed immediately without deadlock.
+                try:
+                    LatestMarketSnapshotStore(journal_conc, store_mode="sqlite")
+                except MarketSnapshotWriteBusy as exc:
+                    reentrant_error.append(exc)
+                batch1_paused.set()
+                assert release_batch2.wait(10.0), "timed out waiting to release batch 2"
+        return res
+
+    monkeypatch.setattr(SqliteSnapshotBackend, "__init__", _timeout_init)
+    monkeypatch.setattr(SqliteSnapshotBackend, "apply", _pause_after_batch1)
+
+    holder_a: dict[str, Any] = {}
+    holder_b: dict[str, Any] = {}
+    b_done = threading.Event()
+
+    def _run_a() -> None:
+        try:
+            holder_a["store"] = LatestMarketSnapshotStore(journal_conc, store_mode="sqlite")
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            holder_a["error"] = exc
+
+    def _run_b() -> None:
+        try:
+            holder_b["store"] = LatestMarketSnapshotStore(journal_conc, store_mode="sqlite")
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            holder_b["error"] = exc
+        finally:
+            b_done.set()
+
+    t_b = threading.Thread(target=_run_b, name="seed-b")
+    t_short: threading.Thread | None = None
+    short_result: dict[str, Any] = {}
+
+    # Match thread_a_id to the actual seeding thread.
+    def _run_a_tracked() -> None:
+        nonlocal thread_a_id
+        thread_a_id = threading.get_ident()
+        _run_a()
+
+    t_a = threading.Thread(target=_run_a_tracked, name="seed-a")
+    try:
+        t_a.start()
+        assert batch1_paused.wait(10.0), "batch 1 did not pause"
+        assert batch1_state == {"record_count": 500, "init_meta": "seeding"}, batch1_state
+        assert len(reentrant_error) == 1 and reentrant_error[0].retryable is True, reentrant_error
+
+        # Rival SQLite startup must wait rather than serving/marking a partial 500-key DB.
+        t_b.start()
+        assert not b_done.wait(0.2), "rival SQLite startup completed while batch 1 held seed lock"
+        assert _read_init_meta(sqlite_conc) == "seeding"
+        assert _read_record_count(sqlite_conc) == 500
+
+        # Short busy_timeout_ms rival fails closed with retryable MarketSnapshotWriteBusy.
+        def _run_short() -> None:
+            short_timeout_tls.ms = 150
+            try:
+                LatestMarketSnapshotStore(journal_conc, store_mode="sqlite")
+            except BaseException as exc:
+                short_result["error"] = exc
+            finally:
+                short_timeout_tls.ms = None
+
+        t_short = threading.Thread(target=_run_short, name="seed-short-timeout")
+        t_short.start()
+        t_short.join(timeout=5.0)
+        assert not t_short.is_alive(), "short-timeout rival did not return"
+        assert isinstance(short_result.get("error"), MarketSnapshotWriteBusy), short_result
+        assert short_result["error"].retryable is True
+        assert _read_init_meta(sqlite_conc) == "seeding"
+    finally:
+        release_batch2.set()
+        t_a.join(timeout=10.0)
+        if t_b.ident is not None:
+            t_b.join(timeout=10.0)
+        if t_short is not None and t_short.ident is not None:
+            t_short.join(timeout=5.0)
+        monkeypatch.setattr(SqliteSnapshotBackend, "apply", orig_apply)
+        monkeypatch.setattr(SqliteSnapshotBackend, "__init__", orig_backend_init)
+
+    assert "error" not in holder_a, holder_a.get("error")
+    assert "error" not in holder_b, holder_b.get("error")
+    assert holder_a["store"].snapshot_current_stats()["record_count"] == 501
+    assert holder_b["store"].snapshot_current_stats()["record_count"] == 501
+    assert holder_a["store"]._sqlite_is_initialized() is True
+    assert holder_b["store"]._sqlite_is_initialized() is True
+    mod_conc = _load_source_main(monkeypatch, svc_conc)
+    _assert_api_404_200_200(TestClient(mod_conc.app), "after_concurrent_seed")
+
+    # Subcase C: Real SQLite BEGIN IMMEDIATE > 2000ms busy failure before Batch 2 + two restarts recovery.
+    svc_busy = tmp_path / "svc_busy_seed"
+    journal_busy, daily_busy = _build_journal(svc_busy, 499)
+    sqlite_busy = Path(str(journal_busy) + ".current.sqlite3")
+    busy_calls = {"count": 0}
+    busy_timeout_seen: dict[str, int] = {}
+    blocker_conn_holder: dict[str, sqlite3.Connection] = {}
+
+    def _hold_write_lock_before_batch2(self: SqliteSnapshotBackend, upserts: Any, deletes: Any = ()) -> dict[str, int]:
+        res = orig_apply(self, upserts, deletes)
+        if self.path == sqlite_busy:
+            busy_calls["count"] += 1
+            if busy_calls["count"] == 1:
+                assert _read_record_count(sqlite_busy) == 500
+                assert _read_init_meta(sqlite_busy) == "seeding"
+                busy_timeout_seen["attr"] = self.busy_timeout_ms
+                busy_timeout_seen["pragma"] = int(self._connect().execute("PRAGMA busy_timeout").fetchone()[0])
+                conn = sqlite3.connect(sqlite_busy, isolation_level=None)
+                conn.execute("BEGIN IMMEDIATE")
+                blocker_conn_holder["conn"] = conn
+        return res
+
+    monkeypatch.setattr(SqliteSnapshotBackend, "apply", _hold_write_lock_before_batch2)
+    try:
+        with pytest.raises(MarketSnapshotWriteBusy) as raised:
+            LatestMarketSnapshotStore(journal_busy, store_mode="sqlite")
+    finally:
+        monkeypatch.setattr(SqliteSnapshotBackend, "apply", orig_apply)
+        blocker = blocker_conn_holder.pop("conn", None)
+        if blocker is not None:
+            try:
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+
+    assert raised.value.retryable is True
+    assert busy_timeout_seen == {"attr": 2000, "pragma": 2000}, busy_timeout_seen
+    assert "2000 ms" in str(raised.value), raised.value
+    assert _read_record_count(sqlite_busy) == 500
+    assert _read_init_meta(sqlite_busy) == "seeding"
+
+    for restart_label in ("restart_1", "restart_2"):
+        mod_r = _load_source_main(monkeypatch, svc_busy)
+        store_r = mod_r.runtime.latest_market_snapshot_store
+        assert store_r.snapshot_current_stats()["record_count"] == 501, restart_label
+        assert store_r._sqlite_is_initialized() is True, restart_label
+        _assert_api_404_200_200(TestClient(mod_r.app), restart_label)
+
+    # Subcase D: Preserved invariants at > 500 keys.
+    # D1: Emptied initialized DB does not resurrect from stale compat export without flush_export().
+    monkeypatch.delenv("MARKET_SNAPSHOT_EXPORT_INTERVAL_SECONDS", raising=False)
+    mod_d1 = _load_source_main(monkeypatch, svc_busy)
+    store_d1 = mod_d1.runtime.latest_market_snapshot_store
+    assert store_d1.export_min_interval_seconds == 3600.0
+    assert store_d1.export_compat() is True
+    assert "2330.TPEX" in journal_busy.read_text(encoding="utf-8")
+    store_d1.withdraw_symbols(daily_busy, dataset=DAILY_SNAPSHOT_DATASET)
+    store_d1.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET)
+    assert store_d1.snapshot_current_stats()["record_count"] == 0
+    assert "2330.TPEX" in journal_busy.read_text(encoding="utf-8")
+    mod_d1_reopen = _load_source_main(monkeypatch, svc_busy)
+    store_d1_reopen = mod_d1_reopen.runtime.latest_market_snapshot_store
+    assert store_d1_reopen.snapshot_current_stats()["record_count"] == 0
+    assert store_d1_reopen._sqlite_is_initialized() is True
+    client_d1 = TestClient(mod_d1_reopen.app)
+    for alias in ("2330", "2330.TWSE", "2330.TPEX"):
+        assert _get(client_d1, alias).status_code == 404, alias
+
+    # D2: dual -> sqlite upgrade at 501 keys marks initialized; emptying without flush stays empty.
+    svc_dual = tmp_path / "svc_dual_upgrade_501"
+    journal_dual, daily_dual = _build_journal(svc_dual, 499)
+    dual_store = LatestMarketSnapshotStore(journal_dual, store_mode="dual")
+    assert dual_store.snapshot_current_stats()["record_count"] == 501
+    assert _read_init_meta(dual_store.sqlite_path) is None
+    mod_up = _load_source_main(monkeypatch, svc_dual)
+    store_up = mod_up.runtime.latest_market_snapshot_store
+    assert store_up.snapshot_current_stats()["record_count"] == 501
+    assert store_up._sqlite_is_initialized() is True
+    _assert_api_404_200_200(TestClient(mod_up.app), "dual_to_sqlite_501")
+    assert store_up.export_compat() is True
+    store_up.withdraw_symbols(daily_dual, dataset=DAILY_SNAPSHOT_DATASET)
+    store_up.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET)
+    assert store_up.snapshot_current_stats()["record_count"] == 0
+    mod_up_reopen = _load_source_main(monkeypatch, svc_dual)
+    assert mod_up_reopen.runtime.latest_market_snapshot_store.snapshot_current_stats()["record_count"] == 0
+    client_up = TestClient(mod_up_reopen.app)
+    for alias in ("2330", "2330.TWSE", "2330.TPEX"):
+        assert _get(client_up, alias).status_code == 404, alias
+
+    # D3: Interrupted seed ('seeding' + 500 rows) with deleted journal fails closed and never marks initialized.
+    svc_missing = tmp_path / "svc_missing_journal_seeding"
+    journal_missing, _ = _build_journal(svc_missing, 499)
+    sqlite_missing = Path(str(journal_missing) + ".current.sqlite3")
+    miss_calls = {"count": 0}
+
+    def _stop_after_batch1(self: SqliteSnapshotBackend, upserts: Any, deletes: Any = ()) -> dict[str, int]:
+        res = orig_apply(self, upserts, deletes)
+        if self.path == sqlite_missing:
+            miss_calls["count"] += 1
+            if miss_calls["count"] == 1:
+                raise RuntimeError("simulated crash after batch 1")
+        return res
+
+    monkeypatch.setattr(SqliteSnapshotBackend, "apply", _stop_after_batch1)
+    try:
+        with pytest.raises(RuntimeError, match="simulated crash after batch 1"):
+            LatestMarketSnapshotStore(journal_missing, store_mode="sqlite")
+    finally:
+        monkeypatch.setattr(SqliteSnapshotBackend, "apply", orig_apply)
+    assert _read_record_count(sqlite_missing) == 500
+    assert _read_init_meta(sqlite_missing) == "seeding"
+    journal_missing.unlink()
+    with pytest.raises(MarketSnapshotStateError, match="incomplete and journal is missing"):
+        LatestMarketSnapshotStore(journal_missing, store_mode="sqlite")
+    assert _read_init_meta(sqlite_missing) == "seeding"

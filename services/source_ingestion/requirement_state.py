@@ -1367,6 +1367,10 @@ def _compact_journal_in_place(fd: int, *, path: Path) -> dict[tuple[str, str], i
 
 _READER_SWITCH_INTERVAL_SECONDS = 0.005
 _SQLITE_INITIALIZED_META_KEY = "sqlite_initialized"
+_SQLITE_INITIALIZED_DONE = "1"
+_SQLITE_INITIALIZED_SEEDING = "seeding"
+_ACTIVE_SQLITE_SEEDS_LOCK = threading.Lock()
+_ACTIVE_SQLITE_SEEDS: dict[Path, int] = {}
 
 
 class _MinuteProjectionTxn:
@@ -1640,7 +1644,11 @@ class LatestMarketSnapshotStore:
                 if sys.getswitchinterval() > _READER_SWITCH_INTERVAL_SECONDS:
                     sys.setswitchinterval(_READER_SWITCH_INTERVAL_SECONDS)
         if mode == "sqlite":
-            self._seed_sqlite_from_journal()
+            try:
+                self._seed_sqlite_from_journal()
+            except BaseException:
+                self._backend.close()
+                raise
         else:
             self._reload_journal()
             self.compact(force=False)  # startup: same size trigger as every append
@@ -1985,61 +1993,252 @@ class LatestMarketSnapshotStore:
             for start in range(0, len(deletes), 500):
                 self._backend.apply({}, deletes[start : start + 500])
 
-    def _sqlite_is_initialized(self) -> bool:
+    def _sqlite_init_state(self, conn: sqlite3.Connection | None = None) -> str | None:
         with _sqlite_errors("read"):
             try:
-                rows = self._backend._rconn().execute(
+                target = self._backend._rconn() if conn is None else conn
+                rows = target.execute(
                     "SELECT v FROM snapshot_meta WHERE k=?",
                     (_SQLITE_INITIALIZED_META_KEY,),
                 ).fetchall()
             except sqlite3.Error as exc:
                 raise SnapshotStoreError(f"snapshot current store read failed: {exc}") from exc
-        return bool(rows)
+        if not rows:
+            return None
+        state = rows[0][0]
+        if state in (_SQLITE_INITIALIZED_DONE, _SQLITE_INITIALIZED_SEEDING):
+            return state
+        raise MarketSnapshotStateError(f"unsupported sqlite_initialized state: {state!r}")
+
+    def _sqlite_is_initialized(self) -> bool:
+        return self._sqlite_init_state() == _SQLITE_INITIALIZED_DONE
 
     def _mark_sqlite_initialized(self) -> None:
         with _sqlite_errors("write"), self._backend.transaction() as tx:
             tx._conn.execute(
-                "INSERT OR IGNORE INTO snapshot_meta(k, v) VALUES (?, '1')",
-                (_SQLITE_INITIALIZED_META_KEY,),
+                "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
             )
+
+    @contextmanager
+    def _seed_journal_lock(self):
+        resolved_db = self.sqlite_path.resolve()
+        tid = threading.get_ident()
+        with _ACTIVE_SQLITE_SEEDS_LOCK:
+            if _ACTIVE_SQLITE_SEEDS.get(resolved_db) == tid:
+                raise MarketSnapshotWriteBusy(
+                    "snapshot current store initial seed is already in progress on this thread; retry"
+                )
+        timeout_seconds = max(float(self._backend.busy_timeout_ms) / 1000.0, 0.0)
+        deadline = time.monotonic() + timeout_seconds
+        handle = None
+        while True:
+            if self._sqlite_is_initialized():
+                yield None
+                return
+            try:
+                candidate = self.path.open("rb")
+            except FileNotFoundError:
+                yield None
+                return
+            try:
+                fcntl.flock(candidate.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                candidate.close()
+                if time.monotonic() >= deadline:
+                    raise MarketSnapshotWriteBusy(
+                        f"snapshot current store initial seed is busy (lock held > {self._backend.busy_timeout_ms} ms); retry"
+                    )
+                time.sleep(0.005)
+                continue
+            except BaseException:
+                candidate.close()
+                raise
+            try:
+                path_stat = os.stat(self.path)
+            except FileNotFoundError:
+                try:
+                    fcntl.flock(candidate.fileno(), fcntl.LOCK_UN)
+                finally:
+                    candidate.close()
+                yield None
+                return
+            fd_stat = os.fstat(candidate.fileno())
+            if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
+                try:
+                    fcntl.flock(candidate.fileno(), fcntl.LOCK_UN)
+                finally:
+                    candidate.close()
+                continue
+            with _ACTIVE_SQLITE_SEEDS_LOCK:
+                if _ACTIVE_SQLITE_SEEDS.get(resolved_db) == tid:
+                    try:
+                        fcntl.flock(candidate.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        candidate.close()
+                    raise MarketSnapshotWriteBusy(
+                        "snapshot current store initial seed is already in progress on this thread; retry"
+                    )
+                _ACTIVE_SQLITE_SEEDS[resolved_db] = tid
+            handle = candidate
+            break
+        try:
+            yield handle
+        finally:
+            if handle is not None:
+                with _ACTIVE_SQLITE_SEEDS_LOCK:
+                    if _ACTIVE_SQLITE_SEEDS.get(resolved_db) == tid:
+                        _ACTIVE_SQLITE_SEEDS.pop(resolved_db, None)
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    handle.close()
 
     def _seed_sqlite_from_journal(self) -> None:
         """First start in ``sqlite`` mode: an uninitialized empty database adopts the existing journal;
         once initialized (or already populated), SQLite is the record even when emptied by withdrawals."""
         with self._lock:
-            if self._sqlite_is_initialized():
-                return
-            if self._backend.stats()["record_count"] > 0:
-                self._mark_sqlite_initialized()
-                return
-            if not self.path.exists():
-                self._mark_sqlite_initialized()
-                return
-            snapshots = self._reload_journal()  # a corrupt journal fails closed before marking initialized
-            items = [(key, _snapshot_row(snap)) for key, snap in snapshots.items()]
-            with _sqlite_errors("write"):
-                if len(items) <= 500:
-                    with self._backend.transaction() as tx:
-                        already = tx._conn.execute(
-                            "SELECT v FROM snapshot_meta WHERE k=?",
-                            (_SQLITE_INITIALIZED_META_KEY,),
-                        ).fetchall()
-                        count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
-                        if not already and count == 0:
-                            for key, row in items:
-                                tx.put(key, row)
-                        tx._conn.execute(
-                            "INSERT OR IGNORE INTO snapshot_meta(k, v) VALUES (?, '1')",
-                            (_SQLITE_INITIALIZED_META_KEY,),
-                        )
-                    if items:
-                        self._backend.maintain()
-                else:
-                    if not self._sqlite_is_initialized() and self._backend.stats()["record_count"] == 0:
-                        self._push_snapshots(snapshots)
-                    self._mark_sqlite_initialized()
-            self._latest_by_symbol = {}
-            self._invalidate()
+            try:
+                if self._sqlite_is_initialized():
+                    return
+                for _attempt in range(3):
+                    if self._sqlite_is_initialized():
+                        return
+                    with self._seed_journal_lock() as handle:
+                        if self._sqlite_is_initialized():
+                            return
+                        if handle is None:
+                            retry_lock = False
+                            with _sqlite_errors("write"), self._backend.transaction() as tx:
+                                state = self._sqlite_init_state(tx._conn)
+                                if state == _SQLITE_INITIALIZED_DONE:
+                                    return
+                                if state == _SQLITE_INITIALIZED_SEEDING:
+                                    if self.path.exists():
+                                        retry_lock = True
+                                    else:
+                                        raise MarketSnapshotStateError(
+                                            f"market snapshot initial seed is incomplete and journal is missing: {self.path}"
+                                        )
+                                else:
+                                    count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
+                                    if count > 0 or not self.path.exists():
+                                        tx._conn.execute(
+                                            "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                                            (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
+                                        )
+                                        return
+                                    retry_lock = True
+                            if retry_lock:
+                                continue
+                        with _sqlite_errors("write"), self._backend.transaction() as tx:
+                            state = self._sqlite_init_state(tx._conn)
+                            if state == _SQLITE_INITIALIZED_DONE:
+                                return
+                            count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
+                            if state is None and count > 0:
+                                tx._conn.execute(
+                                    "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                                    (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
+                                )
+                                return
+                        try:
+                            snapshots = self._sync_locked(handle.fileno())
+                        except MarketSnapshotStateError:
+                            raise
+                        except (OSError, UnicodeError) as exc:
+                            raise MarketSnapshotStateError(
+                                f"market snapshot log is unreadable: {self.path}"
+                            ) from exc
+                        items = [(key, _snapshot_row(snap)) for key, snap in snapshots.items()]
+                        expected_digests = {key: row[0] for key, row in items}
+                        with _sqlite_errors("read"):
+                            stored_digests = self._backend.digests()
+                        changed_items = [(key, row) for key, row in items if stored_digests.get(key) != row[0]]
+                        extra_deletes = [key for key in stored_digests if key not in expected_digests]
+                        with _sqlite_errors("write"):
+                            if len(changed_items) + len(extra_deletes) <= 500:
+                                with self._backend.transaction() as tx:
+                                    state = self._sqlite_init_state(tx._conn)
+                                    if state == _SQLITE_INITIALIZED_DONE:
+                                        return
+                                    count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
+                                    if state is None and count > 0:
+                                        tx._conn.execute(
+                                            "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                                            (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
+                                        )
+                                        return
+                                    for key, row in changed_items:
+                                        tx.put(key, row)
+                                    for key in extra_deletes:
+                                        tx.delete(key)
+                                    actual_digests = {
+                                        (s, d): g
+                                        for s, d, g in tx._conn.execute(
+                                            "SELECT symbol, dataset, digest FROM snapshot_current"
+                                        )
+                                    }
+                                    if actual_digests != expected_digests:
+                                        raise MarketSnapshotStateError(
+                                            "market snapshot initial seed verification mismatch"
+                                        )
+                                    tx._conn.execute(
+                                        "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                                        (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
+                                    )
+                                if changed_items or extra_deletes:
+                                    self._backend.maintain()
+                            else:
+                                with self._backend.transaction() as tx:
+                                    state = self._sqlite_init_state(tx._conn)
+                                    if state == _SQLITE_INITIALIZED_DONE:
+                                        return
+                                    count = tx._conn.execute("SELECT COUNT(*) FROM snapshot_current").fetchone()[0]
+                                    if state is None and count > 0:
+                                        tx._conn.execute(
+                                            "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                                            (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
+                                        )
+                                        return
+                                    tx._conn.execute(
+                                        "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                                        (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_SEEDING),
+                                    )
+                                for start in range(0, len(changed_items), 500):
+                                    self._backend.apply(dict(changed_items[start : start + 500]))
+                                for start in range(0, len(extra_deletes), 500):
+                                    self._backend.apply({}, extra_deletes[start : start + 500])
+                                with self._backend.transaction() as tx:
+                                    state = self._sqlite_init_state(tx._conn)
+                                    if state == _SQLITE_INITIALIZED_DONE:
+                                        return
+                                    if state != _SQLITE_INITIALIZED_SEEDING:
+                                        raise MarketSnapshotStateError(
+                                            f"market snapshot initial seed state changed unexpectedly: {state!r}"
+                                        )
+                                    actual_digests = {
+                                        (s, d): g
+                                        for s, d, g in tx._conn.execute(
+                                            "SELECT symbol, dataset, digest FROM snapshot_current"
+                                        )
+                                    }
+                                    if actual_digests != expected_digests:
+                                        raise MarketSnapshotStateError(
+                                            "market snapshot initial seed verification mismatch"
+                                        )
+                                    tx._conn.execute(
+                                        "INSERT OR REPLACE INTO snapshot_meta(k, v) VALUES (?, ?)",
+                                        (_SQLITE_INITIALIZED_META_KEY, _SQLITE_INITIALIZED_DONE),
+                                    )
+                        return
+                if not self._sqlite_is_initialized():
+                    raise MarketSnapshotWriteBusy(
+                        "snapshot current store initial seed did not converge; retry"
+                    )
+            finally:
+                self._latest_by_symbol = {}
+                self._invalidate()
 
     def _dual_digests(self) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
         journal = {key: _window_digest(snap.to_compact_dict()) for key, snap in self._latest_by_symbol.items()}
