@@ -739,12 +739,6 @@ def _state_inputs(probe, env, identity, revision, *, prepare=False):
     if (revision != identity["backend_sha"] or probe["owner"] != owner
             or not Path(probe["path"]).match(f"{directory}/{name}")):
         return {}, "input_source_unverified"
-    if prepare:
-        # Bind only this workflow's fresh reads. Never rebind a supplied export or Persona list.
-        inputs.pop("RESEARCH_ALPHA_OWNER_EXPORT", None)
-        if "ACCEPTANCE_BACKEND_SHA" not in env and "ACCEPTANCE_FRONTEND_SHA" not in env:
-            env = dict(env, ACCEPTANCE_BACKEND_SHA=identity["backend_sha"],
-                       ACCEPTANCE_FRONTEND_SHA=identity["frontend_sha"])
     if not (env.get("ACCEPTANCE_BACKEND_SHA") and env.get("ACCEPTANCE_FRONTEND_SHA")):
         return {}, "input_pair_missing"
     if (env["ACCEPTANCE_BACKEND_SHA"] != revision or env["ACCEPTANCE_FRONTEND_SHA"] != identity["frontend_sha"]):
@@ -759,7 +753,7 @@ def _state_inputs(probe, env, identity, revision, *, prepare=False):
     return inputs, ""
 
 
-def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revision=None, owner_pair_check=None,
+def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revision=None, prepare_owner=None,
               runner=_run_probe, container_transport=_ssh_exec,
               identity_fn=identity_check, clock=time.monotonic) -> dict:
     """Returns the ``checks`` list. Never raises."""
@@ -802,24 +796,23 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
             continue
         started = clock()
         argv = [str(probe["path"])]
-        prepare = probe["id"] == OWNER_PROBE and owner_pair_check is not None
-        inputs, reason = _state_inputs(probe, base_env, identity, state_revision, prepare=prepare)
+        prepare = probe["id"] == OWNER_PROBE and prepare_owner is not None
+        if prepare:
+            inputs, export, reason = prepare_owner(probe, state_revision)
+        else:
+            inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
+            export = None
         if probe.get("isolated_python") or inputs or prepare:
             # These stdlib-only entry points insert their extracted root themselves. Ignore
             # PYTHONPATH and site (including editable installs of a different checkout).
             argv = [sys.executable, "-I", "-S", "-B", *argv]
         with ExitStack() as files:
-            if prepare and not reason:
-                if not owner_pair_check():
-                    inputs, reason = {}, "input_pair_mismatch"
-                else:
-                    export, reason = _research_export(base_env, identity, container_transport)
-                    if export:
-                        file = files.enter_context(tempfile.NamedTemporaryFile(
-                            mode="w", encoding="utf-8", prefix="owner-", suffix=".json"))
-                        file.write(export)
-                        file.flush()
-                        inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = file.name
+            if export:
+                file = files.enter_context(tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", prefix="owner-", suffix=".json", dir=base_env.get("RUNNER_TEMP")))
+                file.write(export)
+                file.flush()
+                inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = file.name
             code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
         codes = []
@@ -1299,7 +1292,7 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
         before = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
     except Exception as exc:
         before, detail = None, f"served identity read failed: {redact(str(exc), base_env)}"
-    if before is None or not (SHA_RE.match(before["backend_sha"]) and SHA_RE.match(before["frontend_sha"])):
+    if before is None or not (SHA_RE.fullmatch(before["backend_sha"]) and SHA_RE.fullmatch(before["frontend_sha"])):
         detail = detail or "served identity is not an exact backend/frontend pair"
         return {"status": "pending", "served": before, "reason": "identity_unreadable", "detail": detail, "results": []}
     if before.get("manifest_backend_sha") != before["backend_sha"]:
@@ -1308,6 +1301,15 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
                 "detail": "bff/version backend and deployment.json bffCommit differ", "results": []}
     identity = {"backend_sha": before["backend_sha"], "frontend_sha": before["frontend_sha"],
                 "fe_url": fe_url, "bff_url": bff_url}
+    if prepare_owner_inputs:
+        # Declare the pair before resolving any probes. Only new owner reads may
+        # use this binding. Do not rebind inherited exports or Persona lists.
+        owner_env = base_env.copy()
+        owner_env.pop("RESEARCH_ALPHA_OWNER_EXPORT", None)
+        if "ACCEPTANCE_BACKEND_SHA" not in owner_env and "ACCEPTANCE_FRONTEND_SHA" not in owner_env:
+            owner_env.update(ACCEPTANCE_BACKEND_SHA=before["backend_sha"],
+                             ACCEPTANCE_FRONTEND_SHA=before["frontend_sha"])
+
     pinned: dict = {}
     if resolve_probes is not None:
         try:
@@ -1317,14 +1319,23 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
             return {"status": "pending", "served": before, "reason": "probe_source_unavailable",
                     "detail": f"served revision probe source unavailable: {redact(str(exc), base_env)}",
                     "results": []}
-    def same_pair():
+
+    def prepare_owner(probe, revision):
+        inputs, reason = _state_inputs(probe, owner_env, identity, revision, prepare=True)
+        if reason:
+            return {}, None, reason
+        # Pinning and earlier probes can take minutes. Check again before any private read.
         try:
-            return read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch) == before
+            current = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
         except Exception:
-            return False
+            return {}, None, "input_pair_unreadable"
+        if current != before:
+            return {}, None, "input_pair_mismatch"
+        export, reason = _research_export(owner_env, identity, container_transport)
+        return inputs, export, reason
 
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
-                        owner_pair_check=same_pair if prepare_owner_inputs else None,
+                        prepare_owner=prepare_owner if prepare_owner_inputs else None,
                         state_revision=pinned.get("probeRevision"),
                         runner=runner, container_transport=container_transport,
                         identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},

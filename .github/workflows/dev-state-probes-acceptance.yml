@@ -70,12 +70,12 @@ jobs:
           ACCEPTANCE_VIEWER_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID || 'pantheon-dev-viewer-v1' }}
           ACCEPTANCE_VIEWER_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}
           # Approved DEV-5 capture on the pinned VM. Only the served builder reads raw rows.
-          RESEARCH_ALPHA_OWNER_CAPTURE: ${{ vars.RESEARCH_ALPHA_OWNER_CAPTURE }}
-          RESEARCH_ALPHA_OWNER_TENANT_ID: ${{ vars.RESEARCH_ALPHA_OWNER_TENANT_ID }}
-          EVOLUTION_RECOUNT_OWNER_URL: ${{ vars.EVOLUTION_RECOUNT_OWNER_URL }}
-          EVOLUTION_RECOUNT_OWNER_TOKEN: ${{ vars.EVOLUTION_RECOUNT_OWNER_URL && secrets.EVOLUTION_RECOUNT_OWNER_TOKEN || '' }}
-          EVOLUTION_RECOUNT_POSTMORTEMS_URL: ${{ vars.EVOLUTION_RECOUNT_POSTMORTEMS_URL }}
-          EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN: ${{ vars.EVOLUTION_RECOUNT_POSTMORTEMS_URL && secrets.EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN || '' }}
+          RESEARCH_ALPHA_OWNER_CAPTURE: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_ALPHA_OWNER_CAPTURE || '' }}
+          RESEARCH_ALPHA_OWNER_TENANT_ID: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_ALPHA_OWNER_TENANT_ID || '' }}
+          EVOLUTION_RECOUNT_OWNER_URL: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_OWNER_URL || '' }}
+          EVOLUTION_RECOUNT_OWNER_TOKEN: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_OWNER_URL && secrets.EVOLUTION_RECOUNT_OWNER_TOKEN || '' }}
+          EVOLUTION_RECOUNT_POSTMORTEMS_URL: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_POSTMORTEMS_URL || '' }}
+          EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_POSTMORTEMS_URL && secrets.EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN || '' }}
         shell: /bin/bash --noprofile --norc -uo pipefail {0}
         run: |
           credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

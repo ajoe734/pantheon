@@ -12686,11 +12686,12 @@ def test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step():
     job = yaml.safe_load(path.read_text())["jobs"]["state-probes"]
     step = next(s for s in job["steps"] if s.get("id") == "state")
     env = step["env"]
+    prefix = "${{ github.ref == 'refs/heads/dev' && vars."
     for key in (stage.OWNER_CAPTURE, stage.OWNER_TENANT, *stage.OWNER_INPUTS[1:]):
         if key.endswith("_TOKEN"):
-            assert env[key] == "${{ vars." + key[:-6] + "_URL && secrets." + key + " || '' }}"
+            assert env[key] == prefix + key[:-6] + "_URL && secrets." + key + " || '' }}"
         else:
-            assert env[key] == "${{ vars." + key + " }}"
+            assert env[key] == prefix + key + " || '' }}"
         assert key not in json.dumps(job["env"])
         assert all(key not in json.dumps(s) for s in job["steps"] if s != step)
     assert '--pin-served-source "${GITHUB_WORKSPACE}" --prepare-owner-inputs' in step["run"]
