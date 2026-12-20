@@ -18,9 +18,9 @@ the new composer exists.
 Existing read-only product reads only, GET apart from the viewer login exchange:
   * GET /bff/meetings (every page) then GET /bff/meetings/{id}: evidence_search (question, reason, items);
   * GET /bff/ooda/packets then GET /bff/ooda/packets/{id}: case_file_view.case_files[].groups.
-It never sends a Search query, never convenes a meeting and never starts a cycle. Output names each case file, its
-query terms and, for each counted excerpt, its item id and the matched term; it never prints excerpt text, tokens
-or environment values.
+It never sends a Search query, never convenes a meeting and never starts a cycle. CLI output contains bounded
+numeric examples and a full-population summary. Only aggregate fingerprints of the sample keys leave the probe.
+The question version identifies a format. Neither public projection attests a composer release.
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
 Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no case file from the new composer
 exists yet).
@@ -44,6 +44,9 @@ MIN_PAGES = 3
 MIN_TERM_MATCHES = 2
 TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
 MAX_PAGES = 50
+MAX_EXAMPLES = 40
+VERDICTS = ("relevant", "no_question", "not_relevant", "failed")
+SHORTFALLS = {"excerpts": MIN_EXCERPTS, "distinct_pages": MIN_PAGES, "term_matches": MIN_TERM_MATCHES}
 
 
 def _rows(body):
@@ -132,7 +135,9 @@ def _case_files(detail):
     search = data.get("evidence_search") if isinstance(data.get("evidence_search"), dict) else None
     if search and isinstance(search.get("question"), dict):  # /bff/meetings/{id} shape: the evidence group only
         found.append({"case_file_id": str(data.get("meeting_id") or "meeting"), "groups": {"evidence": {
-            "status": search.get("status"), "reason": search.get("reason"), "items": search.get("items") or [],
+            "status": search.get("status"), "reason": search.get("reason"), "items": search.get("items"),
+            "result_count": search.get("result_count"), "truncated": search.get("truncated"),
+            "search_query": search.get("query"),
             "unavailable": search.get("unavailable") or [], "question": search["question"]}}})
     return found
 
@@ -191,32 +196,96 @@ def _judge(case_file):
             "distinct_pages": len(counted), "term_matches": matches, "counted": counted[:8]}
 
 
+def _failure_reason(evidence, row):
+    """One reason per rejection. Keep overlapping threshold misses separately."""
+    if row["verdict"] == "failed":
+        return row["why"]
+    if row["verdict"] != "not_relevant":
+        return None
+    items = evidence.get("items")
+    if not isinstance(items, list):
+        return "missing_evidence"
+    if not items:
+        # Empty readback does not prove the upstream index had no matches.
+        if (evidence.get("status") == "empty" and not evidence.get("unavailable")
+                and not evidence.get("truncated") and evidence.get("result_count") in (None, 0)
+                and (evidence.get("search_query") or evidence["question"].get("search_query"))):
+            return "empty_search_readback"
+        if evidence.get("status") in ("unavailable", "partial") or evidence.get("truncated"):
+            return "unknown"
+        return "missing_evidence"
+    if not any(isinstance(i, dict) and i.get("kind") == "search_excerpt" for i in items):
+        return "missing_evidence"
+    return next(("insufficient_" + field for field, minimum in SHORTFALLS.items()
+                 if row[field] < minimum), "unknown")
+
+
+def _fingerprint(rows):
+    # Hash the whole sorted membership, independent of pagination and scoring.
+    keys = sorted((r["kind"], r["ref"], r["case_file_id"]) for r in rows)
+    return hashlib.sha256(json.dumps(keys, separators=(",", ":")).encode()).hexdigest() if keys else None
+
+
 def run(fetch):
     judged, seen = [], set()
     sources = (("meeting", "/bff/meetings?page_size=50", "/bff/meetings/", "page_token"),
                ("daily_cycle", "/bff/ooda/packets?page_size=100", "/bff/ooda/packets/", "page_token"))
+    by_source = {kind: dict.fromkeys(VERDICTS, 0) for kind, *_ in sources}
+    reasons = dict.fromkeys(("missing_evidence", "empty_search_readback", "search_timeout",
+                             "internal_id_in_query", "unknown", *("insufficient_" + k for k in SHORTFALLS)), 0)
+    misses = dict.fromkeys(SHORTFALLS, 0)
+    truncation = {"yes": 0, "no": 0, "unknown": 0}
+    excluded = set()
     for kind, listing, detail_path, token_param in sources:
         for row in _pages(fetch, listing, token_param):
             row_id = str(row.get("meeting_id") or row.get("packet_id") or row.get("id") or "").strip()
             if not row_id:
                 continue
             for case_file in _case_files(fetch(detail_path + urllib.parse.quote(row_id, safe=""))):
-                if _question(case_file)[0] is None:
-                    continue
                 key = (kind, row_id, case_file.get("case_file_id"))
+                evidence, _ = _question(case_file)
+                if evidence is None:
+                    excluded.add(key)
+                    continue
                 if key in seen:
                     continue
                 seen.add(key)
-                judged.append({"kind": kind, "ref": row_id, **_judge(case_file)})
-    counts = {v: sum(1 for j in judged if j["verdict"] == v)
-              for v in ("relevant", "no_question", "not_relevant", "failed")}
+                result = {"kind": kind, "ref": row_id, **_judge(case_file)}
+                judged.append(result)
+                by_source[kind][result["verdict"]] += 1
+                flag = evidence.get("truncated")
+                truncation["yes" if flag is True else "no" if flag is False else "unknown"] += 1
+                reason = _failure_reason(evidence, result)
+                if reason:
+                    result["why"] = reason
+                    reasons[reason] += 1
+                if result["verdict"] == "not_relevant":
+                    for field, minimum in SHORTFALLS.items():
+                        misses[field] += result[field] < minimum
+    counts = {v: sum(1 for j in judged if j["verdict"] == v) for v in VERDICTS}
+    diagnostics = {
+        "by_source": by_source, "composer_release": {"unknown": len(judged)},
+        "excluded_missing_or_other_question_version": len(excluded - seen),
+        "primary_reasons": reasons, "not_relevant_shortfalls": misses,
+        "evidence_truncated": truncation, "examples_omitted": max(0, len(judged) - MAX_EXAMPLES),
+        "sample_sha256": _fingerprint(judged),
+        "rejected_sample_sha256": _fingerprint(j for j in judged if j["verdict"] in ("not_relevant", "failed")),
+    }
     report = {"question_version": QUESTION_VERSION, "case_files_from_new_composer": len(judged), **counts,
-              "case_files": judged[:40]}
+              "case_files": judged[:MAX_EXAMPLES], "diagnostics": diagnostics}
     report["skipped"] = not judged
     if report["skipped"]:
         report["reason"] = NO_CASE_FILE
     report["passed"] = bool(judged) and counts["relevant"] >= 1 and counts["not_relevant"] == 0 and counts["failed"] == 0
     return report
+
+
+def _output(report):
+    # Keep run()'s detailed judgments for offline callers. Never serialize arbitrary BFF fields.
+    fields = ("kind", "verdict", "why", *SHORTFALLS)
+    examples = [{k: row[k] for k in fields if k in row} for row in report["case_files"]]
+    # Sorted keys place every aggregate after the examples in the stage's 2,000-character tail.
+    return json.dumps({**report, "case_files": examples}, sort_keys=True, separators=(",", ":"))
 
 
 def _request(request):
@@ -249,7 +318,7 @@ def main() -> int:
     except RuntimeError as exc:
         print(f"failed: {exc}")
         return 1
-    print(json.dumps(report, sort_keys=True))
+    print(_output(report))
     if report["passed"]:
         return 0
     return 77 if report["skipped"] else 1
