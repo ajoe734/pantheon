@@ -45,6 +45,7 @@ MIN_TERM_MATCHES = 2
 TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
 MAX_PAGES = 50
 MAX_EXAMPLES = 40
+DETAIL_LIMIT = 2000  # scripts/dev_acceptance_stage.py
 VERDICTS = ("relevant", "no_question", "not_relevant", "failed")
 SHORTFALLS = {"excerpts": MIN_EXCERPTS, "distinct_pages": MIN_PAGES, "term_matches": MIN_TERM_MATCHES}
 
@@ -133,12 +134,12 @@ def _case_files(detail):
         found.append(view["case_file"])
     found.extend(c for c in view.get("case_files") or [] if isinstance(c, dict))
     search = data.get("evidence_search") if isinstance(data.get("evidence_search"), dict) else None
-    if search and isinstance(search.get("question"), dict):  # /bff/meetings/{id} shape: the evidence group only
+    if search:  # /bff/meetings/{id} shape: the evidence group only
         found.append({"case_file_id": str(data.get("meeting_id") or "meeting"), "groups": {"evidence": {
             "status": search.get("status"), "reason": search.get("reason"), "items": search.get("items"),
             "result_count": search.get("result_count"), "truncated": search.get("truncated"),
             "search_query": search.get("query"),
-            "unavailable": search.get("unavailable") or [], "question": search["question"]}}})
+            "unavailable": search.get("unavailable") or [], "question": search.get("question")}}})
     return found
 
 
@@ -211,7 +212,8 @@ def _failure_reason(evidence, row):
                 and not evidence.get("truncated") and evidence.get("result_count") in (None, 0)
                 and (evidence.get("search_query") or evidence["question"].get("search_query"))):
             return "empty_search_readback"
-        if evidence.get("status") in ("unavailable", "partial") or evidence.get("truncated"):
+        if (evidence.get("status") in ("unavailable", "partial", "empty")
+                or evidence.get("truncated") or evidence.get("unavailable")):
             return "unknown"
         return "missing_evidence"
     if not any(isinstance(i, dict) and i.get("kind") == "search_excerpt" for i in items):
@@ -285,7 +287,12 @@ def _output(report):
     fields = ("kind", "verdict", "why", *SHORTFALLS)
     examples = [{k: row[k] for k in fields if k in row} for row in report["case_files"]]
     # Sorted keys place every aggregate after the examples in the stage's 2,000-character tail.
-    return json.dumps({**report, "case_files": examples}, sort_keys=True, separators=(",", ":"))
+    public = {**report, "case_files": examples, "detail_truncated": "no"}
+    output = json.dumps(public, sort_keys=True, separators=(",", ":"))
+    if len(output) > DETAIL_LIMIT:
+        public["detail_truncated"] = "yes"
+        output = json.dumps(public, sort_keys=True, separators=(",", ":"))
+    return output
 
 
 def _request(request):
