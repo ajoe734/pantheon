@@ -11640,6 +11640,14 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
                 replay.performance_ledger()["applied_corporate_action_ids"],
                 live["applied_corporate_action_ids"],
             )
+            # Positions, cost and cash come only from the book the runtime publishes (account_facts).
+            projection_store.project_event({
+                **{k: buy_fill_payload[k] for k in ("tenant_id", "runtime_id", "binding_id", "deployment_stage",
+                                                    "environment") if k in buy_fill_payload},
+                "event_id": "evt-state-after-ca", "event_type": "runtime_state_snapshot",
+                "created_at": "2025-06-18T02:00:00Z", "metrics": {"state_snapshot": 1},
+                "metadata": {"account_facts": restarted._account_facts()},
+            })
             summary = projection_store.get(binding["runtime_id"], tenant_id="default")
             self.assertIsNotNone(summary)
             self.assertEqual(len(summary["positions"]), 1)
@@ -11893,6 +11901,14 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
             )
             self.assertEqual(replay.Portfolio["0050.TW"].Quantity, 4000.0)
             self.assertAlmostEqual(replay._cash, live["cash"], places=6)
+            # Positions, cost and cash come only from the book the runtime publishes (account_facts).
+            projection_store.project_event({
+                **{k: buy_fill_payload[k] for k in ("tenant_id", "runtime_id", "binding_id", "deployment_stage",
+                                                    "environment") if k in buy_fill_payload},
+                "event_id": "evt-state-after-ca", "event_type": "runtime_state_snapshot",
+                "created_at": "2025-06-18T02:00:00Z", "metrics": {"state_snapshot": 1},
+                "metadata": {"account_facts": svc_recovered._account_facts()},
+            })
             summary = projection_store.get(binding["runtime_id"], tenant_id="default")
             self.assertIsNotNone(summary)
             self.assertEqual(len(summary["positions"]), 1)

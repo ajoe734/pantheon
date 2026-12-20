@@ -1382,7 +1382,7 @@
       "contains": "SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION = \"daily_bars_survivorship_evidence.v1\""
      },
      "kind": "json",
-     "growth_driver": "One replaced per-day survivorship_evidence object inside existing daily_bars/_manifest/date=YYYY-MM-DD.json written inline by DailyBarsStore (existing file layout preserved; unkeyed auxiliary normalized datasets remain run-files-only per AC2/AC7 limitation)."
+     "growth_driver": "RESEARCH-STORE-CONTENT-DIGESTS-20261217 adds 76 B per current Parquet file entry (79,800 B at 1,050 files) and 102 B plus the decimal size length per legacy lineage signature at summarization. One replaced per-day survivorship_evidence object inside existing daily_bars/_manifest/date=YYYY-MM-DD.json written inline by DailyBarsStore (existing file layout preserved; unkeyed auxiliary normalized datasets remain run-files-only per AC2/AC7 limitation)."
     },
     {
      "name": "Legacy run-file writes stopped for survivorship auxiliary datasets (tw_trading_suspension, tw_trading_holidays, tw_market_status_capture -> keyed-only)",
@@ -6414,7 +6414,7 @@
    "bound_status": "bounded",
    "cap": "per-day partition bytes = section 6A budget of each dataset (declared in KEYED_DATASETS.day_budget_bytes; write refused above it); total = budget x retention_days (tw_broker_top: 6 MB x about 500 sessions in 750 calendar days <= 3.0 GB; tw_trading_suspension: 500 KB x 2555 d; tw_trading_holidays: 50 KB x 2555 d; tw_market_status_capture: 512 KB x 2555 d), plus evidence-pinned exceptions",
    "cleanup": "retention_days declared per dataset (2555/750/250/180/365 d, macro none; tw_broker_top retention_days=750 calendar days; survivorship auxiliary datasets retention_days=2555 calendar days matching daily_bars); read by SOURCE-RETENTION-SWEEPER-20261118-R2 with existing pin protection; superseded generation file deleted after each manifest swap; inline survivorship_summary replaced atomically inside keyed/<dataset>/_manifest/date=YYYY-MM-DD.json and removed with the partition",
-   "growth_driver": "keyed partition writer (one record per key per date partition, replaced in place; unchanged re-run writes nothing; identical re-delivered survivorship aux collector bundles write 0 files/0 bytes)",
+   "growth_driver": "RESEARCH-STORE-CONTENT-DIGESTS-20261217 adds 76 B per current file entry (235,600 B at 3,100 files) at generation publication or authenticated v1 summary migration under the writer lock. One digest per retained part. The keyed writer replaces one record per key per date partition. Unchanged v2 replays write zero bytes.",
    "growth_per_day": "measured on hosted-shaped rows (SOURCE-DATASETS-KEYED-WRITE-20261119, SOURCE-BROKER-TOP-KEYED-SIDE-20261127, SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 evidence): institutional 0.114 MB, margin 0.038 MB, broker_top whole market (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127): compact rows, 2.15 MB gzip at 2,000 symbols x 20 buy + 20 sell (80,000 rows, 51 MB uncompressed) and 2.62 MB at 2,600 symbols, <= 6 MB/day section 6A budget, key (symbol, trade_date, side, rank), broker_branch 0.175 MB, community 0.075 MB, ssf 0.012 MB, index 0.001 MB each; survivorship aux keyed datasets (official 2024-2026 fixtures + 502-session status captures): tw_trading_suspension ~0-2 KB/day steady-state (~0.58 MiB / 115 dates total; 305 B-82.2 KB gzip part, 833 B-33.7 KB manifest+summary), tw_trading_holidays ~0.17 KB/day amortized (~0.17 MiB / 74 dates total; 1.3-1.7 KB gzip part, 672-936 B manifest+summary), tw_market_status_capture ~1.3-19.9 KB/trading day (~0.61 MiB at 30 non_traded/day up to ~9.5 MiB / 502 days at 2,000 non_traded/day; 0.6-4.6 KB gzip part, 0.7-15.3 KB manifest+summary)",
    "kind": "jsonl",
    "name": "part-g{generation}.jsonl",
@@ -6452,7 +6452,7 @@
      ],
      "bound_proof": {
       "file": "services/source_ingestion/daily_bars_store.py",
-      "contains": "KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION = \"keyed_survivorship_summary.v1\""
+      "contains": "KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION = \"keyed_survivorship_summary.v2\""
      },
      "kind": "jsonl",
      "growth_driver": "One record per (venue, trade_date, symbol, suspended_date, coverage_endpoint) key; event content_hash excludes advancing api_endpoint and serial_no while fetch_coverage records preserve official fetched range per venue."
@@ -7487,8 +7487,8 @@
    "register_class": "RC2",
    "task": "SOURCE-INGEST-COLD-START-BOUNDED-20261130",
    "cadence": "rewritten atomically (temp file in the same directory + os.replace) at the end of a run-file authority computation that read at least one date directory or saw one disappear: the cold-start warm-up and social pulls that need authority; an unchanged store writes nothing",
-   "cap": "one entry per normalized/tw_price_daily/date=* directory the scan reads (directories covered by daily_bars manifests are not kept): its run-file signatures (name, inode, mtime_ns, size; about 60 B per file) and its canonical symbols as indices into one shared symbol table (about 5 B per symbol and date); measured 1,177,563 B for 100 dates x 9 run files x 2,400 symbols and 2,325,168 B for 200 dates; at the hosted 8,881 run files this is about 0.5 MB of signatures plus about 12 KB per stored date",
-   "size_per_day": "about 12 KB per new trading date (2,400 symbols) plus about 60 B per new run file",
+   "cap": "One entry per normalized/tw_price_daily/date=* in run-file mode. Each run contributes its relative name, size and SHA-256. Estimate 100 B per file or 888,100 B for 8,881 files plus about 5 B per symbol per date in the shared symbol table index.",
+   "size_per_day": "About 12 KB per new trading date (2,400 symbols) plus about 100 B per new run file. RESEARCH-STORE-CONTENT-DIGESTS-20261217 replaces inode and mtime with SHA-256.",
    "growth": "with the stored run-file dates, never with the number of restarts",
    "cleanup": "date directories no longer present are dropped on the next write (retain); a temp file is removed when its write fails; deleting the file is safe (the next start does one full read and rewrites it)",
    "validity": "reused for a date directory only when its run files are exactly the recorded signatures; a missing, unreadable, corrupt (schema, root, index) or foreign summary falls back to the full read and logs source_ingest_summary_fallback with the reason",
@@ -7792,13 +7792,13 @@
    "task": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
    "register_class": "RC2 / RC3",
    "owner": "telemetry (services/telemetry/ingest_svc.py, services/telemetry/runtime_summary.py)",
-   "writer": "CanonicalFillHistoryReader._log_durable_history_read_failure (log.warning to existing telemetry container stdout/stderr), in-process CanonicalFillHistoryReader._read_failure_log_last_at rate-limit dict, and in-place _paper_account_recovery_error_class / positions_unavailable_error_class fields in existing runtime_summaries.json; no new file, table, queue, or disk cache",
-   "cadence": "Event-driven only on the final except Exception branch of CanonicalFillHistoryReader.complete_paper_account_history (0 WARNING lines while durable reads succeed). Rate-limited per (current binding_id, error_class) via time.monotonic() to at most 1 WARNING line per 300 s (_READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0; <= 12 lines/hour, <= 288 lines/day per key). Runtime summary diagnostic field updates only when RuntimeSummaryProjectionStore records an incomplete recovery with error_class (existing per-binding recovery cadence unchanged).",
-   "count_at_hosted_scale": "At 4 hosted paper bindings (3 named trading accounts rt-ad81501b, rt-3252fa75, rt-3b65a843 plus 1 additional paper binding): 0 WARNING lines/hour under healthy reads; at most 48 WARNING lines/hour (<= 1,152 lines/day) across 4 bindings for a single persistent error class. In-memory _read_failure_log_last_at holds <= 256 active (binding_id, error_class) keys (_READ_FAILURE_LOG_MAX_KEYS = 256; 0 while healthy, 4 under a single-error outage across 4 bindings). At most 1 in-place error_class pair per affected paper runtime in existing runtime_summaries.json.",
-   "size": "Offline measurements (not hosted): WARNING payload is 217 B plain (RuntimeError), 237 B OSError (errno=111(ECONNREFUSED)), 253 B typical OperationalError (sqlstate=08006; severity=FATAL; ~353 B including Python logger prefix and Docker json-file wrapper framing), 369 B with all 5 allowlisted attributes + 64-char cause_class (~469 B framed); hard payload bound ~780 B at max 128-char tokens + 300-char diagnostic message (_READ_FAILURE_MESSAGE_MAX_CHARS = 300). In-memory _read_failure_log_last_at dict is ~64,088 B (~62.6 KiB) RAM at 256 typical 36-char binding_id + 16-char error_class keys and <= 116,312 B (~113.6 KiB) RAM hard ceiling at 256 max-length 128-char sanitized key pairs (0 disk bytes). Existing runtime_summaries.json adds +116 B per affected runtime for OperationalError (0 B when healthy/recovered).",
-   "growth_per_day": "0 bytes/day and 0 WARNING lines/day while reads succeed. During a continuous 24h persistent single-error outage across 4 hosted paper bindings (<= 1,152 lines/day): ~291 KB/day raw payload (~407 KB/day framed) for typical OperationalError (253 B), or ~425 KB/day raw payload (~540 KB/day framed) with all allowlisted attributes (369 B). In-memory rate-limit dict: 0 net growth above 256 keys (<= 113.6 KiB RAM hard ceiling). runtime_summaries.json: 0 unbounded growth/day (in-place field replacement, popped on recovery or binding rollover).",
+   "writer": "CanonicalFillHistoryReader._log_durable_history_read_failure (log.warning to existing telemetry container stdout/stderr), in-process CanonicalFillHistoryReader._read_failure_log_last_at rate-limit dict, and no runtime_summaries.json field is written for this diagnostic any more (the in-place _paper_account_recovery_error_class / positions_unavailable_error_class writes were retired by TELEMETRY-DELETE-LEDGER-RECOMPUTE-20261215); no new file, table, queue, or disk cache",
+   "cadence": "Event-driven only on the final except Exception branch of CanonicalFillHistoryReader.complete_paper_account_history (0 WARNING lines while durable reads succeed). Rate-limited per (current binding_id, error_class) via time.monotonic() to at most 1 WARNING line per 300 s (_READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0; <= 12 lines/hour, <= 288 lines/day per key). No runtime summary field is updated (the store no longer records recovery error classes).",
+   "count_at_hosted_scale": "At 4 hosted paper bindings (3 named trading accounts rt-ad81501b, rt-3252fa75, rt-3b65a843 plus 1 additional paper binding): 0 WARNING lines/hour under healthy reads; at most 48 WARNING lines/hour (<= 1,152 lines/day) across 4 bindings for a single persistent error class. In-memory _read_failure_log_last_at holds <= 256 active (binding_id, error_class) keys (_READ_FAILURE_LOG_MAX_KEYS = 256; 0 while healthy, 4 under a single-error outage across 4 bindings). 0 diagnostic fields in runtime_summaries.json.",
+   "size": "Offline measurements (not hosted): WARNING payload is 217 B plain (RuntimeError), 237 B OSError (errno=111(ECONNREFUSED)), 253 B typical OperationalError (sqlstate=08006; severity=FATAL; ~353 B including Python logger prefix and Docker json-file wrapper framing), 369 B with all 5 allowlisted attributes + 64-char cause_class (~469 B framed); hard payload bound ~780 B at max 128-char tokens + 300-char diagnostic message (_READ_FAILURE_MESSAGE_MAX_CHARS = 300). In-memory _read_failure_log_last_at dict is ~64,088 B (~62.6 KiB) RAM at 256 typical 36-char binding_id + 16-char error_class keys and <= 116,312 B (~113.6 KiB) RAM hard ceiling at 256 max-length 128-char sanitized key pairs (0 disk bytes). runtime_summaries.json adds 0 B (the diagnostic field was retired).",
+   "growth_per_day": "0 bytes/day and 0 WARNING lines/day while reads succeed. During a continuous 24h persistent single-error outage across 4 hosted paper bindings (<= 1,152 lines/day): ~291 KB/day raw payload (~407 KB/day framed) for typical OperationalError (253 B), or ~425 KB/day raw payload (~540 KB/day framed) with all allowlisted attributes (369 B). In-memory rate-limit dict: 0 net growth above 256 keys (<= 113.6 KiB RAM hard ceiling). runtime_summaries.json: 0 B/day (no diagnostic field is written).",
    "cap": "In-process emission and RAM state are bounded in code (_READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0, _READ_FAILURE_MESSAGE_MAX_CHARS = 300, _sanitize_log_token max_len = 128, _READ_FAILURE_LOG_MAX_KEYS = 256 / <= 113.6 KiB RAM hard ceiling). Existing telemetry container stdout/stderr sink has NO repository-declared Docker logging max-size/max-file cap in docker-compose.yml (services.telemetry lines 1464-1505) and no verified hosted /etc/docker/daemon.json numeric retained-byte/file cap in repo evidence (prior hosted observation in docs/deployment/evidence/COMPAT-RESIDUAL-HOSTED-ACCEPT-20261111/evidence.json recorded driver=json-file only, without max-size/max-file options); container log rotation cap is NOT claimed bounded here and remains an existing RC3 container-runtime hygiene residual outside this task.",
-   "cleanup": "In-memory _read_failure_log_last_at prunes expired entries ((now - ts) >= 300.0) on every candidate emission and fails closed on saturation (when len >= 256 after pruning, untracked keys are suppressed without evicting unexpired active suppression entries until slots expire); process exit/restart releases all RAM. runtime_summaries.json pops _paper_account_recovery_error_class and positions_unavailable_error_class on binding rollover, complete recovery, or non-error_class unavailability. Existing telemetry container stdout/stderr logs are discarded when a release recreates the telemetry container (recorded in the RC2/RC3 problem register, PR #8403); no new log file, cleanup daemon, or deployment gate is added.",
+   "cleanup": "In-memory _read_failure_log_last_at prunes expired entries ((now - ts) >= 300.0) on every candidate emission and fails closed on saturation (when len >= 256 after pruning, untracked keys are suppressed without evicting unexpired active suppression entries until slots expire); process exit/restart releases all RAM. runtime_summaries.json never receives these fields; a stored positions_unavailable_error_class or _paper_account_recovery_error_class from the previous release is dropped when the summary is loaded. Existing telemetry container stdout/stderr logs are discarded when a release recreates the telemetry container (recorded in the RC2/RC3 problem register, PR #8403); no new log file, cleanup daemon, or deployment gate is added.",
    "readers": [
     "services/telemetry/ingest_svc.py",
     "services/telemetry/runtime_summary.py"
@@ -7878,28 +7878,6 @@
     "file": "services/capital/risk_policy.py",
     "contains": "def drawdown_ladder_step("
    }
-  },
-  {
-   "bound_proof": {
-    "contains": "paper_order_history_page_limit",
-    "file": "services/telemetry/ingest_svc.py"
-   },
-   "cadence": "Once per binding per telemetry process start or verified rebind (the existing _paper_account_attempts guard); no polling",
-   "cap": "Existing _bound_account_series bound (current and previous calendar quarter by as_of), about 260 facts or about 72 KB per runtime; an order read at or above 1000 rows is treated as incomplete and merges nothing",
-   "cleanup": "Existing _bound_account_series trim on every event; the diagnostic field _paper_order_history_error(_class) is replaced on each recovery and removed on success",
-   "count_at_hosted_scale": "3 trading runtimes x 1 order read per process start; 16 to 23 order/fill rows per runtime at 2026-12-05 (fills come from the existing book read)",
-   "growth_per_day": "At most 2 facts per trading runtime per trading day, about 560 bytes/day per runtime; recovery itself adds a one-time ~26 orders (about 7 KB) across the three runtimes",
-   "kind": "bounded_read_and_in_place_summary_series",
-   "name": "Telemetry order-fact recovery read and order_execution_observations growth (inside runtime_summaries.json)",
-   "owner": "telemetry (services/telemetry/ingest_svc.py, services/telemetry/runtime_summary.py)",
-   "readers": [
-    "services/telemetry/runtime_summary.py",
-    "services/telemetry/ingest_svc.py"
-   ],
-   "register_class": "RC2 binding replacement / persona-loop owner 77b586b6",
-   "size": "Read cap 1000 rows, 4 MiB bytes, 10 s deadline (5 s per page), separate from the book read (5000 rows, 32 MiB, 30 s); about 10 KB per row per runtime at hosted scale. Summary growth about 280 bytes per fact.",
-   "task": "TELEMETRY-ORDER-FACTS-RECOVER-ACROSS-LINEAGE-20261205",
-   "writer": "RuntimeSummaryProjectionStore._recover_order_facts / _merge_order_facts inside the existing _recover_paper_account_book; reads order_submitted and order_rejection via CanonicalFillHistoryReader.paper_order_history (read-only, repeatable_read); no new job, emitter, file, table or queue; facts merge in place into order_execution_observations of the existing runtime_summaries.json record"
   },
   {
    "bound_proof": {

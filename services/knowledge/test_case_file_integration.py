@@ -255,6 +255,150 @@ class CaseFileIntegration(unittest.TestCase):
         self.assertIn("owner_unconfigured", out["groups"]["evidence"]["reason"])
         self.assertIn("registry:reg-m1", [u["owner"] for u in out["groups"]["facts"]["unavailable"]])
 
+    def test_evidence_dedupe_and_probe_relevance_end_to_end(self):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+
+        probe_path = Path(__file__).resolve().parents[2] / "acceptance" / "probes" / "case-file-research-evidence"
+        loader = SourceFileLoader("case_file_research_evidence_probe_it", str(probe_path))
+        probe = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(probe)
+
+        op = cf.Caller("op-1", ("operator",), "sess-rel")
+        owners = self.owners(["reg-m1"])
+        # Replace Search fixture payload with duplicate-heavy leading rows followed by distinct relevant pages.
+        owners_search = self.fixtures["search"]
+        owners_search.routes["/api/search/v2/query"] = {
+            "retrieval_mode": "hybrid",
+            "results": [
+                *[
+                    {
+                        "result_id": f"dup-{i}",
+                        "evidence_bundle_id": "eb-dup",
+                        "relevance_score": 0.99 - i * 0.01,
+                        "citations": ["doc:dup"],
+                        "matched_items": [
+                            {
+                                "knowledge_object_id": f"dup-{i}",
+                                "source_dedupe_key": f"https://news.example/dup?utm_source=s{i}",
+                                "excerpt": "台積電 2330 duplicate snapshot",
+                            }
+                        ],
+                    }
+                    for i in range(6)
+                ],
+                {
+                    "result_id": "ko-2330-a",
+                    "evidence_bundle_id": "eb-a",
+                    "relevance_score": 0.50,
+                    "citations": ["doc:a"],
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "ko-2330-a",
+                            "source_dedupe_key": "https://news.example/tsmc-earnings",
+                            "excerpt": "台積電營收與毛利率法說重點",
+                        }
+                    ],
+                },
+                {
+                    "result_id": "ko-2330-b",
+                    "evidence_bundle_id": "eb-b",
+                    "relevance_score": 0.45,
+                    "citations": ["doc:b"],
+                    "matched_items": [
+                        {
+                            "knowledge_object_id": "ko-2330-b",
+                            "source_dedupe_key": "https://news.example/2330-cowos",
+                            "excerpt": "2330 先進封裝擴產進度",
+                        }
+                    ],
+                },
+            ],
+        }
+        sub = cf.Subject(
+            decision_type="consult",
+            persona_id="persona-a",
+            tenant_id=TENANT,
+            strategy_family="momentum",
+            underlyings=(),
+            member_artifact_refs=("reg-m1",),
+            question="台積電資本支出觀察",
+        )
+        out = cf.compose_case_file(sub, op, owners)
+        jsonschema.validate(out, SCHEMA)
+        search_calls = [c for c in owners_search.calls if c[1].startswith("/api/search/v2/query")]
+        self.assertEqual(len(search_calls), 1)
+        self.assertEqual(search_calls[0][3]["top_k"], cf.Budgets().max_items_per_group)
+        self.assertEqual(search_calls[0][3]["keyword_terms"], ["台積電", "2330"])
+        self.assertEqual(len(out["groups"]["evidence"]["items"]), 3)
+        verdict = probe._judge(out)
+        self.assertEqual(verdict["verdict"], "relevant")
+
+        # Negative integration check: unrelated results stay not_relevant
+        owners_search.routes["/api/search/v2/query"] = {
+            "retrieval_mode": "hybrid",
+            "results": [
+                {
+                    "result_id": f"irrel-{i}",
+                    "evidence_bundle_id": f"eb-irrel-{i}",
+                    "relevance_score": 0.5,
+                    "citations": [f"doc:irrel-{i}"],
+                    "matched_items": [
+                        {
+                            "object_id": f"irrel-{i}",
+                            "source_dedupe_key": f"https://paper.example/irrel-{i}",
+                            "excerpt": f"Unrelated climate model {i}",
+                        }
+                    ],
+                }
+                for i in range(4)
+            ],
+        }
+        out_irrel = cf.compose_case_file(sub, op, owners)
+        jsonschema.validate(out_irrel, SCHEMA)
+        self.assertEqual(probe._judge(out_irrel)["verdict"], "not_relevant")
+
+        # Negative integration check: slow Search times out and probe fails with search_timeout
+        class _SlowHandler(BaseHTTPRequestHandler):
+            def do_POST(h):
+                n = int(h.headers.get("Content-Length") or 0)
+                h.rfile.read(n)
+                time.sleep(1.3)
+                try:
+                    h.send_response(200)
+                    h.end_headers()
+                except OSError:
+                    pass
+
+            def log_message(h, *a):
+                pass
+
+        slow_server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+        slow_server.daemon_threads = True
+        threading.Thread(target=slow_server.serve_forever, daemon=True).start()
+        self.addCleanup(slow_server.server_close)
+        self.addCleanup(slow_server.shutdown)
+        slow_owners = cf.Owners(
+            registry=owners.registry,
+            research=owners.research,
+            pool=owners.pool,
+            telemetry=owners.telemetry,
+            memory=owners.memory,
+            search=cf.OwnerEndpoint(f"http://127.0.0.1:{slow_server.server_address[1]}"),
+        )
+        old_to = os.environ.get(cf.SEARCH_TIMEOUT_ENV)
+        os.environ[cf.SEARCH_TIMEOUT_ENV] = "1"
+        try:
+            out_to = cf.compose_case_file(sub, op, slow_owners)
+        finally:
+            os.environ.pop(cf.SEARCH_TIMEOUT_ENV, None) if old_to is None else os.environ.__setitem__(
+                cf.SEARCH_TIMEOUT_ENV, old_to
+            )
+        jsonschema.validate(out_to, SCHEMA)
+        self.assertEqual(out_to["groups"]["evidence"]["status"], "unavailable")
+        self.assertEqual(probe._judge(out_to)["verdict"], "failed")
+        self.assertEqual(probe._judge(out_to)["why"], "search_timeout")
+
 
 HS_URL = os.getenv("PANTHEON_HINDSIGHT_IT_URL", "")
 HS_KEY = os.getenv("PANTHEON_HINDSIGHT_IT_KEY", "")

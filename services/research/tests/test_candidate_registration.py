@@ -448,6 +448,27 @@ def test_passing_template_attempt_registers_bundle_approves_baseline_and_records
     assert rows[0]["persona_id"] == "persona-alpha"
     assert rows[0]["demand_ref"] == demand["demand_id"]
 
+    # Follow the same receipt through the cycle's candidate and baseline reads.
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts, _registration_trace
+
+    def read(method, service, path, tenant, body=None):
+        assert method == "GET" and tenant == TENANT
+        if service == "research" and path.endswith("/alpha-replication/entries"):
+            return rows
+        assert service == "registry" and path.endswith("/entries")
+        return [{"entry": entry}]
+
+    persona = {"persona_id": "persona-alpha", "tenant_id": TENANT}
+    candidates = HttpPoolCyclePorts(read).candidates(persona, {"members": []})
+    trace = _registration_trace(persona, [updated_demand], candidates)
+    aid = artifact["artifact_id"]
+    assert trace["demands"][demand["demand_id"]] == [
+        {"status": "approved", "attempt_id": aid, "registry_id": aid, "candidate_ref": aid,
+         "approval_decision_id": entry["approval_decision_id"], "baseline_ref": reg["baseline_ref"]}]
+    rows[0]["approval_decision_id"] = "different-approval"
+    mismatched = HttpPoolCyclePorts(read).candidates(persona, {"members": []})
+    assert _registration_trace(persona, [updated_demand], mismatched) == {"error": "registration_identity_mismatch"}
+
     # Idempotent replay: calling register_passed_attempt again returns the same registration without duplicate approvals.
     before_gov_calls = len(env.governance.calls)
     replayed = registrar.register_passed_attempt(

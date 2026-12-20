@@ -1,0 +1,54 @@
+{
+  "task_id": "FIX-CASE-RELEVANCE-READBACK-20261220",
+  "problem_register": "RC4 case-file research evidence class opened 2026-12-10",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "hosted_acceptance_claimed": false,
+  "observed_before_change": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50626841978",
+    "artifact": "acceptance-state-verdict-50626841978-1",
+    "artifact_id": 17366965853,
+    "served_backend_and_probe_revision": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
+    "served_frontend": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "probe": "probe:case-file-research-evidence",
+    "status": "failed",
+    "exit_code": 1,
+    "case_files_from_new_composer": 22,
+    "relevant": 10,
+    "not_relevant": 12,
+    "no_question": 0,
+    "failed": 0,
+    "detail_chars": 2000,
+    "detail_sha256": "710262edcc86d50b45777fb3075b1ff351b94409aeda29057eb3b87a5fca58a8",
+    "comparison": "Downloaded the verdict artifacts via gh run download. Run 50618630794 served backend 46f81b390d03467176ae9efc11b62c669b0ae0f0 with the same frontend and identical clipped detail. Neither artifact proves identical full membership or identifies the twelve causes.",
+    "ancestry": "git merge-base --is-ancestor 99a0c513ce 498a4b5e14 exited 0. The composer blob 28df43409ce304049e714948555a0f2b6e993365 is identical in the served revision and this branch. PR #9075 only affects new compositions.",
+    "same_version_repeat": "https://github.com/ajoe734/pantheon/actions/runs/50627940641",
+    "repeat_check": "The subsequent verdict had identical served pair, probe revision, exit 1, totals and SHA-256 of the 2000-character tail. Workflow success did not mean probe success. Full sample identity is still unknown."
+  },
+  "scope": {
+    "eligibility": "Same evidence_question.v1, every page within the existing cap, first qualifying case per source, row id and case id. Missing or other question versions are counted separately. No date cutoff.",
+    "verdict": "Unchanged _judge and pass/skip rules. At least 3 non-test excerpts, 3 distinct pages after page and text deduplication, and 2 counted excerpts containing a term. Existing internal identifier, timeout, no_question and unavailable-surface handling retained.",
+    "attribution": "Each not_relevant or failed sample contributes one primary reason. Explicit rejections take precedence. Empty search readback requires a query and a consistent empty result. Missing evidence and indeterminate incomplete responses are distinct. Remaining cases use the first unmet threshold in excerpt, page, match order. Shortfalls count all unmet thresholds on not_relevant rows and overlap.",
+    "provenance": "Meeting evidence_search and daily_cycle case_file_view expose no composer release. All selected releases are unknown. A question schema does not identify a build. Meeting evidence truncation is unknown when omitted. Aggregate SHA-256 values compare sorted selected and rejected keys without exposing identifiers. They do not attest unchanged content or separate revisions of one meeting.",
+    "privacy": "CLI examples only include source kind, verdict, fixed reason and numeric counts. No excerpts, queries, terms, raw reasons, references, IDs, dates, secrets or other groups are printed."
+  },
+  "offline_verification": {
+    "command": "python -m pytest -q -rs --disable-warnings acceptance/test_case_file_research_evidence.py services/knowledge/test_case_file_question.py services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py scripts/test_dev_acceptance_stage.py -k 'case_file or casefile'",
+    "environment": "Isolated temporary venv provisioned via scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
+    "exit_code": 0,
+    "result": "101 passed, 225 subtests passed, 418 deselected, 1 warning, 1 skipped (optional Hindsight integration at test_case_file_integration.py:411 requires external configuration)",
+    "reproduction": "Before editing, a 22-case offline batch with 10 relevant and 12 rejected produced 6032 characters. The last 2000 omitted the first failure and had no breakdown.",
+    "tail_test": "A fixed 22-case batch with 12 one-excerpt negatives still exits 1. Of 3455 output characters the final 985 hold all aggregates. The real stage._clip preserves the full diagnostics object. A separate failure at position 51 remains counted beyond the 40 examples. These fixture reasons cannot be attributed to the hosted cases.",
+    "selection": "7436 checks over all subsets of size 3 through 8 from three distinct pages x four normalized texts in forward and reverse score order. The selected first three agreed with exhaustive feasibility for two matching texts on three pages throughout. Existing composer and integration cases cover URL variants, repeated text, fallback citations, clipped excerpts, test sources and incomplete Search. No reproducible composer loss in these checks. Composer unchanged."
+  },
+  "runtime_budget": {
+    "cadence": "Existing state probe invocation only, one stdout report per run. No additional requests, job or writer.",
+    "scale": "Same 50-page cap per source and 40 examples total, fixed summary keys, up to 2000 retained characters per probe per verdict. Counts cover all selected rows.",
+    "growth_and_cleanup": "Zero new persistent objects and zero additional daily storage allocation. Existing verdict artifact lifecycle unchanged. In-memory aggregates expire on exit."
+  },
+  "next_read_only_check": [
+    "On the next authorized Dev State Probes report containing this probe, record served pair and probe revision. Read only the clipped summary. Compare source totals, eligibility exclusions, unknown release counts, evidence truncation and sample fingerprints across instrumented reports.",
+    "Check primary reasons sum to not_relevant plus failed. Report overlapping threshold misses separately. Keep every rejection even if old. An empty readback alone cannot diagnose upstream retrieval.",
+    "The historical twelve cannot be apportioned retroactively from the clipped artifact. Minimum input for current attribution is the instrumented summary. Historical membership or release attribution requires an authorized pre-existing membership or composer-build record. No natural event wait, deployment, data changes or Search replay required."
+  ]
+}

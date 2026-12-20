@@ -168,10 +168,36 @@ class StoreRules(unittest.TestCase):
         self.store.project_event(heartbeat(facts(7), n=5, at="2026-12-04T01:01:00Z"))
         self.assertEqual((self.book()["revision"], self.book()["refusal"]), (7, None))
 
-    def test_an_older_refusal_does_not_overwrite_and_a_refusal_alone_stores_nothing(self):
+    def test_a_refusal_alone_is_kept_and_served_as_the_reason_until_a_book_arrives(self):
         other = RuntimeSummaryProjectionStore(str(Path(self._tmp.name) / "other.json"))
-        other.project_event(heartbeat(REFUSED))
-        self.assertNotIn("ledger_book", other._summaries[key_of(other)])
+        out = other.project_event(heartbeat(REFUSED))
+        placeholder = other._summaries[key_of(other)]["ledger_book"]
+        self.assertEqual((placeholder["revision"], placeholder["event_time"], placeholder["account_facts"]),
+                         (None, None, {}))
+        self.assertEqual(placeholder["refusal"], {"code": "paper_ledger_persist_error", "at": "2026-12-04T01:00:00Z"})
+        # served: the runtime's own reason, no position, never flat, never "ledger_book_missing"
+        self.assertEqual((out["positions_source"], out["positions_status"], out["positions"], out["position_count"],
+                          out["positions_unavailable_reason"]),
+                         ("ledger_book_unavailable", "unavailable", [], None, "paper_ledger_persist_error"))
+        for key in ("ledger_cash", "ledger_cash_fill_count"):
+            self.assertNotIn(key, out)
+        # it survives a restart and an older refusal does not replace it
+        other.close()
+        reopened = RuntimeSummaryProjectionStore(str(Path(self._tmp.name) / "other.json"))
+        self.assertEqual(reopened.get("rt")["positions_unavailable_reason"], "paper_ledger_persist_error")
+        # the first book replaces the placeholder and serves its rows
+        out = reopened.project_event(heartbeat(facts(5), n=2, at="2026-12-04T01:00:15Z"))
+        self.assertEqual((out["ledger_book"]["revision"], out["ledger_book"]["refusal"], out["position_count"],
+                          out["positions_source"]), (5, None, 1, "ledger_book"))
+
+    def test_an_older_refusal_does_not_replace_a_newer_refusal_kept_without_a_book(self):
+        other = RuntimeSummaryProjectionStore(None)
+        newer = {**REFUSED, "unavailable_reason": "paper_ledger_load_error"}
+        other.project_event(heartbeat(newer, at="2026-12-04T01:00:30Z"))
+        other.project_event(heartbeat(REFUSED, n=2, at="2026-12-04T01:00:00Z"))
+        self.assertEqual(other.get("rt")["positions_unavailable_reason"], "paper_ledger_load_error")
+
+    def test_an_older_refusal_does_not_overwrite_a_newer_book(self):
         self.store.project_event(heartbeat(facts(5), at="2026-12-04T01:00:30Z"))
         self.store.project_event(heartbeat(REFUSED, n=2, at="2026-12-04T01:00:00Z"))
         self.assertIsNone(self.book()["refusal"])
@@ -180,13 +206,11 @@ class StoreRules(unittest.TestCase):
         self.store.project_event(heartbeat({"initial_cash": 1.0, "cash": 1.0, "fill_count": 0}))
         self.assertNotIn("ledger_book", self.store._summaries[key_of(self.store)])
 
-    def test_book_is_stored_while_the_paper_account_recovery_error_is_set_and_survives_restart(self):
+    def test_book_is_stored_and_survives_restart(self):
         self.store.project_event(heartbeat(facts(5)))
         summary = self.store._summaries[key_of(self.store)]
-        summary["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
         self.store.project_event(heartbeat(facts(6, cash=2.0), n=2, at="2026-12-04T01:00:15Z"))
         self.assertEqual(self.book()["account_facts"]["cash"], 2.0)
-        # Step 2: a current book keeps positions available while the recompute is in error.
         self.assertNotIn("positions_status", summary)
         self.assertEqual(summary["positions"][0]["quantity"], 10.0)
         self.store.project_event(heartbeat(REFUSED, n=3, at="2026-12-04T01:00:30Z"))
@@ -199,8 +223,6 @@ class StoreRules(unittest.TestCase):
         store.project_event(heartbeat(facts(5, binding_lineage=("rb",))))
         summary = store._summaries[key_of(store)]
         summary["ledger_book"]["paper_account"] = None if first_account_error else IDENTITY
-        if first_account_error:
-            summary["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
         event = heartbeat(REFUSED, n=2, at="2026-12-04T02:00:00Z", binding="rb2")
         event["rollback_parent"] = "rb"  # explicit replacement lineage so the rollover is accepted
         if lineage is not None:
@@ -208,13 +230,17 @@ class StoreRules(unittest.TestCase):
         store.project_event(event)
         return store._summaries[key_of(store)].get("ledger_book")
 
-    def test_rollover_to_another_account_never_carries_the_book_even_without_a_recovered_book(self):
+    def test_rollover_to_another_account_never_carries_the_book_even_without_a_stored_account(self):
         # Account B's first snapshot does not show Account A's binding in its lineage.
         for stored_without_account in (False, True):
             book = self._rollover(first_account_error=stored_without_account, lineage=("rb2",))
             self.assertEqual(book["revision"], 6)  # B's own book only
             self.assertEqual(book["account_facts"]["binding_lineage"], ["rb2"])
-            self.assertIsNone(self._rollover(first_account_error=stored_without_account, lineage=None))
+            # no book of B yet, only its refusal: nothing of A's book (revision, rows, cash) is carried
+            carried = self._rollover(first_account_error=stored_without_account, lineage=None)
+            self.assertEqual((carried["revision"], carried["account_facts"], carried["binding_id"]),
+                             (None, {}, "rb2"))
+            self.assertEqual(carried["refusal"]["code"], "paper_ledger_persist_error")
 
     def test_rollover_in_the_same_account_keeps_and_advances_the_book(self):
         for stored_without_account in (False, True):
@@ -239,11 +265,9 @@ class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
             "metrics": {"fill_quantity": qty, "fill_price": price},
             "metadata": {"symbol": "2330.TW", "sim_fill_flag": True}}
 
-    def _run(self, make_facts, *, recovery_error=False):
+    def _run(self, make_facts):
         store = RuntimeSummaryProjectionStore(None)
         store.project_event(self._fill(1, 10.0, 2140.0, "2026-12-03T01:00:00Z"))
-        if recovery_error:
-            store._summaries[key_of(store)]["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
         for n, at in enumerate(("01:00:00", "01:00:15", "01:00:30", "01:00:45"), start=1):
             store.project_event(heartbeat(make_facts(n), n=n, at=f"2026-12-04T{at}Z"))
         store.project_event(self._fill(2, -4.0, 2150.0, "2026-12-04T01:01:00Z"))
@@ -257,46 +281,35 @@ class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
         def published(n):
             return facts(5 + n) if n != 3 else dict(REFUSED)
 
-        for recovery_error in (False, True):
-            base, no_book = self._run(legacy, recovery_error=recovery_error)
-            with_book, book = self._run(published, recovery_error=recovery_error)
-            self.assertIsNone(no_book)
-            self.assertEqual(book["revision"], 9)
-            # Step 2 (changed assertion): positions and lineage now come from the book; every other key is equal.
-            sourced = ("positions", "position_count", "positions_by_underlying", "positions_status",
-                       "positions_unavailable_reason", "positions_unavailable_error_class",
-                       "paper_account_lineage_binding_ids", "positions_source",
-                       # Step 3b-1 (changed assertion): with a used book the cash is the book's.
-                       "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of")
-            if recovery_error:
-                # Step 3b-1 (changed assertion): a used published book still accepts fill facts during a
-                # history recovery error while withholding recompute (_positions_by_symbol, _cost_by_symbol,
-                # _book_fill_log); a summary without a book still gates fills.
-                sourced = (*sourced, "executed_trade_count", "total_trades", "last_fill",
-                           "_counted_fill_ids", "_book_fill_log_complete")
-                self.assertEqual((base["executed_trade_count"], with_book["executed_trade_count"]), (1, 2))
-                self.assertEqual((base["total_trades"], with_book["total_trades"]), (1, 2))
-                self.assertEqual((base["_counted_fill_ids"], with_book["_counted_fill_ids"]),
-                                 (["fill-1"], ["fill-1", "fill-2"]))
-                self.assertEqual((base["last_fill"]["quantity"], with_book["last_fill"]["quantity"]), (10.0, -4.0))
-                self.assertEqual((base["_book_fill_log_complete"], with_book["_book_fill_log_complete"]),
-                                 (True, False))
-                self.assertEqual(base["_positions_by_symbol"], with_book["_positions_by_symbol"])
-            self.assertEqual((base["positions_source"], with_book["positions_source"]), ("recompute", "ledger_book"))
-            self.assertEqual({k: v for k, v in base.items() if k not in sourced},
-                             {k: v for k, v in with_book.items() if k not in sourced})
-            self.assertEqual([r["quantity"] for r in with_book["positions"]], [10.0])
-            self.assertNotIn("positions_status", with_book)
+        base, no_book = self._run(legacy)
+        with_book, book = self._run(published)
+        self.assertIsNone(no_book)
+        self.assertEqual(book["revision"], 9)
+        # Only the book decides positions, lineage and cash; the fills still count the same way either way.
+        sourced = ("positions", "position_count", "positions_by_underlying", "positions_status",
+                   "positions_unavailable_reason", "positions_unavailable_error_class",
+                   "paper_account_lineage_binding_ids", "positions_source",
+                   "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of")
+        self.assertEqual((base["positions_source"], with_book["positions_source"]),
+                         ("ledger_book_unavailable", "ledger_book"))
+        self.assertEqual((base["positions_unavailable_reason"], base["positions"]), ("ledger_book_missing", []))
+        self.assertEqual((base["executed_trade_count"], with_book["executed_trade_count"]), (2, 2))
+        self.assertEqual((base["total_trades"], with_book["total_trades"]), (2, 2))
+        self.assertEqual((base["_counted_fill_ids"], with_book["_counted_fill_ids"]), (["fill-1", "fill-2"],) * 2)
+        self.assertEqual((base["last_fill"]["quantity"], with_book["last_fill"]["quantity"]), (-4.0, -4.0))
+        self.assertEqual({k: v for k, v in base.items() if k not in sourced},
+                         {k: v for k, v in with_book.items() if k not in sourced})
+        self.assertEqual([r["quantity"] for r in with_book["positions"]], [10.0])
+        self.assertNotIn("positions_status", with_book)
+        self.assertNotIn("ledger_cash", base)  # no book: no cash at all, never 0
 
 
-class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):
-    """After every event the runtime's published rows and telemetry's recompute give the same book.
+class ServedRowsEqualThePublishedBook(unittest.TestCase):
+    """After every event the runtime's real ledger publishes its book and telemetry serves exactly that book.
 
-    Compared: quantity, average price, costs (1e-6). Known differences, not fixed here (see evidence):
-      * row realized_pnl: telemetry reports gross minus costs, the ledger row reports gross (costs is a
-        separate column; the account total is gross). Neither is wrong; they are different definitions.
-      * a fill priced before an applied ex-date: the ledger books it in post-action units, telemetry
-        sums the raw fill quantity. The ledger side is right (PAPER-FILL-TRADE-SESSION-EX-DATE).
+    The fills the runtime emits are projected too (they only feed counters, labels and the last fill). Compared:
+    quantity, average price, costs (1e-6) and realized pnl (the served row is gross minus costs, the ledger row
+    is gross: costs are a separate column).
     """
 
     def setUp(self):
@@ -309,6 +322,7 @@ class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):
         self.store = RuntimeSummaryProjectionStore(None)
         self.recorded = []
         self.events = []
+        self.published = 0
         self.policy = tpr.TEST_POOL_RECORD["risk_policy"]
 
     def algo(self, name="book.json", **kw):
@@ -336,25 +350,30 @@ class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):
         self.events.clear()
         return next(iter(self.store._summaries.values()), {})
 
-    def compare(self, algo, label, *, expect_difference=None):
+    def compare(self, algo, label):
         summary = self.feed()
         book = algo.published_ledger_book()
+        self.published += 1
+        summary = self.store.project_event({**heartbeat(book, n=self.published, binding="new",
+                                                        at=f"2026-12-12T01:{self.published % 60:02d}:00Z"),
+                                            **self.base})
         rows = {r["instrument_id"]: r for r in book["positions"]}
         theirs = summary.get("positions") or []
+        self.assertEqual(summary["positions_source"], "ledger_book", label)
         self.assertEqual(len(theirs), len(rows), (label, theirs, list(rows)))
+        self.assertEqual(summary["position_count"], len(rows), label)
         for other in theirs:
-            row = rows.get(other.get("instrument_id")) or next(
-                r for r in rows.values() if r["symbol"] == other["symbol"])
-            same = (abs(row["quantity"] - other["quantity"]) < 1e-6
-                    and abs(row["average_entry_price"] - other["average_price"]) < 1e-6
-                    and abs(row["costs"] - other["costs"]) < 1e-6)
-            if expect_difference == "late_fill_units":
-                self.assertFalse(same, label)
-                self.assertGreater(row["quantity"], 0)
-            else:
-                self.assertTrue(same, (label, row, other))
-                if abs(row["realized_pnl"] - row["costs"] - 0.0) > 1e-9 or other.get("realized_pnl") is not None:
-                    self.assertAlmostEqual(other["realized_pnl"], row["realized_pnl"] - row["costs"], places=5, msg=label)
+            row = rows[other["instrument_id"]]
+            self.assertAlmostEqual(row["quantity"], other["quantity"], places=6, msg=label)
+            self.assertAlmostEqual(row["average_entry_price"], other["average_price"], places=6, msg=label)
+            self.assertAlmostEqual(row["costs"], other["costs"], places=6, msg=label)
+            self.assertAlmostEqual(row["realized_pnl"], other["gross_realized_pnl"], places=6, msg=label)
+            self.assertAlmostEqual(other["realized_pnl"], row["realized_pnl"] - row["costs"], places=5, msg=label)
+        self.assertAlmostEqual(summary["ledger_cash"], book["cash"], places=6, msg=label)
+        self.assertEqual(summary["ledger_cash_fill_count"], book["fill_count"], label)
+        # the counters can never read below the book's own count of fills
+        self.assertGreaterEqual(summary.get("executed_trade_count", 0), book["fill_count"], label)
+        self.assertGreaterEqual(summary.get("total_trades", 0), book["fill_count"], label)
         return summary
 
     def reconcile(self, algo, delta, price, session="2026-12-09"):
@@ -379,9 +398,11 @@ class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):
         self.reconcile(algo, -30, 70.0, session="2026-12-10")
         self.compare(algo, "sell after ex-date")
         self.reconcile(algo, -10, 70.0, session="2026-12-09")  # priced the session before the ex-date
-        summary = self.compare(algo, "late fill", expect_difference="late_fill_units")
-        self.assertEqual(summary["positions"][0]["quantity"], 110.0)  # telemetry: raw fill quantity
-        self.assertEqual(algo.published_ledger_book()["positions"][0]["quantity"], 105.0)  # ledger: 10 pre-ex = 15
+        summary = self.compare(algo, "late fill")
+        # the ledger books the late fill in post-action units (10 pre-ex shares = 15); telemetry serves that
+        # quantity and never adds the raw fill quantity (110) itself
+        self.assertEqual(summary["positions"][0]["quantity"], 105.0)
+        self.assertEqual(algo.published_ledger_book()["positions"][0]["quantity"], 105.0)
 
     def test_stock_future_opened_marked_settlement_pending_then_settled(self):
         algo = self.algo()
@@ -421,11 +442,10 @@ class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):
         algo.MarkFuturesSession("2026-11-16", {"ssf:QFF:202611": 2500.0})  # margin call
         self.compare(algo, "margin call")
         algo.MarkFuturesSession("2026-11-17", {"ssf:QFF:202611": 2500.0})  # next session: forced liquidation
-        # Known difference, recorded in evidence and not fixed here: telemetry's recompute has no rule for the
-        # forced liquidation event, so it still shows the contract open. The ledger side is right.
-        summary = self.feed()
-        self.assertEqual([(r["instrument_id"], r["quantity"]) for r in summary["positions"]],
-                         [("ssf:QFF:202611", -1.0)])
+        # the forced liquidation has no fill event: only the book carries it, and the served rows follow it
+        summary = self.compare(algo, "forced liquidation")
+        self.assertEqual(summary["positions"], [])
+        self.assertEqual(summary["position_count"], 0)
         book = algo.published_ledger_book()
         self.assertEqual(book["positions"], [])
         self.assertEqual(book["turnover_by_session"], turnover)
@@ -447,20 +467,16 @@ class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):
         self.assertEqual(b["binding_lineage"], ["old", "new"])
 
     def test_binding_replacement_while_holding_keeps_the_rows(self):
-        from unittest.mock import Mock
-        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
         first = self.algo("held.json")
         first._binding_lineage, first._performance_binding_id = ["old"], "old"
         first._default_persona_binding_id = "old"
         self.reconcile(first, 10, 110.0)
         self.feed(binding="old")
         before = first.published_ledger_book()
+        held = self.store.project_event({**heartbeat(before, n=1, binding="old", at="2026-12-12T00:59:00Z"),
+                                         **self.base})
+        self.assertEqual((held["binding_id"], held["position_count"]), ("old", 1))
         fills = [r for r in self.recorded if r["event_type"] == "paper_fill_simulated"]
-        owner, source = Mock(), Mock()
-        owner.get_binding.side_effect = lambda bid: next(b for b in self.bindings if b["binding_id"] == bid)
-        owner.list_by_pool.side_effect = lambda _pool: self.bindings
-        source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": fills}
-        self.store.set_paper_account_history_source(owner, CanonicalFillHistoryReader(None, source))
         successor = PaperExecutionAlgorithm(state_path=Path(self._tmp.name) / "held.json")
         self.assertTrue(successor.BindPerformanceAccount(
             self.bindings[-1], self.bindings, history={"complete": True, "initial_cash": 1_000_000.0, "events": fills}),
@@ -470,10 +486,17 @@ class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):
         self.assertEqual(after["positions"], before["positions"])
         self.assertGreater(after["ledger_revision"], before["ledger_revision"])
         self.assertEqual(after["turnover_by_session"], before["turnover_by_session"])
-        self.store.project_event({**heartbeat(after, binding="new", at="2026-12-12T01:00:00Z"), **self.base})
+        self.store.project_event({**heartbeat(after, n=2, binding="new", at="2026-12-12T01:00:00Z"), **self.base})
         summary = next(iter(self.store._summaries.values()))
+        self.assertEqual(summary["binding_id"], "new")
         self.assertEqual(summary["ledger_book"]["binding_id"], "new")
         self.assertEqual(summary["ledger_book"]["account_facts"]["positions"], after["positions"])
+        # served: the same row through the replacement, the fill counted once, the cash the book's
+        self.assertEqual([(r["instrument_id"], r["quantity"], r["average_price"], r["costs"])
+                          for r in summary["positions"]],
+                         [(r["instrument_id"], r["quantity"], r["average_entry_price"], round(r["costs"], 6))
+                          for r in before["positions"]])
+        self.assertEqual((summary["executed_trade_count"], summary["ledger_cash"]), (1, after["cash"]))
 
 
 if __name__ == "__main__":

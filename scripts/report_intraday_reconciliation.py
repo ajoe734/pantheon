@@ -27,7 +27,7 @@ from services.source_ingestion.intraday_reconcile import (  # noqa: E402
     pass_rate_summary,
     reconcile_day,
 )
-from services.source_ingestion.intraday_store import IntradayStore, NORMALIZED_DIR  # noqa: E402
+from services.source_ingestion.intraday_store import IntradayStore, NORMALIZED_DIR, _safe_symbol  # noqa: E402
 
 MISSING_EXAMPLE_LIMIT = 100
 
@@ -79,7 +79,7 @@ def build_report(store_root: Path, official_root: Path, config: Path | None, day
     # on any day. Intended dates: stored dates plus official trading dates from the first stored
     # day on, so absent symbol entries and wholly absent day manifests surface as minute_missing
     # instead of silently dropping out. Official symbols outside the universe are not pulled in.
-    universe = sorted({s.upper() for s in symbols} if symbols else
+    universe = sorted({_safe_symbol(s) for s in symbols} if symbols else
                       {s for day in all_days for s in _manifest_symbols(store, day)})
     official, window, days_available = OfficialDaily.for_report(
         official_root, all_days, universe, days if days is not None else cfg.pass_rate_window_days,

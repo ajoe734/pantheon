@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import copy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -491,9 +492,11 @@ def _reconciled_projection(tmp_path):
     istore = _store(tmp_path / "intraday")
     istore.put_symbol_day("2330", DAY, _bars())
     snap = LatestMarketSnapshotStore(tmp_path / "snapshots.jsonl")
-    results = reconcile_day(istore, OfficialDaily([_official()], [DAY]), DAY, load_config(),
+    official = replace(_official(), market="TWSE")
+    results = reconcile_day(istore, OfficialDaily([official], [DAY]), DAY, load_config(),
                             symbols=["2330"], clock=lambda: NOW, snapshot_store=snap)
     assert [r.outcome for r in results] == ["pass"]
+    assert results[0].official_market == "TWSE"
     return istore, snap, results[0]
 
 
@@ -502,7 +505,8 @@ def test_real_reconciled_projection_with_closing_auction_bar_is_admitted(tmp_pat
     from services.execution.lean_runtime.paper_signal_producer import _market_input_for_binding
 
     _, snap, res = _reconciled_projection(tmp_path)
-    public = snap.get("2330", "tw_price_1m").to_public_dict()
+    public = snap.get("2330", "tw_price_1m").to_public_dict(requested_symbol="2330")
+    assert public["symbol"] == "2330"
     assert public["event_time"] == "2026-11-10T05:31:00Z"  # 13:31 +08
     assert public["observed_at"] == res.bar_availability_ts
     binding = _binding(_minute_artifact("1m"), binding_id="rb-real", include_market_input=False)

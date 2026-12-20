@@ -2382,7 +2382,7 @@ def _rd_probe():
     return module
 
 
-def _rd_row(ref_id, kind, demands, redacted=False):
+def _rd_row(ref_id, kind, demands, redacted=False, *, verified=False):
     """Row in the real cited_evidence shape (_parse_string_ref): search excerpts are knowledge_object/evidence_item."""
     source_id = ref_id.split(":", 2)[2] if ref_id.count(":") >= 2 else ref_id
     if kind == "search_excerpt":
@@ -2391,17 +2391,18 @@ def _rd_row(ref_id, kind, demands, redacted=False):
         kind, owner = kind, "memory"
     return {"id": ref_id, "ref_id": ref_id, "ref_kind": kind, "source_owner": owner, "cited_as": [ref_id],
             "redacted": redacted,
-            "cited_by": [{"entity_type": "research_demand", "entity_ref": d, "time": t} for d, t in demands]}
+            "cited_by": [{"entity_type": "research_demand", "entity_ref": d, "time": t, "source": "research_demands",
+                          **({"search_excerpt_status": "verified"} if verified else {})} for d, t in demands]}
 
 
 def test_rd_case_file_probe_passes_on_post_release_non_test_excerpt_and_sends_no_search():
     module = _rd_probe()
     after = module._instant("2026-12-08T13:00:00Z")
     seen = []
-    rows = [_rd_row("evidence:search_excerpt:ko-news-1", "search_excerpt", [("rd-new", "2026-12-09T01:00:00Z")]),
-            _rd_row("evidence:search_excerpt:ko-old", "search_excerpt", [("rd-old", "2026-12-07T01:00:00Z")]),
+    rows = [_rd_row("evidence:search_excerpt:ko-news-1", "search_excerpt", [("rd-new", "2026-12-09T01:00:00Z")], verified=True),
+            _rd_row("evidence:search_excerpt:ko-old", "search_excerpt", [("rd-old", "2026-12-07T01:00:00Z")], verified=True),
             _rd_row("evidence:search_excerpt:urn:pantheon:l12-e2e:h", "search_excerpt",
-                    [("rd-e2e", "2026-12-09T02:00:00Z")]),
+                    [("rd-e2e", "2026-12-09T02:00:00Z")], verified=True),
             _rd_row("memory:memory_lesson:m1", "memory_lesson", [("rd-new", "2026-12-09T01:00:00Z")])]
 
     def fetch(path):
@@ -2428,6 +2429,11 @@ def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
     items = out["items"] if "items" in out else out["data"]["items"]
     assert {r["ref_kind"] for r in items} == {"knowledge_object", "evidence_item"}
     report = module.run(lambda path: {"data": {"items": items, "summary": {}}, "page_info": {}}, after)
+    assert not report["passed"] and report["citation_counts"]["unresolved"] == 2
+    for citation in cits:
+        citation.search_excerpt_status = "verified"
+    verified = ce.compose_cited_evidence(ctx, readers={"research_demands": lambda c: ce.SourceResult(citations=cits)})
+    report = module.run(lambda path: verified, after)
     assert report["passed"] and not report["skipped"] and report["cited"][0]["excerpt_count"] == 2
 
 
@@ -2448,7 +2454,7 @@ def test_rd_case_file_probe_paginates_and_fails_closed_when_demand_source_not_ok
     after = module._instant("2026-12-08T13:00:00Z")
     pages = {None: {"data": {"items": []}, "page_info": {"next_page_token": "t2"}},
              "t2": {"data": {"items": [_rd_row("evidence:search_excerpt:k", "search_excerpt",
-                                               [("rd-new", "2026-12-09T01:00:00Z")])]}, "page_info": {}}}
+                                               [("rd-new", "2026-12-09T01:00:00Z")], verified=True)]}, "page_info": {}}}
     report = module.run(lambda path: pages[path.split("page_token=")[1] if "page_token=" in path else None], after)
     assert report["passed"]
     bad = {"data": {"items": [], "summary": {"incomplete": True, "sources_not_ok": ["research_demands"]}}}
@@ -12678,3 +12684,127 @@ def test_paper_ledger_replacement_continuity_keeps_other_exchange_zero_row(tmp_p
     res = _run_continuity_cli(tmp_path, sc)
     assert res.returncode == 0, res.stdout + res.stderr
     assert json.loads(res.stdout)["complete_proof"] is True
+
+
+def test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step():
+    import yaml
+    path = Path(stage.__file__).resolve().parents[1] / ".github/workflows/dev-state-probes-acceptance.yml"
+    job = yaml.safe_load(path.read_text())["jobs"]["state-probes"]
+    step = next(s for s in job["steps"] if s.get("id") == "state")
+    env = step["env"]
+    prefix = "${{ github.ref == 'refs/heads/dev' && vars."
+    for key in (stage.OWNER_CAPTURE, stage.OWNER_TENANT, *stage.OWNER_INPUTS[1:]):
+        if key.endswith("_TOKEN"):
+            assert env[key] == prefix + key[:-6] + "_URL && secrets." + key + " || '' }}"
+        else:
+            assert env[key] == prefix + key + " || '' }}"
+        assert key not in json.dumps(job["env"])
+        assert all(key not in json.dumps(s) for s in job["steps"] if s != step)
+    assert '--pin-served-source "${GITHUB_WORKSPACE}" --prepare-owner-inputs' in step["run"]
+    assert not any(key in env for key in ("ACCEPTANCE_BACKEND_SHA", "ACCEPTANCE_FRONTEND_SHA",
+                                          "RESEARCH_ALPHA_OWNER_EXPORT"))
+    assert "GITHUB_SHA" not in step["run"] and "GITHUB_ENV" not in step["run"]
+    assert [s["with"]["path"] for s in job["steps"] if "upload-artifact" in s.get("uses", "")] == [
+        "acceptance-state-verdict.json"]
+    with pytest.raises(SystemExit):
+        stage.main(["state", "--prepare-owner-inputs"])
+
+
+@pytest.mark.parametrize("bad", ["revision", "frontend", "backend", "changed", "unreadable", "owner", "path",
+                                 "no_url", "no_capture", "ssh_failed", "partial", "other_tenant", "mid_capture",
+                                 "partial_pair", "ok"])
+def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, monkeypatch):
+    import base64
+    root = Path(stage.__file__).resolve().parents[1]
+    owner = next(p for p in stage.discover_probes(root / "scripts/acceptance") if p["id"] == stage.OWNER_PROBE)
+    if bad == "owner":
+        owner["owner"] = "WRONG"
+    if bad == "path":
+        owner["path"] = tmp_path / owner["path"].name
+    other = dict(owner, id="probe:other", path=tmp_path / "other")
+    env = {k: "private-" + k for k in stage.OWNER_INPUTS}
+    env.update({stage.OWNER_CAPTURE: "/private-capture.json", stage.OWNER_TENANT: "private-tenant",
+                "GITHUB_SHA": "c" * 40, "ACCEPTANCE_VIEWER_CLIENT_SECRET": "private-secret",
+                "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer"})
+    if bad in ("frontend", "backend"):
+        env.update(ACCEPTANCE_BACKEND_SHA=SHA_A, ACCEPTANCE_FRONTEND_SHA=SHA_B)
+        env["ACCEPTANCE_" + bad.upper() + "_SHA"] = "c" * 40
+    if bad == "partial_pair":
+        env["ACCEPTANCE_BACKEND_SHA"] = SHA_A
+    if bad == "no_url":
+        del env["EVOLUTION_RECOUNT_OWNER_URL"]
+        env["EVOLUTION_RECOUNT_POSTMORTEMS_URL"] = "///"
+    if bad == "no_capture":
+        del env[stage.OWNER_CAPTURE]
+    claims = base64.urlsafe_b64encode(b'{"tenant_id":"private-tenant"}').decode()
+    monkeypatch.setattr(stage, "mint_viewer_token", lambda *_: f"h.{claims}.s")
+    calls, paths, received = [], [], []
+    payload = json.dumps({k: {"tenant_id": "private-tenant"} for k in ("tasks", "runs", "entries")})
+
+    def transport(command, *, stdin_text, env, timeout):
+        calls.append((command, stdin_text, env))
+        if bad == "ssh_failed":
+            raise OSError("sensitive-capture-content")
+        if bad == "partial":
+            return 0, "sensitive-capture-content", "sensitive-capture-content"
+        if bad == "other_tenant":
+            return 0, payload.replace("private-tenant", "other-tenant"), ""
+        return 0, payload, "sensitive-capture-content"
+
+    def runner(argv, received_env, timeout):
+        received.append(received_env)
+        if Path(argv[-1]).name == "other":
+            assert not stage.PRIVATE_INPUTS.intersection(received_env)
+            assert not any(p.exists() for p in paths)
+            return 0, ""
+        assert argv[1:4] == ["-I", "-S", "-B"]
+        assert received_env["ACCEPTANCE_BACKEND_SHA"] == SHA_A
+        assert received_env["ACCEPTANCE_FRONTEND_SHA"] == SHA_B
+        if "RESEARCH_ALPHA_OWNER_EXPORT" in received_env:
+            file = Path(received_env["RESEARCH_ALPHA_OWNER_EXPORT"])
+            assert stat.S_IMODE(file.stat().st_mode) == 0o600
+            assert file.read_text() == payload
+            paths.append(file)
+        # Even a successful process cannot attest to reads the stage withheld.
+        return 0, " ".join(received_env.values())
+
+    reads = []
+
+    def fetch(url):
+        reads.append(url)
+        if bad == "mid_capture" and calls and len(reads) <= 6:
+            return _served(frontend="d" * 40)(url)
+        if len(reads) > 2:
+            if bad == "unreadable":
+                raise OSError("private-secret")
+            if bad == "changed":
+                return _served(frontend="d" * 40)(url)
+        return _served()(url)
+
+    outcome = stage.run_state(
+        state_probes=[], base_env=env, fe_url="fe", bff_url="bff", fetch=fetch, runner=runner,
+        resolve_probes=lambda sha: ([owner, other], {}, {"probeRevision": "c" * 40 if bad == "revision" else sha}),
+        container_transport=transport, prepare_owner_inputs=True)
+    verdict = stage.build_state_verdict(outcome, state={}, run={})
+    assert "private-" not in json.dumps(verdict) and "sensitive-capture-content" not in json.dumps(verdict)
+    assert all(str(p) not in json.dumps(verdict) and not p.exists() for p in paths)
+    assert verdict["acceptance"] == ("passed" if bad == "ok" else
+                                     "pending" if bad in ("changed", "unreadable") else "failed")
+    assert verdict["probes"][0]["status"] == ("passed" if bad == "ok" else "failed")
+    inputs = stage.PRIVATE_INPUTS.intersection(received[0])
+    assert not {stage.OWNER_TENANT, stage.OWNER_CAPTURE} & inputs
+    assert bool(calls) == (bad in ("ok", "no_url", "ssh_failed", "partial", "other_tenant", "mid_capture"))
+    if calls:
+        (command, stdin_text, transport_env), = calls
+        assert not transport_env and stdin_text == "/private-capture.json\n"
+        assert "TOKEN" not in command and "private-secret" not in command
+        assert "--served-pair " + SHA_A + " " + SHA_B in command
+    if bad == "ok":
+        assert inputs == set(stage.OWNER_INPUTS)
+    elif bad == "no_url":
+        assert not any(k.endswith("_TOKEN") for k in inputs)
+    elif bad in ("no_capture", "ssh_failed", "partial", "other_tenant"):
+        assert inputs == set(stage.OWNER_INPUTS[1:])
+        assert verdict["probes"][0]["reason"].startswith("owner_capture_")
+    else:
+        assert not inputs and verdict["probes"][0]["reason"].startswith("input_")

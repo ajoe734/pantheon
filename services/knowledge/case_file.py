@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -399,6 +400,30 @@ INTERNAL_ID_PATTERNS = (
     re.compile(r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b"),
     re.compile(r"(?i)\b[0-9a-f]{12,}\b"),
 )
+# ASCII-bounded counterparts for scrubbing so CJK characters adjacent to an internal id are preserved.
+_SCRUB_ID_PATTERNS = (
+    re.compile(r"(?i)(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{8,}[a-z0-9-]*(?![A-Za-z0-9_])"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])(?:persona|strategy|artifact|meeting|casefile|backtest|demand|packet|decision|run|pcb)[-_:][A-Za-z0-9_:-]{3,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])\d{4}-?W\d{2}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])MT-\d(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+(?![A-Za-z0-9_])"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])[0-9a-f]{12,}(?![A-Za-z0-9_])"),
+)
+_EXCHANGE_PREFIX_RE = re.compile(r"^(?:TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*", re.I)
+_PAREN_UNDERLYING_RE = re.compile(r"\(\s*([0-9]{4,6}[A-Z]?|[A-Z]{1,5})(?:\.[A-Z]{2,5})?\s*\)")
+_QUESTION_SUFFIX_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9.])([0-9]{4,6}[A-Z]?)\.(?:TWSE|TPEX|TWO|TW)(?![A-Za-z0-9])",
+    re.I,
+)
+_QUESTION_PREFIX_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*|(?:代號|代碼|股號|證券代號|stock code|ticker)\s*:?\s*)([0-9]{4,6}[A-Z]?)(?![0-9A-Za-z])",
+    re.I,
+)
+_QUESTION_PAREN_CODE_RE = re.compile(
+    r"\(\s*([0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\)",
+    re.I,
+)
+_QUESTION_BARE_CODE_RE = re.compile(r"(?<![A-Za-z0-9.])([0-9]{4,6}[A-Z]?)(?![A-Za-z0-9.])")
 
 
 def contains_internal_id(text: Any) -> bool:
@@ -407,8 +432,11 @@ def contains_internal_id(text: Any) -> bool:
 
 def _scrub_internal_ids(text: Any) -> str:
     out = str(text or "")
-    for pattern in INTERNAL_ID_PATTERNS:
+    for pattern in _SCRUB_ID_PATTERNS:
         out = pattern.sub(" ", out)
+    if contains_internal_id(out):
+        for pattern in INTERNAL_ID_PATTERNS:
+            out = pattern.sub(" ", out)
     return " ".join(out.replace("()", " ").split())
 
 
@@ -425,10 +453,587 @@ def _security_names_by_code() -> Mapping[str, str]:
     return out
 
 
+def _security_codes_by_name() -> dict[str, str]:
+    return {name: code for code, name in _security_names_by_code().items()}
+
+
+@lru_cache(maxsize=4)
+def _security_name_collisions_for(path_str: str) -> tuple[str, ...]:
+    try:
+        raw = json.loads(Path(path_str).read_text(encoding="utf-8")).get("name_collisions") or ()
+    except (OSError, ValueError, AttributeError):
+        return ()
+    return tuple(str(p).strip() for p in raw if str(p).strip())
+
+
 def normalize_underlying(value: Any) -> str:
-    """``2330.TWSE`` -> ``2330``; anything that is not a plausible bare security code -> ""."""
-    code = str(value or "").strip().split(".")[0].upper()
-    return code if _CODE_RE.match(code) else ""
+    """Normalize tickers, exchange prefixes, full-width text, and L2 Chinese names to a bare security code."""
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not raw:
+        return ""
+    stripped = _EXCHANGE_PREFIX_RE.sub("", raw).strip()
+    code = stripped.split(".")[0].strip().upper()
+    if _CODE_RE.match(code):
+        return code
+    zh_name = stripped.replace("臺", "台")
+    codes_by_name = _security_codes_by_name()
+    if zh_name in codes_by_name:
+        return codes_by_name[zh_name]
+    match = _PAREN_UNDERLYING_RE.search(stripped.upper())
+    return match.group(1) if match else ""
+
+
+def _mask_span(text: str, start: int, end: int) -> str:
+    return text[:start] + (" " * (end - start)) + text[end:]
+
+
+def _is_probable_year(code: str) -> bool:
+    return len(code) == 4 and code.isdigit() and 1900 <= int(code) <= 2099
+
+
+_RANGE_NUMBER_PAT = r"(?:\(\s*)?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*\))?"
+_RANGE_DELIM_PAT = r"(?:[-‐‑‒–—―−~〜至到/、]|\bto\b)"
+_STRICT_RANGE_DELIM_PAT = r"(?:[-‐‑‒–—―−~〜至到]|\bto\b)"
+_DIRECTIONAL_TRANSITION_VERB_PAT = (
+    r"(?:(?:調升|調降|上調|下調|上修|下修|調高|調低|調整|修正|提高|降低|拉升|拉高|拉回|回落|反彈"
+    r"|上漲|下跌|大漲|大跌|飆漲|暴漲|暴跌|走揚|走高|走低|走跌|攀升|回升|回跌|下滑|滑落|下探|跳升|跳增"
+    r"|增加|減少|擴增|擴大|縮減|升|降|漲|跌|增|減|改|變|變更)[至到為成]"
+    r"|(?:上看|下看|站上|跌破|突破|升破|下探|喊[至到]))"
+)
+_NUMERIC_ONLY_TRANSITION_VERB_PAT = (
+    r"(?:(?:調升|調降|上調|下調|上修|下修|調高|調低|提高|降低|拉升|拉高|拉回|回落|反彈"
+    r"|上漲|下跌|大漲|大跌|飆漲|暴漲|暴跌|走揚|走高|走低|走跌|攀升|回升|回跌|下滑|滑落|下探|跳升|跳增"
+    r"|增加|減少|擴增|擴大|縮減|升|降|漲|跌|增|減)[至到]"
+    r"|(?:上看|下看|站上|跌破|突破|升破|喊[至到]))"
+)
+_RANGE_TRANSITION_VERB_PAT = (
+    r"(?:" + _DIRECTIONAL_TRANSITION_VERB_PAT + r"|與|和|及|或|\band\b|\bor\b)"
+)
+_DIRECT_VALUE_CUE_PAT = (
+    r"(?:目標價|合理價|公允價|股價|收盤價|開盤價|盤中價|現價|市價|均價|成本價|成交價"
+    r"|參考價|承銷價|發行價|認購價|轉換價|履約價|報價|價格|價位|支撐價|壓力價|停損價|停利價"
+    r"|目標區間|價格區間|區間|員工人數|員工數|人數|名額|數量|張數|股數)"
+)
+_METRIC_CUE_PAT = (
+    r"(?:金額|估值|成本|預算|資本支出|營收|獲利|毛利|淨利|盈餘|配息|股利|股息|成交量|出貨量|產能)"
+)
+_HEADCOUNT_CUE_PAT = r"(?:徵才|招募|聘用|聘請|招聘|擴編|裁員|解僱|資遣)"
+_VALUE_LINK_PAT = (
+    r"(?:區間|落在|介於|[由從自]|為|是|在|約|近|逾|達|破|超過|來到|挑戰|回測"
+    r"|估[計為]?|預估[為]?|設[定]?為|定為|訂為|維持[在]?|[:：=]|"
+    + _DIRECTIONAL_TRANSITION_VERB_PAT
+    + r")"
+)
+_VALUE_RANGE_CHAIN_PAT = (
+    r"(?:\s*" + _RANGE_NUMBER_PAT + r"\s*(?:" + _STRICT_RANGE_DELIM_PAT + r"|" + _DIRECTIONAL_TRANSITION_VERB_PAT + r")){0,2}"
+)
+_PRECEDE_VALUE_CONTEXT_RE = re.compile(
+    r"(?:"
+    + _DIRECT_VALUE_CUE_PAT
+    + r"(?:\s*" + _VALUE_LINK_PAT + r"){0,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r"|"
+    + _METRIC_CUE_PAT
+    + r"(?:\s*" + _VALUE_LINK_PAT + r"){1,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r"|"
+    + _HEADCOUNT_CUE_PAT
+    + r"(?:\s*(?:人數|名額|員工|工程師|人員|" + _VALUE_LINK_PAT + r")){0,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r"|(?:(?:" + _DIRECT_VALUE_CUE_PAT + r"|" + _METRIC_CUE_PAT + r"|" + _HEADCOUNT_CUE_PAT + r")"
+    + r"\s*介於\s*" + _RANGE_NUMBER_PAT + r"\s*(?:與|和|及|到|至))"
+    + r"|"
+    + _NUMERIC_ONLY_TRANSITION_VERB_PAT
+    + r"|(?<![A-Za-z])(?:target\s+price|price\s+target|fair\s+value|share\s+price|stock\s+price)"
+    + r"(?:\s*(?:is|at|of|to|from|raised\s+to|cut\s+to|lowered\s+to|hiked\s+to|[:=])){0,2}"
+    + _VALUE_RANGE_CHAIN_PAT
+    + r")\s*$",
+    re.I,
+)
+_CURRENCY_PREFIX_PAT = (
+    r"(?:(?:NT|US|HK|CA|AU|SG)\s*\$|[$¥€£₩]"
+    r"|(?<![A-Za-z0-9])(?:USD|TWD|NTD|HKD|CNY|RMB|JPY|EUR|GBP|KRW|AUD|CAD|CHF|SGD)"
+    r"|(?:新台幣|新臺幣|台幣|臺幣|美元|美金|港幣|人民幣|日圓|日元|歐元|英鎊|韓元))"
+)
+_PRECEDE_CURRENCY_RE = re.compile(
+    _CURRENCY_PREFIX_PAT
+    + r"(?:\s*" + _RANGE_NUMBER_PAT + r"\s*(?:" + _RANGE_DELIM_PAT + r"|" + _RANGE_TRANSITION_VERB_PAT + r")){0,2}\s*$",
+    re.I,
+)
+_PRECEDE_RANGE_CUE_RE = re.compile(
+    r"(?:[由從自]|(?<![A-Za-z])from|介於|落在|目標價|區間|價格|價位|報價|股價|收盤價|均價|成本|估值|金額|營收|獲利|毛利|淨利|配息|股利|股息|資本支出|買超|賣超|成交量|張數|股數|數量|人數|名額|徵才|招募|聘用|擴編|裁員|新增|預估|估)\s*$",
+    re.I,
+)
+_SCALE_BOUNDARY_RE = (
+    r"(?:元|塊|股|張|口|手|片|顆|支|部|座|家|人|名|位|筆|件|次|噸|公噸|桶|點|倍"
+    r"|美[元金]|[新]?[台臺]幣|港幣|日[圓元]|歐元|人民幣|$|[\s,。、;!?)\]]|[以上下內外左右附近約餘的嗎呢了吧])"
+)
+_YUANTA_FOLLOW = (
+    r"(?:金|證|投顧|投信|期貨|銀|寶華|研究|報告|評等|評價|目標價|看[多空好壞]|估|預估|預期"
+    r"|指出|認為|分析|喊|上調|下調|調升|調降|買進|賣出|加碼|減碼|中立|維持|重申|首評|出具"
+    r"|最新|觀點|點評|法說|台灣|高股息|美債|etf|\s|$|[，,。、；;！？!?）)])"
+)
+_UNIT_CORE_PAT = (
+    r"(?:"
+    r"[餘多]?(?:"
+    r"元(?!大" + _YUANTA_FOLLOW + r"|太(?![貴高低多小少便宜])|富|月|旦|素|件|年|宇)"
+    r"|塊(?!狀)"
+    r"|股(?![價票東利息市本權號性數王后災神評債])"
+    r"|張(?![忠榮國建淑明文])"
+    r"|點(?![評火名睛燈])"
+    r"|人(?!工|形|事|力|壽|氣|脈|文|機|品|生|類|性|為|造|體|物)"
+    r"|名(?!列|單|稱|次|義|牌|譽|聲|氣|目|字|片)"
+    r"|位(?!階|於|置|元|移|居|數|次|列|址)"
+    r"|戶(?!外|籍|口|頭)"
+    r"|(?:萬|億|兆|千|百)" + _SCALE_BOUNDARY_RE +
+    r"|(?:新台幣|新臺幣|台幣|臺幣|美元|美金|港幣|人民幣|日圓|日元|歐元|英鎊|韓元|韓圜|澳幣|加幣|瑞郎)"
+    r"|(?:個?百分點|大點|大關|基點|口(?![碑徑])|手(?![機續段法腕])|倍|片|顆|支(?![撐出付援配])"
+    r"|部(?![位門署分])|座(?![談])|家(?![族])|件|筆|檔(?![期案])|公噸|噸|桶|公斤|公克|公里|公尺|坪|平方公尺|小時|分鐘|個月|天(?![線價]))"
+    r")"
+    r"|%|/(?:股|張|口|片|顆|噸|桶|元|年|月|季|日)"
+    r"|(?:usd|twd|ntd|hkd|cny|rmb|jpy|eur|gbp|krw|aud|cad|chf|sgd|nt\$|us\$|hk\$"
+    r"|dollars?|cents?|yuan|yen|shares?|lots?|contracts?|units?|pts?|points?|bps?|percent|pct"
+    r"|people|persons?|employees?|staff|engineers?|workers?|hires?|headcounts?|jobs?"
+    r"|million|billion|trillion|mn|bn|nm|mm|cm|km|kg|mw|gw|kw|gb|tb|mb|mhz|ghz|tons?|tonnes?|barrels?|bbl|wafers?|pcs|pieces?)(?![A-Za-z0-9])"
+    r")"
+)
+_FOLLOW_UNIT_DIRECT_RE = re.compile(r"^\s*" + _UNIT_CORE_PAT, re.I)
+_FOLLOW_PURE_RANGE_UNIT_RE = re.compile(
+    r"^(?:\s*" + _RANGE_DELIM_PAT + r"\s*" + _RANGE_NUMBER_PAT + r"){1,3}\s*" + _UNIT_CORE_PAT,
+    re.I,
+)
+_FOLLOW_TRANSITION_RANGE_UNIT_RE = re.compile(
+    r"^\s*" + _RANGE_TRANSITION_VERB_PAT + r"\s*" + _RANGE_NUMBER_PAT
+    + r"(?:\s*" + _RANGE_DELIM_PAT + r"\s*" + _RANGE_NUMBER_PAT + r"){0,2}\s*" + _UNIT_CORE_PAT,
+    re.I,
+)
+_COMMA_GROUP_FOLLOW_RE = re.compile(r"^,\d{3}(?!\d)")
+
+
+def _span_has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
+    before = text[:start]
+    after = text[end:]
+    if _COMMA_GROUP_FOLLOW_RE.match(after):
+        return True
+    if _PRECEDE_CURRENCY_RE.search(before):
+        return True
+    if _PRECEDE_VALUE_CONTEXT_RE.search(before):
+        return True
+    if _FOLLOW_UNIT_DIRECT_RE.match(after):
+        return True
+    if _FOLLOW_PURE_RANGE_UNIT_RE.match(after):
+        return True
+    return bool(_PRECEDE_RANGE_CUE_RE.search(before) and _FOLLOW_TRANSITION_RANGE_UNIT_RE.match(after))
+
+
+def _has_monetary_or_quantity_unit(text: str, start: int, end: int) -> bool:
+    if _span_has_monetary_or_quantity_unit(text, start, end):
+        return True
+    before_r = text[:start].rstrip()
+    after_l = text[end:].lstrip()
+    if before_r.endswith("(") and after_l.startswith(")"):
+        close_end = end + (len(text[end:]) - len(after_l)) + 1
+        if _span_has_monetary_or_quantity_unit(text, len(before_r) - 1, close_end):
+            return True
+    if after_l.startswith(")"):
+        open_idx = text[:start].rfind("(")
+        if open_idx > text[:start].rfind(")"):
+            close_end = end + (len(text[end:]) - len(after_l)) + 1
+            if _span_has_monetary_or_quantity_unit(text, open_idx, close_end):
+                return True
+    if before_r.endswith("(") and (
+        _PRECEDE_CURRENCY_RE.search(before_r[:-1])
+        or _PRECEDE_VALUE_CONTEXT_RE.search(before_r[:-1])
+    ):
+        return True
+    return False
+
+
+_AMBIGUOUS_SECURITY_NAMES = frozenset({"統一"})
+_AMBIGUOUS_NAME_BLOCKED_FOLLOW = {"統一": ("超", "證", "投信", "期貨", "實", "發票", "編號", "7-", "星巴克", "獅")}
+_PREFERRED_SHARE_SUFFIXES = ("甲特", "乙特", "丙特", "丁特", "特別股")
+_NAME_PREFIX_BLOCKED_FOLLOW: Mapping[str, tuple[str, ...]] = {
+    "長榮": ("航太", "航空", "航", "鋼", "國際", "儲運", "桂冠", "交響", "大學", "中學"),
+    "中鋼": ("構", "碳", "鋁", "運通", "保", "機械", "住"),
+    "台塑": ("石化", "化", "勝科", "生醫", "網", "重工"),
+    "南亞": ("電路板", "電"),
+    "宏碁": ("遊戲", "資訊", "智醫", "智通", "雲架構"),
+    "緯創": ("軟體", "醫學"),
+    "陽明": ("山", "交大", "大學", "交通", "醫"),
+    "富邦金": _PREFERRED_SHARE_SUFFIXES,
+    "國泰金": _PREFERRED_SHARE_SUFFIXES,
+    "中信金": _PREFERRED_SHARE_SUFFIXES,
+    "兆豐金": _PREFERRED_SHARE_SUFFIXES,
+    "玉山金": _PREFERRED_SHARE_SUFFIXES,
+    "開發金": _PREFERRED_SHARE_SUFFIXES,
+}
+_EXPLICIT_YEAR_CODE_COMPANIES: Mapping[str, str] = {
+    "中鋼構": "2013",
+}
+
+
+def _blocked_name_prefix_suffix(name: str, after: str) -> str:
+    for suffix in _NAME_PREFIX_BLOCKED_FOLLOW.get(name, ()):
+        if after.startswith(suffix):
+            return suffix
+    return ""
+_AMBIGUOUS_NAME_COMPANY_FOLLOW = ("企業", "集團", "公司", "食品", "飲料", "麵食", "乳品")
+_AMBIGUOUS_NAME_ADVERB_PRECEDE = frozenset("請應須需要先把將再並以可會能已未不沒非為使讓更最皆均共")
+_AMBIGUOUS_NAME_EQUITY_CUE_RE = re.compile(
+    r"^(?:\s*(?:的|之)?\s*(?:(?:(?:19|20)?\d{2}年|第[一二三四1-4]季|[QqHh][1-4]|上?下半年|(?:1[0-2]|[1-9])月|今年|去年|近期|最新)\s*)*)"
+    r"(?:財報|營收|股價|股票|個股|法說會?|毛利率?|獲利|盈餘|每股盈餘|配息|股利|股息|除權息|除息|除權|殖利率|本益比|市值|財測|目標價|漲停|跌停|庫藏股|增資|減資|併購|股東會?|資本支出|基本面|展望|籌碼|外資|法人|股權|持股|部位|表現|走勢|評等|評價|(?:eps|pe|pb|roe|roa|earnings|revenue|dividend|stock|shares|valuation|margin|guidance|capex)(?![a-z0-9]))",
+    re.I,
+)
+_AMBIGUOUS_NAME_STOCK_PRECEDE_RE = re.compile(
+    r"(?:台股|個股|標的|成分股|權值股|股票|買進|賣出|加碼|減碼|持有|做多|放空|看多|看空)\s*[:：]?\s*$"
+)
+_AMBIGUOUS_NAME_PEER_PRECEDE_RE = re.compile(r"[、,，/與和及跟]\s*$")
+_AMBIGUOUS_NAME_CLAUSE_END_RE = re.compile(r"^(?:\s*$|\s*[?？。，,、；;！!）)])")
+
+
+def _is_valid_security_name_mention(
+    masked_zh: str, name: str, idx: int, prior_hits: Sequence[tuple[int, str]]
+) -> bool:
+    if name not in _AMBIGUOUS_SECURITY_NAMES:
+        return True
+    if masked_zh.strip() == name:
+        return True
+    before = masked_zh[:idx]
+    after = masked_zh[idx + len(name):]
+    after_l = after.lstrip()
+    if any(after_l.lower().startswith(b.lower()) for b in _AMBIGUOUS_NAME_BLOCKED_FOLLOW.get(name, ())):
+        return False
+    if any(after_l.startswith(c) for c in _AMBIGUOUS_NAME_COMPANY_FOLLOW):
+        return True
+    prev_char = before.rstrip()[-1:]
+    if prev_char not in _AMBIGUOUS_NAME_ADVERB_PRECEDE and _AMBIGUOUS_NAME_EQUITY_CUE_RE.match(after):
+        return True
+    if _AMBIGUOUS_NAME_STOCK_PRECEDE_RE.search(before):
+        return True
+    if prior_hits and _AMBIGUOUS_NAME_PEER_PRECEDE_RE.search(before) and _AMBIGUOUS_NAME_CLAUSE_END_RE.match(after):
+        return True
+    return False
+
+
+_NAME_FOLLOW_PAREN_CODE_RE = re.compile(
+    r"^(?P<tail>[^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']*)"
+    r"[」』】》〉\"']?\s*"
+    r"(?P<p_span>\(\s*"
+    r"(?:(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*)?"
+    r"(?P<code>[0-9]{4,6}[A-Z]?)"
+    r"(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\))",
+    re.I,
+)
+_NAME_FOLLOW_EXPLICIT_CODE_RE = re.compile(
+    r"^(?P<tail>[^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']+)"
+    r"(?:"
+    r"\s*(?<![A-Za-z0-9])(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*(?P<code1>[0-9]{4,6}[A-Z]?)(?![A-Za-z0-9])"
+    r"|\s*(?<![A-Za-z0-9.])(?P<code2>[0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))(?![A-Za-z0-9])"
+    r"|\s+(?P<code3>[0-9]{4,6}[A-Z]?)(?![A-Za-z0-9.])"
+    r")",
+    re.I,
+)
+_NON_COMPANY_SUFFIX_CHARS = frozenset(
+    "與和及跟或比較對勝優遜從至到的之在於被由把將為向給讓是有無不非未已也都均皆又再而但卻若如以等"
+)
+_NON_COMPANY_SUFFIX_WORDS = (
+    "vs", "v.s", "and", "or", "versus",
+    "轉投資", "子公司", "母公司", "旗下", "供應", "客戶", "對手", "競爭", "合作", "夥伴",
+    "併購", "收購", "入股", "持股", "投資", "代工", "委外", "法說", "財報", "營收",
+    "股價", "目標價", "毛利", "獲利", "盈餘", "配息", "股利", "股息", "殖利率", "本益比",
+    "市值", "展望", "表現", "走勢", "評等", "評價", "上調", "下調", "調升", "調降",
+    "看好", "看壞", "買進", "賣出", "加碼", "減碼", "提到", "宣布", "發表", "公布",
+    "今年", "去年", "明年", "近期", "最新",
+    "擴廠", "擴產", "徵才", "招募", "聘用", "擴編", "裁員", "新增", "增加", "減少",
+    "建廠", "設廠", "投產", "量產", "調漲", "漲價", "降價", "買超", "賣超",
+    "挑戰", "突破", "跌破", "站上", "上看", "下看",
+    "年報", "季報", "半年報", "月報", "簡報", "報告", "摘要", "新聞", "公告", "重訊",
+    "股東會", "研究", "分析", "重點", "回顧", "議題", "策略", "風險", "營運", "業績",
+    "訂單", "出貨", "行情", "盤勢",
+)
+
+
+def _is_company_name_suffix(tail: str, codes_by_name: Mapping[str, str]) -> bool:
+    if not tail:
+        return True
+    if len(tail) > 8:
+        return False
+    if any(ch in _NON_COMPANY_SUFFIX_CHARS for ch in tail):
+        return False
+    tail_low = tail.lower()
+    if any(word in tail_low for word in _NON_COMPANY_SUFFIX_WORDS):
+        return False
+    return not any(other_name in tail for other_name in codes_by_name)
+
+
+_NAME_PRECEDE_CODE_RE = re.compile(
+    r"(?:"
+    r"(?P<p_span>\(\s*(?:(?P<p_exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*)?(?P<p_code>[0-9]{4,6}[A-Z]?)(?P<p_sfx>\.(?:TWSE|TPEX|TWO|TW))?\s*\))\s*"
+    r"|(?<![A-Za-z0-9])(?P<exch>TWSE|TPEX|TPE|TW|OTC|TAI)\s*:\s*(?P<code1>[0-9]{4,6}[A-Z]?)(?:\s*[-:/]\s*|\s*)"
+    r"|(?<![A-Za-z0-9.])(?P<code2>[0-9]{4,6}[A-Z]?)(?P<sfx>\.(?:TWSE|TPEX|TWO|TW))(?:\s*[-:/]\s*|\s*)"
+    r"|(?<![A-Za-z0-9.])(?P<code3>[0-9]{4,6}[A-Z]?)(?:\s*[-:/]\s*|\s*)"
+    r")[「『【《〈\"']?$",
+    re.I,
+)
+_NAME_EXTENSION_TOKEN_RE = re.compile(r"^([^\s()\[\]{},、;:。!?/\\|&+~—「」『』【】《》〈〉\"']+)")
+_PRECEDE_CODE_NON_EXTENSION_WORDS = _NON_COMPANY_SUFFIX_WORDS + (
+    "海運", "貨櫃", "運價", "資本支出", "基本面", "籌碼", "外資", "法人",
+    "股權", "部位", "擴產", "產能", "盤價", "權重", "集團", "企業", "公司",
+    "電腦", "塑膠", "投控", "資通",
+)
+
+
+def _starts_with_company_name_extension(
+    name: str, after: str, codes_by_name: Mapping[str, str]
+) -> tuple[bool, str]:
+    if not after:
+        return False, ""
+    blocked = _blocked_name_prefix_suffix(name, after)
+    if blocked:
+        return True, blocked
+    token_m = _NAME_EXTENSION_TOKEN_RE.match(after)
+    if not token_m:
+        return False, ""
+    if after[0] in _NON_COMPANY_SUFFIX_CHARS:
+        return False, ""
+    after_low = after.lower()
+    if any(after_low.startswith(w) for w in _PRECEDE_CODE_NON_EXTENSION_WORDS):
+        return False, ""
+    if any(after.startswith(other_name) for other_name in codes_by_name):
+        return False, ""
+    token = token_m.group(1)
+    if _is_company_name_suffix(token, codes_by_name):
+        return True, token
+    return True, ""
+
+
+def _explicit_different_code_after_name(
+    orig_zh: str,
+    name: str,
+    code: str,
+    idx: int,
+    codes_by_name: Mapping[str, str],
+    explicit_codes: frozenset[str],
+) -> Optional[tuple[int, str, str]]:
+    after_start = idx + len(name)
+    after = orig_zh[after_start:]
+    m = _NAME_FOLLOW_PAREN_CODE_RE.match(after)
+    if m:
+        tail = m.group("tail")
+        other_code = m.group("code").upper()
+        c_start = after_start + m.start("code")
+        p_start = after_start + m.start("p_span")
+        p_end = after_start + m.end("p_span")
+        has_exchange = bool(m.group("exch") or m.group("sfx"))
+        year_ok = (
+            (not _is_probable_year(other_code))
+            or has_exchange
+            or (other_code in explicit_codes)
+            or (_EXPLICIT_YEAR_CODE_COMPANIES.get(name + tail) == other_code)
+        )
+        if (
+            other_code != code
+            and year_ok
+            and not (not has_exchange and _has_monetary_or_quantity_unit(orig_zh, p_start, p_end))
+            and _is_company_name_suffix(tail, codes_by_name)
+        ):
+            return c_start, other_code, (name + tail) if tail else ""
+    m = _NAME_FOLLOW_EXPLICIT_CODE_RE.match(after)
+    if m:
+        tail = m.group("tail")
+        code_group = "code1" if m.group("code1") else ("code2" if m.group("code2") else "code3")
+        other_code = m.group(code_group).upper()
+        has_exchange = bool(m.group("exch") or m.group("sfx"))
+        c_start = after_start + m.start(code_group)
+        c_end = after_start + m.end(code_group)
+        followed_by_year_unit = orig_zh[c_end:].lstrip().startswith("年")
+        year_ok = (
+            (not _is_probable_year(other_code))
+            or has_exchange
+            or (other_code in explicit_codes)
+            or (
+                _EXPLICIT_YEAR_CODE_COMPANIES.get(name + tail) == other_code
+                and not followed_by_year_unit
+            )
+        )
+        if (
+            other_code != code
+            and not (code_group == "code3" and _has_monetary_or_quantity_unit(orig_zh, c_start, c_end))
+            and year_ok
+            and _is_company_name_suffix(tail, codes_by_name)
+        ):
+            return c_start, other_code, name + tail
+    return None
+
+
+def _explicit_different_code_before_name(
+    orig_zh: str,
+    name: str,
+    code: str,
+    idx: int,
+    codes_by_name: Mapping[str, str],
+    known_codes: set[str],
+    explicit_codes: frozenset[str],
+) -> Optional[tuple[int, str, str]]:
+    before = orig_zh[:idx]
+    after = orig_zh[idx + len(name):]
+    m = _NAME_PRECEDE_CODE_RE.search(before)
+    if not m:
+        return None
+    if m.group("p_code"):
+        code_group = "p_code"
+    elif m.group("code1"):
+        code_group = "code1"
+    elif m.group("code2"):
+        code_group = "code2"
+    else:
+        code_group = "code3"
+    other_code = m.group(code_group).upper()
+    c_start = m.start(code_group)
+    is_paren = code_group == "p_code"
+    is_bare = code_group == "code3"
+    span_start = m.start("p_span") if is_paren else m.start(code_group)
+    span_end = m.end("p_span") if is_paren else m.end(code_group)
+    has_exchange = bool(m.group("p_exch") or m.group("p_sfx") or m.group("exch") or m.group("sfx"))
+    if other_code == code or other_code in known_codes:
+        return None
+    if (is_bare or (is_paren and not has_exchange)) and _has_monetary_or_quantity_unit(
+        orig_zh, span_start, span_end
+    ):
+        return None
+    is_ext, ext_suffix = _starts_with_company_name_extension(name, after, codes_by_name)
+    if not is_ext:
+        return None
+    year_ok = (
+        (not _is_probable_year(other_code))
+        or has_exchange
+        or (other_code in explicit_codes)
+        or (bool(ext_suffix) and _EXPLICIT_YEAR_CODE_COMPANIES.get(name + ext_suffix) == other_code)
+    )
+    if not year_ok:
+        return None
+    if other_code.startswith("00") and not _blocked_name_prefix_suffix(name, after):
+        return None
+    return c_start, other_code, (name + ext_suffix) if ext_suffix else ""
+
+
+def _surface_underlying_name(value: Any, code: str) -> str:
+    """Return a non-canonical surface name (e.g. 臺積電) when an explicit underlying carries one."""
+    canonical = _security_names_by_code().get(code)
+    if not canonical:
+        return ""
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not raw:
+        return ""
+    stripped = _EXCHANGE_PREFIX_RE.sub("", raw).strip()
+    candidate = re.sub(r"\s*\([^)]*\)\s*$", "", stripped).strip()
+    if candidate and candidate != canonical and candidate.replace("臺", "台") == canonical:
+        return candidate
+    return ""
+
+
+def _extract_question_underlyings_with_surface(
+    typed: str, *, explicit_codes: Iterable[str] = ()
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Extract security codes and any non-canonical surface names (e.g. 臺積電) from a typed question."""
+    text = unicodedata.normalize("NFKC", str(typed or ""))
+    if not text:
+        return [], {}
+    collisions = _security_name_collisions_for(str(_SECURITY_VOCABULARY))
+    masked = text
+    masked_zh = text.replace("臺", "台")
+    for phrase in sorted(collisions, key=len, reverse=True):
+        norm_phrase = unicodedata.normalize("NFKC", phrase)
+        if not norm_phrase:
+            continue
+        masked = re.sub(
+            re.escape(norm_phrase),
+            lambda m: " " * (m.end() - m.start()),
+            masked,
+            flags=re.I,
+        )
+        zh_phrase = norm_phrase.replace("臺", "台")
+        masked_zh = re.sub(
+            re.escape(zh_phrase),
+            lambda m: " " * (m.end() - m.start()),
+            masked_zh,
+            flags=re.I,
+        )
+    orig_zh = masked_zh
+    explicit_code_set = frozenset(str(c).strip().upper() for c in explicit_codes if str(c).strip())
+    hits: list[tuple[int, str]] = []
+    surface_by_code: dict[str, list[str]] = {}
+    known_codes = set(_security_names_by_code())
+    codes_by_name = _security_codes_by_name()
+    for name in sorted(codes_by_name, key=len, reverse=True):
+        code = codes_by_name[name]
+        start = 0
+        while True:
+            idx = masked_zh.find(name, start)
+            if idx < 0:
+                break
+            bound = _explicit_different_code_after_name(
+                orig_zh, name, code, idx, codes_by_name, explicit_code_set
+            ) or _explicit_different_code_before_name(
+                orig_zh, name, code, idx, codes_by_name, known_codes, explicit_code_set
+            )
+            if bound is not None:
+                c_start, other_code, suppressed_full = bound
+                hits.append((c_start, other_code))
+                if suppressed_full:
+                    masked_zh = re.sub(
+                        re.escape(suppressed_full),
+                        lambda m: " " * (m.end() - m.start()),
+                        masked_zh,
+                    )
+                else:
+                    masked_zh = _mask_span(masked_zh, idx, idx + len(name))
+                start = idx + len(name)
+                continue
+            blocked_suffix = _blocked_name_prefix_suffix(name, orig_zh[idx + len(name):])
+            if blocked_suffix:
+                masked_zh = _mask_span(masked_zh, idx, idx + len(name) + len(blocked_suffix))
+                start = idx + len(name) + len(blocked_suffix)
+                continue
+            if _is_valid_security_name_mention(masked_zh, name, idx, hits):
+                surface = text[idx:idx + len(name)]
+                if surface != name:
+                    variants = surface_by_code.setdefault(code, [])
+                    if surface not in variants:
+                        variants.append(surface)
+                hits.append((idx, code))
+                masked_zh = _mask_span(masked_zh, idx, idx + len(name))
+            start = idx + len(name)
+    for m in _QUESTION_SUFFIX_CODE_RE.finditer(masked):
+        hits.append((m.start(1), m.group(1).upper()))
+    for m in _QUESTION_PREFIX_CODE_RE.finditer(masked):
+        hits.append((m.start(1), m.group(1).upper()))
+    for m in _QUESTION_PAREN_CODE_RE.finditer(masked):
+        code = m.group(1).upper()
+        has_sfx = bool(m.group("sfx"))
+        if (
+            (not _is_probable_year(code) or has_sfx)
+            and (has_sfx or not _has_monetary_or_quantity_unit(masked, m.start(), m.end()))
+        ):
+            hits.append((m.start(1), code))
+    for m in _QUESTION_BARE_CODE_RE.finditer(masked):
+        code = m.group(1).upper()
+        if (
+            (code.startswith("00") or (code in known_codes and not _is_probable_year(code)))
+            and not _has_monetary_or_quantity_unit(masked, m.start(1), m.end(1))
+        ):
+            hits.append((m.start(1), code))
+    out: list[str] = []
+    for _pos, code in sorted(hits, key=lambda pair: pair[0]):
+        if code not in out:
+            out.append(code)
+    return out, surface_by_code
+
+
+def _extract_question_underlyings(typed: str, *, explicit_codes: Iterable[str] = ()) -> list[str]:
+    """Extract security codes mentioned by name or code in a typed question (collision- and year-safe)."""
+    codes, _surfaces = _extract_question_underlyings_with_surface(typed, explicit_codes=explicit_codes)
+    return codes
 
 
 def _mechanism_terms(kind: str) -> list:
@@ -441,13 +1046,27 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
                             persona_instruments: Optional[Callable[[], Sequence[str]]] = None) -> dict:
     """The one place the Search evidence question is built (all composing call sites).
 
-    Underlyings: the subject, then registry entries already read by the facts group, then - only when both are
-    empty - the persona record (``persona_instruments`` is called at most once).  Returns ``{"query": "", ...,
-    "missing": [...]}`` when neither an underlying nor a mechanism is known: the caller then sends nothing.
+    Underlyings: the subject, then any names/codes mentioned in the typed question, then registry entries already
+    read by the facts group, then - only when all of those are empty - the persona record (``persona_instruments``
+    is called at most once).  Returns ``{"query": "", ..., "missing": [...]}`` when neither an underlying nor a
+    mechanism is known: the caller then sends nothing.
     """
+    raw_typed = (
+        _scrub_internal_ids(" ".join(unicodedata.normalize("NFKC", str(subject.question or "")).split()))[:200]
+        if subject.question
+        else ""
+    )
+    subject_codes = [c for c in (normalize_underlying(v) for v in subject.underlyings) if c]
+    question_codes, question_surfaces = (
+        _extract_question_underlyings_with_surface(raw_typed, explicit_codes=subject_codes)
+        if raw_typed
+        else ([], {})
+    )
+    typed = raw_typed if (len(raw_typed.replace(" ", "")) >= 4 or question_codes) else ""
     codes: list = []
     source = ""
-    for label, values in (("subject", subject.underlyings), ("registry", registry_underlyings)):
+    for label, values in (("subject", subject.underlyings), ("subject", question_codes),
+                          ("registry", registry_underlyings)):
         for v in values:
             c = normalize_underlying(v)
             if c and c not in codes:
@@ -460,12 +1079,23 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
                 codes.append(c)
                 source = "persona_record"
     codes = codes[:_MAX_QUESTION_UNDERLYINGS]
+    surface_by_code: dict[str, list[str]] = {}
+    for v in subject.underlyings:
+        c = normalize_underlying(v)
+        if c and c in codes:
+            surface = _surface_underlying_name(v, c)
+            if surface:
+                variants = surface_by_code.setdefault(c, [])
+                if surface not in variants:
+                    variants.append(surface)
+    for c in codes:
+        for surface in question_surfaces.get(c, ()):
+            variants = surface_by_code.setdefault(c, [])
+            if surface not in variants:
+                variants.append(surface)
     kinds = list(dict.fromkeys(str(k).strip() for k in registry_mechanisms if str(k).strip()))[:2]
     mechanism_words = list(dict.fromkeys(w for k in kinds for w in _mechanism_terms(k)))
     phrases = [" ".join(str(k).lower().replace("-", "_").split("_")) for k in kinds]
-    typed = _scrub_internal_ids(" ".join(str(subject.question or "").split()))[:200] if subject.question else ""
-    if len(typed.replace(" ", "")) < 4:
-        typed = ""
     out: dict = {"version": QUESTION_VERSION, "query": "", "keyword_terms": [], "underlyings": codes,
                  "mechanism_terms": mechanism_words, "underlying_source": source}
     if not codes and not mechanism_words:
@@ -475,9 +1105,16 @@ def build_evidence_question(subject: Subject, *, registry_underlyings: Sequence[
     labels = [f"{names[c]} ({c})" if c in names else c for c in codes]
     keyword_terms: list = []
     for c in codes:
-        for term in ((names[c],) if c in names else ()) + (c,):
+        primary_name = surface_by_code[c][0] if surface_by_code.get(c) else names.get(c)
+        for term in ((primary_name,) if primary_name else ()) + (c,):
             if term not in keyword_terms:
                 keyword_terms.append(term)
+    for c in codes:
+        if c in names and names[c] not in keyword_terms:
+            keyword_terms.append(names[c])
+        for surface in surface_by_code.get(c, ()):
+            if surface not in keyword_terms:
+                keyword_terms.append(surface)
     mechanism = " and ".join(phrases)
     if labels:
         sentence = "Recent news, filings and research about " + ", ".join(labels)
@@ -1326,6 +1963,346 @@ def _persona_instruments_reader(owners: Owners, subject: Subject) -> Callable[[]
     return read
 
 
+_EVIDENCE_TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
+_EXPLICIT_TEST_MARKER_RE = re.compile(r"(?<![a-z0-9])(?:l12-e2e|e2e|synthetic|test-origin|fixture)(?![a-z0-9])", re.I)
+_EXPLICIT_STRONG_REF_MARKER_RE = re.compile(r"(?<![a-z0-9])(?:l12-e2e|test-origin)(?![a-z0-9])", re.I)
+_EXPLICIT_TEST_REF_PREFIXES = (
+    "fixture://",
+    "synthetic://",
+    "test-origin://",
+    "e2e://",
+    "test://",
+    "urn:pantheon:l12-e2e:",
+    "urn:pantheon:e2e:",
+    "urn:pantheon:fixture:",
+    "urn:pantheon:synthetic:",
+    "urn:pantheon:test-origin:",
+)
+_EXPLICIT_TEST_CONNECTOR_PREFIXES = ("conn-l12-e2e-", "hosted-all12-")
+_EXPLICIT_TEST_DATA_ORIGINS = frozenset({"test", "fixture", "synthetic", "test-origin", "e2e"})
+_EXPLICIT_TEST_METADATA_KEYS = ("e2e_task_id", "e2e_run_token")
+_EXPLICIT_TEST_PROVIDER_MARKER = "l12 deployed e2e"
+_DEDUPE_REF_PREFIXES = ("url:", "content:", "doi:", "repo:")
+_TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid"})
+
+
+def _is_test_excerpt(item: Mapping[str, Any]) -> bool:
+    blob = " ".join(
+        str(item.get(k) or "") for k in ("item_id", "id", "source_id", "text", "summary", "excerpt")
+    ).lower()
+    return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
+
+
+def _has_visible_test_id(item: Mapping[str, Any]) -> bool:
+    """True when both case-file and cited-evidence probes detect the test marker on the item's id."""
+    blob = " ".join(str(item.get(k) or "") for k in ("item_id", "source_id")).lower()
+    return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
+
+
+def _is_explicit_test_ref(value: Any) -> bool:
+    low = str(value or "").strip().lower()
+    if not low:
+        return False
+    unwrapped = low
+    for prefix in _DEDUPE_REF_PREFIXES:
+        if unwrapped.startswith(prefix):
+            unwrapped = unwrapped[len(prefix):]
+            break
+    if low.startswith(_EXPLICIT_TEST_REF_PREFIXES) or unwrapped.startswith(_EXPLICIT_TEST_REF_PREFIXES):
+        return True
+    if _EXPLICIT_STRONG_REF_MARKER_RE.search(unwrapped):
+        return True
+    if not unwrapped.startswith(("http://", "https://")) and _EXPLICIT_TEST_MARKER_RE.search(unwrapped):
+        return True
+    return False
+
+
+def _has_explicit_test_provenance(mapping: Any) -> bool:
+    if not isinstance(mapping, Mapping):
+        return False
+    if mapping.get("is_test") is True or mapping.get("test_only") is True or mapping.get("_index_test_origin") is True:
+        return True
+    if str(mapping.get("data_origin") or "").strip().lower() in _EXPLICIT_TEST_DATA_ORIGINS:
+        return True
+    connector_id = str(mapping.get("connector_id") or "").strip()
+    if connector_id and (
+        connector_id.lower().startswith(_EXPLICIT_TEST_CONNECTOR_PREFIXES)
+        or _EXPLICIT_TEST_MARKER_RE.search(connector_id)
+    ):
+        return True
+    if any(mapping.get(k) for k in _EXPLICIT_TEST_METADATA_KEYS):
+        return True
+    if _EXPLICIT_TEST_PROVIDER_MARKER in str(mapping.get("provider") or "").lower():
+        return True
+    return False
+
+
+def _is_raw_test_source(
+    sid: Any,
+    matched: Mapping[str, Any],
+    result: Mapping[str, Any],
+    raw_excerpt: Any,
+) -> bool:
+    # Check 1: probe parity + pre-clip raw text.
+    probe_blob = " ".join(
+        str(v)
+        for v in (
+            sid,
+            matched.get("excerpt"),
+            matched.get("text"),
+            matched.get("summary"),
+            result.get("answer_context"),
+            raw_excerpt,
+        )
+        if v is not None
+    ).lower()
+    if any(marker in probe_blob for marker in _EVIDENCE_TEST_MARKERS):
+        return True
+
+    # Check 2: explicit provenance flags and source/content references.
+    for mapping in (matched, result, matched.get("metadata"), result.get("metadata")):
+        if _has_explicit_test_provenance(mapping):
+            return True
+    for ref_key in ("source_dedupe_key", "canonical_url", "source_url", "url", "content_ref", "page_ref"):
+        if _is_explicit_test_ref(matched.get(ref_key)) or _is_explicit_test_ref(result.get(ref_key)):
+            return True
+
+    # Check 3: token-bounded check on extra raw identifiers (avoid matching hex hash substrings like e2e).
+    for raw_id in (
+        matched.get("item_id"),
+        matched.get("id"),
+        matched.get("object_id"),
+        matched.get("knowledge_object_id"),
+        matched.get("evidence_id"),
+        matched.get("evidence_item_id"),
+        matched.get("source_id"),
+        result.get("result_id"),
+        result.get("evidence_bundle_id"),
+    ):
+        if raw_id is not None and _EXPLICIT_TEST_MARKER_RE.search(str(raw_id)):
+            return True
+    return False
+
+
+def _normalize_page_ref(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith(("url:http://", "url:https://")):
+        raw = raw[4:]
+    if raw.lower().startswith(("http://", "https://")):
+        try:
+            parts = urllib.parse.urlsplit(raw)
+            scheme = parts.scheme.lower()
+            host = (parts.hostname or "").lower()
+            if host:
+                port = parts.port
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+                    netloc = f"{host}:{port}"
+                else:
+                    netloc = host
+                if parts.username is not None:
+                    auth = urllib.parse.quote(parts.username, safe="")
+                    if parts.password is not None:
+                        auth += ":" + urllib.parse.quote(parts.password, safe="")
+                    netloc = f"{auth}@{netloc}"
+                path = parts.path or "/"
+                if path != "/":
+                    path = path.rstrip("/") or "/"
+                query_pairs = [
+                    (k, v)
+                    for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+                    if k.lower() not in _TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
+                ]
+                query_pairs.sort()
+                query = urllib.parse.urlencode(query_pairs)
+                # Preserve URL fragments so distinct forum/board post fragments stay separate pages.
+                return urllib.parse.urlunsplit((scheme, netloc, path, query, parts.fragment))
+        except ValueError:
+            return raw
+    return raw
+
+
+def _evidence_page_key(item: Mapping[str, Any]) -> str:
+    citations = item.get("citations")
+    first_citation = citations[0] if isinstance(citations, list) and citations else None
+    for value in (item.get("page_ref"), first_citation, item.get("source_id")):
+        norm = _normalize_page_ref(value)
+        if norm:
+            return "ref:" + norm
+    return "item:" + str(item.get("item_id") or "")
+
+
+def _raw_evidence_page_key(item: Mapping[str, Any]) -> str:
+    """Exact probe-parity page key (without URL normalization) for inflation safety checks."""
+    citations = item.get("citations")
+    first_citation = citations[0] if isinstance(citations, list) and citations else None
+    for value in (item.get("page_ref"), first_citation, item.get("source_id")):
+        if value:
+            return "ref:" + str(value)
+    return "item:" + str(item.get("item_id") or "")
+
+
+def _evidence_text_key(item: Mapping[str, Any]) -> str:
+    return " ".join(str(item.get("excerpt") or "").lower().split())
+
+
+def _matched_evidence_term(excerpt: str, terms: Sequence[str]) -> Optional[str]:
+    body = str(excerpt or "").lower()
+    return next((t for t in terms if t and t.lower() in body), None)
+
+
+def _first_non_empty_text(*values: Any) -> Any:
+    first_present: Any = None
+    for val in values:
+        if val is None:
+            continue
+        if first_present is None:
+            first_present = val
+        if not isinstance(val, str) or val.strip():
+            return val
+    return "" if first_present is None else first_present
+
+
+def _select_evidence_excerpt(raw: Any, limit: int, terms: Sequence[str]) -> str:
+    s = raw if isinstance(raw, str) else json.dumps(raw, sort_keys=True, default=str, ensure_ascii=False)
+    s = " ".join(s.split())
+    if len(s) <= limit:
+        return s
+    prefix = _clip(s, limit)
+    if not terms or _matched_evidence_term(prefix, terms) is not None:
+        return prefix
+    lowered = s.lower()
+    found: Optional[tuple[int, int]] = None
+    for term in terms:
+        t_low = term.lower()
+        if not t_low:
+            continue
+        pos = lowered.find(t_low)
+        if pos >= 0 and (found is None or pos < found[0]):
+            found = (pos, len(term))
+    if found is None:
+        return prefix
+    hit_pos, hit_len = found
+    if limit < hit_len + 2:
+        return prefix
+    inner = limit - 2
+    start = max(0, hit_pos - max(0, (inner - hit_len) // 3))
+    if start + inner >= len(s):
+        end = len(s)
+        start = max(0, end - (limit - 1))
+    else:
+        end = start + inner
+    window = ("…" if start > 0 else "") + s[start:end] + ("…" if end < len(s) else "")
+    if len(window) <= limit and _matched_evidence_term(window, terms) is not None:
+        return window
+    return prefix
+
+
+def _candidate_score(item: Mapping[str, Any]) -> float:
+    score = item.get("retrieval_score")
+    return (
+        float(score)
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and score == score
+        else float("-inf")
+    )
+
+
+def _select_evidence_items(candidates: Sequence[dict], terms: Sequence[str]) -> list[dict]:
+    best_edge: dict[tuple[str, str], tuple[float, int, dict]] = {}
+    for idx, item in enumerate(candidates):
+        if _is_test_excerpt(item):
+            continue
+        text_key = _evidence_text_key(item)
+        if not text_key:
+            continue
+        page_key = _evidence_page_key(item)
+        score = _candidate_score(item)
+        edge_key = (page_key, text_key)
+        prev = best_edge.get(edge_key)
+        if prev is None or (-score, idx) < (-prev[0], prev[1]):
+            best_edge[edge_key] = (score, idx, item)
+
+    adj: dict[str, list[tuple[str, float, int, dict]]] = {}
+    text_matched: dict[str, bool] = {}
+    for (page_key, text_key), (score, idx, item) in best_edge.items():
+        adj.setdefault(text_key, []).append((page_key, score, idx, item))
+        if text_key not in text_matched:
+            text_matched[text_key] = _matched_evidence_term(str(item.get("excerpt") or ""), terms) is not None
+
+    text_meta: dict[str, tuple[int, float, int]] = {}
+    for text_key, edges in adj.items():
+        edges.sort(key=lambda e: (-e[1], e[2]))
+        text_meta[text_key] = (0 if text_matched[text_key] else 1, -edges[0][1], edges[0][2])
+
+    # Transversal matroid order: matching texts first maximizes both match count and cardinality.
+    ordered_texts = sorted(adj, key=lambda tk: text_meta[tk])
+    page_to_text: dict[str, str] = {}
+    text_to_edge: dict[str, tuple[str, float, int, dict]] = {}
+
+    def augment(text_key: str, visited_pages: set[str]) -> bool:
+        for edge in adj[text_key]:
+            page_key = edge[0]
+            if page_key in visited_pages or page_key in page_to_text:
+                continue
+            page_to_text[page_key] = text_key
+            text_to_edge[text_key] = edge
+            return True
+        for edge in adj[text_key]:
+            page_key = edge[0]
+            if page_key in visited_pages:
+                continue
+            visited_pages.add(page_key)
+            other_text = page_to_text[page_key]
+            if augment(other_text, visited_pages):
+                page_to_text[page_key] = text_key
+                text_to_edge[text_key] = edge
+                return True
+        return False
+
+    for text_key in ordered_texts:
+        augment(text_key, set())
+
+    selected_edges = sorted(
+        text_to_edge.values(),
+        key=lambda e: (0 if text_matched[_evidence_text_key(e[3])] else 1, -e[1], e[2]),
+    )
+    selected = [edge[3] for edge in selected_edges]
+    selected_item_ids = {str(item.get("item_id") or "") for item in selected}
+    selected_texts = {_evidence_text_key(item) for item in selected}
+    selected_raw_pages = {_raw_evidence_page_key(item) for item in selected}
+
+    fallback_tail: list[tuple[int, float, int, dict]] = []
+    for idx, item in enumerate(candidates):
+        if _is_test_excerpt(item):
+            continue
+        if str(item.get("page_ref") or "").strip():
+            continue
+        item_id = str(item.get("item_id") or "")
+        if item_id in selected_item_ids:
+            continue
+        text_key = _evidence_text_key(item)
+        if not text_key or text_key in selected_texts:
+            continue
+        if _raw_evidence_page_key(item) not in selected_raw_pages:
+            continue
+        is_match = _matched_evidence_term(str(item.get("excerpt") or ""), terms) is not None
+        fallback_tail.append((0 if is_match else 1, -_candidate_score(item), idx, item))
+
+    fallback_tail.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    for _match_rank, _neg_score, _idx, item in fallback_tail:
+        item_id = str(item.get("item_id") or "")
+        text_key = _evidence_text_key(item)
+        if item_id in selected_item_ids or text_key in selected_texts:
+            continue
+        selected.append(item)
+        selected_item_ids.add(item_id)
+        selected_texts.add(text_key)
+    return selected
+
+
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
               facts: Optional[_Group] = None) -> None:
     question = build_evidence_question(
@@ -1373,16 +2350,62 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
         g.missing("search_gateway", exc.reason)
         return
     mode = str(resp.get("retrieval_mode") or "unreported")
+    terms = [str(t) for t in [*question["keyword_terms"], *question["mechanism_terms"]] if t]
+    candidates: list[dict] = []
+    visible_test_candidates: list[dict] = []
     for res in resp.get("results") or []:
-        for m in res.get("matched_items") or []:
-            sid = m.get("object_id") or m.get("evidence_id") or m.get("id") or res.get("result_id")
-            g.items.append(_item("evidence", "search_excerpt", "search", sid,
-                                 m.get("excerpt") or m.get("text") or m.get("summary") or res.get("answer_context"),
-                                 score=res.get("relevance_score"), mode=mode, budgets=budgets,
-                                 citations=list(res.get("citations") or []),
-                                 evidence_bundle_id=res.get("evidence_bundle_id"),
-                                 subject_fields={"search_query": query},
-                                 page_ref=_page_ref(m, res)))
+        matched_list = list(res.get("matched_items") or [])
+        if (
+            not matched_list
+            and isinstance(res.get("answer_context"), str)
+            and res["answer_context"].strip()
+            and res.get("result_id")
+        ):
+            matched_list = [{}]
+        for m in matched_list:
+            sid = (
+                m.get("object_id")
+                or m.get("knowledge_object_id")
+                or m.get("evidence_id")
+                or m.get("evidence_item_id")
+                or m.get("id")
+                or res.get("result_id")
+            )
+            raw_excerpt = _first_non_empty_text(
+                m.get("excerpt"), m.get("text"), m.get("summary"), res.get("answer_context")
+            )
+            is_raw_test = _is_raw_test_source(sid, m, res, raw_excerpt)
+            excerpt = _select_evidence_excerpt(raw_excerpt, budgets.max_excerpt_chars, terms)
+            if not excerpt.strip():
+                continue
+            raw_citations = res.get("citations")
+            citations = (
+                list(raw_citations)
+                if isinstance(raw_citations, (list, tuple)) and raw_citations
+                else ([m["citation_label"]] if m.get("citation_label") else [])
+            )
+            built = _item("evidence", "search_excerpt", "search", sid, excerpt,
+                          score=res.get("relevance_score"), mode=mode, budgets=budgets,
+                          citations=citations,
+                          evidence_bundle_id=res.get("evidence_bundle_id"),
+                          subject_fields={"search_query": query},
+                          page_ref=_page_ref(m, res))
+            if is_raw_test:
+                if _has_visible_test_id(built):
+                    visible_test_candidates.append(built)
+                continue
+            candidates.append(built)
+    selected = _select_evidence_items(candidates, terms)
+    if selected:
+        g.items.extend(selected)
+    elif visible_test_candidates:
+        seen_test_ids: set[str] = set()
+        for item in visible_test_candidates:
+            item_id = str(item.get("item_id") or "")
+            if item_id in seen_test_ids:
+                continue
+            seen_test_ids.add(item_id)
+            g.items.append(item)
     if resp.get("results_incomplete") is True:
         raw_reason = str(resp.get("incomplete_reason") or "").strip()
         reason_code = (

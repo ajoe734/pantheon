@@ -354,17 +354,10 @@ class IndustryClassificationListRefused(ValueError):
         return {"venue": self.venue, "received": self.received, "stored": self.stored, "reason": self.reason}
 
 
-def _mtime_ns(path: Path) -> int:
-    try:
-        return path.stat().st_mtime_ns
-    except OSError:
-        return 0
-
-
 def _industry_venue_files(
     root: str | Path, venue: str, as_of: date | None = None, unreadable: list[Path] | None = None,
 ) -> Iterator[tuple[Path, dict[str, str]]]:
-    """Stored run files of ``venue``, newest first, parsed only as far as the caller reads: (path, {symbol: code}).
+    """Stored run files of ``venue``, newest observation first within each UTC partition: (path, {symbol: code}).
 
     ``as_of`` keeps lists observed (``observed_at``, Taipei date) on or before that day. The partition name is the
     UTC date, which is never later than the Taipei date, so a later partition is skipped without opening it.
@@ -375,7 +368,8 @@ def _industry_venue_files(
     for partition in sorted((p for p in base.iterdir() if p.is_dir() and p.name.startswith("date=")), reverse=True):
         if as_of is not None and partition.name > f"date={as_of.isoformat()}":
             continue
-        for path in sorted(partition.glob("*.jsonl"), key=lambda p: (_mtime_ns(p), p.name), reverse=True):
+        candidates = []
+        for path in partition.glob("*.jsonl"):
             rows: list[Mapping[str, Any]] = []
             try:
                 with path.open(encoding="utf-8") as handle:
@@ -386,19 +380,24 @@ def _industry_venue_files(
                         row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else meta
                         if str(row.get("venue") or meta.get("venue") or "").upper() == venue.upper():
                             rows.append(row)
-                if as_of is not None and rows:
-                    observed = max(
-                        datetime.fromisoformat(str(row.get("observed_at")).replace("Z", "+00:00")) for row in rows
-                    )
-                    if observed.astimezone(TAIPEI_TZ).date() > as_of:
-                        continue
+                if not rows:
+                    continue
+                observed = max(
+                    (datetime.fromisoformat(str(row["observed_at"]).replace("Z", "+00:00"))
+                     for row in rows if row.get("observed_at")), default=None,
+                )
+                if observed is not None and observed.tzinfo is None:
+                    observed = observed.replace(tzinfo=timezone.utc)
+                if as_of is not None and (observed is None or observed.astimezone(TAIPEI_TZ).date() > as_of):
+                    continue
             except (OSError, ValueError, TypeError, AttributeError) as exc:
                 logger.warning("unreadable industry classification file %s: %s", path, type(exc).__name__)
                 if unreadable is not None:
                     unreadable.append(path)
                 continue
-            if rows:
-                yield path, _industry_codes(rows)
+            candidates.append((observed or datetime.min.replace(tzinfo=timezone.utc), path, _industry_codes(rows)))
+        for _, path, codes in sorted(candidates, reverse=True):
+            yield path, codes
 
 
 def latest_stored_industry_codes(
@@ -635,7 +634,8 @@ class MarketDataStorageWriter:
                 touched_dirs.add(path.parent)
             else:
                 remaining_unprotected.append((mtime_ns, size, path))
-        remaining_unprotected.sort(key=lambda item: (item[0], item[2].as_posix()))
+        # Age expiry above is operational. For count/byte eviction use partition and run ID.
+        remaining_unprotected.sort(key=lambda item: (item[2].parent.name, item[2].name, item[2].as_posix()))
         for _mtime_ns, size, path in remaining_unprotected:
             if total_bytes <= CORPORATE_ACTION_RUN_FILES_MAX_BYTES and total_files <= CORPORATE_ACTION_RUN_FILES_MAX_FILES:
                 break

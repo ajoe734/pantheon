@@ -161,6 +161,27 @@ def _paper_event(
     return event
 
 
+def _book_event(emitter, *, rows, cash, fill_count, created_at, revision=1, realized=0.0, costs=0.0):
+    """A runtime_state_snapshot carrying the runtime ledger book, in the row shape the runtime sends."""
+    from services.telemetry.test_runtime_summary_ledger_book import facts
+
+    book = facts(revision, cash=cash, rows=rows, binding_lineage=(KNOWN_BINDING_ID,))
+    book.update(fill_count=fill_count, realized_pnl=realized, total_costs=costs)
+    return emitter.build_event(
+        "runtime_state_snapshot", {"state_snapshot": 1}, metadata={"account_facts": book},
+        event_id=str(uuid.uuid4()), created_at=created_at,
+    )
+
+
+def _book_row(symbol, instrument_id, underlying, quantity, average, *, costs=0.0, realized=0.0):
+    return {
+        "instrument_id": instrument_id, "symbol": symbol, "normalised_underlying": underlying,
+        "kind": "cash_share", "contract": None, "contract_month": None, "multiplier": 1.0,
+        "quantity": quantity, "average_entry_price": average, "costs": costs, "realized_pnl": realized,
+        "status": "open", "opened_session": "2026-05-01", "last_fill_session": "2026-05-01",
+    }
+
+
 class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
     def test_paper_heartbeat_validates_and_dedupes_by_event_id(self):
         async def scenario():
@@ -541,7 +562,7 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
         self.assertIsNone(proj["fees"])
         self.assertIn("fees", proj["coverage"]["missing_refs"])
 
-    def test_paper_fill_ingest_projects_cost_currency_broker_and_startup_backfill(self):
+    def test_paper_fill_ingest_projects_labels_and_serves_the_ledger_book_row(self):
         async def scenario():
             summary_store = RuntimeSummaryProjectionStore(heartbeat_stale_after_seconds=60)
             episode_store = TradeEpisodeProjectionStore()
@@ -625,7 +646,13 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
                 event_id=str(uuid.uuid4()),
                 created_at="2026-05-01T00:01:15Z",
             )
-            for ev in (fill_1, fill_2, fill_3, pnl_snap):
+            # The runtime's book after the three fills: short 1 at 245.5, realized -5.5 from the round trip.
+            book = _book_event(
+                emitter,
+                rows=(_book_row("2317.TWSE", "eq:2317", "2317", -1.0, 245.5, realized=-5.5),),
+                cash=1_000_000.0, fill_count=3, realized=-5.5, created_at="2026-05-01T00:01:12Z",
+            )
+            for ev in (fill_1, fill_2, fill_3, book, pnl_snap):
                 self.assertTrue(await svc.ingest(ev))
             await asyncio.sleep(0.05)
             await svc.stop(graceful=True)
@@ -633,6 +660,8 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
 
         summary = asyncio.run(scenario())
         self.assertIsNotNone(summary)
+        self.assertEqual(summary["positions_source"], "ledger_book")
+        self.assertEqual(summary["executed_trade_count"], 3)
         row = summary["positions"][0]
         self.assertEqual(row["symbol"], "2317.TWSE")
         self.assertEqual(row["quantity"], -1.0)
@@ -642,7 +671,7 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
         self.assertEqual(row["currency"], "TWD")
         self.assertEqual(row["broker_id"], "tw-paper-sim")
 
-    def test_paper_corporate_action_adjusted_validates_ingests_and_projects_summary(self):
+    def test_paper_corporate_action_adjusted_validates_ingests_and_serves_the_book_after_it(self):
         from services.telemetry.backpressure import (
             BackpressureController,
             CRITICAL_EVENT_TYPES,
@@ -728,10 +757,17 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
             )
             self.assertIsNotNone(fill_ev)
             self.assertIsNotNone(ca_ev)
+            # After the split the runtime's book holds 4000 shares at the adjusted average cost.
+            book_ev = _book_event(
+                emitter,
+                rows=(_book_row("0050.TW", "eq:0050", "0050", 4000.0, 188.65 * 0.25),),
+                cash=811_350.0, fill_count=1, created_at="2026-06-18T01:00:05Z",
+            )
             accepted = [
                 await svc.ingest(fill_ev),
                 await svc.ingest(ca_ev),
                 await svc.ingest(copy.deepcopy(ca_ev)),
+                await svc.ingest(book_ev),
             ]
             await asyncio.sleep(0.05)
             summary = svc.get_runtime_summary(_known_binding().runtime_id)
@@ -741,13 +777,14 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
             return accepted, summary, stats, dlq
 
         accepted, summary, stats, dlq = asyncio.run(scenario())
-        self.assertEqual(accepted, [True, True, True])
+        self.assertEqual(accepted, [True, True, True, True])
         self.assertEqual(dlq, [])
-        self.assertEqual(stats["service"]["total_ingested"], 2)
+        self.assertEqual(stats["service"]["total_ingested"], 3)
         self.assertEqual(stats["service"]["total_duplicates"], 1)
         self.assertEqual(stats["service"]["total_rejected"], 0)
-        self.assertEqual(stats["writer"]["total_written"], 2)
+        self.assertEqual(stats["writer"]["total_written"], 3)
         self.assertIsNotNone(summary)
+        self.assertEqual(summary["positions_source"], "ledger_book")
         self.assertEqual(len(summary["positions"]), 1)
         pos = summary["positions"][0]
         self.assertEqual(pos["symbol"], "0050.TW")
@@ -756,7 +793,7 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
         self.assertAlmostEqual(summary["ledger_cash"], 811_350.0, places=6)
         self.assertEqual(summary.get("executed_trade_count"), 1)
 
-    def test_real_ingest_reordered_ca_and_truncated_reverse_split_projection(self):
+    def test_real_ingest_reordered_ca_and_truncated_reverse_split_serve_the_published_book(self):
         async def scenario():
             summary_store = RuntimeSummaryProjectionStore(heartbeat_stale_after_seconds=60)
             svc = TelemetryIngestService(
@@ -861,8 +898,16 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
                 event_id=str(uuid.uuid4()),
                 created_at="2026-12-11T01:00:00Z",
             )
-            # Deliver BUY, SELL, then delayed CA, then 00632R BUY + truncated reverse-split CA.
-            accepted = [await svc.ingest(ev) for ev in (buy_ev, sell_ev, delayed_ca, buy_rev, rev_ca)]
+            # The runtime's book after all of it: 0050 sold flat (closed rows are not published) and the
+            # reverse split truncated 7000 * 0.14285714 = 999.99998 shares to 1000 at 3.28 * 7000 / 1000.
+            book_ev = _book_event(
+                emitter,
+                rows=(_book_row("00632R.TW", "eq:00632R", "00632R", 1000.0, 22.96),),
+                cash=811_350.0 + 4000.0 * 47.57 - 7000.0 * 3.28, fill_count=3,
+                created_at="2026-12-11T01:00:05Z",
+            )
+            # Deliver BUY, SELL, then delayed CA, then 00632R BUY + truncated reverse-split CA, then the book.
+            accepted = [await svc.ingest(ev) for ev in (buy_ev, sell_ev, delayed_ca, buy_rev, rev_ca, book_ev)]
             await asyncio.sleep(0.05)
             summary = svc.get_runtime_summary(_known_binding().runtime_id)
             dlq = svc.get_dlq_entries()
@@ -870,10 +915,12 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
             return accepted, summary, dlq
 
         accepted, summary, dlq = asyncio.run(scenario())
-        self.assertEqual(accepted, [True, True, True, True, True])
+        self.assertEqual(accepted, [True, True, True, True, True, True])
         self.assertEqual(dlq, [])
         self.assertIsNotNone(summary)
-        self.assertEqual(summary["_positions_by_symbol"]["0050.TW"], 0.0)
+        self.assertEqual(summary["positions_source"], "ledger_book")
+        self.assertEqual(summary["executed_trade_count"], 3)
+        self.assertNotIn("_positions_by_symbol", summary)  # telemetry keeps no second book
         (pos,) = summary["positions"]
         self.assertEqual(pos["symbol"], "00632R.TW")
         self.assertEqual(pos["quantity"], 1000.0)

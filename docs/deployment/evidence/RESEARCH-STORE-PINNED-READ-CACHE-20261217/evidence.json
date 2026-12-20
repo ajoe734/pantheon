@@ -1,0 +1,197 @@
+{
+  "task_id": "RESEARCH-STORE-PINNED-READ-CACHE-20261217",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "base_at_dispatch": "8524334826805e23c516e055505ca0154a89c908",
+  "code_head_sha": "412808c2272d2186a6fb6b585dc3b050d31dd800",
+  "guide_head_sha": "289ef93010f7c409c2d8949988bf03e3153a3a05",
+  "scope": "RC3 P0. All inputs are synthetic local publications. No Google or hosted operations, deployment, reader switch, schedule, gate policy or market value changes.",
+  "integration": {
+    "dependencies": "The base includes publisher #9036 and content-bound summaries #9034. The tests use LocalDirBackend, the actual publisher and the POSIX cache.",
+    "cache": "#9038 and #9042 supply selective installation, read-only links and markers, shared pins and LRU eviction. test_research_store_materialize_integration.py covers interrupted builds, manifest and object tampering, CLI selection, warm reuse, competing selections and capacity. test_research_store_materialize.py also uses a separate process to hold a pin.",
+    "verification": "#9040, #9045 and #9046 check each distinct payload, recompute daily digests under a pin, create an immutable record and select the greatest usable verified id. This change also checks the held SHA-256 of each dataset list. Passing an expected digest to Backend.get checks the bytes but does not check stored metadata. Both missing and incorrect metadata reproduced a false success before the fix. Both now raise ContentMismatch without creating a record. Counts retain their existing definition of distinct payloads.",
+    "research": "#9035 and #9048 cover DailyBarsReader, build_gate_dataset_resolver, compiled_dataset_ref and persisted template attempts. The publication stores daily digests. test_research_store_pinned_reads.py independently hashes the ordered digests with the settled policy to derive the gmd- id. It compares 530 sessions for two symbols, a same-day correction and replay of the first version. Working and pinned receipts record the current root even when reusing results.",
+    "keyed": "The new test publishes five sessions, verifies the publication and pins latest-verified with daily_bars, lineage and the three keyed auxiliary datasets. It compares all published summary manifests byte for byte with the input, validates their bindings and compares the attestation with a full scan of the working store. No normalized files are selected and any keyed partition fallback fails the test.",
+    "read_only_probe": {
+      "command": "python3 scripts/probe_research_store_content_digests.py <pinned-root>",
+      "procedure": "Use the same dual-store fixture and five-dataset selection as test_verified_pin_reuses_published_keyed_survivorship. Run the probe inside the materialize context. Check read_store_version_id and compare SHA-256 inventories before and after reads.",
+      "version": "dv-20261220T095228Z-tw-market-c1d5d8d3f1f5",
+      "verifier": "offline-ci",
+      "record_bytes": 183,
+      "counts": {
+        "datasets": 8,
+        "files": 44,
+        "bytes": 75644,
+        "objects_checked": 43
+      },
+      "valid_content": 9,
+      "valid_old": 0,
+      "invalid": 0,
+      "unchanged_backend_files": 53,
+      "unchanged_pinned_files": 38,
+      "exit": 0
+    }
+  },
+  "measurement": {
+    "head_sha": "412808c2272d2186a6fb6b585dc3b050d31dd800",
+    "scope": "One fresh CLI process per sample on local disk during concurrent suites. Cold means empty application cache. OS page cache was left intact. Wall time and maximum RSS include startup, downloading, hashing, linking or validating, pinning, eviction and exit. Generation and publication are excluded. This synthetic I/O fixture measures the file layout only. The separate replay tests exercise market semantics.",
+    "command": "/usr/bin/time -f 'wall_s=%e peak_rss_KiB=%M exit=%x' python3 -m services.source_ingestion.research_store.materialize --backend local:$PUBLISHED --cache $CACHE --version $VERSION --dataset daily_bars --dataset keyed/tw_institutional_flow",
+    "fixture": "NumPy 2.4.6 default_rng(20261220), 2000 weekdays starting 2019-01-01. PyArrow 26.0.1 writes one Zstandard Parquet file per day with 22500 symbols, trade date and six uniform float64 columns without dictionaries. Gzip level 1 JSONL holds 4000 symbol/date/net flow records per day. Each part has a date manifest with its relative path, length and SHA-256. Publish with LocalDirBackend, initial_import, writer service offline-io at 2026-12-20 00:00 UTC.",
+    "version": "dv-20261220T000000Z-tw-market-36182f4020a3",
+    "datasets": {
+      "daily_bars": {
+        "files": 4000,
+        "bytes": 2057445423
+      },
+      "keyed/tw_institutional_flow": {
+        "files": 4000,
+        "bytes": 62592160
+      }
+    },
+    "scale_vs_sd_section_8": {
+      "files": 8000,
+      "hosted_files": 59747,
+      "files_percent": 13.39,
+      "bytes": 2120037583,
+      "hosted_bytes": 18870000000,
+      "bytes_percent": 11.23
+    },
+    "cold": {
+      "wall_seconds": 57.49,
+      "peak_rss_KiB": 51692,
+      "new_objects": 8000,
+      "exit": 0
+    },
+    "warm": {
+      "wall_seconds": 6.02,
+      "peak_rss_KiB": 52460,
+      "new_objects": 0,
+      "exit": 0
+    },
+    "checks": "Both views linked the same 8000 object inodes and sizes with 0444 files, 0555 directories, a 199-byte matching version descriptor and a completion marker. Trimming to zero removed the version and all payloads. The temporary publication was removed on exit.",
+    "exit": 0
+  },
+  "runtime_budget": {
+    "registered": "docs/operations/storage-manifest.json runtime_budgets entries for DEV-8 local_hardlink_cache and DEV-6 create_only_object already cover both writers. No additional writer.",
+    "cache": "Explicit calls only, zero scheduled growth. SD estimates 341 MB for the two selected datasets and 1 to 3 MB new content per trading day across the store. Each new digest costs one payload. Each version adds one hard link per selected path, a descriptor and an empty marker. For 24 distinct versions per day reusing these 8000 paths, allow 192000 links and 4776 descriptor bytes plus directory metadata. A repeated hit adds no files.",
+    "cap_and_cleanup": "10 GiB unique linked payloads per root by default. cap_bytes overrides RESEARCH_STORE_CACHE_MAX_BYTES. Allow additional space for incoming objects, manifests, staging and uncapped version metadata. Reject oversized selections. Eviction skips shared pins, drops unlocked views in LRU order and unlinks orphans. Release pins before retrying a capacity failure or trimming to zero. Remove the disposable root only when idle.",
+    "verification": "One create-only record per successfully verified version. Zero scheduled growth and zero added for identical retries. With offline-ci and 45 datasets, 59747 files and distinct objects, 18870000000 bytes, the canonical record takes 196 bytes. Hourly changed publications give 24 records or 4704 bytes per day. No aggregate cap or automatic deletion. SD proposes a 2555-day minimum retention. Temporary record staging is removed on exit.",
+    "manifest_blob": "15b0d133ccb6418743e36a799c933d99bf77dda4"
+  },
+  "validation": {
+    "environment": "Python 3.12.3, OPENBLAS_NUM_THREADS=1 and OMP_NUM_THREADS=1. Offline bwrap --bind / / --dev /dev --unshare-net --die-with-parent, with per-suite tmpfs under the worker TMPDIR. Source ingestion uses scripts/dev/provision_python_distribution.py with a temporary venv. Research uses a separate temporary venv populated via uv offline in branch-ci.yml order. pip check passed.",
+    "focused": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_research_store_*.py --tb=short",
+      "passed": 132,
+      "seconds": 36.71,
+      "exit": 0
+    },
+    "documented_replay": {
+      "command": "python3 -m pytest -q services/source_ingestion/tests/test_research_store_materialize.py::test_verified_pin_reuses_published_keyed_survivorship services/research/tests/test_research_store_pinned_reads.py",
+      "passed": 2,
+      "warnings": 29,
+      "seconds": 47.8,
+      "exit": 0
+    },
+    "storage": {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest && python3 scripts/check_storage_manifest.py --output $TMPDIR/storage.json",
+      "tests_passed": 11,
+      "entries": 397,
+      "failures": 0,
+      "exit": 0
+    },
+    "workflow_blob": "61ca1b402ce1cfe47eb7ccceb34e735235544e0d",
+    "research": {
+      "command": "python -m pytest -q -n 4 --dist=loadfile services/research",
+      "head_sha": "8524334826805e23c516e055505ca0154a89c908",
+      "tree": "c566baf71c2f3af97837dc9b03e06a74cffe78a8",
+      "cases": 1924,
+      "passed": 1807,
+      "skipped": 117,
+      "failed": 0,
+      "subtests_passed": 10,
+      "warnings": 6370,
+      "seconds": 1036.36,
+      "exit": 0,
+      "skips": {
+        "isolated RESEARCH_MEETING_TEST_DSN unavailable": 116,
+        "optional stable_baselines3 unavailable": 1
+      },
+      "identity": "Research ran while the new verification and ingestion tests were being finalized. Its service tree is identical on the candidate. The documented cross-service replay also passed separately after the verification change."
+    },
+    "market_budget": {
+      "command": "python3 -m pytest -q scripts/test_check_market_data_budget.py && python3 scripts/check_market_data_budget.py --output $TMPDIR/market.json",
+      "tests_passed": 21,
+      "subtests_passed": 2,
+      "checks": 46,
+      "passed": 35,
+      "measured": 3,
+      "waived": 8,
+      "failed": 0,
+      "exit": 0,
+      "timing": "With both suites running, elapsed 137.523 s exceeded the nonblocking 120 s alarm. After Research exited the same budget command took 115.676 s (exit 0). Writer and reader latency within bounds on both runs. No timing override."
+    },
+    "ingestion_first_attempt": {
+      "head_sha": "412808c2272d2186a6fb6b585dc3b050d31dd800",
+      "outer_timeout_seconds": 1500,
+      "exit": 124,
+      "result": "Incomplete, excluded from pass counts. Shards 0, 1, 2 exited 0 and shard 3 did not finish. Reran all shards from collection with the same per-test limit."
+    },
+    "source_ingestion": {
+      "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report \"$RESULTS/service.json\"",
+      "head_sha": "b7660f3335c36199e6a12b2c132a79960669e7a3",
+      "tree": "123c613f4bc51237910b59eff850b2f0ef9e9217",
+      "environment": "Isolated bytecode cache and tmpfs test data. PostgreSQL 16.16 via scripts/disposable_container.py, local postgres:16-alpine with --network none, Unix socket and temporary database. Container stopped on exit. Outer timeout 3900 s, CI unchanged.",
+      "collected": 5571,
+      "passed": 5561,
+      "skipped": 10,
+      "failed": 0,
+      "research_store_passed": 132,
+      "shards_seconds": 1152.1,
+      "exit": 0,
+      "shards": [
+        {
+          "shard": 0,
+          "passed": 1037,
+          "skipped": 3,
+          "slowest_seconds": 149.086
+        },
+        {
+          "shard": 1,
+          "passed": 1843,
+          "skipped": 1,
+          "slowest_seconds": 64.807
+        },
+        {
+          "shard": 2,
+          "passed": 1028,
+          "skipped": 2,
+          "slowest_seconds": 61.214
+        },
+        {
+          "shard": 3,
+          "passed": 1653,
+          "skipped": 4,
+          "slowest_seconds": 166.834
+        }
+      ],
+      "skips": [
+        "test_hosted_shape_sweep_of_300_expired_warrants_is_bounded_and_never_blocks_snapshot_io",
+        "test_full_size_close_through_controller_main_with_persistence[sequential]",
+        "test_taiwan_official_live_read_only_smoke_for_one_twse_and_tpex_symbol",
+        "test_real_postgres_list_state_parity_and_three_select_bound",
+        "test_same_id_cross_tenant_writes_dedupe_like_the_replay[dict_key_and_tenant-evidence]",
+        "test_repro_unbounded_growth_and_append_latency",
+        "test_admission_hosted_shape_matches_legacy",
+        "test_admission_projection_scaling_budget",
+        "test_change_reader_hosted_mix_and_jsonl_parity",
+        "test_native_recorded_rss_bundle_exact_bytes_replay_through_verified_reader"
+      ]
+    }
+  },
+  "residual_findings": [
+    "The source ingestion suite hit the 25-minute local batch limit on the first run. The market data budget report exceeded its diagnostic 120 s alarm once and fell below it on repeat. See validation for exact results."
+  ],
+  "candidate_head_sha": "b7660f3335c36199e6a12b2c132a79960669e7a3",
+  "review_binding": "The governed handoff binds the PR head including this evidence file. The suite entries identify the HEAD at each launch and the tested trees. The dev sync included #9075. It changed neither service."
+}
