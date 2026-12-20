@@ -1,0 +1,70 @@
+{
+  "task_id": "FIX-RD-CITED-READBACK-20261220",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "RC4 / P07. Research demand cited readback, probe and offline checks. No hosted change or acceptance claim.",
+  "baseline": "6cc999ade7e817b1886be635de875150edf5ea70",
+  "hosted_observation": {
+    "evidenceRun": {
+      "runAttempt": "1",
+      "runId": "50618630794",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/50618630794"
+    },
+    "servedPair": {
+      "backendSha": "46f81b390d03467176ae9efc11b62c669b0ae0f0",
+      "frontendSha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd"
+    },
+    "probeSource": "served-revision",
+    "probeRevision": "46f81b390d03467176ae9efc11b62c669b0ae0f0",
+    "checkoutRevision": "498a4b5e14085d3bf894810fb80f14b40b7f0dd7",
+    "artifact": "acceptance-state-verdict-50618630794-1/acceptance-state-verdict.json",
+    "sha256": "2be67d456a9faa27b1a3e10f9c1d0bfa2679eabfe1c8b6f6271130c90c2da518",
+    "probe": {
+      "detail": {
+        "after": "2026-12-08T13:00:00+00:00",
+        "after_source": "constant",
+        "cited": [],
+        "passed": false,
+        "research_demands_citing_after_release": 1,
+        "research_demands_citing_non_test_excerpt": 0,
+        "skipped": false
+      },
+      "exit_code": 1,
+      "id": "probe:case-file-research-demand-evidence",
+      "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208",
+      "seconds": 11.78,
+      "status": "failed"
+    }
+  },
+  "diagnosis": [
+    "The served revision and baseline have identical cited_evidence.py, demand probe, Research main.py, research_demand.py and retrieval_influence.py. #9072 added the replay and preserved both IDs.",
+    "GET /api/research/persona-demands returns the tenant collection in one response. read_records uses caller authorization and selected tenant. The cited BFF paginates the merged references. The only demand citation input is retrieval_influence.metadata.cited_item_ids. Neither the secondary index nor other citations can restore a missing ID.",
+    "Before the change, an isolated same-tenant demand with a facts-only citation and a viewer with a withheld Search reference both reproduced 1 citing demand and 0 eligible excerpts. A visible Search-shaped ID alone passed even without a case. Omitting the demand tenant also passed. An explicit foreign tenant was excluded.",
+    "The workflow uses a viewer. In the real BFF policy replay, artifact.read withholds the saved excerpt from that role. An authorized read of the same saved demand verifies one excerpt. Both knowledge_object and evidence_item forms are covered. The original hosted totals cannot identify which case occurred.",
+    "Research reuses the original case for an already open duplicate demand. The replay verifies no second retrieval or overwrite. Current Search availability therefore cannot establish what the original snapshot contained."
+  ],
+  "contract": [
+    "Only inline IDs joined to the same tenant, persona, demand metadata and digest-checked snapshot can acquire a verified status. The evidence item must have matching group, kind, owner, source ID and nonblank excerpt. The shared composer test-origin check also inspects stored excerpt and provenance. No text or verification status is added to redacted rows.",
+    "Each post-cutoff demand/reference pair counts once. redacted counts withheld Search-shaped references, test counts visible test markers, non_search counts other citations, unresolved includes missing or inconsistent proof, visible counts verified eligible pairs. Only visible contributes to the positive demand count. The report flags reference truncation.",
+    "The existing probe fixtures in scripts/test_dev_acceptance_stage.py previously treated bare IDs as positive. They now explicitly cover rejection without verification and success with verification. No stage logic changed."
+  ],
+  "residual_findings": [
+    "RC4 / P07 BFF and acceptance owners need a read-only same-version probe report with citation_counts and references_truncated. If redacted, an already authorized reader can compare only aggregate verified counts for that tenant and version. Do not elevate the viewer.",
+    "If no Search citation is present, compare the saved evidence group status and item count with the inline citation count and digest match. Empty results and policy-filtered results may require existing Search rejection counts for the original request. No new event, backfill or natural-event wait is required for this code review."
+  ],
+  "runtime_budget": "No new job, remote call, cache or persistent writer. Existing cited request reads the same Research collection. Verification uses the inline case in memory. BFF limits remain 500 references and 20 item reads per page. Probe remains 50 pages of 100, 60s per request, five fixed counters and one truncation flag, at most 20 positive demands with five IDs each. No new persistent growth or cleanup.",
+  "validation": [
+    {
+      "command": "timeout 240 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/research/tests/test_research_demand_case_citations.py services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py services/control-plane/bff/tests/test_cited_evidence_list.py services/control-plane/bff/tests/test_evidence_redaction_fail_closed.py services/search/tests/test_case_file_collector_grant.py scripts/test_dev_acceptance_stage.py -k 'research_demand or retrieval_influence_case_file or cited_evidence_list or evidence_redaction_fail_closed or case_file_collector_grant or rd_case_file_probe'",
+      "environment": "Task-local virtual environment provisioned by scripts/dev/provision_python_distribution.py",
+      "passed": 145,
+      "deselected": 428,
+      "warnings": 471,
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    }
+  ]
+}

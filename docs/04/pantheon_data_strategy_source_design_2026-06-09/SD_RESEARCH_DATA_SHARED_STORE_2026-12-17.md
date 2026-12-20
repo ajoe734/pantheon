@@ -149,7 +149,9 @@ version never mixes two generations of one day.
 
 ### 6.1 Getting data for a test or measurement
 
-Use the materializer for real published inputs. Set `PUBLISHED` to an authorized local publisher backend
+Tests and measurements must obtain real data only through the materializer. Keep synthetic fixtures
+local. Record the resolved version even when requesting `latest-verified`, then use that exact id for
+replays. Set `PUBLISHED` to an authorized local publisher backend
 and `VERSION` to its exact `dataset_version_id`. Use a dedicated, disposable POSIX cache outside the
 backend, with hard links and directory locks on one filesystem. This command prepares two datasets.
 
@@ -200,14 +202,32 @@ from services.source_ingestion.research_store.verify import verify
 created = verify(backend, "tw-market", version_id, cache_root, verifier="offline-ci")
 ```
 
-Every call runs `check_version`. It checks the manifests and distinct payload hashes across all datasets,
-then recomputes each daily digest from the pinned daily bars and compares it to both stored digests.
+Every call runs `check_version`. It validates the version manifest and dataset lists, and checks the
+backend's SHA-256 for each list and distinct payload across all datasets. This uses `pantheon_sha256`
+metadata for GCS and hashes local files for the directory backend. Only `daily_bars` needs a materialized
+view to recompute each daily digest and compare it with both the day manifest and `dataset_digests`.
 Only after success does `verify` call `Backend.put_if_absent` for `verified/<family>/<version_id>.json`.
 The canonical JSON plus one newline contains `dataset_version_id`, `family`, `verifier` and `counts`
 (`datasets`, logical `files` and `bytes`, distinct `objects_checked`). Creation returns `True`, a byte-identical
 retry returns `False` and different content raises `BackendConflict`. Corrections require a new version.
-`RESEARCH-STORE-PINNED-READ-CACHE-20261217` retains keyed summary reuse, `gmd-` replay, research integration
-and end-to-end measurements.
+
+For survivorship checks, select `daily_bars`, `lineage`, `keyed/tw_trading_holidays`,
+`keyed/tw_trading_suspension` and `keyed/tw_market_status_capture` together. The reader validates
+the published summaries against the linked parts. It can reuse them without scanning legacy
+`normalized/` files or rebuilding partitions.
+
+The `gmd-` snapshot depends on the selected window of daily digests and the market policy. The
+`store_version_id` identifies the publication read for this run, including on reused template search
+attempts. A card's `compiled_dataset_ref` can refer to an earlier snapshot. Only a missing marker
+yields `working:<hostname>`. An unreadable or malformed marker stops the read.
+
+Run the two offline replay checks from the repository root with the research test dependencies installed.
+
+```sh
+python3 -m pytest -q \
+  services/source_ingestion/tests/test_research_store_materialize.py::test_verified_pin_reuses_published_keyed_survivorship \
+  services/research/tests/test_research_store_pinned_reads.py
+```
 
 ### 6.2 Local cache budget
 

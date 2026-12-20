@@ -1050,7 +1050,7 @@ def test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_o
         market_root,
         [
             {
-                "symbol": "2330", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": "2330", "venue": "TWSE", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             }
         ],
@@ -1075,7 +1075,7 @@ def test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_ret
         market_root,
         [
             {
-                "symbol": "2317", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": "2317", "venue": "TWSE", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             },
             {
@@ -1257,7 +1257,7 @@ def test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_
         m2,
         [
             {
-                "symbol": sym, "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "symbol": sym, "venue": "TWSE", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
                 "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
             }
             for sym in ("2317", "2330")

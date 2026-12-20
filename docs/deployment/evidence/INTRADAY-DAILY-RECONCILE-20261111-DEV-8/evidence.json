@@ -1,0 +1,44 @@
+{
+  "task_id": "INTRADAY-DAILY-RECONCILE-20261111-DEV-8",
+  "development_for": "INTRADAY-DAILY-RECONCILE-20261111",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "Offline report regression with temporary synthetic minute and official stores. No hosted verification, deployment, scheduled job, new writer or change to the parent candidate.",
+  "baseline": {
+    "dev": "6b44928aea66e1f13f36350a91488fc1bb63a299",
+    "setup": "IntradayStore.quarantine_symbol_day('2330', '2026-11-10', reason='fixture') with an empty normalized/tw_price_daily directory and run_files.",
+    "cli_symbols": [["2330"], ["2330", " 2330 "]],
+    "decided_symbol_days": [1, 2],
+    "already_quarantined": [1, 2],
+    "target_missing_rows": [1, 2],
+    "non_pass_length": [1, 2],
+    "new_tests_before_fix": "9 failed (exit 1)"
+  },
+  "change": "In build_report, validate and normalize each explicit symbol with intraday_store._safe_symbol before set construction. Selection, reconciliation, missing-row diagnostics and output consume the same sorted universe. Manifest discovery and market resolution are unchanged.",
+  "verification": {
+    "cli_single_quarantine": "The complete stdout bytes match for both baseline argument lists. The sole symbol is 2330. Decided, already_quarantined, missing and non_pass counts are each 1.",
+    "mixed_cli": {
+      "inputs": [["2330", "6488.TPEX"], [" 6488.tpex ", " 2330 ", "6488.TPEX", "2330"]],
+      "setup": "Same quarantine plus 271 matching minute bars and one official 6488.TPEX quote on 2026-11-10. Compared the full CLI stdout separately within each reader.",
+      "readers": ["run_files", "daily_bars"],
+      "identical_stdout_within_each_reader": true,
+      "outcome_counts": {"pass": 1, "already_quarantined": 1},
+      "decided_symbol_days": 2,
+      "pass_rate": "0.5",
+      "operator_review_threshold": "0.90",
+      "operator_review_required": true,
+      "tolerance_widened": false,
+      "missing_2330_by_reader": {"run_files": {"no_source_line": 1}, "daily_bars": {"not_measured": 1}},
+      "source_integrity": "Paths, modification times and file SHA-256 digests under the temporary input roots were unchanged."
+    },
+    "boundaries": "Empty and whitespace-only targets, slashes, leading dots and embedded spaces raise IntradayStoreError even for a zero-day window. Bare 2330, 2330.TPEX and 2330.TWSE remain distinct. Zero decided days yields a null rate and no review alert.",
+    "focused_command": "python -m pytest -q services/source_ingestion/tests/test_intraday_report_symbol_universe.py --tb=short",
+    "focused_result": "9 passed (exit 0)",
+    "suite_command": "timeout 900 python -m pytest -q services/source_ingestion/tests/test_intraday_report_symbol_universe.py services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py services/source_ingestion/tests/test_intraday_official_market_identity.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_reconcile.py --tb=short --durations=5",
+    "suite_result": "955 passed, 0 skipped, 1 Starlette TestClient deprecation warning in 633.42s (exit 0). The earlier 240s run timed out (exit 124) and was excluded."
+  },
+  "parent_readback": {
+    "command": "PANTHEON_DAILY_PRICE_READER=\"$READER\" python3 scripts/report_intraday_reconciliation.py --store-root \"$MINUTE_ROOT\" --official-root \"$OFFICIAL_ROOT\" --symbols 2330 ' 2330 '",
+    "instructions": "On the integrated version use the authorized roots and configured reader (run_files or daily_bars). Compare stdout against the same command with only --symbols 2330 on unchanged inputs. Inspect symbol_universe, window_trading_days, per_day_outcomes, summary, non_pass and official_read_diagnostics.target_missing_rows. Omit --symbols for the normal stored universe. Hosted acceptance stays with the parent task."
+  }
+}

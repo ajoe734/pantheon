@@ -643,6 +643,22 @@ def test_redaction_reused_for_caller_without_capability(store, owners):
     assert owners["registry_reads"] == []  # nor artifact owner reads
 
 
+def test_research_demand_requires_own_tenant_and_excludes_conflicting_snapshots(store, owners):
+    base = owners["demands"][0]
+    meta = base["retrieval_influence"]["metadata"]
+    owners["demands"].extend([
+        {**base, "demand_id": "missing", "tenant_id": None},
+        {**base, "demand_id": "foreign", "tenant_id": "tenant-b"},
+        {**base, "demand_id": "foreign-meta",
+         "retrieval_influence": {"metadata": {**meta, "tenant_id": "tenant-b"}}},
+        {**base, "demand_id": "foreign-case", "case_file": {"subject": {"tenant_id": "tenant-b"}}},
+    ])
+    body = _cited(store, page_size=100)
+    by = _rows(body)[POOL]["cited_by"]
+    assert [c["entity_ref"] for c in by if c["entity_type"] == "research_demand"] == ["dem-1"]
+    assert body["data"]["sources"]["research_demands"]["withheld_count"] >= 4
+
+
 def test_without_scope_answer_is_unchanged_ingested_list(store, owners):
     res = _client(store).get("/bff/management/evidence", headers=ADMIN)
     assert res.status_code == 200

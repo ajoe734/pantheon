@@ -62,21 +62,30 @@ jobs:
             ln -s "${command_path}" "${trusted_bin}/${command_name}"
           done
           echo "safe_path=${trusted_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> "${GITHUB_OUTPUT}"
-      - name: Run state probes (read-only; viewer identity)
+      - name: Run state probes (read-only viewer and authorized owner reads)
         id: state
         continue-on-error: true
         env:
           PATH: ${{ steps.runtime.outputs.safe_path }}
           ACCEPTANCE_VIEWER_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID || 'pantheon-dev-viewer-v1' }}
           ACCEPTANCE_VIEWER_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}
+          # Approved DEV-5 capture on the pinned VM. Only the served builder reads raw rows.
+          RESEARCH_ALPHA_OWNER_CAPTURE: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_ALPHA_OWNER_CAPTURE || '' }}
+          RESEARCH_ALPHA_OWNER_TENANT_ID: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_ALPHA_OWNER_TENANT_ID || '' }}
+          EVOLUTION_RECOUNT_OWNER_URL: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_OWNER_URL || '' }}
+          EVOLUTION_RECOUNT_OWNER_TOKEN: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_OWNER_URL && secrets.EVOLUTION_RECOUNT_OWNER_TOKEN || '' }}
+          EVOLUTION_RECOUNT_POSTMORTEMS_URL: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_POSTMORTEMS_URL || '' }}
+          EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_POSTMORTEMS_URL && secrets.EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN || '' }}
         shell: /bin/bash --noprofile --norc -uo pipefail {0}
         run: |
           credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export DEV_DEPLOY_SSH_KEY_FILE="${credentials_dir}/deploy_key"
           export DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${credentials_dir}/known_hosts"
+          # The stage binds ACCEPTANCE_BACKEND_SHA / ACCEPTANCE_FRONTEND_SHA to
+          # the served pair and creates RESEARCH_ALPHA_OWNER_EXPORT only for its probe.
           # Advisory: the stage exits 0 on every outcome; the verdict file carries the result.
           python3 scripts/dev_acceptance_stage.py state \
-            --pin-served-source "${GITHUB_WORKSPACE}" \
+            --pin-served-source "${GITHUB_WORKSPACE}" --prepare-owner-inputs \
             --fe-url "${DEV_FE_URL}" --bff-url "${DEV_BFF_URL}" --verdict-out "${STATE_VERDICT_FILE}" || true
           exit 0
       - uses: actions/upload-artifact@v4

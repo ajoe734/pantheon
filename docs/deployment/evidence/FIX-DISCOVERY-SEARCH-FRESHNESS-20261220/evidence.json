@@ -1,0 +1,103 @@
+{
+  "task_id": "FIX-DISCOVERY-SEARCH-FRESHNESS-20261220",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "class": "RC2 Discovery, demand search execution and owner readback",
+  "source": {
+    "investigation_base": "6cc999ade7e817b1886be635de875150edf5ea70",
+    "tested_head": "24db3e413f91771c35f8ac83c2cc38a19832ee23",
+    "scope": "Two offline regression tests and this record. No product, schedule, acceptance, writer, or hosted state changes.",
+    "decision": "No missed eligible dispatch, incorrect reuse or projection loss reproduced. The served probe ages a Friday result on Sunday while the configured caller has no weekend tick. Weekend acceptance belongs to FIX-DISCOVERY-WEEKEND-WINDOW-20261220 (#9081)."
+  },
+  "hosted_observations": {
+    "source": "Dev State Probes acceptance-state-verdict.json, probes[id=probe:discovery-pipeline].detail, template_search line. Times are verdict generation times, not the exact probe instants.",
+    "reports": [
+      {
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/50608518134",
+        "generatedAt": "2026-12-20T09:44:06Z",
+        "backendSha": "6b44928aea66e1f13f36350a91488fc1bb63a299",
+        "reason": "last_search_answered"
+      },
+      {
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/50618630794",
+        "generatedAt": "2026-12-20T11:28:36Z",
+        "backendSha": "46f81b390d03467176ae9efc11b62c669b0ae0f0",
+        "reason": "last_search_stale"
+      }
+    ],
+    "frontendSha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "identical_values": {
+      "attempts": 73,
+      "demand_id": "rd-274954370399a74a80d6",
+      "excluded_by_reason": {},
+      "latest_at": "2026-12-18T10:16:44Z",
+      "outcome": "completed",
+      "owner_reason": "run_budget_exhausted",
+      "reason_code": "run_budget_exhausted",
+      "templates_attempted": 1
+    },
+    "limit": "73 counts visible run records summed across demands. Only the newest run reports one fresh template evaluation. No newer run was visible. These summaries cannot rule out an unprojected owner write or establish the total number of gate calls on hosted.",
+    "comparison": "Both backends and the investigation base have identical sources for the workflow, persona controller, pool cycle, Research main, demand store, child, search, both BFF readers and discovery probe. The backend releases differ. The latest observed run uses its served backend for probeRevision."
+  },
+  "causal_path": [
+    "services/control-plane/cron/workflows.py defines persona.daily-cycle as 0 10 * * 1-5. PoolAutonomyCycle calls reconcile_demands. Research main.reconcile_persona_research_demands passes reconciled rows to _search_demand_templates. The 24h grace is a probe rule, not a scheduler.",
+    "The owner skips closed rows, honors cancellation and active capacity, and reuses active run IDs. It checks a per-invocation search_id on child return. The hosted path limits fresh attempts to one per run. run_budget_exhausted therefore does not establish exhaustion of all families.",
+    "TemplateDemandSearch refreshes receipts under lock. tried_families and the shared family cap (500) precede seen, which covers all prior template receipts for this demand. Reuse requires another open demand of this tenant, same UTC attempt_day and a matching terminal negative, never a reused receipt. The key binds template ID, checksum, dataset_id, usable symbols, compile convention and gate configuration. store_version_id records the pinned read separately.",
+    "ResearchDemandStore.record_template_search merges cumulative receipts while templates_attempted describes one run. Alpha Factory reads the newest 200 tenant runs, groups by demand, selects by created_at and run ID, and projects updated_at or created_at as latest_at. A failure or empty run can have a timestamp. Its count and outcome must be checked. research/routes/tasks.py exposes the demand reason and does not supply latest_at."
+  ],
+  "served_probe_replay": {
+    "blob": "1fec64a3928572e2bdf1fba1a52fbaf47f392169",
+    "method": "Use acceptance/discovery_pipeline_day.py at 46f81b39. Call stage_template_search on one scaffolded template_search item with the identical values above, owner_reason as reason and aggregate attempts as attempt_count, both required read surfaces ok. This replays the age decision only.",
+    "utc": [
+      ["2026-12-20T09:44:06Z", "47h27m22s", "last_search_answered"],
+      ["2026-12-20T10:16:44Z", "48h", "last_search_answered"],
+      ["2026-12-20T10:16:45Z", "48h00m01s", "last_search_stale"],
+      ["2026-12-20T11:28:36Z", "49h11m52s", "last_search_stale"]
+    ]
+  },
+  "offline": {
+    "test_weekend_search_receipts_and_latest_run": {
+      "method": "Fixed UTC clock. Call the Research reconcile handler with local owners, recorded TWSE bars shortened to 120 sessions and test market attestation. Run the search body inline through the worker adapter, wrapping the real evaluate_template_candidate. Read persisted demands and runs through the BFF projection functions. The external cron and HTTP transport are not running.",
+      "unsearched": ["23h59m59s not_due", "24h open_demands_never_searched"],
+      "runs": [
+        {"latest_at": "2026-12-18T10:16:44Z", "gate_calls": 1, "template": "KMID", "receipts": 1, "reason": "run_budget_exhausted"},
+        {"latest_at": "2026-12-21T10:16:44Z", "gate_calls": 0, "receipts": 1, "reason": "template_search_unavailable:ValueError:market_boundary_empty"},
+        {"latest_at": "2026-12-21T10:17:44Z", "gate_calls": 1, "template": "ROC5", "receipts": 2, "reason": "search_completed"}
+      ],
+      "checks": "No weekend caller, no new calls or timestamp. Two distinct insufficient_history receipts retained their original days, kbar and momentum each spent one trial. Only feeding Friday runs alongside Monday's demand reproduces a stale read. With all runs the projection matches every terminal timestamp. Monday to Wednesday passes exactly 48h and fails one second later."
+    },
+    "test_weekend_reentry_respects_dataset_identity_and_exhausted_family": {
+      "method": "Single KMID template, test family cap 2, run cap 1. Seven search.run invocations, two real gate evaluations.",
+      "fresh_calls_in_order": [1, 0, 0, 0, 1, 0, 0],
+      "checks": "Friday source and second demand share one gate result. reused_from matches the source demand, attempt and gate IDs. Changing dataset_id leaves both seen receipts unchanged. A third demand evaluates the revision. On Monday a fourth open demand encounters family_tried twice with empty receipts, zero new evaluations and the counter still at two."
+    }
+  },
+  "validation": {
+    "interpreter": "Python 3.12 via scripts/dev/provision_python_distribution.py --venv-dir under the worker TMPDIR",
+    "collection": "python -m pytest --collect-only -q --disable-warnings services/research/tests/test_template_demand_search.py services/research/tests/test_template_search_same_day_reuse.py services/research/tests/test_template_search_process.py services/research/tests/test_research_demand.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_discovery_pipeline_day.py",
+    "excluded": "The initial single process for these seven files timed out at 420s (exit 124). No results counted from that process.",
+    "rerun": "Each batch ran timeout 600 python -m pytest --basetemp <private-directory> -q --disable-warnings --tb=short <node IDs>. Split test_template_demand_search.py by collection index modulo four. Then group remaining IDs by Research, BFF and acceptance. Verified 309 unique collected IDs exactly covered once.",
+    "passed_by_batch": [
+      22,
+      22,
+      22,
+      21,
+      44,
+      70,
+      108
+    ],
+    "exit_by_batch": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "total_passed": 309,
+    "skipped": 0,
+    "failed": 0
+  },
+  "follow_up": "Non-blocking read-only comparison at a served pair. For a normal eligible cycle correlate the persona packet and reconcile outcome to the owner's tenant-scoped run page, demand_id, search_id, receipt attempt_day and reused_from, trial delta and BFF latest_run_id, latest_at and templates_attempted. If newer owner runs exist, compare page scope and truncation. If absent, check active capacity, cancellation and reconcile before attributing a missed dispatch. No hosted rerun, deployment or acceptance claimed."
+}

@@ -1115,20 +1115,6 @@ def build_postgres_event_reader(
             out.append(r)
         return out
 
-    def _fetch_binding_paper_fills(bid: str, tenant_id: Optional[str] = None, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
-        """One page of paper_fill_simulated events, filtered by event type/tenant/binding BEFORE limiting."""
-        tid, clean_bid = str(tenant_id or "").strip(), str(bid or "").strip()
-        if not (clean_bid and tid): return []
-        page, off = min(max(1, int(limit or 100)), 100), max(0, int(offset or 0))
-        sql = (f"SELECT event_id, payload, ingested_seq FROM {table} WHERE event_type = 'paper_fill_simulated'"
-               " AND (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
-               # JSONB containment (index-usable via the payload GIN index) instead of text-extract OR filters.
-               " AND (payload @> jsonb_build_object('binding_id', $1::text)"
-               " OR payload @> jsonb_build_object('runtime_binding_id', $1::text)"
-               " OR payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', $1::text)))"
-               " ORDER BY created_at DESC, ingested_seq DESC LIMIT $3 OFFSET $4")
-        return _sync(sql, clean_bid, tid, page, off)
-
     async def _account_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
         """Execute history once; fetch bounded batches from one read-only cursor.
 
@@ -1192,66 +1178,7 @@ def build_postgres_event_reader(
             future.cancel()
             raise TimeoutError('paper_account_history_deadline') from None
 
-    async def _order_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
-        """Separately bounded read of order_submitted/order_rejection for a verified lineage.
-
-        Independent of the book read: own row cap (1000), own deadline, own byte cap.
-        """
-        tenant = "(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
-        columns = "event_id, payload, ingested_seq, created_at"
-        branches = []
-        for predicate in (
-            "payload->>'binding_id' = bid",
-            "payload @> jsonb_build_object('runtime_binding_id', bid)",
-            "payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))",
-        ):
-            branches.append(
-                f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
-                f"(SELECT {columns} FROM {table} WHERE {predicate} AND {tenant} "
-                "AND event_type IN ('order_submitted', 'order_rejection') LIMIT 1000) probe")
-        sql = ("SELECT * FROM (" + " UNION ".join(branches) + ") order_events "
-               "ORDER BY created_at, event_id LIMIT 1000")
-        pool = await _get_pool(5.0)
-        out, size = [], 0
-        async with pool.acquire(timeout=5.0) as conn:
-            async with conn.transaction(isolation='repeatable_read', readonly=True):
-                try:
-                    cursor = await conn.cursor(sql, binding_ids, tenant_id, timeout=5.0)
-                except asyncio.TimeoutError:
-                    return {'complete': False, 'reason': 'paper_order_history_page_timeout'}
-                for _ in range(10):
-                    try:
-                        records = await cursor.fetch(100, timeout=5.0)
-                    except asyncio.TimeoutError:
-                        return {'complete': False, 'reason': 'paper_order_history_page_timeout'}
-                    for row in records:
-                        payload = row['payload']
-                        raw = payload if isinstance(payload, str) else _json.dumps(dict(payload))
-                        size += len(raw.encode('utf-8'))
-                        if size > 4 * 1024 * 1024:
-                            return {'complete': False, 'reason': 'paper_order_history_byte_limit'}
-                        event = _json.loads(raw)
-                        if event.get('event_id') != row['event_id']:
-                            return {'complete': False, 'reason': 'paper_order_history_event_id_conflict'}
-                        out.append(event)
-                    if len(records) < 100:
-                        if len(out) >= 1000:
-                            return {'complete': False, 'reason': 'paper_order_history_page_limit'}
-                        return {'complete': True, 'events': out}
-        return {'complete': False, 'reason': 'paper_order_history_page_limit'}
-
-    def _fetch_order_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
-        future = asyncio.run_coroutine_threadsafe(
-            asyncio.wait_for(_order_snapshot(binding_ids, tenant_id), 10.0), _ensure_loop())
-        try:
-            return future.result(timeout=10.5)
-        except concurrent.futures.TimeoutError:
-            future.cancel()
-            raise TimeoutError('paper_order_history_deadline') from None
-
-    _fetch_binding_events.paper_order_snapshot = _fetch_order_snapshot  # type: ignore[attr-defined]
     _fetch_binding_events.paper_account_snapshot = _fetch_account_snapshot  # type: ignore[attr-defined]
-    _fetch_binding_events.paper_fills = _fetch_binding_paper_fills  # type: ignore[attr-defined]
     return _fetch_event, _fetch_binding_events
 
 
@@ -1380,19 +1307,12 @@ def _format_read_failure_diagnostic_message(exc: BaseException, *, max_len: int 
 
 
 class CanonicalFillHistoryReader:
-    """Read-only fill-history source for startup position-cost backfill.
+    """Read-only source of the durable paper account history (``complete_paper_account_history``).
 
-    Unions the in-memory retained fills with canonical ``paper_fill_simulated``
-    events read through the existing binding reader. Only events whose tenant,
-    runtime and binding all match the requested identity are returned; fills are
-    deduplicated by ``event_id`` and, for ``ledger_fill_count``, the retained
-    copy wins. Completeness of the committed sequence is still judged by the
-    caller (``backfill_open_position_costs``), so any gap stays unknown.
-    Performs no writes.
+    The paper runtime adopts an account through it and the history route serves it. Telemetry itself
+    no longer rebuilds a book from this history. Performs no writes.
     """
 
-    _FILL_PAGE_SIZE = 100
-    _MAX_FILL_PAGES = 50
     _READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0
     _READ_FAILURE_MESSAGE_MAX_CHARS = 300
     _READ_FAILURE_LOG_MAX_KEYS = 256
@@ -1621,106 +1541,6 @@ class CanonicalFillHistoryReader:
                 'error_class': error_class,
             }
 
-    def paper_order_history(self, binding: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:
-        """Order submission/rejection events of the verified lineage.
-
-        Never raises and never influences the account book: any failure is
-        returned as a named reason for the caller to record.
-        """
-        try:
-            from services.execution.lean_runtime.paper_runtime import (
-                paper_account_identity, verified_paper_account_lineage,
-            )
-            identity = paper_account_identity(binding)
-            ids = [item['binding_id'] for item in verified_paper_account_lineage(binding, bindings)]
-            source = getattr(self._binding_events, 'paper_order_snapshot', None)
-            if not callable(source):
-                return {'complete': False, 'reason': 'paper_order_history_unavailable'}
-            snapshot = source(ids, identity['tenant_id'])
-            if snapshot.get('complete') is not True or not isinstance(snapshot.get('events'), list):
-                return {'complete': False,
-                        'reason': snapshot.get('reason') or 'paper_order_history_incomplete'}
-            return {'complete': True, 'events': snapshot['events'],
-                    'paper_account': identity, 'binding_lineage': ids}
-        except TimeoutError:
-            return {'complete': False, 'reason': 'paper_order_history_deadline'}
-        except Exception as exc:
-            return {'complete': False, 'reason': 'paper_order_history_read_failed',
-                    'error_class': type(exc).__name__}
-
-    def retained_paper_fill_events(
-        self,
-        *,
-        tenant_id: Optional[str] = None,
-        runtime_id: Optional[str] = None,
-        binding_id: Optional[str] = None,
-    ) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        seen_lfc: set[int] = set()
-
-        def _lfc(ev: dict[str, Any]) -> Optional[int]:
-            meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
-            v = meta.get("ledger_fill_count")
-            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 1 else None
-
-        def _add(ev: dict[str, Any]) -> None:
-            eid = str(ev.get("event_id") or "").strip()
-            if eid and eid in seen_ids:
-                return
-            lfc = _lfc(ev)
-            if lfc is not None and lfc in seen_lfc:
-                return
-            if eid:
-                seen_ids.add(eid)
-            if lfc is not None:
-                seen_lfc.add(lfc)
-            out.append(ev)
-
-        retained = getattr(self._retained_store, "retained_paper_fill_events", None)
-        if callable(retained):
-            for ev in retained(tenant_id=tenant_id, runtime_id=runtime_id, binding_id=binding_id):
-                if isinstance(ev, dict):
-                    _add(ev)
-
-        bid = str(binding_id or "").strip()
-        tid = str(tenant_id or "").strip()
-        rid = str(runtime_id or "").strip()
-        if self._binding_events is None or not (bid and tid and rid):
-            return out
-        paged = getattr(self._binding_events, "paper_fills", None)
-        rows: list[dict[str, Any]] = []
-        try:
-            if callable(paged):
-                # Event-type filtering happens in SQL before paging, so newer non-fill events
-                # can never hide committed fills. Bounded; truncation leaves a ledger gap -> unknown.
-                for page_no in range(self._MAX_FILL_PAGES):
-                    page = list(paged(bid, tenant_id=tid, limit=self._FILL_PAGE_SIZE, offset=page_no * self._FILL_PAGE_SIZE) or [])
-                    rows.extend(page)
-                    if len(page) < self._FILL_PAGE_SIZE:
-                        break
-            else:
-                rows = self._binding_events(bid, tenant_id=tid, limit=100)
-        except Exception as exc:  # noqa: BLE001 - history stays unknown on read failure
-            log.warning("canonical fill history read failed for binding_id=%s: %s", bid, exc)
-            return out
-        for ev in rows or []:
-            if not isinstance(ev, dict) or ev.get("event_type") != "paper_fill_simulated":
-                continue
-            meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
-            if str(ev.get("runtime_id") or meta.get("runtime_id") or "").strip() != rid:
-                continue
-            ev_tid = str(ev.get("tenant_id") or meta.get("tenant_id") or "").strip()
-            if ev_tid != tid:
-                continue
-            b1 = str(ev.get("binding_id") or "").strip()
-            b2 = str(ev.get("runtime_binding_id") or meta.get("binding_id") or "").strip()
-            if (b1 and b1 != bid) or (b2 and b2 != bid) or not (b1 or b2):
-                continue
-            _add(ev)
-        return out
-
-
 # ---------------------------------------------------------------------------
 # Main service
 # ---------------------------------------------------------------------------
@@ -1920,14 +1740,6 @@ class TelemetryIngestService:
         self._binding_store = binding_store
         self._runtime_summary_store = runtime_summary_store
         self._trade_episode_projection_store = trade_episode_projection_store
-        if (
-            self._runtime_summary_store is not None
-            and self._trade_episode_projection_store is not None
-            and hasattr(self._runtime_summary_store, "backfill_open_position_costs")
-        ):
-            self._runtime_summary_store.backfill_open_position_costs(
-                self._trade_episode_projection_store
-            )
         self._lineage_write_store = lineage_write_store
         self._event_reader = event_reader
 

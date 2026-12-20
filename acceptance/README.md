@@ -395,13 +395,19 @@ Each stage is printed on its own line as `PASSED`, `FAILED` or `NOT_DUE` with `r
 | Stage | Reads | Passes when | Fails with |
 |---|---|---|---|
 | `external_records` | `counts.collected_text_records` | records admitted in the last 24 h > 0 | `no_external_records_last_24h`, `unreadable:<count>:<reason>` |
-| `hypothesis_cards` | newest cards (ledger claim), `counts.llm_calls_today` and its cap | at least one card with a recorded claim in 24 h and calls <= cap | `no_verified_hypothesis_card_last_24h[:l2_extraction_disabled=N]`, `llm_calls_over_cap`, unreadable |
+| `hypothesis_cards` | newest cards (ledger claim), `counts.llm_calls_today` and its cap | at least one card with a recorded claim in 24 weekday hours and calls <= cap | `no_verified_hypothesis_card_last_24h[:l2_extraction_disabled=N]`, `llm_calls_over_cap`, unreadable |
 | `no_fallback_drafts` | the same newest cards | no draft in 24 h without a verified card (`Evidence suggests` text, `card_not_in_ledger`, `claim_missing`) | `external_text_drafts_without_verified_card`, `drafts_not_verifiable:<status>` |
 | `governed_market_dataset` | `evaluation_context` of the evaluated templates | a `gmd-` snapshot id and day, newest day within 10 days | `no_governed_snapshot_recorded`, `governed_snapshot_stale` |
-| `template_search` | newest template-search run per demand | last outcome answered (completed, `survivorship_limited`, `below_threshold`) within 48 h; `not_due` without an open demand or while demands are under 24 h old | `last_search_unavailable:<code>`, `last_search_stale`, `open_demands_never_searched` |
+| `template_search` | newest template-search run per demand | last outcome answered (completed, `survivorship_limited`, `below_threshold`) within 48 weekday hours. `not_due` without an open demand or while demands are under 24 h old | `last_search_unavailable:<code>`, `last_search_stale`, `open_demands_never_searched` |
 | `templates_evaluated` | `counts.templates_evaluated` | at least one template evaluated and the newest evaluation within 14 days | `no_template_evaluated`, `evaluation_stale` |
 | `gate_attempts` | replicated, document-checked and scaffolded entries and template-search outcomes of the last 7 days | at least one gate result; the result counts by reason are printed | `gate_attempts_without_result`, `no_gate_result_in_window` |
 | `distillation_dead_letters` | loop health `downstream_actual_state` written by the controller | tick within 6 h and 0 unresolved dead letters | `unresolved_dead_letters`, `distillation_state_stale`, `distillation_state_unobserved` |
+
+Only card and search freshness pause from Saturday 00:00 through Monday 00:00 UTC. All Monday–Friday hours count,
+including holidays. A verified card from Friday 10:16 UTC stays fresh through Monday 10:16 UTC, and a search from
+the same time stays fresh through Tuesday 10:16 UTC. A missing verified card still fails on weekends.
+The `hypothesis_cards` fields `verified_last_24h` and `drafts_last_24h` use this weekday window. The
+`no_fallback_drafts` check, owner summary counts and new-demand grace period still use wall time.
 
 A stage whose input could not be read (HTTP error, an owner surface `unavailable`, a count with `status: unavailable`, an invalid
 payload) is `failed` with that reason; nothing is skipped or passed. Survivorship or threshold refusals are working gate output and

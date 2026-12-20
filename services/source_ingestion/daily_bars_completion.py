@@ -166,7 +166,7 @@ def partitions(root: Path) -> list[Path]:
 
 def partition_files(partition: Path) -> list[Path]:
     files = [p for p in partition.glob("*.jsonl*") if p.suffix in (".jsonl", ".gz")]
-    return sorted(files, key=lambda p: (p.stat().st_mtime_ns, p.name))
+    return sorted(files, key=lambda p: p.name)  # ingest run ID, independent of materialization order
 
 
 class DailyBarsCompleter:
