@@ -1666,6 +1666,7 @@ class LatestMarketSnapshotStore:
             tuple[dict[tuple[str, str], LatestMarketSnapshot], tuple[int, int, int] | None] | None
         ) = None
         self._shadow_dirty_minute_bares: set[str] = set()
+        self._dual_stale_sqlite_sig: str | None = None
         # Incremental read position: inode, consumed byte offset (always just past a
         # newline), consumed line count, and the bytes right before the offset.  The
         # tail proves the prefix is unchanged, because in-place compaction keeps the inode.
@@ -2072,6 +2073,91 @@ class LatestMarketSnapshotStore:
             return None
         return f"{signature[0]}:{signature[1]}:{signature[2]}"
 
+    @staticmethod
+    def _parse_journal_signature(signature: str | None) -> tuple[int, int, int] | None:
+        if not signature:
+            return None
+        parts = signature.split(":")
+        if len(parts) != 3:
+            return None
+        try:
+            return (int(parts[0]), int(parts[1]), int(parts[2]))
+        except ValueError:
+            return None
+
+    def _record_dual_stale_sqlite_sig(self) -> None:
+        if self.store_mode != "dual":
+            return
+        try:
+            sqlite_sig = self._sqlite_dual_minute_sig()
+        except MarketSnapshotStateError:
+            return
+        if sqlite_sig != self._format_journal_signature(self._journal_signature):
+            self._dual_stale_sqlite_sig = "" if sqlite_sig is None else sqlite_sig
+
+    def _note_dual_sqlite_lag(
+        self, sqlite_sig_before: str | None, synced_sig: tuple[int, int, int] | None
+    ) -> None:
+        synced_sig_str = self._format_journal_signature(synced_sig)
+        if synced_sig_str is None:
+            return
+        try:
+            sqlite_sig_after = self._sqlite_dual_minute_sig()
+        except MarketSnapshotStateError:
+            return
+        if sqlite_sig_after == synced_sig_str:
+            self._dual_stale_sqlite_sig = None
+        elif sqlite_sig_after == sqlite_sig_before:
+            self._dual_stale_sqlite_sig = "" if sqlite_sig_after is None else sqlite_sig_after
+
+    def _dual_journal_has_unapplied_minute_commits(self, sqlite_sig: str | None) -> bool:
+        try:
+            with self.path.open("rb") as handle:
+                fd = handle.fileno()
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                try:
+                    st = os.fstat(fd)
+                    parsed_sig = self._parse_journal_signature(sqlite_sig)
+                    if parsed_sig is None:
+                        scan_start = 0
+                    else:
+                        s_ino, s_size, _s_mtime = parsed_sig
+                        if st.st_ino != s_ino or st.st_size <= s_size:
+                            return False
+                        if s_size > 0 and os.pread(fd, 1, s_size - 1) != b"\n":
+                            return False
+                        scan_start = s_size
+                    for _end, text in _complete_journal_lines(fd, scan_start, st.st_size):
+                        if not text.strip():
+                            continue
+                        try:
+                            parsed = _market_snapshots_from_lines([text], path=self.path)
+                            if parsed:
+                                if any(ds == MINUTE_SNAPSHOT_DATASET for _sym, ds in parsed):
+                                    return True
+                                continue
+                            state = json.loads(text)["state"]
+                            if _snapshot_dataset(state["dataset"]) == MINUTE_SNAPSHOT_DATASET:
+                                return True
+                        except (MarketSnapshotStateError, KeyError, TypeError, ValueError, UnicodeError):
+                            break
+                    return False
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        except (OSError, UnicodeError):
+            return False
+
+    def _dual_sqlite_is_known_stale(self, sqlite_sig: str | None) -> bool:
+        sig_key = "" if sqlite_sig is None else sqlite_sig
+        if self._dual_stale_sqlite_sig is not None and self._dual_stale_sqlite_sig == sig_key:
+            return True
+        if self._shadow_dirty_minute_bares and self._dual_stale_sqlite_sig is None:
+            return True
+        if self._dual_journal_has_unapplied_minute_commits(sqlite_sig):
+            self._dual_stale_sqlite_sig = sig_key
+            return True
+        return False
+
     def _disk_journal_signature(self) -> tuple[int, int, int] | None:
         try:
             st = os.stat(self.path)
@@ -2428,9 +2514,11 @@ class LatestMarketSnapshotStore:
                 )
                 self._shadow_error = None
                 self._shadow_dirty_minute_bares.clear()
+                self._dual_stale_sqlite_sig = None
             except MarketSnapshotStateError as exc:
                 self._shadow_error = str(exc)
                 self._mismatch_count = max(self._mismatch_count, 1)
+                self._record_dual_stale_sqlite_sig()
 
         with self._lock:
             try:
@@ -2451,6 +2539,7 @@ class LatestMarketSnapshotStore:
                 except MarketSnapshotStateError as exc:
                     self._shadow_error = str(exc)
                     self._mismatch_count = max(self._mismatch_count, 1)
+                    self._record_dual_stale_sqlite_sig()
                     return {}
                 if not stored:
                     try:
@@ -2463,10 +2552,12 @@ class LatestMarketSnapshotStore:
                     except MarketSnapshotStateError as exc:
                         self._shadow_error = str(exc)
                         self._mismatch_count = max(self._mismatch_count, 1)
+                        self._record_dual_stale_sqlite_sig()
                         return {}
                     self._mismatch_count = 0
                     self._shadow_error = None
                     self._shadow_dirty_minute_bares.clear()
+                    self._dual_stale_sqlite_sig = None
                     return {}
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -2559,6 +2650,7 @@ class LatestMarketSnapshotStore:
         except MarketSnapshotStateError as exc:
             self._shadow_error = str(exc)
             self._mismatch_count += max(len(combined_upserts) + len(combined_deletes), len(dirty_bares), 1)
+            self._record_dual_stale_sqlite_sig()
             return
         minute_stale = bool(dirty_bares) or (pre_sig_str is not None and sqlite_minute_sig != pre_sig_str)
         if minute_stale:
@@ -2567,6 +2659,7 @@ class LatestMarketSnapshotStore:
             except MarketSnapshotStateError as exc:
                 self._shadow_error = str(exc)
                 self._mismatch_count += max(len(combined_upserts) + len(combined_deletes), len(dirty_bares), 1)
+                self._record_dual_stale_sqlite_sig()
                 return
             combined_upserts.update(min_upserts)
             delete_seen = set(combined_deletes)
@@ -2586,6 +2679,9 @@ class LatestMarketSnapshotStore:
             except MarketSnapshotStateError as exc:
                 self._shadow_error = str(exc)
                 self._mismatch_count += 1
+                self._record_dual_stale_sqlite_sig()
+            else:
+                self._dual_stale_sqlite_sig = None
 
     def _shadow_reconcile_targets(
         self,
@@ -2625,6 +2721,7 @@ class LatestMarketSnapshotStore:
             )
             if is_minute:
                 self._shadow_dirty_minute_bares.update(target_bares)
+            self._record_dual_stale_sqlite_sig()
             return
         sig_needs_update = post_sig_str is not None and sqlite_minute_sig != post_sig_str
         sqlite_globally_stale = (
@@ -2649,6 +2746,7 @@ class LatestMarketSnapshotStore:
             )
             if is_minute:
                 self._shadow_dirty_minute_bares.update(target_bares)
+            self._record_dual_stale_sqlite_sig()
             return
         if is_minute and pre_sig_str is None and sqlite_digests:
             sqlite_globally_stale = True
@@ -2692,6 +2790,7 @@ class LatestMarketSnapshotStore:
                 self._mismatch_count += max(
                     len(shadow_upserts) + len(shadow_deletes), len(dirty_bares), 1
                 )
+                self._record_dual_stale_sqlite_sig()
                 return
             shadow_upserts.update(min_upserts)
             delete_seen = set(shadow_deletes)
@@ -2716,6 +2815,9 @@ class LatestMarketSnapshotStore:
             except MarketSnapshotStateError as exc:
                 self._shadow_error = str(exc)
                 self._mismatch_count += 1
+                self._record_dual_stale_sqlite_sig()
+            else:
+                self._dual_stale_sqlite_sig = None
 
     def _shadow_apply(
         self, upserts: Mapping[tuple[str, str], LatestMarketSnapshot], deletes: Sequence[tuple[str, str]]
@@ -2739,9 +2841,11 @@ class LatestMarketSnapshotStore:
             self._mismatch_count += len(upserts) + len(deletes)
             if minute_bares:
                 self._shadow_dirty_minute_bares.update(minute_bares)
+            self._record_dual_stale_sqlite_sig()
         else:
             if minute_bares:
                 self._shadow_dirty_minute_bares.difference_update(minute_bares)
+            self._dual_stale_sqlite_sig = None
 
     def delete_symbols(self, symbols: Iterable[str], *, reason: str, observed_at: str | None = None) -> list[str]:
         """Delete every dataset's record of symbols the caller marked ``delisted`` or ``expired``.
@@ -2942,16 +3046,6 @@ class LatestMarketSnapshotStore:
         published_sig = published_state[1] if published_state is not None else None
         disk_sig = self._disk_journal_signature()
         if disk_sig is None:
-            if published_sig is None and not published:
-                return published
-            acquired = self._lock.acquire(blocking=False)
-            try:
-                if acquired and not self.path.exists():
-                    self._latest_by_symbol = {}
-                    self._invalidate()
-            finally:
-                if acquired:
-                    self._lock.release()
             return {}
         if published_sig is not None and disk_sig == published_sig:
             return published
@@ -2970,14 +3064,11 @@ class LatestMarketSnapshotStore:
                         try:
                             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                         except BlockingIOError:
-                            return published
+                            return {}
                         try:
                             try:
                                 path_stat = os.stat(self.path)
                             except FileNotFoundError:
-                                if acquired:
-                                    self._latest_by_symbol = {}
-                                    self._invalidate()
                                 return {}
                             fd_stat = os.fstat(fd)
                             if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
@@ -2996,11 +3087,8 @@ class LatestMarketSnapshotStore:
                         finally:
                             fcntl.flock(fd, fcntl.LOCK_UN)
                 except (FileNotFoundError, MarketSnapshotStateError, OSError, UnicodeError):
-                    if acquired:
-                        self._latest_by_symbol = {}
-                        self._invalidate()
                     return {}
-            return published
+            return {}
         finally:
             if acquired:
                 self._lock.release()
@@ -3025,13 +3113,18 @@ class LatestMarketSnapshotStore:
     ) -> LatestMarketSnapshot | None:
         sqlite_sig = self._sqlite_dual_minute_sig()
         if sqlite_sig == self._format_journal_signature(disk_sig):
+            self._dual_stale_sqlite_sig = None
             return self._dual_minute_read_sqlite(lookup, is_bare=is_bare)
         synced = self._dual_sync_journal_for_read()
-        current = self._dual_minute_read_sqlite(lookup, is_bare=is_bare)
         if synced is None:
             self._mismatch_count += 1
-            return current
-        journal_view = self._journal_minute_view(synced[0], lookup, is_bare=is_bare)
+            if self._dual_sqlite_is_known_stale(sqlite_sig):
+                return None
+            return self._dual_minute_read_sqlite(lookup, is_bare=is_bare)
+        synced_map, synced_sig = synced
+        self._note_dual_sqlite_lag(sqlite_sig, synced_sig)
+        current = self._dual_minute_read_sqlite(lookup, is_bare=is_bare)
+        journal_view = self._journal_minute_view(synced_map, lookup, is_bare=is_bare)
         if self._snapshots_differ(current, journal_view):
             self._mismatch_count += 1
         return journal_view
@@ -3064,13 +3157,18 @@ class LatestMarketSnapshotStore:
     ) -> list[str]:
         sqlite_sig = self._sqlite_dual_minute_sig()
         if sqlite_sig == self._format_journal_signature(disk_sig):
+            self._dual_stale_sqlite_sig = None
             return self._dual_minute_live_symbols_sqlite()
         synced = self._dual_sync_journal_for_read()
-        current = self._dual_minute_live_symbols_sqlite()
         if synced is None:
             self._mismatch_count += 1
-            return current
-        journal_live = self._journal_live_symbols(synced[0], MINUTE_SNAPSHOT_DATASET)
+            if self._dual_sqlite_is_known_stale(sqlite_sig):
+                return []
+            return self._dual_minute_live_symbols_sqlite()
+        synced_map, synced_sig = synced
+        self._note_dual_sqlite_lag(sqlite_sig, synced_sig)
+        current = self._dual_minute_live_symbols_sqlite()
+        journal_live = self._journal_live_symbols(synced_map, MINUTE_SNAPSHOT_DATASET)
         if current != journal_live:
             self._mismatch_count += 1
         return journal_live
