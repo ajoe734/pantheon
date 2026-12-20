@@ -1,4 +1,5 @@
 """Offline Research -> cited evidence -> state probe contract, with fixed owner responses."""
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 import runpy
@@ -103,7 +104,8 @@ def probe(demand_route, monkeypatch):
         assert page["data"]["sources"]["research_demands"]["status"] == "ok"
         assert not page["page_info"]["next_page_token"]
         report = module["run"](lambda path: page, module["_instant"](module["FIXED_AFTER"]))
-        assert report["research_demands_citing_after_release"] == 1 and not report["skipped"]
+        assert report["research_demands_citing_after_release"] == page["data"]["sources"]["research_demands"]["read_count"]
+        assert not report["skipped"]
         return report, [row for row in page["data"]["items"] if row["source_owner"] == "search"]
 
     return run
@@ -127,10 +129,97 @@ def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_deman
     assert item["excerpt"] not in str(row)
     assert visible["passed"] and visible["cited"] == [
         {"demand_id": demand["demand_id"], "excerpt_ref_ids": [ref], "excerpt_count": 1}]
+    assert visible["citation_counts"]["visible"] == 1
     withheld, (row,) = probe("viewer")
     assert row["ref_id"] == ref and row["redacted"] and row["required_capability"] == "artifact.read"
     assert "search_excerpt_status" not in str(row) and item["excerpt"] not in str(row)
     assert not withheld["passed"] and withheld["research_demands_citing_non_test_excerpt"] == 0
+    assert withheld["citation_counts"]["redacted"] == 1
+    assert KO not in str(withheld) and demand["demand_id"] not in str(withheld)
+
+
+def test_shared_ref_does_not_verify_another_demand(open_demand, probe, monkeypatch):
+    demand = open_demand(_news)
+    read = owner_reads.read_records
+
+    def shared(*args):
+        original, = read(*args)
+        missing = deepcopy(original)
+        missing.pop("case_file")
+        missing["demand_id"] = missing["retrieval_influence"]["metadata"]["demand_id"] = "rd-missing"
+        return [missing, original]
+
+    monkeypatch.setattr(owner_reads, "read_records", shared)
+    report, (row,) = probe("operator")
+    assert len(row["cited_by"]) == 2
+    assert report["citation_counts"]["unresolved"] == report["citation_counts"]["visible"] == 1
+    assert [c["demand_id"] for c in report["cited"]] == [demand["demand_id"]]
+
+
+def test_probe_counts_distinct_post_cutoff_pairs_across_pages_without_disclosing_rejections():
+    module = runpy.run_path(str(PROBE))
+    after = module["_instant"](module["FIXED_AFTER"])
+    assert after.isoformat() == "2026-12-08T13:00:00+00:00"
+
+    def row(sid, **extra):
+        ref = f"evidence:search_excerpt:{sid}"
+        by = {"entity_type": "research_demand", "source": "research_demands", "entity_ref": "rd-one",
+              "time": NOW.isoformat(), "search_excerpt_status": "verified"}
+        return {"id": ref, "ref_id": ref, "ref_kind": "evidence_item", "source_owner": "search",
+                "cited_as": [ref], "redacted": False, "cited_by": [by], **extra}
+
+    boundary = row("boundary")
+    boundary["cited_by"][0]["time"] = "2026-12-08T21:00:00+08:00"
+    missing = row("missing")
+    missing.pop("redacted")
+    alias = row("alias", ref_id="evi-alias")
+    first = [boundary, row("hidden", redacted=True), row("fixture"), alias, missing,
+             row("wrong", source_owner="other"), row("other", ref_id="facts:other:x", cited_as=["facts:other:x"])]
+    page = {"data": {"items": first}, "page_info": {}}
+    failed = module["run"](lambda _: page, after)
+    assert not failed["passed"] and not failed["skipped"] and failed["cited"] == []
+    assert failed["citation_counts"] == dict(redacted=1, test=1, unresolved=3, non_search=1, visible=0)
+    page["page_info"]["next_page_token"] = "offset+1"
+    second = {"data": {"items": [*first, row("news")], "summary": {"references_truncated": True}}}
+    paths = {module["PATH"]: page, module["PATH"] + "&page_token=offset%2B1": second}
+    report = module["run"](paths.__getitem__, after)
+    assert report["passed"] and report["references_truncated"]
+    assert report["citation_counts"] == {**failed["citation_counts"], "visible": 1}
+    assert report["cited"][0]["excerpt_ref_ids"] == ["evidence:search_excerpt:news"]
+    assert "hidden" not in str(report) and "fixture" not in str(report)
+    second["data"]["summary"] = {"incomplete": True, "sources_not_ok": ["research_demands"]}
+    with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
+        module["run"](paths.__getitem__, after)
+
+
+@pytest.mark.parametrize("change", ["digest", "demand", "blank", "kind", "source_id", "test"])
+def test_only_saved_matching_non_test_search_item_verifies(open_demand, probe, monkeypatch, change):
+    open_demand(_news)
+    read = owner_reads.read_records
+
+    def changed(*args):
+        row, = read(*args)
+        case = row["case_file"]
+        meta = row["retrieval_influence"]["metadata"]
+        item, = case["groups"]["evidence"]["items"]
+        if change == "digest":
+            item["excerpt"] = "different snapshot"
+        elif change == "demand":
+            meta["demand_id"] = "rd-other"
+        else:
+            item.update({"blank": {"excerpt": "  "}, "kind": {"kind": "other"},
+                         "source_id": {"source_id": "other"}, "test": {"page_ref": "urn:pantheon:l12-e2e:h"}}[change])
+            # Isolate semantic mismatches from digest failures in this offline fixture.
+            digest = cf._digest({k: v for k, v in case.items() if k not in ("case_file_id", "digest")})
+            case["digest"] = row["case_file_digest"] = meta["case_file_digest"] = digest
+            case["case_file_id"] = row["case_file_id"] = meta["case_file_id"] = f"casefile-{digest[:24]}"
+        return [row]
+
+    monkeypatch.setattr(owner_reads, "read_records", changed)
+    report, (row,) = probe("operator")
+    assert not report["passed"] and report["cited"] == []
+    assert report["citation_counts"]["test" if change == "test" else "unresolved"] == 1
+    assert KO not in str(report) and "urn:pantheon" not in str(row)
 
 
 def test_missing_cited_id_is_not_reconstructed_from_case_or_index(open_demand, probe, monkeypatch):
@@ -154,6 +243,7 @@ def test_marked_excerpt_cannot_pass_even_when_visible(open_demand, probe):
     report, (row,) = probe("operator")
     assert not row["redacted"]
     assert row["cited_by"][0]["search_excerpt_status"] == "test"
+    assert report["citation_counts"]["test"] == 1
     assert not report["passed"] and report["cited"] == []
 
 
@@ -176,6 +266,8 @@ def test_no_search_hits_never_promote_other_citations(open_demand, probe, respon
     assert influence["selected_evidence_refs"] == []
     report, rows = probe("operator")
     assert not rows and not report["passed"]
+    assert report["citation_counts"]["non_search"] > 0
+    assert report["citation_counts"]["redacted"] == report["citation_counts"]["unresolved"] == 0
 
 
 def test_no_question_does_not_call_search(open_demand, probe):
