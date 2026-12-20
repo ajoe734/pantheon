@@ -14,7 +14,7 @@ TWSE and TPEx holiday schedule) records that day as closed on both venues: other
 cannot tell a holiday from a missing ingest and does not guess.
 
 ``includes_suspended`` is true only when each session of the window has, for both venues, its
-suspended / non-traded securities known (``candidate_pool_market_feed._suspension_captures``): the
+suspended / non-traded securities known (``candidate_pool_market_feed._suspension_captures_from_store``): the
 session's all-market page was stored with its no-close rows kept (the collector keeps them since
 COLLECTOR-TW-SUSPENSION-HOLIDAYS-20261115), and the official dataset ``tw_trading_suspension``
 (TWSE TWTAWU, TPEx sprcHis) was fetched for a range that contains the session.  An unknown
@@ -139,13 +139,11 @@ def _window_evidence(
         lineage = file_content_signature(lineage_path, manifest.get("lineage_file"))
         manifests.append((session, digest, len(raw), hashlib.sha256(raw).hexdigest(), lineage))
     prefix = str(root).rstrip("/") + "/"
-    paths: dict[str, list[Path]] = {}
     dataset_sigs: dict[str, Any] = {}
     for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET):
         if not force_run_files and _aux_uses_keyed(root, dataset):
             mpaths = _aux_keyed_manifest_paths(root, dataset)
             ppaths = _partitions(root, dataset)
-            paths[dataset] = ppaths
             if not manifest_contents:
                 dataset_sigs[dataset] = {
                     "mode": "keyed",
@@ -188,13 +186,12 @@ def _window_evidence(
                 }
         else:
             ps = _run_file_partitions(root, dataset)
-            paths[dataset] = ps
             signature = file_content_signature if manifest_contents else _memo_signature
             dataset_sigs[dataset] = [(str(p).removeprefix(prefix), signature(p)) for p in ps]
     signature = {"today": date.today().isoformat(), "sessions": list(window), "day_manifests": manifests,
                  "datasets": dataset_sigs}
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return digest, stored, paths
+    return digest, stored
 
 
 def _window_failure(window: Sequence[str], reason: str, *, digest: str | None = None,
@@ -254,7 +251,7 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
         # The fast key checks every individual manifest/lineage file (size,
         # nanosecond mtime AND ctime) plus every auxiliary partition, without
         # opening those files. A miss binds the actual manifest content digests.
-        fast_digest, stored, paths = _window_evidence(root, window, manifest_contents=False)
+        fast_digest, _ = _window_evidence(root, window, manifest_contents=False)
         projection = tuple(sorted(selected)) if selected is not None else None
         key = (str(root), fast_digest, projection)
         with _WINDOW_CACHE_LOCK:
@@ -263,14 +260,13 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
                 return deepcopy(cached[1])
         parsed_manifests: dict[str, dict[str, Any]] = {}
         parsed_aux_manifests: dict[str, dict[str, dict[str, Any]]] = {}
-        digest, stored, paths = _window_evidence(
+        digest, stored = _window_evidence(
             root, window, parsed_manifests=parsed_manifests, parsed_aux_manifests=parsed_aux_manifests,
         )
         if selected is not None:
             digest = hashlib.sha256(json.dumps([digest, projection], separators=(",", ":")).encode()).hexdigest()
         from .candidate_pool_market_feed import (
             _read_captures_from_daily_bars,
-            _read_closed_days,
             _read_closed_days_from_store,
             _read_status_observations_from_store,
             _suspension_captures_from_store,
@@ -292,14 +288,11 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
             symbols=selected,
             parsed_manifests=parsed_aux_manifests.get(SUSPENSION_DATASET),
         )
-        if getattr(_read_closed_days, "__name__", "") == "_read_closed_days":
-            closed_days = _read_closed_days_from_store(
-                root,
-                parsed_holiday_manifests=parsed_aux_manifests.get(HOLIDAY_DATASET),
-                status_observations=status_observations,
-            )
-        else:
-            closed_days = _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET])
+        closed_days = _read_closed_days_from_store(
+            root,
+            parsed_holiday_manifests=parsed_aux_manifests.get(HOLIDAY_DATASET),
+            status_observations=status_observations,
+        )
         result = attest_survivorship(window, captures, known, closed_days, suspension_unknown=unknown)
         omitted = sorted(stored - set(window))
         if omitted:
@@ -484,8 +477,8 @@ def attest_daily_bars_window_full(
                 raise ValueError("symbols must contain qualified Taiwan codes")
             selected = frozenset(s.rsplit('.', 1)[0] + ('.TWSE' if s.endswith('.TW') else '.TPEx') for s in canonical)
         root = Path(root).resolve()
-        fast_digest, _, _ = _window_evidence(root, window, manifest_contents=False, force_run_files=force_run_files)
-        digest, stored, _paths = _window_evidence(root, window, force_run_files=force_run_files)
+        fast_digest, _ = _window_evidence(root, window, manifest_contents=False, force_run_files=force_run_files)
+        digest, stored = _window_evidence(root, window, force_run_files=force_run_files)
         projection = tuple(sorted(selected)) if selected is not None else None
         if selected is not None:
             digest = hashlib.sha256(json.dumps([digest, projection], separators=(",", ":")).encode()).hexdigest()
