@@ -262,6 +262,49 @@ class EvidenceQuestionTests(unittest.TestCase):
         self.assertEqual(nanya_tech.search[0]["keyword_terms"], ["南亞科", "2408"])
         self.assertNotIn("1303", nanya_tech.evidence["question"]["underlyings"])
 
+    def test_ambiguous_uni_president_context_and_case_insensitive_collisions(self):
+        with_tsmc = Run(
+            subj("consult", "MT-2", underlyings=("2330",), question="請統一整理台積電法說摘要"),
+            pool_members=(),
+            instruments=(),
+        )
+        self.assertEqual(with_tsmc.evidence["question"]["underlyings"], ["2330"])
+        self.assertEqual(with_tsmc.search[0]["keyword_terms"], ["台積電", "2330"])
+
+        tsmc_only = Run(subj("consult", "MT-2", question="請統一整理台積電法說摘要"), pool_members=(), instruments=())
+        self.assertEqual(tsmc_only.evidence["question"]["underlyings"], ["2330"])
+        self.assertEqual(tsmc_only.search[0]["keyword_terms"], ["台積電", "2330"])
+
+        for text in (
+            "統一7-eleven 展店策略",
+            "統一7-ELEVEN 展店策略",
+            "統一超商營收",
+            "統一證券財報",
+            "統一投信基金",
+            "統一發票",
+        ):
+            with self.subTest(blocked_text=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(run.search, [])
+                self.assertEqual(run.evidence["status"], "empty")
+                self.assertEqual(run.evidence["reason"], "no_question")
+                self.assertEqual(run.evidence["question"]["underlyings"], [])
+
+        for text, expected_codes, expected_terms in (
+            ("統一", ["1216"], ["統一", "1216"]),
+            ("統一企業法說摘要", ["1216"], ["統一", "1216"]),
+            ("統一營收與毛利率", ["1216"], ["統一", "1216"]),
+            ("統一股價展望", ["1216"], ["統一", "1216"]),
+            ("統一（1216）法說", ["1216"], ["統一", "1216"]),
+            ("請統一檢視統一企業法說與台積電營收", ["1216", "2330"], ["統一", "1216", "台積電", "2330"]),
+            ("比較台積電與統一", ["2330", "1216"], ["台積電", "2330", "統一", "1216"]),
+        ):
+            with self.subTest(explicit_text=text):
+                run = Run(subj("consult", "MT-2", question=text), pool_members=(), instruments=())
+                self.assertEqual(len(run.search), 1)
+                self.assertEqual(run.evidence["question"]["underlyings"], expected_codes)
+                self.assertEqual(run.search[0]["keyword_terms"], expected_terms)
+
 
 if __name__ == "__main__":
     unittest.main()

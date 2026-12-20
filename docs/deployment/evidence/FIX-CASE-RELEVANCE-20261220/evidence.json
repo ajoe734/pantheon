@@ -55,17 +55,17 @@
     {
       "area": "typed_question_underlying_extraction",
       "file": "services/knowledge/case_file.py",
-      "detail": "Added collision- and year-safe _extract_question_underlyings() matching longest checked-in L2 Chinese names first (e.g., 南亞科 before 南亞, masking name_collisions such as 東南亞 and 兩岸統一), explicit ticker syntax using ASCII lookarounds instead of Unicode \\b so suffixes immediately followed by Traditional Chinese (e.g., 2330.TW法說重點, 6488.TWO營收) are preserved, exchange-colon prefix matching, valid Taiwan-suffix parenthetical tickers while rejecting probable years without company names/prefixes/suffixes (e.g., 經濟史（2002）回顧 no longer adds 中鋼), and Taiwan ETF/known non-year codes. Concise 2-3 char Chinese names in typed questions are no longer dropped by len < 4."
+      "detail": "Added collision- and year-safe _extract_question_underlyings() matching longest checked-in L2 Chinese names first (e.g., 南亞科 before 南亞), masking name_collisions case-insensitively with span-preserving length (e.g., 東南亞, 兩岸統一, 統一7-ELEVEN/統一7-eleven), gating ambiguous common-word security name 統一 (1216) via _is_valid_security_name_mention() so verb/adverb uses (e.g., 請統一整理台積電法說摘要) and non-1216 subsidiaries/terms (統一超, 統一證, 統一投信, 統一期貨, 統一實, 統一發票, 統一編號) do not expand to 1216 while explicit company mentions (統一, 統一企業法說摘要, 統一營收與毛利率, 統一（1216）法說, 比較台積電與統一) are preserved, explicit ticker syntax using ASCII lookarounds instead of Unicode \\b so suffixes immediately followed by Traditional Chinese (e.g., 2330.TW法說重點, 6488.TWO營收) are preserved, exchange-colon prefix matching, valid Taiwan-suffix parenthetical tickers while rejecting probable years without company names/prefixes/suffixes (e.g., 經濟史（2002）回顧 no longer adds 中鋼), and Taiwan ETF/known non-year codes. Concise 2-3 char Chinese names in typed questions are no longer dropped by len < 4."
     },
     {
       "area": "distinct_page_deduplication_and_term_aware_selection",
       "file": "services/knowledge/case_file.py",
-      "detail": "Added _normalize_page_ref() (lowercasing scheme/host, stripping default ports, trailing non-root slashes, and utm_*/fbclid/gclid tracking params while preserving URL # fragments for distinct forum/board posts), _evidence_page_key(), _evidence_text_key(), and bipartite augmenting-path _select_evidence_items() (matching term-matching texts first via transversal matroid order) so cross-duplicate (page_key, text_key) combinations preserve reachable 3-page/2-match selections within the original top_k=8 budget before max_items_per_group slicing and max_total_chars tail trimming."
+      "detail": "Added _normalize_page_ref() (stripping leading url: dedupe prefix, lowercasing scheme/host, stripping default ports, unifying empty and root URL paths to /, stripping trailing non-root slashes and utm_*/fbclid/gclid tracking params while preserving URL # fragments for distinct forum/board posts), _evidence_page_key(), _evidence_text_key(), and bipartite augmenting-path _select_evidence_items() (matching term-matching texts first via transversal matroid order) so cross-duplicate (page_key, text_key) combinations preserve reachable 3-page/2-match selections within the original top_k=8 budget before max_items_per_group slicing and max_total_chars tail trimming."
     },
     {
       "area": "excerpt_extraction_windowing_and_pre_clip_filtering",
       "file": "services/knowledge/case_file.py",
-      "detail": "Added _first_non_empty_text() so whitespace-only matched_item fields fall back to answer_context; recognized knowledge_object_id/evidence_item_id and matched_item citation_label; added _is_raw_test_source() before _select_evidence_excerpt() so test-origin markers placed before or after the 400-char clip window cannot survive clipping and count toward the 3-page threshold; excluded blank/whitespace-only excerpts before selection."
+      "detail": "Added _first_non_empty_text() so whitespace-only matched_item fields fall back to answer_context; recognized knowledge_object_id/evidence_item_id and matched_item citation_label; updated _is_raw_test_source() before _select_evidence_excerpt() to check probe-parity text fields plus pre-clip answer_context/raw_excerpt, explicit provenance metadata and test-origin ref schemes/prefixes (including fixture://, synthetic://, urn:pantheon:l12-e2e:) via _has_explicit_test_provenance() and _is_explicit_test_ref(), and token-bounded markers on extra raw IDs via _EXPLICIT_TEST_MARKER_RE so hex hash substrings like e2e inside real source_id/evidence_item_id values are not falsely excluded while explicit test markers before or after the 400-char clip window remain excluded; excluded blank/whitespace-only excerpts before selection."
     }
   ],
   "preserved_invariants": [
@@ -99,25 +99,25 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/knowledge/test_case_file_question.py services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py",
         "exit_code": 0,
-        "result": "61 passed, 1 skipped, 1 warning, 39 subtests passed in 19.41s"
+        "result": "65 passed, 1 skipped, 1 warning, 55 subtests passed in 20.54s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k case_file_research_probe",
         "exit_code": 0,
-        "result": "9 passed, 420 deselected in 2.03s"
+        "result": "9 passed, 420 deselected in 2.06s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_retrieval_query_log.py -k case_file",
         "exit_code": 0,
-        "result": "8 passed, 1 skipped, 50 deselected, 1 warning in 2.40s"
+        "result": "8 passed, 1 skipped, 50 deselected, 1 warning in 2.55s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_evolution_executor_case_file.py services/persona/test_case_file_outcomes.py services/research/test_research_demand_case_file_search.py",
         "exit_code": 0,
-        "result": "44 passed, 245 warnings in 31.48s"
+        "result": "44 passed, 245 warnings in 31.15s"
       }
     ],
-    "probe_alignment": "Offline regression tests load unmodified acceptance/probes/case-file-research-evidence via SourceFileLoader and execute its exact _judge() against compose_case_file() output using gateway matched_items[].content_ref + answer_context shapes for positive (duplicates ahead of distinct relevant pages, cross-duplicate bipartite A/Y-A/X-B/X-C/Z and 2-step chain, fragment preservation, CJK-adjacent .TW/.TWO/.TWSE/.TPEX suffixes, zh/code mapping, long answer_context windowing, non-empty partial with 3 distinct pages/2 matches) and negative (unrelated, <3 distinct pages, <3 excerpts, pre-clip leading/trailing fixture markers, blank/empty answer_context, parenthetical year 經濟史（2002）回顧, empty results, owner_timeout:8s with truncated=false, empty results_incomplete with truncated=true, and non-empty partial with 2 pages) cases."
+    "probe_alignment": "Offline regression tests load unmodified acceptance/probes/case-file-research-evidence via SourceFileLoader and execute its exact _judge() against compose_case_file() output using gateway matched_items[].content_ref + answer_context shapes for positive (duplicates ahead of distinct relevant pages, cross-duplicate bipartite A/Y-A/X-B/X-C/Z and 2-step chain, fragment preservation, CJK-adjacent .TW/.TWO/.TWSE/.TPEX suffixes, zh/code mapping, explicit 統一企業法說摘要, stocktwits hex hash containing e2e via pipeline.stable_ref with _is_test=False, long answer_context windowing, non-empty partial with 3 distinct pages/2 matches) and negative (unrelated, <3 distinct pages, <3 excerpts, empty vs root URL path collapse, pre-clip leading/trailing fixture markers, fixture://source/protocol, urn:pantheon:l12-e2e:run-1, token-bounded src-l12-e2e-1, blank/empty answer_context, verb 請統一整理台積電法說摘要, lowercase 統一7-eleven collision, parenthetical year 經濟史（2002）回顧, empty results, owner_timeout:8s with truncated=false, empty results_incomplete with truncated=true, and non-empty partial with 2 pages) cases."
   },
   "residual_findings": [
     "Actions artifact acceptance-state-verdict-50587336489-1 truncates probe detail to its tail, preventing offline enumeration of the 12 individual not_relevant hosted case-file rows; hosted viewer readback or non-truncated probe summary is needed to classify each hosted row across Search empty, Search timeout, and composer selection.",

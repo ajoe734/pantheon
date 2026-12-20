@@ -488,6 +488,46 @@ def _is_probable_year(code: str) -> bool:
     return len(code) == 4 and code.isdigit() and 1900 <= int(code) <= 2099
 
 
+_AMBIGUOUS_SECURITY_NAMES = frozenset({"統一"})
+_AMBIGUOUS_NAME_BLOCKED_FOLLOW = {"統一": ("超", "證", "投信", "期貨", "實", "發票", "編號", "7-", "星巴克", "獅")}
+_AMBIGUOUS_NAME_COMPANY_FOLLOW = ("企業", "集團", "公司", "食品", "飲料", "麵食", "乳品")
+_AMBIGUOUS_NAME_ADVERB_PRECEDE = frozenset("請應須需要先把將再並以可會能已未不沒非為使讓更最皆均共")
+_AMBIGUOUS_NAME_EQUITY_CUE_RE = re.compile(
+    r"^(?:\s*(?:的|之)?\s*(?:(?:(?:19|20)?\d{2}年|第[一二三四1-4]季|[QqHh][1-4]|上?下半年|(?:1[0-2]|[1-9])月|今年|去年|近期|最新)\s*)*)"
+    r"(?:財報|營收|股價|股票|個股|法說會?|毛利率?|獲利|盈餘|每股盈餘|配息|股利|股息|除權息|除息|除權|殖利率|本益比|市值|財測|目標價|漲停|跌停|庫藏股|增資|減資|併購|股東會?|資本支出|基本面|展望|籌碼|外資|法人|股權|持股|部位|表現|走勢|評等|評價|(?:eps|pe|pb|roe|roa|earnings|revenue|dividend|stock|shares|valuation|margin|guidance|capex)(?![a-z0-9]))",
+    re.I,
+)
+_AMBIGUOUS_NAME_STOCK_PRECEDE_RE = re.compile(
+    r"(?:台股|個股|標的|成分股|權值股|股票|買進|賣出|加碼|減碼|持有|做多|放空|看多|看空)\s*[:：]?\s*$"
+)
+_AMBIGUOUS_NAME_PEER_PRECEDE_RE = re.compile(r"[、,，/與和及跟]\s*$")
+_AMBIGUOUS_NAME_CLAUSE_END_RE = re.compile(r"^(?:\s*$|\s*[?？。，,、；;！!）)])")
+
+
+def _is_valid_security_name_mention(
+    masked_zh: str, name: str, idx: int, prior_hits: Sequence[tuple[int, str]]
+) -> bool:
+    if name not in _AMBIGUOUS_SECURITY_NAMES:
+        return True
+    if masked_zh.strip() == name:
+        return True
+    before = masked_zh[:idx]
+    after = masked_zh[idx + len(name):]
+    after_l = after.lstrip()
+    if any(after_l.lower().startswith(b.lower()) for b in _AMBIGUOUS_NAME_BLOCKED_FOLLOW.get(name, ())):
+        return False
+    if any(after_l.startswith(c) for c in _AMBIGUOUS_NAME_COMPANY_FOLLOW):
+        return True
+    prev_char = before.rstrip()[-1:]
+    if prev_char not in _AMBIGUOUS_NAME_ADVERB_PRECEDE and _AMBIGUOUS_NAME_EQUITY_CUE_RE.match(after):
+        return True
+    if _AMBIGUOUS_NAME_STOCK_PRECEDE_RE.search(before):
+        return True
+    if prior_hits and _AMBIGUOUS_NAME_PEER_PRECEDE_RE.search(before) and _AMBIGUOUS_NAME_CLAUSE_END_RE.match(after):
+        return True
+    return False
+
+
 def _extract_question_underlyings(typed: str) -> list[str]:
     """Extract security codes mentioned by name or code in a typed question (collision- and year-safe)."""
     text = unicodedata.normalize("NFKC", str(typed or ""))
@@ -496,13 +536,23 @@ def _extract_question_underlyings(typed: str) -> list[str]:
     collisions = _security_name_collisions_for(str(_SECURITY_VOCABULARY))
     masked = text
     masked_zh = text.replace("臺", "台")
-    for phrase in collisions:
+    for phrase in sorted(collisions, key=len, reverse=True):
         norm_phrase = unicodedata.normalize("NFKC", phrase)
-        if norm_phrase in masked:
-            masked = masked.replace(norm_phrase, " " * len(norm_phrase))
+        if not norm_phrase:
+            continue
+        masked = re.sub(
+            re.escape(norm_phrase),
+            lambda m: " " * (m.end() - m.start()),
+            masked,
+            flags=re.I,
+        )
         zh_phrase = norm_phrase.replace("臺", "台")
-        if zh_phrase in masked_zh:
-            masked_zh = masked_zh.replace(zh_phrase, " " * len(zh_phrase))
+        masked_zh = re.sub(
+            re.escape(zh_phrase),
+            lambda m: " " * (m.end() - m.start()),
+            masked_zh,
+            flags=re.I,
+        )
     hits: list[tuple[int, str]] = []
     known_codes = set(_security_names_by_code())
     codes_by_name = _security_codes_by_name()
@@ -513,8 +563,9 @@ def _extract_question_underlyings(typed: str) -> list[str]:
             idx = masked_zh.find(name, start)
             if idx < 0:
                 break
-            hits.append((idx, code))
-            masked_zh = _mask_span(masked_zh, idx, idx + len(name))
+            if _is_valid_security_name_mention(masked_zh, name, idx, hits):
+                hits.append((idx, code))
+                masked_zh = _mask_span(masked_zh, idx, idx + len(name))
             start = idx + len(name)
     for m in _QUESTION_SUFFIX_CODE_RE.finditer(masked):
         hits.append((m.start(1), m.group(1).upper()))
@@ -1437,6 +1488,25 @@ def _persona_instruments_reader(owners: Owners, subject: Subject) -> Callable[[]
 
 
 _EVIDENCE_TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
+_EXPLICIT_TEST_MARKER_RE = re.compile(r"(?<![a-z0-9])(?:l12-e2e|e2e|synthetic|test-origin|fixture)(?![a-z0-9])", re.I)
+_EXPLICIT_STRONG_REF_MARKER_RE = re.compile(r"(?<![a-z0-9])(?:l12-e2e|test-origin)(?![a-z0-9])", re.I)
+_EXPLICIT_TEST_REF_PREFIXES = (
+    "fixture://",
+    "synthetic://",
+    "test-origin://",
+    "e2e://",
+    "test://",
+    "urn:pantheon:l12-e2e:",
+    "urn:pantheon:e2e:",
+    "urn:pantheon:fixture:",
+    "urn:pantheon:synthetic:",
+    "urn:pantheon:test-origin:",
+)
+_EXPLICIT_TEST_CONNECTOR_PREFIXES = ("conn-l12-e2e-", "hosted-all12-")
+_EXPLICIT_TEST_DATA_ORIGINS = frozenset({"test", "fixture", "synthetic", "test-origin", "e2e"})
+_EXPLICIT_TEST_METADATA_KEYS = ("e2e_task_id", "e2e_run_token")
+_EXPLICIT_TEST_PROVIDER_MARKER = "l12 deployed e2e"
+_DEDUPE_REF_PREFIXES = ("url:", "content:", "doi:", "repo:")
 _TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid"})
 
 
@@ -1447,24 +1517,55 @@ def _is_test_excerpt(item: Mapping[str, Any]) -> bool:
     return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
 
 
+def _is_explicit_test_ref(value: Any) -> bool:
+    low = str(value or "").strip().lower()
+    if not low:
+        return False
+    unwrapped = low
+    for prefix in _DEDUPE_REF_PREFIXES:
+        if unwrapped.startswith(prefix):
+            unwrapped = unwrapped[len(prefix):]
+            break
+    if low.startswith(_EXPLICIT_TEST_REF_PREFIXES) or unwrapped.startswith(_EXPLICIT_TEST_REF_PREFIXES):
+        return True
+    if _EXPLICIT_STRONG_REF_MARKER_RE.search(unwrapped):
+        return True
+    if not unwrapped.startswith(("http://", "https://")) and _EXPLICIT_TEST_MARKER_RE.search(unwrapped):
+        return True
+    return False
+
+
+def _has_explicit_test_provenance(mapping: Any) -> bool:
+    if not isinstance(mapping, Mapping):
+        return False
+    if mapping.get("is_test") is True or mapping.get("test_only") is True or mapping.get("_index_test_origin") is True:
+        return True
+    if str(mapping.get("data_origin") or "").strip().lower() in _EXPLICIT_TEST_DATA_ORIGINS:
+        return True
+    connector_id = str(mapping.get("connector_id") or "").strip()
+    if connector_id and (
+        connector_id.lower().startswith(_EXPLICIT_TEST_CONNECTOR_PREFIXES)
+        or _EXPLICIT_TEST_MARKER_RE.search(connector_id)
+    ):
+        return True
+    if any(mapping.get(k) for k in _EXPLICIT_TEST_METADATA_KEYS):
+        return True
+    if _EXPLICIT_TEST_PROVIDER_MARKER in str(mapping.get("provider") or "").lower():
+        return True
+    return False
+
+
 def _is_raw_test_source(
     sid: Any,
     matched: Mapping[str, Any],
     result: Mapping[str, Any],
     raw_excerpt: Any,
 ) -> bool:
-    blob = " ".join(
+    # Check 1: probe parity + pre-clip raw text.
+    probe_blob = " ".join(
         str(v)
         for v in (
             sid,
-            matched.get("item_id"),
-            matched.get("id"),
-            matched.get("object_id"),
-            matched.get("knowledge_object_id"),
-            matched.get("evidence_id"),
-            matched.get("evidence_item_id"),
-            matched.get("source_id"),
-            result.get("result_id"),
             matched.get("excerpt"),
             matched.get("text"),
             matched.get("summary"),
@@ -1473,13 +1574,40 @@ def _is_raw_test_source(
         )
         if v is not None
     ).lower()
-    return any(marker in blob for marker in _EVIDENCE_TEST_MARKERS)
+    if any(marker in probe_blob for marker in _EVIDENCE_TEST_MARKERS):
+        return True
+
+    # Check 2: explicit provenance flags and source/content references.
+    for mapping in (matched, result, matched.get("metadata"), result.get("metadata")):
+        if _has_explicit_test_provenance(mapping):
+            return True
+    for ref_key in ("source_dedupe_key", "canonical_url", "source_url", "url", "content_ref", "page_ref"):
+        if _is_explicit_test_ref(matched.get(ref_key)) or _is_explicit_test_ref(result.get(ref_key)):
+            return True
+
+    # Check 3: token-bounded check on extra raw identifiers (avoid matching hex hash substrings like e2e).
+    for raw_id in (
+        matched.get("item_id"),
+        matched.get("id"),
+        matched.get("object_id"),
+        matched.get("knowledge_object_id"),
+        matched.get("evidence_id"),
+        matched.get("evidence_item_id"),
+        matched.get("source_id"),
+        result.get("result_id"),
+        result.get("evidence_bundle_id"),
+    ):
+        if raw_id is not None and _EXPLICIT_TEST_MARKER_RE.search(str(raw_id)):
+            return True
+    return False
 
 
 def _normalize_page_ref(value: Any) -> str:
     raw = str(value or "").strip()
     if not raw:
         return ""
+    if raw.lower().startswith(("url:http://", "url:https://")):
+        raw = raw[4:]
     if raw.lower().startswith(("http://", "https://")):
         try:
             parts = urllib.parse.urlsplit(raw)
@@ -1498,8 +1626,8 @@ def _normalize_page_ref(value: Any) -> str:
                     if parts.password is not None:
                         auth += ":" + urllib.parse.quote(parts.password, safe="")
                     netloc = f"{auth}@{netloc}"
-                path = parts.path
-                if path and path != "/":
+                path = parts.path or "/"
+                if path != "/":
                     path = path.rstrip("/") or "/"
                 query_pairs = [
                     (k, v)
