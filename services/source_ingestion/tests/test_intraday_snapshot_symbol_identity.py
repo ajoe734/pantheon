@@ -6555,3 +6555,266 @@ def test_dual_busy_cross_instance_no_stale_read_before_and_after_unrelated_write
         assert got is not None and got.snapshot_id == tpex_id_h, ("healthy_d", alias)
     for stale in ("2330.TWSE", "2330.TW"):
         assert snap_h_d.get(stale, MINUTE_SNAPSHOT_DATASET) is None, ("healthy_d_stale", stale)
+    assert snap_h_d.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+
+
+def test_dual_busy_cross_instance_live_symbols_and_retention_consistency(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Dual ``live_symbols('tw_price_1m')`` matches ``get()`` and ``RetentionSweeper._plan_snapshot``."""
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.retention import RetentionSweeper
+
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "dual")
+
+    def _setup(name: str):
+        mod = _load_source_main(monkeypatch, tmp_path / name)
+        snap = mod.runtime.latest_market_snapshot_store
+        return snap, _store(tmp_path / f"{name}_intraday")
+
+    def _official(name: str, symbol: str, *, close: float = 104.0) -> OfficialDaily:
+        return OfficialDaily.from_snapshot(
+            _write_run_files(
+                tmp_path / name,
+                [_line(_quote(symbol, day=DAY, close=close, high=max(110.0, close), low=95.0, open=100.0))],
+                day=DAY,
+            ),
+            reader="run_files",
+        )
+
+    def _sweeper(name: str, snap: LatestMarketSnapshotStore) -> RetentionSweeper:
+        return RetentionSweeper(
+            daily_bars_store=DailyBarsStore(tmp_path / f"{name}_bars"),
+            report_path=tmp_path / f"{name}_retention.jsonl",
+            snapshot_store=snap,
+        )
+
+    def _run_under_busy(snap: LatestMarketSnapshotStore, action: Any) -> Any:
+        snap._shadow_error = None
+        assert snap._backend.busy_timeout_ms == 2000
+        conn = snap._backend._connect()
+        assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 2000
+        blocker = sqlite3.connect(snap.sqlite_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            result = action()
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+        assert "2000 ms" in (snap._shadow_error or ""), snap._shadow_error
+        return result
+
+    # 1. Cross-instance busy first projection (030001.TWSE) + RetentionSweeper._plan_snapshot.
+    snap_a, istore_a = _setup("live_first_proj")
+    snap_b = LatestMarketSnapshotStore(snap_a.path, store_mode="dual")
+    istore_a.put_symbol_day("030001.TWSE", DAY, _bars("030001.TWSE", DAY, close=104.0))
+    off_warrant = _official("off_warrant_030001", "030001.TWSE", close=104.0)
+
+    res = _run_under_busy(
+        snap_a,
+        lambda: reconcile_day(
+            istore_a,
+            off_warrant,
+            DAY,
+            CFG,
+            symbols=["030001.TWSE"],
+            clock=lambda: NOW,
+            snapshot_store=snap_a,
+        ),
+    )
+    assert [r.outcome for r in res] == ["pass"]
+    # Raw SQLite has no minute keys yet; fresh journal holds 030001.TWSE.
+    assert snap_a._backend.keys(MINUTE_SNAPSHOT_DATASET) == []
+    fresh_1 = LatestMarketSnapshotStore(snap_a.path, store_mode="journal")
+    fresh_1.reload()
+    assert fresh_1.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["030001.TWSE"]
+
+    for label, store in (("A", snap_a), ("B", snap_b)):
+        assert store.get("030001", MINUTE_SNAPSHOT_DATASET) is not None, (label, "bare")
+        assert store.get("030001.TWSE", MINUTE_SNAPSHOT_DATASET) is not None, (label, "twse")
+        assert store.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["030001.TWSE"], label
+        plan = _sweeper(f"plan_first_{label}", store)._plan_snapshot(frozenset({"030001"}))
+        assert plan["records"] == 1, (label, plan)
+        assert plan["expired_symbols"] == ["030001.TWSE"], (label, plan)
+        assert plan["total_records"] == 1, (label, plan)
+
+    # Lock-free live_symbols on B while another thread holds snap_b._lock.
+    lock_free_out: dict[str, Any] = {}
+    with snap_b._lock:
+        reader = threading.Thread(
+            target=lambda: lock_free_out.update(live=snap_b.live_symbols(MINUTE_SNAPSHOT_DATASET))
+        )
+        reader.start()
+        reader.join(timeout=5)
+        assert not reader.is_alive()
+    assert lock_free_out["live"] == ["030001.TWSE"]
+
+    # Unlocked delete_symbols cleans both instances and SQLite.
+    assert snap_a.delete_symbols(["030001.TWSE"], reason="expired") == ["030001.TWSE"]
+    for label, store in (("A", snap_a), ("B", snap_b)):
+        assert store.live_symbols(MINUTE_SNAPSHOT_DATASET) == [], (label, "after_delete")
+        assert store.get("030001", MINUTE_SNAPSHOT_DATASET) is None, (label, "after_delete")
+        store.reload()
+        assert store.snapshot_current_stats()["mismatch_count"] == 0, (label, "after_reload")
+
+    # 2. Reverse cross-instance busy withdraw_symbols(["2330"]) + RetentionSweeper + daily invariance.
+    snap_w_a, istore_w = _setup("live_busy_withdraw")
+    istore_w.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    off_w_twse = _official("off_w_2330", "2330.TWSE", close=104.0)
+    daily_rec = SimpleNamespace(
+        source_id="daily-fixture",
+        connector_id="tw-daily",
+        content_ref="fixture://daily/2330.TWSE",
+        is_rejected=False,
+        created_at="2026-11-10T06:30:00Z",
+        metadata={
+            "normalized_row": {
+                "symbol": "2330.TWSE",
+                "symbol_canonical": "2330.TWSE",
+                "market": "TWSE",
+                "close": 104.0,
+                "event_time": "2026-11-10T05:30:00Z",
+            }
+        },
+    )
+    snap_w_a.append_normalized_records([daily_rec], ingest_run_id="daily-w", dataset=DAILY_SNAPSHOT_DATASET)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_w, off_w_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_w_a
+        )
+    ] == ["pass"]
+    snap_w_b = LatestMarketSnapshotStore(snap_w_a.path, store_mode="dual")
+    assert snap_w_a.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+    assert snap_w_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+
+    removed = _run_under_busy(
+        snap_w_a,
+        lambda: snap_w_a.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET),
+    )
+    assert removed == ["2330.TWSE"]
+    # Raw SQLite still holds stale 2330.TWSE; fresh journal is empty.
+    assert ("2330.TWSE", MINUTE_SNAPSHOT_DATASET) in snap_w_a._backend.keys(MINUTE_SNAPSHOT_DATASET)
+    fresh_2 = LatestMarketSnapshotStore(snap_w_a.path, store_mode="journal")
+    fresh_2.reload()
+    assert fresh_2.live_symbols(MINUTE_SNAPSHOT_DATASET) == []
+
+    for label, store in (("A", snap_w_a), ("B", snap_w_b)):
+        assert store.get("2330", MINUTE_SNAPSHOT_DATASET) is None, (label, "bare")
+        assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None, (label, "twse")
+        assert store.live_symbols(MINUTE_SNAPSHOT_DATASET) == [], label
+        # Daily dataset stays intact and visible in live_symbols(DAILY_SNAPSHOT_DATASET).
+        assert store.live_symbols(DAILY_SNAPSHOT_DATASET) == ["2330.TWSE"], (label, "daily")
+        plan = _sweeper(f"plan_withdraw_{label}", store)._plan_snapshot(frozenset({"2330"}))
+        assert plan["records"] == 1, (label, plan)
+        assert plan["expired_symbols"] == ["2330.TWSE"], (label, plan)
+        assert plan["total_records"] == 1, (label, plan)
+
+    # Minute-only store plan counts 0 expired after busy withdrawal.
+    snap_wm_a, istore_wm = _setup("live_busy_withdraw_minonly")
+    istore_wm.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_wm, off_w_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_wm_a
+        )
+    ] == ["pass"]
+    snap_wm_b = LatestMarketSnapshotStore(snap_wm_a.path, store_mode="dual")
+    assert _run_under_busy(
+        snap_wm_a,
+        lambda: snap_wm_a.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET),
+    ) == ["2330.TWSE"]
+    for label, store in (("A", snap_wm_a), ("B", snap_wm_b)):
+        plan_min = _sweeper(f"plan_minonly_{label}", store)._plan_snapshot(frozenset({"2330"}))
+        assert plan_min["records"] == 0, (label, plan_min)
+        assert plan_min["expired_symbols"] == [], (label, plan_min)
+        assert plan_min["total_records"] == 0, (label, plan_min)
+
+    # Unlocked retry heals SQLite cleanly.
+    assert snap_w_a.withdraw_symbols(["2330"], dataset=MINUTE_SNAPSHOT_DATASET) == []
+    assert snap_w_a._backend.keys(MINUTE_SNAPSHOT_DATASET) == []
+    snap_w_a.reload()
+    snap_w_b.reload()
+    assert snap_w_a.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_w_b.snapshot_current_stats()["mismatch_count"] == 0
+    assert snap_w_a.live_symbols(DAILY_SNAPSHOT_DATASET) == ["2330.TWSE"]
+
+    # 3. Busy TWSE -> TPEX switch + corrupt-journal fallback + healthy multi-instance no-resync control.
+    snap_s_a, istore_s = _setup("live_busy_switch_fallback")
+    for sym in ("2330", "2330.TWO"):
+        istore_s.put_symbol_day(sym, DAY, _bars(sym, DAY, close=104.0))
+    off_s_twse = _official("off_s_twse", "2330.TWSE", close=104.0)
+    off_s_tpex = _official("off_s_tpex", "2330.TWO", close=104.0)
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_s, off_s_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_s_a
+        )
+    ] == ["pass"]
+    snap_s_b = LatestMarketSnapshotStore(snap_s_a.path, store_mode="dual")
+    assert snap_s_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+
+    _run_under_busy(
+        snap_s_a,
+        lambda: reconcile_day(
+            istore_s,
+            off_s_tpex,
+            DAY,
+            CFG,
+            symbols=["2330.TWO"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=snap_s_a,
+        ),
+    )
+    for label, store in (("A", snap_s_a), ("B", snap_s_b)):
+        assert store.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"], (label, "switch")
+        assert store.get("2330.TPEX", MINUTE_SNAPSHOT_DATASET) is not None, (label, "switch_tpex")
+        assert store.get("2330.TWSE", MINUTE_SNAPSHOT_DATASET) is None, (label, "switch_twse")
+
+    # Healthy unlocked update: B serves updated SQLite list without resyncing the journal.
+    snap_h_a, istore_h = _setup("live_healthy_no_resync")
+    for sym in ("2330", "2330.TWO"):
+        istore_h.put_symbol_day(sym, DAY, _bars(sym, DAY, close=104.0))
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_h, off_s_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_h_a
+        )
+    ] == ["pass"]
+    snap_h_b = LatestMarketSnapshotStore(snap_h_a.path, store_mode="dual")
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_h,
+            off_s_tpex,
+            DAY,
+            CFG,
+            symbols=["2330.TWO"],
+            clock=lambda: NOW + timedelta(minutes=5),
+            snapshot_store=snap_h_a,
+        )
+    ] == ["pass"]
+    monkeypatch.setattr(
+        snap_h_b,
+        "_dual_sync_journal_for_read",
+        lambda: pytest.fail("healthy multi-instance live_symbols must not resync journal"),
+    )
+    assert snap_h_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TPEX"]
+    assert snap_h_b.snapshot_current_stats()["mismatch_count"] == 0
+
+    # Corrupt journal after healthy sync: dual live_symbols falls back cleanly to SQLite.
+    snap_c_a, istore_c = _setup("live_corrupt_fallback")
+    istore_c.put_symbol_day("2330", DAY, _bars("2330", DAY, close=104.0))
+    assert [
+        r.outcome
+        for r in reconcile_day(
+            istore_c, off_s_twse, DAY, CFG, symbols=["2330"], clock=lambda: NOW, snapshot_store=snap_c_a
+        )
+    ] == ["pass"]
+    snap_c_b = LatestMarketSnapshotStore(snap_c_a.path, store_mode="dual")
+    with snap_c_a.path.open("a", encoding="utf-8") as handle:
+        handle.write("{not-valid-json\n")
+    assert snap_c_b.live_symbols(MINUTE_SNAPSHOT_DATASET) == ["2330.TWSE"]
+    assert snap_c_b._mismatch_count >= 1

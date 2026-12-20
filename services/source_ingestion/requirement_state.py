@@ -2925,6 +2925,16 @@ class LatestMarketSnapshotStore:
             )
         return matches[0] if len(matches) == 1 else None
 
+    def _journal_live_symbols(
+        self,
+        published: Mapping[tuple[str, str], LatestMarketSnapshot],
+        dataset: str,
+    ) -> list[str]:
+        cached = self._live_symbols_cache  # (map, {dataset: sorted symbols}, ...): a tuple, replaced whole
+        if cached is not None and cached[0] is published:
+            return list(cached[1].get(dataset, ()))  # built by the writer at publish: O(n) copy, no walk
+        return sorted(sym for (sym, ds) in published if ds == dataset)  # error-path {} / unprimed map
+
     def _dual_get_minute(self, lookup: str, *, is_bare: bool) -> LatestMarketSnapshot | None:
         """Read ``tw_price_1m`` in ``dual`` mode without serving stale SQLite rows across instances."""
         published_state = self._published_journal_state
@@ -2959,6 +2969,36 @@ class LatestMarketSnapshotStore:
                 return current
             if self._dual_journal_is_current(published_sig):
                 return journal_view
+        return current
+
+    def _dual_live_symbols_minute(self) -> list[str]:
+        """List live ``tw_price_1m`` symbols in ``dual`` mode consistent with ``_dual_get_minute``."""
+        published_state = self._published_journal_state
+        published = published_state[0] if published_state is not None else self._latest_by_symbol
+        published_sig = published_state[1] if published_state is not None else None
+        disk_sig_before = self._disk_journal_signature()
+        if disk_sig_before is not None and published_sig != disk_sig_before:
+            sqlite_sig = self._sqlite_dual_minute_sig()
+            if sqlite_sig == self._format_journal_signature(disk_sig_before):
+                with _sqlite_errors("read"):
+                    return [symbol for symbol, _ds in self._backend.keys(MINUTE_SNAPSHOT_DATASET)]
+            synced = self._dual_sync_journal_for_read()
+            with _sqlite_errors("read"):
+                current = [symbol for symbol, _ds in self._backend.keys(MINUTE_SNAPSHOT_DATASET)]
+            if synced is None:
+                self._mismatch_count += 1
+                return current
+            journal_live = self._journal_live_symbols(synced[0], MINUTE_SNAPSHOT_DATASET)
+            if current != journal_live:
+                self._mismatch_count += 1
+            return journal_live
+        journal_live = self._journal_live_symbols(published, MINUTE_SNAPSHOT_DATASET)
+        with _sqlite_errors("read"):
+            current = [symbol for symbol, _ds in self._backend.keys(MINUTE_SNAPSHOT_DATASET)]
+        if current != journal_live:
+            self._mismatch_count += 1
+            if self._dual_journal_is_current(published_sig):
+                return journal_live
         return current
 
     def get(self, symbol: str, dataset: str = DAILY_SNAPSHOT_DATASET) -> LatestMarketSnapshot | None:
@@ -3164,14 +3204,13 @@ class LatestMarketSnapshotStore:
     def live_symbols(self, dataset: str = DAILY_SNAPSHOT_DATASET) -> list[str]:
         """Stored symbols of ``dataset`` currently live in the projection."""
         key_dataset = _snapshot_dataset(dataset)
+        if self.store_mode == "dual" and key_dataset == MINUTE_SNAPSHOT_DATASET:
+            return self._dual_live_symbols_minute()
         if self.store_mode != "journal":
             with _sqlite_errors("read"):
                 return [symbol for symbol, _ds in self._backend.keys(key_dataset)]
         published = self._latest_by_symbol  # lock-free: published maps are never mutated in place
-        cached = self._live_symbols_cache  # (map, {dataset: sorted symbols}): a tuple, replaced whole
-        if cached is not None and cached[0] is published:
-            return list(cached[1].get(key_dataset, ()))  # built by the writer at publish: O(n) copy, no walk
-        return sorted(sym for (sym, ds) in published if ds == key_dataset)  # error-path {} / unprimed map
+        return self._journal_live_symbols(published, key_dataset)
 
     def withdraw_symbols(
         self,
