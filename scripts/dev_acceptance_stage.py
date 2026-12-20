@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import json
 import os
 import re
@@ -30,10 +31,12 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -217,7 +220,9 @@ PERSONA_IDS = "ACCEPTANCE_EXPECTED_PERSONA_IDS"
 OWNER_INPUTS = ("RESEARCH_ALPHA_OWNER_EXPORT", "EVOLUTION_RECOUNT_OWNER_URL",
                 "EVOLUTION_RECOUNT_OWNER_TOKEN", "EVOLUTION_RECOUNT_POSTMORTEMS_URL",
                 "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN")
-PRIVATE_INPUTS = {*OWNER_INPUTS, PERSONA_IDS}
+OWNER_CAPTURE = "RESEARCH_ALPHA_OWNER_CAPTURE"
+OWNER_TENANT = "RESEARCH_ALPHA_OWNER_TENANT_ID"
+PRIVATE_INPUTS = {*OWNER_INPUTS, PERSONA_IDS, OWNER_CAPTURE, OWNER_TENANT}
 
 
 def redact(text: str, env: dict) -> str:
@@ -674,7 +679,52 @@ def _reason_codes(probe_id, output):
     return codes
 
 
-def _state_inputs(probe, env, identity, revision):
+def _research_export(env, identity, transport):
+    """Reduce the protected VM capture inside the served BFF image. Never log either stream."""
+    path = env.get(OWNER_CAPTURE, "")
+    tenant = env.get(OWNER_TENANT, "")
+    if not path or not tenant:
+        return None, "owner_capture_unconfigured"
+    if not (re.fullmatch(r"/[A-Za-z0-9_./-]+\.json", path) and OWNER_RE.fullmatch(tenant)):
+        return None, "owner_capture_invalid"
+    # The existing viewer establishes only the comparison tenant. No viewer
+    # token or projection goes to the builder or supplies any owner field.
+    try:
+        token = mint_viewer_token(identity["bff_url"], env["ACCEPTANCE_VIEWER_CLIENT_ID"],
+                                  env["ACCEPTANCE_VIEWER_CLIENT_SECRET"])
+        claims = token.split(".")[1]
+        if json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["tenant_id"] != tenant:
+            return None, "owner_tenant_mismatch"
+    except Exception:
+        return None, "owner_tenant_unverified"
+    command = build_container_remote_command(
+        "operator-bff", timeout=45,
+        exec_argv=["python3", "-I", "-B", "/workspace/scripts/build_research_alpha_owner_export.py",
+                   "--authorized", "--tenant-id", tenant, "--served-pair",
+                   identity["backend_sha"], identity["frontend_sha"]],
+    )
+    # Accept only a private regular file owned by the pinned deployment user.
+    # Redirect on the host so even unscoped owner rows never reach the runner.
+    command = (
+        'IFS= read -r file && [ -f "$file" ] && [ -O "$file" ] && '
+        '[ "$(realpath -e -- "$file")" = "$file" ] || exit 1; '
+        'case "$(stat -c %a -- "$file")" in 400|600) ;; *) exit 1 ;; esac; '
+        + command + ' < "$file"'
+    )
+    try:
+        code, output, _ = transport(command, stdin_text=path + "\n", env=_ssh_transport_env(env), timeout=45)
+        if not code and 0 < len(output.encode()) <= 8 * 1024 * 1024:
+            sections = json.loads(output)
+            if (isinstance(sections, dict) and {"tasks", "runs", "entries"} <= sections.keys()
+                    <= {"tasks", "runs", "entries", "personas"}
+                    and all(section["tenant_id"] == tenant for section in sections.values())):
+                return output, ""
+    except Exception:
+        pass  # Transport exceptions, decode errors and partial output can contain private data.
+    return None, "owner_capture_unavailable"
+
+
+def _state_inputs(probe, env, identity, revision, *, prepare=False):
     """Only pass operator-supplied inputs for the pair named *before* stage discovery."""
     if probe["id"] == OWNER_PROBE:
         keys, owner, directory = OWNER_INPUTS, "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104", "scripts/acceptance"
@@ -683,7 +733,7 @@ def _state_inputs(probe, env, identity, revision):
     else:
         return {}, ""
     inputs = {key: env[key] for key in keys if env.get(key, "").strip()}
-    if not inputs:
+    if not inputs and not prepare:
         return {}, ""
     name = probe["id"].removeprefix("probe:")
     if (revision != identity["backend_sha"] or probe["owner"] != owner
@@ -700,10 +750,11 @@ def _state_inputs(probe, env, identity, revision):
     for prefix in ("EVOLUTION_RECOUNT_OWNER", "EVOLUTION_RECOUNT_POSTMORTEMS"):
         if not inputs.get(prefix + "_URL", "").rstrip("/"):
             inputs.pop(prefix + "_TOKEN", None)
+            inputs.pop(prefix + "_URL", None)
     return inputs, ""
 
 
-def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revision=None,
+def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revision=None, prepare_owner=None,
               runner=_run_probe, container_transport=_ssh_exec,
               identity_fn=identity_check, clock=time.monotonic) -> dict:
     """Returns the ``checks`` list. Never raises."""
@@ -738,7 +789,7 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
                 probe, base_env=base_env, probe_env=probe_env, timeout=DEFAULT_TIMEOUT,
                 transport=container_transport,
             )
-            output = _clip(redact(output, probe_env))
+            output = _clip(redact(output, base_env))
             entry = _result(probe, status, exit_code=code, detail=output, seconds=clock() - started)
             if reason:
                 entry["reason"] = reason
@@ -746,13 +797,29 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
             continue
         started = clock()
         argv = [str(probe["path"])]
-        inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
-        if probe.get("isolated_python") or inputs:
+        prepare = probe["id"] == OWNER_PROBE and prepare_owner is not None
+        if prepare:
+            inputs, export, reason = prepare_owner(probe, state_revision)
+        else:
+            inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
+            export = None
+        if probe.get("isolated_python") or inputs or prepare:
             # These stdlib-only entry points insert their extracted root themselves. Ignore
             # PYTHONPATH and site (including editable installs of a different checkout).
             argv = [sys.executable, "-I", "-S", "-B", *argv]
-        code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
+        with ExitStack() as files:
+            if export:
+                file = files.enter_context(tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", prefix="owner-", suffix=".json", dir=base_env.get("RUNNER_TEMP")))
+                file.write(export)
+                file.flush()
+                inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = file.name
+            code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
+        if prepare and reason:
+            # Preserve the probe's exit code and per-item diagnostics, but a
+            # successful exit cannot attest to missing or unverified inputs.
+            status = "failed"
         codes = []
         if code and probe["id"] in ("probe:paper-risk-journey", "probe:discovery-pipeline", PROFILE_PROBE):
             codes = [c for c in _reason_codes(probe["id"], output) if redact(c, base_env) == c]
@@ -760,7 +827,7 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
             # The raw profile report contains pool, approval and Persona IDs, including on success.
             # Project before redaction so distinct Persona keys never collapse to one JSON key.
             output = json.dumps({"status": status, "codes": codes})
-        output = redact(output, base_env)
+        output = redact(output, {**base_env, **inputs})
         entry = _result(probe, status, exit_code=code, detail=output, seconds=clock() - started)
         if codes:
             entry["reasonCodes"] = codes
@@ -1219,7 +1286,7 @@ def load_served_probes(sha: str, *, repo: Path, dest: Path, runner=_run) -> tupl
 
 def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: dict, runner=_run_probe,
               container_transport=_ssh_exec, fetch=_fetch_json, clock=time.monotonic,
-              resolve_probes=None) -> dict:
+              resolve_probes=None, prepare_owner_inputs=False) -> dict:
     """State mode: only the listed probes against the served pair. Returns the state verdict document.
 
     ``resolve_probes(backend_sha) -> (probes, state, info)`` pins the probe manifest, files and acceptance imports
@@ -1230,7 +1297,7 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
         before = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
     except Exception as exc:
         before, detail = None, f"served identity read failed: {redact(str(exc), base_env)}"
-    if before is None or not (SHA_RE.match(before["backend_sha"]) and SHA_RE.match(before["frontend_sha"])):
+    if before is None or not (SHA_RE.fullmatch(before["backend_sha"]) and SHA_RE.fullmatch(before["frontend_sha"])):
         detail = detail or "served identity is not an exact backend/frontend pair"
         return {"status": "pending", "served": before, "reason": "identity_unreadable", "detail": detail, "results": []}
     if before.get("manifest_backend_sha") != before["backend_sha"]:
@@ -1239,6 +1306,15 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
                 "detail": "bff/version backend and deployment.json bffCommit differ", "results": []}
     identity = {"backend_sha": before["backend_sha"], "frontend_sha": before["frontend_sha"],
                 "fe_url": fe_url, "bff_url": bff_url}
+    if prepare_owner_inputs:
+        # Declare the pair before resolving any probes. Only new owner reads may
+        # use this binding. Do not rebind inherited exports or Persona lists.
+        owner_env = base_env.copy()
+        owner_env.pop("RESEARCH_ALPHA_OWNER_EXPORT", None)
+        if "ACCEPTANCE_BACKEND_SHA" not in owner_env and "ACCEPTANCE_FRONTEND_SHA" not in owner_env:
+            owner_env.update(ACCEPTANCE_BACKEND_SHA=before["backend_sha"],
+                             ACCEPTANCE_FRONTEND_SHA=before["frontend_sha"])
+
     pinned: dict = {}
     if resolve_probes is not None:
         try:
@@ -1248,7 +1324,32 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
             return {"status": "pending", "served": before, "reason": "probe_source_unavailable",
                     "detail": f"served revision probe source unavailable: {redact(str(exc), base_env)}",
                     "results": []}
+
+    def owner_pair_error():
+        try:
+            current = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
+        except Exception:
+            return "input_pair_unreadable"
+        return "" if current == before else "input_pair_mismatch"
+
+    def prepare_owner(probe, revision):
+        inputs, reason = _state_inputs(probe, owner_env, identity, revision, prepare=True)
+        # Pinning and earlier probes can take minutes. Verify before the read
+        # and again after login/SSH, before releasing anything to the probe.
+        reason = reason or owner_pair_error()
+        if reason:
+            return {}, None, reason
+        export, reason = _research_export(owner_env, identity, container_transport)
+        if owner_env.get(OWNER_CAPTURE) and owner_env.get(OWNER_TENANT):
+            pair_error = owner_pair_error()
+            if pair_error:
+                return {}, None, pair_error
+        if not reason and not {"EVOLUTION_RECOUNT_OWNER_URL", "EVOLUTION_RECOUNT_POSTMORTEMS_URL"} <= inputs.keys():
+            reason = "owner_url_missing"
+        return inputs, export, reason
+
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
+                        prepare_owner=prepare_owner if prepare_owner_inputs else None,
                         state_revision=pinned.get("probeRevision"),
                         runner=runner, container_transport=container_transport,
                         identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},
@@ -1367,6 +1468,8 @@ def main(argv=None) -> int:
     parser.add_argument("--fe-url", default="")
     parser.add_argument("--bff-url", default="")
     parser.add_argument("--state-probes", type=Path, default=STATE_PROBES_PATH)
+    parser.add_argument("--prepare-owner-inputs", action="store_true",
+                        help="pinned state only: bind configured owner reads and reduce an authorized VM capture")
     parser.add_argument("--pin-served-source", type=Path, default=None, metavar="REPO",
                         help="state mode: take the probe manifest, probes and acceptance imports from the "
                              "served backend revision in this git checkout instead of the checked-out tree")
@@ -1378,6 +1481,8 @@ def main(argv=None) -> int:
     parser.add_argument("--crawl-deadline-seconds", type=int, default=CRAWL_DEADLINE_SECONDS)
     parser.add_argument("--crawl-out", type=Path, default=Path("acceptance-crawl.json"))
     args = parser.parse_args(argv)
+    if args.prepare_owner_inputs and (args.command != "state" or args.pin_served_source is None):
+        parser.error("--prepare-owner-inputs requires state --pin-served-source")
     try:
         probes = discover_probes_in(args.probes_dir or DEFAULT_PROBE_DIRS)
         state = load_state_probes(args.state_probes)
@@ -1391,10 +1496,10 @@ def main(argv=None) -> int:
             raise SystemExit("state mode needs --fe-url and --bff-url")
         try:
             if args.pin_served_source is not None:
-                import tempfile
                 with tempfile.TemporaryDirectory(prefix="acceptance-served-source-") as work:
                     outcome = run_state(
                         state_probes=[], fe_url=args.fe_url, bff_url=args.bff_url, base_env=dict(os.environ),
+                        prepare_owner_inputs=args.prepare_owner_inputs,
                         resolve_probes=lambda sha: load_served_probes(sha, repo=args.pin_served_source,
                                                                       dest=Path(work)))
             else:

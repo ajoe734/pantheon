@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,6 +40,7 @@ ENTRY_FIELDS = (
     "status", "admission_status", "queue_status", "experiment_task_id", "experiment_run_ids",
     "authority_task_id", "authority_run_ids",
 )
+MAX_CAPTURE_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_BYTES = 8 * 1024 * 1024  # DEV-4 _owner_export
 
 
@@ -218,9 +220,24 @@ def main():
     parser.add_argument("--authorized", action="store_true", required=True,
                         help="confirm authorization for these previously captured owner reads")
     parser.add_argument("--tenant-id", required=True)
+    parser.add_argument("--served-pair", nargs=2, metavar=("BACKEND", "FRONTEND"),
+                        help="require the deployed image revision and a pair-bound authorized capture")
     args = parser.parse_args()
     try:
-        raw = json.load(sys.stdin, object_pairs_hook=check.unique_object, parse_constant=check.invalid_constant)
+        if args.served_pair:
+            backend, frontend = args.served_pair
+            check.require(all(re.fullmatch("[0-9a-f]{40}", sha) for sha in args.served_pair)
+                          and os.environ.get("GIT_SHA") == backend, "image_revision")
+            data = sys.stdin.buffer.read(MAX_CAPTURE_BYTES + 1)
+            check.require(len(data) <= MAX_CAPTURE_BYTES, "capture_size")
+            envelope = json.loads(data, object_pairs_hook=check.unique_object, parse_constant=check.invalid_constant)
+            check.require(isinstance(envelope, dict)
+                          and set(envelope) == {"backend_sha", "frontend_sha", "tenant_id", "reads"}
+                          and envelope["backend_sha"] == backend and envelope["frontend_sha"] == frontend
+                          and envelope["tenant_id"] == args.tenant_id, "capture_binding")
+            raw = envelope["reads"]
+        else:
+            raw = json.load(sys.stdin, object_pairs_hook=check.unique_object, parse_constant=check.invalid_constant)
         export = build_export(raw, args.tenant_id)
         line = json.dumps(export, separators=(",", ":"), allow_nan=False)
         check.require(len(line) + 1 <= MAX_EXPORT_BYTES, "export_size")
