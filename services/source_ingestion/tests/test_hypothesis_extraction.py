@@ -1641,6 +1641,20 @@ def test_reused_card_creates_no_second_draft(tmp_path):
     assert first.job_id in second.skip_reason
 
 
+def test_card_delivery_lookup_is_scoped_to_tenant_and_source(tmp_path):
+    worker, queue, ledger, _ = _queue_worker(tmp_path, _Transport())
+    first, = _process_each(worker, queue, _source(tenant_id="tenant-a"))
+    assert first.status == "done"
+    card = ledger.get_card(first.source_id, first.source_digest)
+    for tenant, sid, expected in [
+        ("tenant-a", first.source_id, first.job_id),
+        ("tenant-b", first.source_id, None),
+        ("tenant-a", "other-source", None),
+    ]:
+        job = worker.enqueue_from_source_record(_source(sid=sid, tenant_id=tenant, revision=2))
+        assert queue.delivered_card_version(job, card, ledger) == expected
+
+
 def test_changed_extraction_input_is_extracted_again(tmp_path):
     transport = _Transport(ABSTAIN)
     worker, queue, ledger, _ = _queue_worker(tmp_path, transport)
