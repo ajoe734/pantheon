@@ -406,7 +406,8 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
                 or payload.get("tenant_id") != self.tenant_id
                 or not isinstance(items, list) or not all(isinstance(row, Mapping) for row in items)
                 or payload.get("count") != len(items) or len(items) > (limit or self.max_records)
-                or (items and not _clean(payload.get("next_cursor")))):
+                or (items and not _clean(payload.get("next_cursor")))
+                or (not items and _clean(payload.get("next_cursor")) != _clean(effective_cursor))):
             raise SourceEvidenceError("invalid Agora owner page or tenant mismatch")
         records = self.records_from_payload(
             payload,

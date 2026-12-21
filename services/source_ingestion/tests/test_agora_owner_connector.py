@@ -949,3 +949,17 @@ def test_agora_replay_keeps_event_version_and_rejects_tenant_drift(tmp_path, mon
     with pytest.raises(SourceEvidenceError, match="403"):
         adapter.pull()
     assert adapter.load_resume_cursor() is None
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "unavailable"}, {"tenant_id": "tenant-beta"}, {"items": [None], "count": 1},
+    {"count": 1}, {"provenance": "public"}, {"next_cursor": "unverified"},
+])
+def test_agora_malformed_page_cannot_advance_cursor(tmp_path, change):
+    page = {"status": "ok", "tenant_id": "tenant-alpha", "provenance": "agora",
+            "items": [], "count": 0, "next_cursor": None, **change}
+    adapter = AgoraOwnerAdapter(tenant_id="tenant-alpha", cursor_state_path=str(tmp_path / "cursor.json"),
+                                transport=lambda **kwargs: page)
+    with pytest.raises(SourceEvidenceError, match="invalid Agora owner page"):
+        adapter.pull()
+    assert adapter.load_resume_cursor() is None
