@@ -80,13 +80,13 @@ def _filing(dataset, symbol="2330.TWSE", event=EVENT, **fields):
 def test_latest_filing_per_symbol_field_and_event(tmp_path, dataset, storage, field, other):
     # This timestamp sorts after INGEST as text, but represents an earlier instant.
     old = _filing(storage, ingest_time="2026-05-20T16:00:00+08:00",
-                  available_time="2026-05-17T10:00:00Z", **{field: 1, other: 3})
+                  available_time="2026-05-16T18:00:00+08:00", **{field: 1, other: 3})
     old["source_id"] = "prior"
     latest = _filing(storage, **{field: 2})
     rows = [latest, _filing(storage, event="2025-12-31", **{field: 4}),
             _filing(storage, symbol="2317.TWSE", **{field: 5})]
     prior_field = _filing(storage, ingest_time="2026-05-20T16:00:00+08:00",
-                          available_time="2026-05-17T10:00:00Z", **{other: 3})
+                          available_time="2026-05-16T18:00:00+08:00", **{other: 3})
     prior_field["source_id"] = "prior"
     replacement = _write(tmp_path / "replacement", storage, "2026-05-20", *rows, prior_field)
     daily = tmp_path / "daily"
@@ -3057,3 +3057,379 @@ def test_instrument_type_holds_before_evaluation(tmp_path, monkeypatch, case):
     assert card_fundamental_coverage_reason(_draft_card_entry("reg-types", art), market, dataset=dataset) == expected
     assert card_fundamental_coverage_reason(
         _draft_card_entry("reg-price", _price_card_artifact("strat-price", symbols=symbols)), market) is None
+
+
+def test_fast_zero_lag_env_enforces_dataset_membership_and_preserves_builtin_templates() -> None:
+    from services.registry.alpha_template import load_library_templates
+    from services.research.alpha_templates import evaluator as ev
+
+    universe = ev.build_taiwan_point_in_time_universe(symbols=["2330"], bar_count=160)
+    norm = ev._normalize_symbol_panel_entry("2330", universe["2330"])
+
+    # Non-daily datasets must never fall back to bare symbol bar fields (even if name matches field).
+    for ds, fld, name in (
+        ("tw_index_daily", "close", "index_px"),
+        ("tw_index_daily", "close", "close"),
+        (QUARTERLY, "eps", "close"),
+        (QUARTERLY, "eps", "volume"),
+    ):
+        rec = {"inputs": [{"name": name, "dataset": ds, "field": fld, "availability_lag_days": 0}]}
+        assert ev._resolve_fast_zero_lag_env(rec, norm) is None, (ds, fld, name)
+
+    # Unaligned qualified tw_index_daily.close must stay None even when an aligned alias exists.
+    dts = norm["decision_times"]
+    unaligned_idx = [{"event_time": dt, "available_time": dt, "value": 20000.0 + i} for i, dt in enumerate(dts)]
+    unaligned_idx[-1] = {"event_time": dts[-1], "available_time": "2099-01-01T00:00:00Z", "value": 99999.0}
+    mixed_raw = {
+        "decision_times": dts,
+        "features": {
+            **norm["features"],
+            "index_px": [{"event_time": dt, "available_time": dt, "value": 100.0 + i} for i, dt in enumerate(dts)],
+            "tw_index_daily.close": unaligned_idx,
+        },
+    }
+    mixed_norm = ev._normalize_symbol_panel_entry("2330", mixed_raw)
+    idx_rec = {"inputs": [{"name": "index_px", "dataset": "tw_index_daily", "field": "close", "availability_lag_days": 0}]}
+    assert ev._resolve_fast_zero_lag_env(idx_rec, mixed_norm) is None
+
+    # Unaligned built-in volume must not leak into _zero_lag_fields via resolve_point_in_time_inputs.
+    unaligned_vol = [{"event_time": dt, "available_time": dt, "value": 1000.0} for dt in dts]
+    unaligned_vol[-1] = {"event_time": dts[-1], "available_time": "2099-01-01T00:00:00Z", "value": 2000.0}
+    vol_norm = ev._normalize_symbol_panel_entry(
+        "2330",
+        {"decision_times": dts, "features": {**norm["features"], "volume": unaligned_vol}},
+    )
+    assert "volume" not in vol_norm["_zero_lag_fields"]
+
+    # Aligned qualified tw_index_daily.close resolves cleanly from the fast path.
+    aligned_idx_raw = {
+        "decision_times": dts,
+        "features": {
+            **norm["features"],
+            "tw_index_daily.close": [{"event_time": dt, "available_time": dt, "value": 20000.0 + i} for i, dt in enumerate(dts)],
+        },
+    }
+    aligned_idx_norm = ev._normalize_symbol_panel_entry("2330", aligned_idx_raw)
+    fast_idx = ev._resolve_fast_zero_lag_env(idx_rec, aligned_idx_norm)
+    assert fast_idx is not None and fast_idx["index_px"][-1] == pytest.approx(20159.0)
+
+    # All 171 built-in time-series templates keep fast-path alignment and match strict_stepwise.
+    full_universe = ev.build_taiwan_point_in_time_universe(bar_count=160)
+    panels = [ev._normalize_symbol_panel_entry(sym, entry) for sym, entry in full_universe.items()]
+    ts_templates = [t for t in load_library_templates() if t["scope"] == "time_series"]
+    assert len(ts_templates) == 171
+    checked = 0
+    for panel in panels:
+        for tmpl in ts_templates:
+            env = ev._resolve_fast_zero_lag_env(tmpl, panel)
+            assert env is not None and all(len(v) == 160 for v in env.values()), tmpl["template_id"]
+            checked += 1
+    assert checked == 855
+
+    sample_tmpl = next(t for t in ts_templates if t["template_id"] == "qlib_alpha158:KMID")
+    fast_eval = ev.evaluate_template_point_in_time_symbol(sample_tmpl, norm, strict_stepwise=False)
+    step_eval = ev.evaluate_template_point_in_time_symbol(sample_tmpl, norm, strict_stepwise=True)
+    assert fast_eval["factor_values"][-1] == pytest.approx(step_eval["factor_values"][-1])
+
+
+def test_measure_pit_history_rejects_bare_fields_for_non_daily_inputs_and_accepts_qualified() -> None:
+    days = _trading_days(10, "2026-06-12")
+    ds = _daily_dataset(["2330.TW"], days)
+    ds["records"] = [
+        {**rec, "volume": 50_000.0, "close": 100.0}
+        for rec in ds["records"]
+    ]
+    ds["candidate_pool_market"] = {
+        "schema_version": "candidate_pool_market.v1",
+        "scope": "all_governed_tw",
+        "source_refs": ["daily_bars:fixture"],
+        "trading_sessions": days,
+        "calendar_coverage_through": days[-1],
+        "symbols": {"2330.TW": {"dataset": "tw_price_daily", "bars": []}},
+    }
+
+    for ds_name, fld, name, lag, refresh in (
+        ("tw_index_daily", "close", "index_px", 0, "daily"),
+        ("tw_index_daily", "close", "close", 0, "daily"),
+        (QUARTERLY, "eps", "volume", 45, "quarterly"),
+    ):
+        art = _screened_card_artifact(
+            f"strat-pit-{ds_name}-{name}",
+            symbols=["2330.TW"],
+            inputs=[{"name": name, "dataset": ds_name, "field": fld, "availability_lag_days": lag}],
+            screen_steps=[{"kind": "filter", "refresh": refresh,
+                           "expression": {"op": "gt", "args": [{"ref": name}, {"const_param": "min_v"}]}}],
+            signal={"ref": name},
+            extra_params={"min_v": 0.0},
+            extra_controls=[_ctl("min_v", 0.0, -5.0, 5.0, 0.1)],
+        )
+        pit_days, pit_bars, details = _measure_pit_history(ds, art)
+        assert (pit_days, pit_bars) == (0, 0), (ds_name, fld, name, details)
+        assert details["features"][name]["missing"] is True
+
+    # Qualified dataset.field in per-record features is accepted.
+    qual_art = _screened_card_artifact(
+        "strat-pit-qual-idx",
+        symbols=["2330.TW"],
+        inputs=[{"name": "index_px", "dataset": "tw_index_daily", "field": "close", "availability_lag_days": 0}],
+        screen_steps=[{"kind": "filter", "refresh": "daily",
+                       "expression": {"op": "gt", "args": [{"ref": "index_px"}, {"const_param": "min_v"}]}}],
+        signal={"ref": "index_px"},
+        extra_params={"min_v": 0.0},
+        extra_controls=[_ctl("min_v", 0.0, -5.0, 5.0, 0.1)],
+    )
+    ds_qual = {
+        **ds,
+        "records": [
+            {**rec, "features": {"tw_index_daily.close": 20000.0 + idx}}
+            for idx, rec in enumerate(ds["records"])
+        ],
+    }
+    pit_days, pit_bars, details = _measure_pit_history(ds_qual, qual_art)
+    assert pit_days > 0 and pit_bars == 10 and not details["features"]["index_px"].get("missing")
+
+    # Explicit unambiguous alias on per-record data remains accepted for backwards compatibility.
+    ds_alias = {
+        **ds,
+        "records": [
+            {**rec, "index_px": 20000.0 + idx}
+            for idx, rec in enumerate(ds["records"])
+        ],
+    }
+    pit_days_a, pit_bars_a, details_a = _measure_pit_history(ds_alias, qual_art)
+    assert pit_days_a > 0 and pit_bars_a == 10 and not details_a["features"]["index_px"].get("missing")
+
+
+def test_fundamentals_card_uses_fast_replay_path_and_exposes_revision_limitation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.research import governed_market_dataset as gmd
+
+    days = _trading_days(20, "2026-06-26")
+    symbols = ["2317.TW", "2330.TW"]
+    _write_listing(tmp_path, symbols)
+    dataset = _daily_dataset(symbols, days)
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+    store_dir = tmp_path / "store"
+    _write(
+        store_dir, MONTHLY, "2026-06-01",
+        *[
+            _filing(MONTHLY, symbol=sym, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                    revenue=100, mom=1.0, yoy=15.0)
+            for sym in ("2330.TWSE", "2317.TWSE")
+        ],
+    )
+    market = tds.market_from_dataset(dataset, root=store_dir)
+    rev_meta = market["fundamentals"][MONTHLY]
+    assert rev_meta["value_revision"] == REVISION
+    assert rev_meta["first_release_attested"] is False
+    assert rev_meta["availability_basis"] == "statutory_or_stored_availability_not_first_release"
+    assert rev_meta["revision_limitation"] == (
+        "provider_latest_revision_not_first_release:restated_values_may_introduce_look_ahead_bias"
+    )
+
+    # Probe propagates limitation fields on served fundamental cards.
+    cards_file = tmp_path / "cards.json"
+    rev_art = _revenue_card_artifact("strat-rev-fast", symbols=symbols)
+    cards_file.write_text(json.dumps({"items": [{"entry": _draft_card_entry("reg-rev-fast", rev_art)}]}), encoding="utf-8")
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        rc_ok, report = probe.run_probe(store_root=store_dir, cards_file=cards_file)
+    assert rc_ok == 0
+    assert report["datasets"][MONTHLY]["first_release_attested"] is False
+    assert report["datasets"][MONTHLY]["revision_limitation"] == rev_meta["revision_limitation"]
+
+    # Fundamentals card hits ScreenReplay.step_env fast path and matches unindexed per-day reference.
+    replay = cp.ScreenReplay(rev_art, market)
+    cutoff = cp._cutoff(date.fromisoformat(days[-1]))
+    fast_env = replay.step_env(
+        replay.parsed_market()[1]["2330.TW"],
+        rev_art["strategy_logic"]["inputs"],
+        cutoff,
+    )
+    assert fast_env is not None and "rev_yoy" in fast_env
+    positions: dict[str, dict[str, Any]] = {}
+
+    def check(day: str, views: dict[str, dict[str, Any]]) -> None:
+        snapshot = cp.build_candidate_pool_snapshot(rev_art, market, day)
+        _, syms = cp._market(market)
+        expected = {s: cp._member_view(rev_art, syms, snapshot, s, day, None, None) for s in sorted(syms)}
+        assert views == expected
+
+    cp.replay_screened_views(rev_art, market, days[10:], positions, after_day=check)
+
+
+def test_evaluator_preserves_row_level_lag_for_bar_list_and_field_mapping() -> None:
+    import copy
+    import math
+    from services.registry.alpha_template import load_library_templates, validate_alpha_template
+    from services.research.alpha_templates import evaluator as ev
+
+    base = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:KMID")
+    tmpl = copy.deepcopy(base)
+    tmpl["template_id"] = "custom:index_close_row_lag"
+    tmpl["origin"] = {"library": "custom", "ref": "index_close_row_lag"}
+    tmpl["parameters"] = {}
+    tmpl["inputs"] = [
+        {"name": "index_px", "dataset": "tw_index_daily", "field": "close", "availability_lag_days": 0}
+    ]
+    tmpl["expression"] = {"ref": "index_px"}
+    validated = validate_alpha_template(tmpl)
+
+    t0 = "2026-06-01T10:00:00Z"
+    t1 = "2026-06-02T10:00:00Z"
+    bar_list = [
+        {
+            "date": t0,
+            "event_time": t0,
+            "available_time": t0,
+            "close": 100.0,
+            "tw_index_daily.close": {
+                "value": 20000.0,
+                "event_time": t0,
+                "available_time": t0,
+                "availability_lag_days": 1,
+            },
+        },
+        {
+            "date": t1,
+            "event_time": t1,
+            "available_time": t1,
+            "close": 101.0,
+            "tw_index_daily.close": {
+                "value": 20001.0,
+                "event_time": t1,
+                "available_time": t1,
+                "availability_lag_days": 1,
+            },
+        },
+    ]
+    field_mapping = {
+        "decision_times": [t0, t1],
+        "close": [
+            {"value": 100.0, "event_time": t0, "available_time": t0},
+            {"value": 101.0, "event_time": t1, "available_time": t1},
+        ],
+        "tw_index_daily.close": [
+            {"value": 20000.0, "event_time": t0, "available_time": t0, "availability_lag_days": 1},
+            {"value": 20001.0, "event_time": t1, "available_time": t1, "availability_lag_days": 1},
+        ],
+    }
+
+    for label, raw_input in (("bar_list", bar_list), ("field_mapping", field_mapping)):
+        norm = ev._normalize_symbol_panel_entry("2330", raw_input)
+        obs = norm["features"]["tw_index_daily.close"]
+        assert len(obs) == 2, label
+        assert obs[0].get("availability_lag_days") == 1, label
+        assert obs[1].get("availability_lag_days") == 1, label
+        assert "tw_index_daily.close" not in norm["_zero_lag_fields"], label
+        assert ev._resolve_fast_zero_lag_env(validated, norm) is None, label
+
+        fast_vals = ev.evaluate_template_point_in_time_symbol(
+            tmpl, raw_input, symbol="2330", strict_stepwise=False
+        )["factor_values"]
+        step_vals = ev.evaluate_template_point_in_time_symbol(
+            tmpl, raw_input, symbol="2330", strict_stepwise=True
+        )["factor_values"]
+        assert math.isnan(fast_vals[0]) and fast_vals[1] == pytest.approx(20000.0), (label, fast_vals)
+        assert math.isnan(step_vals[0]) and step_vals[1] == pytest.approx(20000.0), (label, step_vals)
+
+
+def test_zero_lag_cache_resolves_actual_source_without_twse_shadowing_and_falls_back() -> None:
+    import copy
+    from services.registry.alpha_template import load_library_templates, validate_alpha_template
+    from services.research.alpha_templates import evaluator as ev
+
+    base = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:KMID")
+    tmpl_daily = copy.deepcopy(base)
+    tmpl_daily["template_id"] = "custom:daily_close_no_shadow"
+    tmpl_daily["origin"] = {"library": "custom", "ref": "daily_close_no_shadow"}
+    tmpl_daily["parameters"] = {}
+    tmpl_daily["inputs"] = [
+        {"name": "price", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0}
+    ]
+    tmpl_daily["expression"] = {"ref": "price"}
+    validated_daily = validate_alpha_template(tmpl_daily)
+
+    twse_rec = {
+        "scope": "time_series",
+        "parameters": {},
+        "inputs": [
+            {"name": "close", "dataset": "TWSE_Normalized", "field": "close", "availability_lag_days": 0}
+        ],
+        "expression": {"ref": "close"},
+    }
+
+    t0 = "2026-06-01T10:00:00Z"
+    t1 = "2026-06-02T10:00:00Z"
+    raw_entry = {
+        "decision_times": [t0, t1],
+        "features": {
+            "close": [
+                {"value": 100.0, "event_time": t0, "available_time": t0},
+                {"value": 101.0, "event_time": t1, "available_time": t1},
+            ],
+            "TWSE_Normalized.close": [
+                {"value": 800.0, "event_time": t0, "available_time": t0},
+                {"value": 801.0, "event_time": t1, "available_time": t1},
+            ],
+        },
+    }
+    norm = ev._normalize_symbol_panel_entry("2330", raw_entry)
+    assert norm["_zero_lag_fields"]["close"] == (100.0, 101.0)
+    assert norm["_zero_lag_fields"]["TWSE_Normalized.close"] == (800.0, 801.0)
+    assert ev._resolve_fast_zero_lag_env(validated_daily, norm) == {"price": (100.0, 101.0)}
+    fast_daily = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, raw_entry, symbol="2330", strict_stepwise=False
+    )["factor_values"]
+    step_daily = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, raw_entry, symbol="2330", strict_stepwise=True
+    )["factor_values"]
+    assert fast_daily == pytest.approx([100.0, 101.0])
+    assert step_daily == pytest.approx([100.0, 101.0])
+
+    assert ev._resolve_fast_zero_lag_env(twse_rec, norm) == {"close": (800.0, 801.0)}
+    fast_twse = ev.evaluate_template_point_in_time_symbol(
+        twse_rec, raw_entry, symbol="2330", strict_stepwise=False, _validated_record=twse_rec
+    )["factor_values"]
+    step_twse = ev.evaluate_template_point_in_time_symbol(
+        twse_rec, raw_entry, symbol="2330", strict_stepwise=True, _validated_record=twse_rec
+    )["factor_values"]
+    assert fast_twse == pytest.approx([800.0, 801.0])
+    assert step_twse == pytest.approx([800.0, 801.0])
+
+    # Indeterminate source: missing features mapping must fall back to general evaluation.
+    assert (
+        ev._resolve_fast_zero_lag_env(
+            validated_daily,
+            {"decision_times": [t0, t1], "_zero_lag_fields": {"close": (100.0, 101.0)}},
+        )
+        is None
+    )
+
+    # Nested dataset mapping must fall back to general evaluation and match stepwise values.
+    nested_raw = {
+        "decision_times": [t0, t1],
+        "features": {
+            "close": [
+                {"value": 100.0, "event_time": t0, "available_time": t0},
+                {"value": 101.0, "event_time": t1, "available_time": t1},
+            ],
+            "tw_price_daily": {
+                "close": [
+                    {"value": 300.0, "event_time": t0, "available_time": t0},
+                    {"value": 301.0, "event_time": t1, "available_time": t1},
+                ]
+            },
+        },
+    }
+    nested_norm = ev._normalize_symbol_panel_entry("2330", nested_raw)
+    assert ev._resolve_fast_zero_lag_env(validated_daily, nested_norm) is None
+    fast_nested = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, nested_raw, symbol="2330", strict_stepwise=False
+    )["factor_values"]
+    step_nested = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, nested_raw, symbol="2330", strict_stepwise=True
+    )["factor_values"]
+    assert fast_nested == pytest.approx([300.0, 301.0])
+    assert step_nested == pytest.approx([300.0, 301.0])
