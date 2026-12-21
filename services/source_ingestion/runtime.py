@@ -1281,7 +1281,7 @@ class SourceIngestionRuntime:
             )
 
     def _configure_connector(self, request: ConfigureConnectorRequest) -> dict[str, Any]:
-        if request.connector.connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
+        if request.connector.connector_id.strip() == AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
             raise SourceEvidenceError("Agora connector configuration is deployment-only")
         self._assert_fetch_within_limit(request.fetch)
         connector = self._register_or_validate_connector(request.connector.to_domain())
@@ -3260,8 +3260,10 @@ class SourceIngestionRuntime:
         }
 
     def _connector_for_job(self, request: TriggerIngestJobRequest) -> SourceConnector:
-        if ((request.connector is not None and request.connector.connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID)
-                or (request.connector_id or "").strip() == AGORA_PLATFORM_SOURCE_CONNECTOR_ID and request.records):
+        proposed_id = request.connector.connector_id.strip() if request.connector is not None else None
+        if proposed_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID or (
+            (request.connector_id or "").strip() == AGORA_PLATFORM_SOURCE_CONNECTOR_ID and request.records
+        ):
             raise SourceEvidenceError("Agora connector and records are deployment-only")
         if request.connector is not None:
             connector = self._register_or_validate_connector(request.connector.to_domain())

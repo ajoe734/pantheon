@@ -5337,6 +5337,10 @@ def test_agora_owner_cannot_request_private_adapter(agora_desired, monkeypatch, 
 
 @pytest.fixture
 def agora_scheduler(agora_desired, tmp_path, monkeypatch):
+    return _build_agora_scheduler(agora_desired, tmp_path, monkeypatch)
+
+
+def _build_agora_scheduler(agora_desired, tmp_path, monkeypatch):
     import io
     from urllib.parse import urlsplit
 
@@ -5534,3 +5538,47 @@ def test_agora_private_evidence_and_controller_projection(agora_scheduler, monke
             if token is None:
                 break
         assert [row["source_id"] for row in visible] == [record["source_id"]]
+
+
+def test_agora_configuration_requires_controller_snapshot(agora_scheduler, agora_desired, monkeypatch):
+    import time
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    runtime, api, _, _, requests = agora_scheduler
+    _, platform = agora_desired
+    endpoint = "/api/source-ingest/persona-source-provisioning/reconcile"
+    auth = {"Authorization": f"Bearer {runtime.controller_token}"}
+    assert api.post(endpoint, headers=auth, json={"persona": platform}).status_code == 400
+    snapshot = {"personas": [platform], "authoritative_snapshot": True,
+                "desired_state_sha256": runtime._desired_state_digest([platform])}
+    assert api.post(endpoint, json=snapshot).status_code == 401
+    secret = "agora-config-test-secret"
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", secret)
+    token = encode_jwt_hs256({"sub": "ops", "roles": ["operator"], "tenant_id": "tenant-alpha",
+                              "exp": int(time.time()) + 600}, secret=secret)
+    operator = {"Authorization": f"Bearer {token}"}
+    for cid, fetch in (
+        (" agora-platform-source ", {"mode": "static_records", "records": []}),
+        ("other", {"mode": "provider_owned_adapter", "adapter": "AgoraOwnerAdapter"}),
+    ):
+        connector = {"connector_id": cid, "source_type": "internal_note",
+                     "provider": "test", "license_scope": "internal"}
+        response = api.post("/api/source-ingest/connectors", headers=operator,
+                            json={"connector": connector, "fetch": fetch})
+        assert response.status_code == 400 and "deployment-only" in response.text
+    assert not runtime.connector_store.list_configs()
+    assert not requests
+
+
+def test_agora_empty_first_poll_has_a_receipt_without_a_fact(agora_desired, tmp_path, monkeypatch):
+    from services.source_ingestion.tests import test_agora_owner_connector as fixtures
+
+    monkeypatch.setattr(fixtures, "_seed_recorded_agora_rows", lambda owner: None)
+    runtime, _, _, tick, requests = _build_agora_scheduler(agora_desired, tmp_path, monkeypatch)
+    assert tick()["status"] == "ok"
+    item, = runtime._controller_readback_payload()["connectors"]
+    assert item["latest_source_record"] is None
+    assert item["freshness"]["latest_receipt"]["status"] == "completed"
+    assert item["freshness"]["latest_receipt"]["raw_count"] == 0
+    assert tick()["status"] == "ok"
+    assert len(requests) == 1

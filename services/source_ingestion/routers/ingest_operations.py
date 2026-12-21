@@ -157,13 +157,10 @@ _EVIDENCE_PAGE_DEFAULT = 200
 _EVIDENCE_PAGE_MAX = 500
 
 
-def _owned_evidence_read(repository: Any, method: str, tenant: str, record_id: str | None = None, not_found_msg: str | None = None):
+def _owned_evidence_read(repository: Any, method: str, tenant: str, record_id: str | None = None):
     try:
         reader = getattr(repository, method)
-        result = reader(tenant_id=tenant) if record_id is None else reader(record_id, tenant_id=tenant)
-        if record_id is not None and result is None and not_found_msg:
-            raise HTTPException(status_code=404, detail=not_found_msg)
-        return result
+        return reader(tenant_id=tenant) if record_id is None else reader(record_id, tenant_id=tenant)
     except HTTPException:
         raise
     except Exception as exc:
@@ -185,7 +182,9 @@ def _can_read_evidence(repository: Any, tenant: str, context: AuthContext, row: 
         )
         if source is None or source.connector_id != AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
             return False
-        if not check_record_access(source, tenant_id=tenant, user_id=context.actor_id, roles=context.roles):
+        # A default actor assigned to a subject-less token cannot prove ownership.
+        owner = str(context.claims.get("sub") or context.claims.get("actor_id") or "").strip()
+        if not check_record_access(source, tenant_id=tenant, user_id=owner, roles=context.roles):
             return False
     return True
 
@@ -826,7 +825,7 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
         tenant, context = _source_read_scope(authorization, tenant_id)
         records = _owned_evidence_read(runtime.evidence_repository, "list_knowledge_objects", tenant)
         return {"knowledge_objects": [r.to_dict() for r in records
-                            if _can_read_evidence(runtime.evidence_repository, tenant, context, r)]}
+                                      if _can_read_evidence(runtime.evidence_repository, tenant, context, r)]}
 
     @router.get("/api/source-ingest/evidence/knowledge-objects/{knowledge_object_id}")
     def get_knowledge_object(knowledge_object_id: str, authorization: str | None = Header(default=None), tenant_id: str | None = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
