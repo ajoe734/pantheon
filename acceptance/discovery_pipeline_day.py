@@ -880,11 +880,45 @@ def check(fetch: Callable[[str], Any], now: Optional[datetime] = None) -> Dict[s
     return judge(results["board"], results["health"], moment)
 
 
+def _failed_stage_tail_values(stage: Dict[str, Any], budget: int) -> str:
+    """Compact JSON summary of a failed stage's values, bounded for the 2000-char tail."""
+    values = _dict(stage.get("values"))
+    if not values:
+        return ""
+    compact = {
+        k: v
+        for k, v in values.items()
+        if k not in ("evaluation_context", "symbol_selection")
+    }
+    if not compact:
+        return ""
+    text = json.dumps(compact, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= budget:
+        return text
+    return text[: max(0, budget - 3)] + "..."
+
+
 def render(report: Dict[str, Any]) -> str:
     lines = []
     for stage in report["stages"]:
         lines.append(f"{stage['status'].upper()} {stage['stage']} reason={stage['reason']} "
                      f"values={json.dumps(stage['values'], sort_keys=True, ensure_ascii=False)}")
+    # State Probes stores only the final 2000 characters. Repeat failed stages
+    # immediately before STRATEGIES/VERDICT so later passing stages cannot clip them.
+    failed_names = list(report.get("failed_stages") or [])
+    if failed_names:
+        stages_by_name = {s["stage"]: s for s in report["stages"] if isinstance(s, dict)}
+        per_stage_budget = max(120, 1300 // len(failed_names))
+        for name in failed_names:
+            stage = stages_by_name.get(name)
+            if stage is None:
+                continue
+            reason = str(stage.get("reason") or "")[:120]
+            tail_values = _failed_stage_tail_values(stage, per_stage_budget)
+            if tail_values:
+                lines.append(f"FAILED_STAGE {name} reason={reason} values={tail_values}")
+            else:
+                lines.append(f"FAILED_STAGE {name} reason={reason}")
     lines.append(f"STRATEGIES {report['strategy_verdict']}")
     lines.append(f"VERDICT {report['verdict']} failed={','.join(report['failed_stages']) or '-'}")
     return "\n".join(lines)

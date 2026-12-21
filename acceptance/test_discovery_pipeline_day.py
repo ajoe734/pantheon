@@ -1418,3 +1418,286 @@ def test_canceled_template_search_reports_run_canceled_and_missing_reason_stays_
         res_empty = dpd.stage_template_search(board_empty, NOW)
         assert res_empty["status"] == "failed"
         assert res_empty["reason"] == "last_search_attempted_nothing:reason_not_recorded"
+
+
+def test_hosted_50673380577_shape_and_2000_char_tail_preserves_failed_stages():
+    """Exact Sunday 2026-12-20T20:06:46Z state probe 50673380577 shape (served b6f50fa84b)."""
+    now = datetime(2026, 12, 20, 20, 6, 46, tzinfo=timezone.utc)
+    board = good_board()
+    board["data"]["discovered"] = [
+        {"kind": "research_demand", "demand_id": "rd-274954370399a74a80d6", "since": "2026-12-10T10:00:00Z"},
+    ]
+    board["data"]["scaffolded"] = [
+        {
+            "kind": "template_search",
+            "demand_id": "rd-274954370399a74a80d6",
+            "attempt_count": 73,
+            "templates_attempted": 1,
+            "excluded_by_reason": {},
+            "latest_at": "2026-12-18T10:16:44Z",
+            "outcome": "completed",
+            "reason_code": "run_budget_exhausted",
+            "reason": "run_budget_exhausted",
+        },
+        *[
+            {
+                "kind": "template_search",
+                "demand_id": f"rd-other-{i}",
+                "attempt_count": 1,
+                "templates_attempted": 1,
+                "excluded_by_reason": {},
+                "latest_at": "2026-12-18T09:00:00Z",
+                "outcome": "completed",
+                "reason_code": "search_completed",
+                "reason": "search_completed",
+            }
+            for i in range(4)
+        ],
+    ]
+    board["data"]["templates"] = [
+        {
+            "template_id": "t1",
+            "evaluation": {
+                "evaluation_context": {
+                    "governed_snapshot_id": "gmd-2026-12-18-f2defd1f285f4b7b5c7af322b51e82fdac5102e3",
+                    "window_start": "2024-11-11",
+                    "window_end": "2026-12-18",
+                    "history_depth": 513,
+                }
+            },
+        }
+    ]
+    board["data"]["counts"] = {
+        "collected_text_records": {"value": 120, "status": "ok"},
+        "hypothesis_cards_today": {"value": 0, "status": "ok"},
+        "llm_calls_today": {"value": 64, "status": "ok", "cap": 400, "distinct_sources": 43},
+        "templates_registered": {"value": 182, "status": "ok"},
+        "templates_evaluated": {"value": 171, "status": "ok"},
+        "passes": {"value": 0, "status": "ok"},
+    }
+    closed_reasons = {
+        "hypothesis_needs_data": 1,
+        "hypothesis_not_expressible": 6,
+        "l2_admission_denied": 3,
+        "l2_irrelevant": 48,
+        "no_hypothesis": 132,
+        "superseded_by_newer_version": 1,
+    }
+    board["data"]["discovery_summary"] = {
+        "collected_by_source_family": {"news": 120},
+        "closed_last_24h": {"by_reason": closed_reasons},
+        "llm_calls": {
+            "status": "ok",
+            "calls": 64,
+            "daily_cap": 400,
+            "compile_calls": 7,
+            "extraction_calls_per_source": 1.326,
+            "unsent_calls": 1,
+            "release_switched_at": "2026-12-20T19:36:35Z",
+            "ritual_events_status": "ok",
+            "ritual_events_since_switch": 0,
+            "ritual_events_truncated": False,
+            "ritual_events_scan_hit_cap": False,
+            "ritual_events_oldest_scanned_at": "2026-12-20T19:00:00Z",
+            "ritual_event_timestamps": [],
+            "ritual_events_sample_truncated": False,
+        },
+    }
+    health = {
+        "data": {
+            "last_success": {"at": "2026-12-20T20:06:46Z"},
+            "last_failure": None,
+            "downstream_actual_state": {
+                "status": "ready",
+                "authoritative": True,
+                "checked_at": "2026-12-20T20:06:46Z",
+                "summary": "4204 terminal drafts; 0 dead letters",
+            },
+        }
+    }
+
+    report = dpd.judge(board, health, now)
+    assert report["verdict"] == "failed"
+    assert report["failed_stages"] == ["hypothesis_cards"]
+    assert stage(report, "template_search")["status"] == "passed"
+    assert stage(report, "gate_attempts")["status"] == "passed"
+    assert stage(report, "gate_attempts")["values"]["verdict"] == "no strategy passed"
+    assert stage(report, "gate_attempts")["values"]["passes"] == 0
+    assert stage(report, "hypothesis_cards")["reason"] == "no_verified_hypothesis_card_last_24h"
+    assert stage(report, "hypothesis_cards")["values"]["verified_last_24h"] == 0
+
+    rendered = dpd.render(report)
+    tail = rendered[-2000:]
+    assert "FAILED_STAGE hypothesis_cards reason=no_verified_hypothesis_card_last_24h" in tail
+    assert '"hypothesis_needs_data":1' in tail
+    assert '"hypothesis_not_expressible":6' in tail
+    assert "STRATEGIES no strategy passed" in tail
+    assert "VERDICT failed failed=hypothesis_cards" in tail
+
+    # Passing report stays unchanged (no FAILED_STAGE lines emitted).
+    passing_rendered = dpd.render(run())
+    assert "FAILED_STAGE" not in passing_rendered
+
+    # All-8-failed fixture keeps every FAILED_STAGE line plus VERDICT inside the 2000-char tail.
+    fixture_now = datetime.fromisoformat(FIXTURE["now"].replace("Z", "+00:00"))
+    fixture_report = dpd.judge(FIXTURE["board"], FIXTURE["health"], fixture_now)
+    fixture_tail = dpd.render(fixture_report)[-2000:]
+    for name in dpd.STAGES:
+        assert f"FAILED_STAGE {name} " in fixture_tail
+    assert "VERDICT failed" in fixture_tail
+
+
+def test_real_compiler_refetch_supersession_and_friday_sunday_monday_freshness(tmp_path, monkeypatch):
+    """Deterministic P08 check: deferred refetch supersession, no duplicate cards, weekend freshness, outcomes."""
+    import time
+    from services.source_ingestion import hypothesis_card
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+    from services.source_ingestion.tests.test_hypothesis_extraction import (
+        BODY,
+        _card,
+        _compiler_queue_worker,
+        _process_each,
+        _source,
+    )
+
+    friday = datetime(2026, 12, 18, 10, 16, 44, tzinfo=timezone.utc)
+    clock = [friday.timestamp()]
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: time.strftime("%Y-%m-%d", time.gmtime(clock[0])))
+    switch_iso = "2026-12-18T06:00:00Z"
+
+    span_b = "Stocks with higher average revenue growth outperform over the next month"
+    revised_b = BODY + " " + span_b + "."
+    answers = iter([
+        {"is_abstained": False, "hypothesis_card": _card(sid="s-fresh", testability="testable")},
+        _proposal(),
+        {"is_abstained": False, "hypothesis_card": _card(sid="s-refetch", testability="testable")},
+        _proposal(op="ts_rank"),
+        {"is_abstained": False, "hypothesis_card": _card(
+            text=revised_b, span=span_b, claim=span_b, sid="s-refetch",
+            rule_sketch="rank by mean monthly revenue growth", testability="testable",
+        )},
+        _proposal(op="ts_mean"),
+    ])
+
+    def transport(payload):
+        return {"output": {"structured_data": next(answers)}}
+
+    worker, queue, store, ledger, compiler, _ = _compiler_queue_worker(tmp_path, transport, clock=clock)
+
+    def version(n: int, body: str, sid: str = "s-refetch"):
+        return _source(sid=sid, tenant_id="tenant-dev", body=body, content_sha256=f"sha256:{n:064x}")
+
+    # Clean Friday source for real freshness replay (1 extraction + 1 compile -> extraction_calls_per_source == 1.0).
+    fresh_job, = _process_each(worker, queue, version(10, BODY, sid="s-fresh"))
+    assert fresh_job.status == "done", fresh_job.skip_reason
+    summary_fri = read_discovery_summary(
+        queue_path=queue.path, ledger_path=tmp_path / "l.sqlite",
+        tenant_id="tenant-dev", now=friday.timestamp(), release_switched_at=switch_iso,
+    )
+    assert summary_fri["hypothesis_cards"]["newest"][0]["claim_status"] == "ok"
+
+    # Helper to project real queue/ledger summary into discovery-pipeline board shape.
+    def board_at(moment: datetime, *, summary: dict) -> dict:
+        board = good_board()
+        collected = summary["collected_text_records"]
+        closed = summary["closed_text_records"]
+        cards = summary["hypothesis_cards"]
+        llm = summary["llm_calls"]
+        board["data"]["counts"]["collected_text_records"] = {"value": max(1, collected["last_24h"]["total"]), "status": "ok"}
+        board["data"]["counts"]["hypothesis_cards_today"] = {"value": cards["today"], "status": "ok"}
+        board["data"]["counts"]["llm_calls_today"] = {
+            "value": llm["calls"],
+            "status": llm["status"],
+            "cap": llm["daily_cap"],
+            "distinct_sources": 1 if llm["calls"] else 0,
+        }
+        board["data"]["discovered"] = [
+            {
+                "kind": "hypothesis_card",
+                "source_id": c["source_id"],
+                "title": c["title"],
+                "claim": c["claim"],
+                "claim_status": c["claim_status"],
+                "since": c["carded_at"],
+            }
+            for c in cards["newest"]
+        ] + [d for d in board["data"]["discovered"] if d.get("kind") == "research_demand"]
+        board["data"]["discovery_summary"] = {
+            "collected_by_source_family": collected["last_24h"]["by_source_family"],
+            "closed_last_24h": closed["last_24h"],
+            "llm_calls": {
+                **llm,
+                "release_switched_at": switch_iso,
+                "ritual_events_status": "ok",
+                "ritual_events_since_switch": 0,
+                "ritual_events_truncated": False,
+                "ritual_events_scan_hit_cap": False,
+                "ritual_events_oldest_scanned_at": "2026-12-18T05:00:00Z",
+                "ritual_event_timestamps": [],
+                "ritual_events_sample_truncated": False,
+            },
+        }
+        return board
+
+    # Friday -> Saturday -> Sunday -> Monday 10:16:44Z (pass) -> Monday 10:16:45Z (fail) freshness for clean card.
+    for checked_at, expected in (
+        ("2026-12-19T12:00:00Z", "passed"),
+        ("2026-12-20T20:06:46Z", "passed"),
+        ("2026-12-21T10:16:44Z", "passed"),
+        ("2026-12-21T10:16:45Z", "failed"),
+    ):
+        moment = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+        hc = dpd.stage_hypothesis_cards(board_at(moment, summary=summary_fri), moment)
+        assert hc["status"] == expected, (checked_at, hc)
+
+    # Deferred refetch & supersession on s-refetch: A delivered, B extracted and deferred at the 3-call/source cap.
+    job_a, job_b = _process_each(worker, queue, version(1, BODY), version(2, revised_b))
+    assert job_a.status == "done", job_a.skip_reason
+    assert job_b.status == "retry_wait" and job_b.skip_reason.startswith("attempts_deferred:")
+    assert len(store.list_all()) == 2 and len(compiler.store.drafts()) == 2
+
+    # Refetch B on next day (Saturday): supersedes deferred B, is NOT skipped as duplicate of A, compiles to 1 new rule+seed.
+    clock[0] = (friday + timedelta(seconds=86401)).timestamp()
+    replacement, = _process_each(worker, queue, version(3, revised_b))
+    assert queue.get("s-refetch", job_b.source_digest).skip_reason.startswith("superseded_by_newer_version:")
+    assert replacement.status == "done", replacement.skip_reason
+    assert len(compiler.store.drafts()) == 3
+    assert len(store.list_all()) == 3
+
+    # Retrying/re-enqueuing A and B produces zero duplicate cards, rules, or seeds.
+    retry_b, retry_a = _process_each(worker, queue, version(4, revised_b), version(5, BODY))
+    assert retry_b.status == "skipped" and retry_a.status == "skipped"
+    assert len(compiler.store.drafts()) == 3
+    assert len(store.list_all()) == 3
+    summary_after = read_discovery_summary(
+        queue_path=queue.path, ledger_path=tmp_path / "l.sqlite",
+        tenant_id="tenant-dev", now=clock[0], release_switched_at=switch_iso,
+    )
+    assert summary_after["hypothesis_cards"]["total"] == 3
+    assert summary_after["hypothesis_cards"]["newest"][0]["claim_status"] == "ok"
+
+    # Distinct discovery outcomes without loosening gates:
+    # (a) needs_data / not_expressible / no_hypothesis closures alone fail hypothesis_cards, pass no_fallback_drafts.
+    empty_cards_board = good_board()
+    empty_cards_board["data"]["discovered"] = [d for d in empty_cards_board["data"]["discovered"] if d["kind"] != "hypothesis_card"]
+    empty_cards_board["data"]["counts"]["hypothesis_cards_today"] = {"value": 0, "status": "ok"}
+    empty_cards_board["data"]["discovery_summary"]["closed_last_24h"] = {
+        "by_reason": {"hypothesis_needs_data": 2, "hypothesis_not_expressible": 3, "no_hypothesis": 5},
+    }
+    assert stage(run(empty_cards_board), "hypothesis_cards")["reason"] == "no_verified_hypothesis_card_last_24h"
+    assert stage(run(empty_cards_board), "no_fallback_drafts")["status"] == "passed"
+
+    # (b) Working search refusals & budget exhaustion pass with "no strategy passed"; unavailable timeout fails.
+    for code in ("survivorship_limited", "below_threshold", "run_budget_exhausted"):
+        b = good_board()
+        b["data"]["scaffolded"][0].update(templates_attempted=1, outcome="completed", reason_code=code, reason=code)
+        assert stage(run(b), "template_search")["status"] == "passed"
+        gate = stage(run(b), "gate_attempts")
+        assert gate["status"] == "passed" and gate["values"]["verdict"] == "no strategy passed"
+    timeout_board = good_board()
+    timeout_board["data"]["scaffolded"][0].update(
+        templates_attempted=0, outcome="failed",
+        reason_code="template_search_unavailable", reason="template_search_unavailable:TimeoutError:search_timeout",
+    )
+    assert stage(run(timeout_board), "template_search")["reason"] == "last_search_attempted_nothing:template_search_unavailable"
