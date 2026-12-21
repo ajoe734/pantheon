@@ -795,15 +795,23 @@ def _tombstone_pending_revision_for_request_or_decision(
                 eff_matches = bool(row_req) and (row_req == clean_req) and (row_dec == target_dec)
             else:
                 eff_matches = bool(row_dec) and (row_dec == target_dec)
-            if eff_matches:
+            grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+            inherits_target = any(
+                isinstance(pin, Mapping)
+                and str(pin.get("governance_decision_id") or "").strip() == target_dec
+                for pin in grants.values()
+            )
+            if eff_matches or inherits_target:
+                req_for_revoke = (row_req if eff_matches else None) or clean_req or None
                 profiles._mark_decision_revoked_local(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     decision_id=target_dec,
-                    request_id=row_req or clean_req or None,
+                    request_id=req_for_revoke,
                     actor_id=actor_id,
                     reason=reason,
                     governance_state=governance_state,
+                    force_gateway_reconcile=True,
                 )
                 return True
 
@@ -3261,12 +3269,26 @@ class PersistentToolLifecycleOwner:
             else None
         )
         attempted_failed_sync = any(r.get("gateway_verified") is False for r in results)
-        if not attempted_failed_sync and active_gs is not None and active_gs.get("pending_retry") is True:
+        active_needs_converge = (
+            active_rev_obj is not None
+            and self.profiles._active_revision_has_invalid_grants_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=latest_state,
+                revision=active_rev_obj,
+                now_dt=self.profiles.now(),
+            )
+        )
+        if not attempted_failed_sync and (
+            (active_gs is not None and active_gs.get("pending_retry") is True)
+            or active_needs_converge
+        ):
             try:
                 self.profiles.reconcile_pending_active_gateway_sync(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     actor_id=actor_id,
+                    force=active_needs_converge,
                 )
             except Exception:
                 pass
@@ -3561,13 +3583,24 @@ def _trigger_owner_reconcile(
             else None
         )
         has_pending_gw_retry = active_gs is not None and active_gs.get("pending_retry") is True
+        active_needs_converge = (
+            active_rev_obj is not None
+            and lifecycle_owner.profiles._active_revision_has_invalid_grants_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=profile_state,
+                revision=active_rev_obj,
+                now_dt=lifecycle_owner.profiles.now(),
+            )
+        )
         if not has_actionable:
-            if has_pending_gw_retry:
+            if has_pending_gw_retry or active_needs_converge:
                 try:
                     return lifecycle_owner.profiles.reconcile_pending_active_gateway_sync(
                         persona_id=persona_id,
                         tenant_id=tenant_id,
                         actor_id=actor_id,
+                        force=active_needs_converge,
                     )
                 except (ToolLifecycleError, ToolProfileRevisionError):
                     return None

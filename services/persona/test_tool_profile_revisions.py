@@ -3558,3 +3558,722 @@ def test_p03_inherited_terminal_bypass_rollback_retry_apply_and_chain_invalidati
     assert "market_data_get_snapshot" not in rb_excl["allowed_tools"]
     assert "research_run_backtest" in rb_excl["allowed_tools"]
     assert dec_d_b in rb_excl["revoked_decisions"]
+
+
+def test_p03_own_pin_expiry_during_snapshot_or_post_cas_blocks_activation_and_restores_safe_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-5 regression (Finding 1): own-pin expiry during snapshot or post-CAS blocks activation."""
+    from services.persona.write_owner import CapabilitySnapshotNotFound
+
+    def _snapshot_tools(env: dict[str, Any]) -> tuple[str | None, set[str], set[str], set[str]]:
+        try:
+            snap = env["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+        except CapabilitySnapshotNotFound:
+            return None, set(), set(), set()
+        meta = snap.get("metadata") if isinstance(snap.get("metadata"), dict) else {}
+        return (
+            snap.get("snapshot_id"),
+            set(snap.get("effective_tools") or []),
+            set((meta.get("granted_tools") or {}).keys()),
+            set((meta.get("tool_pins") or {}).keys()),
+        )
+
+    def _setup_a(sub_name: str) -> tuple[dict[str, Any], dict[str, str], str, str, str]:
+        sub_dir = tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        env = _build_stack(sub_dir, monkeypatch)
+        admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="pricing_run_analytics",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-own-exp-{sub_name}"
+        tcr = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": f"p03-own-exp-{sub_name}"},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=["pricing_run_analytics"], tool_version="1.0.0")
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr_doc, grant_scope=gs, expires_delta_hours=1).status_code == 200
+        ap = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**admin_hdr, "Idempotency-Key": f"ap-own-exp-{sub_name}"},
+            json={
+                "request_id": tcr_doc["request_id"],
+                "decision_id": tcr_doc["governance_decision_id"],
+                "expected_base_revision": env["base_rev"],
+            },
+        )
+        assert ap.status_code == 201, ap.text
+        return env, admin_hdr, tcr_doc["request_id"], tcr_doc["governance_decision_id"], ap.json()["revision_id"]
+
+    # Subcase 1A: Gateway TimeoutError -> 503; retry at +3599s, clock advances to +3601s after snapshot write.
+    env, admin_hdr, req_a, dec_a, rev_a = _setup_a("subcase_1a")
+    base_rev = env["base_rev"]
+    orig_syncer = env["profile_owner"]._gateway_syncer
+    orig_issue = env["profile_owner"]._issue_capability_snapshot
+
+    def _timeout_once(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        raise TimeoutError("initial gateway timeout")
+
+    env["profile_owner"]._gateway_syncer = _timeout_once
+    s_fail = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_a, "decision_id": dec_a},
+    )
+    assert s_fail.status_code == 503, s_fail.text
+
+    env["profile_owner"]._gateway_syncer = orig_syncer
+    env["clock"]["now"] = env["t0"] + timedelta(seconds=3599)
+    advanced = {"done": False}
+
+    def _issue_then_expire(**kw: Any) -> dict[str, Any]:
+        snap = orig_issue(**kw)
+        if not advanced["done"]:
+            advanced["done"] = True
+            env["clock"]["now"] = env["t0"] + timedelta(seconds=3601)
+        return snap
+
+    env["profile_owner"]._issue_capability_snapshot = _issue_then_expire
+    try:
+        s_exp = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=admin_hdr,
+            json={"revision_id": rev_a, "decision_id": dec_a},
+        )
+    finally:
+        env["profile_owner"]._issue_capability_snapshot = orig_issue
+
+    assert advanced["done"] is True
+    assert s_exp.status_code == 409, s_exp.text
+    assert s_exp.json()["detail"]["reason"] == "approval_expired_during_sync"
+    assert s_exp.json()["detail"]["gateway_verified"] is True
+
+    st_1a = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_1a["active_revision"] == base_rev
+    assert st_1a["pending_revision"] is None
+    assert st_1a["active_grants"] == {}
+    rev_a_row = next(r for r in st_1a["revisions"] if r["revision_id"] == rev_a)
+    assert rev_a_row["state"] == "revoked"
+    assert env["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a
+    )["status"] == "expired"
+    gw_1a = env["gw"].lookup("persona-alpha")
+    assert gw_1a is not None
+    assert gw_1a["profile_revision"] == base_rev
+    assert "pricing_run_analytics" not in gw_1a["tools"]["allow"]
+    assert "pricing_run_analytics" not in gw_1a.get("pantheon_tool_grants", {})
+    _sid, eff, granted, pins = _snapshot_tools(env)
+    assert "pricing_run_analytics" not in eff
+    assert "pricing_run_analytics" not in granted
+    assert "pricing_run_analytics" not in pins
+
+    s_third = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_a, "decision_id": dec_a},
+    )
+    assert s_third.status_code == 409, s_third.text
+    assert s_third.json()["detail"]["reason"] == "approval_expired"
+
+    # Subcase 1B: Gateway rollback fails once on abort -> pending_retry=True, heals on retry sync.
+    env_b, hdr_b, req_b, dec_b, rev_b = _setup_a("subcase_1b")
+    base_b = env_b["base_rev"]
+    orig_syncer_b = env_b["profile_owner"]._gateway_syncer
+    orig_issue_b = env_b["profile_owner"]._issue_capability_snapshot
+    env_b["clock"]["now"] = env_b["t0"] + timedelta(seconds=3599)
+    calls_b = {"n": 0}
+
+    def _sync_then_fail_rb(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_b["n"] += 1
+        if calls_b["n"] == 2:
+            raise TimeoutError("rollback down")
+        return orig_syncer_b(persona_dict, **kw)
+
+    def _issue_then_expire_b(**kw: Any) -> dict[str, Any]:
+        snap = orig_issue_b(**kw)
+        env_b["clock"]["now"] = env_b["t0"] + timedelta(seconds=3601)
+        return snap
+
+    env_b["profile_owner"]._gateway_syncer = _sync_then_fail_rb
+    env_b["profile_owner"]._issue_capability_snapshot = _issue_then_expire_b
+    try:
+        sb_1 = env_b["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=hdr_b,
+            json={"revision_id": rev_b, "decision_id": dec_b},
+        )
+    finally:
+        env_b["profile_owner"]._issue_capability_snapshot = orig_issue_b
+    assert sb_1.status_code == 409, sb_1.text
+    assert sb_1.json()["detail"]["reason"] == "approval_expired_during_sync"
+    assert sb_1.json()["detail"]["gateway_verified"] is False
+    st_b_dirty = env_b["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    base_row_dirty = next(r for r in st_b_dirty["revisions"] if r["revision_id"] == base_b)
+    assert base_row_dirty["gateway_sync"]["verified"] is False
+    assert base_row_dirty["gateway_sync"]["pending_retry"] is True
+
+    sb_2 = env_b["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_b,
+        json={"revision_id": rev_b, "decision_id": dec_b},
+    )
+    assert sb_2.status_code == 409, sb_2.text
+    assert sb_2.json()["detail"]["reason"] == "approval_expired"
+    gw_b = env_b["gw"].lookup("persona-alpha")
+    assert gw_b is not None
+    assert gw_b["profile_revision"] == base_b
+    assert "pricing_run_analytics" not in gw_b["tools"]["allow"]
+    assert "pricing_run_analytics" not in gw_b.get("pantheon_tool_grants", {})
+    st_b_healed = env_b["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    base_row_healed = next(r for r in st_b_healed["revisions"] if r["revision_id"] == base_b)
+    assert base_row_healed["gateway_sync"]["verified"] is True
+    assert base_row_healed["gateway_sync"]["pending_retry"] is False
+    assert env_b["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_b
+    )["status"] == "expired"
+
+    # Subcase 1C: Post-commit final check window (clock advances after _record_request_apply_transition_guarded).
+    env_c, hdr_c, req_c, dec_c, rev_c = _setup_a("subcase_1c")
+    orig_rec_c = env_c["profile_owner"]._record_request_apply_transition_guarded
+    env_c["clock"]["now"] = env_c["t0"] + timedelta(seconds=3599)
+    tripped_c = {"done": False}
+
+    def _rec_then_expire(**kw: Any) -> Any:
+        out = orig_rec_c(**kw)
+        if not tripped_c["done"] and kw.get("status") == "effective":
+            tripped_c["done"] = True
+            env_c["clock"]["now"] = env_c["t0"] + timedelta(seconds=3601)
+        return out
+
+    env_c["profile_owner"]._record_request_apply_transition_guarded = _rec_then_expire
+    try:
+        sc = env_c["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=hdr_c,
+            json={"revision_id": rev_c, "decision_id": dec_c},
+        )
+    finally:
+        env_c["profile_owner"]._record_request_apply_transition_guarded = orig_rec_c
+    assert tripped_c["done"] is True
+    assert sc.status_code == 409, sc.text
+    assert sc.json()["detail"]["reason"] == "approval_expired_during_sync"
+    st_c = env_c["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_c["active_revision"] != rev_c
+    assert st_c["active_grants"] == {}
+    assert env_c["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_c
+    )["status"] == "expired"
+    gw_c = env_c["gw"].lookup("persona-alpha")
+    assert gw_c is not None
+    assert gw_c["profile_revision"] == st_c["active_revision"]
+    assert "pricing_run_analytics" not in gw_c["tools"]["allow"]
+    assert "pricing_run_analytics" not in gw_c.get("pantheon_tool_grants", {})
+    _sid_c, eff_c, granted_c, pins_c = _snapshot_tools(env_c)
+    assert "pricing_run_analytics" not in eff_c
+    assert "pricing_run_analytics" not in granted_c
+    assert "pricing_run_analytics" not in pins_c
+
+
+def test_p03_reject_inherited_active_grant_removes_a_preserves_b_across_owner_gateway_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-5 regression (Finding 2): rejecting effective inherited A strips A and preserves B."""
+    from services.persona.tool_lifecycle_governance import _tombstone_pending_revision_for_request_or_decision
+    from services.persona.write_owner import CapabilitySnapshotNotFound
+
+    def _snapshot_tools(env: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
+        try:
+            snap = env["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+        except CapabilitySnapshotNotFound:
+            return set(), set(), set()
+        meta = snap.get("metadata") if isinstance(snap.get("metadata"), dict) else {}
+        return (
+            set(snap.get("effective_tools") or []),
+            set((meta.get("granted_tools") or {}).keys()),
+            set((meta.get("tool_pins") or {}).keys()),
+        )
+
+    def _grant_effective_ab(sub_name: str) -> tuple[dict[str, Any], dict[str, str], str, str, str, str, str, str]:
+        sub_dir = tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        env = _build_stack(sub_dir, monkeypatch)
+        admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+        def _create_approve_apply_sync(
+            tool_name: str, tool_ver: str, ttl_h: int, base_rev: str, tag: str
+        ) -> tuple[str, str, str]:
+            body = _valid_tcr_body(
+                gap_type="existing_tool_permission",
+                requested_op=tool_name,
+                snapshot_id="snap-base-1",
+                data_classes=["market_daily"],
+            )
+            body["run_ref"] = f"ptr-{sub_name}-{tag}"
+            tcr = env["persona_client"].post(
+                "/api/personas/persona-alpha/tool-capability-requests",
+                headers={**admin_hdr, "Idempotency-Key": f"tcr-{sub_name}-{tag}"},
+                json=body,
+            )
+            assert tcr.status_code == 201, tcr.text
+            tcr_doc = tcr.json()
+            gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+            gs["data_classes"] = ["market_daily"]
+            assert _approve_in_governance(env, tcr_doc, grant_scope=gs, expires_delta_hours=ttl_h).status_code == 200
+            ap = env["persona_client"].post(
+                "/api/personas/persona-alpha/tool-profile/apply",
+                headers={**admin_hdr, "Idempotency-Key": f"ap-{sub_name}-{tag}"},
+                json={
+                    "request_id": tcr_doc["request_id"],
+                    "decision_id": tcr_doc["governance_decision_id"],
+                    "expected_base_revision": base_rev,
+                },
+            )
+            assert ap.status_code == 201, ap.text
+            rev_id = ap.json()["revision_id"]
+            sy = env["persona_client"].post(
+                "/api/personas/persona-alpha/tool-profile/sync",
+                headers=admin_hdr,
+                json={"revision_id": rev_id, "decision_id": tcr_doc["governance_decision_id"]},
+            )
+            assert sy.status_code == 200, sy.text
+            assert sy.json()["effective"] is True
+            return tcr_doc["request_id"], tcr_doc["governance_decision_id"], rev_id
+
+        req_a, dec_a, rev_a = _create_approve_apply_sync("pricing_run_analytics", "1.0.0", 1, env["base_rev"], "a")
+        req_b, dec_b, rev_b = _create_approve_apply_sync("market_data_get_snapshot", "1.0.9", 24, rev_a, "b")
+        return env, admin_hdr, req_a, dec_a, rev_a, req_b, dec_b, rev_b
+
+    # Subcase 2A: exact Codex Finding 2 sequence.
+    env, admin_hdr, req_a, dec_a, rev_a, req_b, dec_b, rev_b = _grant_effective_ab("subcase_2a")
+    # Canonical mismatch must still fail closed.
+    assert _tombstone_pending_revision_for_request_or_decision(
+        env["profile_owner"],
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=req_a,
+        decision_id=dec_b,
+        actor_id="admin-1",
+        reason="mismatch_test",
+        governance_state="rejected",
+    ) is False
+    st_pre = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_pre["active_revision"] == rev_b
+    assert set(st_pre["active_grants"].keys()) == {"pricing_run_analytics", "market_data_get_snapshot"}
+
+    rej_1 = env["persona_client"].post(
+        f"/api/personas/persona-alpha/tool-capability-requests/{req_a}/status",
+        headers=admin_hdr,
+        json={"status": "rejected", "reason": "reject_inherited_a"},
+    )
+    assert rej_1.status_code == 200, rej_1.text
+    st_1 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    safe_rev = st_1["active_revision"]
+    assert safe_rev != rev_b
+    assert set(st_1["active_grants"].keys()) == {"market_data_get_snapshot"}
+    assert "pricing_run_analytics" not in st_1["active_grants"]
+    assert dec_a in st_1["revoked_decisions"]
+    assert dec_b not in st_1["revoked_decisions"]
+    assert next(r for r in st_1["revisions"] if r["revision_id"] == rev_a)["state"] == "revoked"
+    assert next(r for r in st_1["revisions"] if r["revision_id"] == rev_b)["state"] == "superseded"
+    assert env["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a
+    )["status"] == "rejected"
+    assert env["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_b
+    )["status"] == "effective"
+    gw_1 = env["gw"].lookup("persona-alpha")
+    assert gw_1 is not None
+    assert gw_1["profile_revision"] == safe_rev
+    assert "pricing_run_analytics" not in gw_1["tools"]["allow"]
+    assert "market_data_get_snapshot" in gw_1["tools"]["allow"]
+    assert set(gw_1.get("pantheon_tool_grants", {}).keys()) == {"market_data_get_snapshot"}
+    snap_eff, snap_granted, snap_pins = _snapshot_tools(env)
+    assert "pricing_run_analytics" not in snap_eff
+    assert "market_data_get_snapshot" in snap_eff
+    assert set(snap_granted) == {"market_data_get_snapshot"}
+    assert "pricing_run_analytics" not in snap_pins
+    assert "market_data_get_snapshot" in snap_pins
+
+    # Replay /status rejected and /retry-pending stay 200 and keep B alone.
+    rej_2 = env["persona_client"].post(
+        f"/api/personas/persona-alpha/tool-capability-requests/{req_a}/status",
+        headers=admin_hdr,
+        json={"status": "rejected", "reason": "reject_inherited_a_replay"},
+    )
+    assert rej_2.status_code == 200, rej_2.text
+    rp = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests/retry-pending",
+        headers=admin_hdr,
+    )
+    assert rp.status_code == 200, rp.text
+    st_after = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_after["active_revision"] == safe_rev
+    assert set(st_after["active_grants"].keys()) == {"market_data_get_snapshot"}
+
+    # Subcase 2B: Gateway fails on first /status rejected -> pending_retry=True; /retry-pending heals Gateway.
+    env_b, hdr_b, req_a2, _dec_a2, _rev_a2, req_b2, _dec_b2, rev_b2 = _grant_effective_ab("subcase_2b")
+    orig_syncer_b = env_b["profile_owner"]._gateway_syncer
+
+    def _fail_gw(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        raise TimeoutError("gw down during inherited revoke")
+
+    env_b["profile_owner"]._gateway_syncer = _fail_gw
+    rb_rej = env_b["persona_client"].post(
+        f"/api/personas/persona-alpha/tool-capability-requests/{req_a2}/status",
+        headers=hdr_b,
+        json={"status": "rejected", "reason": "reject_with_gw_outage"},
+    )
+    assert rb_rej.status_code == 200, rb_rej.text
+    st_b_dirty = env_b["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    safe_rev_b = st_b_dirty["active_revision"]
+    assert safe_rev_b != rev_b2
+    assert set(st_b_dirty["active_grants"].keys()) == {"market_data_get_snapshot"}
+    safe_row_dirty = next(r for r in st_b_dirty["revisions"] if r["revision_id"] == safe_rev_b)
+    assert safe_row_dirty["gateway_sync"]["verified"] is False
+    assert safe_row_dirty["gateway_sync"]["pending_retry"] is True
+    assert env_b["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_b2
+    )["status"] == "effective"
+
+    env_b["profile_owner"]._gateway_syncer = orig_syncer_b
+    rp_b = env_b["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests/retry-pending",
+        headers=hdr_b,
+    )
+    assert rp_b.status_code == 200, rp_b.text
+    st_b_healed = env_b["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    safe_row_healed = next(r for r in st_b_healed["revisions"] if r["revision_id"] == safe_rev_b)
+    assert safe_row_healed["gateway_sync"]["verified"] is True
+    assert safe_row_healed["gateway_sync"]["pending_retry"] is False
+    gw_b = env_b["gw"].lookup("persona-alpha")
+    assert gw_b is not None
+    assert gw_b["profile_revision"] == safe_rev_b
+    assert "pricing_run_analytics" not in gw_b["tools"]["allow"]
+    assert "market_data_get_snapshot" in gw_b["tools"]["allow"]
+    assert set(gw_b.get("pantheon_tool_grants", {}).keys()) == {"market_data_get_snapshot"}
+
+    # Subcase 2C: Wrapper-bypass transition_terminal_status on A while r3 active -> retry-pending converges.
+    env_c, hdr_c, req_a3, _dec_a3, _rev_a3, req_b3, _dec_b3, rev_b3 = _grant_effective_ab("subcase_2c")
+    req_owner_c = env_c["profile_owner"].requests
+    type(req_owner_c).transition_terminal_status(
+        req_owner_c,
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=req_a3,
+        status="rejected",
+        actor_id="direct-bypass",
+        reason="bypass_reject_a",
+    )
+    rp_c = env_c["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests/retry-pending",
+        headers=hdr_c,
+    )
+    assert rp_c.status_code == 200, rp_c.text
+    st_c = env_c["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_c["active_revision"] != rev_b3
+    assert set(st_c["active_grants"].keys()) == {"market_data_get_snapshot"}
+    assert env_c["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_b3
+    )["status"] == "effective"
+    gw_c = env_c["gw"].lookup("persona-alpha")
+    assert gw_c is not None
+    assert gw_c["profile_revision"] == st_c["active_revision"]
+    assert "pricing_run_analytics" not in gw_c["tools"]["allow"]
+    assert "market_data_get_snapshot" in gw_c["tools"]["allow"]
+    assert set(gw_c.get("pantheon_tool_grants", {}).keys()) == {"market_data_get_snapshot"}
+    snap_eff_c, snap_granted_c, snap_pins_c = _snapshot_tools(env_c)
+    assert "pricing_run_analytics" not in snap_eff_c
+    assert set(snap_granted_c) == {"market_data_get_snapshot"}
+    assert "pricing_run_analytics" not in snap_pins_c
+
+
+def test_p03_inherited_expiry_during_sync_rebuilds_safe_revision_and_supports_rollback_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-5 regression (Finding 3): inherited A expiring during B sync rebuilds safe revision."""
+    from services.persona.write_owner import CapabilitySnapshotNotFound
+
+    def _snapshot_tools(env: dict[str, Any]) -> tuple[str | None, set[str], set[str], set[str]]:
+        try:
+            snap = env["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+        except CapabilitySnapshotNotFound:
+            return None, set(), set(), set()
+        meta = snap.get("metadata") if isinstance(snap.get("metadata"), dict) else {}
+        return (
+            snap.get("snapshot_id"),
+            set(snap.get("effective_tools") or []),
+            set((meta.get("granted_tools") or {}).keys()),
+            set((meta.get("tool_pins") or {}).keys()),
+        )
+
+    def _create_approve_apply(
+        env: dict[str, Any],
+        admin_hdr: dict[str, str],
+        tool_name: str,
+        tool_ver: str,
+        ttl_h: int,
+        base_rev: str,
+        tag: str,
+    ) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-inh-exp-{tag}"
+        tcr = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": f"tcr-inh-exp-{tag}"},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr_doc, grant_scope=gs, expires_delta_hours=ttl_h).status_code == 200
+        ap = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**admin_hdr, "Idempotency-Key": f"ap-inh-exp-{tag}"},
+            json={
+                "request_id": tcr_doc["request_id"],
+                "decision_id": tcr_doc["governance_decision_id"],
+                "expected_base_revision": base_rev,
+            },
+        )
+        assert ap.status_code == 201, ap.text
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"], ap.json()["revision_id"]
+
+    # Subcase 3A: exact Codex Finding 3 sequence.
+    dir_a = tmp_path / "subcase_3a"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    env = _build_stack(dir_a, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    _req_a, dec_a, rev_a = _create_approve_apply(env, admin_hdr, "pricing_run_analytics", "1.0.0", 1, env["base_rev"], "3a-a")
+    assert env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_a, "decision_id": dec_a},
+    ).status_code == 200
+    req_b, dec_b, rev_b = _create_approve_apply(env, admin_hdr, "market_data_get_snapshot", "1.0.9", 24, rev_a, "3a-b")
+
+    orig_syncer = env["profile_owner"]._gateway_syncer
+    env["clock"]["now"] = env["t0"] + timedelta(seconds=3599)
+    expired_flag = {"done": False}
+
+    def _expire_a_after_b_write(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        receipt = orig_syncer(persona_dict, **kw)
+        if not expired_flag["done"] and kw.get("expected_revision") == rev_b:
+            expired_flag["done"] = True
+            env["clock"]["now"] = env["t0"] + timedelta(seconds=3601)
+        return receipt
+
+    env["profile_owner"]._gateway_syncer = _expire_a_after_b_write
+    try:
+        sb = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=admin_hdr,
+            json={"revision_id": rev_b, "decision_id": dec_b},
+        )
+    finally:
+        env["profile_owner"]._gateway_syncer = orig_syncer
+
+    assert expired_flag["done"] is True
+    assert sb.status_code == 409, sb.text
+    assert sb.json()["detail"]["reason"] == "inherited_grant_revoked_during_sync"
+    assert sb.json()["detail"]["gateway_verified"] is True
+
+    st_a = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    safe_rev = st_a["active_revision"]
+    assert safe_rev not in {env["base_rev"], rev_a, rev_b}
+    assert st_a["pending_revision"] is None
+    assert st_a["active_grants"] == {}
+    assert dec_a not in st_a["revoked_decisions"]
+    assert dec_b not in st_a["revoked_decisions"]
+    assert next(r for r in st_a["revisions"] if r["revision_id"] == rev_a)["state"] == "superseded"
+    assert next(r for r in st_a["revisions"] if r["revision_id"] == rev_b)["state"] == "superseded"
+    safe_row = next(r for r in st_a["revisions"] if r["revision_id"] == safe_rev)
+    assert safe_row["gateway_sync"]["verified"] is True
+    assert safe_row["gateway_sync"]["pending_retry"] is False
+    gw_a = env["gw"].lookup("persona-alpha")
+    assert gw_a is not None
+    assert gw_a["profile_revision"] == safe_rev
+    assert "pricing_run_analytics" not in gw_a["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_a["tools"]["allow"]
+    assert gw_a.get("pantheon_tool_grants", {}) == {}
+    _sid, eff, granted, pins = _snapshot_tools(env)
+    assert "pricing_run_analytics" not in eff
+    assert "market_data_get_snapshot" not in eff
+    assert granted == set()
+    assert "pricing_run_analytics" not in pins
+    assert "market_data_get_snapshot" not in pins
+
+    # Retry sync B -> 409 revision_not_activatable; Gateway & snapshot remain clean at safe_rev.
+    sb_retry = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_b, "decision_id": dec_b},
+    )
+    assert sb_retry.status_code == 409, sb_retry.text
+    assert sb_retry.json()["detail"]["reason"] == "revision_not_activatable"
+
+    # Clean reapply of B onto safe_rev activates B alone.
+    reap_b = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        headers={**admin_hdr, "Idempotency-Key": "reap-3a-b"},
+        json={"request_id": req_b, "decision_id": dec_b, "expected_base_revision": safe_rev},
+    )
+    assert reap_b.status_code == 201, reap_b.text
+    rev_b2 = reap_b.json()["revision_id"]
+    sy_b2 = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_b2, "decision_id": dec_b},
+    )
+    assert sy_b2.status_code == 200, sy_b2.text
+    assert set(sy_b2.json()["active_grants"].keys()) == {"market_data_get_snapshot"}
+    gw_a2 = env["gw"].lookup("persona-alpha")
+    assert gw_a2 is not None
+    assert gw_a2["profile_revision"] == rev_b2
+    assert "pricing_run_analytics" not in gw_a2["tools"]["allow"]
+    assert set(gw_a2.get("pantheon_tool_grants", {}).keys()) == {"market_data_get_snapshot"}
+
+    # Subcase 3B: rollback Gateway sync fails once -> pending_retry=True; retry sync B heals Gateway.
+    dir_b = tmp_path / "subcase_3b"
+    dir_b.mkdir(parents=True, exist_ok=True)
+    env_b = _build_stack(dir_b, monkeypatch)
+    hdr_b = {"Authorization": f"Bearer {env_b['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    _req_a2, dec_a2, rev_a2 = _create_approve_apply(env_b, hdr_b, "pricing_run_analytics", "1.0.0", 1, env_b["base_rev"], "3b-a")
+    assert env_b["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_b,
+        json={"revision_id": rev_a2, "decision_id": dec_a2},
+    ).status_code == 200
+    _req_b2, dec_b2, rev_b2 = _create_approve_apply(env_b, hdr_b, "market_data_get_snapshot", "1.0.9", 24, rev_a2, "3b-b")
+    orig_syncer_b = env_b["profile_owner"]._gateway_syncer
+    env_b["clock"]["now"] = env_b["t0"] + timedelta(seconds=3599)
+    calls_3b = {"n": 0}
+
+    def _expire_then_fail_rb(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_3b["n"] += 1
+        if calls_3b["n"] == 1:
+            receipt = orig_syncer_b(persona_dict, **kw)
+            env_b["clock"]["now"] = env_b["t0"] + timedelta(seconds=3601)
+            return receipt
+        if calls_3b["n"] == 2:
+            raise TimeoutError("gw down during safe rollback")
+        return orig_syncer_b(persona_dict, **kw)
+
+    env_b["profile_owner"]._gateway_syncer = _expire_then_fail_rb
+    try:
+        sb_fail = env_b["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=hdr_b,
+            json={"revision_id": rev_b2, "decision_id": dec_b2},
+        )
+    finally:
+        pass
+    assert sb_fail.status_code == 409, sb_fail.text
+    assert sb_fail.json()["detail"]["reason"] == "inherited_grant_revoked_during_sync"
+    assert sb_fail.json()["detail"]["gateway_verified"] is False
+    st_b_dirty = env_b["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    safe_rev_b = st_b_dirty["active_revision"]
+    assert safe_rev_b not in {env_b["base_rev"], rev_a2, rev_b2}
+    assert st_b_dirty["active_grants"] == {}
+    safe_row_b_dirty = next(r for r in st_b_dirty["revisions"] if r["revision_id"] == safe_rev_b)
+    assert safe_row_b_dirty["gateway_sync"]["verified"] is False
+    assert safe_row_b_dirty["gateway_sync"]["pending_retry"] is True
+    assert {"pricing_run_analytics", "market_data_get_snapshot"} <= set(
+        safe_row_b_dirty["gateway_sync"]["must_exclude_tools"]
+    )
+    _sid_b, eff_b, granted_b, _pins_b = _snapshot_tools(env_b)
+    assert "pricing_run_analytics" not in eff_b
+    assert "market_data_get_snapshot" not in eff_b
+    assert granted_b == set()
+
+    sb_heal = env_b["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_b,
+        json={"revision_id": rev_b2, "decision_id": dec_b2},
+    )
+    env_b["profile_owner"]._gateway_syncer = orig_syncer_b
+    assert sb_heal.status_code == 409, sb_heal.text
+    assert sb_heal.json()["detail"]["reason"] == "revision_not_activatable"
+    st_b_healed = env_b["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    safe_row_b_healed = next(r for r in st_b_healed["revisions"] if r["revision_id"] == safe_rev_b)
+    assert safe_row_b_healed["gateway_sync"]["verified"] is True
+    assert safe_row_b_healed["gateway_sync"]["pending_retry"] is False
+    gw_b_healed = env_b["gw"].lookup("persona-alpha")
+    assert gw_b_healed is not None
+    assert gw_b_healed["profile_revision"] == safe_rev_b
+    assert "pricing_run_analytics" not in gw_b_healed["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_b_healed["tools"]["allow"]
+    assert gw_b_healed.get("pantheon_tool_grants", {}) == {}
+
+    # Subcase 3C: valid surviving grant C is preserved when expired A forces safe revision rebuild.
+    dir_c = tmp_path / "subcase_3c"
+    dir_c.mkdir(parents=True, exist_ok=True)
+    env_c = _build_stack(dir_c, monkeypatch)
+    hdr_c = {"Authorization": f"Bearer {env_c['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    _req_a3, dec_a3, rev_a3 = _create_approve_apply(env_c, hdr_c, "pricing_run_analytics", "1.0.0", 1, env_c["base_rev"], "3c-a")
+    assert env_c["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_c,
+        json={"revision_id": rev_a3, "decision_id": dec_a3},
+    ).status_code == 200
+    _req_c3, dec_c3, rev_c3 = _create_approve_apply(env_c, hdr_c, "research_run_backtest", "1.0.0", 24, rev_a3, "3c-c")
+    assert env_c["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_c,
+        json={"revision_id": rev_c3, "decision_id": dec_c3},
+    ).status_code == 200
+    _req_b3, dec_b3, rev_b3 = _create_approve_apply(env_c, hdr_c, "market_data_get_snapshot", "1.0.9", 24, rev_c3, "3c-b")
+
+    orig_syncer_c = env_c["profile_owner"]._gateway_syncer
+    env_c["clock"]["now"] = env_c["t0"] + timedelta(seconds=3599)
+
+    def _expire_a_keep_c(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        receipt = orig_syncer_c(persona_dict, **kw)
+        if kw.get("expected_revision") == rev_b3:
+            env_c["clock"]["now"] = env_c["t0"] + timedelta(seconds=3601)
+        return receipt
+
+    env_c["profile_owner"]._gateway_syncer = _expire_a_keep_c
+    try:
+        sc_exp = env_c["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=hdr_c,
+            json={"revision_id": rev_b3, "decision_id": dec_b3},
+        )
+    finally:
+        env_c["profile_owner"]._gateway_syncer = orig_syncer_c
+
+    assert sc_exp.status_code == 409, sc_exp.text
+    assert sc_exp.json()["detail"]["reason"] == "inherited_grant_revoked_during_sync"
+    assert sc_exp.json()["detail"]["gateway_verified"] is True
+    st_c = env_c["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert set(st_c["active_grants"].keys()) == {"research_run_backtest"}
+    gw_c = env_c["gw"].lookup("persona-alpha")
+    assert gw_c is not None
+    assert gw_c["profile_revision"] == st_c["active_revision"]
+    assert "research_run_backtest" in gw_c["tools"]["allow"]
+    assert "pricing_run_analytics" not in gw_c["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_c["tools"]["allow"]
+    assert set(gw_c.get("pantheon_tool_grants", {}).keys()) == {"research_run_backtest"}
+    _sid_c, eff_c, granted_c, pins_c = _snapshot_tools(env_c)
+    assert "research_run_backtest" in eff_c
+    assert "pricing_run_analytics" not in eff_c
+    assert "market_data_get_snapshot" not in eff_c
+    assert set(granted_c) == {"research_run_backtest"}
+    assert "research_run_backtest" in pins_c
+    assert "pricing_run_analytics" not in pins_c
+    assert "market_data_get_snapshot" not in pins_c
+
