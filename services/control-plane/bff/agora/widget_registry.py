@@ -740,6 +740,23 @@ def build_release_manifest() -> dict:
     return {"releases": releases}
 
 
+def _plugin_release_drift(desc: dict) -> List[str]:
+    """Every listed version must agree with the pin selected at admission and runtime."""
+    problems = []
+    if desc.get("source_digest") and desc["source_digest"] == desc.get("artifact_digest"):
+        problems.append("source_digest cannot substitute for artifact_digest")
+    approved = desc.get("approved_versions")
+    if isinstance(approved, list):
+        for row in approved:
+            if not isinstance(row, dict):  # Shape errors belong to the release schema.
+                continue
+            version = row.get("plugin_version")
+            selected = approved_plugin_release(desc, version)
+            if selected and any(row.get(k) != selected.get(k) for k in ("artifact_digest", "host_api_version", "source_digest")):
+                problems.append(f"conflicting pins for plugin version {version}")
+    return problems
+
+
 def check_registry_drift() -> List[str]:
     """Return drift problems (empty when manifest, files and descriptors agree)."""
     problems: List[str] = []
@@ -771,6 +788,8 @@ def check_registry_drift() -> List[str]:
                 problems.append(f"{ver} {wt}: plugin descriptor required iff renderer == 'plugin'")
             if has_plugin and e["plugin"].get("accepts_chart_spec") is False and e.get("allowed_chart_kinds"):
                 problems.append(f"{ver} {wt}: allowed_chart_kinds must be empty for plugin without accepts_chart_spec")
+            if has_plugin:
+                problems.extend(f"{ver} {wt}: {problem}" for problem in _plugin_release_drift(e["plugin"]))
             if e.get("phase") not in _V1_PHASES:
                 problems.append(f"{ver} {wt}: phase '{e.get('phase')}' not in v1 enum")
         errs = _schema_errors(schema_key, raw)
