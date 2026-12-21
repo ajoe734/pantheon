@@ -1,10 +1,10 @@
 {
   "task_id": "PERSONA-TOOL-P01-RECEIPT-WIRING-20261221",
   "owner": "Codex",
-  "reviewer": "Claude",
+  "reviewer": "Antigravity",
   "problem_register_class": "RC2 / Same persona tool chain (R1) / P01",
-  "source_head_before_evidence": "43b79c7de2d4ae1c0968a89668375151ff41959d",
-  "base_dev_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
+  "source_head_before_evidence": "e2bec39fbca95253e83db875981fcfe646d9801a",
+  "base_dev_sha": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
   "scope": "Local deterministic verification of production daily and revision turn receipt delivery. No hosted deployment, trading action or change to broker authorization.",
   "delivery": {
     "source": "Only calls[].measurement from the daily broker record. Check owner tenant, persona, registered run and host run, original snapshot and profile binding, broker source, tool and outcome. A mismatched response ID never contributes measurements.",
@@ -15,6 +15,7 @@
     "readers": "The cycle packet retains per-turn tool_measurements_summary for diagnostics and measurement_delivery plus revision_measurement_delivery for transport counts. The Persona tool-measurements API serves canonical work, attempt and cost aggregates."
   },
   "local_evidence": {
+    "capability_request": "Reproduced the metadata equality failure from PR #9101 job 156441226860 at a5cd41807d. The pending proposal now checks all metadata except tool_usage_measurements for equality, along with the original tool profile ID, effective tools and snapshot metadata. Exactly three successful receipts match the recall, capability snapshot and proposal calls by tool call ID, tenant, persona, profile revision, run and source event.",
     "daily_broker": "Real adapter client registration and SQLite broker handling with a local Persona HTTP app and controlled memory responses. Five events retain the original capability revision despite snapshot widening. One refusal, one timeout, three successes. Memory retry shares the work with the timeout and keeps two unknown-cost attempts.",
     "native": "Six refused tool_call receipts produced six failed works and zero successful works. Authorization-only rows and legacy rows without measurements produced no attempts.",
     "research": "SQLite broker, local HTTP Research compute and real vectorbt, fixture Registry and Source readbacks, controlled diagnostic timeout and retry, local HTTP Persona readback and independent replay. The controller delivered all three before rejecting a missing proposal. HTTP redelivery added zero and replayed three. Two works, three attempts, two successes, one timeout, USD 0.02 metered, one sourced zero and one unknown cost. Producer reconciliation and the read-only probe passed locally.",
@@ -38,6 +39,15 @@
     "cleanup": "Existing append_ooda_packet retention and compact_ooda_packet_store on the hosted JSON store."
   },
   "validation": [
+    {
+      "command": "python -m pytest -q --tb=short -p no:cacheprovider services/persona/test_tool_capability_requests.py --disable-warnings",
+      "passed": 18,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0
+    },
     {
       "command": "python -m pytest -q --tb=short -p no:cacheprovider services/persona/test_tool_usage_measurements.py services/persona/test_persona_cycle_controller.py --disable-warnings",
       "passed": 172,
