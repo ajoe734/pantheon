@@ -311,6 +311,12 @@ def test_journey_verification_boundary_hosted_pending_and_failed(monkeypatch):
     assert "verification_boundary" not in failed
 
     # probe.main() attaches verification_boundary on the final hosted CLI report only.
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(probe, "datetime", Clock)
     for key, value in {
         "ACCEPTANCE_FE_URL": "https://fe.invalid",
         "ACCEPTANCE_BACKEND_SHA": SHA,

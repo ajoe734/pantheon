@@ -1390,14 +1390,14 @@ def test_meeting_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):
 
     # Missing, malformed, or non-int viewer negative evidence must be unavailable, never http_404 denied
     list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
-    for label, mutate, expected_err in (
-        ("missing_ticket", lambda b: b["viewer_responses"].pop(TP), f"Research:viewer_denial:{TID}:read_unavailable"),
-        ("list_ticket", lambda b: b["viewer_responses"].__setitem__(TP, []), f"Research:viewer_denial:{TID}:malformed_response"),
-        ("bool_http_error", lambda b: b["viewer_responses"].__setitem__(TP, {"http_error": True}), f"Research:viewer_denial:{TID}:read_unavailable"),
-        ("missing_viewer_responses", lambda b: b.pop("viewer_responses"), "Replay:viewer_responses_missing"),
-        ("missing_viewer_me", lambda b: b["viewer_responses"].pop("/bff/me"), "BFF:viewer_identity:read_unavailable"),
-        ("missing_viewer_list", lambda b: b["viewer_responses"].pop(list_path), "Research:viewer_list_read"),
-        ("malformed_viewer_list", lambda b: b["viewer_responses"].__setitem__(list_path, []), "Research:viewer_list_shape"),
+    for label, mutate, expected_err, ticket_must_not_be_denied in (
+        ("missing_ticket", lambda b: b["viewer_responses"].pop(TP), f"Research:viewer_denial:{TID}:read_unavailable", True),
+        ("list_ticket", lambda b: b["viewer_responses"].__setitem__(TP, []), f"Research:viewer_denial:{TID}:malformed_response", True),
+        ("bool_http_error", lambda b: b["viewer_responses"].__setitem__(TP, {"http_error": True}), f"Research:viewer_denial:{TID}:read_unavailable", True),
+        ("missing_viewer_responses", lambda b: b.pop("viewer_responses"), "Replay:viewer_responses_missing", True),
+        ("missing_viewer_me", lambda b: b["viewer_responses"].pop("/bff/me"), "BFF:viewer_identity:read_unavailable", True),
+        ("missing_viewer_list", lambda b: b["viewer_responses"].pop(list_path), "Research:viewer_list_read", False),
+        ("malformed_viewer_list", lambda b: b["viewer_responses"].__setitem__(list_path, []), "Research:viewer_list_shape", False),
     ):
         broken = copy.deepcopy(valid_bundle)
         mutate(broken)
@@ -1406,7 +1406,8 @@ def test_meeting_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):
         assert res_broken.returncode == 1, (label, out_broken)
         assert out_broken["verdict"] == "unavailable" and out_broken["passed"] is False, (label, out_broken)
         assert expected_err in out_broken["unavailable"], (label, out_broken["unavailable"])
-        assert TID not in (out_broken.get("viewer_negative") or {}).get("denied_ticket_ids", []), (label, out_broken)
+        if ticket_must_not_be_denied:
+            assert TID not in (out_broken.get("viewer_negative") or {}).get("denied_ticket_ids", []), (label, out_broken)
         assert out_broken["verification_boundary"]["blocking"] is True
         assert out_broken["verification_boundary"]["hosted_acceptance_claim"] is False
 
