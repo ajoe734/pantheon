@@ -17,10 +17,10 @@
   "git_identity": {
     "branch": "task/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
     "base_ref": "origin/dev",
-    "base_commit": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
+    "base_commit": "97142088f362675b5280e6fe1c5b88a98467c242",
     "initial_branch_base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
-    "merge_refresh_commit": "f4f499114709091fda706c785799bfc31ffc779e",
-    "previous_reopened_head": "ce876974f9e38ae0702794a5f64921c90328d4bd"
+    "merge_refresh_commit": "11d16180183d2de72a633859a4c52d89a17ddb80",
+    "previous_reopened_head": "de4c7274888f350a10edddbdfc5ff87bee75ff53"
   },
   "changes": {
     "services/control-plane/persona/main.py": [
@@ -39,7 +39,9 @@
       "Added _select_cycle_synthesis_tools() in build_cycle_tool_experience_writer to prioritize eligible new (tier 0) and pending retry (tier 1) tools over delivered replays (tier 2) and held history (tier 3), ordered by recency desc then tool_id asc and capped at MAX_CYCLE_SYNTHESIS_TOOLS=8.",
       "Added build_cycle_tool_experience_writer deriving cycle-stable hypothesis_class, applicable_data, and adverse-only market_regime_context (never keying source_event_id on volatile packet_id).",
       "Added durable bounded delivered-experience ledger (TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY='tool_experience_delivered', MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128) archiving compact canonical metadata (source_event_id, tenant/persona/tool/hypothesis scope, outcome, recommendation, confounders, promotion flag, confidence/cue/lesson/summary/tags/expires_at/harness_version, receipt, archived_seq) with monotonic queued_seq/archived_seq FIFO eviction immune to write_owner.py sort_keys=True JSON persistence whenever delivered outbox rows are evicted (never archiving pending rows), so post-eviction and post-restart replays perform 0 CAS writes, 0 sender calls, and return exact canonical outcomes under context drift; wired into synthesize_and_deliver (fast path + inside _reduce) and _select_cycle_synthesis_tools (tier 2).",
-      "Added _prune_tool_experience_events() enforcing MAX_TOOL_EXPERIENCE_EVENTS=40 on action=='tool_experience_queued' entries only during enqueue inside _reduce, preserving chronological order and 100% of all non-tool harness events (initialized, proposed, shadow_compared, observed, never_again)."
+      "Added _prune_tool_experience_events() enforcing MAX_TOOL_EXPERIENCE_EVENTS=40 on action=='tool_experience_queued' entries only during enqueue inside _reduce, preserving chronological order and 100% of all non-tool harness events (initialized, proposed, shadow_compared, observed, never_again).",
+      "Added MAX_TOOL_EXPERIENCE_BYTES=8192, _tool_experience_utf8_bytes(), and _validate_tool_experience_memory_contract() matching Memory's compact UTF-8 serialization contract (learn_feedback_writeback.py:818-825); enforced pre-enqueue in PersistentToolExperienceOwner.synthesize_and_deliver (0 CAS writes, 0 outbox entries, 0 queued events, 0 delivery attempts on oversized/invalid payloads; defense-in-depth inside _reduce), leaving existing retryable pending outbox rows intact; deprioritized rejected/error previews to tier 2 in _select_cycle_synthesis_tools (0=valid new, 1=pending retry, 2=oversized/invalid or preview error, 3=delivered replay, 4=held) so oversized poison pills never starve valid or pending tools; logged structured warnings and returned encoded_bytes/max_bytes on error entries.",
+      "Reconciled build_cycle_tool_experience_writer summaries against the final durable harness state (outbox + delivered ledger) after the per-tool loop so backlog items delivered by later iterations in the same cycle report exact final status, memory_ids, and delivery_error=None; added backlog_delivered_count and outbox_pending_count to writeback summary."
     ],
     "services/persona/test_tool_experience.py": [
       "Updated test_production_startup_injects_tool_experience_writer_and_preserves_http_reader_fallback to assert both writer and dedicated HTTP reader are wired and that tool_experience_reader=None still preserves CycleOwners' built-in HTTP fallback.",
@@ -49,7 +51,9 @@
       "Added test_cycle_writer_prioritizes_eligible_new_work_over_held_and_replayed_history_with_recall proving 8 alphabetically-earlier held tools and 8 delivered tools cannot starve eligible new tools (research.statsmodels.ols, z_new_tool) while keeping writes bounded at 8 and verifiable via next-cycle recall.",
       "Added test_replay_and_pending_retry_preserve_canonical_outcome_under_context_drift proving adverse_market->observe={} replays (0 CAS writes) and pending retries (offline & delivered) preserve canonical outcome 'confounded' matching Memory with 0 duplicate writes.",
       "Added test_delivered_eviction_and_restart_preserve_dedup_canonical_outcome_and_pending_retry reproducing Codex's 41-tool/82-work scenario (server_id per tool, max 8 tools/cycle, rounds 1-6 adverse_market=True, restart from JSON, rounds 7-9 observe={}), proving 41 total sender calls, 41 Memory entries, 0 CAS writes/0 sender calls on post-eviction/restart replays, canonical 'confounded' outcomes preserved (including direct replay of the evicted tool), outbox capped at 40, queued events capped at 40, and pending tool-41 retry preserved across eviction.",
-      "Added test_tool_experience_events_bounded_preserving_other_harness_history interleaving non-tool harness markers while queuing 45 tool experiences, asserting only newest 40 tool_experience_queued events are kept in order, 100% of other harness events remain unmodified in exact relative order, replays append 0 events, and _archive_delivered_tool_experience enforces FIFO eviction at max_entries."
+      "Added test_tool_experience_events_bounded_preserving_other_harness_history interleaving non-tool harness markers while queuing 45 tool experiences, asserting only newest 40 tool_experience_queued events are kept in order, 100% of other harness events remain unmodified in exact relative order, replays append 0 events, and _archive_delivered_tool_experience enforces FIFO eviction at max_entries.",
+      "Added test_oversized_tool_experience_rejected_before_enqueue_without_blocking_valid_or_pending reproducing Codex's 4 oversized (16 works, 80x '測試' work_ref, >8192 B nested) + valid tool-04 case, verifying 0-CAS pre-enqueue refusal with traceable tool_experience_payload_too_large/encoded_bytes/max_bytes, delivery & recall of valid tool-04, non-starvation of tool-09 behind 8 oversized tools, and preservation/recovery of retryable pending tool-10 across transient outage.",
+      "Added test_backlog_recovery_reconciles_cycle_summary_against_final_durable_state reproducing Codex's 8-tool offline (26 attempts, 8 pending) + recovery with 8 new tools (16 real writes, 0 pending), verifying status='delivered', reason=None, delivered_count=8, backlog_delivered_count=8, outbox_pending_count=0, exact memory_ids reconciliation, and 0-CAS/0-sender round-3 replay."
     ],
     "forbidden_files_untouched": [
       "services/persona/persona_cycle_controller.py",
@@ -89,22 +93,36 @@
         "tool_experience_queued_event_max_bytes": 366
       },
       "ooda_writeback_summary_bytes": {
-        "1_tool": 689,
-        "3_tools": 1591,
-        "8_tools_typical": 3846,
-        "8_tools_worst_case": 5794
+        "1_tool": 736,
+        "3_tools": 1572,
+        "8_tools_typical": 3883,
+        "8_tools_worst_case": 4970,
+        "8_tools_oversized_rejected": 2347
       },
       "readback_diagnostic_dict_bytes": "75-95 (in-memory/packet field only when unavailable)",
       "archive_expired_check": "archived_count=1, total_retained=1, active=0",
-      "cap_scope_note": "MAX_TOOL_EXPERIENCE_BYTES=8192 in learn_feedback_writeback.py:822 restricts only the nested tool_experience object, NOT the outer writeback payload, outbox row, or PersonaMemoryEntry row."
+      "cap_scope_note": "MAX_TOOL_EXPERIENCE_BYTES=8192 in learn_feedback_writeback.py:822 restricts only the nested tool_experience object, NOT the outer writeback payload, outbox row, or PersonaMemoryEntry row.",
+      "delivery_attempts_and_backlog_burst_bytes": {
+        "attempts_per_cycle_healthy_8_new": 8,
+        "attempts_per_cycle_outage_8_new_from_empty": 26,
+        "attempts_per_cycle_outage_8_new_with_ge4_backlog": 32,
+        "attempts_per_cycle_adversarial_flapping_cap": 64,
+        "writes_per_cycle_8_backlog_plus_8_new_recovery": 16,
+        "writes_per_cycle_full40_plus_8_healthy_recovery_1p": 36,
+        "writes_per_cycle_full40_plus_8_healthy_recovery_3p": 108,
+        "measured_full40_plus_8_result": "calls=36, writes=36, delivered_count=6, backlog_delivered_count=30, outbox_pending_count=12",
+        "burst_16w_1p_bytes": "50,192 typical / 187,696 heavy / 302,528 near-cap",
+        "burst_36w_1p_bytes": "112,932 typical / 422,316 heavy / 680,688 near-cap",
+        "burst_108w_3p_bytes": "338,796 typical / 1,266,948 heavy / 2,042,064 near-cap"
+      }
     },
     "writers": [
       {
         "target": "memory.persona_memory_entries (existing, persona_private, persona_only=true; 0 institutional writes)",
         "cadence": "Event-driven at end of Persona daily_cycle (<= MAX_CYCLE_SYNTHESIS_TOOLS=8 tools/cycle) when >= MIN_REAL_WORKS_FOR_EXPERIENCE=2 real works exist; 0 new schedulers.",
-        "hosted_scale_count_and_bytes": "3 enrolled dev personas x ~1-3 synthesized experiences/persona/day (hard cap <= 8/cycle). Measured compact UTF-8 row size (PersonaMemoryEntry.to_dict()): 3,137 B typical (2 works), 11,731 B heavy realistic (16 works, 165-char work_refs), 18,908 B near-cap accepted (nested tool_experience=7,893 B under 8,192 B cap; ~19.2 KB theoretical if nested hits 8,192 B). Daily volume: ~9.4-28.2 KB/day typical (up to ~75 KB/day at 8 tools x 3.1 KB); ~35-106 KB/day heavy (up to ~282 KB/day at 8 tools/cycle); up to ~454-461 KB/day theoretical max (3 personas x 8 tools x ~18.9-19.2 KB). Active working set over 90-day TTL: ~0.85-2.5 MB typical, ~3.2-9.5 MB heavy, <= ~40.8 MB theoretical max.",
-        "growth_per_day": "Active working set stabilizes after 90-day TTL via soft-archiving/supersession. Physical table growth does NOT reach 0 B/day because PersonaMemoryStore.archive_expired() and supersede() retain rows physically (empirically archived_count=1, total_retained=1, active=0); gross physical growth continues at ~9.4-28.2 KB/day typical (~35-106 KB/day heavy, <= ~454-461 KB/day theoretical near-cap max) until physical compaction/purge is added under RC3 WP3.1.",
-        "caps": "MAX_TOOL_EXPERIENCE_BYTES=8192/entry (nested tool_experience object only; learn_feedback_writeback.py:822), MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_EXPERIENCE_SOURCE_REFS=16, MAX_CYCLE_SYNTHESIS_TOOLS=8, idempotent deterministic source_event_id.",
+        "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= MAX_CYCLE_SYNTHESIS_TOOLS=8 newly synthesized tools/persona/cycle (sustained average <= 24 rows/day across 3 personas; typical ~1-3/persona/day). With backlog recovery, a single cycle can deliver more than 8 rows: empirically 8 pending + 8 new delivers 16 writes/persona (50.2 KB typical / 187.7 KB heavy / 302.5 KB near-cap); full 40-pending + 8-new healthy recovery delivers 36 writes/persona (6 new + 30 backlog, 12 remaining pending; 112.9 KB typical / 422.3 KB heavy / 680.7 KB near-cap) or up to 108 writes across 3 personas (338.8 KB typical / 1.27 MB heavy / 2.04 MB near-cap). Single-cycle delivery attempts: 8 healthy, 26 outage from empty, 32 outage with >=4 backlog, <= 64 adversarial flapping cap (8 x (4 drain + 4 deliver)). Measured compact UTF-8 row size (PersonaMemoryEntry.to_dict()): 3,137 B typical (2 works), 11,731 B heavy (16 works, 165-char refs), 18,908 B near-cap accepted (nested=7,893 B under 8,192 B cap). Sustained daily volume: ~9.4-28.2 KB/day typical (up to ~75.3 KB/day at 8/persona/day), ~35-106 KB/day heavy (up to ~281.5 KB/day), <= ~454-461 KB/day theoretical sustained near-cap; active 90-day TTL working set ~0.85-2.5 MB typical, ~3.2-9.5 MB heavy, <= ~40.8 MB theoretical max.",
+        "growth_per_day": "Active working set stabilizes after 90-day TTL via soft-archiving/supersession. Sustained multi-day physical growth is bounded by the synthesis rate (<= 24 new rows/day across 3 personas; backlog recovery shifts deferred outage days forward without exceeding 1 row per synthesized source_event_id). Physical table growth does NOT reach 0 B/day because archive_expired() and supersede() retain rows physically (archived_count=1, total_retained=1, active=0); gross physical growth continues at ~9.4-28.2 KB/day typical (~35-106 KB/day heavy, <= ~454-461 KB/day sustained near-cap) until physical compaction/purge under RC3 WP3.1.",
+        "caps": "MAX_TOOL_EXPERIENCE_BYTES=8192/entry enforced pre-enqueue in tool_experience.py and on write in learn_feedback_writeback.py:822 (nested tool_experience object only; oversized poison pills rejected with 0 CAS writes), MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_EXPERIENCE_SOURCE_REFS=16, MAX_CYCLE_SYNTHESIS_TOOLS=8 new tools/cycle, max_intents=4 per deliver(), idempotent deterministic source_event_id.",
         "cleanup": "90-day TTL (DEFAULT_EXPERIENCE_TTL_DAYS=90) soft-archived by PersonaMemoryStore.archive_expired() plus same-persona supersession; physical row purge/compaction is outside P02 and tracked under RC3 WP3.1."
       },
       {
@@ -134,8 +152,8 @@
       {
         "target": "ooda_packets.jsonl incremental fields (existing cycle.tool_experience_writeback, observe_bundle.tool_experience_readback)",
         "cadence": "At most 1 entry per daily cycle run per enrolled persona (3 runs/day at hosted dev scale).",
-        "hosted_scale_count_and_bytes": "Measured compact UTF-8 writeback summary: 689 B (1 tool), 1,591 B (3 tools), 3,846 B (8 typical tools), 5,794 B (8 worst-case tools with 120-char tool_id and 120-char delivery_error); plus 0-95 B unavailable readback diagnostic. Across 3 runs/day: ~2.1-4.8 KB/day typical (1-3 tools), ~11.5 KB/day (8 typical tools), <= ~17.7 KB/day worst-case.",
-        "growth_per_day": "~2.1-4.8 KB/day typical (1-3 tools), ~11.5 KB/day at 8 typical tools, <= ~17.7 KB/day worst-case incremental inside existing OODA packet journal.",
+        "hosted_scale_count_and_bytes": "Measured compact UTF-8 writeback summary (incl. backlog_delivered_count & outbox_pending_count): 736 B (1 tool), 1,572 B (3 tools), 3,883 B (8 typical tools), 4,970 B (8 worst-case pending tools with 120-char tool_id and 120-char delivery_error), 2,347 B (8 oversized rejected tools); plus 0-95 B unavailable readback diagnostic. Across 3 runs/day: ~2.2-4.7 KB/day typical (1-3 tools), ~11.6 KB/day (8 typical tools), <= ~15.2 KB/day worst-case.",
+        "growth_per_day": "~2.2-4.7 KB/day typical (1-3 tools), ~11.6 KB/day at 8 typical tools, <= ~15.2 KB/day worst-case incremental inside existing OODA packet journal.",
         "caps": "MAX_CYCLE_SYNTHESIS_TOOLS=8 per writeback summary; bounded machine-code reason <= 120 chars; no tokens/headers/raw bodies.",
         "cleanup": "Existing OODA packet store 30-day / 1000-record write-time retention."
       },
@@ -159,27 +177,22 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "13 passed in 43.74s"
+        "result": "15 passed in 34.83s (incl. oversized pre-enqueue rejection & backlog recovery reconciliation regressions)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_cycle.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_cycle.py",
         "exit_code": 0,
-        "result": "80 passed, 9 warnings in 66.29s (re-run after monotonic queued_seq/archived_seq FIFO fix)"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_owner_port_health.py services/persona/test_case_file_outcomes.py services/persona/test_persona_demand_discovery.py services/persona/test_tool_lifecycle_governance.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_shadow_eval.py services/persona/test_harness_cycle.py",
-        "exit_code": 0,
-        "result": "177 passed, 23 warnings in 102.56s"
+        "result": "246 passed, 13 warnings in 265.35s (0:04:25)"
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m py_compile services/control-plane/persona/main.py services/persona/tool_experience.py services/persona/test_tool_experience.py && .venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221/evidence.json >/dev/null && git diff --check origin/dev",
         "exit_code": 0,
-        "result": "ALL GUARDS PASSED (storage manifest entries=397, bounded=50, failures=[]; test inventory ok; wall-clock ok; ci_stage0 valid target_count=22; py_compile ok; evidence.json valid; diff --check clean after trimming trailing EOF blank line in test_tool_experience.py)"
+        "result": "ALL GUARDS PASSED (storage manifest entries=397, bounded=50, failures=[]; test inventory ok; wall-clock ok; ci_stage0 valid target_count=22; py_compile ok; evidence.json valid; diff --check clean)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -c '<compact UTF-8 serialized size measurement probe across typical 2-work, heavy 16-work/165-char refs, near-8192-nested-cap, ledger, queued events, and 1/3/8-tool writeback summaries>'",
+        "command": ".venv-pantheon/bin/python3 -c '<compact UTF-8 OODA summary & full-40+8 backlog recovery burst probe>'",
         "exit_code": 0,
-        "result": "TYPICAL_2W: te=1447 payload=2674 outbox=3131 mem=3137 receipt=371 ledger=1539 event=226; HEAVY_16W_165CHAR: te=4195 payload=8166 outbox=8623 mem=11731 ledger=1547; NEAR_CAP_ACCEPTED: te=7893 payload=15149 outbox=15606 mem=18908 ledger=2727 event=366; WB_SUMMARY: 1_tool=689 3_tool=1591 8_tool_norm=3846 8_tool_worst=5794"
+        "result": "WB_SUMMARY: 1_tool=736 3_tools=1572 8_tools_typical=3883 8_tools_worst_case=4970 8_tools_oversized_rejected=2347; FULL40_PLUS_8_HEALTHY_RECOVERY: calls=36, writes=36, mem_total=36, status=partial, delivered_count=6, backlog_delivered_count=30, outbox_pending_count=12; BURST_36w_1p=112932/422316/680688B; BURST_108w_3p=338796/1266948/2042064B"
       }
     ]
   },
@@ -202,7 +215,9 @@
     "Memory outage with 40 pending tool-experience outbox rows -> deliver_now=False raises ToolExperienceError('tool_experience_outbox_full', 503) with 0 committed compare_and_set writes; deliver_now=True attempts <=4 drains and keeps count=40 (0 pending rows dropped); cycle writer returns status:'degraded', reason:'tool_experience_outbox_full'; recovers cleanly when Memory returns.",
     "Idempotent replay with different packet_id -> replayed_count:2, identical source_event_ids/memory_ids, 0 try_metadata_cas writes, 0 extra Memory entries.",
     "Cross-persona p-beta recall of p-alpha -> HTTP 403; observe_tool_experiences returns []; write_tool_experiences returns status:'no_receipts'.",
-    "Cross-tenant p-gamma (tenant-b) -> observe_tool_experiences returns []; mismatched write returns status:'degraded', reason:'persona_not_found'; HTTP retrieve returns 403 or 0 hits; project_relevant_tool_experiences returns []."
+    "Cross-tenant p-gamma (tenant-b) -> observe_tool_experiences returns []; mismatched write returns status:'degraded', reason:'persona_not_found'; HTTP retrieve returns 403 or 0 hits; project_relevant_tool_experiences returns [].",
+    "Oversized tool_experience (16 works with 80x '測試' work_ref, >8192 UTF-8 B nested) -> rejected pre-enqueue with ToolExperienceError('tool_experience_payload_too_large', 422), 0 CAS writes, 0 outbox entries, 0 delivery attempts; deprioritized behind valid new/pending tools so valid tool-04/tool-09 deliver and recall normally even behind 8 oversized tools, while transient outage preserves retryable pending tool-10.",
+    "Backlog recovery (8 tools offline -> 26 attempts, 8 pending; sender recovers + 8 new tools -> 16 real Memory writes, 0 pending) -> summary reconciled against final durable harness state as status:'delivered', reason:None, delivered_count:8, backlog_delivered_count:8, outbox_pending_count:0 with exact memory_ids; round-3 replay does 0 sender calls and 0 CAS writes."
   ],
   "residual_findings": [
     {

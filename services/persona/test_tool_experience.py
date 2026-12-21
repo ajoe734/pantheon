@@ -3282,3 +3282,388 @@ def test_tool_experience_events_bounded_preserving_other_harness_history(tmp_pat
     assert "eid-2" not in fifo_ledger
     assert set(fifo_ledger.keys()) == {"eid-3", "eid-4", "eid-0000-newest"}
 
+
+def test_oversized_tool_experience_rejected_before_enqueue_without_blocking_valid_or_pending(
+    tmp_path, monkeypatch
+):
+    from services.persona.tool_experience import (
+        MAX_TOOL_EXPERIENCE_BYTES,
+        PersistentToolExperienceOwner,
+        ToolExperienceError,
+        _tool_experience_outbox_keys,
+        _tool_experience_utf8_bytes,
+        build_cycle_tool_experience_writer,
+        consolidate_tool_measurements_for_experience,
+        project_relevant_tool_experiences,
+    )
+
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "p_oversized.json")
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    meas_owner = PersistentToolMeasurementOwner(persona_owner)
+    exp_owner = PersistentToolExperienceOwner(persona_owner, harness_owner, meas_owner)
+    cycle_writer = build_cycle_tool_experience_writer(exp_owner)
+
+    pm_store = PersonaMemoryStore(tmp_path / "oversized_pm.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "oversized_im.json")
+    sender_calls = 0
+    fail_sender = False
+
+    def _sender(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal sender_calls
+        assert kind == "memory"
+        sender_calls += 1
+        if fail_sender:
+            raise ConnectionError("memory_unavailable")
+        return write_learn_feedback(
+            payload,
+            persona_store=pm_store,
+            institutional_store=im_store,
+        )
+
+    harness_owner.adoption.sender = _sender
+
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-alpha",
+            name="Alpha",
+            mandate="TW equity quantitative research",
+            tenant_id="tenant-a",
+            strategy_family="momentum_stat_test",
+            metadata={"profile_revision": "rev-1", "market": "TW"},
+        )
+    )
+    raw = persona_owner._records.get("p-alpha")
+    assert persona_owner._records.compare_and_set("p-alpha", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness_owner.initialize("p-alpha", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+    p_dict = persona_owner.get("p-alpha").model_dump(mode="json")
+
+    def _make_oversized_receipts(tool_idx: int) -> list[dict[str, Any]]:
+        tool_name = f"tool-{tool_idx:02d}"
+        return [
+            _make_receipt(
+                source_event_id=f"ov-{tool_idx:02d}-{j:02d}",
+                attempt_id=f"ova-{tool_idx:02d}-{j:02d}",
+                work_ref=f"work-{tool_idx}-{j}-" + ("測試" * 80),
+                persona_id="p-alpha",
+                tool=tool_name,
+                server_id=f"srv-{tool_name}",
+                outcome_category="success",
+            )
+            for j in range(16)
+        ]
+
+    def _make_valid_receipts(tool_idx: int) -> list[dict[str, Any]]:
+        tool_name = f"tool-{tool_idx:02d}"
+        return [
+            _make_receipt(
+                source_event_id=f"ok-{tool_idx:02d}-{j:02d}",
+                attempt_id=f"oka-{tool_idx:02d}-{j:02d}",
+                work_ref=f"ok-work-{tool_idx}-{j}",
+                persona_id="p-alpha",
+                tool=tool_name,
+                server_id=f"srv-{tool_name}",
+                outcome_category="success",
+            )
+            for j in range(2)
+        ]
+
+    initial_receipts: list[dict[str, Any]] = []
+    for i in range(4):
+        initial_receipts.extend(_make_oversized_receipts(i))
+    initial_receipts.extend(_make_valid_receipts(4))
+    for start in range(0, len(initial_receipts), 50):
+        meas_owner.record_receipts(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            actor_id="openclaw-tool-broker",
+            receipts=initial_receipts[start : start + 50],
+        )
+
+    # Confirm the nested serialized payload genuinely exceeds Memory's 8192 UTF-8 byte cap.
+    meas_now = meas_owner.get_measurements(persona_id="p-alpha", tenant_id="tenant-a")
+    ov_preview = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool="tool-00",
+        receipts=meas_now["receipts"],
+        applicable_data={"market": "TW"},
+    )
+    ok_preview = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool="tool-04",
+        receipts=meas_now["receipts"],
+        applicable_data={"market": "TW"},
+    )
+    assert _tool_experience_utf8_bytes(ov_preview["tool_experience"]) > MAX_TOOL_EXPERIENCE_BYTES
+    assert _tool_experience_utf8_bytes(ok_preview["tool_experience"]) < MAX_TOOL_EXPERIENCE_BYTES
+
+    # Direct enqueue must refuse before any CAS write or outbox entry.
+    cas_calls = 0
+    orig_cas = persona_owner.try_metadata_cas
+
+    def _spy_cas(*args, **kwargs):
+        nonlocal cas_calls
+        cas_calls += 1
+        return orig_cas(*args, **kwargs)
+
+    monkeypatch.setattr(persona_owner, "try_metadata_cas", _spy_cas)
+    with pytest.raises(ToolExperienceError) as exc_info:
+        exp_owner.synthesize_and_deliver(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool="tool-00",
+            actor_id="persona-daily-cycle",
+            applicable_data={"market": "TW"},
+            deliver_now=True,
+        )
+    assert exc_info.value.reason == "tool_experience_payload_too_large"
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.extra["encoded_bytes"] > MAX_TOOL_EXPERIENCE_BYTES
+    assert exc_info.value.extra["max_bytes"] == MAX_TOOL_EXPERIENCE_BYTES
+    assert cas_calls == 0
+    assert sender_calls == 0
+    assert _tool_experience_outbox_keys(harness_owner.read("p-alpha").get("outbox") or {}) == []
+    monkeypatch.setattr(persona_owner, "try_metadata_cas", orig_cas)
+
+    # Cycle writer delivers valid tool-04 and refuses oversized tool-00..03 without enqueueing.
+    wb1 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-ov-1"})
+    assert wb1["status"] == "partial"
+    assert wb1["reason"] == "tool_experience_payload_too_large"
+    assert wb1["delivered_count"] == 1
+    assert wb1["error_count"] == 4
+    assert wb1["pending_count"] == 0
+    assert wb1["outbox_pending_count"] == 0
+    assert sender_calls == 1
+    assert len(wb1["memory_ids"]) == 1
+    by_tool_1 = {item["tool_id"]: item for item in wb1["tools"]}
+    for i in range(4):
+        row = by_tool_1[f"tool-{i:02d}"]
+        assert row["status"] == "error"
+        assert row["reason"] == "tool_experience_payload_too_large"
+        assert row["encoded_bytes"] > MAX_TOOL_EXPERIENCE_BYTES
+        assert row["max_bytes"] == MAX_TOOL_EXPERIENCE_BYTES
+    assert by_tool_1["tool-04"]["status"] == "delivered"
+    assert by_tool_1["tool-04"]["outcome"] == "helped"
+
+    state_1 = harness_owner.read("p-alpha")
+    assert len(_tool_experience_outbox_keys(state_1["outbox"])) == 1
+    mem_entries_1 = pm_store.list(active_only=False)
+    assert len(mem_entries_1) == 1
+    recalled_1 = project_relevant_tool_experiences(
+        [e.to_dict() for e in mem_entries_1],
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        work_hypothesis_classes=["momentum_stat_test"],
+    )
+    assert [e["tool_id"] for e in recalled_1] == ["tool-04"]
+    assert recalled_1[0]["outcome"] == "helped"
+
+    # 8 oversized tools total must not starve valid tool-09 when cap_tools == 8.
+    more_receipts: list[dict[str, Any]] = []
+    for i in range(5, 9):
+        more_receipts.extend(_make_oversized_receipts(i))
+    more_receipts.extend(_make_valid_receipts(9))
+    for start in range(0, len(more_receipts), 50):
+        meas_owner.record_receipts(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            actor_id="openclaw-tool-broker",
+            receipts=more_receipts[start : start + 50],
+        )
+    wb2 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-ov-2"})
+    assert wb2["delivered_count"] == 1
+    assert wb2["error_count"] == 7
+    assert wb2["pending_count"] == 0
+    assert wb2["outbox_pending_count"] == 0
+    assert sender_calls == 2
+    by_tool_2 = {item["tool_id"]: item for item in wb2["tools"]}
+    assert by_tool_2["tool-09"]["status"] == "delivered"
+    assert by_tool_2["tool-09"]["outcome"] == "helped"
+    mem_entries_2 = pm_store.list(active_only=False)
+    assert len(mem_entries_2) == 2
+    recalled_2 = project_relevant_tool_experiences(
+        [e.to_dict() for e in mem_entries_2],
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        work_hypothesis_classes=["momentum_stat_test"],
+    )
+    assert {e["tool_id"] for e in recalled_2} == {"tool-04", "tool-09"}
+
+    # Transient sender outage must still preserve retryable pending valid tool-10 and recover.
+    fail_sender = True
+    meas_owner.record_receipts(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        actor_id="openclaw-tool-broker",
+        receipts=_make_valid_receipts(10),
+    )
+    wb3 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-ov-3"})
+    by_tool_3 = {item["tool_id"]: item for item in wb3["tools"]}
+    assert by_tool_3["tool-10"]["status"] == "pending"
+    assert wb3["pending_count"] == 1
+    assert wb3["outbox_pending_count"] == 1
+    assert len(pm_store.list(active_only=False)) == 2
+
+    fail_sender = False
+    wb4 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-ov-4"})
+    by_tool_4 = {item["tool_id"]: item for item in wb4["tools"]}
+    assert by_tool_4["tool-10"]["status"] == "delivered"
+    assert wb4["pending_count"] == 0
+    assert wb4["outbox_pending_count"] == 0
+    mem_entries_4 = pm_store.list(active_only=False)
+    assert len(mem_entries_4) == 3
+    recalled_4 = project_relevant_tool_experiences(
+        [e.to_dict() for e in mem_entries_4],
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        work_hypothesis_classes=["momentum_stat_test"],
+    )
+    assert {e["tool_id"] for e in recalled_4} == {"tool-04", "tool-09", "tool-10"}
+
+
+def test_backlog_recovery_reconciles_cycle_summary_against_final_durable_state(
+    tmp_path, monkeypatch
+):
+    from services.persona.tool_experience import (
+        PersistentToolExperienceOwner,
+        _tool_experience_outbox_keys,
+        build_cycle_tool_experience_writer,
+    )
+
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "p_recov.json")
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    meas_owner = PersistentToolMeasurementOwner(persona_owner)
+    exp_owner = PersistentToolExperienceOwner(persona_owner, harness_owner, meas_owner)
+    cycle_writer = build_cycle_tool_experience_writer(exp_owner)
+
+    pm_store = PersonaMemoryStore(tmp_path / "recov_pm.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "recov_im.json")
+    sender_calls = 0
+    fail_sender = True
+
+    def _sender(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal sender_calls
+        assert kind == "memory"
+        sender_calls += 1
+        if fail_sender:
+            raise ConnectionError("memory_unavailable")
+        return write_learn_feedback(
+            payload,
+            persona_store=pm_store,
+            institutional_store=im_store,
+        )
+
+    harness_owner.adoption.sender = _sender
+
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-recov",
+            name="Recovery",
+            mandate="TW equity quantitative research",
+            tenant_id="tenant-a",
+            strategy_family="momentum_stat_test",
+            metadata={"profile_revision": "rev-1", "market": "TW"},
+        )
+    )
+    raw = persona_owner._records.get("p-recov")
+    assert persona_owner._records.compare_and_set("p-recov", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness_owner.initialize("p-recov", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+    p_dict = persona_owner.get("p-recov").model_dump(mode="json")
+
+    def _tool_receipts(start_idx: int, end_idx: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for i in range(start_idx, end_idx):
+            tool_name = f"tool-{i:02d}"
+            for j in range(2):
+                out.append(
+                    _make_receipt(
+                        source_event_id=f"rec-{i:02d}-{j}",
+                        attempt_id=f"reca-{i:02d}-{j}",
+                        work_ref=f"recw-{i:02d}-{j}",
+                        persona_id="p-recov",
+                        tool=tool_name,
+                        server_id=f"srv-{tool_name}",
+                        outcome_category="success",
+                    )
+                )
+        return out
+
+    # Round 1: sender offline, 8 tools each with 2 success works -> 26 attempts, 8 pending.
+    meas_owner.record_receipts(
+        persona_id="p-recov",
+        tenant_id="tenant-a",
+        actor_id="openclaw-tool-broker",
+        receipts=_tool_receipts(0, 8),
+    )
+    wb1 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-recov-1"})
+    assert sender_calls == 26
+    assert len(pm_store.list(active_only=False)) == 0
+    assert wb1["status"] == "pending"
+    assert wb1["delivered_count"] == 0
+    assert wb1["pending_count"] == 8
+    assert wb1["backlog_delivered_count"] == 0
+    assert wb1["outbox_pending_count"] == 8
+    assert wb1["memory_ids"] == []
+    outbox_1 = harness_owner.read("p-recov")["outbox"]
+    assert sum(1 for k in _tool_experience_outbox_keys(outbox_1) if outbox_1[k]["status"] != "delivered") == 8
+
+    # Round 2: sender recovers + 8 new tools -> all 16 written in one cycle, 0 pending,
+    # summary reconciled strictly against final durable state (including all 8 selected memory_ids).
+    fail_sender = False
+    calls_before_wb2 = sender_calls
+    meas_owner.record_receipts(
+        persona_id="p-recov",
+        tenant_id="tenant-a",
+        actor_id="openclaw-tool-broker",
+        receipts=_tool_receipts(8, 16),
+    )
+    wb2 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-recov-2"})
+    assert sender_calls - calls_before_wb2 == 16
+    mem_by_eid = {e.source_event_id: e.to_dict() for e in pm_store.list(active_only=False)}
+    assert len(mem_by_eid) == 16
+    outbox_2 = harness_owner.read("p-recov")["outbox"]
+    assert sum(1 for k in _tool_experience_outbox_keys(outbox_2) if outbox_2[k]["status"] != "delivered") == 0
+
+    assert wb2["status"] == "delivered"
+    assert wb2["reason"] is None
+    assert wb2["synthesized_count"] == 8
+    assert wb2["delivered_count"] == 8
+    assert wb2["pending_count"] == 0
+    assert wb2["error_count"] == 0
+    assert wb2["backlog_delivered_count"] == 8
+    assert wb2["outbox_pending_count"] == 0
+    assert len(wb2["memory_ids"]) == 8
+    assert len(wb2["tools"]) == 8
+    for item in wb2["tools"]:
+        assert item["tool_id"] in {f"tool-{i:02d}" for i in range(8, 16)}
+        assert item["status"] == "delivered"
+        assert item["delivery_error"] is None
+        expected_mid = mem_by_eid[item["source_event_id"]]["memory_id"]
+        assert item["memory_ids"] == [expected_mid]
+        assert expected_mid in wb2["memory_ids"]
+
+    # Round 3 replay: 0 sender calls, 0 CAS writes, status remains delivered with 0 pending.
+    calls_before_wb3 = sender_calls
+    cas_calls = 0
+    orig_cas = persona_owner.try_metadata_cas
+
+    def _spy_cas(*args, **kwargs):
+        nonlocal cas_calls
+        cas_calls += 1
+        return orig_cas(*args, **kwargs)
+
+    monkeypatch.setattr(persona_owner, "try_metadata_cas", _spy_cas)
+    wb3 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-recov-3"})
+    assert sender_calls == calls_before_wb3
+    assert cas_calls == 0
+    assert wb3["status"] == "delivered"
+    assert wb3["outbox_pending_count"] == 0
+    assert wb3["backlog_delivered_count"] == 0
