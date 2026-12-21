@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import http.client
 import json
 import logging
 import math
@@ -873,6 +874,48 @@ def _prune_tool_experience_outbox(
     return outbox
 
 
+def _canonical_result_from_stored_outbox_row(
+    consolidated: Mapping[str, Any],
+    row: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Overlay canonical stored outbox payload/outcome so replays and pending retries never drift."""
+    out = copy.deepcopy(dict(consolidated))
+    stored_payload = row.get("payload")
+    if not isinstance(stored_payload, Mapping):
+        return out
+    payload_copy = copy.deepcopy(dict(stored_payload))
+    out["writeback_payload"] = payload_copy
+    if payload_copy.get("source_event_id"):
+        out["source_event_id"] = payload_copy["source_event_id"]
+    if payload_copy.get("sponsor_persona_id"):
+        out["persona_id"] = payload_copy["sponsor_persona_id"]
+    if payload_copy.get("tenant_id"):
+        out["tenant_id"] = payload_copy["tenant_id"]
+    if "outcome" in payload_copy:
+        out["outcome"] = payload_copy["outcome"]
+    stored_te = payload_copy.get("tool_experience")
+    if isinstance(stored_te, Mapping):
+        out["tool_experience"] = copy.deepcopy(dict(stored_te))
+        if "outcome" in stored_te:
+            out["outcome"] = stored_te["outcome"]
+        if "recommendation" in stored_te:
+            out["recommendation"] = stored_te["recommendation"]
+        if "confounders" in stored_te:
+            out["confounders"] = copy.deepcopy(stored_te["confounders"])
+        if "eligible_for_preference_promotion" in stored_te:
+            out["eligible_for_preference_promotion"] = stored_te["eligible_for_preference_promotion"]
+        if stored_te.get("hypothesis_class"):
+            out["hypothesis_class"] = stored_te["hypothesis_class"]
+        if stored_te.get("tool_id"):
+            out["tool_id"] = stored_te["tool_id"]
+        if "work_count" in stored_te:
+            out["real_work_count"] = stored_te["work_count"]
+        sample_suff = stored_te.get("sample_sufficiency")
+        if isinstance(sample_suff, Mapping) and "simulated_receipts_excluded" in sample_suff:
+            out["simulated_receipt_count"] = sample_suff["simulated_receipts_excluded"]
+    return out
+
+
 class PersistentToolExperienceOwner:
     """Persona-owner façade composing P3-A measurements + Harness outbox + Memory writeback."""
 
@@ -961,16 +1004,18 @@ class PersistentToolExperienceOwner:
 
         existing_outbox = harness_state.get("outbox") if isinstance(harness_state, Mapping) else None
         existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) else None
+        canonical_row: Mapping[str, Any] | None = None
         if isinstance(existing_row, Mapping):
             if existing_row.get("status") == "delivered":
                 return {
-                    **consolidated,
+                    **_canonical_result_from_stored_outbox_row(consolidated, existing_row),
                     "queued": True,
                     "already_present": True,
                     "delivery_status": "delivered",
                     "delivery_error": None,
                     "memory_receipt": copy.deepcopy(existing_row.get("receipt")),
                 }
+            canonical_row = existing_row
             queue_res: dict[str, Any] = {"queued": True, "already_present": True}
         else:
             def _reduce(p: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1006,7 +1051,7 @@ class PersistentToolExperienceOwner:
                         outcome=consolidated["outcome"],
                     )
                     return state, {"queued": True, "already_present": False}
-                return state, {"queued": True, "already_present": True}
+                return state, {"queued": True, "already_present": True, "stored_row": copy.deepcopy(existing)}
 
             try:
                 queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
@@ -1034,18 +1079,36 @@ class PersistentToolExperienceOwner:
                             "pending_count": retry_exc.pending_count,
                         },
                     ) from None
-        delivery_status = "pending"
-        memory_receipt = None
-        delivery_error = None
+            if queue_res.get("already_present") and isinstance(queue_res.get("stored_row"), Mapping):
+                canonical_row = queue_res["stored_row"]
+                if canonical_row.get("status") == "delivered":
+                    return {
+                        **_canonical_result_from_stored_outbox_row(consolidated, canonical_row),
+                        "queued": True,
+                        "already_present": True,
+                        "delivery_status": "delivered",
+                        "delivery_error": None,
+                        "memory_receipt": copy.deepcopy(canonical_row.get("receipt")),
+                    }
+        delivery_status = str(canonical_row.get("status") or "pending") if canonical_row is not None else "pending"
+        memory_receipt = copy.deepcopy(canonical_row.get("receipt")) if canonical_row is not None else None
+        delivery_error = canonical_row.get("error") if canonical_row is not None else None
         if deliver_now:
             outbox_after = self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
-            row = outbox_after.get(eid) or {}
+            row = outbox_after.get(eid) or (canonical_row if canonical_row is not None else {})
+            if isinstance(row, Mapping) and row:
+                canonical_row = row
             delivery_status = str(row.get("status") or "pending")
-            memory_receipt = row.get("receipt")
+            memory_receipt = copy.deepcopy(row.get("receipt"))
             delivery_error = row.get("error")
 
+        result_base = (
+            _canonical_result_from_stored_outbox_row(consolidated, canonical_row)
+            if canonical_row is not None
+            else consolidated
+        )
         return {
-            **consolidated,
+            **result_base,
             "queued": bool(queue_res.get("queued")),
             "already_present": bool(queue_res.get("already_present")),
             "delivery_status": delivery_status,
@@ -1094,6 +1157,20 @@ class PersistentToolExperienceOwner:
 # ---------------------------------------------------------------------------
 # Day N+1 independent Memory readback, snapshot drift detection & disposition
 # ---------------------------------------------------------------------------
+
+def _validate_memory_api_url(url: str) -> str | None:
+    """Return bounded error code when a Memory API base URL is malformed, else None."""
+    if not url or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        return "memory_api_url_invalid"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return "memory_api_url_invalid"
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return "memory_api_url_invalid"
+    return None
+
 
 def _select_http_reader_roles(auth_token: str, actor_roles: Sequence[str] | None) -> tuple[str, ...]:
     """Select explicit or JWT-compatible reader role(s); never selects consultation_session."""
@@ -1148,6 +1225,21 @@ def read_canonical_tool_experiences_http(
             tenant_id,
         )
         return []
+    url_err = _validate_memory_api_url(base)
+    if url_err:
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=url_err,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            url_err,
+        )
+        raise ValueError(url_err)
     resolved_roles = _select_http_reader_roles(token, actor_roles)
     params: list[tuple[str, str]] = [
         ("scope", "persona"),
@@ -1169,8 +1261,24 @@ def read_canonical_tool_experiences_http(
         "Authorization": f"Bearer {token}",
         "X-Tenant-Id": tenant_id,
     }
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    resp_status = 200
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+    except (ValueError, http.client.HTTPException) as exc:
+        reason = f"memory_request_invalid:{type(exc).__name__}"
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=reason,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            reason,
+        )
+        raise
+    resp_status: int | None = None
     try:
         with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
             resp_status = int(getattr(resp, "status", 200) or 200)
@@ -1207,6 +1315,22 @@ def read_canonical_tool_experiences_http(
             tenant_id,
         )
         raise
+    except http.client.HTTPException as exc:
+        reason = f"memory_http_protocol_error:{type(exc).__name__}"
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=reason,
+            http_status=resp_status,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            reason,
+        )
+        raise
     except (urllib.error.URLError, OSError) as exc:
         reason = (
             "memory_read_timeout"
@@ -1226,18 +1350,24 @@ def read_canonical_tool_experiences_http(
             reason,
         )
         raise
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, json.JSONDecodeError) as exc:
+        reason = (
+            f"memory_request_invalid:{type(exc).__name__}"
+            if resp_status is None
+            else "memory_response_malformed"
+        )
         _record_tool_experience_readback_status(
             persona_id=persona_id,
             tenant_id=tenant_id,
             status="unavailable",
-            reason="memory_response_malformed",
+            reason=reason,
             http_status=resp_status,
         )
         _LOGGER.warning(
-            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
             persona_id,
             tenant_id,
+            reason,
         )
         raise
     if not isinstance(data, Mapping) or "hits" not in data or not isinstance(data.get("hits"), list):
@@ -1342,7 +1472,7 @@ def read_canonical_tool_experiences_http_with_status(
             limit=limit,
             timeout_seconds=timeout_seconds,
         )
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
         recorded = get_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id) or {}
         return {
             "status": "unavailable",
@@ -1383,6 +1513,14 @@ def _resolve_tool_experience_reader_config(env: Mapping[str, str] | None = None)
         return {
             "configured": False,
             "reason": "memory_api_url_unconfigured",
+            "memory_api_url": "",
+            "auth_token": "",
+        }
+    url_err = _validate_memory_api_url(mem_url)
+    if url_err:
+        return {
+            "configured": False,
+            "reason": url_err,
             "memory_api_url": "",
             "auth_token": "",
         }
@@ -1475,29 +1613,47 @@ def build_cycle_tool_experience_reader(
     """Build the CycleOwners tool_experience_reader HTTP fallback using the dedicated read-only Memory principal."""
 
     def read_tool_experiences(*, persona_id: str, tenant_id: str) -> list[dict[str, Any]]:
-        env = env_or_getter() if callable(env_or_getter) else env_or_getter
-        cfg = _resolve_tool_experience_reader_config(env)
-        if not cfg["configured"]:
-            _record_tool_experience_readback_status(
-                persona_id=persona_id,
+        clear_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id)
+        try:
+            env = env_or_getter() if callable(env_or_getter) else env_or_getter
+            cfg = _resolve_tool_experience_reader_config(env)
+            if not cfg["configured"]:
+                _record_tool_experience_readback_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    status="unavailable",
+                    reason=cfg["reason"],
+                )
+                _LOGGER.warning(
+                    "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+                    persona_id,
+                    tenant_id,
+                    cfg["reason"],
+                )
+                return []
+            return read_canonical_tool_experiences_http(
+                memory_api_url=cfg["memory_api_url"],
+                auth_token=cfg["auth_token"],
                 tenant_id=tenant_id,
-                status="unavailable",
-                reason=cfg["reason"],
+                persona_id=persona_id,
+                timeout_seconds=timeout_seconds,
             )
-            _LOGGER.warning(
-                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
-                persona_id,
-                tenant_id,
-                cfg["reason"],
-            )
-            return []
-        return read_canonical_tool_experiences_http(
-            memory_api_url=cfg["memory_api_url"],
-            auth_token=cfg["auth_token"],
-            tenant_id=tenant_id,
-            persona_id=persona_id,
-            timeout_seconds=timeout_seconds,
-        )
+        except Exception as exc:
+            if get_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id) is None:
+                reason = f"memory_readback_error:{type(exc).__name__}"
+                _record_tool_experience_readback_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    status="unavailable",
+                    reason=reason,
+                )
+                _LOGGER.warning(
+                    "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+                    persona_id,
+                    tenant_id,
+                    reason,
+                )
+            raise
 
     return read_tool_experiences
 
@@ -1562,6 +1718,83 @@ def _derive_cycle_regime_context(observe: Mapping[str, Any] | None) -> dict[str,
             ctx["reason"] = _sanitize_text(regime.get("reason"), max_chars=200)
         return ctx
     return {}
+
+
+def _select_cycle_synthesis_tools(
+    *,
+    receipts: Sequence[Mapping[str, Any]],
+    replay_receipts: Sequence[Mapping[str, Any]],
+    persona_id: str,
+    tenant_id: str,
+    hypothesis_class: str,
+    applicable_data: Mapping[str, Any],
+    market_regime_context: Mapping[str, Any],
+    cycle_ids: Sequence[str],
+    existing_outbox: Mapping[str, Any],
+    active_harness_version: int | None,
+    cap_tools: int,
+    now_fn: Callable[[], datetime] | None = None,
+) -> list[str]:
+    """Prioritize eligible new/pending tools ahead of delivered replays and held history."""
+    recency: dict[str, tuple[str, int]] = {}
+    for idx, rec in enumerate(receipts):
+        if not isinstance(rec, Mapping):
+            continue
+        tid = _sanitize_text(rec.get("effective_tool") or rec.get("tool") or "", max_chars=120)
+        if not tid:
+            continue
+        timing = rec.get("timing") if isinstance(rec.get("timing"), Mapping) else {}
+        ts = str(timing.get("completed_at") or timing.get("started_at") or rec.get("recorded_at") or "").strip()
+        cand_key = (ts, idx)
+        prev = recency.get(tid)
+        if prev is None or cand_key > prev:
+            recency[tid] = cand_key
+
+    if not recency:
+        return []
+
+    candidates: list[dict[str, Any]] = []
+    for tid, (latest_ts, latest_idx) in recency.items():
+        tier = 3
+        try:
+            preview = consolidate_tool_measurements_for_experience(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                hypothesis_class=hypothesis_class,
+                target_tool=tid,
+                receipts=receipts,
+                replay_receipts=replay_receipts,
+                applicable_data=applicable_data,
+                market_regime_context=market_regime_context,
+                cycle_ids=cycle_ids,
+                harness_version=active_harness_version,
+                now_fn=now_fn,
+            )
+            if preview.get("write_eligible"):
+                eid = (preview.get("writeback_payload") or {}).get("source_event_id")
+                existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) and eid else None
+                if not isinstance(existing_row, Mapping):
+                    tier = 0
+                elif existing_row.get("status") != "delivered":
+                    tier = 1
+                else:
+                    tier = 2
+            else:
+                tier = 3
+        except ToolExperienceError:
+            tier = 0
+        candidates.append({
+            "tool_id": tid,
+            "latest_ts": latest_ts,
+            "latest_idx": latest_idx,
+            "tier": tier,
+        })
+
+    # Stable sort: tool_id asc -> recency desc -> tier asc.
+    candidates.sort(key=lambda item: item["tool_id"])
+    candidates.sort(key=lambda item: (item["latest_ts"], item["latest_idx"]), reverse=True)
+    candidates.sort(key=lambda item: item["tier"])
+    return [item["tool_id"] for item in candidates[:cap_tools]]
 
 
 def build_cycle_tool_experience_writer(
@@ -1649,11 +1882,42 @@ def build_cycle_tool_experience_writer(
                 tenant_id=tenant_id,
             )
 
-        tool_ids = sorted({
-            _sanitize_text(rec.get("effective_tool") or rec.get("tool") or "", max_chars=120)
-            for rec in receipts
-            if isinstance(rec, Mapping)
-        } - {""})[:cap_tools]
+        replay_receipts = list(meas.get("replay_receipts") or []) if isinstance(meas, Mapping) else []
+        hypothesis_class = _derive_cycle_hypothesis_class(persona, observe)
+        applicable_data = _derive_cycle_applicable_data(persona)
+        market_regime_context = _derive_cycle_regime_context(observe)
+        packet_id = str((packet or {}).get("packet_id") or "").strip() if isinstance(packet, Mapping) else ""
+        cycle_ids = (packet_id,) if packet_id else ()
+
+        try:
+            harness_state = experience_owner._harness.read(persona_id)
+        except Exception:
+            harness_state = {}
+        existing_outbox = (
+            harness_state.get("outbox")
+            if isinstance(harness_state, Mapping) and isinstance(harness_state.get("outbox"), Mapping)
+            else {}
+        )
+        active_harness_version = (
+            harness_state.get("active_version")
+            if isinstance(harness_state, Mapping) and isinstance(harness_state.get("active_version"), int)
+            else None
+        )
+
+        tool_ids = _select_cycle_synthesis_tools(
+            receipts=receipts,
+            replay_receipts=replay_receipts,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            hypothesis_class=hypothesis_class,
+            applicable_data=applicable_data,
+            market_regime_context=market_regime_context,
+            cycle_ids=cycle_ids,
+            existing_outbox=existing_outbox,
+            active_harness_version=active_harness_version,
+            cap_tools=cap_tools,
+            now_fn=getattr(experience_owner, "_now_fn", None),
+        )
         if not tool_ids:
             return _empty_result(
                 status="no_receipts",
@@ -1661,12 +1925,6 @@ def build_cycle_tool_experience_writer(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
             )
-
-        hypothesis_class = _derive_cycle_hypothesis_class(persona, observe)
-        applicable_data = _derive_cycle_applicable_data(persona)
-        market_regime_context = _derive_cycle_regime_context(observe)
-        packet_id = str((packet or {}).get("packet_id") or "").strip() if isinstance(packet, Mapping) else ""
-        cycle_ids = (packet_id,) if packet_id else ()
 
         tool_results: list[dict[str, Any]] = []
         memory_ids: list[str] = []

@@ -17,9 +17,10 @@
   "git_identity": {
     "branch": "task/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
     "base_ref": "origin/dev",
-    "base_commit": "2863ee7968daeceb76d8fc4ff9af13f569810c6f",
+    "base_commit": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
     "initial_branch_base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
-    "merge_refresh_commit": "69e60b8850cf37c24159ba7b462390e5ab1f5877"
+    "merge_refresh_commit": "f4f499114709091fda706c785799bfc31ffc779e",
+    "previous_reopened_head": "020e537ba307bb805c9172b2289d4b542bc99b1a"
   },
   "changes": {
     "services/control-plane/persona/main.py": [
@@ -33,13 +34,18 @@
       "Added idempotent short-circuit in PersistentToolExperienceOwner.synthesize_and_deliver: delivered outbox rows return cached memory_receipt with 0 committed CAS writes and 0 HTTP calls; pending rows skip CAS queuing and retry delivery.",
       "Added _resolve_tool_experience_reader_config (preferring dedicated read-only PERSONA_MEMORY_SERVICE_TOKEN[_FILE]/PANTHEON_MEMORY_SERVICE_TOKEN[_FILE], inspecting raw_env._base under OwnerPortEnvView so write-token aliasing never masks the read principal, failing closed on unreadable/empty *_FILE), updated diagnose_tool_experience_readback_config to delegate without exposing secrets, and added build_cycle_tool_experience_reader.",
       "Tightened read_canonical_tool_experiences_http validation: empty body, invalid JSON, non-mapping JSON, missing or non-list hits, non-mapping hit, missing/invalid hit.type, or non-mapping persona entry raise ValueError('memory_response_malformed') and record status='unavailable', reason='memory_response_malformed', http_status=resp_status; valid {'hits': []} records status='ok', entries=[].",
+      "Added _validate_memory_api_url() rejecting missing/non-http(s) schemes, control/whitespace chars, missing hostname, and invalid ports with bounded reason='memory_api_url_invalid' in both _resolve_tool_experience_reader_config and read_canonical_tool_experiences_http; wrapped Request construction and caught http.client.HTTPException (including IncompleteRead) as memory_http_protocol_error:<ExcType> with resp_status (added HTTPException to read_canonical_tool_experiences_http_with_status); cleared/recorded fallback errors in build_cycle_tool_experience_reader.",
+      "Added _canonical_result_from_stored_outbox_row() so PersistentToolExperienceOwner.synthesize_and_deliver returns the stored canonical payload/outcome on delivered replays (including concurrent insert races) and pending retries (offline or delivered on retry), preventing context-drift mismatches with Memory.",
+      "Added _select_cycle_synthesis_tools() in build_cycle_tool_experience_writer to prioritize eligible new (tier 0) and pending retry (tier 1) tools over delivered replays (tier 2) and held history (tier 3), ordered by recency desc then tool_id asc and capped at MAX_CYCLE_SYNTHESIS_TOOLS=8.",
       "Added build_cycle_tool_experience_writer deriving cycle-stable hypothesis_class, applicable_data, and adverse-only market_regime_context (never keying source_event_id on volatile packet_id)."
     ],
     "services/persona/test_tool_experience.py": [
       "Updated test_production_startup_injects_tool_experience_writer_and_preserves_http_reader_fallback to assert both writer and dedicated HTTP reader are wired and that tool_experience_reader=None still preserves CycleOwners' built-in HTTP fallback.",
-      "Expanded test_observe_tool_experiences_http_fallback_and_traceable_unavailability with unreadable PERSONA_MEMORY_SERVICE_TOKEN_FILE fail-closed (never falling back to write token), 7 malformed HTTP 200 shapes ({}, empty text, non-JSON, hits=None, hits='not-a-list', hits=[123], persona entry='not-a-dict'), and valid empty HTTP 200 {'hits': []} -> status='ok'.",
+      "Expanded test_observe_tool_experiences_http_fallback_and_traceable_unavailability with unreadable PERSONA_MEMORY_SERVICE_TOKEN_FILE fail-closed (never falling back to write token), 7 malformed HTTP 200 shapes ({}, empty text, non-JSON, hits=None, hits='not-a-list', hits=[123], persona entry='not-a-dict'), truncated HTTP 200 IncompleteRead (Content-Length 100, 8 bytes sent -> memory_http_protocol_error:IncompleteRead, http_status=200), invalid URLs ('127.0.0.1:8000', 'ftp://127.0.0.1:8000' -> memory_api_url_invalid across wired reader, direct helper, and built-in CycleOwners fallback), and valid empty HTTP 200 {'hits': []} -> status='ok'.",
       "Upgraded test_startup_wired_owner_integration_fixed_outcomes_idempotency_recall_and_isolation to realistic split 0o400 token files matching docker-compose.yml:2282-2288 and scripts/issue_dev_paper_principals.py:215-225 using the real startup OwnerPortEnvView, verifying live 403 cross-checks (persona-svc cannot read; persona_session cannot write), Day N writes, 0-CAS-write replay, Day N+1 recall, and cross-persona/cross-tenant isolation.",
-      "Added test_outbox_atomic_capacity_bound_under_memory_outage_and_recovery verifying 40-pending atomic refusal (0 committed compare_and_set writes when deliver_now=False; <=4 drain attempts when deliver_now=True; cycle writer returns degraded tool_experience_outbox_full; non-tool harness row preserved) and clean recovery once Memory returns with 0 pending rows dropped."
+      "Added test_outbox_atomic_capacity_bound_under_memory_outage_and_recovery verifying 40-pending atomic refusal (0 committed compare_and_set writes when deliver_now=False; <=4 drain attempts when deliver_now=True; cycle writer returns degraded tool_experience_outbox_full; non-tool harness row preserved) and clean recovery once Memory returns with 0 pending rows dropped.",
+      "Added test_cycle_writer_prioritizes_eligible_new_work_over_held_and_replayed_history_with_recall proving 8 alphabetically-earlier held tools and 8 delivered tools cannot starve eligible new tools (research.statsmodels.ols, z_new_tool) while keeping writes bounded at 8 and verifiable via next-cycle recall.",
+      "Added test_replay_and_pending_retry_preserve_canonical_outcome_under_context_drift proving adverse_market->observe={} replays (0 CAS writes) and pending retries (offline & delivered) preserve canonical outcome 'confounded' matching Memory with 0 duplicate writes."
     ],
     "forbidden_files_untouched": [
       "services/persona/persona_cycle_controller.py",
@@ -103,12 +109,12 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "9 passed in 7.20s"
+        "result": "11 passed in 9.12s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_owner_port_health.py services/persona/test_case_file_outcomes.py services/persona/test_persona_demand_discovery.py services/persona/test_tool_lifecycle_governance.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_shadow_eval.py services/persona/test_harness_cycle.py",
         "exit_code": 0,
-        "result": "177 passed, 23 warnings in 93.53s"
+        "result": "177 passed, 23 warnings in 93.95s"
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m py_compile services/control-plane/persona/main.py services/persona/tool_experience.py services/persona/test_tool_experience.py && git diff --check origin/dev",
@@ -130,6 +136,10 @@
     "Live HTTP 503 -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_http_error:503', http_status:503}.",
     "Live HTTP 403 (write-only role memory-writer) -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_http_error:403', http_status:403}.",
     "Malformed HTTP 200 bodies ({}, '', 'not-json', {'hits':None}, {'hits':'not-a-list'}, {'hits':[123]}, {'hits':[{'type':'persona','entry':'not-a-dict'}]}) -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_response_malformed', http_status:200}.",
+    "Truncated HTTP 200 (Content-Length 100, 8 bytes sent before close) -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_http_protocol_error:IncompleteRead', http_status:200} across wired reader, cache, and direct helper.",
+    "Invalid Memory API URL ('127.0.0.1:8000', 'ftp://127.0.0.1:8000') -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_api_url_invalid'} across wired reader, direct helper (http_status=None), and built-in CycleOwners fallback.",
+    "8 held tools (1 work each) + 8 delivered tools alphabetically ahead of eligible new tools -> eligible new tools prioritized first (bounded at 8/cycle) and recalled next cycle.",
+    "Delivered replay and pending retry after context drift (adverse_market=True -> observe={}) -> canonical stored outcome 'confounded' preserved (never recomputed to 'hurt'), 0 CAS writes on delivered replay, 0 duplicate Memory entries.",
     "Valid empty HTTP 200 {'hits':[]} -> status:'ok', reason:None, http_status:200, entries:[], no unavailable diagnostic recorded.",
     "Unreachable localhost port -> observe['tool_experiences'] absent, reason starts with 'memory_transport_unavailable:'.",
     "Memory outage with 40 pending tool-experience outbox rows -> deliver_now=False raises ToolExperienceError('tool_experience_outbox_full', 503) with 0 committed compare_and_set writes; deliver_now=True attempts <=4 drains and keeps count=40 (0 pending rows dropped); cycle writer returns status:'degraded', reason:'tool_experience_outbox_full'; recovers cleanly when Memory returns.",
