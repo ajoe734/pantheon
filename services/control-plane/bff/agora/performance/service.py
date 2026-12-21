@@ -1151,11 +1151,102 @@ def _observation_after_cutoff(
     return False
 
 
+def _raw_pnl_matches_observation_facts(
+    raw: Mapping[str, Any],
+    obs: Mapping[str, Any],
+    *,
+    raw_pnl_at_dt: Optional[datetime] = None,
+) -> bool:
+    """Return True when raw top-level PnL facts match a scoped observation at the same normalized time."""
+    if not isinstance(raw, Mapping) or not isinstance(obs, Mapping):
+        return False
+    raw_pnl_bid = _clean_ledger_id(raw.get("pnl_binding_id"))
+    obs_bid = _clean_ledger_id(obs.get("runtime_binding_id") or obs.get("binding_id"))
+    if raw_pnl_bid and obs_bid and raw_pnl_bid != obs_bid:
+        return False
+    if raw_pnl_at_dt is None:
+        raw_pnl_at_val = raw.get("pnl_at") or raw.get("pnl_as_of")
+        raw_pnl_at_dt = parse_rfc3339(raw_pnl_at_val) if raw_pnl_at_val not in (None, "") else None
+    obs_at_dt = parse_rfc3339(obs.get("as_of"))
+    if raw_pnl_at_dt is None or obs_at_dt is None or obs_at_dt != raw_pnl_at_dt:
+        return False
+
+    is_known = obs.get("status") == "known"
+
+    raw_pnl = finite_number(raw.get("pnl"))
+    obs_pnl = finite_number(obs.get("pnl"))
+    if raw_pnl is not None and obs_pnl is not None:
+        if not math.isclose(raw_pnl, obs_pnl, rel_tol=1e-9, abs_tol=1e-6):
+            return False
+    elif is_known and raw_pnl is not None and obs_pnl is None:
+        return False
+
+    raw_curr_raw = raw.get("pnl_currency")
+    raw_curr_str = _clean_ledger_id(raw_curr_raw)
+    obs_curr_raw = obs.get("currency") or obs.get("pnl_currency") or obs.get("ledger_currency")
+    obs_curr_str = _clean_ledger_id(obs_curr_raw)
+    if raw_curr_str and obs_curr_str:
+        raw_curr_norm = normalize_iso_currency(raw_curr_str)
+        obs_curr_norm = normalize_iso_currency(obs_curr_str)
+        if raw_curr_norm and obs_curr_norm:
+            if raw_curr_norm != obs_curr_norm:
+                return False
+        elif raw_curr_str.upper() != obs_curr_str.upper():
+            return False
+    elif raw_curr_str and not obs_curr_str and is_known:
+        if any(k in obs for k in ("currency", "pnl_currency", "ledger_currency")):
+            return False
+        ref_currencies: Set[str] = set()
+        raw_refs = obs.get("mark_refs")
+        if isinstance(raw_refs, list):
+            for ref in raw_refs:
+                if not isinstance(ref, Mapping):
+                    continue
+                ref_curr = normalize_iso_currency(ref.get("quote_currency") or ref.get("currency"))
+                if ref_curr:
+                    ref_currencies.add(ref_curr)
+        raw_curr_norm = normalize_iso_currency(raw_curr_str)
+        if ref_currencies and (raw_curr_norm is None or raw_curr_norm not in ref_currencies):
+            return False
+    elif not raw_curr_str and obs_curr_str and is_known:
+        return False
+
+    raw_init = finite_number(raw.get("initial_cash"))
+    obs_init = finite_number(obs.get("initial_cash"))
+    if raw_init is not None and obs_init is not None:
+        if not math.isclose(raw_init, obs_init, rel_tol=1e-9, abs_tol=1e-6):
+            return False
+    elif is_known and raw_init is not None and obs_init is None:
+        return False
+
+    raw_ps_raw = raw.get("pnl_period_start_at")
+    obs_ps_raw = obs.get("period_start_at")
+    raw_ps_str = _clean_ledger_id(raw_ps_raw)
+    obs_ps_str = _clean_ledger_id(obs_ps_raw)
+    if raw_ps_str and obs_ps_str:
+        raw_ps_dt = parse_rfc3339(raw_ps_str)
+        obs_ps_dt = parse_rfc3339(obs_ps_str)
+        if raw_ps_dt is not None and obs_ps_dt is not None:
+            if raw_ps_dt != obs_ps_dt:
+                return False
+        elif raw_ps_str != obs_ps_str:
+            return False
+
+    return True
+
+
 def _raw_pnl_is_after_cutoff(
     raw: Mapping[str, Any],
     snapshot_dt: Optional[datetime],
+    *,
+    tenant_id: str = "",
+    runtime_id: str = "",
+    capital_pool_id: str = "",
+    persona_id: str = "",
+    binding_id: str = "",
+    allowed_binding_ids: Optional[Set[str]] = None,
 ) -> Tuple[Optional[datetime], bool]:
-    """Return ``(raw_pnl_at_dt, after_cutoff)`` checking pnl_at, pnl_observed_at, and matching obs."""
+    """Return ``(raw_pnl_at_dt, after_cutoff)`` checking pnl_at, pnl_observed_at, and scoped provenance."""
     raw_pnl_at_val = raw.get("pnl_at") or raw.get("pnl_as_of")
     raw_pnl_at_dt = parse_rfc3339(raw_pnl_at_val) if raw_pnl_at_val not in (None, "") else None
     if snapshot_dt is None:
@@ -1170,12 +1261,75 @@ def _raw_pnl_is_after_cutoff(
             invalid_reason="mark_observed_at_invalid",
         ) is not None:
             return raw_pnl_at_dt, True
+
+    scoped_obs = [
+        obs
+        for obs in (raw.get("quarter_equity_observations") or [])
+        if _observation_matches_account_scope(
+            obs,
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=capital_pool_id,
+            persona_id=persona_id,
+            binding_id=binding_id,
+            allowed_binding_ids=allowed_binding_ids,
+        )
+    ]
+
     pnl_event_id = _clean_ledger_id(raw.get("pnl_event_id"))
     if pnl_event_id:
-        for obs in raw.get("quarter_equity_observations") or []:
-            if isinstance(obs, Mapping) and _clean_ledger_id(obs.get("event_id")) == pnl_event_id:
-                if _observation_after_cutoff(obs, snapshot_dt):
-                    return raw_pnl_at_dt, True
+        id_matched = [obs for obs in scoped_obs if _clean_ledger_id(obs.get("event_id")) == pnl_event_id]
+        if id_matched:
+            return raw_pnl_at_dt, any(_observation_after_cutoff(obs, snapshot_dt) for obs in id_matched)
+
+    if raw_pnl_at_dt is not None:
+        fact_matches = [
+            obs
+            for obs in scoped_obs
+            if _raw_pnl_matches_observation_facts(raw, obs, raw_pnl_at_dt=raw_pnl_at_dt)
+        ]
+        known_fact_matches = [obs for obs in fact_matches if obs.get("status") == "known"]
+        if known_fact_matches:
+            return raw_pnl_at_dt, any(
+                _observation_after_cutoff(obs, snapshot_dt) for obs in known_fact_matches
+            )
+        unknown_fact_matches = [obs for obs in fact_matches if obs.get("status") != "known"]
+        if unknown_fact_matches and any(
+            _observation_after_cutoff(obs, snapshot_dt) for obs in unknown_fact_matches
+        ):
+            return raw_pnl_at_dt, True
+
+        raw_pnl_bid = _clean_ledger_id(raw.get("pnl_binding_id"))
+        mark_candidates: List[Any] = []
+        raw_marks_map = raw.get("_marks_by_symbol")
+        if isinstance(raw_marks_map, Mapping):
+            mark_candidates.extend(raw_marks_map.values())
+        raw_mark_refs = raw.get("mark_refs")
+        if isinstance(raw_mark_refs, list):
+            mark_candidates.extend(raw_mark_refs)
+        for mark in mark_candidates:
+            if not _observation_matches_account_scope(
+                mark,
+                tenant_id=tenant_id,
+                runtime_id=runtime_id,
+                capital_pool_id=capital_pool_id,
+                persona_id=persona_id,
+                binding_id=binding_id,
+                allowed_binding_ids=allowed_binding_ids,
+            ):
+                continue
+            mark_bid = _clean_ledger_id(mark.get("runtime_binding_id") or mark.get("binding_id"))
+            if raw_pnl_bid and mark_bid and raw_pnl_bid != mark_bid:
+                continue
+            mark_at_val = next((mark.get(k) for k in _MARK_TIME_KEYS if mark.get(k) not in (None, "")), None)
+            mark_at_dt = parse_rfc3339(mark_at_val) if mark_at_val is not None else None
+            if (
+                mark_at_dt is not None
+                and mark_at_dt == raw_pnl_at_dt
+                and _mark_entry_cutoff_reason(mark, snapshot_dt)[0] is not None
+            ):
+                return raw_pnl_at_dt, True
+
     return raw_pnl_at_dt, False
 
 
@@ -2140,10 +2294,13 @@ def _resolve_raw_telemetry_currency(
                 allowed_binding_ids=effective_allowed_bindings,
             ):
                 continue
-            if snapshot_dt is not None:
-                obs_at = parse_rfc3339(obs.get("as_of"))
-                if obs_at is None or _observation_after_cutoff(obs, snapshot_dt):
-                    continue
+            obs_at = parse_rfc3339(obs.get("as_of"))
+            if snapshot_dt is not None and (obs_at is None or _observation_after_cutoff(obs, snapshot_dt)):
+                continue
+            if obs_at is not None:
+                obs_as_of_norm = iso_z(obs_at)
+                if obs.get("as_of") != obs_as_of_norm:
+                    obs = {**obs, "as_of": obs_as_of_norm}
             if isinstance(obs.get("mark_refs"), list):
                 obs = {
                     **obs,
@@ -2203,7 +2360,16 @@ def _resolve_raw_telemetry_currency(
 
     fill_provenance_reason: Optional[str] = fill_currency_provenance_reason
     if snapshot_dt is not None:
-        raw_pnl_at_dt, raw_pnl_after_cutoff = _raw_pnl_is_after_cutoff(raw, snapshot_dt)
+        raw_pnl_at_dt, raw_pnl_after_cutoff = _raw_pnl_is_after_cutoff(
+            raw,
+            snapshot_dt,
+            tenant_id=clean_tenant,
+            runtime_id=clean_runtime,
+            capital_pool_id=clean_pool,
+            persona_id=clean_persona,
+            binding_id=clean_bid,
+            allowed_binding_ids=effective_allowed_bindings,
+        )
         if raw_pnl_after_cutoff:
             for key in (
                 "pnl_currency",
@@ -2219,7 +2385,10 @@ def _resolve_raw_telemetry_currency(
                 filtered_raw.pop(key, None)
             if isinstance(latest_obs, Mapping):
                 if latest_obs.get("as_of"):
-                    filtered_raw["pnl_at"] = latest_obs["as_of"]
+                    latest_obs_at = parse_rfc3339(latest_obs.get("as_of"))
+                    filtered_raw["pnl_at"] = (
+                        iso_z(latest_obs_at) if latest_obs_at is not None else latest_obs["as_of"]
+                    )
                 if latest_obs.get("pnl") is not None:
                     filtered_raw["pnl"] = latest_obs["pnl"]
             if isinstance(filtered_raw.get("metrics"), Mapping):
@@ -2228,6 +2397,8 @@ def _resolve_raw_telemetry_currency(
                     for k, v in filtered_raw["metrics"].items()
                     if k not in ("pnl_currency", "pnl_currency_status", "pnl", "pnl_at", "pnl_as_of")
                 }
+        elif raw_pnl_at_dt is not None and filtered_raw.get("pnl_at"):
+            filtered_raw["pnl_at"] = iso_z(raw_pnl_at_dt)
         if isinstance(filtered_raw.get("metrics"), Mapping):
             metrics_map = filtered_raw["metrics"]
             metrics_at_val = (
@@ -2238,7 +2409,17 @@ def _resolve_raw_telemetry_currency(
             metrics_at_dt = (
                 parse_rfc3339(metrics_at_val) if metrics_at_val not in (None, "") else None
             )
-            if metrics_at_dt is not None and metrics_at_dt > snapshot_dt:
+            metrics_obs_val = metrics_map.get("pnl_observed_at")
+            metrics_obs_after = (
+                metrics_obs_val not in (None, "")
+                and _explicit_mark_timestamp_reason(
+                    metrics_obs_val,
+                    snapshot_dt,
+                    invalid_reason="mark_observed_at_invalid",
+                )
+                is not None
+            )
+            if (metrics_at_dt is not None and metrics_at_dt > snapshot_dt) or metrics_obs_after:
                 filtered_raw["metrics"] = {
                     k: v
                     for k, v in metrics_map.items()
@@ -2376,7 +2557,26 @@ def _resolve_raw_telemetry_currency(
             raw_sum_map = filtered_raw["summary"]
             sum_at_val = raw_sum_map.get("pnl_at") or raw_sum_map.get("pnl_as_of")
             sum_at_dt = parse_rfc3339(sum_at_val) if sum_at_val not in (None, "") else None
-            if sum_at_dt is not None and sum_at_dt > snapshot_dt:
+            sum_obs_val = raw_sum_map.get("pnl_observed_at")
+            sum_obs_after = (
+                sum_obs_val not in (None, "")
+                and _explicit_mark_timestamp_reason(
+                    sum_obs_val,
+                    snapshot_dt,
+                    invalid_reason="mark_observed_at_invalid",
+                )
+                is not None
+            )
+            if (
+                (sum_at_dt is not None and sum_at_dt > snapshot_dt)
+                or sum_obs_after
+                or (
+                    raw_pnl_after_cutoff
+                    and raw_pnl_at_dt is not None
+                    and sum_at_dt is not None
+                    and sum_at_dt == raw_pnl_at_dt
+                )
+            ):
                 filtered_raw["summary"] = {
                     k: v
                     for k, v in raw_sum_map.items()
@@ -2459,8 +2659,16 @@ def _resolve_raw_telemetry_currency(
     for observation in filtered_raw.get("quarter_equity_observations") or []:
         if not isinstance(observation, Mapping) or observation.get("status") != "known":
             continue
-        if filtered_raw.get("pnl_at") and observation.get("as_of") and observation.get("as_of") != filtered_raw.get("pnl_at"):
-            continue
+        raw_pnl_at_cmp = filtered_raw.get("pnl_at")
+        obs_as_of_cmp = observation.get("as_of")
+        if raw_pnl_at_cmp and obs_as_of_cmp:
+            raw_pnl_cmp_dt = parse_rfc3339(raw_pnl_at_cmp)
+            obs_cmp_dt = parse_rfc3339(obs_as_of_cmp)
+            if raw_pnl_cmp_dt is not None and obs_cmp_dt is not None:
+                if obs_cmp_dt != raw_pnl_cmp_dt:
+                    continue
+            elif obs_as_of_cmp != raw_pnl_at_cmp:
+                continue
         if _clean_ledger_id(observation.get("pnl_currency_status")).lower() == "mixed":
             has_mixed = True
         for candidate in (
@@ -2830,6 +3038,16 @@ def read_agora_ledger_pnl_facts(
             )
 
     allowed_binding_ids = _verified_lineage_binding_ids(raw, raw_facts, effective_bid)
+    raw_pnl_at, raw_pnl_after_cutoff = _raw_pnl_is_after_cutoff(
+        raw,
+        snapshot_dt,
+        tenant_id=effective_tenant,
+        runtime_id=effective_runtime,
+        capital_pool_id=effective_pool,
+        persona_id=effective_persona,
+        binding_id=effective_bid,
+        allowed_binding_ids=allowed_binding_ids,
+    )
     future_fill_currency_keys, drop_all_fill_currencies, fill_currency_provenance_reason = (
         _collect_future_fill_currency_isolation(
             raw,
@@ -2869,20 +3087,28 @@ def read_agora_ledger_pnl_facts(
     if not valuation_failure_code and obs_post_close_failure:
         valuation_failure_code = obs_post_close_failure
     latest_obs: Optional[Dict[str, Any]] = known_obs[-1][1] if known_obs else None
+    latest_obs_at: Optional[datetime] = known_obs[-1][0] if known_obs else None
     raw_pnl_event_id = _clean_ledger_id(raw.get("pnl_event_id"))
     rejected_valuation_reason: Optional[str] = None
     if rejected_obs:
-        matched_rejected = (
-            [item for item in rejected_obs if raw_pnl_event_id and item["event_id"] == raw_pnl_event_id]
-            if raw_pnl_event_id
-            else []
-        )
-        if not matched_rejected:
+        if raw_pnl_after_cutoff:
             matched_rejected = [
                 item
                 for item in rejected_obs
-                if raw_pnl_at is None or item["at"] is None or item["at"] >= raw_pnl_at
+                if latest_obs_at is None or item["at"] is None or item["at"] >= latest_obs_at
             ]
+        else:
+            matched_rejected = (
+                [item for item in rejected_obs if raw_pnl_event_id and item["event_id"] == raw_pnl_event_id]
+                if raw_pnl_event_id
+                else []
+            )
+            if not matched_rejected:
+                matched_rejected = [
+                    item
+                    for item in rejected_obs
+                    if raw_pnl_at is None or item["at"] is None or item["at"] >= raw_pnl_at
+                ]
         if matched_rejected:
             matched_rejected.sort(
                 key=lambda item: (
