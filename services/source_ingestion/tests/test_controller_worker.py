@@ -5335,7 +5335,8 @@ def test_agora_owner_cannot_request_private_adapter(agora_desired, monkeypatch, 
     assert error.value.stage == "persona_owner_read"
 
 
-def test_agora_duplicate_schedule_receipt_and_disable(agora_desired, tmp_path, monkeypatch):
+@pytest.fixture
+def agora_scheduler(agora_desired, tmp_path, monkeypatch):
     import io
     from urllib.parse import urlsplit
 
@@ -5386,10 +5387,16 @@ def test_agora_duplicate_schedule_receipt_and_disable(agora_desired, tmp_path, m
     config = replace(_config(tmp_path), controller_token=runtime.controller_token, max_concurrency=1,
                      state_path=runtime.CONTROLLER_STATE_PATH)
 
-    def tick():
+    def tick(config=config):
         return run_controller_tick(config=config, state=state, store=ControllerStateStore(config.state_path),
                                    writer=RecordingWriter([]))
 
+    return runtime, api, config, tick, requests
+
+
+def test_agora_duplicate_schedule_receipt_and_disable(agora_desired, agora_scheduler):
+    path, platform = agora_desired
+    runtime, _, config, tick, requests = agora_scheduler
     assert tick()["status"] == "ok"
     item, = runtime._controller_readback_payload()["connectors"]
     assert item["desired_state"]["persona_id"] == platform["persona_id"]
@@ -5413,9 +5420,54 @@ def test_agora_duplicate_schedule_receipt_and_disable(agora_desired, tmp_path, m
     # retained fact still belongs to its first completed receipt.
     path.write_text(json.dumps({"platform_sources": [platform]}))
     config = replace(config, exclusive_connector_ids=("agora-platform-source",))
-    assert tick()["status"] == "ok"
+    assert tick(config)["status"] == "ok"
     assert len(requests) == 2 and "cursor=" in requests[-1]
     actual = runtime._controller_readback_payload()
     assert actual["source_record_count"] == 5
     assert actual["connectors"][0]["freshness"]["latest_receipt"]["raw_count"] == 0
     assert len(runtime.distillation_job_queue.list_all()) == 5
+
+
+def test_agora_retry_uses_only_committed_watermark(agora_scheduler, tmp_path, monkeypatch):
+    from services.source_ingestion import pipeline
+    from services.source_ingestion.connectors import SourceEvidenceError
+
+    runtime, _, config, tick, requests = agora_scheduler
+    cid = "agora-platform-source"
+    standalone_cursor = tmp_path / "standalone.json"
+    monkeypatch.setenv("AGORA_PLATFORM_SOURCE_CURSOR_PATH", str(standalone_cursor))
+    assert tick(replace(config, mode=RECONCILE_ONLY_MODE))["status"] == "ok"
+    connector = runtime.connector_store.get_config(cid).connector
+
+    def pull():
+        return runtime.pipeline.run_job(
+            connector=connector, trace_id="trace-agora-retry", trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(cid, trace_id="trace-agora-retry", job_parameters={}),
+        )
+
+    store = ControllerStateStore(config.state_path)
+    store.save(_state(tenant_id="tenant-beta"))
+    with pytest.raises(SourceEvidenceError, match="tenant mismatch"):
+        pull()
+    assert not requests
+    store.save(_state(tenant_id="tenant-alpha"))
+    with pytest.raises(SourceEvidenceError, match="invalid Agora"):
+        runtime.configured_fetcher.fetch_batch(cid, None, job_parameters={"cursor": "override"})
+    assert not requests
+
+    def unavailable(*args, **kwargs):
+        raise OSError("evidence unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "persist_source_evidence_refs", unavailable)
+        with pytest.raises(OSError, match="evidence unavailable"):
+            pull()
+    assert runtime.store.get_watermark(cid) is None
+    assert not standalone_cursor.exists()
+    result, refs, _ = pull()
+    assert result.run.status.value == "completed" and len(refs["source_ids"]) == 5
+    assert len(requests) == 2 and requests[0] == requests[1] and "cursor=" not in requests[1]
+    committed = runtime.store.get_watermark(cid)
+    assert committed.value.endswith("ins-20261116-002")
+    assert committed.last_ingest_run_id == result.run.ingest_run_id
+    assert not standalone_cursor.exists()

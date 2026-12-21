@@ -18,6 +18,7 @@ from services.external_egress import is_internal_host, open_external_url, open_i
 
 from .active_universe import is_intraday_minute_store_job
 from .connectors import SourceConnector, SourceEvidenceError, SourceRecord
+from .connectors.agora_owner import AGORA_OWNER_ADAPTER_TOKEN, AGORA_PLATFORM_SOURCE_CONNECTOR_ID, AgoraOwnerAdapter
 from .connectors.collector_bundle import (
     COLLECTOR_BUNDLE_ADAPTER_TOKEN, CollectorPullResult, deferred_collector_acknowledgement,
 )
@@ -685,7 +686,20 @@ class ConfiguredConnectorFetcher:
         intraday_empty_reason = None
         is_intraday_dispatch = False
         try:
-            if config.fetch.get("mode") == "external_feed":
+            if connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
+                # Only the reconciler may supply the private adapter and its request.
+                # The shared pipeline commits the returned cursor after evidence and receipt.
+                adapter = AgoraOwnerAdapter()
+                if (config.connector.metadata.get("tenant_id") != adapter.tenant_id
+                        or config.fetch != self.store.normalize_fetch_config(adapter.fetch_config())
+                        or job_parameters and dict(job_parameters) != {"tenant_id": adapter.tenant_id}):
+                    raise SourceEvidenceError("invalid Agora scheduled fetch or tenant mismatch")
+                request = {**config.fetch["request"], "watermark": watermark}
+                records = execute_provider_owned_adapter(
+                    connector=config.connector, fetch={**config.fetch, "request": request}, trace_id=trace_id,
+                )
+                next_watermark = records[-1].metadata["cursor"] if records else watermark
+            elif config.fetch.get("mode") == "external_feed":
                 payload = self._fetch_external_payload(config.fetch)
                 record_payloads = payload.get("records")
                 if not isinstance(record_payloads, list):
@@ -708,6 +722,8 @@ class ConfiguredConnectorFetcher:
                 adapter_token = validate_provider_adapter_token(
                     str(fetch.get("adapter") or fetch.get("provider_owned_fetcher") or "")
                 )
+                if adapter_token == AGORA_OWNER_ADAPTER_TOKEN:
+                    raise SourceEvidenceError("Agora adapter requires the reserved platform connector")
                 has_inline_payload = bool(
                     isinstance(fetch.get("request"), Mapping)
                     and fetch["request"].get("payload") not in (None, "", [], {})

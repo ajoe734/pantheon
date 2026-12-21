@@ -394,7 +394,8 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
         ingest_time: Optional[str] = None,
         persist_cursor: bool = True,
     ) -> AgoraOwnerPullResult:
-        effective_cursor = _clean(cursor) or self.load_resume_cursor()
+        # Scheduled calls use only the last committed pipeline watermark.
+        effective_cursor = _clean(cursor) or (self.load_resume_cursor() if persist_cursor else None)
         payload = self.fetch_payload(
             cursor=effective_cursor,
             limit=limit,
@@ -418,6 +419,8 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             ingest_time=ingest_time,
         )
         next_cursor = _clean(payload.get("next_cursor")) or effective_cursor
+        if records and next_cursor != records[-1].metadata["cursor"]:
+            raise SourceEvidenceError("invalid Agora owner page cursor")
         if persist_cursor and next_cursor:
             self.save_resume_cursor(next_cursor)
         return AgoraOwnerPullResult(
@@ -1071,7 +1074,7 @@ def _agora_owner_handler(
         tenant_id=tenant_id,
         trace_id=trace_id,
         ingest_time=request.get("ingest_time"),
-        persist_cursor=cursor is None,
+        persist_cursor="watermark" not in request and cursor is None,
     )
     return result.records
 

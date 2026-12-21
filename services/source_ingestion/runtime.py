@@ -79,6 +79,8 @@ from .chip_publication_schedule import (
     TAIPEI_TZ,
 )
 from .configured import ConfiguredConnector, ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
+from .connectors.agora_owner import AGORA_OWNER_ADAPTER_TOKEN, AGORA_PLATFORM_HOLDER_ID, AGORA_PLATFORM_SOURCE_CONNECTOR_ID
+from .provider_adapters import validate_provider_adapter_token
 from .distillation_worker import DistillationJobQueue
 from .external_sources import (
     external_source_bundle_metadata,
@@ -1267,6 +1269,9 @@ class SourceIngestionRuntime:
         return existing
 
     def _assert_fetch_within_limit(self, fetch: ConfiguredFetchBody) -> None:
+        if (fetch.mode == "provider_owned_adapter"
+                and validate_provider_adapter_token(fetch.adapter or "") == AGORA_OWNER_ADAPTER_TOKEN):
+            raise SourceEvidenceError("Agora fetch configuration is deployment-only")
         if len(fetch.records) > self.MAX_RECORDS_PER_JOB:
             raise HTTPException(status_code=413, detail=f"fetch.records exceeds SOURCE_INGEST_MAX_RECORDS={self.MAX_RECORDS_PER_JOB}")
         if fetch.mode == "external_feed" and fetch.max_records > self.MAX_RECORDS_PER_JOB:
@@ -1276,6 +1281,8 @@ class SourceIngestionRuntime:
             )
 
     def _configure_connector(self, request: ConfigureConnectorRequest) -> dict[str, Any]:
+        if request.connector.connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
+            raise SourceEvidenceError("Agora connector configuration is deployment-only")
         self._assert_fetch_within_limit(request.fetch)
         connector = self._register_or_validate_connector(request.connector.to_domain())
         config = self.connector_store.upsert_config(connector, request.fetch.to_config())
@@ -3162,6 +3169,10 @@ class SourceIngestionRuntime:
         personas = list(request.personas or [])
         if request.persona is not None:
             personas.insert(0, request.persona)
+        if not request.authoritative_snapshot and any(
+            str(p.get("persona_id") or "").strip() == AGORA_PLATFORM_HOLDER_ID for p in personas
+        ):
+            raise SourceEvidenceError("Agora requires an authoritative snapshot")
         if not personas and not request.authoritative_snapshot:
             raise SourceEvidenceError("persona or personas is required")
         desired_state_sha256 = self._desired_state_digest(personas)
@@ -3239,6 +3250,9 @@ class SourceIngestionRuntime:
         }
 
     def _connector_for_job(self, request: TriggerIngestJobRequest) -> SourceConnector:
+        if ((request.connector is not None and request.connector.connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID)
+                or (request.connector_id or "").strip() == AGORA_PLATFORM_SOURCE_CONNECTOR_ID and request.records):
+            raise SourceEvidenceError("Agora connector and records are deployment-only")
         if request.connector is not None:
             connector = self._register_or_validate_connector(request.connector.to_domain())
             if request.connector_id and request.connector_id != connector.connector_id:
@@ -3259,6 +3273,11 @@ class SourceIngestionRuntime:
     def _assert_connector_lifecycle_allows_run(self, connector: SourceConnector) -> None:
         if connector.status == ConnectorStatus.DISABLED:
             raise SourceEvidenceError(f"Connector lifecycle status disabled rejects ingest runs: {connector.connector_id}")
+        if connector.connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
+            state = read_controller_state(self.CONTROLLER_STATE_PATH) or {}
+            tenant = connector.metadata.get("tenant_id")
+            if not self._is_controller_owned(connector) or not tenant or tenant != state.get("tenant_id"):
+                raise SourceEvidenceError("Agora controller ownership or tenant mismatch")
 
     def _append_audit_actions(self, actions: tuple[Any, ...]) -> None:
         if not actions:
