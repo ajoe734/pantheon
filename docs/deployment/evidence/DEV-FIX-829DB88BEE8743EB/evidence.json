@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-FIX-829DB88BEE8743EB",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "work_package": "RC4 WP4.3 Dev plan admission",
+  "base": "1dc6a7578073894362b68be3942e46199e4a8f72",
+  "prior_delivery": {
+    "pr": 9132,
+    "merge": "592c94d26748651cadac955cc125b22b821ee7d0",
+    "comparison": "Reviewed the first-parent diff including both modules, supervisor-dev-plan.md and the WP-U3/U4 evidence. It adds registered repository, writer, anchor PR and scope checks. Neither module changed between that merge and the replay base. The standalone wait guard still rejected any review_requeue_intent.",
+    "base_editor_blob": "c6e5249bfd92a1b83303db6dc538bf1f5ea3ec85",
+    "base_test_blob": "5b618a957ec294c56151a2d7233d2b7b76ed09e1"
+  },
+  "tested_source_blobs": {
+    ".orchestrator/rewrite/dev_plan.py": "4f6567539b47148afa96f56f2766033eae9cb0d9",
+    ".orchestrator/rewrite/test_dev_plan.py": "a4c4a07df799a4f216a284a899d2251a13eae469"
+  },
+  "source_task": {
+    "id": "AGORA-PLATFORM-SOURCES-LOADER-20261221",
+    "pr": 9104,
+    "observed_head": "8fa3e0b9ce88dbd3edbd3b4522f35b3509db2d9f",
+    "observed_status": "OPEN PR, blocked task, generation 1, materialized return, waiting for Human/Ops",
+    "requested_artifacts": [
+      "services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
+      "services/source_ingestion/tests/test_steady_tick_overhead.py"
+    ],
+    "boundary": "Read-only observations. Original delivery, CI repair, independent review of a new candidate and external acceptance stay with the original task."
+  },
+  "replay": {
+    "setup": "In a disposable V2 TaskStore, seed generation 1 with two done handoffs. Materialize the return via supervisor reservation and reconciliation, complete the original queue event, then use the owner blocker command to request both tests in one artifact-contract blocker.",
+    "outer_entry": "test_external_board_returned_scope calls board.commit with revision(before, key), resume=true, the two included files and cleared evidence keyed by the current blocker digest. historical() succeeds. board.py:505 calls recovery_evidence.bind_return, where line 43 requires not proposal.get('include'). It raises 'retain active or unverified return' before apply_dev_plan. Snapshot and log stay unchanged. The pinned adapter test verifies this refusal only.",
+    "native_entry": "test_returned_scope_transaction calls apply_dev_plan with resolve_scope=True, the blocked task digest, original artifacts plus both tests and next. On the replay base _prepare validates the receipt but _scope_request at line 927 rejects the original task with 'not a standalone engineering wait'.",
+    "result": "The native transaction validates the receipt, idle runtime and completed handoffs once. It checks the exact structured request on the original generation. The single dev_plan_revised event binds both task digests, generation 1 to 2 and the prior receipt. Journal and activity history survive. Only the open request resolves. A stale replay fails. Repeated planning, reservation and queue consumption produce one generation 2 launch with both tests and a distinct key. The provider is replaced by a local child process.",
+    "negative_controls": "Undelivered return, pending review, operator pause, active lease, partial files, prose-only request, mismatched owner or generation, unfinished handoff, additional blocker and conflicting writer all fail without state, buffered event or disk changes."
+  },
+  "isolation": {
+    "command_runtime_at_dispatch": "161b693b065ed9dd2e04114235eb14be74a482bd",
+    "command_runtime_editor_blob": "ef8a76ee6f552b04e9e4365035e78f5771bd14be",
+    "adapter": "20261221-u3u4u5",
+    "board_sha256": "b0c25b298c5afb9c11b8f32305993ae6f12a9992ab30e8a29e448c212c040a7e",
+    "plan_sha256": "33bcd2c6d099827a067c2f67b8bd0fb0eb3abb62c1900fe730bf259e022bcb06",
+    "recovery_evidence_sha256": "7c981622bb916875dcfb1d1a8521dc6ea8bdc8bbbc7ba215456a27a981553ea6",
+    "legacy_board_sha256": "a37e832385ba5d321ac028e7ac4737c4b56097f4ff0a88c0c7071f6ceaac7fd8",
+    "setup": "Use mktemp -d under worker TMPDIR. Provision with scripts/dev/provision_python_distribution.py --venv-dir \"$work/venv\" --print-python. Copy installed active and a2841d8cb1ce Python modules to separate adapter and legacy directories. Extract git archive of scripts and .orchestrator, overlay the tested blobs, add git show efb6269901^:.orchestrator/rewrite/dev_plan.py as .orchestrator/rewrite/pre_9057.py. Use separate pytest processes with PYTHONDONTWRITEBYTECODE=1."
+  },
+  "validation": [
+    {"command": "On base with only the new test file, DEV_PLAN_BOARD_DIR=$work/adapter timeout 45 $py -m pytest -q -p no:cacheprovider --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'returned_scope_transaction or external_board_returned_scope'", "exit": 1, "failed": 1, "passed": 1, "purpose": "Reproduce native refusal and locate earlier outer refusal"},
+    {"command": "timeout 45 $py -m pytest -q -p no:cacheprovider --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'returned_scope and not external_board'", "exit": 0, "passed": 12},
+    {"command": "DEV_PLAN_BOARD_DIR=$work/adapter timeout 180 $py -m pytest -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -q -k 'not legacy_board'", "exit": 0, "passed": 560, "deselected": 3},
+    {"command": "DEV_PLAN_LEGACY_BOARD_DIR=$work/legacy timeout 90 $py -m pytest -p no:cacheprovider -q -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -k legacy_board", "exit": 0, "passed": 3, "deselected": 560}
+  ],
+  "runtime_budget": "Admission logic only. No new job, persistent writer or storage format. A successful revision uses the existing TaskStore transaction and one existing dev_plan_revised event capped at 1 MiB. N successful revisions per day yield at most N MiB of event payload under existing journal retention and activity log rotation. No hosted product writes. The worker cleans disposable fixtures with TMPDIR.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "External development-supervisor still blocks this combined request before native admission. Its plan.validate_return also requires an unchanged proposal and recovery_evidence.advance_return owns a separate generation increment for resume-only transactions. Coordinate the external adapter with the native atomic path. No external code or live receipts changed.",
+    "After merge and governed activation, verify the loaded editor and adapter versions, then recheck the original task's scope, one new dispatch and the replacement PR #9104 head. Independent review and required CI remain separate gates."
+  ]
+}
