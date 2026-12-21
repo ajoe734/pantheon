@@ -776,6 +776,62 @@ def _operator_pulse(store):
     return ManagementService(read_store=store).get_trading_pulse(snapshot_at=SNAP)
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize("status", ["unavailable", "current", "last_valued_sample"])
+def test_pulse_and_strategy_replay_flat_book(reverse, status):
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+    from services.control_plane.bff.tests.test_trading_performance_ledger_book import (
+        SNAP as snapshot,
+        _replay_flat_book,
+    )
+
+    revalued = status != "unavailable"
+    raw = _replay_flat_book(revalued=revalued, reverse=reverse)
+    if status == "last_valued_sample":
+        raw["_valuation_failure"] = {"code": "marks_unavailable"}
+    assert raw["ledger_book"]["account_facts"]["fill_count"] == 4
+    assert raw["quarter_equity_observations"][-1]["fill_count"] == (4 if revalued else 2)
+
+    store = _OperatorStore()
+    store.people = [dict(store.people[0], tenant_id=raw["tenant_id"])]
+    store.bindings = [dict(
+        store.bindings[0], tenant_id=raw["tenant_id"], strategy_id="s1",
+        id=raw["binding_id"], binding_id=raw["binding_id"],
+        runtime_id=raw["runtime_id"], capital_pool_id=raw["capital_pool_id"],
+    )]
+    store.records = [raw]
+    token = selected_tenant.set(raw["tenant_id"])
+    try:
+        service = ManagementService(read_store=store)
+        pulse = service.get_trading_pulse(snapshot_at=snapshot)["data"]
+        rankings = service.get_trading_pulse_rankings(snapshot_at=snapshot)["data"]["items"]
+        strategy = read_strategy_runtime_truth(store, snapshot)["by_strategy"]["s1"]
+    finally:
+        selected_tenant.reset(token)
+
+    row, = pulse["runtime_rows"]
+    group, = pulse["summary"]["pnl_groups"]
+    card = next(c for c in pulse["cards"] if c["card_id"] == "pnl")
+    leaders = next(block for block in rankings if block["metric"] == "pnl")["items"]
+    expected = 195 if revalued else None
+    assert row["telemetry_summary"]["metrics"]["pnl"] == strategy["pnl"] == expected
+    assert group["value"] == pulse["summary"]["total_pnl"] == card["value"] == expected
+    assert group["covered_runtime_count"] == (1 if revalued else 0)
+    # Ledger-backed rankings use return on capital.
+    assert [item["ranking_metric_value"] for item in leaders] == ([195 / 1_000_000] if revalued else [])
+    assert row["realized_pnl"] == 195
+    assert raw["pnl"] == (195 if revalued else 95)
+    assert strategy["metricsAsOf"] == ("2026-12-12T02:03:00Z" if revalued else None)
+    context = row["performance_context"]
+    assert context["valuation_status"] == status
+    reason = None if revalued else "ledger_valuation_fill_count_mismatch"
+    assert context["metric_reasons"].get("pnl") == strategy["metricsReason"] == reason
+    if not revalued:
+        assert context["valuation_failure_reason"] == reason
+    if status == "last_valued_sample":
+        assert context["metric_reasons"]["latest_valuation_attempt"] == "marks_unavailable"
+
+
 @pytest.mark.parametrize("peer_pnl, failure", [(None, None), (7, None), (7, {"code": "marks_unavailable"})])
 def test_rejected_ledger_pnl_cannot_contribute_to_pulse_or_strategy(monkeypatch, peer_pnl, failure):
     from services.control_plane.bff.management_read_models import service
