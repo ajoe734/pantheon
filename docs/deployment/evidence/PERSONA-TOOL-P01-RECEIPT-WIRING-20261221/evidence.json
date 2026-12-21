@@ -3,8 +3,8 @@
   "owner": "Codex",
   "reviewer": "Antigravity",
   "problem_register_class": "RC2 / Same persona tool chain (R1) / P01",
-  "source_head_before_evidence": "e2bec39fbca95253e83db875981fcfe646d9801a",
-  "base_dev_sha": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
+  "source_head_before_evidence": "ba68aa4cd9b583061222c307916a88ab99e5badc",
+  "base_dev_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
   "scope": "Local deterministic verification of production daily and revision turn receipt delivery. No hosted deployment, trading action or change to broker authorization.",
   "delivery": {
     "source": "Only calls[].measurement from the daily broker record. Check owner tenant, persona, registered run and host run, original snapshot and profile binding, broker source, tool and outcome. A mismatched response ID never contributes measurements.",
@@ -39,6 +39,13 @@
     "cleanup": "Existing append_ooda_packet retention and compact_ooda_packet_store on the hosted JSON store."
   },
   "validation": [
+    {
+      "command": "COMPOSE_PROFILES=core python -X faulthandler -m pytest -q -p no:cacheprovider -o faulthandler_timeout=180 services/persona --tb=short --disable-warnings",
+      "context": "Local run at 60277d172e with temporary EVOLUTION_DATA_DIR, INCIDENT_DATA_DIR and TMPDIR. The dev refresh left services/persona and the broker unchanged. The capability request suite was rerun after the refresh.",
+      "passed": 978,
+      "skipped": 2,
+      "exit_code": 0
+    },
     {
       "command": "python -m pytest -q --tb=short -p no:cacheprovider services/persona/test_tool_capability_requests.py --disable-warnings",
       "passed": 18,
