@@ -1,6 +1,8 @@
-# 入口與刪除登錄 — 2026-12-15
+# 入口與刪除登錄 — 2026-12-20 狀態更新
 
-[回到總索引](00_README.md)
+[回到總索引](00_README.md) · [本次修正工作項目](07_REMEDIATION_TASKS_2026-12-20.md) · [盤點報告](06_PROGRESS_REPORT_2026-12-20.md)
+
+> 下列 17 個後端函式與 40 個前端模組是 12/15 清理的歷史清單，分別已由 #8943、execute-plans #1241 合併。本次補記 #8994、#9088 的交付進度；沒有再次刪碼。未重新覆核的 caller 結論以原清理 evidence 為依據，後續刪除仍須重核現行版本。
 
 ## 判斷與處置
 
@@ -10,7 +12,7 @@ Pantheon 以 tracked source、tests、workflows、config 與動態名稱搜尋 c
 |---|---|
 | 已無 caller、註冊、腳本或承諾消費者 | 直接刪除；附 caller 搜尋與保留路徑測試 |
 | 舊 workflow 只允許已退休 host | 刪退休 dispatch wrapper；保留 unique E2E 演算法，F04 明確接回既有 gate，不宣稱義務已完成 |
-| 有重疊責任且仍有 consumer | 指定唯一 owner、遷移 consumer、讀回／重放、再刪舊 writer；L02→L04 等不得跳步 |
+| 有重疊責任且仍有 consumer | 指定唯一 owner、按實際 producer／consumer 契約遷移並讀回／重放，再刪舊 writer。L04 已由 #8994 合併，不把 L02 當其前置 |
 | 正當的不同責任或版本相容 | 保留並寫清楚邊界；不是一律只准一個 endpoint／class |
 | 已規劃且有消費契約、但 startup 未接線 | 任務化補接線，如 P3 writer、candidate Plugin1.2；不當作廢碼刪除 |
 
@@ -55,13 +57,13 @@ Pantheon 以 tracked source、tests、workflows、config 與動態名稱搜尋 c
 
 | 發現 | 現役唯一權威與處置 | 工作 |
 |---|---|---|
-| telemetry `runtime_summary` 仍自行重算帳本 | Runtime ledger 發布 facts；先逐 consumer 遷移並補欄位與排序，再刪重算、startup backfill 與專供重算的狀態。`_rebuild_positions` 同時是帳本投影路徑，且 `ingest_svc.py` 與 `heartbeat_retention.py` 仍呼叫 `backfill_open_position_costs`，不能整檔刪。 | L02、L03、L04 |
-| Plugin admission 與 runtime status 各解析不同 descriptor | 共用 exact approved-version resolver；FE 只保留完整 pin，不另寫 latest-normalizer。 | G01、F01、F02 |
-| Agora 的產物有兩條建立策略種子的路徑 | 兩條路徑接受的產物種類不重疊，不是同一產物的重複寫入。`agora_seed_bridge.py` 目前沒有 production consumer；先決定它承接的種類由誰餵入，再決定保留或刪除。 | P06 |
-| Factor HTTP token subclass 與 direct async cancellation 不一致 | cancellation／reaping 語意集中原 executor；ASGI watcher 保留為協定適配器，HTTP 特例在 caller 遷移後刪。 | G03 |
-| Survivorship 依 `_read_closed_days` 的函式名稱選讀取路徑（只有測試替換該函式時才走另一條） | 測試改在正式 store reader 注入；先遷移測試與 cleanup marker，再刪這個分支。 | P10 |
-| deploy／refresh／restore／candidate 多入口 | 沿原 RC1 WP1.6 收斂。4b 已 accepted；4c 已 merged（#8953），等 hosted 驗收；4d、4e、5 的其餘部分、6、7、8 在 2026-12-15 沒有任務。只有 L12 實作 refresh 搬移，L09 驗收 lease/freshness。 | L12、L09 |
-| 仍被 integration gate 呼叫、但寫死退休主機的 `probe-persona-governed-proposal-live.mjs`、`persona-interaction-cross-repo-hosted.spec.ts`、`trade-journeys-cross-repo-hosted.spec.ts` | 改成現行 host/auth 邊界；不能當 dead code 刪除。 | F04 |
+| telemetry 第二套帳本重算（原 L04） | [#8994](https://github.com/ajoe734/pantheon/pull/8994) 已於 12/20 merged，舊重算／相關回補刪除不再重派；保留原 owner 的驗證。三個 Agora reader 仍待 L02 遷移；不能因 #8994 就宣稱所有 reader 已改好。 | L02 殘項；L03／L04 原 owner 收證 |
+| Plugin admission／runtime status 的 resolver 分歧 | [#9088](https://github.com/ajoe734/pantheon/pull/9088) 已 merged，沿共用 approved-version resolver；剩 F01 正式 1.2 release 與 F02／F03 精確版本整合驗證。FE 不另寫 latest-normalizer。 | G01 不重派；F01–F03 續作 |
+| Agora 的產物有兩條建立策略種子的路徑 | 兩條路徑接受的產物種類不重疊，不是同一產物的重複寫入。`services/source_ingestion/connectors/agora_owner.py:1073` 已有 `load_agora_platform_source_desired_state()` 應優先重用；`agora_seed_bridge.py` 目前沒有 production consumer，先決定它承接的種類由誰餵入，再決定保留或刪除。 | P06（`AGORA-PLATFORM-SOURCES-LOADER-20261221`） |
+| Factor HTTP token subclass 與 direct async cancellation 不一致 | cancellation／reaping 語意集中原 executor；ASGI watcher 保留為協定適配器，HTTP 特例在 caller 遷移後刪。 | G03（`FACTOR-CANCEL-UNIFICATION-G03-20261221`） |
+| Survivorship 依 `_read_closed_days` 的函式名稱選讀取路徑（只有測試替換該函式時才走另一條） | 測試改在正式 store reader 注入；先遷移測試與 cleanup marker，再刪這個分支。 | P10（`SURVIVORSHIP-TEST-BRANCH-CLEANUP-P10-20261221`，live TaskStore 快照為 `blocked`） |
+| deploy／refresh／restore／candidate 多入口 | 沿原 RC1 WP1.6 收斂；已核對 2026-12-20T23:58Z live TaskStore 快照（未見另開的 step4d 新單，refresh hardening 由 `TW-MARKET-REFRESH-LEASE-HARDENING-L09-20261221` 承接）。只有 L12 實作 refresh 搬移，L09 驗收 lease/freshness。 | L12、L09 |
+| 仍被 integration gate 呼叫、但寫死退休主機的 `probe-persona-governed-proposal-live.mjs`、`persona-interaction-cross-repo-hosted.spec.ts`、`trade-journeys-cross-repo-hosted.spec.ts` | 改成現行 host/auth 邊界；不能當 dead code 刪除。 | F04（`FE-RETIRED-WORKFLOW-OBLIGATIONS-F04-20261221`） |
 
 ## 明確保留的合法不同責任
 
