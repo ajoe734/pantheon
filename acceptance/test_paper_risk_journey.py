@@ -271,3 +271,331 @@ def test_active_plus_session_paused_is_ambiguous_in_journey():
     report = run(state)
     assert "fixture-persona:active_tenant_binding_ambiguous" in report["failed"]
     assert report["verdict"] == "failed"
+
+
+def _journey_replay_bundle(state):
+    payload, manifest, history, rows, details, sources = state
+    responses = dict(payload)
+    responses["/bff/version"] = {"source_commit_sha": SHA}
+    responses[
+        probe.BASE + "?tenant_id=fixture-tenant&environment=paper&persona_id=fixture-persona&page_size=50"
+    ] = {"data": {"items": rows}, "page_info": {"total": len(rows)}}
+    for jid, body in (history | details).items():
+        responses[probe.BASE + "/" + jid + "?tenant_id=fixture-tenant&environment=paper"] = {"data": body}
+    return {
+        "input_source": "synthetic_l06_journey_replay",
+        "now": NOW.isoformat(),
+        "backend_sha": SHA,
+        "frontend_sha": FE,
+        "expected": ["fixture-persona"],
+        "manifest": manifest,
+        "responses": responses,
+        "sources": sources,
+    }
+
+
+def test_journey_verification_boundary_hosted_pending_and_failed():
+    state = fixture()
+    state[3].clear()
+    pending = run(state)
+    assert pending["verdict"] == "pending" and pending["exit_code"] == 77 and not pending["passed"]
+    vb = pending["verification_boundary"]
+    assert vb["evidence_mode"] == "hosted_live"
+    assert vb["hosted_acceptance_claim"] is False
+    assert vb["blocking"] is False
+    assert vb["operational_monitoring"] == {
+        "non_blocking": True,
+        "natural_event_wait": True,
+        "reasons": NO_SAMPLE,
+    }
+    assert vb["historical_verdict_preserved"] == "pending"
+
+    bad = fixture()
+    bad[1]["frontendSha"] = "c" * 40
+    failed = run(bad)
+    assert failed["verdict"] == "failed" and failed["exit_code"] == 1
+    assert failed["verification_boundary"]["blocking"] is True
+    assert failed["verification_boundary"]["hosted_acceptance_claim"] is False
+
+
+def test_journey_replay_cli_missing_empty_invalid_and_valid(tmp_path):
+    import subprocess
+    import sys
+
+    probe_path = ROOT / "probes/paper-risk-journey"
+
+    def cli(path):
+        return subprocess.run(
+            [sys.executable, "-I", str(probe_path), "--replay", str(path)],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    # Missing file -> exit 1
+    res_missing = cli(tmp_path / "missing.json")
+    out_missing = json.loads(res_missing.stdout)
+    assert res_missing.returncode == 1 and out_missing["verdict"] == "failed"
+    assert out_missing["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_missing["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_missing["verification_boundary"]["blocking"] is True
+
+    # Malformed bundle -> exit 1
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text("{not-json", encoding="utf-8")
+    assert cli(bad_path).returncode == 1
+
+    # Missing required contract field -> exit 1
+    incomplete = tmp_path / "incomplete.json"
+    incomplete.write_text(json.dumps({"input_source": "incomplete"}), encoding="utf-8")
+    res_inc = cli(incomplete)
+    assert res_inc.returncode == 1 and json.loads(res_inc.stdout)["failed"][0].startswith("replay_bundle_invalid:")
+
+    # Empty fresh rows (historical only) -> exit 77, non-blocking monitoring, never passed
+    empty_state = fixture()
+    empty_state[3].clear()
+    empty_path = tmp_path / "empty.json"
+    empty_path.write_text(json.dumps(_journey_replay_bundle(empty_state)), encoding="utf-8")
+    res_empty = cli(empty_path)
+    out_empty = json.loads(res_empty.stdout)
+    assert res_empty.returncode == 77 and out_empty["verdict"] == "pending" and out_empty["passed"] is False
+    assert out_empty["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_empty["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_empty["verification_boundary"]["blocking"] is False
+    assert out_empty["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is True
+
+    # Invalid data (replay source_mode / reconciliation variance / missing refusal amounts) -> exit 1
+    for mutation in ("replay", "variance", "no_amounts"):
+        bad_state = fixture()
+        if mutation == "replay":
+            for ev in bad_state[5].values():
+                ev["source_mode"] = "replay"
+        elif mutation == "variance":
+            bad_state[5]["fixture-fill-reconciliation"]["metadata"]["reason_detail"][0].update(
+                actual=3, difference=1, status="failed"
+            )
+        else:
+            del bad_state[5]["fixture-rejected-order_submission"]["metadata"]["required"]
+        mut_path = tmp_path / f"bad_{mutation}.json"
+        mut_path.write_text(json.dumps(_journey_replay_bundle(bad_state)), encoding="utf-8")
+        res_mut = cli(mut_path)
+        out_mut = json.loads(res_mut.stdout)
+        assert res_mut.returncode == 1 and out_mut["verdict"] == "failed"
+        assert out_mut["verification_boundary"]["blocking"] is True
+        assert out_mut["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid deterministic L06 replay -> exit 0, hosted_acceptance_claim MUST stay False
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_text(json.dumps(_journey_replay_bundle(fixture())), encoding="utf-8")
+    res_ok = cli(valid_path)
+    out_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0 and out_ok["passed"] is True and out_ok["verdict"] == "passed"
+    assert out_ok["input_source"] == "synthetic_l06_journey_replay"
+    assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_ok["verification_boundary"]["blocking"] is False
+    assert out_ok["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is False
+
+
+def test_corporate_action_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):
+    import subprocess
+    import sys
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm,
+        paper_account_identity,
+        paper_account_state_filename,
+    )
+    from services.source_ingestion.corporate_action_reader import (
+        DATASET,
+        action_id,
+        persist_verified_actions,
+    )
+
+    ca_probe_path = ROOT / "probes/paper-corporate-action-quantity"
+
+    # No args + empty env -> exit 77, unverifiable, zero network calls
+    res_unavail = subprocess.run(
+        [sys.executable, "-I", str(ca_probe_path)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    out_unavail = json.loads(res_unavail.stdout)
+    assert res_unavail.returncode == 77
+    assert out_unavail["status"] == "unverifiable"
+    assert out_unavail["code"] == "paper_corporate_action_read_only_inputs_unavailable"
+    assert out_unavail["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_unavail["verification_boundary"]["not_applicable_reasons"] == [
+        "paper_corporate_action_read_only_inputs_unavailable"
+    ]
+
+    ca_root = tmp_path / "market_data_store"
+    state_root = tmp_path / "ledgers"
+    state_root.mkdir(parents=True, exist_ok=True)
+    persona_id = "persona-2448c7053e33ea48da47"
+    binding = {
+        "binding_id": "rb-ca-replay",
+        "runtime_binding_id": "rb-ca-replay",
+        "runtime_id": "rt-ca-replay",
+        "capital_pool_id": "pool-ca-replay",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "deployment_stage": "paper",
+        "status": "active",
+        "persona_id": persona_id,
+        "metadata": {"tenant_id": "default", "persona_id": persona_id},
+    }
+    identity = paper_account_identity(binding)
+    ledger_path = state_root / paper_account_state_filename(binding)
+    algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=str(ledger_path))
+    algo._paper_account = identity
+    algo._binding_lineage = [binding["binding_id"]]
+    algo.BindPerformanceBinding(binding["binding_id"])
+    algo._commit_fill(
+        "0050.TW",
+        next_quantity=1000.0,
+        next_cash=1_000_000.0 - 188_650.0,
+        execution_price=188.65,
+        price_as_of="2025-06-10T01:05:00Z",
+        filled_at="2025-06-10T01:05:00Z",
+    )
+    algo._ledger_started_at = "2025-06-10T01:00:00Z"
+    algo._first_fill_at = "2025-06-10T01:05:00Z"
+    algo._last_fill_at = "2025-06-10T01:05:00Z"
+    algo._persist_state()
+
+    fill_ev = {
+        "event_id": "f-ca-replay-1",
+        "event_type": "paper_fill_simulated",
+        "created_at": "2025-06-10T01:05:00Z",
+        "binding_id": binding["binding_id"],
+        "runtime_id": binding["runtime_id"],
+        "metadata": {
+            "symbol": "0050.TW",
+            "order_type": "market",
+            "side": "BUY",
+            "action": "BUY",
+            "fill_quantity": 1000.0,
+            "price": 188.65,
+            "market_price_as_of": "2025-06-10T01:05:00Z",
+            "fee": 0.0,
+            "tax": 0.0,
+            "ledger_fill_count": 1,
+            "paper_account": identity,
+        },
+    }
+    snapshot = {
+        "bindings": [binding],
+        "histories": {
+            binding["runtime_id"]: {
+                "complete": True,
+                "initial_cash": 1_000_000.0,
+                "events": [fill_ev],
+            }
+        },
+        "parked_decisions": {
+            binding["binding_id"]: [
+                {
+                    "decision_id": "dec-ca-split-1",
+                    "pending": {
+                        "symbol": "0050.TW",
+                        "plan": {"decision_day": "2025-06-10", "target_day": "2025-06-18"},
+                        "decision_out": {"action": "BUY", "quantity": 1000},
+                    },
+                    "settled": {
+                        "status": "released",
+                        "original_quantity": 1000,
+                        "converted_quantity": 4000,
+                    },
+                }
+            ]
+        },
+    }
+    snapshot_path = tmp_path / "ca_snapshot.json"
+    snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    split_0050 = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "0050", "split", "2025-06-18"),
+        "venue": "TWSE",
+        "symbol": "0050",
+        "action_type": "split",
+        "effective_date": "2025-06-18",
+        "previous_close": 188.65,
+        "reference_price": 47.16,
+        "quantity_factor": 4.0,
+        "price_factor": 47.16 / 188.65,
+        "capital_return": None,
+        "cash_dividend": None,
+        "halt_start": "2025-06-11",
+        "resume_date": "2025-06-18",
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+    persist_verified_actions(ca_root, [split_0050])
+
+    def ca_cli(*extra):
+        return subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(ca_probe_path),
+                "--state-root",
+                str(state_root),
+                "--corporate-action-root",
+                str(ca_root),
+                *extra,
+            ],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+
+    # Reject --persona-ids without --snapshot
+    res_flag = ca_cli("--runtime-manager-url", "https://rm.invalid", "--telemetry-url", "https://tel.invalid",
+                      "--persona-ids", persona_id)
+    assert res_flag.returncode == 2
+
+    # Invalid JSON snapshot -> exit 1
+    bad_snap = tmp_path / "bad_snap.json"
+    bad_snap.write_text("{bad", encoding="utf-8")
+    res_bad_snap = ca_cli("--snapshot", str(bad_snap), "--as-of", "2025-06-18")
+    out_bad_snap = json.loads(res_bad_snap.stdout)
+    assert res_bad_snap.returncode == 1 and out_bad_snap["status"] == "failed"
+    assert out_bad_snap["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_bad_snap["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Empty / before ex-date -> exit 77, non-blocking natural event wait
+    res_pre = ca_cli("--snapshot", str(snapshot_path), "--as-of", "2025-06-10")
+    out_pre = json.loads(res_pre.stdout)
+    assert res_pre.returncode == 77
+    assert out_pre["status"] == "pending"
+    assert out_pre["code"] == "no_held_or_parked_corporate_action_event_yet"
+    assert out_pre["input_source"] == "offline_snapshot_replay"
+    assert out_pre["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is True
+    assert out_pre["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_pre["verification_boundary"]["blocking"] is False
+
+    # On ex-date before adjustment -> exit 1 (mismatch detected)
+    res_mismatch = ca_cli("--snapshot", str(snapshot_path), "--as-of", "2025-06-18")
+    out_mismatch = json.loads(res_mismatch.stdout)
+    assert res_mismatch.returncode == 1 and out_mismatch["status"] == "failed"
+    assert out_mismatch["verification_boundary"]["blocking"] is True
+    assert out_mismatch["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Apply split and re-verify offline snapshot -> exit 0, hosted_acceptance_claim MUST stay False
+    algo.ApplyCorporateAction(split_0050, as_of_session="2025-06-18", applied_at="2025-06-18T01:00:00Z")
+    res_ok = ca_cli("--snapshot", str(snapshot_path), "--as-of", "2025-06-18", "--persona-ids", persona_id)
+    out_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0, out_ok
+    assert out_ok["status"] == "passed"
+    assert out_ok["input_source"] == "offline_snapshot_replay"
+    assert out_ok["accounts"][0]["applied_corporate_action_ids"] == [split_0050["action_id"]]
+    assert out_ok["parked_decisions"][0]["converted_quantity"] == 4000.0
+    assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_ok["verification_boundary"]["blocking"] is False
+

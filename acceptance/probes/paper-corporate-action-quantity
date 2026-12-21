@@ -8,6 +8,14 @@ read-only file reads of account ledgers, and SQLite mode=ro reads of the
 governed ``tw_corporate_action`` index. No ledger is instantiated with a
 ``state_path``, and no writes occur.
 
+Under AGENTS 2026-12-20 No Natural-Event Waiting Gates:
+- Hosted mode: absence of natural corporate-action events stays pending (exit 77)
+  as non-blocking operational monitoring and is never rewritten to passed.
+- Deterministic offline L15 replay: ``--snapshot <path> --state-root <dir>
+  --corporate-action-root <dir> [--as-of YYYY-MM-DD] [--persona-ids <csv>]``
+  runs with zero network calls and sets ``evidence_mode="deterministic_replay"``
+  with ``hosted_acceptance_claim=false``.
+
 Exit codes:
   77 - Read-only inputs unavailable, corporate-action store not yet ingested,
        or no held/parked symbol of 青禾 / 衡岳 / 澄川 has had a corporate action
@@ -38,6 +46,32 @@ TARGET_PERSONAS = (
 )
 TARGET_PERSONA_IDS = frozenset(pid for _name, pid in TARGET_PERSONAS)
 MAX_INPUT_BYTES = 32 * 1024 * 1024
+VALID_EVIDENCE_MODES = frozenset({"hosted_live", "deterministic_replay"})
+NATURAL_WAIT_CODES = frozenset({
+    "no_target_persona_active_paper_binding",
+    "no_held_or_parked_taiwan_symbol_yet",
+    "no_held_or_parked_corporate_action_event_yet",
+    "corporate_action_store_unavailable",
+})
+
+
+def _verification_boundary(status: str, code: str = "", *, evidence_mode: str = "hosted_live") -> dict:
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    reasons = [code] if status in {"pending", "unverifiable"} and code else []
+    return {
+        "policy": "agents_2026_12_20_no_natural_wait",
+        "evidence_mode": evidence_mode,
+        "hosted_acceptance_claim": evidence_mode == "hosted_live" and status == "passed",
+        "blocking": status == "failed",
+        "operational_monitoring": {
+            "non_blocking": True,
+            "natural_event_wait": code in NATURAL_WAIT_CODES,
+            "reasons": reasons,
+        },
+        "historical_verdict_preserved": status,
+        "not_applicable_reasons": reasons,
+    }
 
 
 def _owner_json(url: str, token: str, tenant: str) -> dict:
@@ -160,7 +194,22 @@ def audit(
     corporate_action_root: str | Path,
     *,
     as_of_session: str | None = None,
+    target_personas: tuple[tuple[str, str], ...] | None = None,
+    evidence_mode: str = "hosted_live",
 ) -> tuple[int, dict]:
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    personas = TARGET_PERSONAS if target_personas is None else target_personas
+
+    def finish(code: int, payload: dict) -> tuple[int, dict]:
+        result = dict(payload)
+        result["verification_boundary"] = _verification_boundary(
+            str(result.get("status") or ""),
+            str(result.get("code") or ""),
+            evidence_mode=evidence_mode,
+        )
+        return code, result
+
     from services.execution.lean_runtime.paper_runtime import (
         ADJUSTABLE_CORPORATE_ACTION_KINDS,
         PaperExecutionAlgorithm,
@@ -183,7 +232,7 @@ def audit(
     parked_by_binding = snapshot.get("parked_decisions") or {}
 
     active_targets = []
-    for persona_name, persona_id in TARGET_PERSONAS:
+    for persona_name, persona_id in personas:
         matches = [
             b
             for b in catalog
@@ -192,20 +241,20 @@ def audit(
             and _binding_persona_id(b) == persona_id
         ]
         if len(matches) > 1:
-            return 1, {
+            return finish(1, {
                 "status": "failed",
                 "code": "paper_corporate_action_probe_active_binding_ambiguous",
                 "persona_id": persona_id,
-            }
+            })
         if len(matches) == 1:
             active_targets.append((persona_name, persona_id, matches[0]))
 
     if not active_targets:
-        return 77, {
+        return finish(77, {
             "status": "pending",
             "code": "no_target_persona_active_paper_binding",
-            "personas_checked": [pid for _n, pid in TARGET_PERSONAS],
-        }
+            "personas_checked": [pid for _n, pid in personas],
+        })
 
     end_day = (
         date.fromisoformat(as_of_session[:10])
@@ -225,12 +274,12 @@ def audit(
         ids = [item["binding_id"] for item in lineage]
         ledger_path = Path(state_root) / paper_account_state_filename(binding)
         if not ledger_path.is_file():
-            return 1, {
+            return finish(1, {
                 "status": "failed",
                 "code": "paper_corporate_action_probe_ledger_missing",
                 "persona_id": persona_id,
                 "runtime_id": runtime_id,
-            }
+            })
         ledger = _read_json(ledger_path)
         if (
             ledger.get("schema_version") != "paper_performance_ledger.v1"
@@ -238,20 +287,20 @@ def audit(
             or ledger.get("binding_lineage") != ids
             or ledger.get("binding_id") != ids[-1]
         ):
-            return 1, {
+            return finish(1, {
                 "status": "failed",
                 "code": "paper_corporate_action_probe_ledger_identity_mismatch",
                 "persona_id": persona_id,
                 "runtime_id": runtime_id,
-            }
+            })
         history = histories.get(runtime_id)
         if not isinstance(history, dict) or history.get("complete") is not True or not isinstance(history.get("events"), list):
-            return 1, {
+            return finish(1, {
                 "status": "failed",
                 "code": "paper_corporate_action_probe_history_incomplete",
                 "persona_id": persona_id,
                 "runtime_id": runtime_id,
-            }
+            })
 
         account_symbols: set[str] = set()
         account_dates: list[date] = []
@@ -310,12 +359,12 @@ def audit(
         )
 
     if not all_tw_symbols:
-        return 77, {
+        return finish(77, {
             "status": "pending",
             "code": "no_held_or_parked_taiwan_symbol_yet",
             "personas_checked": [c["persona_id"] for c in account_contexts],
             "symbols_checked": [],
-        }
+        })
 
     start_day = earliest_day
     if (end_day - start_day).days > MAX_SPAN_DAYS:
@@ -331,12 +380,12 @@ def audit(
             end_day.isoformat(),
         )
     except CorporateActionUnavailable:
-        return 77, {
+        return finish(77, {
             "status": "pending",
             "code": "corporate_action_store_unavailable",
             "personas_checked": [c["persona_id"] for c in account_contexts],
             "symbols_checked": sorted(all_tw_symbols),
-        }
+        })
 
     all_actions = [
         row
@@ -375,14 +424,14 @@ def audit(
             total_events_witnessed += len(replayed_ca_ids)
             actual_ca_ids = list(ledger.get("applied_corporate_action_ids") or [])
             if set(actual_ca_ids) != set(replayed_ca_ids):
-                return 1, {
+                return finish(1, {
                     "status": "failed",
                     "code": "paper_corporate_action_applied_ids_mismatch",
                     "persona_id": ctx["persona_id"],
                     "runtime_id": ctx["runtime_id"],
                     "expected_action_ids": replayed_ca_ids,
                     "actual_action_ids": actual_ca_ids,
-                }
+                })
             for field in ("cash", "initial_cash", "realized_pnl", "total_costs"):
                 actual = ledger.get(field)
                 if (
@@ -390,24 +439,24 @@ def audit(
                     or not isinstance(actual, (int, float))
                     or not math.isclose(actual, expected[field], rel_tol=1e-12, abs_tol=1e-8)
                 ):
-                    return 1, {
+                    return finish(1, {
                         "status": "failed",
                         "code": f"paper_corporate_action_{field}_mismatch",
                         "persona_id": ctx["persona_id"],
                         "runtime_id": ctx["runtime_id"],
-                    }
+                    })
             expected_holdings = {item["symbol"]: float(item["quantity"]) for item in expected["positions"]}
             actual_holdings = {k: float(v) for k, v in (ledger.get("holdings") or {}).items()}
             if set(expected_holdings) != set(actual_holdings) or any(
                 not math.isclose(actual_holdings[sym], expected_holdings[sym], rel_tol=1e-12, abs_tol=1e-8)
                 for sym in expected_holdings
             ):
-                return 1, {
+                return finish(1, {
                     "status": "failed",
                     "code": "paper_corporate_action_holdings_mismatch",
                     "persona_id": ctx["persona_id"],
                     "runtime_id": ctx["runtime_id"],
-                }
+                })
             verified_accounts.append(
                 {
                     "persona_id": ctx["persona_id"],
@@ -442,12 +491,12 @@ def audit(
                     or settled.get("status") != "expired_no_price"
                     or settled.get("reason") != "corporate_action_halt"
                 ):
-                    return 1, {
+                    return finish(1, {
                         "status": "failed",
                         "code": "paper_corporate_action_halt_expiry_mismatch",
                         "persona_id": ctx["persona_id"],
                         "decision_id": rec.get("decision_id"),
-                    }
+                    })
                 verified_parked.append(
                     {
                         "persona_id": ctx["persona_id"],
@@ -481,12 +530,12 @@ def audit(
                     or not math.isclose(float(settled.get("original_quantity", -1)), orig_qty, rel_tol=1e-12, abs_tol=1e-8)
                     or not math.isclose(float(settled.get("converted_quantity", -1)), expected_qty, rel_tol=1e-12, abs_tol=1e-8)
                 ):
-                    return 1, {
+                    return finish(1, {
                         "status": "failed",
                         "code": "paper_corporate_action_parked_conversion_mismatch",
                         "persona_id": ctx["persona_id"],
                         "decision_id": rec.get("decision_id"),
-                    }
+                    })
                 verified_parked.append(
                     {
                         "persona_id": ctx["persona_id"],
@@ -498,20 +547,20 @@ def audit(
                 )
 
     if total_events_witnessed == 0:
-        return 77, {
+        return finish(77, {
             "status": "pending",
             "code": "no_held_or_parked_corporate_action_event_yet",
             "personas_checked": [c["persona_id"] for c in account_contexts],
             "symbols_checked": sorted(all_tw_symbols),
-        }
+        })
 
-    return 0, {
+    return finish(0, {
         "status": "passed",
         "scope": "paper_corporate_action_quantity",
         "accounts": verified_accounts,
         "parked_decisions": verified_parked,
         "events_witnessed": total_events_witnessed,
-    }
+    })
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -521,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", help="Previously captured read-only owner export; no owner network reads")
+    parser.add_argument("--persona-ids", default=None, help="Offline --snapshot only: comma-separated persona IDs")
     parser.add_argument("--runtime-manager-url", default=os.getenv("PANTHEON_RUNTIME_MANAGER_URL"))
     parser.add_argument("--telemetry-url", default=os.getenv("PANTHEON_TELEMETRY_URL"))
     parser.add_argument("--signal-store-url", default=os.getenv("SIGNAL_STORE_URL"))
@@ -533,8 +583,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     raw_argv = sys.argv[1:] if argv is None else argv
+    if args.persona_ids is not None and not args.snapshot:
+        parser.error("--persona-ids requires --snapshot")
     if not raw_argv and (not args.state_root or not (args.runtime_manager_url and args.telemetry_url)):
-        print(json.dumps({"status": "unverifiable", "code": "paper_corporate_action_read_only_inputs_unavailable"}))
+        print(json.dumps({
+            "status": "unverifiable",
+            "code": "paper_corporate_action_read_only_inputs_unavailable",
+            "verification_boundary": _verification_boundary(
+                "unverifiable",
+                "paper_corporate_action_read_only_inputs_unavailable",
+                evidence_mode="hosted_live",
+            ),
+        }))
         return 77
     if not args.state_root:
         parser.error("--state-root or PANTHEON_PERFORMANCE_STATE_ROOT is required")
@@ -542,6 +602,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--snapshot or both --runtime-manager-url and --telemetry-url are required")
     if args.snapshot and ("--runtime-manager-url" in raw_argv or "--telemetry-url" in raw_argv):
         parser.error("choose one owner input mode")
+
+    mode = "deterministic_replay" if args.snapshot else "hosted_live"
+    target_personas = None
+    if args.persona_ids is not None:
+        ids = [item.strip() for item in args.persona_ids.split(",")]
+        if not ids or not all(ids) or len(set(ids)) != len(ids):
+            print(json.dumps({
+                "status": "failed",
+                "code": "paper_corporate_action_probe_invalid_persona_ids",
+                "verification_boundary": _verification_boundary(
+                    "failed",
+                    "paper_corporate_action_probe_invalid_persona_ids",
+                    evidence_mode=mode,
+                ),
+            }))
+            return 1
+        target_personas = tuple((pid, pid) for pid in ids)
 
     try:
         snapshot = (
@@ -558,9 +635,21 @@ def main(argv: list[str] | None = None) -> int:
             args.state_root,
             args.corporate_action_root,
             as_of_session=args.as_of,
+            target_personas=target_personas,
+            evidence_mode=mode,
         )
+        if args.snapshot:
+            payload["input_source"] = "offline_snapshot_replay"
     except (ValueError, KeyError, TypeError, OSError):
-        print(json.dumps({"status": "failed", "code": "paper_corporate_action_probe_audit_failed"}))
+        print(json.dumps({
+            "status": "failed",
+            "code": "paper_corporate_action_probe_audit_failed",
+            "verification_boundary": _verification_boundary(
+                "failed",
+                "paper_corporate_action_probe_audit_failed",
+                evidence_mode=mode,
+            ),
+        }))
         return 1
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return code

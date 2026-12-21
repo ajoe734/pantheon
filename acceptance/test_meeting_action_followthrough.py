@@ -1260,3 +1260,131 @@ def test_archived_search_readback_distinguishes_outage_denial_and_admitted_fixtu
     assert not unavail["passed"] and unavail["verdict"] == "unavailable"
     serialized = json.dumps(unavail)
     assert "internal-secret" not in serialized and "token=abc" not in serialized
+
+
+def test_verification_boundary_separates_hosted_pending_and_not_applicable():
+    missing = maf.check_chain(lambda p: None, None, None)
+    assert missing["verdict"] == "pending" and not missing["passed"]
+    assert missing["verification_boundary"] == {
+        "policy": "agents_2026_12_20_no_natural_wait",
+        "evidence_mode": "hosted_live",
+        "hosted_acceptance_claim": False,
+        "blocking": False,
+        "operational_monitoring": {
+            "non_blocking": True,
+            "natural_event_wait": True,
+            "reasons": ["m1_not_yet_observed"],
+        },
+        "historical_verdict_preserved": "pending",
+        "not_applicable_reasons": [],
+    }
+    valid = run(component_chain(), M2)
+    assert valid["passed"] and valid["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert valid["verification_boundary"]["hosted_acceptance_claim"] is True
+    assert valid["verification_boundary"]["not_applicable_reasons"] == [f"return_feedback:{TID}:not_applicable"]
+    with pytest.raises(ValueError, match="invalid_evidence_mode"):
+        maf.build_verification_boundary("passed", evidence_mode="synthetic")
+
+
+def _run_maf_replay_cli(tmp_path, bundle_text):
+    bundle_path = tmp_path / "meeting_replay.json"
+    bundle_path.write_text(bundle_text, encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, "-I", str(PROBE_PATH), "--replay", str(bundle_path)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+def test_meeting_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):
+    # Missing / unreadable bundle -> exit 1, blocking, never hosted accepted
+    missing_path = tmp_path / "does_not_exist.json"
+    res_missing = subprocess.run(
+        [sys.executable, "-I", str(PROBE_PATH), "--replay", str(missing_path)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    out_missing = json.loads(res_missing.stdout)
+    assert res_missing.returncode == 1 and out_missing["verdict"] == "unavailable"
+    assert out_missing["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_missing["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_missing["verification_boundary"]["blocking"] is True
+
+    # Malformed JSON -> exit 1
+    res_bad_json = _run_maf_replay_cli(tmp_path, "{not-json")
+    assert res_bad_json.returncode == 1 and json.loads(res_bad_json.stdout)["verdict"] == "unavailable"
+
+    # Empty / invalid bundle contract -> exit 1
+    res_contract = _run_maf_replay_cli(tmp_path, json.dumps({"operator_responses": {}}))
+    out_contract = json.loads(res_contract.stdout)
+    assert res_contract.returncode == 1 and out_contract["unavailable"] == ["Replay:invalid_bundle_contract"]
+    assert out_contract["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Empty / pending natural M2 (real redacted M1 shape without M2) -> exit 77, non-blocking monitoring
+    h = hosted()
+    pending_bundle = {
+        "input_source": "redacted_hosted_m1_without_m2",
+        "m1": M1,
+        "m2": None,
+        "scope": list(SCOPE),
+        "packet_ids": [PID],
+        "operator_responses": h["operator"],
+        "viewer_responses": {
+            **h["viewer"],
+            "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24": {
+                "data": [],
+                "page_info": {"next_page_token": None},
+            },
+        },
+    }
+    res_pending = _run_maf_replay_cli(tmp_path, json.dumps(pending_bundle))
+    out_pending = json.loads(res_pending.stdout)
+    assert res_pending.returncode == 77
+    assert out_pending["verdict"] == "pending" and out_pending["passed"] is False
+    assert out_pending["input_source"] == "redacted_hosted_m1_without_m2"
+    vb_pending = out_pending["verification_boundary"]
+    assert vb_pending["evidence_mode"] == "deterministic_replay"
+    assert vb_pending["hosted_acceptance_claim"] is False
+    assert vb_pending["blocking"] is False
+    assert vb_pending["operational_monitoring"]["non_blocking"] is True
+    assert vb_pending["operational_monitoring"]["natural_event_wait"] is True
+    assert vb_pending["historical_verdict_preserved"] == "pending"
+
+    # Invalid / corrupted data (viewer reads private ticket) -> exit 1, violation
+    bad_viewer = copy.deepcopy(pending_bundle)
+    bad_viewer["viewer_responses"][TP] = copy.deepcopy(h["operator"][TP])
+    res_bad = _run_maf_replay_cli(tmp_path, json.dumps(bad_viewer))
+    out_bad = json.loads(res_bad.stdout)
+    assert res_bad.returncode == 1 and out_bad["verdict"] == "violation"
+    assert f"unrelated_viewer_read_private_ticket:{TID}" in out_bad["failed"]
+    assert out_bad["verification_boundary"]["blocking"] is True
+    assert out_bad["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid deterministic two-meeting replay -> exit 0, hosted_acceptance_claim MUST remain False
+    chain = component_chain()
+    valid_bundle = {
+        "input_source": "synthetic_component_two_meeting_replay",
+        "m1": M1,
+        "m2": M2,
+        "scope": list(SCOPE),
+        "packet_ids": [PID, RPID],
+        "operator_responses": chain,
+        "viewer_responses": pending_bundle["viewer_responses"],
+    }
+    res_ok = _run_maf_replay_cli(tmp_path, json.dumps(valid_bundle))
+    out_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0
+    assert out_ok["passed"] is True and out_ok["verdict"] == "passed"
+    assert out_ok["input_source"] == "synthetic_component_two_meeting_replay"
+    assert out_ok["viewer_negative"]["denied_ticket_ids"] == [TID]
+    vb_ok = out_ok["verification_boundary"]
+    assert vb_ok["evidence_mode"] == "deterministic_replay"
+    assert vb_ok["hosted_acceptance_claim"] is False
+    assert vb_ok["blocking"] is False
+    assert vb_ok["operational_monitoring"]["natural_event_wait"] is False
+    assert vb_ok["not_applicable_reasons"] == [f"return_feedback:{TID}:not_applicable"]
+

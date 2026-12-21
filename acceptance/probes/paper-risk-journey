@@ -2,13 +2,21 @@
 # acceptance-owner: PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121
 """Bounded, GET-only hosted paper proof after viewer token exchange.
 
-No replay, repair, order submission or fixture generation. Missing fresh evidence
-fails (1) unless every finding is a no-fresh-sample finding, which is pending (77) and judged
-later by acceptance/paper_risk_journey_day.py; absent release/auth configuration skips (77).
+Under AGENTS 2026-12-20 No Natural-Event Waiting Gates:
+- Hosted mode (no args): no replay, repair, order submission or fixture generation.
+  Missing fresh natural evidence fails (1) unless every finding is a no-fresh-sample
+  finding, which stays pending (77) as non-blocking operational monitoring and is judged
+  later by acceptance/paper_risk_journey_day.py; absent release/auth configuration skips (77).
+- Deterministic offline L06 replay: ``--replay <bundle.json>`` runs with zero network
+  calls, zero real funds, and sets ``evidence_mode="deterministic_replay"`` with
+  ``hosted_acceptance_claim=false``.
 See acceptance/README.md.
 """
+import argparse
+import copy
 import importlib.machinery
 import importlib.util
+import json
 import math
 import os
 import re
@@ -31,6 +39,26 @@ CHECKS = {"broker_fill_qty", "broker_fill_price", "position_change", "cash_chang
 
 NO_SAMPLE_PREFIX = "no_fresh_governed_decision:"
 NO_SAMPLE_FINDINGS = {"no_fresh_pre_broker_rejection_with_amounts", "no_fresh_broker_position_cash_reconciled_fill"}
+VALID_EVIDENCE_MODES = frozenset({"hosted_live", "deterministic_replay"})
+
+
+def _verification_boundary(verdict_value, pending_list, *, evidence_mode="hosted_live"):
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    is_pending = verdict_value == "pending"
+    return {
+        "policy": "agents_2026_12_20_no_natural_wait",
+        "evidence_mode": evidence_mode,
+        "hosted_acceptance_claim": evidence_mode == "hosted_live" and verdict_value == "passed",
+        "blocking": verdict_value == "failed",
+        "operational_monitoring": {
+            "non_blocking": True,
+            "natural_event_wait": is_pending,
+            "reasons": list(pending_list) if is_pending else [],
+        },
+        "historical_verdict_preserved": verdict_value,
+        "not_applicable_reasons": [],
+    }
 
 
 def is_no_sample(finding):
@@ -81,7 +109,9 @@ def reconciliation_ok(event):
 
 
 def check(fetch, manifest_fetch, source_read, *, expected=binding.DEFAULT_PERSONAS,
-          backend_sha, frontend_sha, pool_policy_reader=None, now=None):
+          backend_sha, frontend_sha, pool_policy_reader=None, now=None, evidence_mode="hosted_live"):
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
     now = now or datetime.now(timezone.utc)
     manifest = manifest_fetch()
     version = fetch("/bff/version")
@@ -216,10 +246,124 @@ def check(fetch, manifest_fetch, source_read, *, expected=binding.DEFAULT_PERSON
     report["verdict"] = verdict(failed)
     report["pending"] = [f for f in failed if is_no_sample(f)] if report["verdict"] == "pending" else []
     report["exit_code"] = {"passed": 0, "pending": 77, "failed": 1}[report["verdict"]]
+    report["verification_boundary"] = _verification_boundary(
+        report["verdict"], report["pending"], evidence_mode=evidence_mode
+    )
     return report
 
 
-def main():
+def replay(bundle):
+    """Run deterministic offline L06 paper-risk-journey replay with zero network calls."""
+    def invalid(reason):
+        return {
+            "passed": False,
+            "verdict": "failed",
+            "exit_code": 1,
+            "failed": [f"replay_bundle_invalid:{reason}"],
+            "pending": [],
+            "verification_boundary": _verification_boundary(
+                "failed", [], evidence_mode="deterministic_replay"
+            ),
+        }
+
+    if not isinstance(bundle, dict):
+        return invalid("not_object")
+    input_source = bundle.get("input_source")
+    if not isinstance(input_source, str) or not input_source.strip():
+        return invalid("input_source")
+    try:
+        parsed_now = timestamp(bundle.get("now", ""))
+    except (ValueError, TypeError, AttributeError):
+        return invalid("now")
+    backend_sha = bundle.get("backend_sha")
+    frontend_sha = bundle.get("frontend_sha")
+    if not isinstance(backend_sha, str) or not isinstance(frontend_sha, str):
+        return invalid("sha_pair")
+    expected = bundle.get("expected")
+    if (not isinstance(expected, list) or not expected or len(expected) > 10
+            or not all(isinstance(pid, str) and pid.strip() for pid in expected)
+            or len(set(expected)) != len(expected)):
+        return invalid("expected")
+    manifest = bundle.get("manifest")
+    responses = bundle.get("responses")
+    sources = bundle.get("sources")
+    pool_policies = bundle.get("pool_policies")
+    if not isinstance(manifest, dict) or not isinstance(responses, dict) or not isinstance(sources, dict):
+        return invalid("payloads")
+    if pool_policies is not None and not isinstance(pool_policies, dict):
+        return invalid("pool_policies")
+
+    def fetch(path):
+        if path not in responses or not isinstance(responses[path], dict):
+            raise RuntimeError("http_404")
+        return copy.deepcopy(responses[path])
+
+    def source_read(eid, _tenant):
+        if eid not in sources or not isinstance(sources[eid], dict):
+            raise RuntimeError("http_404")
+        return copy.deepcopy(sources[eid])
+
+    pool_reader = None
+    if pool_policies is not None:
+        def pool_reader(pool):
+            pid = pool.get("pool_id")
+            if pid not in pool_policies or not isinstance(pool_policies[pid], dict):
+                raise RuntimeError("http_404")
+            return copy.deepcopy(pool_policies[pid])
+
+    report = check(
+        fetch,
+        lambda: copy.deepcopy(manifest),
+        source_read,
+        expected=tuple(expected),
+        backend_sha=backend_sha,
+        frontend_sha=frontend_sha,
+        pool_policy_reader=pool_reader,
+        now=parsed_now,
+        evidence_mode="deterministic_replay",
+    )
+    report["input_source"] = input_source.strip()
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replay", help="Offline deterministic L06 replay bundle JSON (zero network calls)")
+    args = parser.parse_args(argv)
+    if args.replay is not None:
+        try:
+            raw = Path(args.replay).read_bytes()
+            if len(raw) > binding.MAX_BYTES:
+                raise ValueError("replay_bundle_too_large")
+            bundle = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            report = {
+                "passed": False,
+                "verdict": "failed",
+                "exit_code": 1,
+                "failed": ["replay_bundle_invalid:unreadable"],
+                "pending": [],
+                "verification_boundary": _verification_boundary(
+                    "failed", [], evidence_mode="deterministic_replay"
+                ),
+            }
+            print(json.dumps(report, sort_keys=True, ensure_ascii=False))
+            return 1
+        try:
+            report = replay(bundle)
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            report = {
+                "passed": False,
+                "verdict": "failed",
+                "exit_code": 1,
+                "failed": ["replay_bundle_invalid:evaluation_error"],
+                "pending": [],
+                "verification_boundary": _verification_boundary(
+                    "failed", [], evidence_mode="deterministic_replay"
+                ),
+            }
+        print(json.dumps(report, sort_keys=True, ensure_ascii=False))
+        return report["exit_code"]
     required = ("ACCEPTANCE_FE_URL", "ACCEPTANCE_BACKEND_SHA", "ACCEPTANCE_FRONTEND_SHA")
     missing = [key for key in required if not os.environ.get(key)]
     if missing:

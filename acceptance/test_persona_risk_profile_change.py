@@ -170,3 +170,272 @@ def test_probe_main_is_read_only_and_skips_without_requests_when_unset(monkeypat
     assert calls
     for method, path in calls:
         assert method == "GET" or (method == "POST" and path == "/bff/auth/dev-login"), (method, path)
+
+
+def test_profile_verification_boundary_and_replay_cli_controls(tmp_path):
+    import subprocess
+    import sys
+
+    # Hosted run carries hosted_live boundary without leaking persona/pool/approval IDs
+    hosted_ok = check(fixture(False))
+    assert hosted_ok["passed"] is True
+    vb_ok = hosted_ok["verification_boundary"]
+    assert vb_ok["evidence_mode"] == "hosted_live"
+    assert vb_ok["hosted_acceptance_claim"] is True
+    assert vb_ok["operational_monitoring"]["operator_isolated_input_required"] is True
+    assert "fixture-persona" not in json.dumps(vb_ok)
+    assert "fixture-pool" not in json.dumps(vb_ok)
+    assert "fixture-owner-approval" not in json.dumps(vb_ok)
+
+    hosted_bad = fixture(False)
+    hosted_bad["/api/v1/approval-decisions"]["data"][0]["decision"] = "rejected"
+    bad_report = check(hosted_bad)
+    assert bad_report["passed"] is False
+    assert bad_report["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert bad_report["verification_boundary"]["blocking"] is True
+
+    def cli(bundle_path):
+        return subprocess.run(
+            [sys.executable, "-I", str(path), "--replay", str(bundle_path)],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    # Missing file -> exit 1
+    res_missing = cli(tmp_path / "missing.json")
+    out_missing = json.loads(res_missing.stdout)
+    assert res_missing.returncode == 1 and out_missing["passed"] is False
+    assert out_missing["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_missing["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Missing/blank expected_persona_ids -> exit 77, zero fetches, skipped
+    for raw_ids in (None, "", "   ", []):
+        p = tmp_path / "skip_ids.json"
+        p.write_text(json.dumps({
+            "input_source": "isolated_empty_ids_replay",
+            "now": NOW.isoformat(),
+            "expected_persona_ids": raw_ids,
+            "responses": {},
+        }), encoding="utf-8")
+        res_skip = cli(p)
+        out_skip = json.loads(res_skip.stdout)
+        assert res_skip.returncode == 77
+        assert out_skip["skipped"] is True and out_skip["passed"] is False
+        assert out_skip["reason"] == "explicit_isolated_personas_required"
+        assert out_skip["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+        assert out_skip["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out_skip["verification_boundary"]["blocking"] is False
+        assert out_skip["verification_boundary"]["not_applicable_reasons"] == ["explicit_isolated_personas_required"]
+
+    # Invalid cases: >3 personas, duplicate, live account, rejected approval
+    for label, expected_ids, mutate in (
+        ("too_many", ["p1", "p2", "p3", "p4"], None),
+        ("duplicate", ["p1", "p1"], None),
+        ("live_mode", ["fixture-persona"], lambda d: d["/bff/personas/fixture-persona"]["data"].update(capitalMode="live")),
+        ("rejected_approval", ["fixture-persona"], lambda d: d["/api/v1/approval-decisions"]["data"][0].update(decision="rejected")),
+    ):
+        payload = fixture(False)
+        if mutate:
+            mutate(payload)
+        p = tmp_path / f"bad_{label}.json"
+        p.write_text(json.dumps({
+            "input_source": f"isolated_bad_{label}",
+            "now": NOW.isoformat(),
+            "expected_persona_ids": expected_ids,
+            "responses": payload,
+        }), encoding="utf-8")
+        res_bad = cli(p)
+        out_bad = json.loads(res_bad.stdout)
+        assert res_bad.returncode == 1 and out_bad["passed"] is False, label
+        assert out_bad["verification_boundary"]["blocking"] is True
+        assert out_bad["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid effective and pending_approval isolated paper replays -> exit 0, hosted_acceptance_claim False
+    for pending_mode in (False, True):
+        payload = fixture(pending_mode)
+        p = tmp_path / f"valid_{pending_mode}.json"
+        p.write_text(json.dumps({
+            "input_source": f"isolated_paper_replay_{'pending' if pending_mode else 'effective'}",
+            "now": NOW.isoformat(),
+            "expected_persona_ids": ["fixture-persona"],
+            "responses": payload,
+            "owner_reads": {
+                "capital:fixture-pool:fixture-tenant": {
+                    "allow_new_or_increased_risk": False,
+                    "allow_risk_reducing_actions": True,
+                }
+            },
+        }), encoding="utf-8")
+        res_ok = cli(p)
+        out_ok = json.loads(res_ok.stdout)
+        assert res_ok.returncode == 0 and out_ok["passed"] is True, out_ok
+        assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+        assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out_ok["verification_boundary"]["blocking"] is False
+        assert "fixture-persona" not in json.dumps(out_ok["verification_boundary"])
+
+
+def test_member_book_official_open_replay_cli_missing_empty_invalid_and_valid(tmp_path):
+    import subprocess
+    import sys
+
+    oo_path = Path(__file__).parent / "probes/persona-member-book-official-open"
+    pid = "persona-6507750312870d03a241"
+    ref = "artifact-persona-paper-6507750312870d03a241-v1"
+    observed_at = "2026-12-03T11:00:00Z"
+    probe_now = "2026-12-03T12:00:00Z"
+
+    # Missing env -> exit 77, zero network calls
+    res_env = subprocess.run(
+        [sys.executable, "-I", str(oo_path)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_env.returncode == 77 and "skipped" in res_env.stdout
+
+    def cli(bundle_path):
+        return subprocess.run(
+            [sys.executable, "-I", str(oo_path), "--replay", str(bundle_path)],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    # Missing / malformed bundle -> exit 1, no top-level reason
+    res_missing = cli(tmp_path / "missing.json")
+    out_missing = json.loads(res_missing.stdout)
+    assert res_missing.returncode == 1 and out_missing["passed"] is False and "reason" not in out_missing
+    assert out_missing["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_missing["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_missing["verification_boundary"]["blocking"] is True
+
+    # Empty active members (matches hosted 50673380577 shape) -> exit 77, no_member_books_to_check
+    empty_path = tmp_path / "oo_empty.json"
+    empty_path.write_text(json.dumps({
+        "input_source": "hosted_empty_active_members_replay",
+        "now": probe_now,
+        "responses": {
+            "/bff/personas?page_size=200": {"data": {"items": [{"id": pid, "lifecycle_state": "paper_running"}]}},
+            f"/bff/personas/{pid}": {
+                "meta": {"surfaces": {"strategy_pool": {"status": "ok"}, "member_virtual_books": {"status": "ok", "observed_at": observed_at}}},
+                "data": {"ownerLifecycleState": "paper_running", "strategyPool": {"current": {"members": []}, "memberVirtualBooks": []}},
+            },
+        },
+    }), encoding="utf-8")
+    res_empty = cli(empty_path)
+    out_empty = json.loads(res_empty.stdout)
+    assert res_empty.returncode == 77 and out_empty["skipped"] is True and out_empty["passed"] is False
+    assert out_empty["reason"] == "no_member_books_to_check"
+    assert out_empty["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_empty["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_empty["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is True
+    assert out_empty["verification_boundary"]["not_applicable_reasons"] == ["no_member_books_to_check"]
+
+    def make_responses(latest_bar, fill_price):
+        return {
+            "/bff/personas?page_size=200": {"data": {"items": [{"id": pid, "lifecycle_state": "paper_running"}]}},
+            f"/bff/personas/{pid}": {
+                "meta": {"surfaces": {"strategy_pool": {"status": "ok"}, "member_virtual_books": {"status": "ok", "observed_at": observed_at}}},
+                "data": {
+                    "ownerLifecycleState": "paper_running",
+                    "strategyPool": {
+                        "current": {"members": [{"artifact_ref": ref, "stage": "active"}]},
+                        "memberVirtualBooks": [{
+                            "artifact_ref": ref,
+                            "status": "ok",
+                            "book": {
+                                "official_open": {
+                                    "completed": 1,
+                                    "no_official_open": [],
+                                    "latest_official_bar": latest_bar,
+                                    "unresolved": [],
+                                    "observations": [{"symbol": "2317.TW", "count": 1, "first_session": "2026-12-03"}],
+                                },
+                                "open_mismatch": [],
+                                "fills": [{
+                                    "symbol": "2317.TW",
+                                    "decision_time": "2026-12-02T05:30:00Z",
+                                    "fill_time": "2026-12-03T05:30:00Z",
+                                    "price": fill_price,
+                                    "filled": True,
+                                    "reason": None,
+                                    "decided_exposure": 1.0,
+                                    "exposure_after": 1.0,
+                                }],
+                            },
+                        }],
+                    },
+                },
+            },
+            f"/bff/management/trade-journeys?tenant_id=tenant-dev&environment=paper&include_probe=true&page_size=200&persona_id={pid}&from=2026-11-26T00%3A00%3A00%2B08%3A00": {
+                "data": {"items": [{"journey_id": "tj-replay-1", "symbol": "2317.TW", "filled_quantity": 10}]},
+                "page_info": {"next_page_token": None},
+                "meta": {"read_state": "formal"},
+            },
+            "/bff/management/trade-journeys/tj-replay-1?tenant_id=tenant-dev&environment=paper": {
+                "data": {
+                    "symbol": "2317.TW",
+                    "read_state": "formal",
+                    "stage_events": {
+                        "trade_decision": {"execution_target_bar_start": "2026-12-03T09:00:00+08:00"},
+                        "fill_management": {
+                            "event_type": "paper_fill_simulated",
+                            "stage_status": "succeeded",
+                            "symbol": "2317.TW",
+                            "side": "buy",
+                            "price": 217.5,
+                            "fill_quantity": 10,
+                        },
+                    },
+                },
+                "meta": {"read_state": "formal"},
+            },
+        }
+
+    # Stale/missing watermark -> exit 77, pending
+    stale_path = tmp_path / "oo_stale.json"
+    stale_path.write_text(json.dumps({
+        "input_source": "synthetic_stale_watermark_replay",
+        "now": probe_now,
+        "responses": make_responses(None, 217.5),
+    }), encoding="utf-8")
+    res_stale = cli(stale_path)
+    out_stale = json.loads(res_stale.stdout)
+    assert res_stale.returncode == 77 and out_stale["skipped"] is True
+    assert out_stale["reason"] == "member_books_pending_the_latest_official_bar"
+    assert out_stale["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Settlement price mismatch -> exit 1, no top-level reason
+    mismatch_path = tmp_path / "oo_mismatch.json"
+    mismatch_path.write_text(json.dumps({
+        "input_source": "synthetic_settlement_mismatch_replay",
+        "now": probe_now,
+        "responses": make_responses("2026-12-03", 216.0),
+    }), encoding="utf-8")
+    res_bad = cli(mismatch_path)
+    out_bad = json.loads(res_bad.stdout)
+    assert res_bad.returncode == 1 and out_bad["passed"] is False and "reason" not in out_bad
+    assert out_bad["failed"][pid][0].startswith("fill_price_not_settlement:")
+    assert out_bad["verification_boundary"]["blocking"] is True
+    assert out_bad["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid deterministic replay -> exit 0, hosted_acceptance_claim False, no official_receipt
+    valid_path = tmp_path / "oo_valid.json"
+    valid_path.write_text(json.dumps({
+        "input_source": "synthetic_official_open_valid_replay",
+        "now": probe_now,
+        "responses": make_responses("2026-12-03", 217.5),
+    }), encoding="utf-8")
+    res_ok = cli(valid_path)
+    out_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0 and out_ok["passed"] is True and out_ok["books_checked"] == 1
+    assert out_ok["input_source"] == "synthetic_official_open_valid_replay"
+    assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "official_receipt" not in res_ok.stdout
+

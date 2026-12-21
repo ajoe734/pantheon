@@ -71,6 +71,12 @@ exits 77 with reason no_member_books_to_check.
 open_mismatch entries (a recorded open that differs from the official one) are reported, not failed.
 The probe never rolls back a release.
 
+Under AGENTS 2026-12-20 No Natural-Event Waiting Gates:
+- Hosted mode: ``no_member_books_to_check`` and ``member_books_pending_the_latest_official_bar``
+  stay skipped (exit 77) as non-blocking operational monitoring and are never rewritten to passed.
+- Deterministic offline L15 replay: ``--replay <bundle.json>`` runs with zero network calls and sets
+  ``verification_boundary.evidence_mode="deterministic_replay"`` with ``hosted_acceptance_claim=false``.
+
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory
 and is never printed. GET only apart from that exchange.
 Exit 0 passed, 1 failed (any structural failure, or a judged book that is wrong), 77 skipped (a required
@@ -78,6 +84,8 @@ variable is missing, or with zero failures a book is still pending or no book wa
 """
 from __future__ import annotations
 
+import argparse
+import copy
 import json
 import math
 import os
@@ -86,11 +94,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_FE_URL",
             "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
 PENDING = "member_books_pending_the_latest_official_bar"
 NO_MEMBER_BOOKS = "no_member_books_to_check"
+VALID_EVIDENCE_MODES = frozenset({"hosted_live", "deterministic_replay"})
+MAX_REPLAY_BYTES = 8 * 1024 * 1024
 TAIPEI = timezone(timedelta(hours=8))
 # First session whose official opens the runtime completes (the 2026-12-03 Dev release); a book whose own
 # watermark is older has not read any official bar of the completed-open runtime yet.
@@ -508,11 +519,34 @@ def _member_books_observed_at(detail):
 
 
 
-def _book_pending(ref, book, observed_at, now):
+def _verification_boundary(report, *, evidence_mode="hosted_live"):
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    has_failed = bool(report.get("failed"))
+    is_skipped = bool(report.get("skipped")) and not has_failed
+    raw_verdict = "failed" if has_failed else ("skipped" if is_skipped else "passed")
+    reasons = [report["reason"]] if is_skipped and report.get("reason") else []
+    return {
+        "policy": "agents_2026_12_20_no_natural_wait",
+        "evidence_mode": evidence_mode,
+        "hosted_acceptance_claim": evidence_mode == "hosted_live" and bool(report.get("passed")) and not has_failed,
+        "blocking": has_failed,
+        "operational_monitoring": {
+            "non_blocking": True,
+            "natural_event_wait": is_skipped,
+            "reasons": reasons,
+        },
+        "historical_verdict_preserved": raw_verdict,
+        "not_applicable_reasons": reasons,
+    }
+
+
+def _book_pending(ref, book, observed_at, now, *, min_watermark=None):
     """The pending entry of one book (never a failure), or None when the book is judged."""
+    floor = MIN_WATERMARK if min_watermark is None else min_watermark
     latest = _latest(book)
-    if latest is None or latest < MIN_WATERMARK:
-        return f"{ref}:official_watermark_stale:latest_official_bar={latest or 'missing'}:minimum={MIN_WATERMARK}"
+    if latest is None or latest < floor:
+        return f"{ref}:official_watermark_stale:latest_official_bar={latest or 'missing'}:minimum={floor}"
     sessions = sorted({_session(f.get("fill_time")) for f in book.get("fills") or [] if isinstance(f, dict)} - {None})
     if len(sessions) >= 2 and latest < sessions[-2]:
         return (f"{ref}:official_watermark_behind_fills:latest_official_bar={latest}"
@@ -524,7 +558,10 @@ def _book_pending(ref, book, observed_at, now):
     return None
 
 
-def run(fetch, *, now=None) -> dict:
+def run(fetch, *, now=None, evidence_mode="hosted_live", minimum_watermark=None) -> dict:
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    min_wm = MIN_WATERMARK if minimum_watermark is None else minimum_watermark
     now = now or datetime.now(timezone.utc)
     personas = _all_personas(fetch)
     trading, observed_at_by_persona, failed, read = {}, {}, {}, 0
@@ -559,7 +596,7 @@ def run(fetch, *, now=None) -> dict:
         obs_at = observed_at_by_persona.get(pid)
         ready = []
         for ref, book in books:
-            why = _book_pending(ref, book, obs_at, now)
+            why = _book_pending(ref, book, obs_at, now, min_watermark=min_wm)
             if why:
                 pending.setdefault(pid, []).append(why)
             else:
@@ -591,7 +628,7 @@ def run(fetch, *, now=None) -> dict:
     for pid in trading:
         results[pid] = ("failed" if pid in failed else "pending" if pid in pending
                         else "no_active_members" if pid in empty_pools else "ok")
-    report = {"probe_time": now.isoformat(), "minimum_watermark": MIN_WATERMARK,
+    report = {"probe_time": now.isoformat(), "minimum_watermark": min_wm,
               "latest_official_bar": max(bars) if bars else None,
               "personas_listed": len(personas), "personas_read": read, "trading_personas": len(trading),
               "books_expected": expected, "books_checked": checked, "results": dict(sorted(results.items())),
@@ -601,14 +638,62 @@ def run(fetch, *, now=None) -> dict:
               "settlement_attribution_start": SETTLEMENT_ATTRIBUTION_START, "legacy_not_settlement_judged": legacy}
     if failed:
         report.update(skipped=False, passed=False)
+        report["verification_boundary"] = _verification_boundary(report, evidence_mode=evidence_mode)
         return report
     report["skipped"] = bool(pending)
     if report["skipped"]:
         report["reason"] = PENDING
     if not pending and checked == 0:
         report.update(skipped=True, passed=False, reason=NO_MEMBER_BOOKS)
+        report["verification_boundary"] = _verification_boundary(report, evidence_mode=evidence_mode)
         return report
     report["passed"] = checked > 0 and not pending
+    report["verification_boundary"] = _verification_boundary(report, evidence_mode=evidence_mode)
+    return report
+
+
+def replay(bundle):
+    """Run deterministic offline L15 member-book official-open replay with zero network calls."""
+    def invalid(reason):
+        report = {
+            "passed": False,
+            "skipped": False,
+            "failed": {"_replay": [f"replay_bundle_invalid:{reason}"]},
+            "pending": {},
+            "books_checked": 0,
+            "books_expected": 0,
+            "results": {},
+            "no_active_members": [],
+            "decision_not_judged_multi_member": [],
+            "open_mismatch": [],
+        }
+        report["verification_boundary"] = _verification_boundary(report, evidence_mode="deterministic_replay")
+        return report
+
+    if not isinstance(bundle, dict):
+        return invalid("not_object")
+    input_source = bundle.get("input_source")
+    responses = bundle.get("responses")
+    if not isinstance(input_source, str) or not input_source.strip() or not isinstance(responses, dict):
+        return invalid("bundle_contract")
+    parsed_now = _instant(bundle.get("now"))
+    if parsed_now is None:
+        return invalid("now")
+    min_wm = bundle.get("minimum_watermark")
+    if min_wm is not None and (not isinstance(min_wm, str) or not min_wm.strip()):
+        return invalid("minimum_watermark")
+
+    def fetch(path):
+        if path not in responses or not isinstance(responses[path], dict):
+            raise RuntimeError("http_404")
+        return copy.deepcopy(responses[path])
+
+    try:
+        report = run(fetch, now=parsed_now, evidence_mode="deterministic_replay",
+                     minimum_watermark=min_wm.strip() if isinstance(min_wm, str) else None)
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        return invalid("evaluation_error")
+    report["input_source"] = input_source.strip()
     return report
 
 
@@ -623,7 +708,32 @@ def _request(request):
         raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replay", help="Offline deterministic L15 replay bundle JSON (zero network calls)")
+    args = parser.parse_args(argv)
+    if args.replay is not None:
+        try:
+            raw = Path(args.replay).read_bytes()
+            if len(raw) > MAX_REPLAY_BYTES:
+                raise ValueError("replay_bundle_too_large")
+            bundle = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            report = {
+                "passed": False,
+                "skipped": False,
+                "failed": {"_replay": ["replay_bundle_invalid:unreadable"]},
+                "pending": {},
+                "books_checked": 0,
+            }
+            report["verification_boundary"] = _verification_boundary(report, evidence_mode="deterministic_replay")
+            print(json.dumps(report, sort_keys=True))
+            return 1
+        report = replay(bundle)
+        print(json.dumps(report, sort_keys=True))
+        if report.get("skipped"):
+            return 77
+        return 0 if report["passed"] else 1
     missing = [name for name in REQUIRED if not os.environ.get(name, "").strip()]
     if missing:
         print("skipped: missing " + ", ".join(missing))
