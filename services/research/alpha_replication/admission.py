@@ -152,6 +152,15 @@ class ReplicationAdmissionStore:
                 entries = [e for e in entries if e.get("tenant_id") == tenant_id]
             return [dict(e) for e in entries]
 
+    def tenant_snapshot(self, tenant_id: str) -> tuple[set[str], list[dict[str, Any]]]:
+        """Read source identities and admissions at one cut, before queue joins."""
+        tenant_id = _require_text(tenant_id, "tenant_id")
+        with self._lock_context():
+            entries = self._read()
+        specs = {_require_text(e.get("strategy_spec_id"), "strategy_spec_id")
+                 for e in entries if e.get("tenant_id") == tenant_id}
+        return specs, [dict(e) for e in entries if e.get("tenant_id") == tenant_id]
+
     def _read(self) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
