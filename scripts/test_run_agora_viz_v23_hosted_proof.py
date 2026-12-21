@@ -1399,6 +1399,40 @@ def _release_evidence():
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def test_v5_fixture_matches_the_complete_plugin_120_build():
+    """Exercise preflight locally with the #1247 build and the actual v5 release."""
+    from agora import widget_registry
+
+    path = EVIDENCE_DIR.parent / "BE-PLUGIN-120-REGISTRY-RELEASE-20261221" / "evidence.json"
+    evidence = json.loads(path.read_bytes())
+    frontend = evidence["frontend"]
+    build = frontend["plugin_manifest"]
+    emitted = (json.dumps(build, indent=2) + "\n").encode()
+    assert hashlib.sha256(emitted).hexdigest() == frontend["build_manifest_sha256"]
+    rows = verifier.parse_plugin_manifest(build)
+    assert [row["plugin_version"] for row in rows] == ["1.0.0", "1.1.0", "1.2.0"]
+    graph = build["artifacts"][2]
+    assert rows[2]["artifact_digest"] == frontend["artifact_digest"]
+    version = "widget_registry.v5"
+    checksum = evidence["registry"]["sha256"]
+    entries, _ = widget_registry.resolve_registry_pin(version, checksum)
+    desc = entries["candidate_funnel"]["plugin"]
+    assert desc["source_digest"] == graph["source_digest"] == frontend["source_digest"]
+
+    widget = _load("fixtures.json")["plugin_widget_payload"]
+    pin = {**rows[2], "host_api_version": graph["host_api_version"]}
+    widget.update(registryVersion=version, registryChecksum=checksum, plugin={**pin, "config": {}},
+                  dependencyPins={"registry": {"version": version, "checksum": checksum}, "plugin": pin})
+    expected = {"registry_release": version, "plugin_artifacts": rows}
+    ctx = make_ctx(ContractBff(), {"plugin_widget_payload": widget}, expected)
+    observed = {**runner.expected_pair(ctx), "bff_version_sha": BE, "deployment_state": "deployed",
+                "registry_release_sha256": checksum}
+    runner.check_plugin_fixture(ctx, observed, build)
+    widget["plugin"]["artifact_digest"] = pin["artifact_digest"] = graph["source_digest"]
+    with pytest.raises(runner.ProofError, match="PLUGIN_DIGEST_MISMATCH"):
+        runner.check_plugin_fixture(ctx, observed, build)
+
+
 def test_committed_identity_matches_registry_and_complete_push_build():
     proof = _release_evidence()
     static = _load("static-evidence.json")

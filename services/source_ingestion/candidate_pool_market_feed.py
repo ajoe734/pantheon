@@ -770,10 +770,12 @@ def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[di
     from .feature_catalogue import FeatureCatalogueError, observations_from_row, parse_time
 
     out: dict[str, list[dict[str, Any]]] = {}
-    # Each fundamentals run repeats history. Hold one version per field, not
-    # one per row (a later filing can omit a field). Dataset is fixed per call.
+    # Each fundamentals run repeats history. Hold one latest-ingest version per
+    # (symbol, field, event_time, effective_avail) — not per row (a later filing
+    # can omit a field) — while keeping distinct available_time restatements in
+    # chronological order. Dataset is fixed per call.
     fundamental = dataset in _FUNDAMENTALS
-    latest: dict[tuple[str, str, str], tuple[datetime, dict[str, Any]]] = {}
+    latest: dict[tuple[str, str, str, datetime], tuple[datetime, dict[str, Any]]] = {}
     if fundamental:
         paths = sorted(paths)  # Stable first file wins an exact ingest tie.
     for path in paths:
@@ -809,7 +811,7 @@ def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[di
                 cat_avail = parse_time(obs["available_time"])
                 effective_avail = stored_avail if stored_avail > cat_avail else cat_avail
                 obs["available_time"] = effective_avail.isoformat().replace("+00:00", "Z")
-                key = (symbol, obs["field"], obs["event_time"])
+                key = (symbol, obs["field"], obs["event_time"], effective_avail)
                 held = latest.get(key)
                 if held is not None and held[0] >= stamp:
                     continue

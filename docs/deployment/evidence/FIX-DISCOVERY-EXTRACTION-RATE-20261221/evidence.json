@@ -1,0 +1,88 @@
+{
+  "task_id": "FIX-DISCOVERY-EXTRACTION-RATE-20261221",
+  "class": "RC2 WP2.1 Discovery P08, unchanged-article refetch and L2 accounting",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_dev_sha": "6a5b518e423a743146a867279aec86cb90cbf7d5",
+  "runtime_commit": "d4e421a0267ea64f67195a93691e7b0fc9fcf5a6",
+  "finding": "Keep the over-limit verdict. A second worker can reserve a duplicate extraction before the first version publishes its answer. Reproduced offline. The report cannot identify how many hosted calls, if any, overlapped.",
+  "observed": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50715244078",
+    "artifact_id": 17403287850,
+    "source": "acceptance-state-verdict.json, probe:discovery-pipeline",
+    "generated_at": "2026-12-21T03:06:36Z",
+    "backend_and_probe": "9dc10d434080966a4714e828a3810659685c4a7a",
+    "frontend": "7f026ba82688f979f13ee1602fe02a24e888c009",
+    "hypothesis_cards": {
+      "reason": "llm_calls_per_source_over_limit",
+      "values": {
+        "calls_today": 53,
+        "unsent_calls_today": 1,
+        "cap": 400,
+        "distinct_sources": 31,
+        "calls_per_source": 1.71,
+        "limit": 1.5,
+        "compile_calls": 5,
+        "extraction_calls_per_source": 1.548,
+        "calls_per_source_basis": "extraction"
+      }
+    },
+    "no_fallback_drafts": {
+      "drafts_last_24h": 0,
+      "examined": "newest owner card sample (at most 50)"
+    },
+    "interpretation": [
+      "The service-wide UTC-day counter is already net of proven unsent refunds. Count 53 - 5 = 48 extraction reservations. The single unsent has no stage here. Never subtract it twice. Timeouts, ambiguous failures and interrupted reservations can count without a usable answer.",
+      "The denominator counts source IDs with any charged step that UTC day, including compile-only sources. Different versions do not increase it. 48/31 rounds to 1.548. At 31 sources even 47/31 exceeds 1.5. The 17 excess over one per source cannot be classified as duplicates from totals.",
+      "The weekday-adjusted newest card sample, tenant rolling closures and service UTC-day spend have different coverage. The rate fails before the verified-card check. Zero sampled drafts gives no causal attribution to extraction, compilation or the current release."
+    ]
+  },
+  "offline_replay": {
+    "environment": "Temporary SQLite stores, existing test fixtures and fake transports only. No model, hosted mutation, new business data or deployment.",
+    "accounting": "test_discovery_rate_replay_by_reservation_day exercises a possible allocation of the counters. Reserve once for 31 source keys, a second version for 17 and compile for five of those. Reserve once more and refund after reopening across UTC midnight, separately for each possible unsent step. read_discovery_summary returns the observed split in both cases and one compile-only source on the next day. No inference about actual hosted versions.",
+    "gate": "In a separate isolated run project the owner counts, cap, distinct sources and llm_calls into the board with an empty card sample. The unchanged stage_hypothesis_cards returned the exact failure values from artifact 17403287850. One additional compile-only source gives 48/32 = 1.5 and fails next at no_verified_hypothesis_card_last_24h with zero ritual events in the local fixture. Filling the remaining budget accepts 400 and refuses 401. Exit 0.",
+    "overlap_before": "test_refetch_during_extraction_waits_for_answer_without_blocking_other_sources failed both cases on base, exit 1. Inside the first transport, a second worker enqueued the same revision twice and another source. With limit 1 the peer spent call two on the refetch while the other source waited. The two calls used the same input in the unchanged case. An actual text revision legitimately needs the second call.",
+    "overlap_after": "Within the existing immediate claim transaction, exclude an external text version while a started version of the same tenant and source holds a lease without a seed. Before LIMIT, all claim paths can still select unrelated jobs. Preserve the pending job at zero attempts. After restart an unchanged refetch reuses the abstention, while a changed input makes its call. Totals including the other source are 2 and 3 respectively.",
+    "midnight": "Replay test_midnight_refetch_cannot_reset_day_before_same_source_unsent_refund with base and patched queue implementations. Day D transport refuses before sending while D+1 admits the same source. Base (calls, sources, unsent) was (0,1,1) on D, now (0,0,1). D+1 stays (1,1,0). This past-day denominator bias would lower a ratio. It cannot explain the high observed ratio.",
+    "controls": "Duplicate enqueue retains the job ID. An abandoned lease recovers without refunding uncertain spend. Placeholder leases, other tenants, internal notes and committed Registry replay remain eligible. Existing 3/day per source, 6 lifetime within retention, final compiler slot, typed retries and daily cap are unchanged.",
+    "composition": "#9092 made compiler outcome and draft writes atomic. #9110 added queue maintenance after the sampled backend. Reproduction includes both. No edits to either mechanism, the ledger, controller, BFF or #9126 acceptance reporting."
+  },
+  "attribution_limit": "To classify the hosted 48, use existing redacted records only, if available. Correlate UTC reservation day and time, step, refund proof, pseudonymous tenant/source, version and input digest, job and started lease interval, retry reason, answer or reuse event and release switch. A shared key and overlapping starts before a cached answer would support this mechanism. Mark missing joins unknown. No natural-event gate.",
+  "runtime_budget": {
+    "cadence": "Existing 60 s controller tick, normally one L2 claim at a time. No added job, writer, stored field, event or schedule. The extra read uses the existing partial leased-row index, once per evaluated text candidate. Seven traced claim queries kept the base outer access paths.",
+    "scale": "Observed 53 net reservations and 31 sources. No measured hosted concurrent lease count. Existing one snapshot and outbox identity per version, inbox on claim. Added persistent rows and bytes per day both zero. Daily budget 400 in the sample.",
+    "retention": "docs/operations/storage-manifest.json /data/source-ingest/distill_job_queue.jsonl. Prior report 50606980900 measured 923766784 bytes and +1346596 bytes/day before #9110. Reclaimable main file target 100000000 bytes. Existing tick prunes up to 500 terminal payloads after 7 days and examines up to 500 resolved letters after 30 days, with guarded compaction. Active jobs and deduplication identities remain protected.",
+    "manifest_sync_required": false
+  },
+  "residual_findings_outside_scope": [
+    "RC2 accounting. Direct ledger writers outside the same queue/tenant lease can still roll over record_attempts.day before a late unsent refund, leaving a stale previous-day source. Verified with two ledger handles. No historical counter rewrite.",
+    "RC3 WP3.1. On the small SQLite fixture EXPLAIN uses a temporary ORDER BY tree for the deferred candidate window on both base and patched code. Ordinary due windows use the due index in order. No hosted impact measured."
+  ],
+  "review_base": "9141763a8735943d3af6b66bf5fc57485a4e29b7",
+  "validation": {
+    "provision": "scripts/dev/provision_python_distribution.py --venv-dir in worker TMPDIR",
+    "prefix": "timeout 360 python -m pytest -q --disable-warnings --tb=short -p no:cacheprovider",
+    "batches": [
+      {
+        "files": "services/source_ingestion/tests/test_hypothesis_extraction.py",
+        "passed": 213,
+        "warnings": 45,
+        "exit_code": 0
+      },
+      {
+        "files": "services/source_ingestion/tests/{test_distillation_worker,test_distillation_queue_lifetime,test_distillation_controller,test_l12_dist_001_transactional_distillation}.py",
+        "passed": 270,
+        "warnings": 2,
+        "exit_code": 0
+      },
+      {
+        "files": "services/source_ingestion/tests/{test_hypothesis_compiler,test_hypothesis_compiler_wiring,test_discovery_summary}.py acceptance/test_discovery_pipeline_day.py",
+        "passed": 311,
+        "warnings": 11,
+        "exit_code": 0
+      }
+    ],
+    "rebase": "#9118 only changed tooling and its evidence. git diff --exit-code across rebase for services/source_ingestion and acceptance returned 0. All nine new cases passed again on 7a714de98f722af5fc6fb9e6d51a8835931f92fa.",
+    "query_plan": "Compared EXPLAIN QUERY PLAN on the captured pending and retry_wait due, paper and deferred queries plus explicit job IDs before and after the guard. All seven use the partial leased index for the new predicate. Existing deferred sort noted below. Comparative check exited 0."
+  }
+}

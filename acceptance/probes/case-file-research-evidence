@@ -20,7 +20,8 @@ Existing read-only product reads only, GET apart from the viewer login exchange:
   * GET /bff/ooda/packets then GET /bff/ooda/packets/{id}: case_file_view.case_files[].groups.
 It never sends a Search query, never convenes a meeting and never starts a cycle. CLI output contains bounded
 numeric examples and a full-population summary. Only aggregate fingerprints of the sample keys leave the probe.
-The question version identifies a format. Neither public projection attests a composer release.
+This is cumulative history. The fixed offline cohort in test_case_file_research_evidence.py
+is evaluated separately. Neither public projection attests a composer release.
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
 Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no case file from the new composer
 exists yet).
@@ -162,15 +163,17 @@ def _page_key(item):
     return "item:" + str(item.get("item_id") or "")
 
 
-def _text_key(item):
-    return hashlib.sha256(" ".join(str(item.get("excerpt") or item.get("text") or "").lower().split())
-                          .encode()).hexdigest()
+def _excerpt(item):
+    text = item.get("excerpt") or item.get("text")
+    return text.strip() if isinstance(text, str) else ""
 
 
 def _judge(case_file):
     """One case file -> a verdict dict. Never carries excerpt text."""
     evidence, question = _question(case_file)
-    terms = [str(t) for t in [*(question.get("keyword_terms") or []), *(question.get("mechanism_terms") or [])] if t]
+    terms = [term.strip() for key in ("keyword_terms", "mechanism_terms")
+             if isinstance(question.get(key), list) for term in question[key]
+             if isinstance(term, str) and term.strip()]
     verdict = {"case_file_id": str(case_file.get("case_file_id") or "?"), "terms": terms}
     if _has_internal_id(question.get("search_query"), *terms):
         return {**verdict, "verdict": "failed", "why": "internal_id_in_query"}
@@ -181,15 +184,17 @@ def _judge(case_file):
     if evidence.get("status") == "empty" and evidence.get("reason") == "no_question":
         return {**verdict, "verdict": "no_question", "missing": list(question.get("missing") or [])}
     items = [i for i in evidence.get("items") or []
-             if isinstance(i, dict) and i.get("kind") == "search_excerpt" and not _is_test(i)]
+             if isinstance(i, dict) and i.get("kind") == "search_excerpt"
+             and isinstance(i.get("item_id"), str) and i["item_id"].strip()
+             and _excerpt(i) and not _is_test(i)]
     counted, pages, texts = [], set(), set()
     for item in items:
-        page, text = _page_key(item), _text_key(item)
+        body = _excerpt(item).lower()
+        page, text = _page_key(item), " ".join(body.split())
         if page in pages or text in texts:
             continue
         pages.add(page)
         texts.add(text)
-        body = str(item.get("excerpt") or item.get("text") or "").lower()
         matched = next((t for t in terms if t.lower() in body), None)
         counted.append({"item_id": str(item.get("item_id") or "?"), "matched_term": matched})
     matches = sum(1 for c in counted if c["matched_term"])
@@ -314,12 +319,18 @@ def run(fetch):
         "sample_sha256": _fingerprint(judged),
         "rejected_sample_sha256": _fingerprint(j for j in judged if j["verdict"] in ("not_relevant", "failed")),
     }
-    report = {"question_version": QUESTION_VERSION, "case_files_from_new_composer": len(judged), **counts,
+    report = {"population": "cumulative_history", "question_version": QUESTION_VERSION,
+              "case_files_from_new_composer": len(judged), **counts,
               "case_files": judged[:MAX_EXAMPLES], "diagnostics": diagnostics}
     report["skipped"] = not judged
     if report["skipped"]:
         report["reason"] = NO_CASE_FILE
     report["passed"] = bool(judged) and counts["relevant"] >= 1 and counts["not_relevant"] == 0 and counts["failed"] == 0
+    if judged and not report["passed"]:
+        # Use the full population even if the only rejection falls beyond MAX_EXAMPLES.
+        failures = [reason for reason, total in reasons.items() if total]
+        report["reason"] = (failures[0] if len(failures) == 1 else
+                            "multiple_rejection_reasons" if failures else "no_relevant_case")
     return report
 
 
