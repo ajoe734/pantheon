@@ -291,7 +291,9 @@ def demand_probe():
     ("filtered", "search_candidates_rejected"),
     ("no_question", "no_question"),
     ("denied", "search_access_denied"),
-    ("foreign", "snapshot_mismatch"),
+    ("foreign", "snapshot_unavailable"),
+    ("foreign_meta", "snapshot_mismatch"),
+    ("expired", "snapshot_unavailable"),
     ("wrong_refs", "snapshot_mismatch"),
     ("tampered", "snapshot_mismatch"),
     ("unavailable", "snapshot_unavailable"),
@@ -308,8 +310,9 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
     from services.control_plane.bff.management_read_models import cited_evidence
     from services.control_plane.bff.management_read_models.service import ManagementService
     from services.control_plane.bff.models import OperatorIdentity
+    from services.control_plane.bff.ports.persona_pool import PersonaPoolViewsPort
     from services.control_plane.bff.research import client
-    from services.research.research_demand import ResearchDemandStore
+    from services.research.research_demand import DEMAND_TTL, ResearchDemandStore
 
     def owner(endpoint, path, **kwargs):
         if path.endswith("/strategy-pool"):
@@ -343,6 +346,11 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
     saved, = ResearchDemandStore(store.path, now=lambda: now).list("tenant-a")
     assert first["case_file"] == saved["case_file"]
     assert not store.open("tenant-a", body)["created"]
+    read_at = now + DEMAND_TTL if outcome == "expired" else now
+    reader = ResearchDemandStore(store.path, now=lambda: read_at)
+    if outcome == "expired":
+        saved, = reader.list("tenant-a")
+        assert saved["status"] == "expired"
     if outcome == "lost_id":
         saved["retrieval_influence"]["metadata"]["cited_item_ids"].remove("evidence:search_excerpt:ko-news")
     cited = deepcopy(saved)
@@ -350,6 +358,8 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         cited["retrieval_influence"]["metadata"]["cited_item_ids"].remove("evidence:search_excerpt:ko-news")
     if outcome == "foreign":
         saved["tenant_id"] = "tenant-b"
+    if outcome == "foreign_meta":
+        saved["retrieval_influence"]["metadata"]["tenant_id"] = "tenant-b"
     if outcome == "wrong_refs":
         saved["retrieval_influence"]["metadata"]["cited_item_ids"] = ["private-other"]
     if outcome == "tampered":
@@ -368,6 +378,18 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         finally:
             cited_evidence.cited_source.reset(token)
 
+    def pool_owner(owner, path, tenant):
+        if owner != "RESEARCH":
+            raise RuntimeError("owner_unconfigured")
+        assert path == "/api/research/persona-demands?persona_id=private-persona&status=open"
+        assert tenant == "tenant-a"
+        if outcome == "expired":
+            return {"demands": reader.list(tenant, "private-persona", status="open")}
+        return {"demands": [saved]}
+
+    port = PersonaPoolViewsPort(read_store=None, authorization=None)
+    monkeypatch.setattr(port, "_get", pool_owner)
+
     def fetch(path):
         paths.append(path)
         if path == demand_probe.PATH:
@@ -375,9 +397,16 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         assert path == "/bff/personas/private-persona"
         if outcome == "unavailable":
             raise RuntimeError("private-error")
-        return {"data": {"id": "private-persona", "tenantId": "tenant-a",
-                         "strategyPool": {"openDemands": [saved]}},
-                "meta": {"surfaces": {"open_demands": {"status": "ok"}}}}
+        pool, surfaces = port.read("private-persona", "tenant-a", snapshot_at=read_at.isoformat())
+        if outcome == "foreign":
+            assert surfaces["open_demands"]["reason"] == "demand_scope_or_status_mismatch"
+            assert pool["openDemands"] is None
+        else:
+            assert surfaces["open_demands"]["status"] == "ok"
+            if outcome == "expired":
+                assert pool["openDemands"] == []
+        return {"data": {"id": "private-persona", "tenantId": "tenant-a", "strategyPool": pool},
+                "meta": {"surfaces": surfaces}}
 
     report = demand_probe.run(fetch, demand_probe._instant(demand_probe.FIXED_AFTER))
     assert report["counts_complete"] and report["research_demands_citing_after_release"] == 1
