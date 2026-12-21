@@ -113,6 +113,52 @@ def test_cycle_day_is_utc_and_late_run_is_harmless():
     assert pd.aggregate([r])["cycle_day"] == "2026-11-17"
 
 
+@pytest.mark.parametrize("stamp, expected", [
+    ("2026-11-27T10:44+00:00", "2026-11-26"),
+    ("2026-11-27T10:45+00:00", "2026-11-27"),
+    ("2026-11-28T11:42+00:00", "2026-11-27"),  # Saturday, run 46141040434
+    ("2026-12-13T09:00+00:00", "2026-12-11"),
+    ("2026-12-13T11:30+00:00", "2026-12-11"),
+    ("2026-12-14T00:40+00:00", "2026-12-11"),  # Monday, run 49186538030
+    ("2026-12-14T10:44+00:00", "2026-12-11"),
+    ("2026-12-14T10:45+00:00", "2026-12-14"),
+    ("2026-12-13T23:45-11:00", "2026-12-14"),  # same instant, still Sunday locally
+    ("2026-12-14T18:45+08:00", "2026-12-14"),
+])
+def test_latest_settled_weekday_cycle(stamp, expected):
+    now = datetime.fromisoformat(stamp)
+    pkt = packet()
+    run = datetime.fromisoformat(f"{expected}T10:01+00:00")
+    pkt["producer"]["cron_run_at_ms"] = int(run.timestamp() * 1000)
+    result = pd.evaluate_persona_day(PID, lifecycle_state="paper_owner", cron_jobs=None, packets=[pkt], now=now)
+    assert pd.cycle_day(now) == expected
+    assert result["passed"] and result["trading_day"] == expected
+    for report in (result, pd.aggregate([result])):
+        assert report["cycle_day"] == expected
+        assert report["cycle_due_at_utc"] == f"{expected}T10:00:00+00:00"
+
+
+def test_weekday_market_closures_still_require_a_cron_packet():
+    from services.control_plane.cron.workflows import PERSONA_DAILY_CYCLE_WORKFLOW
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    assert PERSONA_DAILY_CYCLE_WORKFLOW.schedule == "0 10 * * 1-5"
+    # Friday's emergency closure and Monday's holiday both have scheduled cycles.
+    for day in ("2026-10-23", "2026-10-26"):
+        calendar = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day)
+        assert day in calendar["holidays"]
+    friday = packet()
+    friday["producer"]["cron_run_at_ms"] = int(datetime.fromisoformat("2026-10-23T10:01+00:00").timestamp() * 1000)
+    before = datetime(2026, 10, 26, 10, 44, tzinfo=timezone.utc)
+    assert pd.cycle_day(before) == "2026-10-23"
+    result = pd.evaluate_persona_day(PID, lifecycle_state="paper_owner", cron_jobs=None,
+                                     packets=[friday], now=before.replace(minute=45))
+    assert result["cycle_day"] == "2026-10-26"
+    assert result["cycle_due_at_utc"] == "2026-10-26T10:00:00+00:00"
+    assert not result["passed"] and result["first_failed_precondition"] == "daily_cycle_cron_job"
+    assert pd.aggregate([result])["verdict"] == "failed"
+
+
 def _env(monkeypatch, **kw):
     for k in ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET"):
         monkeypatch.delenv(k, raising=False)
