@@ -1890,3 +1890,182 @@ def test_r1_p1b_native_v3_survives_grant_revoke_rollback_profile_derivation(monk
     # Single rollback switch still reverts to v2.
     monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
     assert tpr._native_v3_enabled_for_revision(v3_rev, "persona-x") is False
+
+
+def test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_approved_tool_revoke_and_prunes_expired_recs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify reconcile_revocation fails closed on proposed/rejected decisions, executes approved
+    decision_kind=tool_revoke cleanly, and _prune_bounded_state drops expired/rejected recs first."""
+    from services.persona.tool_profile_revisions import (
+        MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA,
+        ToolProfileRevisionError,
+        _prune_bounded_state,
+    )
+
+    env = _build_stack(tmp_path, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    # Grant market_data_get_snapshot on persona-alpha first.
+    tcr_grant_resp = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        headers={**admin_hdr, "Idempotency-Key": "p03-rev-g1"},
+        json=_valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="market_data_get_snapshot",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        ),
+    )
+    assert tcr_grant_resp.status_code == 201, tcr_grant_resp.text
+    tcr_grant = tcr_grant_resp.json()
+    dec_grant_id = tcr_grant["governance_decision_id"]
+    gs_grant = _make_grant_scope(tcr_grant, tools=["market_data_get_snapshot"], tool_version="1.0.0")
+    gs_grant["data_classes"] = ["market_daily"]
+    assert _approve_in_governance(env, tcr_grant, grant_scope=gs_grant).status_code == 200
+    base_rev = env["base_rev"]
+    ap = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        headers={**admin_hdr, "Idempotency-Key": "p03-rev-ap1"},
+        json={"request_id": tcr_grant["request_id"], "decision_id": dec_grant_id, "expected_base_revision": base_rev},
+    )
+    assert ap.status_code in (200, 201), ap.text
+    sy = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": ap.json()["revision_id"], "decision_id": dec_grant_id},
+    )
+    assert sy.status_code == 200, sy.text
+
+    # 1. Proposed (undecided) decision -> 409 approval_not_decided (NOT treated as expired!).
+    prop_body = _valid_tcr_body(
+        gap_type="existing_tool_permission",
+        requested_op="market_data_get_snapshot",
+        snapshot_id=sy.json()["snapshot_id"],
+        data_classes=["market_daily"],
+    )
+    prop_body["run_ref"] = "ptr-run-p03-prop"
+    prop_body["reason"] = "Request governance tool_revoke after repeated failures."
+    tcr_prop_resp = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        headers={**admin_hdr, "Idempotency-Key": "p03-rev-prop"},
+        json=prop_body,
+    )
+    assert tcr_prop_resp.status_code == 201, tcr_prop_resp.text
+    tcr_prop = tcr_prop_resp.json()
+    with pytest.raises(ToolProfileRevisionError) as exc_prop:
+        env["profile_owner"].reconcile_revocation(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            decision_id=tcr_prop["governance_decision_id"],
+            actor_id="admin-1",
+        )
+    assert exc_prop.value.status_code == 409
+    assert exc_prop.value.reason == "approval_not_decided"
+
+    # 2. Rejected decision -> 422 approval_rejected (NOT treated as expired!).
+    rej_body = _valid_tcr_body(
+        gap_type="existing_tool_permission",
+        requested_op="pricing_run_analytics",
+        snapshot_id=sy.json()["snapshot_id"],
+        data_classes=["market_daily"],
+    )
+    rej_body["run_ref"] = "ptr-run-p03-rej"
+    tcr_rej_resp = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        headers={**admin_hdr, "Idempotency-Key": "p03-rev-rej"},
+        json=rej_body,
+    )
+    assert tcr_rej_resp.status_code == 201, tcr_rej_resp.text
+    tcr_rej = tcr_rej_resp.json()
+    dec_rej_obj = env["gov_store"].get(tcr_rej["governance_decision_id"])
+    assert env["gov_client"].post(
+        f"/api/governance/approvals/{tcr_rej['governance_decision_id']}/decide",
+        headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "p03-rev-dec-rej"},
+        json={
+            "expected_version": dec_rej_obj.version,
+            "actor_id": "gov-reviewer-1",
+            "actor_role": "risk_owner",
+            "outcome": "rejected",
+            "rationale": "not approved",
+        },
+    ).status_code == 200
+    with pytest.raises(ToolProfileRevisionError) as exc_rej:
+        env["profile_owner"].reconcile_revocation(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            decision_id=tcr_rej["governance_decision_id"],
+            actor_id="admin-1",
+        )
+    assert exc_rej.value.status_code == 422
+    assert exc_rej.value.reason == "approval_rejected"
+    assert "market_data_get_snapshot" in env["profile_owner"].get_profile_state(
+        persona_id="persona-alpha", tenant_id="tenant-alpha"
+    )["active_grants"]
+
+    # 3. Approved decision_kind=tool_revoke (with expires_at=None) revokes target_decision_id cleanly!
+    dec_prop_obj = env["gov_store"].get(tcr_prop["governance_decision_id"])
+    dec_rev_r = env["gov_client"].post(
+        f"/api/governance/approvals/{tcr_prop['governance_decision_id']}/decide",
+        headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "p03-rev-dec-tool-revoke"},
+        json={
+            "expected_version": dec_prop_obj.version,
+            "actor_id": "gov-reviewer-1",
+            "actor_role": "risk_owner",
+            "outcome": "approved",
+            "rationale": "governance tool_revoke approved",
+            "grant_scope": {
+                "decision_kind": "tool_revoke",
+                "tenant_id": "tenant-alpha",
+                "persona_id": "persona-alpha",
+                "request_id": tcr_prop["request_id"],
+                "request_version": str(tcr_prop["version"]),
+                "content_digest": tcr_prop["content_digest"],
+                "run_purpose": "daily_cycle",
+                "granted_tools": [],
+                "revoked_tools": ["market_data_get_snapshot"],
+                "target_decision_id": dec_grant_id,
+                "revocation_reason": "repeated_failure_confirmed",
+            },
+        },
+    )
+    assert dec_rev_r.status_code == 200, dec_rev_r.text
+    rev_res = env["profile_owner"].reconcile_revocation(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        decision_id=tcr_prop["governance_decision_id"],
+        actor_id="admin-1",
+        reason="execute_tool_revoke",
+    )
+    assert rev_res["status"] == "revoked"
+    assert rev_res["decision_id"] == dec_grant_id
+    assert rev_res["revoke_decision_id"] == tcr_prop["governance_decision_id"]
+    assert rev_res["governance_state"] == "tool_revoke_approved"
+    assert "market_data_get_snapshot" not in env["profile_owner"].get_profile_state(
+        persona_id="persona-alpha", tenant_id="tenant-alpha"
+    )["active_grants"]
+    rev_replay = env["profile_owner"].reconcile_revocation(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        decision_id=tcr_prop["governance_decision_id"],
+        actor_id="admin-1",
+        reason="execute_tool_revoke",
+    )
+    assert rev_replay["decision_id"] == dec_grant_id
+    assert dec_grant_id in rev_replay["revoked_decisions"]
+
+    # 4. _prune_bounded_state evicts oldest expired/rejected recs before non-terminal submitted recs.
+    state = {
+        "revisions": [],
+        "revoked_decisions": {},
+        "applied_decisions": {},
+        "lifecycle_recommendations": [
+            {"recommendation_id": f"exp-{i}", "status": "expired"} for i in range(10)
+        ] + [
+            {"recommendation_id": f"sub-{i}", "status": "submitted"} for i in range(MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA)
+        ],
+    }
+    _prune_bounded_state(state)
+    kept_ids = [r["recommendation_id"] for r in state["lifecycle_recommendations"]]
+    assert len(kept_ids) == MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
+    assert all(rid.startswith("sub-") for rid in kept_ids)

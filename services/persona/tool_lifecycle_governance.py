@@ -38,6 +38,7 @@ from integrations.openclaw.persona_agent_sync import (
 from services.persona.tool_experience import (
     MAX_CANARY_REPEATS,
     ToolExperienceError,
+    _is_simulated_receipt,
     run_authorized_tool_canary_comparison,
 )
 from services.persona.tool_profile_revisions import (
@@ -46,8 +47,10 @@ from services.persona.tool_profile_revisions import (
     PersistentToolProfileRevisionOwner,
     ToolProfileRevisionError,
     _find_revision,
+    _parse_iso_aware,
     _prune_bounded_state,
 )
+from services.persona.tool_usage_measurements import FAILURE_OUTCOME_CATEGORIES
 
 TOOL_LIFECYCLE_RECOMMENDATION_SCHEMA_VERSION = "persona_tool_lifecycle_recommendation.v1"
 TOOL_REPLACEMENT_CANARY_SCHEMA_VERSION = "persona_tool_replacement_canary.v1"
@@ -72,6 +75,10 @@ _FORBIDDEN_EVIDENCE_REF_PREFIXES = ("shell:", "exec:", "secret:", "order:", "cap
 MAX_EVIDENCE_REFS = 16
 MAX_ALTERNATIVES = 10
 MAX_AFFECTED_WORKFLOWS = 10
+MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION = 2
+DISABLE_FAILURE_RATE_THRESHOLD = 0.75
+DEPRIORITISE_FAILURE_RATE_THRESHOLD = 0.34
+MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10
 
 
 def tool_lifecycle_apply_enabled() -> bool:
@@ -488,7 +495,192 @@ class ExecuteLifecycleDecisionRequest(_Strict):
     first_denied_at: str | None = Field(default=None, max_length=80)
 
 
+class ReconcileLifecycleDecisionsRequest(_Strict):
+    recommendation_id: str | None = Field(default=None, max_length=200)
+    sync_now: bool = True
+    policy_sla_seconds: float = Field(default=60.0, ge=1.0, le=86400.0)
+
+
 BrokerWorkReconciler = Callable[..., dict[str, Any]]
+
+
+def _is_tool_failure_work(work: Mapping[str, Any]) -> bool:
+    """Classify tool execution failure strictly separate from strategy alpha."""
+    if str(work.get("work_outcome") or "") in FAILURE_OUTCOME_CATEGORIES:
+        return True
+    if str(work.get("reproducibility_status") or "") == "diverged":
+        return True
+    if str(work.get("evidence_quality_status") or "") == "failed":
+        return True
+    return False
+
+
+def _is_severe_failure_work(work: Mapping[str, Any]) -> bool:
+    return (
+        str(work.get("work_outcome") or "") == "refused"
+        or str(work.get("reproducibility_status") or "") == "diverged"
+    )
+
+
+def evaluate_measurement_recommendations(
+    *,
+    persona_id: str,
+    tenant_id: str,
+    measurement_view: Mapping[str, Any],
+    profile_state: Mapping[str, Any],
+    target_tools: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically derive bounded lifecycle recommendation candidates from P3-A measurements.
+
+    Strictly read-only and never mutates grants, profiles, or Governance decisions.
+    """
+    active_rev_id = str(profile_state.get("active_revision") or "").strip()
+    if not active_rev_id:
+        return []
+    active_rev = _find_revision(profile_state, active_rev_id) or {}
+    allowed_tools = [
+        str(t).strip()
+        for t in (active_rev.get("allowed_tools") or PERSONA_AGENT_TOOL_PROFILE["allow"])
+        if str(t).strip()
+    ]
+    allowed_set = set(allowed_tools)
+    active_grants = (
+        profile_state.get("active_grants")
+        if isinstance(profile_state.get("active_grants"), Mapping)
+        else {}
+    )
+    target_filter = (
+        {str(t).strip() for t in target_tools if str(t).strip()}
+        if target_tools is not None
+        else None
+    )
+
+    receipts_by_work: dict[str, list[Mapping[str, Any]]] = {}
+    for raw_r in measurement_view.get("receipts") or []:
+        if not isinstance(raw_r, Mapping):
+            continue
+        wref = str(raw_r.get("work_ref") or "").strip()
+        if wref:
+            receipts_by_work.setdefault(wref, []).append(raw_r)
+
+    works_map = measurement_view.get("works") if isinstance(measurement_view.get("works"), Mapping) else {}
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for raw_wref, raw_work in works_map.items():
+        if not isinstance(raw_work, Mapping):
+            continue
+        if raw_work.get("terminal") is not True:
+            continue
+        if str(raw_work.get("tenant_id") or "") != tenant_id:
+            continue
+        if str(raw_work.get("persona_id") or "") != persona_id:
+            continue
+        wref = str(raw_work.get("work_ref") or raw_wref or "").strip()
+        if not wref:
+            continue
+        tool_id = str(raw_work.get("effective_tool") or "").strip()
+        if not tool_id or is_forbidden_persona_tool(tool_id) or tool_id not in allowed_set:
+            continue
+        if target_filter is not None and tool_id not in target_filter:
+            continue
+
+        work_receipts = receipts_by_work.get(wref, [])
+        if not work_receipts or all(_is_simulated_receipt(r) for r in work_receipts):
+            continue
+
+        non_unknown_versions = [
+            str(v).strip()
+            for v in (raw_work.get("tool_versions") or [])
+            if str(v or "").strip() and str(v).strip().lower() != "unknown"
+        ]
+        pin = active_grants.get(tool_id) if isinstance(active_grants.get(tool_id), Mapping) else {}
+        if non_unknown_versions:
+            tool_version = non_unknown_versions[-1]
+        elif str(pin.get("tool_version") or "").strip():
+            tool_version = str(pin["tool_version"]).strip()
+        else:
+            tool_version = "unknown"
+
+        grouped.setdefault((tool_id, tool_version), []).append({**dict(raw_work), "work_ref": wref})
+
+    candidates: list[dict[str, Any]] = []
+    for tool_id, tool_version in sorted(grouped.keys()):
+        if len(candidates) >= MAX_AUTO_RECOMMENDATIONS_PER_EVAL:
+            break
+        group_works = sorted(grouped[(tool_id, tool_version)], key=lambda w: str(w.get("work_ref") or ""))
+        work_count = len(group_works)
+        failure_count = sum(1 for w in group_works if _is_tool_failure_work(w))
+        severe_count = sum(1 for w in group_works if _is_severe_failure_work(w))
+        pin = active_grants.get(tool_id) if isinstance(active_grants.get(tool_id), Mapping) else {}
+        is_dynamic_grant = bool(pin)
+        linked_grant_decision_id = str(pin.get("governance_decision_id") or "").strip() or None
+
+        if work_count == 1 and failure_count == 1 and is_dynamic_grant:
+            action = "disable"
+            gov_dec_id = linked_grant_decision_id
+            expected_effect = f"Record single-failure risk clue for {tool_id}@{tool_version}; no automatic disable."
+        elif work_count < MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION:
+            continue
+        elif is_dynamic_grant and severe_count >= 2:
+            action = "revoke"
+            gov_dec_id = linked_grant_decision_id
+            expected_effect = (
+                f"Recommend Governance revocation of {tool_id}@{tool_version} after "
+                f"{severe_count}/{work_count} severe failures (refused/diverged)."
+            )
+        elif is_dynamic_grant and (failure_count / work_count) >= DISABLE_FAILURE_RATE_THRESHOLD:
+            action = "disable"
+            gov_dec_id = linked_grant_decision_id
+            expected_effect = (
+                f"Recommend Governance disable of {tool_id}@{tool_version} after "
+                f"{failure_count}/{work_count} tool failures."
+            )
+        elif (failure_count / work_count) >= DEPRIORITISE_FAILURE_RATE_THRESHOLD:
+            action = "deprioritise"
+            gov_dec_id = None
+            expected_effect = (
+                f"Deprioritise {tool_id}@{tool_version} in OODA preference after "
+                f"{failure_count}/{work_count} tool failures; grants unchanged."
+            )
+        else:
+            action = "retain"
+            gov_dec_id = None
+            expected_effect = (
+                f"Retain {tool_id}@{tool_version} after {work_count - failure_count}/{work_count} "
+                f"healthy real works; grants unchanged."
+            )
+
+        selected_works = group_works[-MAX_EVIDENCE_REFS:]
+        evidence_refs = [f"work_ref:{w['work_ref']}" for w in selected_works]
+        alternatives = [
+            t for t in sorted(allowed_set - {tool_id}) if not is_forbidden_persona_tool(t)
+        ][:MAX_ALTERNATIVES]
+        idempotency_key = (
+            f"auto-meas:{persona_id}:{active_rev_id}:{tool_id}:{tool_version}:"
+            f"{action}:{_canonical_digest(evidence_refs)[:16]}"
+        )
+        candidates.append({
+            "idempotency_key": idempotency_key,
+            "request": SubmitLifecycleRecommendationRequest(
+                action=action,
+                current_capability=tool_id,
+                current_version=tool_version,
+                scope=LifecycleScopeModel(
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
+                    run_purpose="daily_cycle",
+                    tool_version=tool_version,
+                ),
+                evidence_refs=evidence_refs,
+                alternatives=alternatives,
+                affected_workflows=["persona_daily_cycle"],
+                expected_effect=expected_effect[:500],
+                expected_profile_revision=active_rev_id,
+                governance_decision_id=gov_dec_id,
+                emergency=False,
+                observed_work_count=work_count,
+            ),
+        })
+    return candidates
 
 
 # ---------------------------------------------------------------------------
@@ -538,28 +730,38 @@ class PersistentToolLifecycleOwner:
             if ref not in clean_refs:
                 clean_refs.append(ref)
 
-        # Cross-check against persisted P3-A receipts when measurement_owner is present.
+        # Cross-check against persisted P3-A receipts and work summaries when measurement_owner is present.
         verified_work_refs: set[str] = set()
         if self.measurements is not None:
             try:
-                all_receipts = self.measurements.list_receipts(persona_id=persona_id, tenant_id=tenant_id)
+                meas_view = self.measurements.get_measurements(persona_id=persona_id, tenant_id=tenant_id)
             except Exception:
-                all_receipts = []
+                meas_view = {}
+            all_receipts = list(meas_view.get("receipts") or []) if isinstance(meas_view, Mapping) else []
+            all_works = meas_view.get("works") if isinstance(meas_view, Mapping) and isinstance(meas_view.get("works"), Mapping) else {}
             receipts_by_ref: dict[str, Mapping[str, Any]] = {}
             for r in all_receipts:
                 if not isinstance(r, Mapping):
                     continue
-                for k in ("work_ref", "receipt_id", "attempt_id"):
+                for k in ("work_ref", "source_event_id", "receipt_id", "attempt_id", "receipt_digest"):
                     val = str(r.get(k) or "").strip()
                     if val:
                         receipts_by_ref[val] = r
-                        receipts_by_ref[f"work_ref:{val}"] = r
+                        if k in {"work_ref", "source_event_id", "attempt_id"}:
+                            receipts_by_ref[f"{k}:{val}"] = r
+            for raw_wref, wsum in all_works.items():
+                if not isinstance(wsum, Mapping):
+                    continue
+                wref = str(wsum.get("work_ref") or raw_wref or "").strip()
+                if wref:
+                    receipts_by_ref.setdefault(wref, wsum)
+                    receipts_by_ref.setdefault(f"work_ref:{wref}", wsum)
             for ref in clean_refs:
                 matched = receipts_by_ref.get(ref)
                 if matched is not None:
                     r_tenant = str(matched.get("tenant_id") or "")
                     r_persona = str(matched.get("persona_id") or "")
-                    r_tool = str(matched.get("tool_id") or matched.get("tool") or "")
+                    r_tool = str(matched.get("effective_tool") or matched.get("tool_id") or matched.get("tool") or "")
                     r_ver = str(matched.get("tool_version") or "")
                     if r_tenant and r_tenant != tenant_id:
                         raise ToolLifecycleError("evidence_scope_mismatch", 403, f"Evidence {ref} belongs to another tenant")
@@ -571,12 +773,25 @@ class PersistentToolLifecycleOwner:
                             422,
                             f"Evidence {ref} is for tool {r_tool!r}, not {current_capability!r}",
                         )
-                    if r_ver and r_ver != "unknown" and current_version != "unknown" and r_ver != current_version:
-                        raise ToolLifecycleError(
-                            "evidence_scope_mismatch",
-                            422,
-                            f"Evidence {ref} is for version {r_ver!r}, not {current_version!r}",
-                        )
+                    if r_ver:
+                        if r_ver != "unknown" and current_version != "unknown" and r_ver != current_version:
+                            raise ToolLifecycleError(
+                                "evidence_scope_mismatch",
+                                422,
+                                f"Evidence {ref} is for version {r_ver!r}, not {current_version!r}",
+                            )
+                    elif current_version != "unknown":
+                        non_unknown_vers = [
+                            str(v).strip()
+                            for v in (matched.get("tool_versions") or [])
+                            if str(v or "").strip() and str(v).strip().lower() != "unknown"
+                        ]
+                        if non_unknown_vers and current_version not in non_unknown_vers:
+                            raise ToolLifecycleError(
+                                "evidence_scope_mismatch",
+                                422,
+                                f"Evidence {ref} is for versions {non_unknown_vers!r}, not {current_version!r}",
+                            )
                     verified_work_refs.add(str(matched.get("work_ref") or ref))
 
         # Cross-check against persisted P3-B harness outbox experiences on this persona.
@@ -930,6 +1145,158 @@ class PersistentToolLifecycleOwner:
                 return holder["rec"]
         raise ToolLifecycleError("concurrent_lifecycle_update", 409)
 
+    def produce_recommendations_from_measurements(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        actor_id: str,
+        target_tools: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Production producer: read P3-A measurements and submit bounded recommendations without self-approval."""
+        if not tool_lifecycle_apply_enabled():
+            return {
+                "status": "skipped",
+                "reason": "tool_lifecycle_apply_disabled",
+                "persona_id": persona_id,
+                "tenant_id": tenant_id,
+                "grant_mutated": False,
+                "self_approved": False,
+                "produced_count": 0,
+                "replayed_count": 0,
+                "produced": [],
+                "replayed": [],
+            }
+        if self.measurements is None:
+            raise ToolLifecycleError(
+                "measurement_owner_unconfigured",
+                503,
+                "Measurement owner is required to produce lifecycle recommendations",
+            )
+        self.profiles._require_ordinary_active_persona(persona_id, tenant_id)
+        measurement_view = self.measurements.get_measurements(persona_id=persona_id, tenant_id=tenant_id)
+        profile_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+        candidates = evaluate_measurement_recommendations(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            measurement_view=measurement_view,
+            profile_state=profile_state,
+            target_tools=target_tools,
+        )
+        produced: list[dict[str, Any]] = []
+        replayed: list[dict[str, Any]] = []
+        for cand in candidates:
+            rec, created = self.submit_recommendation(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                body=cand["request"],
+                actor_id=actor_id,
+                idempotency_key=cand["idempotency_key"],
+            )
+            if created:
+                produced.append(rec)
+            else:
+                replayed.append(rec)
+        return {
+            "status": "ok",
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "active_profile_revision": str(profile_state.get("active_revision") or ""),
+            "grant_mutated": False,
+            "self_approved": False,
+            "produced_count": len(produced),
+            "replayed_count": len(replayed),
+            "produced": produced,
+            "replayed": replayed,
+        }
+
+    def _persist_recommendation_update(
+        self,
+        *,
+        persona_id: str,
+        recommendation_id: str,
+        decision_id: str,
+        request_id: str | None,
+        status: str,
+        grant_mutated: bool,
+        decision_fact: dict[str, Any],
+        rev_fact: dict[str, Any],
+        rt_fact: dict[str, Any],
+        actor_id: str,
+        revocation_timing: dict[str, Any] | None = None,
+        work_reconciliation: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from services.persona.write_owner import PersonaConcurrentUpdate
+
+        holder: dict[str, Any] = {}
+        for _ in range(5):
+            def _upd(cur: Any) -> dict[str, Any]:
+                cur_st = self.profiles._ensure_state_dict(cur)
+                updated_recs: list[dict[str, Any]] = []
+                for item in cur_st.get("lifecycle_recommendations") or []:
+                    row = copy.deepcopy(dict(item))
+                    if row.get("recommendation_id") == recommendation_id:
+                        row["governance_decision_id"] = decision_id
+                        if request_id:
+                            row["request_id"] = request_id
+                        row["status"] = status
+                        row["grant_mutated"] = grant_mutated
+                        row["facts"] = {
+                            "decision_recorded": decision_fact,
+                            "profile_revision_submitted": rev_fact,
+                            "runtime_readback_verified": rt_fact,
+                        }
+                        if revocation_timing is not None:
+                            row["revocation_timing"] = revocation_timing
+                        if work_reconciliation is not None:
+                            row["work_reconciliation"] = work_reconciliation
+                        row["updated_at"] = _utc_now(self.now)
+                        holder["rec"] = copy.deepcopy(row)
+                    updated_recs.append(row)
+                cur_st["lifecycle_recommendations"] = updated_recs
+                _prune_bounded_state(cur_st)
+                return {PROFILE_STATE_KEY: cur_st}
+
+            try:
+                ok, _ = self.personas.try_metadata_cas(
+                    persona_id, guard=lambda _c: True, metadata_updates=_upd, actor_id=actor_id
+                )
+            except PersonaConcurrentUpdate:
+                continue
+            if ok and "rec" in holder:
+                return holder["rec"]
+        raise ToolLifecycleError("concurrent_lifecycle_update", 409)
+
+    def _mark_recommendation_terminal_non_mutating(
+        self,
+        *,
+        persona_id: str,
+        recommendation_id: str,
+        decision_id: str,
+        request_id: str | None,
+        status: str,
+        decision_fact: dict[str, Any],
+        actor_id: str,
+    ) -> dict[str, Any]:
+        return self._persist_recommendation_update(
+            persona_id=persona_id,
+            recommendation_id=recommendation_id,
+            decision_id=decision_id,
+            request_id=request_id,
+            status=status,
+            grant_mutated=False,
+            decision_fact=decision_fact,
+            rev_fact={"submitted": False, "applied_revision_id": None, "applied_at": None},
+            rt_fact={
+                "verified": False,
+                "effective_revision_id": None,
+                "effective_at": None,
+                "snapshot_id": None,
+                "gateway_verified": False,
+            },
+            actor_id=actor_id,
+        )
+
     def execute_governance_decision(
         self,
         *,
@@ -940,8 +1307,6 @@ class PersistentToolLifecycleOwner:
         actor_id: str,
     ) -> dict[str, Any]:
         """Execute an owner-confirmed Governance decision for disable/revoke/replace/propose_new_tool."""
-        from services.persona.write_owner import PersonaConcurrentUpdate
-
         persona = self.profiles._require_ordinary_active_persona(persona_id, tenant_id)
         st = self.profiles._ensure_state_dict(persona)
         rec = next(
@@ -972,12 +1337,22 @@ class PersistentToolLifecycleOwner:
                 "Single-failure recommendation is a risk clue only; gather >= 2 real works or issue explicit emergency_revoke",
             )
 
-        # Idempotent replay if already executed for the same decision_id.
-        if (
-            rec.get("status") in {"revoked", "replaced", "executed"}
-            and str((rec.get("facts") or {}).get("decision_recorded", {}).get("governance_decision_id") or "") == body.decision_id
-        ):
-            return {**rec, "idempotent_replay": True}
+        cur_status = str(rec.get("status") or "")
+        existing_dec_id = str((rec.get("facts") or {}).get("decision_recorded", {}).get("governance_decision_id") or "")
+        if cur_status == "expired":
+            raise ToolLifecycleError(
+                "approval_expired",
+                409,
+                "Governance decision expired; recommendation cannot be executed",
+            )
+        if cur_status in {"revoked", "replaced", "executed", "rejected"}:
+            if existing_dec_id == body.decision_id:
+                return {**rec, "idempotent_replay": True}
+            raise ToolLifecycleError(
+                f"recommendation_already_{cur_status}",
+                409,
+                f"Recommendation {recommendation_id!r} is already terminal ({cur_status}) for decision {existing_dec_id!r}",
+            )
 
         expected_rev = str(body.expected_profile_revision or st.get("active_revision") or "").strip()
         if body.expected_profile_revision and expected_rev != str(st.get("active_revision") or ""):
@@ -997,130 +1372,187 @@ class PersistentToolLifecycleOwner:
         grant_mutated = False
 
         if action in {"disable", "revoke"}:
-            try:
-                rev_res = self.profiles.reconcile_revocation(
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    decision_id=body.decision_id,
-                    actor_id=actor_id,
-                    reason=body.reason or f"lifecycle_{action}:{recommendation_id}",
-                    emergency_revoke=body.emergency_revoke,
-                    policy_sla_seconds=body.policy_sla_seconds,
-                    last_allowed_at=body.last_allowed_at,
-                    first_denied_at=body.first_denied_at,
-                )
-            except ToolProfileRevisionError as exc:
-                raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
-
-            revocation_timing = rev_res.get("revocation_timing")
-            decision_fact = {
-                "recorded": True,
-                "governance_decision_id": body.decision_id,
-                "decision_state": rev_res.get("governance_state"),
-                "decided_at": (revocation_timing or {}).get("revoked_at") or now_iso,
-                "decider_id": actor_id,
-            }
-            rev_fact = {
-                "submitted": True,
-                "applied_revision_id": rev_res.get("active_revision"),
-                "applied_at": now_iso,
-            }
-            rt_fact = {
-                "verified": rev_res.get("gateway_sync_status") in {"synced", "not_needed"},
-                "effective_revision_id": rev_res.get("active_revision"),
-                "effective_at": (revocation_timing or {}).get("effective_at") or now_iso,
-                "snapshot_id": rev_res.get("snapshot_id"),
-                "gateway_verified": rev_res.get("gateway_sync_status") == "synced",
-            }
-            if self._broker_reconciler is not None:
-                work_reconciliation = self._broker_reconciler(
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    tool_name=str(rec.get("current_capability") or ""),
-                    decision_id=body.decision_id,
-                    reason=body.reason or action,
-                )
-            final_status = "revoked"
-            grant_mutated = True
-
-        elif action == "replace":
-            canary = rec.get("canary") if isinstance(rec.get("canary"), Mapping) else None
-            if canary is None:
-                raise ToolLifecycleError(
-                    "canary_verification_required",
-                    422,
-                    "Replacement requires a passing bounded approved connector canary before cutover",
-                )
-            if canary.get("status") == "blocked":
-                raise ToolLifecycleError(
-                    "candidate_canary_blocked",
-                    422,
-                    "Blocked replacement candidate cannot be cut over",
-                )
-            if canary.get("status") != "canary_passed" or canary.get("eligible_for_cutover") is not True:
-                raise ToolLifecycleError(
-                    "candidate_canary_not_passed",
-                    422,
-                    f"Replacement candidate canary is in state {canary.get('status')!r}, not canary_passed",
-                )
-            req_id = str(body.request_id or rec.get("request_id") or "").strip()
-            if not req_id:
-                raise ToolLifecycleError("request_id_required", 422, "Linked P1 request_id is required for tool replacement")
-            try:
-                applied_rev, _ = self.profiles.apply_replacement_decision(
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    request_id=req_id,
-                    decision_id=body.decision_id,
-                    expected_base_revision=expected_rev,
-                    actor_id=actor_id,
-                )
-            except ToolProfileRevisionError as exc:
-                raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
-
-            binding = applied_rev.get("grant_binding") if isinstance(applied_rev.get("grant_binding"), Mapping) else {}
-            decision_fact = {
-                "recorded": True,
-                "governance_decision_id": body.decision_id,
-                "decision_state": "decided",
-                "decided_at": str(binding.get("decided_at") or now_iso),
-                "decider_id": str(binding.get("actor_id") or actor_id),
-            }
-            rev_fact = {
-                "submitted": True,
-                "applied_revision_id": applied_rev["revision_id"],
-                "applied_at": str(applied_rev.get("applied_at") or now_iso),
-            }
-            final_status = "applied_pending_sync"
-            grant_mutated = True
-
-            if body.sync_now:
+            rejected_ev = None
+            if not body.emergency_revoke:
                 try:
-                    synced_rev = self.profiles.sync_and_activate_revision(
+                    ev = self.profiles._read_governance_decision(body.decision_id)
+                except ToolProfileRevisionError as exc:
+                    raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+                if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
+                    raise ToolLifecycleError("decision_scope_mismatch", 404)
+                if ev.decision == "rejected":
+                    rejected_ev = ev
+            if rejected_ev is not None:
+                decision_fact = {
+                    "recorded": True,
+                    "governance_decision_id": body.decision_id,
+                    "decision_state": "rejected",
+                    "decided_at": str(rejected_ev.decided_at or now_iso),
+                    "decider_id": str(rejected_ev.actor_id or ""),
+                    "rationale": str(rejected_ev.rationale or ""),
+                }
+                final_status = "rejected"
+                grant_mutated = False
+            else:
+                try:
+                    rev_res = self.profiles.reconcile_revocation(
                         persona_id=persona_id,
                         tenant_id=tenant_id,
-                        revision_id=applied_rev["revision_id"],
                         decision_id=body.decision_id,
                         actor_id=actor_id,
+                        reason=body.reason or f"lifecycle_{action}:{recommendation_id}",
+                        emergency_revoke=body.emergency_revoke,
+                        policy_sla_seconds=body.policy_sla_seconds,
+                        last_allowed_at=body.last_allowed_at,
+                        first_denied_at=body.first_denied_at,
                     )
                 except ToolProfileRevisionError as exc:
                     raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+
+                revocation_timing = rev_res.get("revocation_timing")
+                decision_fact = {
+                    "recorded": True,
+                    "governance_decision_id": body.decision_id,
+                    "decision_state": rev_res.get("governance_state"),
+                    "decided_at": (revocation_timing or {}).get("revoked_at") or now_iso,
+                    "decider_id": actor_id,
+                }
+                rev_fact = {
+                    "submitted": True,
+                    "applied_revision_id": rev_res.get("active_revision"),
+                    "applied_at": now_iso,
+                }
                 rt_fact = {
-                    "verified": bool(synced_rev.get("effective") is True),
-                    "effective_revision_id": synced_rev.get("active_revision"),
-                    "effective_at": str(synced_rev.get("effective_at") or now_iso),
-                    "snapshot_id": synced_rev.get("snapshot_id"),
-                    "gateway_verified": True,
+                    "verified": rev_res.get("gateway_sync_status") in {"synced", "not_needed"},
+                    "effective_revision_id": rev_res.get("active_revision"),
+                    "effective_at": (revocation_timing or {}).get("effective_at") or now_iso,
+                    "snapshot_id": rev_res.get("snapshot_id"),
+                    "gateway_verified": rev_res.get("gateway_sync_status") == "synced",
                 }
                 if self._broker_reconciler is not None:
                     work_reconciliation = self._broker_reconciler(
                         persona_id=persona_id,
                         tenant_id=tenant_id,
                         tool_name=str(rec.get("current_capability") or ""),
-                        decision_id=body.decision_id,
-                        reason=body.reason or "replaced",
+                        decision_id=rev_res.get("decision_id") or body.decision_id,
+                        reason=body.reason or action,
                     )
-                final_status = "replaced"
+                final_status = "revoked"
+                grant_mutated = True
+
+        elif action == "replace":
+            req_id = str(body.request_id or rec.get("request_id") or "").strip()
+            rejected_ev = None
+            if req_id:
+                try:
+                    ev = self.profiles._read_governance_decision(body.decision_id)
+                except ToolProfileRevisionError as exc:
+                    raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+                if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
+                    raise ToolLifecycleError("decision_scope_mismatch", 404)
+                if ev.decision == "rejected":
+                    rejected_ev = ev
+            if rejected_ev is not None:
+                decision_fact = {
+                    "recorded": True,
+                    "governance_decision_id": body.decision_id,
+                    "decision_state": "rejected",
+                    "decided_at": str(rejected_ev.decided_at or now_iso),
+                    "decider_id": str(rejected_ev.actor_id or ""),
+                    "rationale": str(rejected_ev.rationale or ""),
+                }
+                final_status = "rejected"
+                grant_mutated = False
+            else:
+                canary = rec.get("canary") if isinstance(rec.get("canary"), Mapping) else None
+                if canary is None:
+                    raise ToolLifecycleError(
+                        "canary_verification_required",
+                        422,
+                        "Replacement requires a passing bounded approved connector canary before cutover",
+                    )
+                if canary.get("status") == "blocked":
+                    raise ToolLifecycleError(
+                        "candidate_canary_blocked",
+                        422,
+                        "Blocked replacement candidate cannot be cut over",
+                    )
+                if canary.get("status") != "canary_passed" or canary.get("eligible_for_cutover") is not True:
+                    raise ToolLifecycleError(
+                        "candidate_canary_not_passed",
+                        422,
+                        f"Replacement candidate canary is in state {canary.get('status')!r}, not canary_passed",
+                    )
+                if not req_id:
+                    raise ToolLifecycleError("request_id_required", 422, "Linked P1 request_id is required for tool replacement")
+                try:
+                    applied_rev, _ = self.profiles.apply_replacement_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=req_id,
+                        decision_id=body.decision_id,
+                        expected_base_revision=expected_rev,
+                        actor_id=actor_id,
+                    )
+                except ToolProfileRevisionError as exc:
+                    raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+
+                binding = applied_rev.get("grant_binding") if isinstance(applied_rev.get("grant_binding"), Mapping) else {}
+                decision_fact = {
+                    "recorded": True,
+                    "governance_decision_id": body.decision_id,
+                    "decision_state": "decided",
+                    "decided_at": str(binding.get("decided_at") or now_iso),
+                    "decider_id": str(binding.get("actor_id") or actor_id),
+                }
+                rev_fact = {
+                    "submitted": True,
+                    "applied_revision_id": applied_rev["revision_id"],
+                    "applied_at": str(applied_rev.get("applied_at") or now_iso),
+                }
+                final_status = "applied_pending_sync"
+                grant_mutated = True
+
+                if body.sync_now:
+                    try:
+                        synced_rev = self.profiles.sync_and_activate_revision(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            revision_id=applied_rev["revision_id"],
+                            decision_id=body.decision_id,
+                            actor_id=actor_id,
+                        )
+                    except ToolProfileRevisionError as exc:
+                        if exc.reason == "gateway_sync_unavailable":
+                            self._persist_recommendation_update(
+                                persona_id=persona_id,
+                                recommendation_id=recommendation_id,
+                                decision_id=body.decision_id,
+                                request_id=req_id,
+                                status="applied_pending_sync",
+                                grant_mutated=True,
+                                decision_fact=decision_fact,
+                                rev_fact=rev_fact,
+                                rt_fact=rt_fact,
+                                actor_id=actor_id,
+                            )
+                        raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+                    rt_fact = {
+                        "verified": bool(synced_rev.get("effective") is True),
+                        "effective_revision_id": synced_rev.get("active_revision"),
+                        "effective_at": str(synced_rev.get("effective_at") or now_iso),
+                        "snapshot_id": synced_rev.get("snapshot_id"),
+                        "gateway_verified": True,
+                    }
+                    if self._broker_reconciler is not None:
+                        work_reconciliation = self._broker_reconciler(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            tool_name=str(rec.get("current_capability") or ""),
+                            decision_id=body.decision_id,
+                            reason=body.reason or "replaced",
+                        )
+                    final_status = "replaced"
 
         elif action == "propose_new_tool":
             req_id = str(body.request_id or rec.get("request_id") or "").strip()
@@ -1131,6 +1563,8 @@ class PersistentToolLifecycleOwner:
                 ev = self.profiles._read_governance_decision(body.decision_id)
             except ToolProfileRevisionError as exc:
                 raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail) from exc
+            if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
+                raise ToolLifecycleError("decision_scope_mismatch", 404)
             if ev.decision == "rejected":
                 decision_fact = {
                     "recorded": True,
@@ -1179,6 +1613,19 @@ class PersistentToolLifecycleOwner:
                             actor_id=actor_id,
                         )
                     except ToolProfileRevisionError as exc:
+                        if exc.reason == "gateway_sync_unavailable":
+                            self._persist_recommendation_update(
+                                persona_id=persona_id,
+                                recommendation_id=recommendation_id,
+                                decision_id=body.decision_id,
+                                request_id=req_id,
+                                status="applied_pending_sync",
+                                grant_mutated=True,
+                                decision_fact=decision_fact,
+                                rev_fact=rev_fact,
+                                rt_fact=rt_fact,
+                                actor_id=actor_id,
+                            )
                         raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
                     rt_fact = {
                         "verified": bool(synced_rev.get("effective") is True),
@@ -1189,43 +1636,259 @@ class PersistentToolLifecycleOwner:
                     }
                     final_status = "executed"
 
-        holder: dict[str, Any] = {}
-        for _ in range(5):
-            def _upd(cur: Any) -> dict[str, Any]:
-                cur_st = self.profiles._ensure_state_dict(cur)
-                updated_recs: list[dict[str, Any]] = []
-                for item in cur_st.get("lifecycle_recommendations") or []:
-                    row = copy.deepcopy(dict(item))
-                    if row.get("recommendation_id") == recommendation_id:
-                        row["governance_decision_id"] = body.decision_id
-                        if body.request_id:
-                            row["request_id"] = body.request_id
-                        row["status"] = final_status
-                        row["grant_mutated"] = grant_mutated
-                        row["facts"] = {
-                            "decision_recorded": decision_fact,
-                            "profile_revision_submitted": rev_fact,
-                            "runtime_readback_verified": rt_fact,
-                        }
-                        if revocation_timing is not None:
-                            row["revocation_timing"] = revocation_timing
-                        if work_reconciliation is not None:
-                            row["work_reconciliation"] = work_reconciliation
-                        row["updated_at"] = _utc_now(self.now)
-                        holder["rec"] = copy.deepcopy(row)
-                    updated_recs.append(row)
-                cur_st["lifecycle_recommendations"] = updated_recs
-                return {PROFILE_STATE_KEY: cur_st}
+        updated_rec = self._persist_recommendation_update(
+            persona_id=persona_id,
+            recommendation_id=recommendation_id,
+            decision_id=body.decision_id,
+            request_id=body.request_id,
+            status=final_status,
+            grant_mutated=grant_mutated,
+            decision_fact=decision_fact,
+            rev_fact=rev_fact,
+            rt_fact=rt_fact,
+            actor_id=actor_id,
+            revocation_timing=revocation_timing,
+            work_reconciliation=work_reconciliation,
+        )
+        return {**updated_rec, "idempotent_replay": False}
+
+    def reconcile_governance_decisions(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        actor_id: str,
+        recommendation_id: str | None = None,
+        sync_now: bool = True,
+        policy_sla_seconds: float = 60.0,
+    ) -> dict[str, Any]:
+        """Governance decision consumer: reconcile actionable recommendations back to tool_profile_revisions."""
+        from services.governance import approval_targets
+
+        self.profiles._require_ordinary_active_persona(persona_id, tenant_id)
+        if not tool_lifecycle_apply_enabled():
+            raise ToolLifecycleError(
+                "tool_lifecycle_apply_disabled",
+                503,
+                "Tool lifecycle execution is paused by rollback switch",
+            )
+        state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+        all_recs = [dict(r) for r in (state.get("lifecycle_recommendations") or []) if isinstance(r, Mapping)]
+        if recommendation_id:
+            target = next((r for r in all_recs if r.get("recommendation_id") == recommendation_id), None)
+            if target is None:
+                raise ToolLifecycleError("recommendation_not_found", 404)
+            targets = [target]
+        else:
+            targets = all_recs
+
+        now_dt = self.now()
+        now_iso = _utc_now(self.now)
+        terminal_statuses = {"executed", "replaced", "revoked", "rejected", "expired", "retained", "deprioritised"}
+        results: list[dict[str, Any]] = []
+
+        for rec in targets:
+            rid = str(rec.get("recommendation_id") or "")
+            action = str(rec.get("action") or "")
+            status = str(rec.get("status") or "")
+            dec_id = str(rec.get("governance_decision_id") or "").strip()
+            req_id = str(rec.get("request_id") or "").strip() or None
+
+            if status in terminal_statuses or action in {"retain", "deprioritise"}:
+                results.append({"recommendation_id": rid, "outcome": "already_terminal", "status": status, "grant_mutated": False})
+                continue
+            if rec.get("risk_clue_only"):
+                results.append({"recommendation_id": rid, "outcome": "skipped_risk_clue_only", "status": status, "grant_mutated": False})
+                continue
+            if not dec_id:
+                results.append({"recommendation_id": rid, "outcome": "awaiting_governance_decision_id", "status": status, "grant_mutated": False})
+                continue
 
             try:
-                ok, _ = self.personas.try_metadata_cas(
-                    persona_id, guard=lambda _c: True, metadata_updates=_upd, actor_id=actor_id
-                )
-            except PersonaConcurrentUpdate:
+                ev = self.profiles._read_governance_decision(dec_id)
+            except ToolProfileRevisionError as exc:
+                results.append({
+                    "recommendation_id": rid,
+                    "outcome": "retryable_error",
+                    "reason": exc.reason,
+                    "status": status,
+                    "grant_mutated": False,
+                })
                 continue
-            if ok and "rec" in holder:
-                return {**holder["rec"], "idempotent_replay": False}
-        raise ToolLifecycleError("concurrent_lifecycle_update", 409)
+
+            if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
+                results.append({"recommendation_id": rid, "outcome": "decision_scope_mismatch", "status": status, "grant_mutated": False})
+                continue
+            if ev.decision_state in {"proposed", "under_review"}:
+                results.append({"recommendation_id": rid, "outcome": "pending_governance_decision", "status": status, "grant_mutated": False})
+                continue
+
+            if ev.decision == "rejected":
+                exec_res = self.execute_governance_decision(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    recommendation_id=rid,
+                    body=ExecuteLifecycleDecisionRequest(
+                        decision_id=dec_id,
+                        request_id=req_id,
+                        sync_now=sync_now,
+                        policy_sla_seconds=policy_sla_seconds,
+                    ),
+                    actor_id=actor_id,
+                )
+                results.append({
+                    "recommendation_id": rid,
+                    "outcome": "rejected",
+                    "status": exec_res.get("status"),
+                    "grant_mutated": bool(exec_res.get("grant_mutated")),
+                })
+                continue
+
+            exp_dt = _parse_iso_aware(ev.expires_at)
+            if action in {"propose_new_tool", "replace"}:
+                is_revoked_or_sup = ev.decision_state in {"revoked", "superseded"} or bool(ev.revoked_at) or bool(ev.superseded_by)
+                is_expired = exp_dt is None or exp_dt <= now_dt
+                if is_revoked_or_sup or is_expired:
+                    cur_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+                    pending_rev_id = str(cur_state.get("pending_revision") or "")
+                    pending_rev = _find_revision(cur_state, pending_rev_id) if pending_rev_id else None
+                    pending_dec = str(((pending_rev or {}).get("grant_binding") or {}).get("decision_id") or "")
+                    if pending_rev is not None and pending_rev.get("state") == "applied" and pending_dec == dec_id:
+                        self.profiles._mark_decision_revoked_local(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            decision_id=dec_id,
+                            request_id=req_id,
+                            actor_id=actor_id,
+                            reason="approval_revoked" if is_revoked_or_sup else "approval_expired",
+                            governance_state="revoked" if is_revoked_or_sup else "expired",
+                        )
+                    term_status = "revoked" if is_revoked_or_sup else "expired"
+                    self._mark_recommendation_terminal_non_mutating(
+                        persona_id=persona_id,
+                        recommendation_id=rid,
+                        decision_id=dec_id,
+                        request_id=req_id,
+                        status=term_status,
+                        decision_fact={
+                            "recorded": True,
+                            "governance_decision_id": dec_id,
+                            "decision_state": "revoked" if is_revoked_or_sup else "expired",
+                            "decided_at": str(ev.revoked_at or ev.decided_at or now_iso),
+                            "decider_id": str(ev.actor_id or ""),
+                        },
+                        actor_id=actor_id,
+                    )
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": "decision_revoked" if is_revoked_or_sup else "expired",
+                        "status": term_status,
+                        "grant_mutated": False,
+                    })
+                    continue
+
+                if action == "replace":
+                    canary = rec.get("canary") if isinstance(rec.get("canary"), Mapping) else None
+                    if canary is None or canary.get("status") != "canary_passed" or canary.get("eligible_for_cutover") is not True:
+                        results.append({
+                            "recommendation_id": rid,
+                            "outcome": "blocked_canary",
+                            "status": status,
+                            "grant_mutated": False,
+                        })
+                        continue
+
+                try:
+                    exec_res = self.execute_governance_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        recommendation_id=rid,
+                        body=ExecuteLifecycleDecisionRequest(
+                            decision_id=dec_id,
+                            request_id=req_id,
+                            sync_now=sync_now,
+                            policy_sla_seconds=policy_sla_seconds,
+                        ),
+                        actor_id=actor_id,
+                    )
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": str(exec_res.get("status") or "executed"),
+                        "status": exec_res.get("status"),
+                        "grant_mutated": bool(exec_res.get("grant_mutated")),
+                    })
+                except ToolLifecycleError as exc:
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": "retryable_error",
+                        "reason": exc.reason,
+                        "status": status,
+                        "grant_mutated": False,
+                    })
+                continue
+
+            if action in {"disable", "revoke"}:
+                ev_meta = getattr(ev, "metadata", None)
+                grant_scope = approval_targets.grant_scope_of(ev_meta if isinstance(ev_meta, Mapping) else None)
+                is_approved_revoke = (
+                    grant_scope is not None
+                    and str(grant_scope.get("decision_kind") or "").strip() == "tool_revoke"
+                    and ev.decision == "approved"
+                    and ev.decision_state == "decided"
+                    and not ev.revoked_at
+                    and not ev.superseded_by
+                )
+                is_inactive = (
+                    ev.decision_state in {"revoked", "superseded"}
+                    or bool(ev.revoked_at)
+                    or bool(ev.superseded_by)
+                    or exp_dt is None
+                    or exp_dt <= now_dt
+                )
+                if not is_approved_revoke and not is_inactive:
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": "pending_governance_revocation",
+                        "status": status,
+                        "grant_mutated": False,
+                    })
+                    continue
+                try:
+                    exec_res = self.execute_governance_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        recommendation_id=rid,
+                        body=ExecuteLifecycleDecisionRequest(
+                            decision_id=dec_id,
+                            request_id=req_id,
+                            sync_now=sync_now,
+                            policy_sla_seconds=policy_sla_seconds,
+                        ),
+                        actor_id=actor_id,
+                    )
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": str(exec_res.get("status") or "revoked"),
+                        "status": exec_res.get("status"),
+                        "grant_mutated": bool(exec_res.get("grant_mutated")),
+                    })
+                except ToolLifecycleError as exc:
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": "retryable_error",
+                        "reason": exc.reason,
+                        "status": status,
+                        "grant_mutated": False,
+                    })
+
+        latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+        return {
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "active_profile_revision": str(latest_state.get("active_revision") or ""),
+            "processed_count": len(results),
+            "results": results,
+        }
 
     def list_recommendations(
         self,
@@ -1351,6 +2014,34 @@ def register_tool_lifecycle_routes(
             ) from exc
         return {"persona_id": persona_id, "tenant_id": admitted_tenant, "count": len(items), "items": items}
 
+    @app.post("/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile")
+    def reconcile_tool_lifecycle_recommendations(
+        persona_id: str,
+        body: ReconcileLifecycleDecisionsRequest,
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        try:
+            authority, admitted_tenant = resolve_persona_tenant_scope(
+                authorization, tenant_id, _AUTHENTICATED_MUTATION_ROLES
+            )
+            _require_persona_plane_owner(authority)
+        except PersonaAuthorityError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.code, "message": exc.message}) from exc
+        try:
+            return lifecycle_owner.reconcile_governance_decisions(
+                persona_id=persona_id,
+                tenant_id=admitted_tenant,
+                actor_id=authority.actor_id,
+                recommendation_id=body.recommendation_id,
+                sync_now=body.sync_now,
+                policy_sla_seconds=body.policy_sla_seconds,
+            )
+        except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+            raise HTTPException(
+                exc.status_code, detail={"reason": exc.reason, "message": exc.detail, **exc.extra}
+            ) from exc
+
     @app.get("/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}")
     def get_tool_lifecycle_recommendation(
         persona_id: str,
@@ -1430,6 +2121,80 @@ def register_tool_lifecycle_routes(
             raise HTTPException(
                 exc.status_code, detail={"reason": exc.reason, "message": exc.detail, **exc.extra}
             ) from exc
+
+
+def wire_measurement_lifecycle_producer(
+    measurement_owner: Any,
+    lifecycle_owner: PersistentToolLifecycleOwner,
+) -> None:
+    """Idempotently wire P3-A measurement commits into the P3-C recommendation producer (no self-approval)."""
+    if getattr(measurement_owner, "_lifecycle_producer_wired_id", None) == id(lifecycle_owner):
+        return
+
+    orig_record_receipts = measurement_owner.record_receipts
+    orig_record_replay = measurement_owner.record_replay_receipt
+
+    def _record_receipts_with_producer(
+        *,
+        persona_id: str,
+        tenant_id: str,
+        receipts: Sequence[Mapping[str, Any]],
+        actor_id: str,
+    ) -> dict[str, Any]:
+        res = orig_record_receipts(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            receipts=receipts,
+            actor_id=actor_id,
+        )
+        if int(res.get("added") or 0) > 0:
+            affected_tools = sorted({
+                str(w.get("effective_tool") or "").strip()
+                for w in (res.get("affected_works") or {}).values()
+                if isinstance(w, Mapping) and str(w.get("effective_tool") or "").strip()
+            })
+            try:
+                lifecycle_owner.produce_recommendations_from_measurements(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                    target_tools=affected_tools or None,
+                )
+            except (ToolLifecycleError, ToolProfileRevisionError):
+                # Keep P3-A measurement ingestion intact for consultable/non-enrolled personas or paused intake.
+                pass
+        return res
+
+    def _record_replay_with_producer(
+        *,
+        persona_id: str,
+        tenant_id: str,
+        replay_receipt: Mapping[str, Any],
+        actor_id: str,
+    ) -> dict[str, Any]:
+        res = orig_record_replay(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            replay_receipt=replay_receipt,
+            actor_id=actor_id,
+        )
+        if not res.get("deduplicated"):
+            ws = res.get("work_summary") if isinstance(res.get("work_summary"), Mapping) else {}
+            eff_tool = str(ws.get("effective_tool") or "").strip()
+            try:
+                lifecycle_owner.produce_recommendations_from_measurements(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                    target_tools=[eff_tool] if eff_tool else None,
+                )
+            except (ToolLifecycleError, ToolProfileRevisionError):
+                pass
+        return res
+
+    measurement_owner.record_receipts = _record_receipts_with_producer
+    measurement_owner.record_replay_receipt = _record_replay_with_producer
+    measurement_owner._lifecycle_producer_wired_id = id(lifecycle_owner)
 
 
 # ---------------------------------------------------------------------------

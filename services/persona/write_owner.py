@@ -2277,6 +2277,7 @@ def create_app(
     from services.persona.tool_lifecycle_governance import (
         PersistentToolLifecycleOwner,
         register_tool_lifecycle_routes,
+        wire_measurement_lifecycle_producer,
     )
     active_tool_lifecycle_owner = (
         tool_lifecycle_owner
@@ -2290,6 +2291,10 @@ def create_app(
     )
     app.state.tool_lifecycle_owner = active_tool_lifecycle_owner
     register_tool_lifecycle_routes(app, active_tool_lifecycle_owner)
+    wire_measurement_lifecycle_producer(
+        active_tool_measurement_owner,
+        active_tool_lifecycle_owner,
+    )
 
     @app.get("/api/personas/{persona_id}/action-capability")
     def action_capability(

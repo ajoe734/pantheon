@@ -349,7 +349,10 @@ def _prune_bounded_state(state: dict[str, Any]) -> None:
 
     recs = state.get("lifecycle_recommendations")
     if isinstance(recs, list) and len(recs) > MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
-        terminal_states = {"retained", "deprioritised", "executed", "revoked", "replaced", "rejected", "blocked", "risk_clue_recorded"}
+        terminal_states = {
+            "retained", "deprioritised", "executed", "revoked",
+            "replaced", "rejected", "expired", "blocked", "risk_clue_recorded",
+        }
         to_drop = len(recs) - MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
         kept: list[dict[str, Any]] = []
         for item in recs:
@@ -1943,15 +1946,12 @@ class PersistentToolProfileRevisionOwner:
         first_denied_at: str | None = None,
     ) -> dict[str, Any]:
         """Step 5: Read Governance canonical revocation/expiry and enforce immediate owner+snapshot+gateway revoke."""
+        from services.governance.write_authority import is_authorized_to_decide
+
         persona = self._require_ordinary_active_persona(persona_id, tenant_id)
         state = self._ensure_state_dict(persona)
-        request_id: str | None = None
-        for rev in state.get("revisions") or []:
-            if isinstance(rev, Mapping):
-                binding = rev.get("grant_binding") if isinstance(rev.get("grant_binding"), Mapping) else {}
-                if str(binding.get("decision_id") or "") == decision_id:
-                    request_id = str(binding.get("request_id") or "") or None
-                    break
+        target_decision_id = decision_id
+        revoke_decision_id: str | None = None
 
         governance_state = "emergency_revoked"
         governance_revoked_at: str | None = None
@@ -1959,9 +1959,88 @@ class PersistentToolProfileRevisionOwner:
             evidence = self._read_governance_decision(decision_id)
             if evidence.tenant_id != tenant_id or evidence.persona_id != persona_id:
                 raise ToolProfileRevisionError("decision_scope_mismatch", 404)
+            if evidence.decision_state in {"proposed", "under_review"}:
+                raise ToolProfileRevisionError(
+                    "approval_not_decided",
+                    409,
+                    f"Governance decision {decision_id!r} is in state {evidence.decision_state}",
+                )
+            if evidence.decision == "rejected":
+                raise ToolProfileRevisionError(
+                    "approval_rejected",
+                    422,
+                    f"Governance decision {decision_id!r} was rejected",
+                )
             now_dt = self.now()
             exp_dt = _parse_iso_aware(evidence.expires_at)
-            if evidence.decision_state == "revoked" or evidence.revoked_at:
+            ev_meta = getattr(evidence, "metadata", None)
+            grant_scope = approval_targets.grant_scope_of(ev_meta if isinstance(ev_meta, Mapping) else None)
+            if (
+                grant_scope is not None
+                and str(grant_scope.get("decision_kind") or "").strip() == "tool_revoke"
+                and evidence.decision == "approved"
+                and evidence.decision_state == "decided"
+                and not evidence.revoked_at
+                and not evidence.superseded_by
+            ):
+                if evidence.conditions:
+                    raise ToolProfileRevisionError(
+                        "approval_conditions_unsatisfied",
+                        422,
+                        "Governance tool_revoke decision carries unsatisfied conditions",
+                    )
+                if (
+                    not evidence.actor_id
+                    or not evidence.actor_role
+                    or not evidence.decided_at
+                    or not evidence.recorded_at
+                    or evidence.authority_status != "authoritative"
+                    or not evidence.controller_record_ref
+                    or not is_authorized_to_decide(evidence.actor_role, getattr(evidence, "risk_level", ""))
+                ):
+                    raise ToolProfileRevisionError(
+                        "approval_verification_failed",
+                        422,
+                        "Governance tool_revoke decision lacks authoritative decider provenance",
+                    )
+                if evidence.expires_at is not None and (exp_dt is None or exp_dt <= now_dt):
+                    raise ToolProfileRevisionError(
+                        "approval_expired",
+                        409,
+                        "Governance tool_revoke decision is expired or has malformed expiry",
+                    )
+                scope_errs = approval_targets.grant_scope_errors(
+                    grant_scope,
+                    subject=approval_targets.subject_of(ev_meta if isinstance(ev_meta, Mapping) else None),
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
+                )
+                ev_errs = approval_targets.evidence_errors(
+                    evidence.target_type,
+                    ev_meta,
+                    getattr(evidence, "owner_user_id", None),
+                    getattr(evidence, "risk_level", None),
+                    evidence.expires_at,
+                    now_dt,
+                )
+                if scope_errs or ev_errs:
+                    raise ToolProfileRevisionError(
+                        "approval_verification_failed",
+                        422,
+                        "; ".join([*scope_errs, *ev_errs]),
+                    )
+                resolved_target = str(grant_scope.get("target_decision_id") or "").strip()
+                if not resolved_target:
+                    raise ToolProfileRevisionError(
+                        "grant_scope_invalid",
+                        422,
+                        "grant_scope.target_decision_id is required for tool_revoke",
+                    )
+                target_decision_id = resolved_target
+                revoke_decision_id = decision_id
+                governance_state = "tool_revoke_approved"
+                governance_revoked_at = str(evidence.decided_at or "") or None
+            elif evidence.decision_state == "revoked" or evidence.revoked_at:
                 governance_state = "revoked"
                 governance_revoked_at = str(evidence.revoked_at or "") or None
             elif evidence.decision_state == "superseded" or evidence.superseded_by:
@@ -1975,15 +2054,25 @@ class PersistentToolProfileRevisionOwner:
                     "Governance decision is still active; revoke in Governance first or pass emergency_revoke=true",
                 )
 
+        request_id: str | None = None
+        for rev in state.get("revisions") or []:
+            if isinstance(rev, Mapping):
+                binding = rev.get("grant_binding") if isinstance(rev.get("grant_binding"), Mapping) else {}
+                if str(binding.get("decision_id") or "") == target_decision_id:
+                    request_id = str(binding.get("request_id") or "") or None
+                    break
+
         res = self._mark_decision_revoked_local(
             persona_id=persona_id,
             tenant_id=tenant_id,
-            decision_id=decision_id,
+            decision_id=target_decision_id,
             request_id=request_id,
             actor_id=actor_id,
             reason=reason or governance_state,
             governance_state=governance_state,
         )
+        if revoke_decision_id is not None:
+            res["revoke_decision_id"] = revoke_decision_id
         effective_dt = self.now()
         effective_iso = effective_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         revoked_origin_iso = governance_revoked_at or effective_iso
