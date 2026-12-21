@@ -40,7 +40,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, TypeVar
 import weakref
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -354,6 +354,35 @@ class CancellationToken:
                 callback()
             except Exception:
                 pass
+
+
+_T = TypeVar("_T")
+
+
+async def await_cancellable(
+    work: Awaitable[_T], token: CancellationToken, *, profile: FactorExecutionProfile
+) -> _T:
+    """Preserve the sync owner's completion signal even under repeated task cancellation."""
+    future = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        token.cancel()
+        # The sync owner alone reaps the child and returns permits. Bound the
+        # caller's wait even if a foreign provider or thread pool stalls.
+        loop = asyncio.get_running_loop()
+        end = loop.time() + profile.total_deadline_seconds + profile.terminate_grace_seconds
+        while not future.done():
+            remaining = end - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait([future], timeout=remaining)
+            except asyncio.CancelledError:
+                continue  # another cancel must neither detach the owner nor reset the budget
+        # Discard any late failure without replacing the caller's cancellation.
+        future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        raise
 
 
 class FairnessCoordinator(Protocol):
@@ -911,9 +940,8 @@ class BoundedFactorExecutor:
                 self._provider_in_flight -= 1
             return "busy", None
 
-        if cancel_token is not None:
-            cancel_token.on_cancel(done.set)
-
+        # The bounded wait below checks cancellation every 10 ms. Do not
+        # retain this provider's Event on a reusable caller token.
         end_at = self._clock() + timeout
         while True:
             if cancel_token is not None and cancel_token.cancelled:
@@ -1101,9 +1129,9 @@ class BoundedFactorExecutor:
             self._queue.append(job)
             self._queued_bytes += payload_bytes
 
-            if cancel_token is not None:
-                cancel_token.on_cancel(self._notify_cond)
-
+            # Dispatch prunes cancelled jobs under the admission lock. A
+            # queued waiter rechecks within 20 ms, so no token callback needs
+            # to acquire this lock (including on the event-loop thread).
             self._try_dispatch_locked(self._clock())
 
             # Wait until dispatched, cancelled, expired, or executor closed.
@@ -1410,21 +1438,11 @@ class BoundedFactorExecutor:
     ) -> FactorExecutionResult:
         """Run ``execute()`` off the asyncio event loop and propagate asyncio cancellation."""
         token = cancel_token or CancellationToken()
-        loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(None, lambda: self.execute(cancel_token=token, **kwargs))
-        try:
-            return await fut
-        except asyncio.CancelledError:
-            token.cancel()
-            try:
-                await asyncio.shield(fut)
-            except Exception:
-                pass
-            raise
-
-    def _notify_cond(self) -> None:
-        with self._cond:
-            self._cond.notify_all()
+        return await await_cancellable(
+            asyncio.to_thread(self.execute, cancel_token=token, **kwargs),
+            token,
+            profile=self.profile,
+        )
 
     def _remove_queued_job_locked(self, job: _QueuedJob, *, code: str, cancelled: bool) -> None:
         try:
