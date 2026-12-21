@@ -773,6 +773,27 @@ def _inspect_local_decision_consumption(
     return ("eligible", None)
 
 
+def _should_enforce_rec_expected_revision(
+    rec: Mapping[str, Any],
+    state: Mapping[str, Any],
+    submitted_rev_id: str,
+) -> bool:
+    """Return True when automatic/implicit apply or replace must still match rec.expected_profile_revision."""
+    rec_expected_rev = str(rec.get("expected_profile_revision") or "").strip()
+    if not rec_expected_rev:
+        return False
+    rev_fact = (rec.get("facts") or {}).get("profile_revision_submitted") or {}
+    already_submitted = bool(rev_fact.get("submitted") is True and submitted_rev_id)
+    if not already_submitted:
+        return True
+    submitted_rev_obj = _find_revision(state, submitted_rev_id)
+    if submitted_rev_obj is not None and str(submitted_rev_obj.get("revocation_reason") or "").startswith(
+        "superseded_by_rollback:"
+    ):
+        return True
+    return False
+
+
 def _parse_candidate_ref(candidate_ref: str | None) -> tuple[str, str]:
     raw = str(candidate_ref or "").strip()
     tool_id, sep, ver = raw.partition("@")
@@ -2629,12 +2650,19 @@ class PersistentToolLifecycleOwner:
                     f"Recommendation {recommendation_id!r} is bound to governance_decision_id={bound_dec_id!r}, not {body.decision_id!r}",
                 )
 
-        expected_rev = str(body.expected_profile_revision or st.get("active_revision") or "").strip()
-        if body.expected_profile_revision and expected_rev != str(st.get("active_revision") or ""):
+        active_rev_now = str(st.get("active_revision") or "").strip()
+        expected_rev = str(body.expected_profile_revision or active_rev_now).strip()
+        if body.expected_profile_revision and expected_rev != active_rev_now:
             raise ToolLifecycleError(
                 "stale_profile_revision",
                 409,
-                f"expected_profile_revision={expected_rev!r} does not match current active_revision={st.get('active_revision')!r}",
+                f"expected_profile_revision={expected_rev!r} does not match current active_revision={active_rev_now!r}; re-read current profile and reconfirm before applying",
+                extra={
+                    "expected_profile_revision": expected_rev,
+                    "current_active_revision": active_rev_now,
+                    "repair_action": "reread_current_profile_and_reconfirm",
+                    "grant_mutated": False,
+                },
             )
 
         now_iso = _utc_now(self.now)
@@ -2971,6 +2999,25 @@ class PersistentToolLifecycleOwner:
                         actor_id=actor_id,
                     )
                 else:
+                    if not body.expected_profile_revision and _should_enforce_rec_expected_revision(
+                        rec, st, submitted_rev_id
+                    ):
+                        rec_expected_rev = str(rec.get("expected_profile_revision") or "").strip()
+                        if rec_expected_rev and rec_expected_rev != active_rev_now:
+                            raise ToolLifecycleError(
+                                "stale_profile_revision",
+                                409,
+                                f"Recommendation {recommendation_id!r} expected_profile_revision={rec_expected_rev!r} "
+                                f"does not match current active_revision={active_rev_now!r}; re-read current profile and reconfirm before applying",
+                                extra={
+                                    "expected_profile_revision": rec_expected_rev,
+                                    "current_active_revision": active_rev_now,
+                                    "repair_action": "reread_current_profile_and_reconfirm",
+                                    "grant_mutated": False,
+                                },
+                            )
+                        if rec_expected_rev:
+                            expected_rev = rec_expected_rev
                     active_rev_obj = _find_revision(st, st.get("active_revision"))
                     active_grants_now = (
                         _active_non_revoked_grants(
@@ -3284,6 +3331,25 @@ class PersistentToolLifecycleOwner:
                         actor_id=actor_id,
                     )
                 else:
+                    if not body.expected_profile_revision and _should_enforce_rec_expected_revision(
+                        rec, st, submitted_rev_id
+                    ):
+                        rec_expected_rev = str(rec.get("expected_profile_revision") or "").strip()
+                        if rec_expected_rev and rec_expected_rev != active_rev_now:
+                            raise ToolLifecycleError(
+                                "stale_profile_revision",
+                                409,
+                                f"Recommendation {recommendation_id!r} expected_profile_revision={rec_expected_rev!r} "
+                                f"does not match current active_revision={active_rev_now!r}; re-read current profile and reconfirm before applying",
+                                extra={
+                                    "expected_profile_revision": rec_expected_rev,
+                                    "current_active_revision": active_rev_now,
+                                    "repair_action": "reread_current_profile_and_reconfirm",
+                                    "grant_mutated": False,
+                                },
+                            )
+                        if rec_expected_rev:
+                            expected_rev = rec_expected_rev
                     try:
                         applied_rev, _ = self.profiles.apply_approved_decision(
                             persona_id=persona_id,
@@ -3451,6 +3517,7 @@ class PersistentToolLifecycleOwner:
         recommendation_id: str | None = None,
         sync_now: bool = True,
         policy_sla_seconds: float = 60.0,
+        _skip_measurement_producer: bool = False,
     ) -> dict[str, Any]:
         """Governance decision consumer: reconcile actionable recommendations back to tool_profile_revisions."""
         from services.governance import approval_targets
@@ -3463,7 +3530,8 @@ class PersistentToolLifecycleOwner:
                 "Tool lifecycle execution is paused by rollback switch",
             )
         if (
-            recommendation_id is None
+            not _skip_measurement_producer
+            and recommendation_id is None
             and self.measurements is not None
             and (id(self), str(persona_id)) not in getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set())
         ):
@@ -3712,6 +3780,16 @@ class PersistentToolLifecycleOwner:
                             })
                             continue
 
+                    enforce_rec_rev = (
+                        bool(req_id)
+                        and cons_kind != "already_active_on_current"
+                        and _should_enforce_rec_expected_revision(rec, cur_state, submitted_rev_id)
+                    )
+                    exec_expected_rev = (
+                        str(rec.get("expected_profile_revision") or "").strip() or None
+                        if enforce_rec_rev
+                        else None
+                    )
                     exec_res = self.execute_governance_decision(
                         persona_id=persona_id,
                         tenant_id=tenant_id,
@@ -3719,6 +3797,7 @@ class PersistentToolLifecycleOwner:
                         body=ExecuteLifecycleDecisionRequest(
                             decision_id=dec_id,
                             request_id=req_id,
+                            expected_profile_revision=exec_expected_rev,
                             sync_now=sync_now,
                             policy_sla_seconds=policy_sla_seconds,
                         ),
@@ -3821,6 +3900,20 @@ class PersistentToolLifecycleOwner:
                     if "gateway_verified" in exc.extra:
                         term_row["gateway_verified"] = bool(exc.extra["gateway_verified"])
                     results.append(term_row)
+                    continue
+                if exc.reason == "stale_profile_revision":
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": "stale_profile_revision",
+                        "reason": "stale_profile_revision",
+                        "status": status,
+                        "grant_mutated": False,
+                        "expected_profile_revision": exc.extra.get("expected_profile_revision"),
+                        "current_active_revision": exc.extra.get("current_active_revision"),
+                        "repair_action": str(
+                            exc.extra.get("repair_action") or "reread_current_profile_and_reconfirm"
+                        ),
+                    })
                     continue
                 err_row: dict[str, Any] = {
                     "recommendation_id": rid,
@@ -4255,18 +4348,24 @@ def _trigger_owner_reconcile(
     active_keys = set(active_keys)
     active_keys.add(guard_key)
     _OWNER_RECONCILE_GUARD.active_keys = active_keys
+    meas_guard_added = False
+    producer_ran = False
     try:
-        if (
-            lifecycle_owner.measurements is not None
-            and guard_key not in getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set())
-        ):
+        meas_active_keys: set[tuple[int, str]] = getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set())
+        if lifecycle_owner.measurements is not None and guard_key not in meas_active_keys:
+            updated_meas_keys = set(meas_active_keys)
+            updated_meas_keys.add(guard_key)
+            _MEASUREMENT_PRODUCER_GUARD.active_keys = updated_meas_keys
+            meas_guard_added = True
             try:
                 lifecycle_owner.produce_recommendations_from_measurements(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     actor_id=actor_id,
                 )
+                producer_ran = True
             except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+                producer_ran = True
                 if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
                     return None
         try:
@@ -4326,10 +4425,15 @@ def _trigger_owner_reconcile(
                 tenant_id=tenant_id,
                 actor_id=actor_id,
                 sync_now=True,
+                _skip_measurement_producer=producer_ran,
             )
         except (ToolLifecycleError, ToolProfileRevisionError):
             return None
     finally:
+        if meas_guard_added:
+            cur_meas_keys = set(getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set()))
+            cur_meas_keys.discard(guard_key)
+            _MEASUREMENT_PRODUCER_GUARD.active_keys = cur_meas_keys
         cur_keys = set(getattr(_OWNER_RECONCILE_GUARD, "active_keys", set()))
         cur_keys.discard(guard_key)
         _OWNER_RECONCILE_GUARD.active_keys = cur_keys

@@ -12,7 +12,7 @@
   },
   "base_branch": "dev",
   "initial_branch_base_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
-  "base_dev_sha": "c7aa8ddee78420ab0baf40dea68da9ca40721e56",
+  "base_dev_sha": "1dc6a7578073894362b68be3942e46199e4a8f72",
   "manifest_sync_required": true,
   "delivery_states": {
     "merged": false,
@@ -79,7 +79,8 @@
       "PR #9114 re-review round-8 hardening (AC1 cycle measurement commit-hook wiring & AC2① repair surfacing): imported TOOL_MEASUREMENTS_METADATA_KEY; added _MEASUREMENT_PRODUCER_GUARD, _extract_affected_tools_from_measurement_commit, and _run_measurement_producer_and_reconcile; wire_measurement_lifecycle_producer registers an idempotent post-commit hook on PersistentPersonaOwner (so separate CycleOwners measurement-owner instances automatically produce recommendations and reconcile without double-invoking wrapped API instances); reconcile_governance_decisions (when recommendation_id is None) and _trigger_owner_reconcile backfill measurements into recommendations; both use _active_revision_needs_sync_repair and reconcile_governance_decisions surfaces active_revision_reconcile instead of swallowing exceptions",
       "PR #9114 re-review round-10 hardening (AC2 block stale recommendation/decision reactivation after rollback): added _inspect_local_decision_consumption, _reject_locally_consumed_decision, and _complete_already_active_decision (re-verifying live Governance via verify_decision_for_request before repairing or completing an already-active decision); guarded execute_governance_decision (both replace before _validate_replace_alignment and propose_new_tool) and reconcile_governance_decisions (pre-execute check plus exception handler mapping approval_revoked, approval_expired, and decision_already_consumed to non-mutating terminal outcomes)",
       "PR #9114 re-review round-11 hardening (AC1 CycleOwners pure-dedup backfill/reconcile & over-cap evaluation prioritization): added functools import; added _extract_affected_tools_from_receipts_result and _ensure_measurement_owner_class_wired (wraps PersistentToolMeasurementOwner.record_receipts and record_replay_receipt once at class level to notify persona_owner._measurement_delivery_hooks without double-invoking when commit_hook_seq already incremented); updated wire_measurement_lifecycle_producer to register both metadata commit hooks and measurement delivery hooks on deduplicated candidate persona owners; updated evaluate_measurement_recommendations to evaluate all grouped (tool_id, tool_version) candidates before truncating to MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10 using deterministic priority (is_processed, risk_tier, action_rank, tool_id, tool_version) so unprocessed and active-pin risk items are never starved behind old retains",
-      "PR #9114 re-review round-12 hardening (AC1/2 mixed-batch single-eval union & content_digest dedup alignment): extracted shared _build_canonical_recommendation_payload and _recommendation_content_digest used by both evaluate_measurement_recommendations and submit_recommendation so is_processed matches both idempotency_key and content_digest (preventing verified replay receipts that change eval_digest from starving 0.10.0); replaced commit_hook_seq skip with thread-local active_delivery_frames (_push_measurement_delivery_frame/_pop_measurement_delivery_frame) and _make_commit_hook so commit-hook affected tools defer into the delivery hook, merging added and deduplicated tools (including work_summaries lookup) into one producer evaluation within MAX_AUTO_RECOMMENDATIONS_PER_EVAL"
+      "PR #9114 re-review round-12 hardening (AC1/2 mixed-batch single-eval union & content_digest dedup alignment): extracted shared _build_canonical_recommendation_payload and _recommendation_content_digest used by both evaluate_measurement_recommendations and submit_recommendation so is_processed matches both idempotency_key and content_digest (preventing verified replay receipts that change eval_digest from starving 0.10.0); replaced commit_hook_seq skip with thread-local active_delivery_frames (_push_measurement_delivery_frame/_pop_measurement_delivery_frame) and _make_commit_hook so commit-hook affected tools defer into the delivery hook, merging added and deduplicated tools (including work_summaries lookup) into one producer evaluation within MAX_AUTO_RECOMMENDATIONS_PER_EVAL",
+      "PR #9114 re-review round-13 hardening (AC2 stale expected_profile_revision & single producer eval): added _should_enforce_rec_expected_revision and enforced saved expected_profile_revision on first apply/replace (and rollback-superseded pending revisions) in execute_governance_decision and reconcile_governance_decisions (returning 409/outcome stale_profile_revision with repair_action=reread_current_profile_and_reconfirm while preserving safe retries of already-submitted revisions, already_active_on_current, and revocations); added _skip_measurement_producer to reconcile_governance_decisions and held _MEASUREMENT_PRODUCER_GUARD across _trigger_owner_reconcile so one owner trigger runs produce_recommendations_from_measurements once"
     ],
     "services/persona/write_owner.py": [
       "PersistentPersonaOwner.__init__ and register_metadata_commit_hook (idempotent post-commit hook registry keyed by (metadata_key, hook_id))",
@@ -117,7 +118,9 @@
       "test_p03_round11_cycle_pure_dedup_reconcile_and_concurrent_backfill",
       "test_p03_round11_over_cap_evaluation_prioritizes_active_pin_risk_and_drains_on_replay",
       "test_p03_round12_mixed_batch_covers_added_and_dedup_tools_within_single_cap",
-      "test_p03_round12_ranking_and_submit_share_content_digest_dedup"
+      "test_p03_round12_ranking_and_submit_share_content_digest_dedup",
+      "test_p03_round13_stale_expected_profile_revision_blocks_auto_reconcile_and_preserves_safe_retry_and_revoke",
+      "test_p03_round13_retry_pending_single_producer_evaluation_matches_cap_and_control"
     ],
     "services/persona/test_tool_profile_revisions.py": [
       "test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_approved_tool_revoke_and_prunes_expired_recs",
@@ -189,7 +192,8 @@
       "PR #9114 re-review round-9 fixes (AC2 stale outer revoke/rollback interleaving snapshot & Gateway CAS failure repair): (1) Exact 2x2 Codex replay matrix — outer in (Governance revoke B + POST retry-pending, POST /tool-profile/rollback to r2) x injection in (_issue_capability_snapshot_impl entry before prev_snap, _gateway_syncer entry executing orig_syncer for r4 then raising TimeoutError) — keeps owner active_revision=r5 with active_grants={}, verified=True, pending_retry=False, snapshot_pending=False, actual latest daily_cycle snapshot at r5 excluding A/B from effective_tools/granted_tools/tool_pins, actual Gateway readback at r5 excluding A/B from tools.allow/pantheon_tool_grants, and P1 request statuses (req_a revoked in all 4 cases; req_b revoked in revoke_b_retry_pending cases), both immediately and after follow-up POST retry-pending + POST recommendations/reconcile {}. (2) Persistent Gateway outage during immediate repair of stale r4 lost-response durably downgrades r5 to verified=False, pending_retry=True with A in must_exclude_tools and heals cleanly on subsequent retry-pending. (3) Late capabilities.upsert writing stale r4 snapshot after r5 with repair upsert outage durably marks r5 verified=False, pending_retry=True, snapshot_pending=True and heals cleanly on subsequent retry-pending. (4) Direct unit/integration test verifies out-of-band snapshot drift detection by _active_revision_needs_sync_repair, repair without force=True via reconcile_pending_active_gateway_sync, and _mark_current_active_pending_retry_cas. manifest_sync_required remains true.",
       "PR #9114 re-review round-10 fixes (AC2 rollback sealing of superseded/inherited grants & old recommendation reactivation block): (1) Exact Codex replay triggers ① POST /tool-measurements/receipts (1 persona_memory_recall ok), ② POST /tool-capability-requests/retry-pending, ③ POST /tool-lifecycle/recommendations/reconcile {} after A(r2, rec applied_pending_sync) + B(r3) -> rollback(r1, freeze_new_grants=False) -> r4 all seal both dec_A and dec_B in revoked_decisions (r2 and r3 marked rolled_back), close rec_A as revoked (grant_mutated=False), keep active_revision=r4 empty across owner/Gateway/daily_cycle, and reject direct execute/apply with HTTP 409. (2) Control (A only, no B) rollback + retry-pending + reconcile stays empty across all three planes. (3) Scenario ④ double rollback without recommendation (A+B effective -> rollback r1 freeze=True -> rollback r2 freeze=True) never resurrects A across all three planes. (4) Target-preserving partial rollback A(r2)->B(r3)->C(r4) rollback(r2) preserves A (dec_A not revoked) while sealing B and C across all three planes. (5) Pruned intermediate revision r2 inherited by r3 still seals dec_A on rollback(r1). (6) Untainted never-effective retry (A effective r2, B applied_pending_sync r3 effective_at=None -> revoke A -> retry-pending supersedes r3 cleanly -> second retry-pending activates B alone across all three planes). (7) Defense-in-depth at apply_approved_decision rejects previously-effective superseded decisions with HTTP 409 decision_already_consumed even when absent from revoked_decisions (both history scan and applied_decisions map), while never-effective superseded pending revisions still re-apply with HTTP 201. manifest_sync_required remains true.",
       "PR #9114 re-review round-11 fixes (AC1 CycleOwners pure-dedup backfill/reconcile & over-cap evaluation prioritization): (1) CycleOwners pure-dedup revocation reconciliation: two refused market_data_get_snapshot@1.0.0 works via _project_tool_measurements emit revoke/submitted (grant_mutated=False); after Governance REVOKED, exact resend via CycleOwners (added=0, replayed=2) transitions the recommendation to revoked and removes market_data_get_snapshot across owner active_grants, Gateway tools.allow/pantheon_tool_grants, and daily_cycle snapshot effective_tools/granted_tools/tool_pins (idempotent on repeat resend). (2) CycleOwners pure-dedup backfill after one-shot concurrent_lifecycle_update: initial batch of two ok persona_memory_recall works leaves 0 recommendations; exact resend via CycleOwners (added=0, replayed=2) backfills exactly 1 retain recommendation (grant_mutated=False, citing both work_refs), staying at 1 on repeat resend. (3) Over-cap evaluation (MAX_AUTO_RECOMMENDATIONS_PER_EVAL=10): single 22-work batch (0.0.0..0.9.0 ok x2, 1.0.0 refused x2) immediately produces 10 recs including 1.0.0 revoke bound to active pin governance_decision_id (status=submitted, grant_mutated=False, zero self-approval across all three planes), drains 0.9.0 retain on pure-dedup replay (11 total, zero duplicates), stays submitted on reconcile, and revokes cleanly across all three planes after Governance approval. (4) Pre-existing 10 old retains followed by 1.0.0 refused x2 + 0.10.0 ok x2 immediately emit both 1.0.0 revoke and 0.10.0 retain without starvation (12 total, zero self-approval). manifest_sync_required remains true.",
-      "PR #9114 re-review round-12 fixes (AC1/2 mixed-batch single-eval union & content_digest dedup): (1) Mixed batch via CycleOwners + _project_tool_measurements after either one-shot concurrent_lifecycle_update or apply switch off->on (2 dedup refused market_data_get_snapshot@1.0.0 + 2 new ok persona_memory_recall@1.0.0, added=2/replayed=2/pending=0) runs producer once over both tools and immediately emits unique revoke (submitted, bound governance_decision_id, grant_mutated=False) + unique retain (grant_mutated=False) with zero self-approval across owner/Gateway/snapshot; pure resend stays at 2. (2) Mixed batch over cap (2 dedup refused active-pin + 20 new ok across 10 versions) produces strictly 10 recs (1 revoke + 9 retains) in one eval and drains the 11th on pure resend. (3) After 10 persona_memory_recall retains (0.00.0..0.09.0) each receive a verified replay receipt changing eval_digest while keeping content_digest unchanged, version 0.10.0 writes cleanly (produced_count=1/replayed_count=9, total 11), resend+re-produce stay at 11 (produced_count=0/replayed_count=10), and 0.11.0 after verified replay on 0.10.0 writes cleanly (total 12). manifest_sync_required remains true."
+      "PR #9114 re-review round-12 fixes (AC1/2 mixed-batch single-eval union & content_digest dedup): (1) Mixed batch via CycleOwners + _project_tool_measurements after either one-shot concurrent_lifecycle_update or apply switch off->on (2 dedup refused market_data_get_snapshot@1.0.0 + 2 new ok persona_memory_recall@1.0.0, added=2/replayed=2/pending=0) runs producer once over both tools and immediately emits unique revoke (submitted, bound governance_decision_id, grant_mutated=False) + unique retain (grant_mutated=False) with zero self-approval across owner/Gateway/snapshot; pure resend stays at 2. (2) Mixed batch over cap (2 dedup refused active-pin + 20 new ok across 10 versions) produces strictly 10 recs (1 revoke + 9 retains) in one eval and drains the 11th on pure resend. (3) After 10 persona_memory_recall retains (0.00.0..0.09.0) each receive a verified replay receipt changing eval_digest while keeping content_digest unchanged, version 0.10.0 writes cleanly (produced_count=1/replayed_count=9, total 11), resend+re-produce stay at 11 (produced_count=0/replayed_count=10), and 0.11.0 after verified replay on 0.10.0 writes cleanly (total 12). manifest_sync_required remains true.",
+      "PR #9114 re-review round-13 fixes (AC2 stale expected_profile_revision & single producer eval): (1) Stale propose_new_tool (r1 rec, r2 granted) and stale replace (r2 rec, r3 granted) stay blocked across pure receipt resend (added=0, deduplicated=1/2), POST /tool-capability-requests/retry-pending, POST /tool-lifecycle/recommendations/reconcile {} (outcome=stale_profile_revision, grant_mutated=False, repair_action=reread_current_profile_and_reconfirm), and direct /execute with old or omitted expected_profile_revision (HTTP 409 stale_profile_revision), keeping owner/Gateway/snapshot untouched; explicit reconfirmation with current active_revision succeeds cleanly. (2) Safe retry of already-submitted applied_pending_sync revision after Gateway 503 activates the same revision with zero duplicates, and revocation executes automatically on r3 -> r4 even after profile advances. (3) With 40 works (1.0.0 refused x2 + 0.1.0..0.19.0 ok x2) persisted while intake is disabled, a single POST /retry-pending or POST /reconcile {} runs produce_recommendations_from_measurements once ([10], matching the all-ok control [10]), drains the remaining 10 on the second call ([10,10]), and stays at 20 ([10,10,0]) with zero self-grant/self-revoke. manifest_sync_required remains true."
     ]
   },
   "grep_proofs": {
@@ -199,40 +203,44 @@
       "result": "ZERO_MATCHES (replaced with PersistentToolMeasurementOwner.get_measurements)"
     },
     "production_callers_after_wiring": {
-      "command": "git grep -n \"tool-lifecycle/recommendations\\|submit_recommendation\\|execute_governance_decision\\|wire_measurement_lifecycle_producer\\|wire_capability_request_lifecycle_reconciler\\|reconcile_governance_decisions\\|_trigger_owner_reconcile\\|register_metadata_commit_hook\\|register_measurement_delivery_hook\\|_ensure_measurement_owner_class_wired\\|_active_revision_needs_sync_repair\\|_reconcile_revoked_p1_requests\" -- services/persona/ | grep -v \"test_\"",
+      "command": "git grep -n \"tool-lifecycle/recommendations\\|submit_recommendation\\|execute_governance_decision\\|wire_measurement_lifecycle_producer\\|wire_capability_request_lifecycle_reconciler\\|reconcile_governance_decisions\\|_trigger_owner_reconcile\\|register_metadata_commit_hook\\|register_measurement_delivery_hook\\|_ensure_measurement_owner_class_wired\\|_active_revision_needs_sync_repair\\|_reconcile_revoked_p1_requests\\|_should_enforce_rec_expected_revision\" -- services/persona/ | grep -v \"test_\"",
       "matches": [
-        "services/persona/tool_lifecycle_governance.py:1765:    def submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:2141:            rec, created = self.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:2423:            if self.profiles._active_revision_needs_sync_repair(",
-        "services/persona/tool_lifecycle_governance.py:2519:    def execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3445:    def reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:3588:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3715:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3761:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3840:        active_needs_repair = self.profiles._active_revision_needs_sync_repair(",
-        "services/persona/tool_lifecycle_governance.py:3974:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
-        "services/persona/tool_lifecycle_governance.py:3992:            rec, created = lifecycle_owner.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:4005:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
-        "services/persona/tool_lifecycle_governance.py:4034:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
-        "services/persona/tool_lifecycle_governance.py:4049:            return lifecycle_owner.reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:4062:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
-        "services/persona/tool_lifecycle_governance.py:4086:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
-        "services/persona/tool_lifecycle_governance.py:4114:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
-        "services/persona/tool_lifecycle_governance.py:4130:            return lifecycle_owner.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:4229:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:4241:def _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:4294:        active_needs_repair = lifecycle_owner.profiles._active_revision_needs_sync_repair(",
-        "services/persona/tool_lifecycle_governance.py:4324:            return lifecycle_owner.reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:4404:def _ensure_measurement_owner_class_wired() -> Any:",
-        "services/persona/tool_lifecycle_governance.py:4504:def wire_measurement_lifecycle_producer(",
-        "services/persona/tool_lifecycle_governance.py:4606:        reg_fn = getattr(candidate_owner, \"register_metadata_commit_hook\", None)",
-        "services/persona/tool_lifecycle_governance.py:4609:        deliv_fn = getattr(candidate_owner, \"register_measurement_delivery_hook\", None)",
-        "services/persona/tool_lifecycle_governance.py:4613:    meas_cls = _ensure_measurement_owner_class_wired()",
-        "services/persona/tool_lifecycle_governance.py:4618:        and callable(getattr(meas_persona_owner, \"register_measurement_delivery_hook\", None))",
-        "services/persona/tool_lifecycle_governance.py:4701:def wire_capability_request_lifecycle_reconciler(",
-        "services/persona/tool_lifecycle_governance.py:4725:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:4769:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:4824:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
+        "services/persona/tool_lifecycle_governance.py:776:def _should_enforce_rec_expected_revision(",
+        "services/persona/tool_lifecycle_governance.py:1786:    def submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:2162:            rec, created = self.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:2444:            if self.profiles._active_revision_needs_sync_repair(",
+        "services/persona/tool_lifecycle_governance.py:2540:    def execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3002:                    if not body.expected_profile_revision and _should_enforce_rec_expected_revision(",
+        "services/persona/tool_lifecycle_governance.py:3334:                    if not body.expected_profile_revision and _should_enforce_rec_expected_revision(",
+        "services/persona/tool_lifecycle_governance.py:3511:    def reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:3656:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3786:                        and _should_enforce_rec_expected_revision(rec, cur_state, submitted_rev_id)",
+        "services/persona/tool_lifecycle_governance.py:3793:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3840:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3933:        active_needs_repair = self.profiles._active_revision_needs_sync_repair(",
+        "services/persona/tool_lifecycle_governance.py:4067:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
+        "services/persona/tool_lifecycle_governance.py:4085:            rec, created = lifecycle_owner.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:4098:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
+        "services/persona/tool_lifecycle_governance.py:4127:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
+        "services/persona/tool_lifecycle_governance.py:4142:            return lifecycle_owner.reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:4155:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
+        "services/persona/tool_lifecycle_governance.py:4179:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
+        "services/persona/tool_lifecycle_governance.py:4207:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
+        "services/persona/tool_lifecycle_governance.py:4223:            return lifecycle_owner.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:4322:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:4334:def _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:4393:        active_needs_repair = lifecycle_owner.profiles._active_revision_needs_sync_repair(",
+        "services/persona/tool_lifecycle_governance.py:4423:            return lifecycle_owner.reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:4508:def _ensure_measurement_owner_class_wired() -> Any:",
+        "services/persona/tool_lifecycle_governance.py:4608:def wire_measurement_lifecycle_producer(",
+        "services/persona/tool_lifecycle_governance.py:4710:        reg_fn = getattr(candidate_owner, \"register_metadata_commit_hook\", None)",
+        "services/persona/tool_lifecycle_governance.py:4713:        deliv_fn = getattr(candidate_owner, \"register_measurement_delivery_hook\", None)",
+        "services/persona/tool_lifecycle_governance.py:4717:    meas_cls = _ensure_measurement_owner_class_wired()",
+        "services/persona/tool_lifecycle_governance.py:4722:        and callable(getattr(meas_persona_owner, \"register_measurement_delivery_hook\", None))",
+        "services/persona/tool_lifecycle_governance.py:4805:def wire_capability_request_lifecycle_reconciler(",
+        "services/persona/tool_lifecycle_governance.py:4829:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:4873:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:4928:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
         "services/persona/tool_profile_revisions.py:2187:    def _reconcile_revoked_p1_requests(",
         "services/persona/tool_profile_revisions.py:2252:    def _active_revision_needs_sync_repair(",
         "services/persona/tool_profile_revisions.py:2318:        needs_repair = self._active_revision_needs_sync_repair(",
@@ -368,17 +376,17 @@
     "focused_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
-      "summary": "56 passed, 5 warnings in 99.79s (0:01:39)"
+      "summary": "58 passed, 5 warnings in 103.87s (0:01:43)"
     },
     "adjacent_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py",
       "exit_code": 0,
-      "summary": "43 passed, 15 warnings in 66.47s (0:01:06)"
+      "summary": "43 passed, 15 warnings in 64.55s (0:01:04)"
     },
     "cycle_controller_tool_tests": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"cycle_tool_use or tool_dev_a or capability_requests\"",
       "exit_code": 0,
-      "summary": "3 passed, 163 deselected in 5.72s"
+      "summary": "3 passed, 163 deselected in 5.58s"
     },
     "cli_probe_standalone": {
       "command": "env -i PATH=/usr/bin:/bin \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe",
