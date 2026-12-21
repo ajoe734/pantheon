@@ -86,6 +86,20 @@ _ACTION_ALIASES = {
     "propose-new-tool": "propose_new_tool",
 }
 _FORBIDDEN_EVIDENCE_REF_PREFIXES = ("shell:", "exec:", "secret:", "order:", "capital:", "runtime_binding:")
+_TYPED_EVIDENCE_REF_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("work_ref", "work_ref:"),
+    ("source_event_id", "source_event_id:"),
+    ("attempt_id", "attempt_id:"),
+    ("persona_memory", "persona_memory:"),
+)
+
+
+def _parse_evidence_ref(ref: str) -> tuple[str | None, str]:
+    """Parse at most one known typed evidence prefix, keeping raw and typed refs separated."""
+    for ref_kind, prefix in _TYPED_EVIDENCE_REF_PREFIXES:
+        if ref.startswith(prefix):
+            return ref_kind, ref[len(prefix):]
+    return None, ref
 MAX_EVIDENCE_REFS = 16
 MAX_ALTERNATIVES = 10
 MAX_AFFECTED_WORKFLOWS = 10
@@ -1690,7 +1704,12 @@ class PersistentToolLifecycleOwner:
             all_replays = list(meas_view.get("replay_receipts") or []) if isinstance(meas_view, Mapping) else []
             all_works = meas_view.get("works") if isinstance(meas_view, Mapping) and isinstance(meas_view.get("works"), Mapping) else {}
             receipts_by_work: dict[str, list[Mapping[str, Any]]] = {}
-            receipts_by_ref: dict[str, Mapping[str, Any]] = {}
+            receipts_by_field: dict[str, dict[str, list[Mapping[str, Any]]]] = {
+                "source_event_id": {},
+                "receipt_id": {},
+                "attempt_id": {},
+                "receipt_digest": {},
+            }
             for r in all_receipts:
                 if not isinstance(r, Mapping):
                     continue
@@ -1700,11 +1719,12 @@ class PersistentToolLifecycleOwner:
                 for k in ("source_event_id", "receipt_id", "attempt_id", "receipt_digest"):
                     val = str(r.get(k) or "").strip()
                     if val:
-                        receipts_by_ref[val] = r
-                        if k in {"source_event_id", "attempt_id"}:
-                            receipts_by_ref[f"{k}:{val}"] = r
-            works_by_ref: dict[str, Mapping[str, Any]] = {}
-            all_work_keys = set(receipts_by_work.keys()) | {str(k or "").strip() for k in all_works.keys() if str(k or "").strip()}
+                        receipts_by_field[k].setdefault(val, []).append(r)
+            works_by_raw_ref: dict[str, Mapping[str, Any]] = {}
+            all_work_keys = sorted(
+                set(receipts_by_work.keys())
+                | {str(k or "").strip() for k in all_works.keys() if str(k or "").strip()}
+            )
             for wref in all_work_keys:
                 real_wsum = _derive_real_work_summary(
                     wref,
@@ -1716,12 +1736,32 @@ class PersistentToolLifecycleOwner:
                 fallback_wsum = all_works.get(wref) if isinstance(all_works.get(wref), Mapping) else None
                 effective_wsum = real_wsum if real_wsum is not None else fallback_wsum
                 if effective_wsum is not None:
-                    works_by_ref[wref] = effective_wsum
-                    works_by_ref[f"work_ref:{wref}"] = effective_wsum
+                    works_by_raw_ref[wref] = effective_wsum
             for ref in clean_refs:
-                is_work_match = ref in works_by_ref
-                matched = works_by_ref.get(ref) if is_work_match else receipts_by_ref.get(ref)
-                if matched is not None:
+                ref_kind, ref_value = _parse_evidence_ref(ref)
+                matches: list[tuple[bool, Mapping[str, Any]]] = []
+                if ref_kind == "work_ref":
+                    if ref_value:
+                        matched_work = works_by_raw_ref.get(ref_value)
+                        if matched_work is not None:
+                            matches.append((True, matched_work))
+                elif ref_kind in {"source_event_id", "attempt_id"}:
+                    if ref_value:
+                        for matched_rec in receipts_by_field[ref_kind].get(ref_value, ()):
+                            matches.append((False, matched_rec))
+                elif ref_kind is None:
+                    matched_work = works_by_raw_ref.get(ref_value)
+                    if matched_work is not None:
+                        matches.append((True, matched_work))
+                    else:
+                        seen_rec_ids: set[int] = set()
+                        for k in ("source_event_id", "receipt_id", "attempt_id", "receipt_digest"):
+                            for matched_rec in receipts_by_field[k].get(ref_value, ()):
+                                rec_obj_id = id(matched_rec)
+                                if rec_obj_id not in seen_rec_ids:
+                                    seen_rec_ids.add(rec_obj_id)
+                                    matches.append((False, matched_rec))
+                for is_work_match, matched in matches:
                     r_tenant = str(matched.get("tenant_id") or "")
                     r_persona = str(matched.get("persona_id") or "")
                     r_tool = str(matched.get("effective_tool") or matched.get("tool_id") or matched.get("tool") or "")
@@ -1765,14 +1805,16 @@ class PersistentToolLifecycleOwner:
                                 422,
                                 f"Evidence {ref} is for versions {non_unknown_vers!r}, not {norm_current_ver!r}",
                             )
-                    verified_work_refs.add(str(matched.get("work_ref") or ref))
+                    verified_work_refs.add(str(matched.get("work_ref") or ref_value or ref))
 
         # Cross-check against persisted P3-B harness outbox experiences on this persona.
         meta = persona.metadata if isinstance(persona.metadata, Mapping) else {}
         harness_state = meta.get("persona_harness") if isinstance(meta.get("persona_harness"), Mapping) else {}
         outbox = harness_state.get("outbox") if isinstance(harness_state.get("outbox"), Mapping) else {}
-        exp_by_ref: dict[str, Mapping[str, Any]] = {}
-        for entry in outbox.values():
+        exp_by_memory_id: dict[str, list[Mapping[str, Any]]] = {}
+        exp_by_source_event_id: dict[str, list[Mapping[str, Any]]] = {}
+        for outbox_key in sorted(outbox.keys(), key=lambda k: str(k)):
+            entry = outbox.get(outbox_key)
             if not isinstance(entry, Mapping):
                 continue
             payload = entry.get("payload") if isinstance(entry.get("payload"), Mapping) else {}
@@ -1781,16 +1823,42 @@ class PersistentToolLifecycleOwner:
                 continue
             receipt = entry.get("receipt") if isinstance(entry.get("receipt"), Mapping) else {}
             for mid in (receipt.get("persona_memory_ids") or []):
-                exp_by_ref[f"persona_memory:{mid}"] = te
-                exp_by_ref[str(mid)] = te
-            ev_id = str(payload.get("source_event_id") or "")
+                clean_mid = str(mid or "").strip()
+                if clean_mid:
+                    exp_by_memory_id.setdefault(clean_mid, []).append(te)
+            ev_id = str(payload.get("source_event_id") or "").strip()
             if ev_id:
-                exp_by_ref[ev_id] = te
+                exp_by_source_event_id.setdefault(ev_id, []).append(te)
 
         verified_exp_works = 0
         for ref in clean_refs:
-            te = exp_by_ref.get(ref)
-            if te is not None:
+            ref_kind, ref_value = _parse_evidence_ref(ref)
+            te_matches: list[Mapping[str, Any]] = []
+            seen_te_ids: set[int] = set()
+            if ref_kind == "persona_memory":
+                if ref_value:
+                    for te in exp_by_memory_id.get(ref_value, ()):
+                        te_obj_id = id(te)
+                        if te_obj_id not in seen_te_ids:
+                            seen_te_ids.add(te_obj_id)
+                            te_matches.append(te)
+            elif ref_kind == "source_event_id":
+                if ref_value:
+                    for te in exp_by_source_event_id.get(ref_value, ()):
+                        te_obj_id = id(te)
+                        if te_obj_id not in seen_te_ids:
+                            seen_te_ids.add(te_obj_id)
+                            te_matches.append(te)
+            elif ref_kind is None:
+                for te in (
+                    *exp_by_memory_id.get(ref_value, ()),
+                    *exp_by_source_event_id.get(ref_value, ()),
+                ):
+                    te_obj_id = id(te)
+                    if te_obj_id not in seen_te_ids:
+                        seen_te_ids.add(te_obj_id)
+                        te_matches.append(te)
+            for te in te_matches:
                 if str(te.get("tenant_id") or "") not in {"", tenant_id}:
                     raise ToolLifecycleError("evidence_scope_mismatch", 403, f"Experience {ref} belongs to another tenant")
                 if str(te.get("persona_id") or "") not in {"", persona_id}:

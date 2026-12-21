@@ -12167,3 +12167,324 @@ def test_p03_round16_propose_and_replace_resolve_p1_decision_id_safely(
     ).json()
     assert "pricing_run_analytics" in prof_rep["active_grants"]
     assert "market_data_get_snapshot" not in prof_rep["active_grants"]
+
+
+def test_p03_round17_prefixed_work_ref_isolation_across_orders_and_hash_seeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 17 AC1 regression: raw and typed-prefixed evidence refs stay isolated across orders & hash seeds."""
+    import os
+
+    def _run_prefixed_work_ref_batch(
+        sub_tmp: Path,
+        mp: pytest.MonkeyPatch,
+        *,
+        pid: str,
+        order_name: str,
+        order_indices: tuple[int, int, int, int],
+    ) -> dict[str, Any]:
+        stack = _build_stack(sub_tmp, mp)
+        stack["seed_persona"](pid, "tenant-alpha")
+        admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+        reader_tok = _mint_jwt(sub="auditor-1", roles=["viewer"], tenant_id="tenant-alpha")
+        mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+        read_hdr = {"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"}
+        prof = stack["persona_client"].get(f"/api/personas/{pid}/tool-profile", headers=read_hdr).json()
+        rev_id = prof["active_revision"]
+
+        base_receipts = [
+            _make_p3a_receipt(
+                persona_id=pid,
+                tenant_id="tenant-alpha",
+                source_event_id=f"ev-{order_name}-mem-a",
+                attempt_id=f"att-{order_name}-mem-a",
+                work_ref="wa",
+                tool_id="persona_memory_recall",
+                tool_version="1.0.0",
+                outcome="ok",
+                profile_revision=rev_id,
+            ),
+            _make_p3a_receipt(
+                persona_id=pid,
+                tenant_id="tenant-alpha",
+                source_event_id=f"ev-{order_name}-mem-b",
+                attempt_id=f"att-{order_name}-mem-b",
+                work_ref="wb",
+                tool_id="persona_memory_recall",
+                tool_version="1.0.0",
+                outcome="ok",
+                profile_revision=rev_id,
+            ),
+            _make_p3a_receipt(
+                persona_id=pid,
+                tenant_id="tenant-alpha",
+                source_event_id=f"ev-{order_name}-mm-a",
+                attempt_id=f"att-{order_name}-mm-a",
+                work_ref="work_ref:wa",
+                tool_id="persona_mental_model_read",
+                tool_version="1.0.0",
+                outcome="ok",
+                profile_revision=rev_id,
+            ),
+            _make_p3a_receipt(
+                persona_id=pid,
+                tenant_id="tenant-alpha",
+                source_event_id=f"ev-{order_name}-mm-b",
+                attempt_id=f"att-{order_name}-mm-b",
+                work_ref="work_ref:wb",
+                tool_id="persona_mental_model_read",
+                tool_version="1.0.0",
+                outcome="ok",
+                profile_revision=rev_id,
+            ),
+        ]
+        batch = [base_receipts[i] for i in order_indices]
+
+        first = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/receipts",
+            headers={**mut_hdr, "Idempotency-Key": f"r17-{order_name}-batch"},
+            json={"receipts": batch},
+        )
+        assert first.status_code == 201, first.text
+        meas = stack["persona_client"].get(f"/api/personas/{pid}/tool-measurements", headers=read_hdr).json()
+        assert len(meas["receipts"]) == 4
+
+        recs_first = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        assert len(recs_first) == 2, recs_first
+        by_tool_first = {r["current_capability"]: r for r in recs_first}
+        assert set(by_tool_first.keys()) == {"persona_memory_recall", "persona_mental_model_read"}
+        assert by_tool_first["persona_memory_recall"]["action"] == "retain"
+        assert sorted(by_tool_first["persona_memory_recall"]["evidence_refs"]) == ["work_ref:wa", "work_ref:wb"]
+        assert by_tool_first["persona_memory_recall"]["observed_work_count"] == 2
+        assert by_tool_first["persona_mental_model_read"]["action"] == "retain"
+        assert sorted(by_tool_first["persona_mental_model_read"]["evidence_refs"]) == [
+            "work_ref:work_ref:wa",
+            "work_ref:work_ref:wb",
+        ]
+        assert by_tool_first["persona_mental_model_read"]["observed_work_count"] == 2
+
+        retry = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/receipts",
+            headers={**mut_hdr, "Idempotency-Key": f"r17-{order_name}-batch"},
+            json={"receipts": batch},
+        )
+        assert retry.status_code == 200, retry.text
+        meas_retry = stack["persona_client"].get(f"/api/personas/{pid}/tool-measurements", headers=read_hdr).json()
+        assert len(meas_retry["receipts"]) == 4
+
+        recs_retry = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        assert len(recs_retry) == 2
+        by_tool_retry = {r["current_capability"]: r for r in recs_retry}
+        assert (
+            by_tool_retry["persona_memory_recall"]["recommendation_id"]
+            == by_tool_first["persona_memory_recall"]["recommendation_id"]
+        )
+        assert (
+            by_tool_retry["persona_mental_model_read"]["recommendation_id"]
+            == by_tool_first["persona_mental_model_read"]["recommendation_id"]
+        )
+
+        direct_replay = stack["lifecycle_owner"].produce_recommendations_from_measurements(
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            actor_id="persona-admin-1",
+        )
+        assert direct_replay["produced_count"] == 0, direct_replay
+        assert direct_replay["replayed_count"] == 2, direct_replay
+        return {"stack": stack, "mut_hdr": mut_hdr, "read_hdr": read_hdr, "rev_id": rev_id, "pid": pid}
+
+    # 1. Multiple receipt orderings in-process (forward, reverse, interleaved).
+    orders = [
+        ("fwd", (0, 1, 2, 3)),
+        ("rev", (3, 2, 1, 0)),
+        ("interleaved", (0, 2, 3, 1)),
+    ]
+    ctx_fwd: dict[str, Any] | None = None
+    for order_name, indices in orders:
+        ctx = _run_prefixed_work_ref_batch(
+            tmp_path / f"order_{order_name}",
+            monkeypatch,
+            pid=f"persona-p03-r17-{order_name}",
+            order_name=order_name,
+            order_indices=indices,
+        )
+        if order_name == "fwd":
+            ctx_fwd = ctx
+    assert ctx_fwd is not None
+
+    # 2. Deterministic subprocess checks under PYTHONHASHSEED=1 and PYTHONHASHSEED=10.
+    sub_script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "from services.persona import test_tool_lifecycle_governance as t\n"
+        "sub_dir = Path(sys.argv[1])\n"
+        "seed = sys.argv[2]\n"
+        "pid = f'persona-p03-r17-seed-{seed}'\n"
+        "mp = pytest.MonkeyPatch()\n"
+        "try:\n"
+        "    stack = t._build_stack(sub_dir, mp)\n"
+        "    stack['seed_persona'](pid, 'tenant-alpha')\n"
+        "    admin_tok = t._mint_jwt(sub='persona-admin-1', roles=['persona.admin'], tenant_id='tenant-alpha')\n"
+        "    reader_tok = t._mint_jwt(sub='auditor-1', roles=['viewer'], tenant_id='tenant-alpha')\n"
+        "    mut_hdr = {'Authorization': f'Bearer {admin_tok}', 'X-Tenant-Id': 'tenant-alpha'}\n"
+        "    read_hdr = {'Authorization': f'Bearer {reader_tok}', 'X-Tenant-Id': 'tenant-alpha'}\n"
+        "    rev_id = stack['persona_client'].get(f'/api/personas/{pid}/tool-profile', headers=read_hdr).json()['active_revision']\n"
+        "    batch = [\n"
+        "        t._make_p3a_receipt(persona_id=pid, tenant_id='tenant-alpha', source_event_id=f'ev-s{seed}-1', attempt_id=f'att-s{seed}-1', work_ref='wa', tool_id='persona_memory_recall', tool_version='1.0.0', outcome='ok', profile_revision=rev_id),\n"
+        "        t._make_p3a_receipt(persona_id=pid, tenant_id='tenant-alpha', source_event_id=f'ev-s{seed}-2', attempt_id=f'att-s{seed}-2', work_ref='wb', tool_id='persona_memory_recall', tool_version='1.0.0', outcome='ok', profile_revision=rev_id),\n"
+        "        t._make_p3a_receipt(persona_id=pid, tenant_id='tenant-alpha', source_event_id=f'ev-s{seed}-3', attempt_id=f'att-s{seed}-3', work_ref='work_ref:wa', tool_id='persona_mental_model_read', tool_version='1.0.0', outcome='ok', profile_revision=rev_id),\n"
+        "        t._make_p3a_receipt(persona_id=pid, tenant_id='tenant-alpha', source_event_id=f'ev-s{seed}-4', attempt_id=f'att-s{seed}-4', work_ref='work_ref:wb', tool_id='persona_mental_model_read', tool_version='1.0.0', outcome='ok', profile_revision=rev_id),\n"
+        "    ]\n"
+        "    r1 = stack['persona_client'].post(f'/api/personas/{pid}/tool-measurements/receipts', headers={**mut_hdr, 'Idempotency-Key': f'r17-seed-{seed}'}, json={'receipts': batch})\n"
+        "    assert r1.status_code == 201, r1.text\n"
+        "    r2 = stack['persona_client'].post(f'/api/personas/{pid}/tool-measurements/receipts', headers={**mut_hdr, 'Idempotency-Key': f'r17-seed-{seed}'}, json={'receipts': batch})\n"
+        "    assert r2.status_code == 200, r2.text\n"
+        "    meas = stack['persona_client'].get(f'/api/personas/{pid}/tool-measurements', headers=read_hdr).json()\n"
+        "    recs = stack['persona_client'].get(f'/api/personas/{pid}/tool-lifecycle/recommendations', headers=read_hdr).json()['items']\n"
+        "    direct = stack['lifecycle_owner'].produce_recommendations_from_measurements(persona_id=pid, tenant_id='tenant-alpha', actor_id='persona-admin-1')\n"
+        "    assert len(meas['receipts']) == 4\n"
+        "    assert len(recs) == 2\n"
+        "    by_tool = {r['current_capability']: sorted(r['evidence_refs']) for r in recs}\n"
+        "    assert by_tool == {'persona_memory_recall': ['work_ref:wa', 'work_ref:wb'], 'persona_mental_model_read': ['work_ref:work_ref:wa', 'work_ref:work_ref:wb']}, by_tool\n"
+        "    assert direct['produced_count'] == 0 and direct['replayed_count'] == 2, direct\n"
+        "    print(json.dumps({'seed': seed, 'status': [r1.status_code, r2.status_code], 'by_tool': by_tool}))\n"
+        "finally:\n"
+        "    mp.undo()\n"
+    )
+    for seed in ("1", "10"):
+        env = dict(os.environ)
+        env["PYTHONHASHSEED"] = seed
+        proc = subprocess.run(
+            [sys.executable, "-c", sub_script, str(tmp_path / f"seed_{seed}"), seed],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"PYTHONHASHSEED={seed} failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+    # 3. Cross-tool rejection checks on the forward stack (typed & raw work_refs).
+    pid_fwd = ctx_fwd["pid"]
+    stack_fwd = ctx_fwd["stack"]
+    mut_fwd = ctx_fwd["mut_hdr"]
+    rev_fwd = ctx_fwd["rev_id"]
+    for label, cap, bad_ref in [
+        ("mm-citing-typed-wa", "persona_mental_model_read", "work_ref:wa"),
+        ("mm-citing-raw-wa", "persona_mental_model_read", "wa"),
+        ("mem-citing-double-wa", "persona_memory_recall", "work_ref:work_ref:wa"),
+    ]:
+        bad_resp = stack_fwd["persona_client"].post(
+            f"/api/personas/{pid_fwd}/tool-lifecycle/recommendations",
+            headers={**mut_fwd, "Idempotency-Key": f"r17-cross-{label}"},
+            json={
+                "action": "retain",
+                "current_capability": cap,
+                "current_version": "1.0.0",
+                "scope": {"tenant_id": "tenant-alpha", "persona_id": pid_fwd, "run_purpose": "daily_cycle"},
+                "evidence_refs": [bad_ref],
+                "expected_effect": "Cross-tool prefixed ref must fail closed",
+                "expected_profile_revision": rev_fwd,
+                "observed_work_count": 1,
+            },
+        )
+        assert bad_resp.status_code == 422, f"{label}: {bad_resp.status_code} {bad_resp.text}"
+        assert bad_resp.json()["detail"]["reason"] == "evidence_scope_mismatch"
+
+    # 4. Cross-version rejection & matching checks (same tool: market_data_get_snapshot v1.0.0 vs v2.0.0).
+    pid_ver = "persona-p03-r17-ver"
+    stack_ver = _build_stack(tmp_path / "ver_iso", monkeypatch)
+    stack_ver["seed_persona"](pid_ver, "tenant-alpha")
+    admin_ver = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    reader_ver = _mint_jwt(sub="auditor-1", roles=["viewer"], tenant_id="tenant-alpha")
+    mut_ver = {"Authorization": f"Bearer {admin_ver}", "X-Tenant-Id": "tenant-alpha"}
+    read_ver = {"Authorization": f"Bearer {reader_ver}", "X-Tenant-Id": "tenant-alpha"}
+    g_md_ver = stack_ver["grant_tool_e2e"](
+        persona_id=pid_ver,
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="p03-r17-ver-md",
+    )
+    rev_ver = g_md_ver["revision_id"]
+
+    ver_resp = stack_ver["persona_client"].post(
+        f"/api/personas/{pid_ver}/tool-measurements/receipts",
+        headers={**mut_ver, "Idempotency-Key": "r17-ver-batch"},
+        json={
+            "receipts": [
+                _make_p3a_receipt(
+                    persona_id=pid_ver,
+                    tenant_id="tenant-alpha",
+                    source_event_id="ev-iso",
+                    attempt_id="att-iso",
+                    work_ref="wv1",
+                    tool_id="market_data_get_snapshot",
+                    tool_version="1.0.0",
+                    outcome="ok",
+                    profile_revision=rev_ver,
+                ),
+                _make_p3a_receipt(
+                    persona_id=pid_ver,
+                    tenant_id="tenant-alpha",
+                    source_event_id="ev-ver-2",
+                    attempt_id="att-ver-2",
+                    work_ref="work_ref:wv1",
+                    tool_id="market_data_get_snapshot",
+                    tool_version="2.0.0",
+                    outcome="ok",
+                    profile_revision=rev_ver,
+                ),
+                _make_p3a_receipt(
+                    persona_id=pid_ver,
+                    tenant_id="tenant-alpha",
+                    source_event_id="source_event_id:ev-iso",
+                    attempt_id="attempt_id:att-iso",
+                    work_ref="w-mm-prefixed-ids",
+                    tool_id="persona_mental_model_read",
+                    tool_version="1.0.0",
+                    outcome="ok",
+                    profile_revision=rev_ver,
+                ),
+            ]
+        },
+    )
+    assert ver_resp.status_code == 201, ver_resp.text
+
+    for label, cap, ver, ref, expected_status in [
+        ("v2-citing-v1", "market_data_get_snapshot", "2.0.0", "work_ref:wv1", 422),
+        ("v1-citing-v2", "market_data_get_snapshot", "1.0.0", "work_ref:work_ref:wv1", 422),
+        ("v1-matching", "market_data_get_snapshot", "1.0.0", "work_ref:wv1", 201),
+        ("v2-matching", "market_data_get_snapshot", "2.0.0", "work_ref:work_ref:wv1", 201),
+        ("mm-citing-md-ev", "persona_mental_model_read", "1.0.0", "source_event_id:ev-iso", 422),
+        ("md-citing-mm-ev", "market_data_get_snapshot", "1.0.0", "source_event_id:source_event_id:ev-iso", 422),
+        ("mm-citing-md-att", "persona_mental_model_read", "1.0.0", "attempt_id:att-iso", 422),
+        ("md-citing-mm-att", "market_data_get_snapshot", "1.0.0", "attempt_id:attempt_id:att-iso", 422),
+        ("md-matching-ev", "market_data_get_snapshot", "1.0.0", "source_event_id:ev-iso", 201),
+        ("mm-matching-ev", "persona_mental_model_read", "1.0.0", "source_event_id:source_event_id:ev-iso", 201),
+        ("md-matching-att", "market_data_get_snapshot", "1.0.0", "attempt_id:att-iso", 201),
+        ("mm-matching-att", "persona_mental_model_read", "1.0.0", "attempt_id:attempt_id:att-iso", 201),
+    ]:
+        resp = stack_ver["persona_client"].post(
+            f"/api/personas/{pid_ver}/tool-lifecycle/recommendations",
+            headers={**mut_ver, "Idempotency-Key": f"r17-iso-{label}"},
+            json={
+                "action": "retain",
+                "current_capability": cap,
+                "current_version": ver,
+                "scope": {"tenant_id": "tenant-alpha", "persona_id": pid_ver, "run_purpose": "daily_cycle"},
+                "evidence_refs": [ref],
+                "expected_effect": f"Prefix isolation check {label}",
+                "expected_profile_revision": rev_ver,
+                "observed_work_count": 1,
+            },
+        )
+        assert resp.status_code == expected_status, f"{label}: {resp.status_code} {resp.text}"
+        if expected_status == 422:
+            assert resp.json()["detail"]["reason"] == "evidence_scope_mismatch"
