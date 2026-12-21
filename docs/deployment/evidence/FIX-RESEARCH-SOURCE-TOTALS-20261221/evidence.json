@@ -1,0 +1,82 @@
+{
+  "task_id": "FIX-RESEARCH-SOURCE-TOTALS-20261221",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register": "RC2 Evolution / Research",
+  "parent": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "references": [
+    "FIX-EVOLUTION-OWNER-SOURCES-20261221 #9099 (8f9b0a5aab)",
+    "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104-DEV-5",
+    "scripts/build_research_alpha_owner_export.py"
+  ],
+  "base_sha": "249dc0b4f9970e341475c5f4cab7af54068427d9",
+  "tested_source_sha": "2c9ba9a8c63f503830e0632b6ff1173765b74869",
+  "source_blobs": {
+    "services/research/alpha_replication/admission.py": "b20a19ac79daa777814c1528fcfefde9e051feaf",
+    "services/research/alpha_replication/test_replication_entries_read.py": "557738d94bb2f8ab4f6f14c0973e0d10c12bbf61",
+    "services/research/main.py": "ab0e8717a55cd212baac78c03917bf38b06dade0",
+    "services/research/query_plan.py": "3bedc64aa4607e93981fc276ffd2d43dd2c8cac9",
+    "services/research/store.py": "196f5a681b093d8ef00963fe6cc606f111923d2d",
+    "services/research/tests/test_research_owner_totals.py": "b1c39358d82f48aa3965052ac109be383bfcada6"
+  },
+  "scope": "Offline source integrity only. No hosted read, deployment, grants, shared data changes, production credentials or trading. No change to DEV-5 or the existing sample, acceptance window or thresholds.",
+  "reproduction": [
+    "Before edits, TestClient on dev with isolated files silently lost a null map value from tasks or runs. Suppressing the collector, task or run list separately also returned 200. A two-admission tenant with one missing spec got one row, HTTP 200 and no independent count. A real QueryPlanStore projection failed DEV-5 _research_row at tasks.constraints.",
+    "First four owner tests on dev returned 3 failed and 1 passed (exit 1). Removing the collector projection and both malformed-map cases got 200 instead of 503. Before Alpha edits the two new cases failed (exit 1) on the missing header and a missing-spec omission.",
+    "Against 294188d332, swapping parent IDs with equal counts, stamping a null run or changing a projected collector tenant still passed the initial check (3 failed, 8 passed, exit 1). The final check binds each key to the source stamps and parent."
+  ],
+  "checks": {
+    "tasks": "Read the existing ordinary and collector maps once each. Index all source keys before projection and check cardinality, unique IDs and unchanged ownership stamps. Missing, duplicate or substituted records fail with a generic 503. Unscoped records stay unscoped.",
+    "runs": "The unfiltered route compares the raw run map with the projection including parent IDs and null or absent stamps. It does not fetch another tenant's tasks or attribute runs to a caller. Filtered and authenticated page semantics are unchanged. Postgres is the event store only.",
+    "entries": "The authenticated route counts the union of tenant admission specs across the existing stores and approved template receipts with artifacts. Duplicates count once, unqueued admissions remain included and queue-only entries are excluded. The count and IDs must match the joined rows. Only a successful tenant read returns X-Total-Count. Missing tenant-local spec, omission, second tenant, empty tenant, spoof and anonymous cases covered.",
+    "cut": "Per-source count and body use the same loaded data. Replacement during projection cannot alter that denominator. No atomic transaction spans independent files or HTTP requests. No request cache or second database read.",
+    "consumer": "Task and run checks consume the source totals inside their existing handlers. No global or tenant count header is added to unscoped lists. An authorized collector can use X-Total-Count as entries.total. No collector or transport was added."
+  },
+  "offline_integration": "Additional bounded TestClient check (exit 0) using scripts.test_build_research_alpha_owner_export._raw(probe.World().research), isolated task/run maps, the fixture collector with its original constraints and an empty demand_ids plan, fixture admissions and queue. Replaced the three bodies with GET results and entries.total with the integer response header. Kept the fixture's independently supplied task and run total/export_total pairs (9/7 and 4/3) and persona capture. build_export yielded 7 tasks, 3 runs including unstamped run-z, 3 entries and 2 personas. Removing one row from each raw array in turn failed tasks.total, runs.total and entries.total. The fixture does not prove the presence of collector constraints in hosted records.",
+  "validation_context": "Bash, PYTHONDONTWRITEBYTECODE=1, RESEARCH_DATA_DIR and BFF_DATA_DIR under mktemp -d in TMPDIR. py from python3 scripts/dev/provision_python_distribution.py --venv-dir under that directory. Repetitions excluded.",
+  "validations": [
+    {
+      "command": "timeout -k 10 180 \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/research/tests/{test_research_owner_totals,test_query_plan,test_research_runs_page,test_research_postgres_event_store,test_template_search_same_day_reuse}.py services/research/alpha_replication/{test_replication_entries_read,test_admission}.py",
+      "passed": 67,
+      "warnings": 689,
+      "exit": 0
+    },
+    {
+      "command": "timeout -k 10 240 \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_build_research_alpha_owner_export.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py",
+      "passed": 267,
+      "warnings": 2,
+      "exit": 0
+    },
+    {
+      "command": "timeout -k 10 180 \"$py\" -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/research/tests/test_research_orchestrator_http_service.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py acceptance/test_mgmt_strategy_meeting_research_readable.py",
+      "passed": 145,
+      "warnings": 591,
+      "exit": 0
+    }
+  ],
+  "validation_summary": {
+    "passed": 479,
+    "failed": 0,
+    "skipped": 0
+  },
+  "runtime_budget": "Only on existing reads. One transient index per unfiltered task or run request and a distinct tenant spec set per entries request. Linear in the records already read. Task and run caps default to 5000 each with active records exempt. Plans and admissions follow existing retention. Freed on return. No new jobs, service, requests, persistent writer, cache or files. Zero retained records and 0 bytes/day.",
+  "residual_findings": [
+    {
+      "owner_chain": "RC2 Evolution / Research, EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+      "finding": "Tasks and unpaged runs are existing unscoped arrays without an authorized joint export identity. Internal checks cannot supply external total/export_total pairs. Need an already authorized full capture with independent map counts, matching complete task IDs and tenant stamps (including constraints), parent IDs for legacy runs and consistent optional run stamps. Preserve DEV-5 rejection of orphans, conflicting or unscoped parents and duplicate IDs. No grant follows from a tenant header or Alpha read."
+    },
+    {
+      "owner_chain": "RC2 Evolution / Research",
+      "finding": "QueryPlanStore.refresh does not persist the constraints object required by DEV-5 for selected collector tasks. Need the original source-owned constraints, not an invented default or a backfill. Retain collectors in the raw population."
+    },
+    {
+      "owner_chain": "RC2 Evolution / Research and BFF Personas",
+      "finding": "When lineage needs it, a separately authorized persona directory and independent total remain required. The parent still needs approved original reads with HTTP status, timestamps in the 300 s window, tenant and served pair binding. No hosted acceptance claimed."
+    }
+  ],
+  "base_refresh": {
+    "initial_base": "249dc0b4f9970e341475c5f4cab7af54068427d9",
+    "initial_tested_source": "2a25be1e1a4f56ff5ef9351e6cb8e9ce24064f69",
+    "change": "#9105 touched paper probe tests, CI inventory and its evidence only. After rebase all six source and test blobs match. Focused tests repeated separately."
+  }
+}

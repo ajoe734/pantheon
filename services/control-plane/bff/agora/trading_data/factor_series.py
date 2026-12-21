@@ -44,6 +44,7 @@ from .factor_executor import (
     BoundedFactorExecutor,
     CancellationToken,
     FactorExecutionProfile,
+    await_cancellable,
 )
 from .factor_providers import EntitlementCheck, GovernedFactorDatasetProvider, compute_entitlement_scope_hash
 from .models import (
@@ -914,22 +915,14 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
     ) -> WidgetDataQueryResponse:
         """Execute ``query()`` off the asyncio event loop and cancel the worker on cancellation."""
         token = cancel_token or CancellationToken()
-        loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(
-            None,
-            lambda: self.query(
+        return await await_cancellable(
+            asyncio.to_thread(
+                self.query,
                 request,
                 is_live_profile=is_live_profile,
                 utc_now=utc_now,
                 cancel_token=token,
             ),
+            token,
+            profile=self._executor.profile,
         )
-        try:
-            return await fut
-        except asyncio.CancelledError:
-            token.cancel()
-            try:
-                await asyncio.shield(fut)
-            except Exception:
-                pass
-            raise

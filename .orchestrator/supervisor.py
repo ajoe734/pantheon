@@ -2832,6 +2832,7 @@ def worker_execution_context_files(task_id: str | None) -> list[str]:
             f".orchestrator/task-briefs/{normalized_task_id}.md"
         )
     for relative_path in (
+        ".orchestrator/skills/worker-artifact-scope-preflight.md",
         ".orchestrator/skills/worker-anchor-commit.md",
         ".orchestrator/skills/task-closeout-finalization.md",
     ):
@@ -2884,6 +2885,17 @@ def build_request(
     if context_files is None:
         context_files = worker_execution_context_files(event.get("task_id"))
     message = event["message"]
+    if event.get("reason") in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS}:
+        message += (
+            "\nOwner 在大量寫碼前與 handoff 前都要執行 `git diff --name-only origin/dev`，"
+            "連同預計修改及未追蹤檔案比對目前 task 的 artifacts。\n"
+            "缺少必要路徑時立即停下，用下列命令提出 requested_artifacts 申請，每個精確的倉庫相對路徑各傳一個參數。\n"
+            f'`AI_NAME={display_name_for(config, logical_agent_id)} "$PANTHEON_COMMAND_ROOT/scripts/ai-status.sh" '
+            'blocker "$TASK" "<reason>" Human/Ops artifact-contract "<path>"`。獲准並重新開工後再比對。\n'
+            "平行任務初始契約未含 docs/operations/storage-manifest.json 時禁止自行修改該檔。"
+            "涉及寫入變更時，將完整 runtime budget、建議條目與 manifest_sync_required=true "
+            "寫入 docs/deployment/evidence/<TASK-ID>/evidence.json，交由單一任務統一登錄。\n"
+        )
     if recovery_receipt_id and config.get("paths", {}).get("status_file"):
         # Read advisory history from the canonical receipt, never from an
         # untrusted queue snapshot. The same prompt reaches workers with a
