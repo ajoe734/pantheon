@@ -276,6 +276,35 @@ def test_profile_verification_boundary_and_replay_cli_controls(tmp_path):
         assert out_ok["verification_boundary"]["blocking"] is False
         assert "fixture-persona" not in json.dumps(out_ok["verification_boundary"])
 
+    # Valid contract + single fixture ID with empty responses returns structured failed JSON (no RuntimeError crash)
+    empty_resp = tmp_path / "empty_responses.json"
+    empty_resp.write_text(json.dumps({
+        "input_source": "isolated_empty_responses_replay",
+        "now": NOW.isoformat(),
+        "expected_persona_ids": ["fixture-persona"],
+        "responses": {},
+    }), encoding="utf-8")
+    res_empty_resp = cli(empty_resp)
+    out_empty_resp = json.loads(res_empty_resp.stdout)
+    assert res_empty_resp.returncode == 1
+    assert out_empty_resp["passed"] is False
+    assert out_empty_resp["failed"] == ["replay_bundle_invalid:evaluation_error"]
+    assert out_empty_resp["input_source"] == "isolated_empty_responses_replay"
+    assert out_empty_resp["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_empty_resp["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_empty_resp["verification_boundary"]["blocking"] is True
+
+    # Oversized --replay bundle uses bounded read(MAX_REPLAY_BYTES + 1) and fails cleanly
+    assert "read_bytes(" not in path.read_text(encoding="utf-8")
+    oversized = tmp_path / "oversized_profile.json"
+    with oversized.open("wb") as handle:
+        handle.truncate(probe.MAX_REPLAY_BYTES + 1)
+    res_big = cli(oversized)
+    out_big = json.loads(res_big.stdout)
+    assert res_big.returncode == 1 and out_big["failed"] == ["replay_bundle_invalid:unreadable"]
+    assert out_big["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_big["verification_boundary"]["blocking"] is True
+
 
 def test_member_book_official_open_replay_cli_missing_empty_invalid_and_valid(tmp_path):
     import subprocess
@@ -438,3 +467,14 @@ def test_member_book_official_open_replay_cli_missing_empty_invalid_and_valid(tm
     assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
     assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
     assert "official_receipt" not in res_ok.stdout
+
+    # Oversized --replay bundle uses bounded read(MAX_REPLAY_BYTES + 1) and fails cleanly
+    assert "read_bytes(" not in oo_path.read_text(encoding="utf-8")
+    oversized = tmp_path / "oversized_oo.json"
+    with oversized.open("wb") as handle:
+        handle.truncate(probe.MAX_REPLAY_BYTES + 1)
+    res_big = cli(oversized)
+    out_big = json.loads(res_big.stdout)
+    assert res_big.returncode == 1 and out_big["failed"] == {"_replay": ["replay_bundle_invalid:unreadable"]}
+    assert out_big["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_big["verification_boundary"]["blocking"] is True

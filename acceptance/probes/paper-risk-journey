@@ -109,9 +109,7 @@ def reconciliation_ok(event):
 
 
 def check(fetch, manifest_fetch, source_read, *, expected=binding.DEFAULT_PERSONAS,
-          backend_sha, frontend_sha, pool_policy_reader=None, now=None, evidence_mode="hosted_live"):
-    if evidence_mode not in VALID_EVIDENCE_MODES:
-        raise ValueError("invalid_evidence_mode")
+          backend_sha, frontend_sha, pool_policy_reader=None, now=None):
     now = now or datetime.now(timezone.utc)
     manifest = manifest_fetch()
     version = fetch("/bff/version")
@@ -246,9 +244,6 @@ def check(fetch, manifest_fetch, source_read, *, expected=binding.DEFAULT_PERSON
     report["verdict"] = verdict(failed)
     report["pending"] = [f for f in failed if is_no_sample(f)] if report["verdict"] == "pending" else []
     report["exit_code"] = {"passed": 0, "pending": 77, "failed": 1}[report["verdict"]]
-    report["verification_boundary"] = _verification_boundary(
-        report["verdict"], report["pending"], evidence_mode=evidence_mode
-    )
     return report
 
 
@@ -311,16 +306,21 @@ def replay(bundle):
                 raise RuntimeError("http_404")
             return copy.deepcopy(pool_policies[pid])
 
-    report = check(
-        fetch,
-        lambda: copy.deepcopy(manifest),
-        source_read,
-        expected=tuple(expected),
-        backend_sha=backend_sha,
-        frontend_sha=frontend_sha,
-        pool_policy_reader=pool_reader,
-        now=parsed_now,
-        evidence_mode="deterministic_replay",
+    try:
+        report = check(
+            fetch,
+            lambda: copy.deepcopy(manifest),
+            source_read,
+            expected=tuple(expected),
+            backend_sha=backend_sha,
+            frontend_sha=frontend_sha,
+            pool_policy_reader=pool_reader,
+            now=parsed_now,
+        )
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return invalid("evaluation_error")
+    report["verification_boundary"] = _verification_boundary(
+        report["verdict"], report["pending"], evidence_mode="deterministic_replay"
     )
     report["input_source"] = input_source.strip()
     return report
@@ -338,7 +338,8 @@ def main(argv=None):
         replay_path = args.replay
     if replay_path is not None:
         try:
-            raw = Path(replay_path).read_bytes()
+            with Path(replay_path).open("rb") as source:
+                raw = source.read(binding.MAX_BYTES + 1)
             if len(raw) > binding.MAX_BYTES:
                 raise ValueError("replay_bundle_too_large")
             bundle = json.loads(raw.decode("utf-8"))
@@ -379,9 +380,13 @@ def main(argv=None):
     def runner(fetch, expected, pool_reader, public_read, owner_read):
         def source_read(eid, tenant):
             return owner_read("telemetry", eid, tenant)
-        captured["report"] = check(fetch, public_read, source_read, expected=expected, pool_policy_reader=pool_reader,
-                                   backend_sha=os.environ[required[1]], frontend_sha=os.environ[required[2]])
-        return captured["report"]
+        report = check(fetch, public_read, source_read, expected=expected, pool_policy_reader=pool_reader,
+                       backend_sha=os.environ[required[1]], frontend_sha=os.environ[required[2]])
+        report["verification_boundary"] = _verification_boundary(
+            report["verdict"], report["pending"], evidence_mode="hosted_live"
+        )
+        captured["report"] = report
+        return report
     captured = {}
     code = binding.main(runner)
     return captured["report"]["exit_code"] if "report" in captured else code

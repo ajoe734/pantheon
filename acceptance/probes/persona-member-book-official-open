@@ -691,7 +691,7 @@ def replay(bundle):
     try:
         report = run(fetch, now=parsed_now, evidence_mode="deterministic_replay",
                      minimum_watermark=min_wm.strip() if isinstance(min_wm, str) else None)
-    except (RuntimeError, ValueError, KeyError, TypeError):
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
         return invalid("evaluation_error")
     report["input_source"] = input_source.strip()
     return report
@@ -720,7 +720,8 @@ def main(argv: list[str] | None = None) -> int:
         replay_path = args.replay
     if replay_path is not None:
         try:
-            raw = Path(replay_path).read_bytes()
+            with Path(replay_path).open("rb") as source:
+                raw = source.read(MAX_REPLAY_BYTES + 1)
             if len(raw) > MAX_REPLAY_BYTES:
                 raise ValueError("replay_bundle_too_large")
             bundle = json.loads(raw.decode("utf-8"))

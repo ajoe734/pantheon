@@ -235,14 +235,19 @@ def replay(bundle):
                 raise RuntimeError("http_404")
             return copy.deepcopy(pool_policies[pid])
 
-    report = run(
-        fetch,
-        expected,
-        owner_read=owner_read,
-        pool_policy_reader=pool_reader,
-        now=parsed_now,
-        evidence_mode="deterministic_replay",
-    )
+    try:
+        report = run(
+            fetch,
+            expected,
+            owner_read=owner_read,
+            pool_policy_reader=pool_reader,
+            now=parsed_now,
+            evidence_mode="deterministic_replay",
+        )
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        code, report = invalid("evaluation_error")
+        report["input_source"] = input_source.strip()
+        return code, report
     report["input_source"] = input_source.strip()
     return (0 if report["passed"] else 1), report
 
@@ -259,7 +264,8 @@ def main(argv=None):
         replay_path = args.replay
     if replay_path is not None:
         try:
-            raw = Path(replay_path).read_bytes()
+            with Path(replay_path).open("rb") as source:
+                raw = source.read(MAX_REPLAY_BYTES + 1)
             if len(raw) > MAX_REPLAY_BYTES:
                 raise ValueError("replay_bundle_too_large")
             bundle = json.loads(raw.decode("utf-8"))

@@ -88,6 +88,14 @@ def check_viewer_negative(viewer: Fetch, report: dict[str, Any], scope: tuple) -
         report["denied"] = [s for s in report["unavailable"] if s.endswith((":http_401", ":http_403"))]
         report.update(passed=False, pending=False, verdict="violation" if report["failed"] else
                       "denied" if report["denied"] else "unavailable")
+        if (isinstance(report.get("verification_boundary"), dict)
+                and report["verification_boundary"].get("evidence_mode") in VALID_EVIDENCE_MODES):
+            report["verification_boundary"] = build_verification_boundary(
+                report["verdict"],
+                evidence_mode=report["verification_boundary"]["evidence_mode"],
+                pending_observations=report.get("pending_observations") or [],
+                not_applicable_reasons=_not_applicable_reasons(report),
+            )
     return report
 
 LEGACY_W47_MEETING_ID = "mtg-0f7fa4993625ca47"
@@ -1144,11 +1152,17 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
 
 
 def _replay_fetch(docs: Mapping[str, Any]) -> Fetch:
-    def get(path: str) -> dict[str, Any]:
-        body = docs.get(path)
-        if not isinstance(body, dict) or body.get("http_error"):
-            code = body.get("http_error", 404) if isinstance(body, dict) else 404
-            raise RuntimeError(f"http_{code}")
+    def get(path: str) -> Any:
+        if path not in docs:
+            raise RuntimeError("replay_response_missing")
+        body = docs[path]
+        if not isinstance(body, dict):
+            return copy.deepcopy(body)
+        if "http_error" in body and body["http_error"] is not None:
+            code = body["http_error"]
+            if type(code) is int and code in (401, 403, 404, 429, 500, 502, 503, 504):
+                raise RuntimeError(f"http_{code}")
+            raise RuntimeError("replay_http_error_invalid")
         return copy.deepcopy(body)
     return get
 
@@ -1211,8 +1225,12 @@ def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
         packet_ids=packet_ids,
         evidence_mode="deterministic_replay",
     )
-    if viewer_docs is not None and scope is not None:
-        report = check_viewer_negative(_replay_fetch(viewer_docs), report, scope)
+    if report.get("tickets"):
+        if viewer_docs is None:
+            report["unavailable"].append("Replay:viewer_responses_missing")
+            report["passed"], report["pending"] = False, False
+        elif scope is not None:
+            report = check_viewer_negative(_replay_fetch(viewer_docs), report, scope)
     if in_round_cfg is not None:
         inround = check_in_round_evidence(
             operator_fetch,

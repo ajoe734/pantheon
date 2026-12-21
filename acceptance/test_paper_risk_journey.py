@@ -296,28 +296,104 @@ def _journey_replay_bundle(state):
     }
 
 
-def test_journey_verification_boundary_hosted_pending_and_failed():
+def test_journey_verification_boundary_hosted_pending_and_failed(monkeypatch):
+    # check() returns raw observations without premature hosted acceptance claims.
     state = fixture()
     state[3].clear()
     pending = run(state)
     assert pending["verdict"] == "pending" and pending["exit_code"] == 77 and not pending["passed"]
-    vb = pending["verification_boundary"]
-    assert vb["evidence_mode"] == "hosted_live"
-    assert vb["hosted_acceptance_claim"] is False
-    assert vb["blocking"] is False
-    assert vb["operational_monitoring"] == {
-        "non_blocking": True,
-        "natural_event_wait": True,
-        "reasons": NO_SAMPLE,
-    }
-    assert vb["historical_verdict_preserved"] == "pending"
+    assert "verification_boundary" not in pending
 
     bad = fixture()
     bad[1]["frontendSha"] = "c" * 40
     failed = run(bad)
     assert failed["verdict"] == "failed" and failed["exit_code"] == 1
-    assert failed["verification_boundary"]["blocking"] is True
-    assert failed["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "verification_boundary" not in failed
+
+    # probe.main() attaches verification_boundary on the final hosted CLI report only.
+    for key, value in {
+        "ACCEPTANCE_FE_URL": "https://fe.invalid",
+        "ACCEPTANCE_BACKEND_SHA": SHA,
+        "ACCEPTANCE_FRONTEND_SHA": FE,
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def run_cli(case_state, expected_sha=FE):
+        payload, manifest, history, rows, details, sources = case_state
+        monkeypatch.setenv("ACCEPTANCE_FRONTEND_SHA", expected_sha)
+        captured = {}
+
+        def fetch(path):
+            parsed = urlsplit(path)
+            if path == "/bff/version":
+                return {"source_commit_sha": SHA}
+            if parsed.path == probe.BASE:
+                return {"data": {"items": rows}}
+            if parsed.path.startswith(probe.BASE + "/"):
+                return {"data": (history | details)[parsed.path.rsplit("/", 1)[1]]}
+            return payload[path]
+
+        def fake_main(runner):
+            captured["report"] = runner(
+                fetch,
+                ("fixture-persona",),
+                None,
+                lambda: manifest,
+                lambda _kind, eid, _tenant: sources[eid],
+            )
+            return 0 if captured["report"]["passed"] else 1
+
+        monkeypatch.setattr(probe.binding, "main", fake_main)
+        rc = probe.main([])
+        return rc, captured["report"]
+
+    rc_ok, out_ok = run_cli(fixture())
+    assert rc_ok == 0 and out_ok["verdict"] == "passed"
+    assert out_ok["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is True
+    assert out_ok["verification_boundary"]["blocking"] is False
+
+    pend_state = fixture()
+    pend_state[3].clear()
+    rc_pend, out_pend = run_cli(pend_state)
+    assert rc_pend == 77 and out_pend["verdict"] == "pending"
+    assert out_pend["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_pend["verification_boundary"]["blocking"] is False
+    assert out_pend["verification_boundary"]["operational_monitoring"] == {
+        "non_blocking": True,
+        "natural_event_wait": True,
+        "reasons": NO_SAMPLE,
+    }
+
+    fail_state = fixture()
+    fail_state[1]["frontendSha"] = "c" * 40
+    rc_fail, out_fail = run_cli(fail_state)
+    assert rc_fail == 1 and out_fail["verdict"] == "failed"
+    assert out_fail["verification_boundary"]["blocking"] is True
+    assert out_fail["verification_boundary"]["hosted_acceptance_claim"] is False
+
+
+def test_journey_day_does_not_inherit_hosted_acceptance_claim():
+    from datetime import timedelta
+    import test_paper_risk_journey_day as rjd
+
+    # Day pending (scan list read fails on call 2)
+    s_pend = fixture()
+    rjd.decorate(s_pend)
+    out_pend = rjd.run(s_pend, rjd.at("2026-11-22T18:00:00"), list_fails_on=2)
+    assert out_pend["verdict"] == "pending" and "verification_boundary" not in out_pend
+
+    # Day failed after 7 calendar days with unreadable list
+    s_late = fixture()
+    rjd.decorate(s_late)
+    out_late = rjd.run(s_late, rjd.CUTOFF + timedelta(days=7), list_fails_on=2)
+    assert out_late["verdict"] == "failed" and "verification_boundary" not in out_late
+
+    # Day failed immediately on budget_unavailable
+    s_budget = fixture()
+    rjd.decorate(s_budget, reason_code="candidates_unavailable", detail="budget_unavailable: gross_limit")
+    out_budget = rjd.run(s_budget, rjd.at("2026-11-22T18:00:00"))
+    assert out_budget["verdict"] == "failed" and "verification_boundary" not in out_budget
 
 
 def test_journey_replay_cli_missing_empty_invalid_and_valid(tmp_path):
@@ -409,6 +485,17 @@ def test_journey_replay_cli_missing_empty_invalid_and_valid(tmp_path):
     assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
     assert out_ok["verification_boundary"]["blocking"] is False
     assert out_ok["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is False
+
+    # Oversized --replay bundle uses bounded read(MAX_BYTES + 1) and fails cleanly
+    assert "read_bytes(" not in probe_path.read_text(encoding="utf-8")
+    oversized = tmp_path / "oversized_journey.json"
+    with oversized.open("wb") as handle:
+        handle.truncate(probe.binding.MAX_BYTES + 1)
+    res_big = cli(oversized)
+    out_big = json.loads(res_big.stdout)
+    assert res_big.returncode == 1 and out_big["failed"] == ["replay_bundle_invalid:unreadable"]
+    assert out_big["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_big["verification_boundary"]["blocking"] is True
 
 
 def test_corporate_action_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):

@@ -71,7 +71,8 @@ def observe(module, operator, viewer, m1, m2, scope, packets, *, evidence_mode="
 
 
 def _load_replay_bundle(path_str: str) -> dict:
-    raw = Path(path_str).read_bytes()
+    with Path(path_str).open("rb") as source:
+        raw = source.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("replay_bundle_too_large")
     return json.loads(raw.decode("utf-8"))
