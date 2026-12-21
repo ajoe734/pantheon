@@ -18,6 +18,7 @@ from services.control_plane.bff.agora.performance.service import (
     explicit_binding_ids_of,
     read_agora_ledger_pnl_facts,
     resolve_cutoff_last_fill,
+    resolve_cutoff_total_trades,
     resolve_ledger_position_pnl_detail,
     resolve_position_mark_cutoff_reason,
 )
@@ -852,13 +853,14 @@ def hydrate_persona_operating_context(
                     "pnl": None,
                     "realized_pnl": None,
                     "unrealized_pnl": None,
+                    "total_trades": None,
                     "cash": None,
                     "currency": None,
                     "ledger_revision": None,
                     "ledger_pnl_status": "unavailable",
                     "ledger_pnl_unavailable_reason": ledger_pnl["reason"],
                     "unavailable_reasons": dict(ledger_pnl["unavailable_reasons"]),
-                    "not_provided_fields": ["positions", "mark_price", "last_fill", "pnl", "realized_pnl", "unrealized_pnl", "return_percent"],
+                    "not_provided_fields": ["positions", "mark_price", "last_fill", "total_trades", "pnl", "realized_pnl", "unrealized_pnl", "return_percent"],
                     "reason": ledger_pnl["reason"],
                 }
             else:
@@ -926,15 +928,7 @@ def hydrate_persona_operating_context(
                 resolved_unrealized = ledger_pnl["unrealized_pnl"]
                 resolved_pnl = ledger_pnl["pnl"] if ledger_pnl["available"] else None
                 book_after_cutoff = bool(ledger_pnl.get("ledger_book_after_cutoff"))
-                resolved_total_trades = (
-                    None
-                    if book_after_cutoff
-                    else (
-                        ledger_pnl["fill_count"]
-                        if ledger_pnl["fill_count"] is not None
-                        else raw_telem.get("total_trades")
-                    )
-                )
+                resolved_total_trades = resolve_cutoff_total_trades(raw_telem, ledger_pnl)
                 resolved_last_fill = resolve_cutoff_last_fill(raw_telem, ledger_pnl)
                 cutoff_dt = parse_rfc3339(cutoff) if cutoff else None
                 raw_top_mark_as_of = raw_telem.get("mark_as_of")

@@ -1267,6 +1267,95 @@ def resolve_cutoff_last_fill(
     return None if snapshot_dt is not None else raw_last_fill
 
 
+def resolve_cutoff_total_trades(
+    raw: Optional[Mapping[str, Any]],
+    ledger_pnl: Optional[Mapping[str, Any]],
+    *,
+    summary: Optional[Mapping[str, Any]] = None,
+) -> Optional[int]:
+    """Return cutoff-safe total trades only from verified ledger fill_count or non-ledger telemetry."""
+    if not isinstance(raw, Mapping) or not isinstance(ledger_pnl, Mapping):
+        return None
+    if (
+        ledger_pnl.get("scope_mismatch")
+        or ledger_pnl.get("ledger_book_after_cutoff")
+        or ledger_pnl.get("ledger_book_refused")
+    ):
+        return None
+    if ledger_pnl.get("fill_count") is not None:
+        return _non_negative_int(ledger_pnl.get("fill_count"))
+    if (
+        isinstance(raw.get("ledger_book"), Mapping)
+        or raw.get("positions_source") is not None
+        or raw.get("quarter_equity_observations") is not None
+    ):
+        return None
+
+    snapshot_dt = parse_rfc3339(ledger_pnl.get("snapshot_at")) if ledger_pnl.get("snapshot_at") else None
+    if snapshot_dt is not None:
+        raw_trades_at = raw.get("total_trades_at")
+        if raw_trades_at not in (None, ""):
+            trades_dt = parse_rfc3339(raw_trades_at)
+            if trades_dt is None or trades_dt > snapshot_dt:
+                return None
+        allowed_raw = ledger_pnl.get("_allowed_binding_ids")
+        allowed_bindings = (
+            set(allowed_raw) if isinstance(allowed_raw, (list, set, tuple, frozenset)) else None
+        )
+        scope_kwargs: Dict[str, Any] = {
+            "tenant_id": _clean_ledger_id(ledger_pnl.get("tenant_id")),
+            "runtime_id": _clean_ledger_id(ledger_pnl.get("runtime_id")),
+            "capital_pool_id": _clean_ledger_id(ledger_pnl.get("capital_pool_id")),
+            "persona_id": _clean_ledger_id(ledger_pnl.get("persona_id")),
+            "binding_id": _clean_ledger_id(ledger_pnl.get("binding_id")),
+            "allowed_binding_ids": allowed_bindings,
+        }
+        raw_last_fill = raw.get("last_fill")
+        if isinstance(raw_last_fill, Mapping):
+            if _observation_matches_account_scope(raw_last_fill, **scope_kwargs):
+                has_ts, lf_dt = _last_fill_timestamp(raw_last_fill)
+                if has_ts and (lf_dt is None or lf_dt > snapshot_dt):
+                    return None
+        elif isinstance(raw_last_fill, str) and raw_last_fill.strip():
+            lf_dt = parse_rfc3339(raw_last_fill)
+            if lf_dt is None or lf_dt > snapshot_dt:
+                return None
+        raw_order_obs = raw.get("order_execution_observations")
+        if isinstance(raw_order_obs, list):
+            for obs in raw_order_obs:
+                if not isinstance(obs, Mapping):
+                    continue
+                if _clean_ledger_id(obs.get("kind")).lower() != "fill":
+                    continue
+                if not _observation_matches_account_scope(obs, **scope_kwargs):
+                    continue
+                raw_obs_at = (
+                    obs.get("as_of")
+                    or obs.get("at")
+                    or obs.get("occurred_at")
+                    or obs.get("created_at")
+                )
+                if raw_obs_at in (None, ""):
+                    return None
+                obs_dt = parse_rfc3339(raw_obs_at)
+                if obs_dt is None or obs_dt > snapshot_dt:
+                    return None
+
+    raw_trades = raw.get("total_trades")
+    if raw_trades is None and isinstance(summary, Mapping):
+        raw_trades = summary.get("total_trades")
+    norm_trades = _non_negative_int(raw_trades)
+    if norm_trades is not None:
+        return norm_trades
+    num_trades = finite_number(raw_trades)
+    if num_trades is not None and num_trades >= 0 and float(num_trades).is_integer():
+        return int(num_trades)
+    return None
+
+
+_FILL_CURRENCY_PROVENANCE_UNRESOLVED = "fill_currency_cutoff_provenance_unresolved"
+
+
 def _collect_future_fill_currency_isolation(
     raw: Optional[Mapping[str, Any]],
     *,
@@ -1278,10 +1367,10 @@ def _collect_future_fill_currency_isolation(
     allowed_binding_ids: Optional[Set[str]] = None,
     facts: Optional[Mapping[str, Any]] = None,
     snapshot_dt: Optional[datetime] = None,
-) -> Tuple[Set[str], bool]:
+) -> Tuple[Set[str], bool, Optional[str]]:
     """Identify symbol/position keys whose fill-derived currency may come from fills after snapshot_dt."""
     if snapshot_dt is None or not isinstance(raw, Mapping):
-        return set(), False
+        return set(), False, None
     raw_book = raw.get("ledger_book") if isinstance(raw.get("ledger_book"), Mapping) else None
     book_event_raw = raw_book.get("event_time") if isinstance(raw_book, Mapping) else None
     book_event_dt = parse_rfc3339(book_event_raw) if book_event_raw not in (None, "") else None
@@ -1295,9 +1384,22 @@ def _collect_future_fill_currency_isolation(
         )
     )
     book_fill_count = _non_negative_int(eff_facts.get("fill_count")) if isinstance(eff_facts, Mapping) else None
+    counted_fill_total = _non_negative_int(raw.get("_counted_fill_total"))
+    raw_currency_map = raw.get("_currency_by_symbol")
+    currency_map_keys: Set[str] = (
+        {
+            _clean_ledger_id(k)
+            for k, v in raw_currency_map.items()
+            if _clean_ledger_id(k) and normalize_iso_currency(v)
+        }
+        if isinstance(raw_currency_map, Mapping)
+        else set()
+    )
 
     lf_after_cutoff = False
+    lf_before_or_at_cutoff = False
     last_fill_keys: Set[str] = set()
+    pre_cutoff_last_fill_keys: Set[str] = set()
     raw_last_fill = raw.get("last_fill")
     if isinstance(raw_last_fill, Mapping):
         if _observation_matches_account_scope(
@@ -1310,16 +1412,24 @@ def _collect_future_fill_currency_isolation(
             allowed_binding_ids=allowed_binding_ids,
         ):
             has_ts, lf_dt = _last_fill_timestamp(raw_last_fill)
-            if has_ts and (lf_dt is None or lf_dt > snapshot_dt):
-                lf_after_cutoff = True
-                last_fill_keys.update(_position_lookup_keys(raw_last_fill))
+            if has_ts:
+                if lf_dt is None or lf_dt > snapshot_dt:
+                    lf_after_cutoff = True
+                    last_fill_keys.update(_position_lookup_keys(raw_last_fill))
+                else:
+                    lf_before_or_at_cutoff = True
+                    pre_cutoff_last_fill_keys.update(_position_lookup_keys(raw_last_fill))
     elif isinstance(raw_last_fill, str) and raw_last_fill.strip():
         lf_dt = parse_rfc3339(raw_last_fill)
         if lf_dt is None or lf_dt > snapshot_dt:
             lf_after_cutoff = True
+        else:
+            lf_before_or_at_cutoff = True
 
     future_obs_fill_count = 0
     between_book_and_cutoff_obs_fills = 0
+    pre_or_at_book_obs_fills = 0
+    undated_obs_fill_count = 0
     raw_order_obs = raw.get("order_execution_observations")
     if isinstance(raw_order_obs, list):
         for obs in raw_order_obs:
@@ -1344,15 +1454,19 @@ def _collect_future_fill_currency_isolation(
                 or obs.get("created_at")
             )
             if raw_obs_at in (None, ""):
+                undated_obs_fill_count += 1
                 continue
             obs_dt = parse_rfc3339(raw_obs_at)
             if obs_dt is None or obs_dt > snapshot_dt:
                 future_obs_fill_count += 1
             elif book_event_dt is not None and obs_dt > book_event_dt:
                 between_book_and_cutoff_obs_fills += 1
+            else:
+                pre_or_at_book_obs_fills += 1
+    pre_cutoff_obs_fills = pre_or_at_book_obs_fills + between_book_and_cutoff_obs_fills
 
-    if not (lf_after_cutoff or future_obs_fill_count > 0):
-        return set(), False
+    if not (lf_after_cutoff or future_obs_fill_count > 0 or undated_obs_fill_count > 0):
+        return set(), False, None
 
     since_book_entries: List[Tuple[int, str]] = []
     raw_since_book = raw.get("_fills_since_book")
@@ -1371,26 +1485,103 @@ def _collect_future_fill_currency_isolation(
     min_future_fills = max(future_obs_fill_count, 1 if lf_after_cutoff else 0)
     tainted_keys: Set[str] = set(last_fill_keys)
     drop_all = False
-    if since_book_entries:
-        if between_book_and_cutoff_obs_fills == 0:
-            tainted_keys.update(k for _, k in since_book_entries)
-            if len(since_book_entries) < min_future_fills:
-                drop_all = True
-        else:
-            if (
-                future_obs_fill_count > 0
-                and len(since_book_entries) == between_book_and_cutoff_obs_fills + future_obs_fill_count
-                and all(lfc >= 0 for lfc, _ in since_book_entries)
-            ):
-                ordered_since = sorted(since_book_entries, key=lambda pair: pair[0])
-                tainted_keys.update(k for _, k in ordered_since[-future_obs_fill_count:])
-            elif len(since_book_entries) >= min_future_fills:
-                tainted_keys.update(k for _, k in since_book_entries)
-            else:
-                drop_all = True
-    else:
-        if not (min_future_fills == 1 and lf_after_cutoff and bool(last_fill_keys)):
+    provenance_reason: Optional[str] = None
+    resolved = False
+
+    if undated_obs_fill_count == 0:
+        # E1: all projected fills are after cutoff.
+        if (
+            pre_cutoff_obs_fills == 0
+            and not lf_before_or_at_cutoff
+            and future_obs_fill_count > 0
+            and (counted_fill_total is None or counted_fill_total <= future_obs_fill_count)
+        ):
+            tainted_keys.update(currency_map_keys)
             drop_all = True
+            resolved = True
+        # E2: single future fill identified by last_fill (no unexplained extra post-book key).
+        elif (
+            min_future_fills == 1
+            and lf_after_cutoff
+            and bool(last_fill_keys)
+            and not (
+                between_book_and_cutoff_obs_fills == 0
+                and any(k not in last_fill_keys for _, k in since_book_entries)
+            )
+        ):
+            tainted_keys = set(last_fill_keys)
+            if (
+                between_book_and_cutoff_obs_fills > 0
+                and len(since_book_entries) == between_book_and_cutoff_obs_fills
+                and any(k in last_fill_keys for _, k in since_book_entries)
+                and bool(currency_map_keys & last_fill_keys)
+            ):
+                provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
+            resolved = True
+        # E3: all post-book fills are uniquely numbered in _fills_since_book.
+        elif (
+            future_obs_fill_count > 0
+            and len(since_book_entries) == between_book_and_cutoff_obs_fills + future_obs_fill_count
+            and all(lfc > 0 for lfc, _ in since_book_entries)
+            and len({lfc for lfc, _ in since_book_entries}) == len(since_book_entries)
+        ):
+            if between_book_and_cutoff_obs_fills == 0:
+                tainted_keys.update(k for _, k in since_book_entries)
+                resolved = True
+            else:
+                ordered_since = sorted(since_book_entries, key=lambda pair: pair[0])
+                future_since = ordered_since[-future_obs_fill_count:]
+                pre_since = ordered_since[:-future_obs_fill_count]
+                if not lf_before_or_at_cutoff and (
+                    not last_fill_keys or future_since[-1][1] in last_fill_keys
+                ):
+                    future_keys = {k for _, k in future_since}
+                    tainted_keys.update(future_keys)
+                    pre_keys = {k for _, k in pre_since}
+                    if pre_keys & future_keys & currency_map_keys:
+                        provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
+                    resolved = True
+        # E4: pigeonhole bijection for single pre-cutoff fill + out-of-order unnumbered future fill(s).
+        elif (
+            pre_cutoff_obs_fills == 1
+            and future_obs_fill_count > 0
+            and counted_fill_total is not None
+            and counted_fill_total == pre_cutoff_obs_fills + future_obs_fill_count
+            and lf_before_or_at_cutoff
+            and bool(pre_cutoff_last_fill_keys)
+        ):
+            matched_pre_keys = currency_map_keys & pre_cutoff_last_fill_keys
+            other_keys = currency_map_keys - pre_cutoff_last_fill_keys
+            if not matched_pre_keys and len(other_keys) <= future_obs_fill_count:
+                tainted_keys.update(other_keys)
+                drop_all = True
+                resolved = True
+            elif len(matched_pre_keys) == 1 and len(other_keys) == future_obs_fill_count:
+                tainted_keys.update(other_keys)
+                drop_all = False
+                resolved = True
+
+    if not resolved:
+        if not currency_map_keys:
+            tainted_keys = set(last_fill_keys)
+            drop_all = False
+            provenance_reason = None
+        elif (
+            undated_obs_fill_count == 0
+            and lf_before_or_at_cutoff
+            and bool(pre_cutoff_last_fill_keys)
+            and counted_fill_total is not None
+            and counted_fill_total == pre_cutoff_obs_fills + future_obs_fill_count
+            and len(currency_map_keys) == counted_fill_total
+        ):
+            # Preserve provable pre-cutoff last_fill currency so genuine conflicts still return mixed.
+            tainted_keys.update(currency_map_keys - pre_cutoff_last_fill_keys)
+            drop_all = False
+            provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
+        else:
+            drop_all = True
+            tainted_keys.update(currency_map_keys)
+            provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
 
     if tainted_keys:
         expanded_keys = set(tainted_keys)
@@ -1404,7 +1595,7 @@ def _collect_future_fill_currency_isolation(
                 expanded_keys.update(lookup)
         tainted_keys = expanded_keys
 
-    return tainted_keys, drop_all
+    return tainted_keys, drop_all, provenance_reason
 
 
 def _strip_fill_currency_from_position(pos: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1679,6 +1870,7 @@ def _resolve_raw_telemetry_currency(
     snapshot_dt: Optional[datetime] = None,
     future_fill_currency_keys: Optional[Set[str]] = None,
     drop_all_fill_currencies: Optional[bool] = None,
+    fill_currency_provenance_reason: Optional[str] = None,
 ) -> Tuple[Optional[str], str, Optional[str]]:
     """Resolve currency from telemetry, summary, positions, scoped cutoff-filtered observations, and ledger book."""
     clean_tenant = _clean_ledger_id(tenant_id)
@@ -1777,6 +1969,7 @@ def _resolve_raw_telemetry_currency(
         if lf_at is None or lf_at > snapshot_dt:
             filtered_raw.pop("last_fill", None)
 
+    fill_provenance_reason: Optional[str] = fill_currency_provenance_reason
     if snapshot_dt is not None:
         raw_pnl_at_val = filtered_raw.get("pnl_at") or filtered_raw.get("pnl_as_of")
         raw_pnl_at_dt = parse_rfc3339(raw_pnl_at_val) if raw_pnl_at_val not in (None, "") else None
@@ -1821,7 +2014,7 @@ def _resolve_raw_telemetry_currency(
                     if k not in ("pnl_currency", "pnl_currency_status", "currency", "pnl", "pnl_at", "pnl_as_of")
                 }
         if future_fill_currency_keys is None or drop_all_fill_currencies is None:
-            tainted_fill_keys, drop_all_fills = _collect_future_fill_currency_isolation(
+            tainted_fill_keys, drop_all_fills, fill_provenance_reason = _collect_future_fill_currency_isolation(
                 raw,
                 tenant_id=clean_tenant,
                 runtime_id=clean_runtime,
@@ -1835,6 +2028,7 @@ def _resolve_raw_telemetry_currency(
         else:
             tainted_fill_keys = set(future_fill_currency_keys)
             drop_all_fills = bool(drop_all_fill_currencies)
+            fill_provenance_reason = fill_currency_provenance_reason
         if drop_all_fills:
             filtered_raw.pop("_currency_by_symbol", None)
         elif tainted_fill_keys and isinstance(filtered_raw.get("_currency_by_symbol"), Mapping):
@@ -2071,6 +2265,8 @@ def _resolve_raw_telemetry_currency(
 
     if has_mixed or len(all_currencies) > 1:
         return None, "mixed", "mixed_currency_without_fx"
+    if fill_provenance_reason is not None:
+        return None, "unknown", fill_provenance_reason
     if len(all_currencies) == 1:
         if (
             currency is None
@@ -2182,6 +2378,7 @@ def read_agora_ledger_pnl_facts(
     allowed_binding_ids: Set[str] = set()
     future_fill_currency_keys: Set[str] = set()
     drop_all_fill_currencies = False
+    effective_drop_all_fill_currencies = False
 
     def _unavailable(reason: str, **kwargs: Any) -> Dict[str, Any]:
         return _unavailable_ledger_pnl(
@@ -2195,7 +2392,7 @@ def read_agora_ledger_pnl_facts(
             future_mark_reasons_by_key=future_mark_reasons_by_key,
             raw_pnl_after_cutoff=raw_pnl_after_cutoff,
             future_fill_currency_keys=future_fill_currency_keys,
-            drop_all_fill_currencies=drop_all_fill_currencies,
+            drop_all_fill_currencies=effective_drop_all_fill_currencies,
             **kwargs,
         )
 
@@ -2366,16 +2563,21 @@ def read_agora_ledger_pnl_facts(
             )
 
     allowed_binding_ids = _verified_lineage_binding_ids(raw, raw_facts, effective_bid)
-    future_fill_currency_keys, drop_all_fill_currencies = _collect_future_fill_currency_isolation(
-        raw,
-        tenant_id=effective_tenant,
-        runtime_id=effective_runtime,
-        capital_pool_id=effective_pool,
-        persona_id=effective_persona,
-        binding_id=effective_bid,
-        allowed_binding_ids=allowed_binding_ids,
-        facts=raw_facts,
-        snapshot_dt=snapshot_dt,
+    future_fill_currency_keys, drop_all_fill_currencies, fill_currency_provenance_reason = (
+        _collect_future_fill_currency_isolation(
+            raw,
+            tenant_id=effective_tenant,
+            runtime_id=effective_runtime,
+            capital_pool_id=effective_pool,
+            persona_id=effective_persona,
+            binding_id=effective_bid,
+            allowed_binding_ids=allowed_binding_ids,
+            facts=raw_facts,
+            snapshot_dt=snapshot_dt,
+        )
+    )
+    effective_drop_all_fill_currencies = bool(
+        drop_all_fill_currencies or fill_currency_provenance_reason is not None
     )
     valuation_failure = (
         raw.get("_valuation_failure") if isinstance(raw.get("_valuation_failure"), Mapping) else None
@@ -2437,6 +2639,7 @@ def read_agora_ledger_pnl_facts(
         snapshot_dt=snapshot_dt,
         future_fill_currency_keys=future_fill_currency_keys,
         drop_all_fill_currencies=drop_all_fill_currencies,
+        fill_currency_provenance_reason=fill_currency_provenance_reason,
     )
     if raw_currency_status == "mixed":
         unavail_curr: Optional[str] = None
@@ -2762,6 +2965,7 @@ def read_agora_ledger_pnl_facts(
         snapshot_dt=snapshot_dt,
         future_fill_currency_keys=future_fill_currency_keys,
         drop_all_fill_currencies=drop_all_fill_currencies,
+        fill_currency_provenance_reason=fill_currency_provenance_reason,
     )
     facts_fill_count = _non_negative_int(facts.get("fill_count"))
 
@@ -2937,7 +3141,7 @@ def read_agora_ledger_pnl_facts(
         "_future_mark_reasons_by_key": dict(future_mark_reasons_by_key),
         "_raw_pnl_after_cutoff": raw_pnl_after_cutoff,
         "_future_fill_currency_keys": sorted(future_fill_currency_keys),
-        "_drop_all_fill_currencies": bool(drop_all_fill_currencies),
+        "_drop_all_fill_currencies": bool(effective_drop_all_fill_currencies),
     }
 
 
@@ -3587,18 +3791,23 @@ def pm12_performance_attribution_facts(
             )
         runtime_unrealized_pnl = ledger_pnl["unrealized_pnl"]
         runtime_realized_pnl = ledger_pnl["realized_pnl"]
-        runtime_trades = (
-            None
-            if ledger_pnl.get("ledger_book_after_cutoff")
-            else (
-                float(ledger_pnl["fill_count"])
-                if ledger_pnl["fill_count"] is not None
-                else _pm12_management_as_float(
-                    _pm12_management_first_non_empty(telemetry.get("total_trades"), summary.get("total_trades"))
-                )
-            )
+        resolved_trades_count = resolve_cutoff_total_trades(telemetry, ledger_pnl, summary=summary)
+        runtime_trades: Optional[float] = (
+            float(resolved_trades_count) if resolved_trades_count is not None else None
         )
         account_unavail_reasons = dict(ledger_pnl["unavailable_reasons"])
+        if runtime_trades is None and (
+            has_ledger_contract
+            or ledger_pnl["scope_mismatch"]
+            or ledger_pnl["ledger_book_refused"]
+            or bool(ledger_pnl.get("ledger_book_after_cutoff"))
+        ):
+            account_unavail_reasons["total_trades"] = (
+                ledger_pnl["reason"]
+                or ("ledger_book_refused" if ledger_pnl["ledger_book_refused"] else None)
+                or ("scope_mismatch" if ledger_pnl["scope_mismatch"] else None)
+                or "total_trades_unavailable"
+            )
         if runtime_pnl is None and "total_pnl" not in account_unavail_reasons:
             account_unavail_reasons["total_pnl"] = (
                 ledger_pnl["reason"]
@@ -3861,8 +4070,17 @@ def pm12_performance_attribution_facts(
                     _pm12_management_dict_value(summary, "avg_slippage_bps", "slippage_bps"),
                 )
             )
+            pos_raw_trades = (
+                None
+                if (
+                    ledger_pnl["scope_mismatch"]
+                    or ledger_pnl["ledger_book_refused"]
+                    or bool(ledger_pnl.get("ledger_book_after_cutoff"))
+                )
+                else _pm12_management_dict_value(position, "total_trades", "trade_count", "trades")
+            )
             total_trades = pm12_metric_or_split(
-                _pm12_management_dict_value(position, "total_trades", "trade_count", "trades"),
+                pos_raw_trades,
                 runtime_trades,
                 split_count,
             )
@@ -4041,6 +4259,19 @@ def pm12_attribution_metrics(
         if value is not None
     ]
     trade_total = pm12_metric_sum(facts, "total_trades")
+    missing_trades_fact = next(
+        (
+            fact
+            for fact in facts
+            if fact.get("total_trades") is None
+            and (
+                fact.get("has_ledger_contract")
+                or fact.get("ledger_book_refused")
+                or fact.get("scope_mismatch")
+            )
+        ),
+        None,
+    )
     runtime_ids = sorted({
         str(fact.get("runtime_id") or "")
         for fact in facts
@@ -4066,6 +4297,20 @@ def pm12_attribution_metrics(
         unavailable_reasons["total_pnl"] = total_pnl_reason
     if currency is None and currency_reason:
         unavailable_reasons["currency"] = currency_reason
+    if missing_trades_fact is not None:
+        resolved_total_trades: Optional[int] = None
+        missing_unavail = (
+            missing_trades_fact.get("unavailable_reasons")
+            if isinstance(missing_trades_fact.get("unavailable_reasons"), Mapping)
+            else {}
+        )
+        unavailable_reasons["total_trades"] = (
+            missing_unavail.get("total_trades")
+            or missing_trades_fact.get("ledger_pnl_unavailable_reason")
+            or "total_trades_unavailable"
+        )
+    else:
+        resolved_total_trades = int(trade_total) if trade_total is not None else 0
     return {
         "runtime_count": len(runtime_ids),
         "telemetry_runtime_count": len(telemetry_runtime_ids),
@@ -4088,7 +4333,7 @@ def pm12_attribution_metrics(
         "worst_drawdown": max(drawdown_values) if drawdown_values else None,
         "average_fill_rate": pm12_metric_avg(facts, "fill_rate"),
         "average_slippage_bps": pm12_metric_avg(facts, "avg_slippage_bps"),
-        "total_trades": int(trade_total) if trade_total is not None else 0,
+        "total_trades": resolved_total_trades,
         "latest_telemetry_at": _pm12_management_latest_timestamp(facts, "collected_at"),
     }
 
