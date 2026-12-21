@@ -231,7 +231,8 @@ def test_post_close_session_runs_single_session_only_and_normalizes_symbols(tmp_
     off_dir.mkdir(parents=True)
     for sym in ("2330", "2317"):
         body = {
-            "symbol": sym, "date": day, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+            "symbol": sym, "symbol_canonical": f"{sym}.TWSE", "date": day, "market": "TWSE",
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
             "volume": 271 * 5 * 1000, "available_time": f"{day}T06:30:00Z",
         }
         with (off_dir / "official.jsonl").open("a", encoding="utf-8") as handle:
@@ -388,7 +389,8 @@ def test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_te
     off_dir = tmp_path / "official" / "normalized" / "tw_price_daily" / f"date={day}"
     off_dir.mkdir(parents=True)
     body = {
-        "symbol": "2330", "date": day, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+        "symbol": "2330", "symbol_canonical": "2330.TWSE", "date": day, "market": "TWSE",
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
         "volume": 271 * 5 * 1000, "available_time": f"{day}T06:30:00Z",
     }
     (off_dir / "official.jsonl").write_text(json.dumps({"metadata": {"body": json.dumps(body)}}) + "\n", encoding="utf-8")

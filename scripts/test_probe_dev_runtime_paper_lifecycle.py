@@ -1933,19 +1933,49 @@ def _terminal_signal(signal_id: str, action: str, *, quantity: int = 3) -> dict[
     }
 
 
-def test_execute_signals_accepts_a_real_negative_sell_fill(tmp_path, monkeypatch) -> None:
+@pytest.fixture
+def terminal_pool_store(tmp_path, monkeypatch) -> Path:
+    store = tmp_path / "capital_pools.json"
+    monkeypatch.setenv("PANTHEON_CAPITAL_POOL_STORE_PATH", str(store))
+    monkeypatch.setenv("PANTHEON_PERFORMANCE_STATE_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("PANTHEON_LIFECYCLE_OUTBOX_PATH", str(tmp_path / "lifecycle-outbox.json"))
+    return store
+
+
+def test_execute_signals_accepts_a_real_negative_sell_fill(tmp_path, terminal_pool_store) -> None:
+    signal = _terminal_signal("sig-sell-1", "SELL")
+    pool = {"pool_id": signal["capital_pool_id"], "status": "active", "budget": 25_000.0}
+    terminal_pool_store.write_text(json.dumps({"pools": [pool]}), encoding="utf-8")
     result = _persona_usability._execute_signals(
-        [_terminal_signal("sig-sell-1", "SELL")],
+        [signal],
         case_id="case-terminal",
         persona_id="persona-terminal",
     )
+    ledger = json.loads((tmp_path / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger["initial_cash"] == pool["budget"]
     (fill,) = result["fill_events"]
     assert fill["metrics"]["fill_quantity"] == -3.0
+    assert fill["metrics"]["submitted_to_broker"] is False
     assert result["filled"] is True
     assert result["fill_count"] == 1
     assert result["fill_rate"] == 1.0
     assert result["rejection_events"] == [] and result["no_trade_events"] == []
+    assert not any(event["event_type"] == "order_rejection" for event in result["telemetry_events"])
+
+
+def test_execute_signals_rejects_sell_when_pool_is_unreadable(terminal_pool_store) -> None:
+    # Leave the explicit store absent so no ambient pool can fund this signal.
+    signal = _terminal_signal("sig-sell-unfunded", "SELL")
+    with pytest.raises(
+        AssertionError, match="expected 1 terminal outcomes, got 0 fills, 0 rejections, 0 no trades"
+    ) as exc:
+        _persona_usability._execute_signals(
+            [signal], case_id="case-terminal", persona_id="persona-terminal"
+        )
+    diagnostic = str(exc.value)
+    assert "order_rejection" in diagnostic
+    assert "invalid_market_fill" in diagnostic
+    assert f"starting cash unavailable: capital pool {signal['capital_pool_id']} read failed" in diagnostic
 
 
 class _ScriptedRuntime:

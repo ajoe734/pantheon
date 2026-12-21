@@ -1,0 +1,125 @@
+{
+  "task_id": "AGORA-LIBRARY-SEARCH-DIFF-BUDGET-20261221",
+  "register": "RC4 Agora v2.3 G02",
+  "decision_before_implementation": {
+    "authority": "SD_FREEZE_LIBRARY_PERSISTENCE sections 3.5 and 4.2. Keep 20 retained revisions per asset and enforce both 8 changed search rows and 16384 projection bytes per admitted mutation independently of metadata.",
+    "reason": "One draft and 19 immutable publications can coexist. No operation revokes all 19 releases. Author deletion removes the private working copy. Each publication retains its own lifecycle and visibility. A grant is an access predicate across releases, with no recipient copies.",
+    "keys": {
+      "create_asset, update_asset, import_package, _save_copied_draft": "priv:<asset> only. Compare the entire searchable content excluding updated_at, including text outside the display snippet.",
+      "publish_release": "Insert rel:<release> only. Alternating tenant_published and shared leaves prior listings and the private draft independent.",
+      "_lifecycle": "Deprecate updates rel:<release>. Unlist and security revoke synchronously delete that key, including after author deletion. Revoking an already unlisted release changes zero search rows.",
+      "put_grant, revoke_grant": "Zero search writes. Evaluate current grants before count and page, including the exact pinned release for collection discovery even when another release is public.",
+      "delete_asset": "With releases or installations, remove priv:<asset> synchronously and retain the referenced asset tombstone. Without either, hard-delete all remaining projections in the same transaction, normally the private row and at most one owner bookmark. If old bookmarks survive prior release cleanup and the operation exceeds either limit, reject the entire hard delete with 429. Never defer deletion or truncate the set.",
+      "collection add, update, remove": "Only col:<tenant>:<user>:<asset>. A bookmark never confers access."
+    },
+    "measurement": "Count each actual insert/update using the new projection and each actual delete using the old projection. Measure UTF-8 bytes of projection_json::text, including JSONB spacing. Cap new projections at 2048 bytes. Charge historical deletes at their actual size so legacy spacing cannot prevent a single revoke. Exclude vectors, extra search text, GIN, heap and WAL from this logical quota. Record both totals in the existing mutation audit in the same UoW. Replays create no audit. No second index or cleanup job."
+  },
+  "local_postgresql_16": {
+    "method": "A disposable postgres:16-alpine instance and unique schemas. test_pg16_search_diff_at_twenty_revisions_and_hosted_budget_sql compares search_row_id, xmin and octet_length(projection_json::text) before and after each mutation with exactly one new audit_id. The test advances the request clock across UTC days to keep shared Workspace receipt writes outside the 19-publication allowance.",
+    "matrix": [
+      [
+        "operation",
+        "changed rows",
+        "changed bytes"
+      ],
+      [
+        "create private draft",
+        1,
+        259
+      ],
+      [
+        "publish shared or tenant_published, 19 versions with CJK listings",
+        1,
+        "1918 to 1929 each"
+      ],
+      [
+        "title PATCH at 20 revisions",
+        1,
+        256
+      ],
+      [
+        "repeat the same title with a fresh key",
+        0,
+        0
+      ],
+      [
+        "put grant",
+        0,
+        0
+      ],
+      [
+        "add pinned bookmark",
+        1,
+        1919
+      ],
+      [
+        "remove grant",
+        0,
+        0
+      ],
+      [
+        "delete private draft with 19 releases",
+        1,
+        256
+      ],
+      [
+        "deprecate a publication after author deletion",
+        1,
+        1928
+      ],
+      [
+        "unlist that publication",
+        1,
+        1928
+      ],
+      [
+        "revoke the unlisted version",
+        0,
+        0
+      ],
+      [
+        "revoke another listed version",
+        1,
+        1928
+      ],
+      [
+        "hard delete separate draft with one bookmark",
+        2,
+        516
+      ]
+    ],
+    "hosted_fixture_contract": "The committed read-only writer_budget_sql query returned 1 for the fixture with 21 retained search rows. The companion pg_checks query returned 1929, checked against 16384 for journey 10. Both aggregate per-operation audit measurements. Old audits without measurements cannot supply a passing zero when all observations are absent.",
+    "atomicity": "The PostgreSQL tests compare database snapshots across rejected row and byte budgets, including shared workspace state, quota, audit, search, owner records, receipts and payloads. Tests also cover a copied installation and imported draft, an ETag race with one 412, identical concurrent retries with one replay, and exact-key retries after rollback. Memory tests cover a ninth-row rejection and success at eight, a grant-independent public sibling and search text beyond the displayed snippet.",
+    "scope": "Source verification only. No hosted writes, release switch, ceiling override, new migration or scheduler. The hosted size and physical overhead measurements remain with the existing hosted proof workflow."
+  },
+  "verification": {
+    "environment": "Checkout-scoped Python from scripts/dev/provision_python_distribution.py --venv-dir <mktemp>/venv. Each DB suite used its own scripts.disposable_container.postgres_container with TEST_DATABASE_URL and automatic teardown.",
+    "persistence": {
+      "command": "python -m pytest -q --disable-warnings services/control-plane/bff/agora/trading_room/test_library_persistence.py services/control-plane/bff/agora/trading_room/test_library_entitlement.py -rs",
+      "result": "134 passed, exit 0"
+    },
+    "postgres": {
+      "command": "python -m pytest -q --disable-warnings services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py -rs -s",
+      "result": "48 passed, exit 0. Includes the 260000-row GIN and keyset plan test, backup and restore, legacy projection deletion and the G02 matrix."
+    },
+    "proof": {
+      "command": "python -m pytest -q scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_check_storage_manifest.py --disable-warnings -rs",
+      "result": "435 passed, 1 skipped for missing FE dependencies, exit 0"
+    },
+    "storage": {
+      "command": "python scripts/check_storage_manifest.py --output <temporary-report>",
+      "result": "397 entries, zero failures, exit 0"
+    },
+    "cross_repository": {
+      "command": "AGORA_VIZ_FE_REPO=<isolated execute-plans dev after npm ci> python -m pytest -vv scripts/test_run_agora_viz_v23_hosted_proof.py::test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys --disable-warnings -rs",
+      "execute_plans": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+      "result": "1 passed, exit 0 with full FE history. The other two initial errors did not recur. This test uses local source checks and simulated hosted responses."
+    },
+    "batch_history": "The initial targeted PG test setup exhausted a daily quota and used an unsupported test helper argument. Corrected the simulated dates and used the HTTP preview route. The combined Library run timed out at 420 seconds and is excluded from results. Separate bounded reruns supply the counts. The initial cross-repository test used a shallow clone and failed. The rerun includes full frontend history.",
+    "scope": "git diff --check origin/dev and JSON syntax checks passed. No hosted acceptance claim."
+  },
+  "residual_findings": [
+    "Outside G02 search writes, revoke_grant still loads the non-deleted asset before changing a grant. After private asset tombstoning this can prevent individual grant administration for retained shared releases. Release-level revoke/unlist remain available. Route this pre-existing lifecycle question to the Agora Library owner.",
+    "The separate collection list API computes accessStatus from asset readability. A public sibling can leave a bookmark marked available there when its pinned version is unavailable. Search now checks the exact pin. The Library owner should reconcile the list API semantics separately."
+  ]
+}

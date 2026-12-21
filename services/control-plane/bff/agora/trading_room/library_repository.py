@@ -84,6 +84,36 @@ class LibrarySearchPage:
     next_cursor: Optional[str] = None
 
 
+def projection_bytes(projection: Dict[str, Any]) -> int:
+    """Match octet_length(projection_json::text) for our string/list/null JSONB fields."""
+    return len(json.dumps(projection, ensure_ascii=False).encode("utf-8"))
+
+
+@dataclass
+class SearchChanges:
+    """One per admitted operation, shared across all its writes inside the UoW."""
+
+    rows: int = 0
+    size: int = 0
+
+    def charge(self, size: int, *, deleting: bool = False) -> None:
+        # Old projections may exceed 2 KiB with JSONB spacing. Always allow
+        # their removal within the aggregate budget, especially on revoke.
+        if ((not deleting and size > B.LIBRARY_MAX_SEARCH_ROW_BYTES)
+                or self.rows + 1 > B.LIBRARY_MAX_SEARCH_ROW_CHANGES_PER_MUTATION
+                or self.size + size > B.LIBRARY_MAX_SEARCH_BYTES_PER_MUTATION):
+            raise quota_error("library_quota_reached", "Library search projection budget exceeded")
+        self.rows += 1
+        self.size += size
+
+    def admit_put(self, old: Optional[Dict[str, Any]], new: Dict[str, Any]) -> bool:
+        # A timestamp-only refresh would churn the GIN and reorder keyset pages.
+        if old is not None and {**old, "updated_at": new["updated_at"]} == new:
+            return False
+        self.charge(projection_bytes(new["projection_json"]))
+        return True
+
+
 class LibraryRepository(Protocol):
     # ---- idempotency / locks ----
     def lock_idempotency(
@@ -168,9 +198,9 @@ class LibraryRepository(Protocol):
 
     # ---- search ----
     def search(self, scope: AuthenticatedScope, query: LibrarySearchQuery) -> LibrarySearchPage: ...
-    def put_search_row(self, row: Dict[str, Any]) -> None: ...
-    def delete_search_row(self, search_row_id: str) -> None: ...
-    def delete_search_rows_for_asset(self, asset_id: str) -> None: ...
+    def put_search_row(self, row: Dict[str, Any], changes: SearchChanges) -> None: ...
+    def delete_search_row(self, search_row_id: str, changes: SearchChanges) -> None: ...
+    def delete_search_rows_for_asset(self, asset_id: str, changes: SearchChanges) -> None: ...
 
     # ---- audit ----
     def append_audit(self, row: Dict[str, Any]) -> None: ...
@@ -783,15 +813,25 @@ class PostgresLibraryRepository:
             "tenant": scope.tenant_id, "user": scope.user_id,
             "roles": list(scope.roles), "groups": list(scope.groups),
         }
+        if q.scope in ("mine", "collection"):
+            # Another public version of this asset cannot authorize a pinned listing.
+            bookmark = (
+                f"({self._asset_readable('s.asset_id')} AND (s.release_id IS NULL OR EXISTS ("
+                f"SELECT 1 FROM {self._t('library_releases')} pin WHERE pin.release_id = s.release_id "
+                "AND pin.asset_id = s.asset_id AND pin.tenant_id = %(tenant)s "
+                "AND pin.publication_state IN ('published', 'deprecated') AND ("
+                "pin.visibility = 'tenant_published' OR pin.publisher_user_id = %(user)s OR "
+                f"{self._grant_exists('pin.asset_id')}))))"
+            )
         if q.scope == "mine":
             acl = (
                 "((s.owner_scope_user_id IS NOT NULL AND s.owner_scope_user_id = %(user)s AND "
-                f"(s.entry_kind <> 'collection_entry' OR {self._asset_readable('s.asset_id')})) OR "
+                f"(s.entry_kind <> 'collection_entry' OR {bookmark})) OR "
                 "(s.owner_scope_user_id IS NULL AND s.publisher_user_id = %(user)s))"
             )
             scope_clause = "(s.entry_kind = 'private_asset' OR s.publisher_user_id = %(user)s)"
         elif q.scope == "collection":
-            acl = f"(s.owner_scope_user_id = %(user)s AND {self._asset_readable('s.asset_id')})"
+            acl = f"(s.owner_scope_user_id = %(user)s AND {bookmark})"
             scope_clause = "s.entry_kind = 'collection_entry'"
         elif q.scope == "shared":
             acl = (
@@ -863,17 +903,40 @@ class PostgresLibraryRepository:
         nxt = encode_cursor(rows[-1][1], rows[-1][2]) if has_more and rows else None
         return LibrarySearchPage(items=items, total=total, next_cursor=nxt)
 
-    def put_search_row(self, row: Dict[str, Any]) -> None:
+    def put_search_row(self, row: Dict[str, Any], changes: SearchChanges) -> None:
+        spec = TABLE_SPECS["library_search_index"]
         with self._conn(write=True) as conn:
-            upsert_row(conn, self.schema, TABLE_SPECS["library_search_index"], row)
+            # admit_mutation already holds the tenant quota lock, including for new keys.
+            rec = conn.execute(
+                f"SELECT {spec.select_list()} FROM {self._t(spec.table)} WHERE search_row_id = %s FOR UPDATE",
+                (row["search_row_id"],),
+            ).fetchone()
+            if changes.admit_put(row_from_record(spec, rec) if rec else None, row):
+                upsert_row(conn, self.schema, spec, row)
 
-    def delete_search_row(self, search_row_id: str) -> None:
+    def delete_search_row(self, search_row_id: str, changes: SearchChanges) -> None:
         with self._conn(write=True) as conn:
-            conn.execute(f"DELETE FROM {self._t('library_search_index')} WHERE search_row_id = %s", (search_row_id,))
+            deleted = conn.execute(
+                f"DELETE FROM {self._t('library_search_index')} WHERE search_row_id = %s "
+                "RETURNING octet_length(projection_json::text)", (search_row_id,),
+            ).fetchone()
+            if deleted:
+                changes.charge(deleted[0], deleting=True)
 
-    def delete_search_rows_for_asset(self, asset_id: str) -> None:
+    def delete_search_rows_for_asset(self, asset_id: str, changes: SearchChanges) -> None:
         with self._conn(write=True) as conn:
-            conn.execute(f"DELETE FROM {self._t('library_search_index')} WHERE asset_id = %s", (asset_id,))
+            # Fetch one past the limit so an oversized cascade rolls back without
+            # an unbounded DELETE. The tenant lock prevents concurrent insertions.
+            table = self._t("library_search_index")
+            rows = conn.execute(
+                f"SELECT search_row_id, octet_length(projection_json::text) FROM {table} "
+                "WHERE asset_id = %s LIMIT %s FOR UPDATE",
+                (asset_id, B.LIBRARY_MAX_SEARCH_ROW_CHANGES_PER_MUTATION + 1),
+            ).fetchall()
+            for _, size in rows:
+                changes.charge(size, deleting=True)
+            if rows:
+                conn.execute(f"DELETE FROM {table} WHERE search_row_id = ANY(%s)", ([key for key, _ in rows],))
 
     # ---- audit ----
 
@@ -1137,7 +1200,17 @@ class MemoryLibraryRepository:
         if row.get("owner_scope_user_id") is not None:
             if row["owner_scope_user_id"] != sc.user_id:
                 return False
-            return row["entry_kind"] != "collection_entry" or self._asset_readable(row["asset_id"], sc)
+            if row["entry_kind"] != "collection_entry":
+                return True
+            if not self._asset_readable(row["asset_id"], sc):
+                return False
+            if row.get("release_id") is None:
+                return True
+            pin = self.state._lib_releases.get(row["release_id"])
+            return bool(pin and pin["asset_id"] == row["asset_id"] and pin["tenant_id"] == sc.tenant_id
+                        and pin["publication_state"] in ("published", "deprecated")
+                        and (pin["visibility"] == "tenant_published" or pin["publisher_user_id"] == sc.user_id
+                             or self._grant(row["asset_id"], sc)))
         return (row["visibility"] == "tenant_published" or row["publisher_user_id"] == sc.user_id
                 or self._grant(row["asset_id"], sc))
 
@@ -1187,15 +1260,19 @@ class MemoryLibraryRepository:
         nxt = encode_cursor(page[-1][0], page[-1][1]) if len(rows) > q.limit and page else None
         return LibrarySearchPage(items=[r[2]["projection_json"] for r in page], total=total, next_cursor=nxt)
 
-    def put_search_row(self, row: Dict[str, Any]) -> None:
-        self.state._lib_search[row["search_row_id"]] = copy.deepcopy(row)
+    def put_search_row(self, row: Dict[str, Any], changes: SearchChanges) -> None:
+        key = row["search_row_id"]
+        if changes.admit_put(self.state._lib_search.get(key), row):
+            self.state._lib_search[key] = copy.deepcopy(row)
 
-    def delete_search_row(self, search_row_id: str) -> None:
-        self.state._lib_search.pop(search_row_id, None)
+    def delete_search_row(self, search_row_id: str, changes: SearchChanges) -> None:
+        old = self.state._lib_search.pop(search_row_id, None)
+        if old is not None:
+            changes.charge(projection_bytes(old["projection_json"]), deleting=True)
 
-    def delete_search_rows_for_asset(self, asset_id: str) -> None:
+    def delete_search_rows_for_asset(self, asset_id: str, changes: SearchChanges) -> None:
         for key in [k for k, v in self.state._lib_search.items() if v["asset_id"] == asset_id]:
-            del self.state._lib_search[key]
+            self.delete_search_row(key, changes)
 
     # ---- audit ----
 

@@ -1,0 +1,31 @@
+{
+  "task_id": "PERSONA-DAY-DUE-WINDOW-FIX-20261221-DEV",
+  "development_for": "PERSONA-DAY-DUE-WINDOW-FIX-20261221",
+  "register": "RC2 WP2.3 / L01",
+  "base_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
+  "scope": "Local deterministic verification of Persona Day selection and the shared BFF evaluator.",
+  "schedule": {
+    "producer": "services/control-plane/cron/workflows.py defines PERSONA_DAILY_CYCLE_WORKFLOW as 0 10 * * 1-5. services/control-plane/cron/persona_cron_registrar.py registers this expression in reconcile_daily_cycles. services/openclaw-gateway-adapter/main.py agrees.",
+    "calendar": "services/source_ingestion/connectors/taiwan_official.py governed_taiwan_calendar_evidence reports TWSE closures on Friday 2026-10-23 and Monday 2026-10-26. Both weekdays remain scheduled for Persona cycles.",
+    "probe": ".github/workflows/persona-day-acceptance.yml schedules the reader at 11:30 UTC on weekdays and allows manual dispatch.",
+    "rule": "Pick the latest Monday-Friday 10:00 UTC run with a cutoff at or before the observation instant (10:45 UTC inclusive). Keep trading_day equal to cycle_day and cycle_due_at_utc at the selected day's 10:00 UTC. A missing scheduled run still fails daily_cycle_cron_job."
+  },
+  "fixed_clock_replays": [
+    {"at_utc": "2026-11-28T11:42Z", "reference_run": "46141040434", "before": "2026-11-28", "after": "2026-11-27"},
+    {"at_utc": "2026-12-13T11:30Z", "before": "2026-12-13", "after": "2026-12-11"},
+    {"at_utc": "2026-12-14T00:40Z", "reference_run": "49186538030", "before": "2026-12-13", "after": "2026-12-11"},
+    {"at_utc": "2026-12-14T10:44Z", "before": "2026-12-13", "after": "2026-12-11"},
+    {"at_utc": "2026-12-14T10:45Z", "before": "2026-12-14", "after": "2026-12-14"},
+    {"at_utc": "2026-10-26T10:44Z", "before": "2026-10-25", "after": "2026-10-23"},
+    {"at_utc": "2026-10-26T10:45Z", "before": "2026-10-26", "after": "2026-10-26"}
+  ],
+  "verification": [
+    {"command": "python -m pytest -q acceptance/test_persona_day.py -k 'latest_settled_weekday_cycle or weekday_market_closures' --tb=line", "revision": "base plus new tests", "exit": 1, "result": "6 failed, 5 passed, 68 deselected"},
+    {"command": "python -m pytest -q acceptance/test_persona_day.py", "exit": 0, "result": "79 passed"},
+    {"command": "python -m pytest -q services/control-plane/bff/tests/test_persona_cycle_views.py --tb=short", "exit": 0, "result": "32 passed, 3 dependency deprecation warnings"},
+    {"method": "python3 -I with runpy.run_path on acceptance/persona_day.py. Compared cycle_day and cycle_due_at to the latest enumerated weekday 10:00Z slot at least 45 minutes old for every day of 2026 at 00:00, 10:44:59.999999, 10:45 and 23:59:59 UTC, each expressed in UTC-11, UTC and UTC+8.", "exit": 0, "result": "4380 comparisons passed"}
+  ],
+  "runtime_budget": "Read-only calculation. Existing job cadence, artifact size and count, caps and retention are unchanged. No new jobs or writers and zero added daily storage.",
+  "handoff": "After merge, PERSONA-DAY-DUE-WINDOW-FIX-20261221 should sync the merged evaluator into its candidate, then verify the full state verdict and execution status independently. No hosted operations, candidate changes or external acceptance were performed here.",
+  "residual_findings": []
+}
