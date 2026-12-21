@@ -13,24 +13,22 @@ from __future__ import annotations
 
 import io
 import json
-import time
 from typing import Any, Sequence
 from unittest.mock import Mock
 from urllib.error import HTTPError
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from psycopg.errors import QueryCanceled
-
 from services.knowledge import case_file as cf
-from services.runtime_auth_inbound import encode_jwt_hs256
 from services.knowledge.evidence import InMemoryEvidenceRepository
-from services.search import pg_store
+from services.search import pg_retrieval, pg_store
 from services.search.filters import (
     INDEX_WRITE_STATEMENT_TIMEOUT_MS,
     QUERY_READ_STATEMENT_TIMEOUT_MS,
     SearchAccessContext,
+    SearchCapabilityUnavailableError,
     SearchFilters,
     SearchRequest,
 )
@@ -38,6 +36,8 @@ from services.search.gateway import SearchGateway
 from services.search.main import JsonlMaterializedIndexStore, create_app
 from services.search.pg_retrieval import RetrievalHitItem
 from services.search.tests.test_e2e_eligibility_before_rank import _seed_doc
+from services.search.tests.test_index_one_active_row_per_page import _CountingEmbedder
+from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
 
 TENANT = "tenant-dev"
 LICENSE_BODY = {"redistribution_allowed": False, "attribution_required": True, "attribution": "public web collector"}
@@ -201,16 +201,13 @@ def _only_point_reads(table: _EvidenceTable) -> None:
 @pytest.fixture()
 def case_reader(monkeypatch):
     """Exercise the shared persona Search reader with isolated test claims."""
-    secret = "case-search-offline-test-only"
+    from services.search.tests.test_case_file_collector_grant import SECRET, _issued
+
     monkeypatch.setenv("PANTHEON_SEARCH_AUTH_MODE", "strict")
-    monkeypatch.setenv("PANTHEON_SEARCH_JWT_SECRET", secret)
-    token = encode_jwt_hs256({
-        "sub": "persona_cycle_controller", "roles": ["researcher", "persona_session"],
-        "tenant_id": TENANT, "access_scopes": ["operator", "research", "public"],
-        "license_scopes": ["internal", "open", "collector_public_web"],
-        "entitlements": ["news-research", "social-research", "macro-research", "paper-research", "collector-research"],
-        "exp": int(time.time()) + 600,
-    }, secret=secret)
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_SECRET", SECRET)
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_ISSUER", "dev-issuer")
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_AUDIENCE", "dev-aud")
+    token, _ = _issued()
     return cf.Owners(search=cf.OwnerEndpoint("http://search.invalid", token))
 
 
@@ -222,7 +219,7 @@ def _case_query(client, monkeypatch, case_reader, decision, *, tenant=TENANT):
         terms = ["鴻海", "2317"]
     else:
         subject = cf.Subject(decision, "p1", tenant, "daily_learning_paper_momentum",
-                             underlyings=("2330",), member_artifact_refs=("reg-1",))
+                             underlyings=("2330",), member_artifact_refs=("reg-1",) if decision == "weight_change" else ())
         caller = cf.Caller("persona_cycle_controller", ("persona_session",), "packet-1",
                            persona_id="p1", source_event_id="packet-1")
         terms = ["台積電", "2330"]
@@ -254,17 +251,20 @@ def _case_query(client, monkeypatch, case_reader, decision, *, tenant=TENANT):
     group = cf._Group("evidence")
     budgets = cf.Budgets()
     cf._evidence(subject, caller, case_reader, budgets, group)
-    status, = statuses  # exactly one POST even on failure
+    (status,) = statuses  # exactly one POST even on failure
     return status, group.render(budgets, with_search=decision == "consult")
 
 
-@pytest.mark.parametrize("decision", ["weight_change", "consult"])
-@pytest.mark.parametrize("outcome", ["hit", "empty", "foreign", "retrieval", "evidence", "log", "schema"])
+@pytest.mark.parametrize("decision", ["weight_change", "research_demand", "consult"])
+@pytest.mark.parametrize("outcome", ["hit", "empty", "foreign", "retrieval", "evidence", "capability", "log", "schema"])
 def test_case_search_outcomes(stack, case_reader, monkeypatch, decision, outcome):
     table, backend, build, _ = stack
-    backend.ordered_ids = [] if outcome == "empty" else ["news-2330-1" if decision == "weight_change" else "news-2317-1"]
-    failure = Mock(side_effect=QueryCanceled("canceling statement due to statement timeout"))
-    if outcome == "retrieval":
+    target = "news-2317-1" if decision == "consult" else "news-2330-1"
+    backend.ordered_ids = [] if outcome == "empty" else [target]
+    failure = Mock(side_effect=psycopg.errors.QueryCanceled("canceling statement due to statement timeout"))
+    if outcome in ("retrieval", "capability"):
+        if outcome == "capability":
+            failure.side_effect = SearchCapabilityUnavailableError("Local embedding engine is unavailable")
         monkeypatch.setattr(backend, "search", failure)
     elif outcome == "evidence":
         monkeypatch.setattr(pg_store.PostgresStreamingEvidenceRepository, "_query", failure)
@@ -279,7 +279,7 @@ def test_case_search_outcomes(stack, case_reader, monkeypatch, decision, outcome
                                     tenant="other" if outcome == "foreign" else TENANT)
     if outcome in ("hit", "empty"):
         assert status == 200 and not group["unavailable"]
-        logged, = backend.recorded
+        (logged,) = backend.recorded
         assert logged["caller_decision_type"] == decision
         assert [h.id for h in logged["hits"]] == backend.ordered_ids
         if outcome == "hit":
@@ -295,10 +295,54 @@ def test_case_search_outcomes(stack, case_reader, monkeypatch, decision, outcome
         assert not backend.search_calls and not table.statements
     else:
         failure.assert_called_once()
-    assert status == {"foreign": 403, "log": 501, "schema": 503}.get(outcome, 500)
+    assert status == {"foreign": 403, "capability": 501, "log": 501, "schema": 503}.get(outcome, 500)
     assert group["status"] == "unavailable" and not group["items"]
     reason = "http_503:timeout" if outcome == "schema" else f"http_{status}"
     assert group["unavailable"] == [{"owner": "search_gateway", "reason": reason}]
+
+
+def test_case_search_with_pgvector_and_streaming_evidence(pgvector_dsn, tmp_path, monkeypatch, case_reader):
+    """Replay both consumers on one disposable database, including served-only query logging."""
+    from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+    from services.search.tests.test_retrieval_replay_streaming import _setup_pg_source_evidence
+
+    monkeypatch.setenv("SEARCH_INDEX_STORE_BACKEND", "jsonl")
+    # Keep this test independent of the service image's offline jieba dictionary.
+    monkeypatch.setattr(pg_retrieval, "lexical_text", str)
+    repo = _seeded_repository()
+    objects = repo.list_knowledge_objects(tenant_id=TENANT)
+    records = [
+        (repo.get_source_record(ko.source_id, tenant_id=TENANT),
+         repo.get_evidence_item(ko.evidence_item_id, tenant_id=TENANT),
+         repo.get_bundle(ko.evidence_bundle_id, tenant_id=TENANT), ko)
+        for ko in objects
+    ]
+    table = _setup_pg_source_evidence(pgvector_dsn, "source_ingest", records)
+    evidence = pg_store.PostgresStreamingEvidenceRepository(pgvector_dsn, table)
+    backend = pg_retrieval.PostgresRetrievalBackend(pgvector_dsn, embedding_engine=_CountingEmbedder())
+    app = create_app(
+        index_store_path=tmp_path / "i.jsonl", materialize_store_path=tmp_path / "m.jsonl",
+        pipeline_store_path=tmp_path / "p.jsonl", durable_index_only=True,
+        retrieval_backend=backend, evidence_repository=evidence,
+    )
+    decisions = ("weight_change", "research_demand", "consult")
+    with TestClient(app) as client, psycopg.connect(pgvector_dsn, autocommit=True) as conn:
+        for decision in decisions:
+            status, group = _case_query(client, monkeypatch, case_reader, decision)
+            assert status == 200 and group["reason"] == "search_no_results"
+        assert backend.index_documents([_knowledge_object_to_retrieval_record(ko, repo) for ko in objects]) == len(ROWS)
+        for decision in decisions:
+            status, group = _case_query(client, monkeypatch, case_reader, decision)
+            assert status == 200 and group["status"] == "ok"
+            assert any(group["question"]["keyword_terms"][0] in item["excerpt"] for item in group["items"])
+        logged = conn.execute(
+            "SELECT caller_decision_type, source_event_id, cardinality(returned_ids) "
+            "FROM retrieval_query_log WHERE tenant_id = %s", (TENANT,),
+        ).fetchall()
+        assert sorted(logged) == sorted(
+            (decision, "mtg-1" if decision == "consult" else "packet-1", count)
+            for count in (0, len(ROWS)) for decision in decisions
+        )
 
 
 @pytest.mark.parametrize("path", ["/api/search/query", "/api/search/v2/query"])
