@@ -1,0 +1,146 @@
+{
+  "task_id": "RESEARCH-P07-CASE-DEMAND-VERIFY-20261221",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": "RC4 / P07. Read-only acceptance probes and deterministic offline replay. No hosted acceptance claim.",
+  "base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
+  "tested_code": "2cec4fbcc43d3adc0464e77c02b198e224bd3d54",
+  "hosted_observation": {
+    "evidenceRun": {
+      "runAttempt": "1",
+      "runId": "50673380577",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/50673380577"
+    },
+    "generatedAt": "2026-12-20T20:09:20Z",
+    "servedPair": {
+      "backendSha": "b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065",
+      "frontendSha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd"
+    },
+    "checkoutRevision": "9dc10d434080966a4714e828a3810659685c4a7a",
+    "probeRevision": "b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065",
+    "probeSource": "served-revision",
+    "artifact_id": 17385710078,
+    "file": "acceptance-state-verdict.json",
+    "sha256": "9b9b46472dab0e0e1f4b1dbe01b66b96b4cfc3f113837803cb98d8e5313bc885",
+    "demand": {
+      "detail": {
+        "after": "2026-12-08T13:00:00+00:00",
+        "after_source": "constant",
+        "citation_counts": {
+          "non_search": 2,
+          "redacted": 0,
+          "test": 0,
+          "unresolved": 0,
+          "visible": 0
+        },
+        "cited": [],
+        "counts_complete": true,
+        "passed": false,
+        "references_truncated": false,
+        "research_demands_citing_after_release": 1,
+        "research_demands_citing_non_test_excerpt": 0,
+        "skipped": false
+      },
+      "exit_code": 1,
+      "id": "probe:case-file-research-demand-evidence",
+      "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208",
+      "seconds": 0.9,
+      "status": "failed"
+    },
+    "cases": {
+      "exit_code": 1,
+      "tail_chars": 2000,
+      "surviving_summary": {
+        "diagnostics": {
+          "by_source": {
+            "daily_cycle": {
+              "failed": 0,
+              "no_question": 0,
+              "not_relevant": 11,
+              "relevant": 7
+            },
+            "meeting": {
+              "failed": 0,
+              "no_question": 0,
+              "not_relevant": 1,
+              "relevant": 3
+            }
+          },
+          "composer_release": {
+            "unknown": 22
+          },
+          "evidence_truncated": {
+            "no": 19,
+            "unknown": 3,
+            "yes": 0
+          },
+          "examples_omitted": 0,
+          "excluded_missing_or_other_question_version": 43,
+          "not_relevant_shortfalls": {
+            "distinct_pages": 12,
+            "excerpts": 12,
+            "term_matches": 12
+          },
+          "primary_reasons": {
+            "empty_search_readback": 0,
+            "insufficient_distinct_pages": 0,
+            "insufficient_excerpts": 0,
+            "insufficient_term_matches": 0,
+            "internal_id_in_query": 0,
+            "missing_evidence": 0,
+            "search_timeout": 0,
+            "unknown": 12
+          },
+          "rejected_sample_sha256": "0cab5c702a204d8fa2f750d525f2eb35c962a9bf7314fdc057a9d12b03254705",
+          "sample_sha256": "ac2997f89d84fcb564ec65f2c5734d83ae1ce7e9689c0dce4c8d320f61d30dc4"
+        },
+        "failed": 0,
+        "no_question": 0,
+        "not_relevant": 12,
+        "passed": false,
+        "question_version": "evidence_question.v1",
+        "relevant": 10,
+        "skipped": false
+      }
+    }
+  },
+  "diagnosis": [
+    "The served demand reader includes #9082 and #9093. Its source, Research demand writer, influence writer and demand probe match the investigation base. The cited result is complete for the filtered public list. Both post-cutoff pairs belong to one citing demand and neither carries a Search reference. No pair entered the Search visibility, redaction, test or unresolved buckets. This rules out the global cap and viewer redaction of a returned Search row as explanations for this count.",
+    "ResearchDemandStore.open attaches context once. demand_case_file_influence records all attached item IDs. Facts and similar history can survive an empty or unavailable Search group. A repeat open of the same tenant, persona and measure reuses that snapshot. read_research_demands consumes only inline retrieval_influence.metadata.cited_item_ids and applies tenant and disclosure checks. A complete public list does not prove completeness of the original private case.",
+    "The same artifact reports 73 template attempts and run_budget_exhausted for the latest template run. TemplateDemandSearch and record_template_search write discovery receipts. They do not populate or refresh cited_item_ids. No evidence links that run to the unnamed citing demand. The register's 2026-12-11 demand POST timeout and a slow Search request are insufficient to establish that link.",
+    "The case probe ran before #9095. Both membership fingerprints match FIX-CASE-EMPTY-SOURCE-20261220/evidence.json (runs 50646719829 and 50645718166). Twelve historical cases miss all thresholds. The format marker cannot date their composer. No historical reason has been inferred or rewritten."
+  ],
+  "limits": "The artifact omits the citing demand identity, non-Search kinds and original evidence group. No configured viewer or deployment transport was available to this worker for a direct hosted read. The original upstream Search outcome remains unconfirmed. No demand was created on hosted, no Search query sent and no privileges changed.",
+  "changes": [
+    "On a complete negative exclusively containing non-Search pairs, report only_non_search_citations and allowlisted kind counts. Sample at most one citing persona with the same viewer via GET /bff/personas/{id}. Bind the open demand by ID, time, persona, tenant, case digest and cited alias before classifying its saved group. Only sample_snapshot_reason leaves the additional read. No snapshot can promote a citation or flip a verdict. Missing, closed, inconsistent and inaccessible snapshots remain unproven.",
+    "The relevance report labels cumulative_history and retains an aggregate reason in the 2000-character stage tail even when the failed example is omitted. Blank text, missing item IDs and malformed term lists cannot satisfy the thresholds. The 3 excerpts, 3 distinct pages, 2 matching pages rule remains."
+  ],
+  "offline_cohort": {
+    "relevance": "Fixed Search responses through the real composer, OODA projection, meeting projection and probe. Separate name-only 台積電, code-only 2330 and mixed hits pass. Repeated pages, duplicate normalized text, unrelated pages and missing text fail. The packet projection with a different tenant discloses no case. Historical rows are excluded from this test input.",
+    "demand": "A fixed-time local Research store, reload, duplicate open and real BFF cited reader reproduce two pairs (strategy_pool and removed_member) and zero visible. These types are fixture facts only. Timeout, denial, no question, no results, candidate rejection, legacy unknown, removed inline ID and missing readback row are distinct. A viewer gets a redacted count for an actual saved hit. A different tenant gets no citation. Broken aliases, tenant, digest or detail reads cannot explain or pass the demand.",
+    "baseline_comparison": "Replayed the blank third excerpt and a string in place of a term list with the origin/dev and task probes. Both passed before and now fail with insufficient_excerpts and insufficient_term_matches respectively."
+  },
+  "validation": [
+    {
+      "command": "timeout 240 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short acceptance/test_case_file_research_evidence.py services/research/tests/test_research_demand_case_citations.py services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py services/control-plane/bff/tests/test_cited_evidence_list.py services/control-plane/bff/tests/test_case_file_views.py services/control-plane/bff/tests/test_persona_pool_views.py services/search/tests/test_case_file_collector_grant.py scripts/test_dev_acceptance_stage.py -k 'case_file_research or research_demand or retrieval_influence_case_file or cited_evidence_list or case_file_views or persona_pool_views or case_file_collector_grant or rd_case_file_probe'",
+      "environment": "Task-local Python from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
+      "passed": 258,
+      "deselected": 435,
+      "warnings": 483,
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    },
+    {
+      "command": "git merge-base --is-ancestor for #9075, #9082, #9087, #9093, #9095 against tested code",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": "Existing state workflow cadence (deploy, weekday, manual). No new jobs, persistent writers or stored objects. Demand probe retains 50 pages of 100, BFF cap 500, and adds at most one persona GET per run (one of three hosted personas, 60 s request timeout). The detail response is processed in memory and released on return. Fixed categories and one reason only. Relevance keeps 40 examples and the existing 2000-character artifact detail cap. No additional files per day, existing verdict artifact retention 30 days.",
+  "residual_findings": [
+    "RC4 / P07. The historical producer outcome cannot be uniquely recovered from the run aggregate. An authorized read of the existing open snapshot can distinguish an unavailable or empty group from an inline or readback gap. Closed records and reasonless old snapshots may require owner records. This is independent of future natural events.",
+    "The existing viewer policy withholds real artifact.read Search rows when present. This was reproduced offline and is distinct from the observed zero redacted rows. No permission change or alternate acceptance path is proposed."
+  ]
+}
