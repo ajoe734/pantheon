@@ -4,15 +4,21 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "delivery_state": "in_review",
-  "base_dev_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
-  "code_commit_sha": "9d63eb30135dcc7fdfd502288ddf31ccba205e9d",
+  "base_dev_sha": "249dc0b4f9970e341475c5f4cab7af54068427d9",
+  "code_commit_sha": "3efc3d9a79e00c02a0ee098c91a714c8d7c9c428",
+  "prior_code_commits": [
+    "9d63eb30135dcc7fdfd502288ddf31ccba205e9d",
+    "6535ee766addccaeabe1b950b44c76499387aa68"
+  ],
   "scope_files": [
     "services/research/alpha_templates/evaluator.py",
     "services/registry/candidate_pool.py",
     "services/research/template_demand_search.py",
+    "services/source_ingestion/candidate_pool_market_feed.py",
     "services/registry/test_candidate_pool.py",
     "services/research/tests/test_gate_market_fundamentals.py",
     "services/research/tests/test_template_demand_search.py",
+    "services/source_ingestion/tests/test_candidate_pool_market_feed.py",
     "docs/deployment/evidence/FUNDAMENTALS-GATE-RESIDUALS-P09-20261221/evidence.json"
   ],
   "excluded_prior_work": [
@@ -27,151 +33,128 @@
       "merge_sha": "be05ded1fcd6f9ae0f4390bde136a2e69d0e2dec",
       "anchor_sha": "ece32bc2986a8b388ff1237df2517355fa55e904",
       "task_id": "GATE-MARKET-FUNDAMENTALS-WIRING-20261212",
-      "reason": "services/research/vectorbt/adapter/vectorbt_adapter.py::_measure_pit_history already guards non-price per-record lookup with _lookup_raw_feature, bar_only_record_keys, and _FIELD_OWNER, and is outside this task's declared artifacts; verified via regression tests only."
+      "reason": "services/research/vectorbt/adapter/vectorbt_adapter.py::_measure_pit_history already guards non-price per-record lookup with _lookup_raw_feature, bar_only_record_keys, and _FIELD_OWNER, and is outside declared artifacts; verified via regression tests only."
     }
   ],
   "fixed_residuals": {
     "r1_evaluator_fast_zero_lag_dataset_membership": {
       "file": "services/research/alpha_templates/evaluator.py",
-      "functions": [
-        "_attach_zero_lag_cache",
-        "_resolve_fast_zero_lag_env"
-      ],
-      "fix": "Restricted _zero_lag_fields caching to verified aligned built-in daily fields and unowned/dotted keys with no row-level lag; matched factor_rule._lookup_raw_feature precedence and removed bare field fallback for non-daily datasets (e.g. tw_index_daily.close returns None instead of symbol close). Preserved all 171 built-in tw_price_volume templates (855/855 aligned envs) and strict_stepwise parity."
+      "functions": ["_has_zero_row_lag", "_attach_zero_lag_cache", "_resolve_fast_zero_lag_env"],
+      "fix": "Restricted _zero_lag_fields caching to verified aligned built-in daily and unowned/dotted keys with zero row-level lag (days and minutes); matched factor_rule._lookup_raw_feature precedence with no bare-field fallback for non-daily datasets; preserved 171 built-in tw_price_volume templates and strict_stepwise parity."
     },
     "r2_candidate_pool_dated_input_features_clean_dict": {
       "file": "services/registry/candidate_pool.py",
-      "functions": [
-        "_effective_input_lag",
-        "_is_dated_observation_list",
-        "_dated_input_features"
-      ],
-      "fix": "Rebuilt _dated_input_features from a clean dict containing only built-in daily/VWAP keys (filtered when dated) plus PIT-filtered qualified dataset.field keys and non-colliding aliases using effective catalogue lags. Unfiltered raw dataset.field, dataset:field, nested dataset mappings, and lag-invisible malformed future rows can no longer leak into resolution."
+      "functions": ["_effective_input_lag", "_is_dated_observation_list", "_dated_input_features"],
+      "fix": "Rebuilt _dated_input_features from a clean dict containing only built-in daily/VWAP keys (filtered when dated) plus PIT-filtered qualified dataset.field keys and non-colliding aliases using effective catalogue lags, preventing raw key and malformed future row leakage."
     },
     "r3_candidate_pool_fundamentals_fast_replay": {
       "file": "services/registry/candidate_pool.py",
-      "functions": [
-        "_FeaturePrefix",
-        "_FeatureCursor",
-        "_FeatureIndex",
-        "ScreenReplay.feature_index",
-        "ScreenReplay._step_env_and_witness",
-        "ScreenReplay.step_env",
-        "_member_view"
-      ],
-      "fix": "Indexed timestamped non-price catalogue features once per ScreenReplay (prefix/bisection for simple monotone series, visibility-ordered cursor for revisions/out-of-order arrivals) and supplied a single already-validated visible witness observation for O(1) assert_governed_feature_observations checks while falling back to the unchanged general path on malformed, undated, intraday, uncatalogued, or missing inputs."
+      "functions": ["_FeaturePrefix", "_FeatureCursor", "_FeatureIndex", "ScreenReplay.feature_index", "ScreenReplay._step_env_and_witness", "ScreenReplay.step_env", "_member_view"],
+      "fix": "Indexed timestamped non-price catalogue features once per ScreenReplay with visibility-ordered cursor/prefix lookup and validated witness observation for O(1) assert_governed_feature_observations checks, falling back to the general path on malformed, undated, intraday, uncatalogued, or missing inputs."
     },
     "r4_revision_limitation_disclosure_and_restatement_dedup": {
       "file": "services/research/template_demand_search.py",
-      "functions": [
-        "_attach_market_fundamentals"
-      ],
-      "fix": "Added explicit first_release_attested, availability_basis, and revision_limitation metadata fields (fail-closed for provider_latest_revision_not_first_release, missing value_revision, custom unattested revisions, empty observations, and read errors) and keyed deduplication by (event_dt, avail_dt) sorted chronologically so distinct available_time restatements never overwrite earlier point-in-time releases."
+      "functions": ["_attach_market_fundamentals"],
+      "fix": "Emitted explicit first_release_attested, availability_basis, and revision_limitation metadata fields (fail-closed for provider_latest_revision_not_first_release, missing value_revision, custom unattested revisions, empty observations, and read errors) and keyed dedup by (event_dt, avail_dt) sorted chronologically."
     }
   },
+  "review_reopen_fixes": {
+    "reopened_head_sha": "27f62d4e2d7697e33b350a40bba62845e8db725f",
+    "reviewer": "Codex",
+    "finding_1_evaluator_row_lag_preservation": {
+      "commit_sha": "6535ee766addccaeabe1b950b44c76499387aa68",
+      "file": "services/research/alpha_templates/evaluator.py",
+      "fix": "Preserved full row-level observation dicts (including availability_lag_days) in bar-list and field-mapping normalization, and enforced _has_zero_row_lag (days and minutes) plus strict timestamp monotonicity in _attach_zero_lag_cache. Covered by regression test for tw_index_daily.close row lag=1 matching strict_stepwise (NaN, 20000.0)."
+    },
+    "finding_2_evaluator_zero_lag_source_resolution": {
+      "commit_sha": "6535ee766addccaeabe1b950b44c76499387aa68",
+      "file": "services/research/alpha_templates/evaluator.py",
+      "fix": "Built _attach_zero_lag_cache directly per aligned feature via _filter_point_in_time_series and _derive_vwap_series (removing TWSE_Normalized re-lookup shadowing) and required features mapping in _resolve_fast_zero_lag_env so indeterminate sources fall back to general evaluation. Verified close=[100,101] and TWSE_Normalized.close=[800,801] coexist without shadowing."
+    },
+    "finding_3_feed_reader_revision_preservation": {
+      "commit_sha": "3efc3d9a79e00c02a0ee098c91a714c8d7c9c428",
+      "file": "services/source_ingestion/candidate_pool_market_feed.py",
+      "fix": "Updated _read_observations dedup key from (symbol, field, event_time) to (symbol, field, event_time, effective_avail) using UTC-aware datetime effective_avail so distinct available_time restatements are preserved chronologically while same-available_time duplicates still retain the latest ingest (stable first sorted path on exact tie). Merged after P10 PR #9100 (91c02819b1) and artifact contract expansion."
+    }
+  },
+  "existing_test_edits": [
+    {
+      "file": "services/research/tests/test_gate_market_fundamentals.py",
+      "test": "test_latest_filing_per_symbol_field_and_event",
+      "reason": "Aligned old and prior_field available_time from 2026-05-17T10:00:00Z to UTC-equivalent 2026-05-16T18:00:00+08:00 (same UTC instant as AVAILABLE=2026-05-16T10:00:00Z) so the test verifies same-availability timezone normalization and latest-ingest dedup rather than relying on the removed bug that collapsed distinct available_time restatements."
+    },
+    {
+      "file": "services/research/tests/test_template_demand_search.py",
+      "test": "test_attach_market_fundamentals_read_error_and_restatement_preservation",
+      "reason": "Scoped the OSError read-error mock inside monkeypatch.context(), removed the _partitions/_read_observations mock, and exercised real two-partition normalized .jsonl.gz files (05-10=10.0 plus earlier-ingest UTC-equivalent duplicate 99.0 with 2330.TW alias; 06-15=25.0), asserting 06-01=10.0, coverage=1/1, first_available_time=2026-05-10T10:00:00Z, 06-16=25.0, first_release_attested=false, and parity across factor_rule.resolve_point_in_time_inputs, candidate_pool._dated_input_features, and candidate_pool._FeatureIndex."
+    }
+  ],
   "runtime_budget_and_memory": {
     "new_persistent_writers_jobs_caches_tables": false,
     "transient_index_bound": "ScreenReplay._feature_indexes is local to one ScreenReplay instance, capped at _FEATURE_INDEX_LIMIT = 4096 entries with identity check (_source is rows), and dropped when replay_screened_views returns.",
     "hosted_shape_benchmark_60x480": {
-      "shape": "60 symbols x 480 daily sessions + 60 symbols x 37 months tw_monthly_revenue (21 duplicate run-day .jsonl.gz files) + 60 symbols x 12 quarters tw_quarterly_statements / tw_financial_statement (20 duplicate run-day .jsonl.gz files) in isolated subprocesses under shared host load ~16.88",
+      "measured_at_commit": "9d63eb30135dcc7fdfd502288ddf31ccba205e9d",
+      "shape": "60 symbols x 480 daily sessions + 60x37 tw_monthly_revenue (21 gzip files) + 60x12 tw_quarterly_statements / tw_financial_statement (20 gzip files) in isolated subprocesses under shared host load ~16.88",
       "baseline_eval_fund_seconds": 218.4879,
       "baseline_source": "docs/deployment/evidence/GATE-MARKET-FUNDAMENTALS-WIRING-20261212/evidence.json",
-      "eval_daily": {
-        "build_seconds": 10.7999,
-        "eval_seconds": 9.6283,
-        "rss_before_bytes": 68108288,
-        "rss_after_build_bytes": 83275776,
-        "rss_after_eval_bytes": 103792640,
-        "hwm_after_eval_bytes": 103792640,
-        "hwm_mib": 98.98,
-        "fast_env_hit": true,
-        "parity_ok": true,
-        "fundamentals_coverage": {
-          "tw_monthly_revenue": "60/60",
-          "tw_quarterly_statements": "60/60"
-        }
-      },
-      "eval_fund": {
-        "build_seconds": 11.971,
-        "eval_seconds": 9.2123,
-        "rss_before_bytes": 67940352,
-        "rss_after_build_bytes": 83136512,
-        "rss_after_eval_bytes": 103415808,
-        "hwm_after_eval_bytes": 103415808,
-        "hwm_mib": 98.62,
-        "fast_env_hit": true,
-        "parity_ok": true,
-        "fundamentals_coverage": {
-          "tw_monthly_revenue": "60/60",
-          "tw_quarterly_statements": "60/60"
-        }
-      },
+      "eval_daily": {"build_seconds": 10.7999, "eval_seconds": 9.6283, "hwm_mib": 98.98, "fast_env_hit": true, "parity_ok": true, "coverage": {"tw_monthly_revenue": "60/60", "tw_quarterly_statements": "60/60"}},
+      "eval_fund": {"build_seconds": 11.971, "eval_seconds": 9.2123, "hwm_mib": 98.62, "fast_env_hit": true, "parity_ok": true, "coverage": {"tw_monthly_revenue": "60/60", "tw_quarterly_statements": "60/60"}},
       "speedup_vs_baseline": 23.72,
       "fund_vs_daily_ratio": 0.96,
       "extra_peak_hwm_bytes": -376832
     }
   },
   "validation": {
-    "code_commit_sha": "9d63eb30135dcc7fdfd502288ddf31ccba205e9d",
+    "code_commit_sha": "3efc3d9a79e00c02a0ee098c91a714c8d7c9c428",
     "batches": [
+      {
+        "name": "candidate_pool_market_feed",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_candidate_pool_market_feed.py --tb=short --disable-warnings",
+        "exit": 0, "passed": 26, "skipped": 0, "failed": 0, "warnings": 1, "seconds": 17.56
+      },
       {
         "name": "candidate_pool_and_gate_market_fundamentals",
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_candidate_pool.py services/research/tests/test_gate_market_fundamentals.py --tb=short --disable-warnings",
-        "exit": 0,
-        "passed": 107,
-        "skipped": 0,
-        "failed": 0,
-        "warnings": 46,
-        "seconds": 145.07
+        "exit": 0, "passed": 109, "skipped": 0, "failed": 0, "warnings": 46, "seconds": 124.81
       },
       {
-        "name": "template_demand_search_p09_regressions",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py -k 'revision_limitation or restatement_preservation' --tb=short --disable-warnings",
-        "exit": 0,
-        "passed": 7,
-        "deselected": 87,
-        "failed": 0,
-        "warnings": 5,
-        "seconds": 3.23
+        "name": "template_demand_search_full",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py --tb=short --disable-warnings",
+        "exit": 0, "passed": 94, "skipped": 0, "failed": 0, "warnings": 581, "seconds": 415.33
       },
       {
-        "name": "template_demand_search_full_via_batch1",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_candidate_pool.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_template_demand_search.py --tb=short --disable-warnings",
-        "exit": 1,
-        "duration": "685.42s",
-        "note": "94/94 tests in services/research/tests/test_template_demand_search.py passed (0 failed); the 3 failures in the original pre-fix batch (198 passed, 3 failed, 623 warnings in 685.42s) were strictly the 3 test-only bugs subsequently fixed and passed 107/107 exit 0 in candidate_pool_and_gate_market_fundamentals on commit 9d63eb3013."
-      },
-      {
-        "name": "batch2_evaluator_unserved_factor_sector",
+        "name": "evaluator_unserved_factor_sector",
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_alpha_template_evaluation.py services/research/tests/test_card_admission_unserved_inputs.py services/registry/test_factor_rule.py services/registry/test_sector_features.py --tb=short --disable-warnings",
-        "exit": 0,
-        "passed": 113,
-        "skipped": 0,
-        "failed": 0,
-        "warnings": 17,
-        "seconds": 137.58
+        "exit": 0, "passed": 113, "skipped": 0, "failed": 0, "warnings": 17, "seconds": 58.86
       },
       {
-        "name": "batch3_admission_wiring_controller_intraday",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_admission.py services/research/alpha_replication/test_card_production_wiring.py services/research/alpha_replication/test_replication_controller.py services/research/tests/test_vectorbt_intraday.py --tb=short --disable-warnings",
-        "exit": 0,
-        "passed": 161,
-        "skipped": 0,
-        "failed": 0,
-        "warnings": 29,
-        "seconds": 300.68
+        "name": "admission_wiring_controller",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_admission.py services/research/alpha_replication/test_card_production_wiring.py services/research/alpha_replication/test_replication_controller.py --tb=short --disable-warnings",
+        "exit": 0, "passed": 111, "skipped": 0, "failed": 0, "warnings": 29, "seconds": 147.75
+      },
+      {
+        "name": "finmind_fundamentals",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals.py --tb=short --disable-warnings",
+        "exit": 0, "passed": 12, "skipped": 0, "failed": 0, "warnings": 0, "seconds": 1.3
+      },
+      {
+        "name": "card_gate_evaluation_ready",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_gate_evaluation_ready.py --tb=short --disable-warnings",
+        "exit": 0, "passed": 56, "skipped": 0, "failed": 0, "warnings": 17, "seconds": 294.48
       },
       {
         "name": "static_repo_guards",
         "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD && python3 scripts/git/diff_budget.py --base origin/dev && git diff --name-status origin/dev..HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && git diff --check origin/dev..HEAD && test ! -d execute-plans",
         "exit": 0,
-        "diff_budget": {
-          "production": "+450/-59 (+391)",
-          "test": "+485/-0 (+485)",
-          "docs_evidence": "+0/-0 (+0)"
+        "diff_budget_pre_evidence": {
+          "production": "+503/-94 (+409)",
+          "test": "+847/-2 (+845)"
         }
       }
-    ]
+    ],
+    "total_passed": 521,
+    "total_failed": 0,
+    "total_skipped": 0
   },
   "residual_findings": [
     "value_revision=provider_latest_revision_not_first_release upstream source acquisition remains market-data owner cb4f6795's decision per docs/operations/problem-register.md; market fundamentals metadata now explicitly emits first_release_attested=false, availability_basis, and revision_limitation rather than claiming first-release availability."
