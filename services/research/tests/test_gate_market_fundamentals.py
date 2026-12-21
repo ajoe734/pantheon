@@ -3257,3 +3257,179 @@ def test_fundamentals_card_uses_fast_replay_path_and_exposes_revision_limitation
         assert views == expected
 
     cp.replay_screened_views(rev_art, market, days[10:], positions, after_day=check)
+
+
+def test_evaluator_preserves_row_level_lag_for_bar_list_and_field_mapping() -> None:
+    import copy
+    import math
+    from services.registry.alpha_template import load_library_templates, validate_alpha_template
+    from services.research.alpha_templates import evaluator as ev
+
+    base = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:KMID")
+    tmpl = copy.deepcopy(base)
+    tmpl["template_id"] = "custom:index_close_row_lag"
+    tmpl["origin"] = {"library": "custom", "ref": "index_close_row_lag"}
+    tmpl["parameters"] = {}
+    tmpl["inputs"] = [
+        {"name": "index_px", "dataset": "tw_index_daily", "field": "close", "availability_lag_days": 0}
+    ]
+    tmpl["expression"] = {"ref": "index_px"}
+    validated = validate_alpha_template(tmpl)
+
+    t0 = "2026-06-01T10:00:00Z"
+    t1 = "2026-06-02T10:00:00Z"
+    bar_list = [
+        {
+            "date": t0,
+            "event_time": t0,
+            "available_time": t0,
+            "close": 100.0,
+            "tw_index_daily.close": {
+                "value": 20000.0,
+                "event_time": t0,
+                "available_time": t0,
+                "availability_lag_days": 1,
+            },
+        },
+        {
+            "date": t1,
+            "event_time": t1,
+            "available_time": t1,
+            "close": 101.0,
+            "tw_index_daily.close": {
+                "value": 20001.0,
+                "event_time": t1,
+                "available_time": t1,
+                "availability_lag_days": 1,
+            },
+        },
+    ]
+    field_mapping = {
+        "decision_times": [t0, t1],
+        "close": [
+            {"value": 100.0, "event_time": t0, "available_time": t0},
+            {"value": 101.0, "event_time": t1, "available_time": t1},
+        ],
+        "tw_index_daily.close": [
+            {"value": 20000.0, "event_time": t0, "available_time": t0, "availability_lag_days": 1},
+            {"value": 20001.0, "event_time": t1, "available_time": t1, "availability_lag_days": 1},
+        ],
+    }
+
+    for label, raw_input in (("bar_list", bar_list), ("field_mapping", field_mapping)):
+        norm = ev._normalize_symbol_panel_entry("2330", raw_input)
+        obs = norm["features"]["tw_index_daily.close"]
+        assert len(obs) == 2, label
+        assert obs[0].get("availability_lag_days") == 1, label
+        assert obs[1].get("availability_lag_days") == 1, label
+        assert "tw_index_daily.close" not in norm["_zero_lag_fields"], label
+        assert ev._resolve_fast_zero_lag_env(validated, norm) is None, label
+
+        fast_vals = ev.evaluate_template_point_in_time_symbol(
+            tmpl, raw_input, symbol="2330", strict_stepwise=False
+        )["factor_values"]
+        step_vals = ev.evaluate_template_point_in_time_symbol(
+            tmpl, raw_input, symbol="2330", strict_stepwise=True
+        )["factor_values"]
+        assert math.isnan(fast_vals[0]) and fast_vals[1] == pytest.approx(20000.0), (label, fast_vals)
+        assert math.isnan(step_vals[0]) and step_vals[1] == pytest.approx(20000.0), (label, step_vals)
+
+
+def test_zero_lag_cache_resolves_actual_source_without_twse_shadowing_and_falls_back() -> None:
+    import copy
+    from services.registry.alpha_template import load_library_templates, validate_alpha_template
+    from services.research.alpha_templates import evaluator as ev
+
+    base = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:KMID")
+    tmpl_daily = copy.deepcopy(base)
+    tmpl_daily["template_id"] = "custom:daily_close_no_shadow"
+    tmpl_daily["origin"] = {"library": "custom", "ref": "daily_close_no_shadow"}
+    tmpl_daily["parameters"] = {}
+    tmpl_daily["inputs"] = [
+        {"name": "price", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0}
+    ]
+    tmpl_daily["expression"] = {"ref": "price"}
+    validated_daily = validate_alpha_template(tmpl_daily)
+
+    twse_rec = {
+        "scope": "time_series",
+        "parameters": {},
+        "inputs": [
+            {"name": "close", "dataset": "TWSE_Normalized", "field": "close", "availability_lag_days": 0}
+        ],
+        "expression": {"ref": "close"},
+    }
+
+    t0 = "2026-06-01T10:00:00Z"
+    t1 = "2026-06-02T10:00:00Z"
+    raw_entry = {
+        "decision_times": [t0, t1],
+        "features": {
+            "close": [
+                {"value": 100.0, "event_time": t0, "available_time": t0},
+                {"value": 101.0, "event_time": t1, "available_time": t1},
+            ],
+            "TWSE_Normalized.close": [
+                {"value": 800.0, "event_time": t0, "available_time": t0},
+                {"value": 801.0, "event_time": t1, "available_time": t1},
+            ],
+        },
+    }
+    norm = ev._normalize_symbol_panel_entry("2330", raw_entry)
+    assert norm["_zero_lag_fields"]["close"] == (100.0, 101.0)
+    assert norm["_zero_lag_fields"]["TWSE_Normalized.close"] == (800.0, 801.0)
+    assert ev._resolve_fast_zero_lag_env(validated_daily, norm) == {"price": (100.0, 101.0)}
+    fast_daily = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, raw_entry, symbol="2330", strict_stepwise=False
+    )["factor_values"]
+    step_daily = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, raw_entry, symbol="2330", strict_stepwise=True
+    )["factor_values"]
+    assert fast_daily == pytest.approx([100.0, 101.0])
+    assert step_daily == pytest.approx([100.0, 101.0])
+
+    assert ev._resolve_fast_zero_lag_env(twse_rec, norm) == {"close": (800.0, 801.0)}
+    fast_twse = ev.evaluate_template_point_in_time_symbol(
+        twse_rec, raw_entry, symbol="2330", strict_stepwise=False, _validated_record=twse_rec
+    )["factor_values"]
+    step_twse = ev.evaluate_template_point_in_time_symbol(
+        twse_rec, raw_entry, symbol="2330", strict_stepwise=True, _validated_record=twse_rec
+    )["factor_values"]
+    assert fast_twse == pytest.approx([800.0, 801.0])
+    assert step_twse == pytest.approx([800.0, 801.0])
+
+    # Indeterminate source: missing features mapping must fall back to general evaluation.
+    assert (
+        ev._resolve_fast_zero_lag_env(
+            validated_daily,
+            {"decision_times": [t0, t1], "_zero_lag_fields": {"close": (100.0, 101.0)}},
+        )
+        is None
+    )
+
+    # Nested dataset mapping must fall back to general evaluation and match stepwise values.
+    nested_raw = {
+        "decision_times": [t0, t1],
+        "features": {
+            "close": [
+                {"value": 100.0, "event_time": t0, "available_time": t0},
+                {"value": 101.0, "event_time": t1, "available_time": t1},
+            ],
+            "tw_price_daily": {
+                "close": [
+                    {"value": 300.0, "event_time": t0, "available_time": t0},
+                    {"value": 301.0, "event_time": t1, "available_time": t1},
+                ]
+            },
+        },
+    }
+    nested_norm = ev._normalize_symbol_panel_entry("2330", nested_raw)
+    assert ev._resolve_fast_zero_lag_env(validated_daily, nested_norm) is None
+    fast_nested = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, nested_raw, symbol="2330", strict_stepwise=False
+    )["factor_values"]
+    step_nested = ev.evaluate_template_point_in_time_symbol(
+        tmpl_daily, nested_raw, symbol="2330", strict_stepwise=True
+    )["factor_values"]
+    assert fast_nested == pytest.approx([300.0, 301.0])
+    assert step_nested == pytest.approx([300.0, 301.0])

@@ -45,7 +45,9 @@ from services.registry.factor_rule import (  # noqa: E402
     PRICE_VOLUME_DATASETS,
     _DAILY_PRICE_VOLUME_DATASETS,
     _FIELD_OWNER,
+    _derive_vwap_series,
     _eval_node_series,
+    _filter_point_in_time_series,
     _is_number,
     _parse_timestamp_utc,
     get_feature_definition,
@@ -236,6 +238,16 @@ _RESERVED_RAW_TRADE_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _has_zero_row_lag(item: Mapping[str, Any]) -> bool:
+    lag_days = item.get("availability_lag_days")
+    if lag_days is not None and (isinstance(lag_days, bool) or not isinstance(lag_days, int) or lag_days != 0):
+        return False
+    lag_minutes = item.get("availability_lag_minutes")
+    if lag_minutes is not None and (isinstance(lag_minutes, bool) or not isinstance(lag_minutes, int) or lag_minutes != 0):
+        return False
+    return True
+
+
 def _attach_zero_lag_cache(entry: dict[str, Any]) -> dict[str, Any]:
     """Pre-verify zero-lag alignment and resolve point-in-time series once per symbol."""
     decision_times = entry["decision_times"]
@@ -244,53 +256,59 @@ def _attach_zero_lag_cache(entry: dict[str, Any]) -> dict[str, Any]:
     zero_lag_fields: dict[str, tuple[float, ...]] = {}
     if n > 0:
         final_dt = decision_times[-1]
-        aligned_inputs: list[dict[str, Any]] = []
+        try:
+            dec_dts = [_parse_timestamp_utc(dt, is_decision_time=True) for dt in decision_times]
+            obs_dts = [_parse_timestamp_utc(dt, is_decision_time=False) for dt in decision_times]
+        except FactorRuleValidationError:
+            entry["_zero_lag_fields"] = {}
+            return entry
+        if not all(
+            obs_dts[idx] <= dec_dts[idx] and (idx + 1 == n or dec_dts[idx] < obs_dts[idx + 1])
+            for idx in range(n)
+        ):
+            entry["_zero_lag_fields"] = {}
+            return entry
         aligned_names: set[str] = set()
         for field_name, seq in features.items():
             if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)) or len(seq) != n:
                 continue
-            if not (
-                field_name in BUILT_IN_PRICE_VOLUME_FIELDS
-                or (
-                    field_name not in _RESERVED_RAW_TRADE_KEYS
-                    and _FIELD_OWNER.get(field_name) is None
-                )
-            ):
-                continue
-            if all(
+            if not all(
                 isinstance(item, Mapping)
                 and item.get("event_time") == decision_times[idx]
                 and item.get("available_time") == decision_times[idx]
-                and not item.get("availability_lag_days")
+                and _has_zero_row_lag(item)
                 for idx, item in enumerate(seq)
             ):
-                aligned_names.add(field_name)
-                aligned_inputs.append(
-                    {
-                        "name": field_name,
-                        "dataset": "TWSE_Normalized",
-                        "field": field_name,
-                        "availability_lag_days": 0,
-                    }
-                )
-        if aligned_inputs:
+                continue
             try:
-                resolved = resolve_point_in_time_inputs(
-                    {"inputs": aligned_inputs},
-                    None,
-                    features=features,
+                resolved_series = _filter_point_in_time_series(
+                    seq,
+                    input_name=str(field_name),
+                    availability_lag_days=0,
                     decision_time=final_dt,
                 )
             except FactorRuleValidationError:
-                resolved = {}
-            zero_lag_fields = {k: v for k, v in resolved.items() if k in aligned_names}
-            if (
-                "vwap" not in features
-                and "vwap" in resolved
-                and "close" in aligned_names
-                and all(src in aligned_names for src in _VWAP_DERIVATION_SOURCES if src in features)
-            ):
-                zero_lag_fields["vwap"] = resolved["vwap"]
+                continue
+            if len(resolved_series) == n:
+                name_str = str(field_name)
+                aligned_names.add(name_str)
+                if name_str not in _RESERVED_RAW_TRADE_KEYS:
+                    zero_lag_fields[name_str] = resolved_series
+        if (
+            features.get("vwap") is None
+            and "close" in zero_lag_fields
+            and all(src in aligned_names for src in _VWAP_DERIVATION_SOURCES if features.get(src) is not None)
+        ):
+            try:
+                derived_vwap = _derive_vwap_series(
+                    features,
+                    zero_lag_fields["close"],
+                    decision_time=final_dt,
+                )
+            except FactorRuleValidationError:
+                derived_vwap = ()
+            if len(derived_vwap) == n:
+                zero_lag_fields["vwap"] = derived_vwap
     entry["_zero_lag_fields"] = zero_lag_fields
     return entry
 
@@ -358,13 +376,11 @@ def _normalize_symbol_panel_entry_core(symbol: str, raw_entry: Any) -> dict[str,
                         }
                     )
                 elif isinstance(v, Mapping) and _is_number(v.get("value")):
-                    features.setdefault(k, []).append(
-                        {
-                            "value": float(v["value"]),
-                            "event_time": str(v.get("event_time") or ev),
-                            "available_time": str(v.get("available_time") or av),
-                        }
-                    )
+                    obs = dict(v)
+                    obs["value"] = float(v["value"])
+                    obs["event_time"] = str(v.get("event_time") or v.get("date") or ev)
+                    obs["available_time"] = str(v.get("available_time") or av)
+                    features.setdefault(k, []).append(obs)
         return _attach_zero_lag_cache(
             {
                 "symbol": symbol,
@@ -414,18 +430,16 @@ def _normalize_symbol_panel_entry_core(symbol: str, raw_entry: Any) -> dict[str,
                         }
                     )
                 elif isinstance(item, Mapping):
-                    norm_seq.append(
-                        {
-                            "value": float(item["value"]),
-                            "event_time": str(item.get("event_time") or item.get("date") or default_ts),
-                            "available_time": str(
-                                item.get("available_time")
-                                or item.get("event_time")
-                                or item.get("date")
-                                or default_ts
-                            ),
-                        }
+                    obs = dict(item)
+                    obs["value"] = float(item["value"])
+                    obs["event_time"] = str(item.get("event_time") or item.get("date") or default_ts)
+                    obs["available_time"] = str(
+                        item.get("available_time")
+                        or item.get("event_time")
+                        or item.get("date")
+                        or default_ts
                     )
+                    norm_seq.append(obs)
                 elif isinstance(item, (tuple, list)) and len(item) == 2:
                     norm_seq.append(
                         {
@@ -945,7 +959,9 @@ def _resolve_fast_zero_lag_env(
     if not zero_lag_fields:
         return None
     raw_features = symbol_entry.get("features")
-    source_map: Mapping[str, Any] = raw_features if isinstance(raw_features, Mapping) else zero_lag_fields
+    if not isinstance(raw_features, Mapping):
+        return None
+    source_map: Mapping[str, Any] = raw_features
     decision_times = symbol_entry.get("decision_times")
     expected_len = (
         len(decision_times)
