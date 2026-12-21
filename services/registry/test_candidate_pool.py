@@ -730,3 +730,169 @@ def test_fundamentals_replay_parse_calls_stay_linear(monkeypatch):
     assert 1.9 * short_bars <= long_bars <= 2.1 * short_bars
     assert long <= 2.5 * short, (short, long)
     assert long < 12 * long_bars, (long, long_bars)
+
+
+@pytest.mark.parametrize("input_order", [("rev_a", "rev_b"), ("rev_b", "rev_a")])
+def test_alias_only_sibling_inputs_never_cross_backfill_or_diverge_by_order_or_replay(input_order):
+    def make_artifact(step_expr, signal_expr):
+        artifact = screen_artifact()
+        artifact["parameters"]["entry_z"] = 0.0
+        for control in artifact["mutation_surface"]["controls"]:
+            if control["parameter_key"] == "entry_z":
+                control["current_value"] = 0.0
+                control["allowed_range"]["min"] = min(control["allowed_range"]["min"], 0.0)
+        specs = {
+            "rev_a": {"name": "rev_a", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10},
+            "rev_b": {"name": "rev_b", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10},
+        }
+        artifact["strategy_logic"]["inputs"] = [
+            *artifact["strategy_logic"]["inputs"],
+            specs[input_order[0]],
+            specs[input_order[1]],
+        ]
+        artifact["strategy_logic"]["screen"]["steps"] = [
+            {"kind": "filter", "refresh": "monthly", "expression": step_expr},
+        ]
+        artifact["strategy_logic"]["signal"] = signal_expr
+        fr.validate_factor_rule_logic(
+            artifact["strategy_logic"], artifact["parameters"], artifact["mutation_surface"],
+        )
+        return artifact
+
+    # Subcase A: rev_a invisible at 2026-10-02 (monthly anchor 2026-10-01), rev_b visible.
+    art_add = make_artifact(
+        {"op": "gt", "args": [{"op": "add", "args": [{"ref": "rev_a"}, {"ref": "rev_b"}]}, {"const_param": "entry_z"}]},
+        {"op": "add", "args": [{"ref": "rev_a"}, {"ref": "rev_b"}]},
+    )
+    market_a = recorded_market()
+    for sym in ("2317.TW", "2330.TW"):
+        market_a["symbols"][sym]["features"] = {
+            "rev_a": [{"event_time": "2026-09-30", "available_time": "2026-10-10T10:00:00Z", "value": 12.0}],
+            "rev_b": [{"event_time": "2026-08-31", "available_time": "2026-09-10T10:00:00Z", "value": 10.0}],
+        }
+    rev_only_logic = {
+        "inputs": [i for i in art_add["strategy_logic"]["inputs"] if i["name"] in {"rev_a", "rev_b"}],
+    }
+    with pytest.raises(fr.FactorRuleValidationError, match="rev_a.*no visible observations"):
+        fr.resolve_point_in_time_inputs(
+            rev_only_logic, None,
+            features=market_a["symbols"]["2330.TW"]["features"],
+            decision_time="2026-10-01",
+        )
+    snap_ref = build_candidate_pool_snapshot(art_add, market_a, "2026-10-02", replay=None)
+    snap_rep = build_candidate_pool_snapshot(art_add, market_a, "2026-10-02", replay=ScreenReplay(art_add, market_a))
+    assert snap_ref == snap_rep
+    assert snap_ref["members"] == []
+    excl_a = {r["symbol"]: r["reason"] for r in snap_ref["excluded"]}
+    assert "rev_a" in excl_a["2317.TW"] and "rev_a" in excl_a["2330.TW"]
+
+    # Subcase B: rev_a completely absent (only rev_b supplied).
+    market_b = recorded_market()
+    for sym in ("2317.TW", "2330.TW"):
+        market_b["symbols"][sym]["features"] = {
+            "rev_b": [{"event_time": "2026-08-31", "available_time": "2026-09-10T10:00:00Z", "value": 10.0}],
+        }
+    snap_b_ref = build_candidate_pool_snapshot(art_add, market_b, "2026-10-02", replay=None)
+    snap_b_rep = build_candidate_pool_snapshot(art_add, market_b, "2026-10-02", replay=ScreenReplay(art_add, market_b))
+    assert snap_b_ref == snap_b_rep
+    assert snap_b_ref["members"] == []
+    excl_b = {r["symbol"]: r["reason"] for r in snap_b_ref["excluded"]}
+    assert "missing_dated_input:rev_a" in excl_b["2317.TW"]
+    assert "missing_dated_input:rev_a" in excl_b["2330.TW"]
+
+    # Subcase C: both aliases visible with distinct values; gt(rev_a, rev_b) and member signal sub(rev_a, rev_b).
+    art_cmp = make_artifact(
+        {"op": "gt", "args": [{"ref": "rev_a"}, {"ref": "rev_b"}]},
+        {"op": "sub", "args": [{"ref": "rev_a"}, {"ref": "rev_b"}]},
+    )
+    market_c = recorded_market()
+    for sym, rev_a_val in (("2317.TW", 8.0), ("2330.TW", 12.0)):
+        market_c["symbols"][sym]["features"] = {
+            "rev_a": [{"event_time": "2026-08-31", "available_time": "2026-09-10T10:00:00Z", "value": rev_a_val}],
+            "rev_b": [{"event_time": "2026-08-31", "available_time": "2026-09-10T10:00:00Z", "value": 10.0}],
+        }
+    replay_c = ScreenReplay(art_cmp, market_c)
+    cutoff = fr._parse_timestamp_utc("2026-10-01", is_decision_time=True)
+    assert replay_c.step_env(
+        replay_c.parsed_market()[1]["2330.TW"], art_cmp["strategy_logic"]["inputs"], cutoff,
+    ) is not None
+    snap_c_ref = build_candidate_pool_snapshot(art_cmp, market_c, "2026-10-02", replay=None)
+    snap_c_rep = build_candidate_pool_snapshot(art_cmp, market_c, "2026-10-02", replay=replay_c)
+    assert snap_c_ref == snap_c_rep
+    assert snap_c_ref["members"] == ["2330.TW"]
+    assert snap_c_ref["steps"][0]["scores"] == {"2317.TW": 0.0, "2330.TW": 1.0}
+    assert evaluate_screened_views(art_cmp, market_c, "2026-10-02") == reference_screened_views(
+        art_cmp, market_c, "2026-10-02",
+    )
+
+
+def test_feature_cursor_breaks_equal_availability_and_ingest_ties_by_original_row_order():
+    def make_artifact(step):
+        artifact = screen_artifact()
+        artifact["parameters"]["entry_z"] = 0.0
+        artifact["parameters"]["pool_count"] = 2
+        for control in artifact["mutation_surface"]["controls"]:
+            if control["parameter_key"] == "entry_z":
+                control["current_value"] = 0.0
+                control["allowed_range"]["min"] = min(control["allowed_range"]["min"], 0.0)
+        artifact["strategy_logic"]["inputs"].append(
+            {"name": "rev", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10},
+        )
+        artifact["strategy_logic"]["screen"]["steps"] = [step]
+        artifact["strategy_logic"]["signal"] = {"ref": "rev"}
+        fr.validate_factor_rule_logic(
+            artifact["strategy_logic"], artifact["parameters"], artifact["mutation_surface"],
+        )
+        return artifact
+
+    # Subcase A: exact tie repro on 2026-10-02 with filter gt(rev, entry_z).
+    art_filter = make_artifact({
+        "kind": "filter", "refresh": "monthly",
+        "expression": {"op": "gt", "args": [{"ref": "rev"}, {"const_param": "entry_z"}]},
+    })
+    market_a = recorded_market()
+    for sym in ("2317.TW", "2330.TW"):
+        market_a["symbols"][sym]["features"] = {
+            "tw_monthly_revenue.yoy": [
+                {"event_time": "2026-08-31", "available_time": "2026-09-10T10:00:00Z", "availability_lag_days": 20, "value": 12.0},
+                {"event_time": "2026-08-31", "available_time": "2026-09-10T10:00:00Z", "availability_lag_days": 10, "value": -10.0},
+            ],
+        }
+    replay_a = ScreenReplay(art_filter, market_a)
+    cutoff_a = fr._parse_timestamp_utc("2026-10-01", is_decision_time=True)
+    assert replay_a.step_env(
+        replay_a.parsed_market()[1]["2330.TW"], art_filter["strategy_logic"]["inputs"], cutoff_a,
+    ) is not None
+    snap_a_ref = build_candidate_pool_snapshot(art_filter, market_a, "2026-10-02", replay=None)
+    snap_a_rep = build_candidate_pool_snapshot(art_filter, market_a, "2026-10-02", replay=replay_a)
+    assert snap_a_ref == snap_a_rep
+    assert snap_a_ref["members"] == []
+    assert snap_a_ref["steps"][0]["scores"] == {"2317.TW": 0.0, "2330.TW": 0.0}
+
+    # Subcase B: cross-cutoff parity across both row orders and cursor forward/backward reset.
+    row_lag20 = {"event_time": "2025-03-20", "available_time": "2025-03-31T10:00:00Z", "availability_lag_days": 20, "value": 12.0}
+    row_lag10 = {"event_time": "2025-03-20", "available_time": "2025-03-31T10:00:00Z", "availability_lag_days": 10, "value": -10.0}
+    art_rank = make_artifact({
+        "kind": "rank", "refresh": "monthly", "side": "top",
+        "count": {"const_param": "pool_count"}, "expression": {"ref": "rev"},
+    })
+    for rows, expected_may_score, expected_may_members in (
+        ([row_lag20, row_lag10], -10.0, []),
+        ([row_lag10, row_lag20], 12.0, ["2330.TW", "2883.TW"]),
+    ):
+        market_b = recorded_year_market(days=140, symbols=("2330", "2883"))
+        for sym in ("2330.TW", "2883.TW"):
+            market_b["symbols"][sym]["features"] = {"tw_monthly_revenue.yoy": copy.deepcopy(rows)}
+        for art, check_filter in ((art_rank, False), (art_filter, True)):
+            replay_b = ScreenReplay(art, market_b)
+            # Forward (2025-04-02 -> 2025-05-02) then backward (2025-04-02) triggers _FeatureCursor._reset.
+            for day in ("2025-04-02", "2025-05-02", "2025-04-02"):
+                ref = build_candidate_pool_snapshot(art, market_b, day, replay=None)
+                rep = build_candidate_pool_snapshot(art, market_b, day, replay=replay_b)
+                assert ref == rep, (day, check_filter)
+                if not check_filter:
+                    expected_score = -10.0 if day == "2025-04-02" else expected_may_score
+                    assert ref["steps"][0]["scores"] == {"2330.TW": expected_score, "2883.TW": expected_score}
+                else:
+                    expected_members = [] if day == "2025-04-02" else expected_may_members
+                    assert ref["members"] == expected_members

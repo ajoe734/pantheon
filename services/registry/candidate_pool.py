@@ -429,6 +429,38 @@ def _is_dated_observation_list(value: Any) -> bool:
     )
 
 
+def _lookup_raw_feature_with_source(
+    features: Mapping[str, Any],
+    *,
+    name: str,
+    dataset: str,
+    field: str,
+) -> tuple[str | None, Any | None]:
+    """Mirror ``fr._lookup_raw_feature`` and report the winning source kind."""
+    daily = dataset in fr._DAILY_PRICE_VOLUME_DATASETS
+    alias = features.get(name)
+    if not daily and alias is not None:
+        if (
+            name in _RESERVED_RAW_TRADE_KEYS
+            or fr._FIELD_OWNER.get(name, dataset) != dataset
+        ):
+            alias = None
+    if dataset in fr.PRICE_VOLUME_DATASETS and alias is not None:
+        return ("alias", alias)
+    for key in (f"{dataset}.{field}", f"{dataset}:{field}"):
+        if features.get(key) is not None:
+            return ("qualified", features[key])
+    ds_entry = features.get(dataset)
+    if isinstance(ds_entry, Mapping) and ds_entry.get(field) is not None:
+        return ("qualified", ds_entry[field])
+    if daily or (dataset == "TWSE_Normalized" and name == field and field in fr.BUILT_IN_PRICE_VOLUME_FIELDS):
+        raw_field = features.get(field)
+        return ("bare_field", raw_field) if raw_field is not None else (None, None)
+    if alias is not None:
+        return ("alias", alias)
+    return (None, None)
+
+
 def _dated_input_features(inputs: list, features: Mapping, cutoff: datetime) -> dict:
     # Screen inputs must be dated even when legacy per-symbol price evaluation
     # admits aligned arrays. No price/vwap/close fallback is used here.
@@ -447,38 +479,40 @@ def _dated_input_features(inputs: list, features: Mapping, cutoff: datetime) -> 
         else:
             result[key] = raw_val
     shared_min_lags: dict[tuple[str, str, str], int] = {}
-    resolved_specs: list[tuple[Mapping, list, str, int]] = []
+    resolved_specs: list[tuple[Mapping, str, list, str, int]] = []
     for spec in inputs:
-        rows = fr._lookup_raw_feature(features, name=spec["name"], dataset=spec["dataset"], field=spec["field"])
-        if not _is_dated_observation_list(rows):
+        source_kind, rows = _lookup_raw_feature_with_source(
+            features, name=spec["name"], dataset=spec["dataset"], field=spec["field"],
+        )
+        if source_kind is None or not _is_dated_observation_list(rows):
             raise fr.FactorRuleValidationError(f"missing_dated_input:{spec['name']}")
         lag_unit, eff_lag = _effective_input_lag(spec)
-        shared_key = (spec["dataset"], spec["field"], lag_unit)
-        if shared_key not in shared_min_lags or eff_lag < shared_min_lags[shared_key]:
-            shared_min_lags[shared_key] = eff_lag
-        resolved_specs.append((spec, rows, lag_unit, eff_lag))
+        if source_kind == "qualified":
+            shared_key = (spec["dataset"], spec["field"], lag_unit)
+            if shared_key not in shared_min_lags or eff_lag < shared_min_lags[shared_key]:
+                shared_min_lags[shared_key] = eff_lag
+        resolved_specs.append((spec, source_kind, rows, lag_unit, eff_lag))
     # Hide future and lag-invisible values before numeric validation, including
     # malformed future rows and late revisions of prices or fundamentals.
-    for spec, rows, lag_unit, eff_lag in resolved_specs:
+    for spec, source_kind, rows, lag_unit, eff_lag in resolved_specs:
         name, dataset, field = spec["name"], spec["dataset"], spec["field"]
-        shared_lag = shared_min_lags[(dataset, field, lag_unit)]
         visible = fr._latest_visible_versions(
             rows, availability_lag_days=eff_lag, decision_time=cutoff, lag_unit=lag_unit,
         )
-        visible_shared = (
-            visible
-            if shared_lag == eff_lag
-            else fr._latest_visible_versions(
-                rows, availability_lag_days=shared_lag, decision_time=cutoff, lag_unit=lag_unit,
+        if source_kind == "qualified":
+            shared_lag = shared_min_lags[(dataset, field, lag_unit)]
+            visible_shared = (
+                visible
+                if shared_lag == eff_lag
+                else fr._latest_visible_versions(
+                    rows, availability_lag_days=shared_lag, decision_time=cutoff, lag_unit=lag_unit,
+                )
             )
-        )
-        qualified_key = f"{dataset}.{field}"
-        if dataset in fr.PRICE_VOLUME_DATASETS:
-            result[name] = visible
-            result[qualified_key] = visible_shared
+            result[f"{dataset}.{field}"] = visible_shared
+            if dataset in fr.PRICE_VOLUME_DATASETS or name not in built_in_keys:
+                result[name] = visible
         else:
-            result[qualified_key] = visible_shared
-            if name not in built_in_keys:
+            if dataset in fr.PRICE_VOLUME_DATASETS or name not in built_in_keys:
                 result[name] = visible
     return result
 
@@ -517,7 +551,7 @@ class _FeatureCursor:
 
     def _reset(self) -> None:
         self.applied = 0
-        self.latest: dict[tuple[Any, datetime], tuple[datetime, str]] = {}
+        self.latest: dict[tuple[Any, datetime], tuple[datetime, str, int]] = {}
         self.keys: list[tuple[datetime, str]] = []
         self.rows: list[Mapping[str, Any]] = []
         self.values: list[float] = []
@@ -530,12 +564,13 @@ class _FeatureCursor:
             self._reset()
         index = self.index
         for position in range(self.applied, target):
+            orig_idx = index._order[position]
             vis_dt, event_dt, avail_dt, entity, entity_str, ingest_str, fval, is_bad, obs = (
-                index.entries[index._order[position]]
+                index.entries[orig_idx]
             )
             del vis_dt
             lkey = (entity, event_dt)
-            rank = (avail_dt, ingest_str)
+            rank = (avail_dt, ingest_str, orig_idx)
             seen = self.latest.get(lkey)
             if seen is not None and rank < seen:
                 continue
@@ -595,8 +630,7 @@ class _FeatureIndex:
         if not rows:
             self.fallback = True
             return
-        seen_none_entity = False
-        seen_empty_entity = False
+        entity_by_str: dict[str, Any] = {}
         try:
             for obs in rows:
                 if not isinstance(obs, Mapping) or not obs.get("event_time") or not obs.get("available_time"):
@@ -615,14 +649,11 @@ class _FeatureIndex:
                 is_bad = 0 if fr._is_number(raw_val) else 1
                 fval = float(raw_val) if not is_bad else math.nan
                 entity = obs.get("entity")
-                if entity is None:
-                    seen_none_entity = True
-                elif entity == "":
-                    seen_empty_entity = True
-                if seen_none_entity and seen_empty_entity:
+                entity_str = str(entity or "")
+                if entity_str in entity_by_str and entity_by_str[entity_str] != entity:
                     self.fallback = True
                     return
-                entity_str = str(entity or "")
+                entity_by_str[entity_str] = entity
                 ingest_str = str(obs.get("ingest_time") or "")
                 self.entries.append((vis_dt, event_dt, avail_dt, entity, entity_str, ingest_str, fval, is_bad, obs))
         except fr.FactorRuleValidationError:
@@ -817,8 +848,10 @@ class ScreenReplay:
                 if isinstance(raw_lag, bool) or not isinstance(raw_lag, int) or raw_lag < 0:
                     return None, {}
                 lag = max(raw_lag, definition.min_availability_lag_days)
-                raw_rows = fr._lookup_raw_feature(extra_map, name=name, dataset=dataset, field=field)
-                if not isinstance(raw_rows, list) or not raw_rows:
+                source_kind, raw_rows = _lookup_raw_feature_with_source(
+                    extra_map, name=name, dataset=dataset, field=field,
+                )
+                if source_kind is None or not isinstance(raw_rows, list) or not raw_rows:
                     return None, {}
                 fidx = self.feature_index(raw_rows, lag, "days")
                 if fidx.fallback:
@@ -828,7 +861,8 @@ class ScreenReplay:
                     return None, {}
                 ffirst = 0 if lookback is None else max(0, fstate.size - lookback)
                 non_price_views[name] = fr.FloatSeries(fstate.values[ffirst:fstate.size])
-                witness_features[f"{dataset}.{field}"] = [fstate.last_obs]
+                witness_key = name if source_kind == "alias" else f"{dataset}.{field}"
+                witness_features[witness_key] = [fstate.last_obs]
         first = 0 if lookback is None else max(0, count - lookback)
         views = {f: fr.FloatSeries(state.arrays[f][first:count]) for f in fields}
         # Names a daily spec declares shadow built-in feature keys, as in resolve_point_in_time_inputs.
