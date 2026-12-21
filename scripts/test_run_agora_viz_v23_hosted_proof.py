@@ -154,6 +154,7 @@ def true_leaves(node):
 
 def test_required_keys_mirror_verifier_exactly():
     """Every required key must be one the verifier inspects, and every area is covered."""
+    assert len(verifier.AREAS) == 13
     assert set(runner.REQUIRED) == set(verifier.AREAS)
     assert len(runner.all_keys()) == len(set(runner.all_keys()))
 
@@ -611,18 +612,16 @@ class ContractBff(FakeBff):
 
 @pytest.fixture
 def candidate(tmp_path, monkeypatch):
-    """Isolated successor with just the selected graph approved. Keep both versions in the build."""
+    """Isolated successor with just the selected graph approved. Keep all three versions in the build."""
     from agora import widget_registry
 
     widget = _load("fixtures.json")["plugin_widget_payload"]
     identity = _load("static-evidence.json")["expected_identity"]
-    manifest = _release_evidence()["build"]["plugin_manifest"]
-    graph = identity["plugin_artifacts"][1]
+    manifest = _release_evidence()["frontend"]["plugin_manifest"]
     version = "widget_registry.v99"
     entries, _ = widget_registry.load_registry(widget["registryVersion"])
     entry = entries[widget["widgetType"]]
     desc = entry["plugin"]
-    desc.update(graph)
     del desc["approved_versions"]
     path = tmp_path / f"{version}.json"
     path.write_text(json.dumps({"registry_version": version, "entries": [entry]}))
@@ -634,8 +633,6 @@ def candidate(tmp_path, monkeypatch):
     monkeypatch.setattr(widget_registry, "_RELEASE_MANIFEST_PATH", str(index))
     widget.update(registryVersion=version, registryChecksum=checksum)
     widget["dependencyPins"]["registry"] = {"version": version, "checksum": checksum}
-    widget["plugin"].update(graph)
-    widget["dependencyPins"]["plugin"].update(graph)
     monkeypatch.setitem(EXPECTED_IDENTITY, "registry_release", version)
     monkeypatch.setitem(EXPECTED_IDENTITY, "plugin_artifacts", identity["plugin_artifacts"])
     monkeypatch.setitem(DOCS, f"{FE_URL}/deployment.json",
@@ -915,23 +912,22 @@ def test_committed_static_evidence_satisfies_verifier_static_checks():
     assert len(set(static["strategy_lenses"])) >= 2
 
 
-def test_candidate_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed_shas(monkeypatch, candidate):
-    """Runs the committed checks and isolated plugin sample through ContractBff.  Source checks that need the real deployed
+def test_candidate_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed_shas(monkeypatch):
+    """Runs the committed fixtures and static evidence through ContractBff.  Source checks that need the real deployed
     checkouts fail closed here (the stub SHAs are not the checkouts' HEADs), so nothing is flipped without observation."""
     monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
     # hermetic: never reach a real browser / network even when playwright is installed
     monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: [])
     monkeypatch.setattr(runner, "playwright_browser_check", lambda url: [])
     fx, static = _load("fixtures.json"), _load("static-evidence.json")
-    fx["plugin_widget_payload"] = candidate
     ctx = make_ctx(DeskBff(), fx)
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
     ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))
-    evidence, report = runner.execute(ctx, fetch=fetch, raw=raw, static={**static, "expected_identity": EXPECTED_IDENTITY}, creds=ADMIN_CREDS,
+    evidence, report = runner.execute(ctx, fetch=_release_docs().__getitem__, raw=raw, static=static, creds=ADMIN_CREDS,
                                       manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
     assert evidence["merged"] == static["merged"] and evidence["retirement_ledger"] == static["retirement_ledger"]
     assert evidence["writer_budget"]["measured"].keys() == verifier.WRITER_CEILINGS.keys()
-    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"]["passed"] is True  # v4 Vega + isolated plugin
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"]["passed"] is True  # v5 Vega + Plugin
     assert report["overall_status"] == "failed"
     # Every key bound to a source check is failed (never unproven-by-omission, never true) without matching checkouts.
     bound = {k for c in fx["source_checks"] for k in c["keys"]}
@@ -955,15 +951,28 @@ def test_every_source_check_key_is_a_real_evidence_key_and_ids_are_unique():
                                  "fe_build_budget"}
 
 
-def test_committed_v4_payloads_pin_the_exact_registry_vega_and_plugin():
+def test_committed_v5_payloads_pin_the_exact_registry_vega_and_plugin():
+    from agora import widget_registry
+
     fx = _load("fixtures.json")
-    reg = json.loads((Path(__file__).resolve().parents[1] / "services/control-plane/specs/agora/widget_registry.v4.json").read_text())
+    release = _release_evidence()["registry"]
+    checks = {c["id"]: c for c in fx["source_checks"]}
+    assert checks["registry-v5-bytes-be-fe"]["files"] == [
+        {"repo": "be", "path": "services/control-plane/specs/agora/widget_registry.v5.json"},
+        {"repo": "fe", "path": "src/agora/widgets/widget_registry.v5.json"}]
+    version, checksum = release["registry_version"], release["sha256"]
+    entries, _ = widget_registry.resolve_registry_pin(version, checksum)
     vega, plugin = fx["vega_widget_payload"], fx["plugin_widget_payload"]
-    assert vega["registryVersion"] == plugin["registryVersion"] == "widget_registry.v4"
-    assert vega["rendererAdapter"] == "vega_lite" and vega["dependency_pins"]["vega"] == {
+    assert vega["registryVersion"] == vega["registry_version"] == plugin["registryVersion"] == version
+    assert vega["registryChecksum"] == plugin["registryChecksum"] == checksum
+    assert vega["dependency_pins"]["registry"] == plugin["dependencyPins"]["registry"] == {
+        "version": version, "checksum": checksum}
+    assert vega["rendererAdapter"] == vega["renderer_adapter"] == "vega_lite"
+    assert "vega_lite" in entries[vega["widgetType"]]["allowed_renderer_adapters"]
+    assert vega["dependency_pins"]["vega"] == {
         "vega_lite": "6.5.0", "vega": "6.4.0", "vega_interpreter": "2.3.2"}
-    entry = next(e for e in reg["entries"] if e["widget_type"] == "candidate_funnel")
-    approved = {v["plugin_version"]: v["artifact_digest"] for v in entry["plugin"]["approved_versions"]}
+    desc = entries["candidate_funnel"]["plugin"]
+    approved = {v["plugin_version"]: v["artifact_digest"] for v in desc["approved_versions"]}
     assert approved[plugin["plugin"]["plugin_version"]] == plugin["plugin"]["artifact_digest"]
     assert fx["plugin_widget_ids"] == [plugin["id"]]
 
@@ -1184,10 +1193,10 @@ def _fe_checkout():
     return None, None
 
 
-def test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(monkeypatch, candidate):
+def test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(monkeypatch):
     """Needs the real execute-plans checkout (npm ci done) from AGORA_VIZ_FE_REPO or ./.fe-repo; runs the committed
-    checks with the isolated plugin sample through the contract BFF double with every source/pg/browser check executed for real
-    (pytest, vitest, vite build + bundle budget, plugin allowlist).  Skipped only when no FE checkout exists."""
+    inputs through the contract BFF double and real source checks (pytest, vitest, Vite build, bundle budget,
+    plugin allowlist). Database and browser observations are simulated."""
     import os
     import subprocess
     fe_repo, fe_sha = _fe_checkout()
@@ -1198,21 +1207,21 @@ def test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(
     for name, val in (("VITE_GCP_IDENTITY_API_KEY", "AIza" + "a" * 35), ("VITE_GCP_IDENTITY_PROJECT_ID", "proof-build"),
                       ("VITE_GCP_IDENTITY_AUTH_DOMAIN", "proof-build.firebaseapp.com")):
         monkeypatch.setenv(name, os.environ.get(name) or val)  # build input only: chunk sizes do not depend on the key
-    docs = {**DOCS, f"{FE_URL}/deployment.json": {**DOCS[f"{FE_URL}/deployment.json"], "frontendSha": fe_sha, "bffCommit": be_sha},
-            f"{BFF_URL}/bff/version": {**DOCS[f"{BFF_URL}/bff/version"], "source_commit_sha": be_sha}}
+    docs = _release_docs(fe_sha, be_sha)
     fx, static = _load("fixtures.json"), _load("static-evidence.json")
     probed = []
     monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: probed.append(steps["path"]) or [])  # no served FE here
-    fx["plugin_widget_payload"] = candidate
     ctx = make_ctx(DeskBff(), fx)
     ctx.expected_bff_sha, ctx.expected_fe_sha, ctx.fe_repo = be_sha, fe_sha, fe_repo
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
     ctx.shell = lambda cmd: (0, "9\n" if "information_schema.tables" in cmd else ("0\n" if "library-v1" in cmd else
                                                                                    ("7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))))
-    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static={**static, "expected_identity": EXPECTED_IDENTITY}, creds=ADMIN_CREDS,
+    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=ADMIN_CREDS,
                                       manifest_path=verifier.STORAGE_MANIFEST, head_sha=be_sha, ancestry=anc)
     assert [n for n in json.dumps(evidence).split("\"") if "FAILED" in n] == []
     assert probed == ["/", "/agora"]
+    dist = runner._fe_production_build(fe_repo, 900)
+    assert json.loads((dist / "plugin-manifest.json").read_bytes()) == docs[PLUGIN_MANIFEST_URL]
     assert evidence["unproven_keys"] == []
     assert report["overall_status"] == "passed", report.get("problems")
 
@@ -1395,130 +1404,175 @@ PLUGIN_MANIFEST_URL = f"{FE_URL}/plugin-manifest.json"
 
 
 def _release_evidence():
-    path = EVIDENCE_DIR.parent / "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV" / "evidence.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    path = EVIDENCE_DIR.parent / "BE-PLUGIN-120-REGISTRY-RELEASE-20261221" / "evidence.json"
+    return json.loads(path.read_bytes())
+
+
+def _release_docs(fe_sha=FE, be_sha=BE):
+    """Simulate the observed side independently of both workflow inputs."""
+    proof = _release_evidence()
+    return _deployment_docs(fe_sha, be_sha, proof["registry"], proof["frontend"]["plugin_manifest"])
+
+
+def _deployment_docs(fe_sha, be_sha, release, build):
+    return {
+        f"{FE_URL}/deployment.json": {"frontendSha": fe_sha, "bffCommit": be_sha, "deploymentState": "deployed"},
+        f"{BFF_URL}/bff/version": {"source_commit_sha": be_sha, "registry_release": release["registry_version"],
+                                   "registry_release_sha256": release["sha256"]},
+        PLUGIN_MANIFEST_URL: build,
+    }
 
 
 def test_v5_fixture_matches_the_complete_plugin_120_build():
-    """Exercise preflight locally with the #1247 build and the actual v5 release."""
+    """Exercise preflight with the unmodified workflow inputs and the reviewed #1247 build."""
     from agora import widget_registry
 
-    path = EVIDENCE_DIR.parent / "BE-PLUGIN-120-REGISTRY-RELEASE-20261221" / "evidence.json"
-    evidence = json.loads(path.read_bytes())
-    frontend = evidence["frontend"]
-    build = frontend["plugin_manifest"]
-    emitted = (json.dumps(build, indent=2) + "\n").encode()
-    assert hashlib.sha256(emitted).hexdigest() == frontend["build_manifest_sha256"]
-    rows = verifier.parse_plugin_manifest(build)
-    assert [row["plugin_version"] for row in rows] == ["1.0.0", "1.1.0", "1.2.0"]
+    workflow = _proof_workflow()
+    for var, name in (("PROOF_FIXTURES", "fixtures.json"), ("PROOF_STATIC_EVIDENCE", "static-evidence.json")):
+        assert f"{var}: {(EVIDENCE_DIR / name).relative_to(runner.REPO_ROOT)}" in workflow
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    ctx = make_ctx(ContractBff(), fx, static["expected_identity"])
+    docs = _release_docs()
+    observed, problems = runner.check_identity(ctx, docs.__getitem__)
+    assert problems == []
+    build = docs[PLUGIN_MANIFEST_URL]
+    runner.check_plugin_fixture(ctx, observed, build)
+
     graph = build["artifacts"][2]
-    assert rows[2]["artifact_digest"] == frontend["artifact_digest"]
-    version = "widget_registry.v5"
-    checksum = evidence["registry"]["sha256"]
-    entries, _ = widget_registry.resolve_registry_pin(version, checksum)
+    frontend = _release_evidence()["frontend"]
+    entries, _ = widget_registry.resolve_registry_pin("widget_registry.v5", observed["registry_release_sha256"])
     desc = entries["candidate_funnel"]["plugin"]
     assert desc["source_digest"] == graph["source_digest"] == frontend["source_digest"]
-
-    widget = _load("fixtures.json")["plugin_widget_payload"]
-    pin = {**rows[2], "host_api_version": graph["host_api_version"]}
-    widget.update(registryVersion=version, registryChecksum=checksum, plugin={**pin, "config": {}},
-                  dependencyPins={"registry": {"version": version, "checksum": checksum}, "plugin": pin})
-    expected = {"registry_release": version, "plugin_artifacts": rows}
-    ctx = make_ctx(ContractBff(), {"plugin_widget_payload": widget}, expected)
-    observed = {**runner.expected_pair(ctx), "bff_version_sha": BE, "deployment_state": "deployed",
-                "registry_release_sha256": checksum}
-    runner.check_plugin_fixture(ctx, observed, build)
-    widget["plugin"]["artifact_digest"] = pin["artifact_digest"] = graph["source_digest"]
-    with pytest.raises(runner.ProofError, match="PLUGIN_DIGEST_MISMATCH"):
-        runner.check_plugin_fixture(ctx, observed, build)
+    assert desc["artifact_digest"] == compute_artifact_digest(graph) == frontend["artifact_digest"]
+    assert desc["artifact_digest"] != desc["source_digest"]
+    assert desc["host_api_version"] == graph["host_api_version"] == build["host_api_version"] == "1.0.0"
+    widget = fx["plugin_widget_payload"]
+    assert widget["plugin"] == {**static["expected_identity"]["plugin_artifacts"][2],
+                                "host_api_version": "1.0.0", "config": {}}
+    assert widget["dependencyPins"]["plugin"] == {k: desc[k] for k in (
+        "plugin_id", "plugin_version", "artifact_digest", "host_api_version")}
 
 
 def test_committed_identity_matches_registry_and_complete_push_build():
     proof = _release_evidence()
     static = _load("static-evidence.json")
-    registry = proof["registry"]
-    release = registry["release"]
-    index = runner.REPO_ROOT / registry["backend_manifest"]
+    release = proof["registry"]
+    index = runner.REPO_ROOT / "services/control-plane/specs/agora/widget_registry.release.json"
     assert release in json.loads(index.read_bytes())["releases"]
-    assert release["state"] == "active"
+    assert release["state"] == "active" and release["registry_version"] == "widget_registry.v5"
     data = index.with_name(release["file"]).read_bytes()
     assert release["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest()
 
     # The Vite emitter uses two-space JSON with a final newline for the build
     # document. Each graph inside it uses WP7 canonical bytes for its own digest.
-    build = proof["build"]
-    manifest = build["plugin_manifest"]
+    manifest = proof["frontend"]["plugin_manifest"]
     emitted = (json.dumps(manifest, indent=2) + "\n").encode()
-    assert hashlib.sha256(emitted).hexdigest() == build["manifest_sha256"]
+    assert hashlib.sha256(emitted).hexdigest() == proof["frontend"]["build_manifest_sha256"]
     assert static["expected_identity"] == {
         "registry_release": release["registry_version"],
         "plugin_artifacts": verifier.parse_plugin_manifest(manifest),
     }
-    assert sorted((a["plugin_id"], a["plugin_version"]) for a in manifest["artifacts"]) == [
-        ("candidate-funnel-bars", "1.0.0"), ("candidate-funnel-bars", "1.1.0")]
+    assert [(a["plugin_id"], a["plugin_version"]) for a in manifest["artifacts"]] == [
+        ("candidate-funnel-bars", "1.0.0"), ("candidate-funnel-bars", "1.1.0"), ("candidate-funnel-bars", "1.2.0")]
 
 
 @pytest.mark.parametrize("change", [
     "match", "undeclared", "frontend", "backend", "registry", "missing", "extra",
-    "version", "swapped_files", "source_pin", "entry_pin", "v4_fixture",
+    "version", "swapped_files", "source_pin", "entry_pin", "abi", "source_fixture", "wrong_version", "checksum",
 ])
 def test_committed_identity_before_login(change):
-    """Replay the push artifact offline. Stop the matching case at the first fake login."""
-    proof = _release_evidence()
-    static = _load("static-evidence.json")
+    """Stop the matching case at the first fake login and all mismatches before it."""
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
     bff = FakeBff(break_login=True)
-    ctx = make_ctx(bff)
-    ctx.expected_fe_sha = proof["frontend_sha"]
-    ctx.expected_bff_sha = proof["backend_sha"]
-    deployment = {"frontendSha": ctx.expected_fe_sha, "bffCommit": ctx.expected_bff_sha, "deploymentState": "deployed"}
-    release = proof["registry"]["release"]
-    version = {"source_commit_sha": ctx.expected_bff_sha, "registry_release": release["registry_version"],
-               "registry_release_sha256": release["sha256"]}
-    manifest = proof["build"]["plugin_manifest"]
+    ctx = make_ctx(bff, fx)
+    docs = _release_docs()
+    deployment = docs[f"{FE_URL}/deployment.json"]
+    version = docs[f"{BFF_URL}/bff/version"]
+    manifest = docs[PLUGIN_MANIFEST_URL]
     artifacts = manifest["artifacts"]
-    if change == "v4_fixture":
-        ctx.fixtures = _load("fixtures.json")
-    elif change == "undeclared":
+    widget = fx["plugin_widget_payload"]
+    if change == "undeclared":
         del static["expected_identity"]
     elif change == "frontend":
-        deployment["frontendSha"] = FE
+        deployment["frontendSha"] = "d" * 40
     elif change == "backend":
-        deployment["bffCommit"] = version["source_commit_sha"] = BE
+        deployment["bffCommit"] = version["source_commit_sha"] = "d" * 40
     elif change == "registry":
-        version["registry_release"] = "widget_registry.v3"
+        version["registry_release"] = "widget_registry.v4"
     elif change == "missing":
         artifacts.pop()
     elif change == "extra":
-        artifacts.append({**artifacts[1], "plugin_version": "1.2.0"})
+        artifacts.append({**artifacts[2], "plugin_version": "1.3.0"})
     elif change == "version":
-        artifacts[1]["plugin_version"] = "1.2.0"
+        artifacts[2]["plugin_version"] = "1.2.1"
     elif change == "swapped_files":
-        first, second = (a["files"][0] for a in artifacts)
+        first, second = artifacts[1]["files"][0], artifacts[2]["files"][0]
         first["sha256"], second["sha256"] = second["sha256"], first["sha256"]
     elif change in ("source_pin", "entry_pin"):
-        pin = artifacts[0]["source_digest"] if change == "source_pin" else "sha256:" + artifacts[0]["files"][0]["sha256"]
-        static["expected_identity"]["plugin_artifacts"][0]["artifact_digest"] = pin
+        pin = artifacts[2]["source_digest"] if change == "source_pin" else "sha256:" + artifacts[2]["files"][0]["sha256"]
+        static["expected_identity"]["plugin_artifacts"][2]["artifact_digest"] = pin
+    elif change == "abi":
+        manifest["host_api_version"] = "2.0.0"
+    elif change == "source_fixture":
+        widget["plugin"]["artifact_digest"] = widget["dependencyPins"]["plugin"]["artifact_digest"] = artifacts[2]["source_digest"]
+    elif change == "wrong_version":
+        widget["plugin"]["plugin_version"] = widget["dependencyPins"]["plugin"]["plugin_version"] = "1.1.0"
+    elif change == "checksum":
+        version["registry_release_sha256"] = "sha256:" + "0" * 64
 
-    docs = {f"{FE_URL}/deployment.json": deployment, f"{BFF_URL}/bff/version": version, PLUGIN_MANIFEST_URL: manifest}
     evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=CREDS,
-                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=ctx.expected_bff_sha, ancestry=anc)
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
     assert bff.calls == ([("POST", "/bff/auth/dev-login")] if change == "match" else [])
+    assert report["overall_status"] == "failed"
     identity = evidence["areas"]["delivery_truth"]["checks"]["complete"]
-    if change in ("match", "v4_fixture"):
+    fixture_errors = {"abi": "build ABI", "source_fixture": "PLUGIN_DIGEST_MISMATCH",
+                      "wrong_version": "PLUGIN_DIGEST_MISMATCH", "checksum": "registry_release_sha256"}
+    if change in fixture_errors:
+        assert identity["passed"] is True
+        assert fixture_errors[change] in report["problems"][0]
+        assert evidence["areas"]["library_experience"]["journeys"]["journey_5"] is False
+        assert evidence["areas"]["plugin_runtime"]["cases"]["pinned_artifacts"] is False
+    elif change == "match":
         assert identity["passed"] is True
     else:
         assert identity is False
+
+
+def test_historical_v4_source_pin_still_fails_before_login():
+    from agora import widget_registry
+
+    path = EVIDENCE_DIR.parent / "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV" / "evidence.json"
+    proof = json.loads(path.read_bytes())
+    release, build = proof["registry"]["release"], proof["build"]["plugin_manifest"]
+    version, checksum = release["registry_version"], release["sha256"]
+    entries, _ = widget_registry.resolve_registry_pin(version, checksum)
+    desc = entries["candidate_funnel"]["plugin"]
+    pin = {k: desc[k] for k in ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")}
+    widget = {"widgetType": "candidate_funnel", "renderMode": "plugin", "plugin": {**pin, "config": {}},
+              "registryVersion": version, "registryChecksum": checksum,
+              "dependencyPins": {"registry": {"version": version, "checksum": checksum}, "plugin": pin}}
+    emitted = (json.dumps(build, indent=2) + "\n").encode()
+    assert hashlib.sha256(emitted).hexdigest() == proof["build"]["manifest_sha256"]
+    rows = verifier.parse_plugin_manifest(build)
+    assert [r["plugin_version"] for r in rows] == ["1.0.0", "1.1.0"]
+    bff = FakeBff(break_login=True)
+    ctx = make_ctx(bff, {"plugin_widget_payload": widget})
+    ctx.expected_fe_sha, ctx.expected_bff_sha = proof["frontend_sha"], proof["backend_sha"]
+    docs = _deployment_docs(ctx.expected_fe_sha, ctx.expected_bff_sha, release, build)
+    static = {"expected_identity": {"registry_release": version, "plugin_artifacts": rows}}
+    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=ctx.expected_bff_sha, ancestry=anc)
+    assert bff.calls == []
     assert report["overall_status"] == "failed"
-    if change == "v4_fixture":
-        detail = report["problems"][0]
-        assert "widget_registry.v4 candidate-funnel-bars@1.1.0" in detail
-        assert "source_digest " + artifacts[1]["source_digest"] in detail
-        graph = static["expected_identity"]["plugin_artifacts"][1]["artifact_digest"]
-        assert "whole-graph artifact_digest " + graph in detail
-        assert detail in evidence["areas"]["plugin_runtime"]["evidence_refs"]
-        assert evidence["areas"]["library_experience"]["journeys"]["journey_5"] is False
-        assert evidence["exact_pair"]["plugin_artifacts"] == verifier.parse_plugin_manifest(manifest)
-        assert evidence["observed_identity"]["identity_conflicts"] == []
+    assert evidence["areas"]["delivery_truth"]["checks"]["complete"]["passed"] is True
+    detail = report["problems"][0]
+    assert "widget_registry.v4 candidate-funnel-bars@1.1.0" in detail
+    assert "source_digest " + build["artifacts"][1]["source_digest"] in detail
+    assert "whole-graph artifact_digest " + rows[1]["artifact_digest"] in detail
+    assert detail in evidence["areas"]["plugin_runtime"]["evidence_refs"]
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"] is False
+    assert evidence["exact_pair"]["plugin_artifacts"] == rows
+    assert evidence["observed_identity"]["identity_conflicts"] == []
 
 
 @pytest.mark.parametrize("change,reason", [
@@ -1559,7 +1613,7 @@ def test_plugin_fixture_stops_before_login(full_fx, change, reason):
     elif change == "no_entry":
         widget["widgetType"] = "unknown"
     elif change == "entry_digest":
-        digest = "sha256:" + build["artifacts"][1]["files"][0]["sha256"]
+        digest = "sha256:" + build["artifacts"][2]["files"][0]["sha256"]
         widget["plugin"]["artifact_digest"] = pins["plugin"]["artifact_digest"] = digest
     elif change == "build_abi":
         build["host_api_version"] = "2.0.0"
@@ -1567,13 +1621,13 @@ def test_plugin_fixture_stops_before_login(full_fx, change, reason):
         inventory.pop()
         build["artifacts"].pop()
     elif change == "duplicate_graph":
-        inventory.append(inventory[1])
-        build["artifacts"].append(build["artifacts"][1])
+        inventory.append(inventory[2])
+        build["artifacts"].append(build["artifacts"][2])
     elif change == "inline_substitution":
         DOCS[f"{FE_URL}/deployment.json"]["pluginArtifacts"] = inventory
-        build["artifacts"][1]["files"][0]["sha256"] = "1" * 64
+        build["artifacts"][2]["files"][0]["sha256"] = "1" * 64
     else:
-        widget["plugin"][change] = pins["plugin"][change] = "1.2.0"
+        widget["plugin"][change] = pins["plugin"][change] = "1.2.1"
 
     bff = ContractBff()
     (evidence, report), _ = run_execute(bff, full_fx)
