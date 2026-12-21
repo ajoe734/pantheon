@@ -115,6 +115,18 @@ _PRODUCER_NONBLOCKING_REASONS = frozenset({
 })
 
 
+def _is_unknown_tool_version(version: Any) -> bool:
+    clean = str(version or "").strip()
+    return not clean or clean.lower() == "unknown"
+
+
+def _normalize_tool_version_sentinel(version: Any) -> str:
+    clean = str(version or "").strip()
+    if not clean or clean.lower() == "unknown":
+        return "unknown"
+    return clean
+
+
 def tool_lifecycle_apply_enabled() -> bool:
     """Emergency rollback switch: disabling stops applying new lifecycle recommendations while preserving reads/revokes."""
     raw = os.getenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "true").strip().lower()
@@ -672,10 +684,10 @@ def _derive_real_work_summary(
     ]
     summary = _recompute_work_summary(work_ref, sanitized_real_receipts, linked_real_replays)
     deciding_attempt = _select_deciding_attempt(sanitized_real_receipts)
-    deciding_version = str(deciding_attempt.get("tool_version") or "").strip()
-    summary["effective_tool_version"] = deciding_version or "unknown"
+    deciding_version = _normalize_tool_version_sentinel(deciding_attempt.get("tool_version"))
+    summary["effective_tool_version"] = deciding_version
     summary["effective_tool_versions"] = (
-        [deciding_version] if (deciding_version and deciding_version.lower() != "unknown") else []
+        [deciding_version] if not _is_unknown_tool_version(deciding_version) else []
     )
     return summary
 
@@ -1280,12 +1292,13 @@ def evaluate_measurement_recommendations(
         if target_filter is not None and tool_id not in target_filter:
             continue
 
-        deciding_ver = str(real_work.get("effective_tool_version") or "").strip()
+        deciding_ver = _normalize_tool_version_sentinel(real_work.get("effective_tool_version"))
         pin = active_grants.get(tool_id) if isinstance(active_grants.get(tool_id), Mapping) else {}
-        if deciding_ver and deciding_ver.lower() != "unknown":
+        pin_version = _normalize_tool_version_sentinel(pin.get("tool_version"))
+        if not _is_unknown_tool_version(deciding_ver):
             tool_version = deciding_ver
-        elif str(pin.get("tool_version") or "").strip():
-            tool_version = str(pin["tool_version"]).strip()
+        elif not _is_unknown_tool_version(pin_version):
+            tool_version = pin_version
         else:
             tool_version = "unknown"
 
@@ -1301,12 +1314,11 @@ def evaluate_measurement_recommendations(
         severe_count = sum(1 for w in group_works if _is_severe_failure_work(w))
         pin = active_grants.get(tool_id) if isinstance(active_grants.get(tool_id), Mapping) else {}
         is_dynamic_grant = bool(pin)
-        pin_version = str(pin.get("tool_version") or "").strip()
+        pin_version = _normalize_tool_version_sentinel(pin.get("tool_version"))
         version_matches_pin = bool(
             is_dynamic_grant
             and (
-                not pin_version
-                or pin_version.lower() == "unknown"
+                _is_unknown_tool_version(pin_version)
                 or tool_version == pin_version
             )
         )
@@ -1454,6 +1466,7 @@ class PersistentToolLifecycleOwner:
             if ref not in clean_refs:
                 clean_refs.append(ref)
 
+        norm_current_ver = _normalize_tool_version_sentinel(current_version)
         # Cross-check against persisted P3-A receipts and work summaries when measurement_owner is present.
         verified_work_refs: set[str] = set()
         if self.measurements is not None:
@@ -1500,11 +1513,12 @@ class PersistentToolLifecycleOwner:
                     r_tenant = str(matched.get("tenant_id") or "")
                     r_persona = str(matched.get("persona_id") or "")
                     r_tool = str(matched.get("effective_tool") or matched.get("tool_id") or matched.get("tool") or "")
-                    r_ver = str(
+                    r_ver_raw = str(
                         (matched.get("effective_tool_version") if is_work_match else None)
                         or matched.get("tool_version")
                         or ""
                     ).strip()
+                    norm_r_ver = _normalize_tool_version_sentinel(r_ver_raw) if r_ver_raw else ""
                     if r_tenant and r_tenant != tenant_id:
                         raise ToolLifecycleError("evidence_scope_mismatch", 403, f"Evidence {ref} belongs to another tenant")
                     if r_persona and r_persona != persona_id:
@@ -1515,14 +1529,14 @@ class PersistentToolLifecycleOwner:
                             422,
                             f"Evidence {ref} is for tool {r_tool!r}, not {current_capability!r}",
                         )
-                    if r_ver:
-                        if r_ver != "unknown" and current_version != "unknown" and r_ver != current_version:
+                    if norm_r_ver and not _is_unknown_tool_version(norm_r_ver):
+                        if not _is_unknown_tool_version(norm_current_ver) and norm_r_ver != norm_current_ver:
                             raise ToolLifecycleError(
                                 "evidence_scope_mismatch",
                                 422,
-                                f"Evidence {ref} is for version {r_ver!r}, not {current_version!r}",
+                                f"Evidence {ref} is for version {norm_r_ver!r}, not {norm_current_ver!r}",
                             )
-                    elif current_version != "unknown":
+                    elif not _is_unknown_tool_version(norm_current_ver):
                         ver_source = (
                             matched.get("effective_tool_versions")
                             if is_work_match and "effective_tool_versions" in matched
@@ -1531,13 +1545,13 @@ class PersistentToolLifecycleOwner:
                         non_unknown_vers = [
                             str(v).strip()
                             for v in (ver_source or [])
-                            if str(v or "").strip() and str(v).strip().lower() != "unknown"
+                            if not _is_unknown_tool_version(v)
                         ]
-                        if non_unknown_vers and current_version not in non_unknown_vers:
+                        if non_unknown_vers and norm_current_ver not in non_unknown_vers:
                             raise ToolLifecycleError(
                                 "evidence_scope_mismatch",
                                 422,
-                                f"Evidence {ref} is for versions {non_unknown_vers!r}, not {current_version!r}",
+                                f"Evidence {ref} is for versions {non_unknown_vers!r}, not {norm_current_ver!r}",
                             )
                     verified_work_refs.add(str(matched.get("work_ref") or ref))
 
@@ -1575,12 +1589,16 @@ class PersistentToolLifecycleOwner:
                         422,
                         f"Experience {ref} is for tool {te.get('tool_id')!r}, not {current_capability!r}",
                     )
-                te_ver = str(te.get("tool_version") or "")
-                if te_ver and te_ver != "unknown" and current_version != "unknown" and te_ver != current_version:
+                te_ver = _normalize_tool_version_sentinel(te.get("tool_version"))
+                if (
+                    not _is_unknown_tool_version(te_ver)
+                    and not _is_unknown_tool_version(norm_current_ver)
+                    and te_ver != norm_current_ver
+                ):
                     raise ToolLifecycleError(
                         "evidence_scope_mismatch",
                         422,
-                        f"Experience {ref} is for version {te_ver!r}, not {current_version!r}",
+                        f"Experience {ref} is for version {te_ver!r}, not {norm_current_ver!r}",
                     )
                 verified_exp_works += int(te.get("work_count") or 0)
 
@@ -1615,7 +1633,7 @@ class PersistentToolLifecycleOwner:
             raise ToolLifecycleError("invalid_run_purpose", 422, "scope.run_purpose must be daily_cycle")
 
         cur_tool = body.current_capability.strip()
-        cur_ver = body.current_version.strip()
+        cur_ver = _normalize_tool_version_sentinel(body.current_version)
         cand_ref = str(body.candidate_ref or "").strip() or None
         if is_forbidden_persona_tool(cur_tool):
             raise ToolLifecycleError("forbidden_capability_surface", 422, f"Forbidden capability: {cur_tool}")
@@ -1692,12 +1710,15 @@ class PersistentToolLifecycleOwner:
             and effective_work_count < 2
         )
 
+        scope_dict = body.scope.model_dump(mode="json")
+        if scope_dict.get("tool_version") is not None:
+            scope_dict["tool_version"] = _normalize_tool_version_sentinel(scope_dict.get("tool_version"))
         canonical_payload = {
             "action": action,
             "current_capability": cur_tool,
             "current_version": cur_ver,
             "candidate_ref": cand_ref,
-            "scope": body.scope.model_dump(mode="json"),
+            "scope": scope_dict,
             "evidence_refs": ev_check["evidence_refs"],
             "alternatives": [str(a).strip() for a in body.alternatives if str(a).strip()],
             "affected_workflows": [str(w).strip() for w in body.affected_workflows if str(w).strip()],
@@ -3302,12 +3323,14 @@ class PersistentToolLifecycleOwner:
                 state=latest_state,
                 revision=active_rev_obj,
                 now_dt=self.profiles.now(),
+                check_governance=True,
             )
         )
-        if not attempted_failed_sync and (
-            (active_gs is not None and active_gs.get("pending_retry") is True)
-            or active_needs_converge
-        ):
+        if (
+            not attempted_failed_sync
+            and active_gs is not None
+            and active_gs.get("pending_retry") is True
+        ) or active_needs_converge:
             try:
                 self.profiles.reconcile_pending_active_gateway_sync(
                     persona_id=persona_id,
@@ -3616,6 +3639,7 @@ def _trigger_owner_reconcile(
                 state=profile_state,
                 revision=active_rev_obj,
                 now_dt=lifecycle_owner.profiles.now(),
+                check_governance=True,
             )
         )
         if not has_actionable:

@@ -1847,6 +1847,7 @@ class PersistentToolProfileRevisionOwner:
         state: Mapping[str, Any],
         revision: Mapping[str, Any],
         now_dt: datetime,
+        check_governance: bool = False,
     ) -> bool:
         revoked_map = state.get("revoked_decisions") if isinstance(state.get("revoked_decisions"), Mapping) else {}
         grants = revision.get("active_grants") if isinstance(revision.get("active_grants"), Mapping) else {}
@@ -1884,6 +1885,19 @@ class PersistentToolProfileRevisionOwner:
         )
         if set(revision.get("allowed_tools") or []) != set(expected_profile["allow"]):
             return True
+        if check_governance and grants:
+            _, newly_revoked_map, extra_excluded_decisions, _ = self._verify_surviving_grants_live(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                grants=grants,
+                revoked_decisions=set(revoked_map.keys()),
+                now_dt=now_dt,
+                now_iso=_utc_now(self.now),
+                actor_id="system:active-grant-reconcile-check",
+                state=state,
+            )
+            if newly_revoked_map or extra_excluded_decisions:
+                return True
         return False
 
     def _find_invalid_inherited_grant(
@@ -3918,7 +3932,8 @@ class PersistentToolProfileRevisionOwner:
                         rid = str(row.get("revision_id") or "")
                         binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
                         row_dec = str(binding.get("decision_id") or "").strip()
-                        if clean_dec and row_dec == clean_dec:
+                        is_target_dec = bool(clean_dec and row_dec == clean_dec)
+                        if is_target_dec or (row_dec and row_dec in newly_revoked_map):
                             if row.get("state") != "revoked" and row.get("gateway_sync") is not None:
                                 revoked_had_sync_attempt = True
                             for added_t in ((row.get("approved_delta") or {}).get("added_tools") or []):
@@ -3933,7 +3948,11 @@ class PersistentToolProfileRevisionOwner:
                             row["state"] = "revoked"
                             row["revoked_at"] = now_iso
                             row["revoked_by"] = actor_id
-                            row["revocation_reason"] = reason or governance_state
+                            row["revocation_reason"] = (
+                                (reason or governance_state)
+                                if is_target_dec
+                                else str(newly_revoked_map[row_dec].get("reason") or governance_state)
+                            )
                             revoked_rev_ids.add(rid)
                             if rid == st.get("pending_revision"):
                                 st["pending_revision"] = None
@@ -4411,6 +4430,28 @@ class PersistentToolProfileRevisionOwner:
                 )
             except Exception:
                 pass
+        for nrev_dec, nrev_entry in newly_revoked_map.items():
+            nrev_req = self._resolve_request_id_for_decision(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=st,
+                decision_id=nrev_dec,
+            )
+            if not nrev_req or nrev_req == request_id:
+                continue
+            try:
+                self._record_request_apply_transition_if_non_terminal(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=nrev_req,
+                    status="revoked",
+                    actor_id=actor_id,
+                    profile_changed=False,
+                    governance_decision_state=str(nrev_entry.get("governance_state") or "revoked"),
+                    persona_summary="Capability grant revoked in Governance; removed from active Persona profile.",
+                )
+            except Exception:
+                pass
 
         return {
             "status": "revoked",
@@ -4668,6 +4709,51 @@ class PersistentToolProfileRevisionOwner:
         persona = self._require_ordinary_active_persona(persona_id, tenant_id)
         now_dt = self.now()
         now_iso = _utc_now(self.now)
+        initial_state = self._ensure_state_dict(persona)
+        initial_target = _find_revision(initial_state, target_revision_id)
+        if initial_target is None:
+            raise ToolProfileRevisionError("target_revision_not_found", 404)
+        if initial_target.get("state") == "applied" or not str(initial_target.get("effective_at") or "").strip():
+            raise ToolProfileRevisionError(
+                "rollback_target_never_effective",
+                409,
+                f"Revision {target_revision_id} was never effective and cannot be promoted via rollback",
+            )
+        initial_target_num = int(initial_target.get("revision_number") or 0)
+        rollback_excluded_set = set((initial_state.get("revoked_decisions") or {}).keys())
+        for row in initial_state.get("revisions") or []:
+            if not isinstance(row, Mapping):
+                continue
+            rnum = int(row.get("revision_number") or 0)
+            if rnum > initial_target_num and row.get("state") in {"applied", "effective"}:
+                binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+                bid = str(binding.get("decision_id") or "").strip()
+                if bid:
+                    rollback_excluded_set.add(bid)
+        initial_target_grants = (
+            initial_target.get("active_grants")
+            if isinstance(initial_target.get("active_grants"), Mapping)
+            else {}
+        )
+        _, newly_revoked_map, extra_excluded_decisions, unverifiable_decisions = (
+            self._verify_surviving_grants_live(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                grants=initial_target_grants,
+                revoked_decisions=rollback_excluded_set,
+                now_dt=now_dt,
+                now_iso=now_iso,
+                actor_id=actor_id,
+                state=initial_state,
+            )
+        )
+        if unverifiable_decisions:
+            raise ToolProfileRevisionError(
+                "approval_unavailable",
+                503,
+                f"Cannot verify target revision grants against Governance during rollback: {', '.join(unverifiable_decisions)}",
+            )
+
         out_holder: dict[str, Any] = {}
 
         did_commit = False
@@ -4677,6 +4763,12 @@ class PersistentToolProfileRevisionOwner:
                 target = _find_revision(st, target_revision_id)
                 if target is None:
                     raise ToolProfileRevisionError("target_revision_not_found", 404)
+                if target.get("state") == "applied" or not str(target.get("effective_at") or "").strip():
+                    raise ToolProfileRevisionError(
+                        "rollback_target_never_effective",
+                        409,
+                        f"Revision {target_revision_id} was never effective and cannot be promoted via rollback",
+                    )
                 return True
 
             def _rb_updates(cur: Any) -> dict[str, Any]:
@@ -4684,19 +4776,25 @@ class PersistentToolProfileRevisionOwner:
                 target = _find_revision(st, target_revision_id)
                 assert target is not None
                 revoked_map = copy.deepcopy(dict(st.get("revoked_decisions") or {}))
+                for nrev_id, nrev_entry in newly_revoked_map.items():
+                    if nrev_id not in revoked_map:
+                        revoked_map[nrev_id] = copy.deepcopy(nrev_entry)
+                applied_map = dict(st.get("applied_decisions") or {})
                 target_num = int(target.get("revision_number") or 0)
+                prev_active_rev = _find_revision(st, st.get("active_revision"))
 
                 updated_revs: list[dict[str, Any]] = []
                 for item in st.get("revisions") or []:
                     row = copy.deepcopy(dict(item))
+                    rid = str(row.get("revision_id") or "")
                     rnum = int(row.get("revision_number") or 0)
+                    binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+                    bid = str(binding.get("decision_id") or "").strip()
                     if rnum > target_num and row.get("state") in {"applied", "effective"}:
                         row["state"] = "rolled_back"
                         row["revoked_at"] = now_iso
                         row["revoked_by"] = actor_id
                         row["revocation_reason"] = reason
-                        binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
-                        bid = str(binding.get("decision_id") or "").strip()
                         if bid and bid not in revoked_map:
                             revoked_map[bid] = {
                                 "revoked_at": now_iso,
@@ -4704,6 +4802,29 @@ class PersistentToolProfileRevisionOwner:
                                 "reason": f"rolled_back:{reason}",
                                 "governance_state": "rolled_back",
                             }
+                        if bid and applied_map.get(bid) == rid:
+                            applied_map.pop(bid, None)
+                    elif bid and bid in newly_revoked_map and row.get("state") in {"applied", "effective"}:
+                        row["state"] = "revoked"
+                        row["revoked_at"] = now_iso
+                        row["revoked_by"] = actor_id
+                        row["revocation_reason"] = str(
+                            newly_revoked_map[bid].get("reason") or "rollback_excluded_live_governance"
+                        )
+                        if applied_map.get(bid) == rid:
+                            applied_map.pop(bid, None)
+                    elif row.get("state") == "applied":
+                        row["state"] = "superseded"
+                        row["revoked_at"] = now_iso
+                        row["revoked_by"] = actor_id
+                        row["revocation_reason"] = f"superseded_by_rollback:{reason}"
+                        if bid and applied_map.get(bid) == rid:
+                            applied_map.pop(bid, None)
+                    elif rid == st.get("active_revision") and row.get("state") == "effective":
+                        row["state"] = "superseded"
+                        row["revoked_at"] = now_iso
+                        row["revoked_by"] = actor_id
+                        row["revocation_reason"] = f"superseded_by_rollback:{reason}"
                     updated_revs.append(row)
 
                 # Never resurrect revoked, expired, or terminal-P1 grants even if present on target_revision_id!
@@ -4732,15 +4853,34 @@ class PersistentToolProfileRevisionOwner:
                             "reason": f"rollback_excluded_request_{t_term}",
                             "governance_state": t_term,
                         }
-                revoked_set = set(revoked_map.keys())
+                effective_excluded_set = set(revoked_map.keys()) | extra_excluded_decisions
                 surviving_grants = _active_non_revoked_grants(
                     target,
-                    revoked_decisions=revoked_set,
+                    revoked_decisions=effective_excluded_set,
                     now=now_dt,
                 )
                 safe_profile = build_governed_persona_tool_profile(
                     extra_granted_tools=sorted(surviving_grants.keys()),
                     enable_native_search_and_subagent=_native_v3_enabled_for_revision(target, persona_id),
+                )
+                prev_allowed = list((prev_active_rev or {}).get("allowed_tools") or [])
+                prev_gs = (
+                    (prev_active_rev or {}).get("gateway_sync")
+                    if isinstance((prev_active_rev or {}).get("gateway_sync"), Mapping)
+                    else None
+                )
+                prev_must_exclude = (
+                    list(prev_gs.get("must_exclude_tools") or [])
+                    if prev_gs is not None and prev_gs.get("pending_retry") is True
+                    else []
+                )
+                removed_tools = sorted(
+                    (
+                        set(prev_allowed)
+                        | {str(t).strip() for t in prev_must_exclude if str(t).strip()}
+                        | {str(t).strip() for t in target_grants.keys() if str(t).strip()}
+                    )
+                    - set(safe_profile["allow"])
                 )
                 cfg_digest = persona_tool_profile_config_digest(safe_profile)
                 next_num = max([int(r.get("revision_number") or 0) for r in updated_revs], default=1) + 1
@@ -4758,7 +4898,7 @@ class PersistentToolProfileRevisionOwner:
                     "config_digest": cfg_digest,
                     "approved_delta": {
                         "added_tools": [],
-                        "removed_tools": [],
+                        "removed_tools": removed_tools,
                         "tool_pins": {},
                     },
                     "active_grants": surviving_grants,
@@ -4779,9 +4919,11 @@ class PersistentToolProfileRevisionOwner:
                 st["pending_revision"] = None
                 st["frozen_new_grants"] = bool(freeze_new_grants)
                 st["revoked_decisions"] = revoked_map
+                st["applied_decisions"] = applied_map
                 _prune_bounded_state(st)
                 out_holder["state"] = copy.deepcopy(st)
                 out_holder["rev"] = copy.deepcopy(rollback_rev)
+                out_holder["removed_tools"] = list(removed_tools)
                 return {
                     PROFILE_STATE_KEY: st,
                     "profile_revision": new_rev_id,
@@ -4809,8 +4951,33 @@ class PersistentToolProfileRevisionOwner:
 
         rev = out_holder["rev"]
         st = out_holder["state"]
-        snapshot = self._issue_capability_snapshot(
-            persona=persona,
+        removed_tools = list(out_holder.get("removed_tools") or [])
+        for nrev_dec, nrev_entry in newly_revoked_map.items():
+            nrev_req = self._resolve_request_id_for_decision(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=st,
+                decision_id=nrev_dec,
+            )
+            if not nrev_req:
+                continue
+            try:
+                self._record_request_apply_transition_if_non_terminal(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=nrev_req,
+                    status="revoked",
+                    actor_id=actor_id,
+                    profile_changed=False,
+                    governance_decision_state=str(nrev_entry.get("governance_state") or "revoked"),
+                    persona_summary="Capability grant revoked in Governance; excluded during rollback.",
+                )
+            except Exception:
+                pass
+
+        fresh_persona = self.personas.get(persona_id)
+        snapshot = self._issue_capability_snapshot_impl(
+            persona=fresh_persona,
             tenant_id=tenant_id,
             revision=rev,
             revoked_decisions=set((st.get("revoked_decisions") or {}).keys()),
@@ -4826,16 +4993,92 @@ class PersistentToolProfileRevisionOwner:
                 "exec": dict(rev["exec_policy"]),
                 **({"toolSearch": dict(rev["tool_search"])} if isinstance(rev.get("tool_search"), Mapping) else {}),
             }
+            target_grants = rev.get("active_grants") if isinstance(rev.get("active_grants"), Mapping) else {}
+            err_msg = ""
+            sync_receipt: Any = None
             try:
-                self._gateway_syncer(
-                    persona.model_dump(mode="json"),
+                sync_receipt = self._invoke_gateway_syncer(
+                    fresh_persona.model_dump(mode="json"),
                     tool_profile=safe_profile,
                     expected_revision=rev["revision_id"],
                     tenant_id=tenant_id,
-                    tool_grants=rev.get("active_grants") or {},
+                    tool_grants=target_grants,
+                    must_exclude_tools=removed_tools or None,
                 )
-                gateway_status = "synced"
-            except Exception:
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}:{exc}"
+
+            readback_ok = False
+            if not err_msg:
+                if (
+                    isinstance(sync_receipt, Mapping)
+                    and sync_receipt.get("verified") is True
+                    and str(sync_receipt.get("profile_revision") or "") == str(rev["revision_id"])
+                    and str(sync_receipt.get("config_digest") or "") == str(rev.get("config_digest") or "")
+                ):
+                    readback_ok = True
+                    receipt_tools = sync_receipt.get("allowed_tools")
+                    if isinstance(receipt_tools, list):
+                        readback_ok = readback_ok and (
+                            set(receipt_tools) == set(rev["allowed_tools"])
+                            and not any(t in receipt_tools for t in removed_tools)
+                        )
+                    receipt_grants = sync_receipt.get("pantheon_tool_grants")
+                    if isinstance(receipt_grants, Mapping):
+                        readback_ok = readback_ok and (
+                            set(receipt_grants.keys()) == set(target_grants.keys())
+                            and not any(t in receipt_grants for t in removed_tools)
+                        )
+                if not readback_ok:
+                    err_msg = "gateway_readback_mismatch"
+
+            if readback_ok:
+                attached = self._attach_revision_sync_cas(
+                    persona_id,
+                    rev["revision_id"],
+                    gateway_sync={
+                        "synced_at": _utc_now(self.now),
+                        "verified": True,
+                        "pending_retry": False,
+                        "config_digest": str(sync_receipt["config_digest"]),
+                        "verified_revision": str(sync_receipt["profile_revision"]),
+                        "verified_tools": list(sync_receipt.get("allowed_tools") or rev["allowed_tools"]),
+                        "excluded_tools_verified": list(sync_receipt.get("excluded_tools_verified") or removed_tools),
+                    },
+                    actor_id=actor_id,
+                    require_active=True,
+                    allow_downgrade_verified=True,
+                )
+                if attached:
+                    gateway_status = "synced"
+                else:
+                    reconciled_persona = self.personas.get(persona_id)
+                    reconciled_state = self._ensure_state_dict(reconciled_persona)
+                    self._reconcile_gateway_to_owner_active(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        fallback_persona=reconciled_persona,
+                        fallback_state=reconciled_state,
+                        actor_id=actor_id,
+                        extra_exclude_tools=removed_tools,
+                        _allow_converge=False,
+                    )
+                    gateway_status = "deferred_owner_rolled_back"
+            else:
+                self._attach_revision_sync_cas(
+                    persona_id,
+                    rev["revision_id"],
+                    gateway_sync={
+                        "attempted_at": _utc_now(self.now),
+                        "verified": False,
+                        "pending_retry": True,
+                        "last_error": err_msg[:180],
+                        "must_exclude_tools": removed_tools,
+                    },
+                    actor_id=actor_id,
+                    require_active=True,
+                    allow_downgrade_verified=True,
+                )
                 gateway_status = "deferred_owner_rolled_back"
 
         return {
