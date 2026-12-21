@@ -162,7 +162,7 @@
       "finding": "Natural meeting pairs, corporate actions, binding replacements holding positions, fresh paper fills/refusals, and active member books remain non-blocking post-deploy monitoring under AGENTS 2026-12-20. This PR provides deterministic offline verification and does not claim hosted acceptance."
     }
   ],
-  "base_sha": "6a5b518e423a743146a867279aec86cb90cbf7d5",
+  "base_sha": "9141763a8735943d3af6b66bf5fc57485a4e29b7",
   "tested_source_sha": "d66b71947a636be7fafc0c472240230be8467341",
   "source_blobs": {
     "acceptance/meeting_action_followthrough.py": "a82f4f015c00a97ec74899a81b53c30608bac917",
