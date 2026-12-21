@@ -212,3 +212,61 @@ def test_all_empty_source_counts_survive_stage_tail(probe):
     tail = stage._clip(output)
     assert '"detail_truncated":"yes"' in tail
     assert '"diagnostics":' + json.dumps(diag, sort_keys=True, separators=(",", ":")) in tail
+
+
+@pytest.mark.parametrize("pages,texts,expected", [
+    ("abc", ("台積電公布營收", "台積電提高資本支出", "大盤收盤"), (3, 2, None)),
+    ("abc", ("2330 月營收", "2330.TW 法說會", "大盤收盤"), (3, 2, None)),
+    ("abc", ("台積電公布營收", "2330 股價", "大盤收盤"), (3, 2, None)),
+    ("aac", ("台積電公布營收", "2330 股價", "大盤收盤"), (2, 1, "insufficient_excerpts")),
+    ("abc", ("台積電 EPS", "台積電   eps", "大盤收盤"), (2, 1, "insufficient_excerpts")),
+    ("abc", ("鴻海公布營收", "2317 股價", "大盤收盤"), (3, 0, "insufficient_term_matches")),
+    ("abc", ("台積電公布營收", "2330 股價", "   "), (2, 2, "insufficient_excerpts")),
+])
+def test_fixed_relevance_cohort_through_both_projections(probe, monkeypatch, pages, texts, expected):
+    """Only fixed owner responses enter this cohort. No historical case contributes a pass."""
+    from datetime import datetime, timezone
+
+    from services.control_plane.bff.agora.committee.owner import project_packet
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+
+    def owner(endpoint, path, **kwargs):
+        if path != "/api/search/v2/query":
+            raise composer.OwnerUnavailable("owner_unconfigured")
+        assert kwargs["body"]["keyword_terms"] == ["台積電", "2330"]
+        return {"results": [
+            {"result_id": f"ko-{i}", "answer_context": text,
+             "matched_items": [{"content_ref": "urn:page:" + page}]}
+            for i, (page, text) in enumerate(zip(pages, texts))
+        ]}
+
+    monkeypatch.setattr(composer, "http_json", owner)
+    saved = composer.compose_case_file(
+        composer.Subject("research_demand", "p", "tenant-a", "a", underlyings=("2330.TWSE",)),
+        composer.Caller("reader", ("researcher",), "session"), composer.Owners(),
+        now=lambda: datetime(2026, 12, 15, tzinfo=timezone.utc))
+    packet = {"tenant_id": "tenant-a", "persona_ids": ["p"],
+              "persona_cycle": {"case_files": {saved["case_file_id"]: saved}}}
+    view = project_packet(packet)
+    meeting = shape_meeting_detail({"meeting_id": "m", "case_file": saved}, is_operator=False,
+                                   caller_user_id="reader", snapshot_at=saved["composed_at"])
+    report = read(probe, view["case_files"], meeting["evidence_search"])
+    assert [row["kind"] for row in report["case_files"]] == ["meeting", "daily_cycle"]
+    for row in report["case_files"]:
+        assert (row["distinct_pages"], row["term_matches"], row.get("why")) == expected
+    assert report["passed"] == (expected[2] is None)
+    foreign = project_packet({**packet, "tenant_id": "tenant-b"})
+    assert foreign["status"] == "unavailable" and "case_files" not in foreign
+    assert not probe._case_files({"case_file_view": foreign})
+
+
+@pytest.mark.parametrize("change", [{"excerpt": None}, {"excerpt": "   "}, {"item_id": None}])
+def test_missing_third_excerpt_cannot_make_two_matches_pass(probe, change):
+    report = read(probe, [case("missing", [*GOOD[:2], {**GOOD[2], **change}])])
+    assert not report["passed"] and report["case_files"][0]["why"] == "insufficient_excerpts"
+
+
+def test_bad_term_list_cannot_match_by_individual_character(probe):
+    report = read(probe, [case("missing", question={"version": probe.QUESTION_VERSION,
+                                                    "keyword_terms": "topic"})])
+    assert not report["passed"] and report["case_files"][0]["why"] == "insufficient_term_matches"
