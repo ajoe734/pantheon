@@ -159,8 +159,8 @@ def run(fetch, expected, *, owner_read, pool_policy_reader=None, now=None, evide
 
 def replay(bundle):
     """Run deterministic offline L15 isolated risk-profile replay with zero network calls."""
-    def invalid(reason):
-        return 1, {
+    def invalid(reason, *, source=None):
+        report = {
             "passed": False,
             "checked": 0,
             "personas": {},
@@ -169,6 +169,9 @@ def replay(bundle):
                 False, evidence_mode="deterministic_replay"
             ),
         }
+        if source is not None:
+            report["input_source"] = source
+        return 1, report
 
     if not isinstance(bundle, dict):
         return invalid("not_object")
@@ -176,13 +179,14 @@ def replay(bundle):
     responses = bundle.get("responses")
     if not isinstance(input_source, str) or not input_source.strip() or not isinstance(responses, dict):
         return invalid("bundle_contract")
+    source = input_source.strip()
     raw_now = bundle.get("now")
     try:
         parsed_now = datetime.fromisoformat(str(raw_now).replace("Z", "+00:00"))
         if parsed_now.tzinfo is None:
             raise ValueError("tz_missing")
     except (ValueError, TypeError):
-        return invalid("now")
+        return invalid("now", source=source)
     raw_ids = bundle.get("expected_persona_ids")
     if raw_ids is None or (isinstance(raw_ids, str) and not raw_ids.strip()) or raw_ids == []:
         return 77, {
@@ -192,7 +196,7 @@ def replay(bundle):
             "personas": {},
             "failed": [],
             "reason": "explicit_isolated_personas_required",
-            "input_source": input_source.strip(),
+            "input_source": source,
             "verification_boundary": _verification_boundary(
                 False,
                 skipped=True,
@@ -201,18 +205,17 @@ def replay(bundle):
             ),
         }
     if isinstance(raw_ids, str):
-        expected = tuple(item.strip() for item in raw_ids.split(",") if item.strip())
+        items = [item.strip() for item in raw_ids.split(",")]
+        expected = () if any(not item for item in items) else tuple(items)
     elif isinstance(raw_ids, list) and all(isinstance(item, str) for item in raw_ids):
-        if any(not item.strip() for item in raw_ids):
-            expected = ()
-        else:
-            expected = tuple(item.strip() for item in raw_ids)
+        items = [item.strip() for item in raw_ids]
+        expected = () if any(not item for item in items) else tuple(items)
     else:
-        return invalid("expected_persona_ids")
+        return invalid("expected_persona_ids", source=source)
     owner_reads = bundle.get("owner_reads", {})
     pool_policies = bundle.get("pool_policies")
     if not isinstance(owner_reads, dict) or (pool_policies is not None and not isinstance(pool_policies, dict)):
-        return invalid("owner_reads")
+        return invalid("owner_reads", source=source)
 
     def fetch(path):
         if path not in responses or not isinstance(responses[path], dict):
@@ -244,11 +247,9 @@ def replay(bundle):
             now=parsed_now,
             evidence_mode="deterministic_replay",
         )
-    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-        code, report = invalid("evaluation_error")
-        report["input_source"] = input_source.strip()
-        return code, report
-    report["input_source"] = input_source.strip()
+    except Exception:
+        return invalid("evaluation_error", source=source)
+    report["input_source"] = source
     return (0 if report["passed"] else 1), report
 
 

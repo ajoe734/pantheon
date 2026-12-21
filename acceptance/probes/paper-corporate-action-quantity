@@ -51,7 +51,10 @@ NATURAL_WAIT_CODES = frozenset({
     "no_target_persona_active_paper_binding",
     "no_held_or_parked_taiwan_symbol_yet",
     "no_held_or_parked_corporate_action_event_yet",
+})
+DATA_SOURCE_UNAVAILABLE_CODES = frozenset({
     "corporate_action_store_unavailable",
+    "paper_corporate_action_read_only_inputs_unavailable",
 })
 
 
@@ -67,6 +70,7 @@ def _verification_boundary(status: str, code: str = "", *, evidence_mode: str = 
         "operational_monitoring": {
             "non_blocking": True,
             "natural_event_wait": code in NATURAL_WAIT_CODES,
+            "data_source_unavailable": code in DATA_SOURCE_UNAVAILABLE_CODES,
             "reasons": reasons,
         },
         "historical_verdict_preserved": status,
@@ -640,8 +644,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.snapshot:
             payload["input_source"] = "offline_snapshot_replay"
-    except (ValueError, KeyError, TypeError, OSError):
-        print(json.dumps({
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        error_payload = {
             "status": "failed",
             "code": "paper_corporate_action_probe_audit_failed",
             "verification_boundary": _verification_boundary(
@@ -649,7 +653,10 @@ def main(argv: list[str] | None = None) -> int:
                 "paper_corporate_action_probe_audit_failed",
                 evidence_mode=mode,
             ),
-        }))
+        }
+        if args.snapshot:
+            error_payload["input_source"] = "offline_snapshot_replay"
+        print(json.dumps(error_payload))
         return 1
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return code

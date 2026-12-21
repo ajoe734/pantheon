@@ -229,6 +229,37 @@ def test_profile_verification_boundary_and_replay_cli_controls(tmp_path):
         assert out_skip["verification_boundary"]["blocking"] is False
         assert out_skip["verification_boundary"]["not_applicable_reasons"] == ["explicit_isolated_personas_required"]
 
+    # CSV with empty items and list with empty item must fail closed (align with #9096 _state_inputs)
+    for raw_ids in ("fixture-persona,", "fixture-persona,, ,", ",fixture-persona", ",", ["fixture-persona", ""]):
+        p = tmp_path / "empty_item_ids.json"
+        p.write_text(json.dumps({
+            "input_source": "isolated_empty_item_ids_replay",
+            "now": NOW.isoformat(),
+            "expected_persona_ids": raw_ids,
+            "responses": fixture(False),
+        }), encoding="utf-8")
+        res_empty_item = cli(p)
+        out_empty_item = json.loads(res_empty_item.stdout)
+        assert res_empty_item.returncode == 1, (raw_ids, out_empty_item)
+        assert out_empty_item["passed"] is False
+        assert out_empty_item["failed"] == ["explicit_isolated_personas_required_max_three"]
+        assert out_empty_item["input_source"] == "isolated_empty_item_ids_replay"
+        assert out_empty_item["verification_boundary"]["blocking"] is True
+        assert out_empty_item["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid single-item CSV string passes with hosted_acceptance_claim False
+    csv_ok_path = tmp_path / "valid_csv.json"
+    csv_ok_path.write_text(json.dumps({
+        "input_source": "isolated_paper_replay_csv",
+        "now": NOW.isoformat(),
+        "expected_persona_ids": "fixture-persona",
+        "responses": fixture(False),
+    }), encoding="utf-8")
+    res_csv_ok = cli(csv_ok_path)
+    out_csv_ok = json.loads(res_csv_ok.stdout)
+    assert res_csv_ok.returncode == 0 and out_csv_ok["passed"] is True, out_csv_ok
+    assert out_csv_ok["verification_boundary"]["hosted_acceptance_claim"] is False
+
     # Invalid cases: >3 personas, duplicate, live account, rejected approval
     for label, expected_ids, mutate in (
         ("too_many", ["p1", "p2", "p3", "p4"], None),
@@ -438,6 +469,56 @@ def test_member_book_official_open_replay_cli_missing_empty_invalid_and_valid(tm
     assert res_stale.returncode == 77 and out_stale["skipped"] is True
     assert out_stale["reason"] == "member_books_pending_the_latest_official_bar"
     assert out_stale["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Watermark older than fixed MIN_WATERMARK (2026-12-03) stays pending/77 with books_checked=0
+    old_wm_path = tmp_path / "oo_old_wm.json"
+    old_wm_path.write_text(json.dumps({
+        "input_source": "synthetic_old_watermark_replay",
+        "now": probe_now,
+        "responses": make_responses("2026-12-02", 217.5),
+    }), encoding="utf-8")
+    res_old_wm = cli(old_wm_path)
+    out_old_wm = json.loads(res_old_wm.stdout)
+    assert res_old_wm.returncode == 77 and out_old_wm["skipped"] is True and out_old_wm["passed"] is False
+    assert out_old_wm["books_checked"] == 0
+    assert out_old_wm["reason"] == "member_books_pending_the_latest_official_bar"
+    assert out_old_wm["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Bundle attempting to relax fixed MIN_WATERMARK must be rejected (exit 1, even with mismatched fill price)
+    for label, fill_price in (("matching_price", 217.5), ("mismatched_price", 216.0)):
+        override_path = tmp_path / f"oo_override_{label}.json"
+        override_path.write_text(json.dumps({
+            "input_source": f"synthetic_wm_override_{label}",
+            "now": probe_now,
+            "minimum_watermark": "2026-12-01",
+            "responses": make_responses("2026-12-02", fill_price),
+        }), encoding="utf-8")
+        res_override = cli(override_path)
+        out_override = json.loads(res_override.stdout)
+        assert res_override.returncode == 1, (label, out_override)
+        assert out_override["passed"] is False and out_override["skipped"] is False
+        assert out_override["books_checked"] == 0
+        assert "reason" not in out_override
+        assert out_override["failed"] == {"_replay": ["replay_bundle_invalid:minimum_watermark_override_forbidden"]}
+        assert out_override["input_source"] == f"synthetic_wm_override_{label}"
+        assert out_override["verification_boundary"]["blocking"] is True
+        assert out_override["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid contract with empty responses returns structured failed JSON preserving input_source
+    empty_resp_oo = tmp_path / "oo_empty_responses.json"
+    empty_resp_oo.write_text(json.dumps({
+        "input_source": "synthetic_oo_empty_responses",
+        "now": probe_now,
+        "responses": {},
+    }), encoding="utf-8")
+    res_oo_empty_resp = cli(empty_resp_oo)
+    out_oo_empty_resp = json.loads(res_oo_empty_resp.stdout)
+    assert res_oo_empty_resp.returncode == 1
+    assert out_oo_empty_resp["passed"] is False and "reason" not in out_oo_empty_resp
+    assert out_oo_empty_resp["failed"] == {"_replay": ["replay_bundle_invalid:evaluation_error"]}
+    assert out_oo_empty_resp["input_source"] == "synthetic_oo_empty_responses"
+    assert out_oo_empty_resp["verification_boundary"]["blocking"] is True
+    assert out_oo_empty_resp["verification_boundary"]["hosted_acceptance_claim"] is False
 
     # Settlement price mismatch -> exit 1, no top-level reason
     mismatch_path = tmp_path / "oo_mismatch.json"

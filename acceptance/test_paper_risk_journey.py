@@ -492,6 +492,21 @@ def test_journey_replay_cli_missing_empty_invalid_and_valid(tmp_path):
     assert out_ok["verification_boundary"]["blocking"] is False
     assert out_ok["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is False
 
+    # Valid contract with empty responses -> exit 1, evaluation_error, preserving input_source
+    empty_resp_bundle = _journey_replay_bundle(fixture())
+    empty_resp_bundle["responses"] = {}
+    empty_resp_path = tmp_path / "empty_responses.json"
+    empty_resp_path.write_text(json.dumps(empty_resp_bundle), encoding="utf-8")
+    res_empty_resp = cli(empty_resp_path)
+    out_empty_resp = json.loads(res_empty_resp.stdout)
+    assert res_empty_resp.returncode == 1
+    assert out_empty_resp["verdict"] == "failed" and out_empty_resp["passed"] is False
+    assert out_empty_resp["failed"] == ["replay_bundle_invalid:evaluation_error"]
+    assert out_empty_resp["input_source"] == "synthetic_l06_journey_replay"
+    assert out_empty_resp["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_empty_resp["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_empty_resp["verification_boundary"]["blocking"] is True
+
     # Oversized --replay bundle uses bounded read(MAX_BYTES + 1) and fails cleanly
     assert "read_bytes(" not in probe_path.read_text(encoding="utf-8")
     oversized = tmp_path / "oversized_journey.json"
@@ -536,6 +551,8 @@ def test_corporate_action_probe_replay_cli_missing_pending_invalid_and_valid(tmp
     assert out_unavail["verification_boundary"]["not_applicable_reasons"] == [
         "paper_corporate_action_read_only_inputs_unavailable"
     ]
+    assert out_unavail["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is False
+    assert out_unavail["verification_boundary"]["operational_monitoring"]["data_source_unavailable"] is True
 
     ca_root = tmp_path / "market_data_store"
     state_root = tmp_path / "ledgers"
@@ -688,8 +705,49 @@ def test_corporate_action_probe_replay_cli_missing_pending_invalid_and_valid(tmp
     assert out_pre["code"] == "no_held_or_parked_corporate_action_event_yet"
     assert out_pre["input_source"] == "offline_snapshot_replay"
     assert out_pre["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is True
+    assert out_pre["verification_boundary"]["operational_monitoring"]["data_source_unavailable"] is False
     assert out_pre["verification_boundary"]["hosted_acceptance_claim"] is False
     assert out_pre["verification_boundary"]["blocking"] is False
+
+    # Missing or unreadable SQLite corporate-action store stays pending/77 with
+    # natural_event_wait=False and data_source_unavailable=True (never treated as no-event wait)
+    missing_ca_root = tmp_path / "missing_ca_store"
+    missing_ca_root.mkdir(parents=True, exist_ok=True)
+    corrupt_ca_root = tmp_path / "corrupt_ca_store"
+    corrupt_db = corrupt_ca_root / "normalized" / "tw_corporate_action" / "actions.sqlite3"
+    corrupt_db.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_db.write_bytes(b"not-a-sqlite-db")
+    for label, store_root in (("missing_store", missing_ca_root), ("corrupt_sqlite", corrupt_ca_root)):
+        res_store = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(ca_probe_path),
+                "--state-root",
+                str(state_root),
+                "--corporate-action-root",
+                str(store_root),
+                "--snapshot",
+                str(snapshot_path),
+                "--as-of",
+                "2025-06-18",
+            ],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        out_store = json.loads(res_store.stdout)
+        assert res_store.returncode == 77, (label, out_store)
+        assert out_store["status"] == "pending"
+        assert out_store["code"] == "corporate_action_store_unavailable"
+        assert out_store["input_source"] == "offline_snapshot_replay"
+        assert out_store["verification_boundary"]["historical_verdict_preserved"] == "pending"
+        assert out_store["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out_store["verification_boundary"]["blocking"] is False
+        assert out_store["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is False
+        assert out_store["verification_boundary"]["operational_monitoring"]["data_source_unavailable"] is True
+        assert out_store["verification_boundary"]["not_applicable_reasons"] == ["corporate_action_store_unavailable"]
 
     # On ex-date before adjustment -> exit 1 (mismatch detected)
     res_mismatch = ca_cli("--snapshot", str(snapshot_path), "--as-of", "2025-06-18")

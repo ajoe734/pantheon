@@ -108,7 +108,26 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(json.dumps(report, sort_keys=True))
             return 1
-        report = module.replay_chain(bundle)
+        try:
+            report = module.replay_chain(bundle)
+        except Exception:
+            report = {
+                "passed": False,
+                "pending": False,
+                "verdict": "unavailable",
+                "failed": [],
+                "unavailable": ["Replay:evaluation_error"],
+                "pending_observations": [],
+                "tickets": [],
+                "denied": [],
+                "verification_boundary": module.build_verification_boundary(
+                    "unavailable", evidence_mode="deterministic_replay"
+                ),
+            }
+            if isinstance(bundle, dict) and isinstance(bundle.get("input_source"), str) and bundle["input_source"].strip():
+                report["input_source"] = bundle["input_source"].strip()
+            print(json.dumps(report, sort_keys=True))
+            return 1
         print(json.dumps(report, sort_keys=True))
         return 0 if report["passed"] else 77 if report["pending"] else 1
     m1 = os.environ.get("ACCEPTANCE_MEETING_ACTION_M1", "").strip()

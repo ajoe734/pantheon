@@ -541,12 +541,11 @@ def _verification_boundary(report, *, evidence_mode="hosted_live"):
     }
 
 
-def _book_pending(ref, book, observed_at, now, *, min_watermark=None):
+def _book_pending(ref, book, observed_at, now):
     """The pending entry of one book (never a failure), or None when the book is judged."""
-    floor = MIN_WATERMARK if min_watermark is None else min_watermark
     latest = _latest(book)
-    if latest is None or latest < floor:
-        return f"{ref}:official_watermark_stale:latest_official_bar={latest or 'missing'}:minimum={floor}"
+    if latest is None or latest < MIN_WATERMARK:
+        return f"{ref}:official_watermark_stale:latest_official_bar={latest or 'missing'}:minimum={MIN_WATERMARK}"
     sessions = sorted({_session(f.get("fill_time")) for f in book.get("fills") or [] if isinstance(f, dict)} - {None})
     if len(sessions) >= 2 and latest < sessions[-2]:
         return (f"{ref}:official_watermark_behind_fills:latest_official_bar={latest}"
@@ -558,10 +557,9 @@ def _book_pending(ref, book, observed_at, now, *, min_watermark=None):
     return None
 
 
-def run(fetch, *, now=None, evidence_mode="hosted_live", minimum_watermark=None) -> dict:
+def run(fetch, *, now=None, evidence_mode="hosted_live") -> dict:
     if evidence_mode not in VALID_EVIDENCE_MODES:
         raise ValueError("invalid_evidence_mode")
-    min_wm = MIN_WATERMARK if minimum_watermark is None else minimum_watermark
     now = now or datetime.now(timezone.utc)
     personas = _all_personas(fetch)
     trading, observed_at_by_persona, failed, read = {}, {}, {}, 0
@@ -596,7 +594,7 @@ def run(fetch, *, now=None, evidence_mode="hosted_live", minimum_watermark=None)
         obs_at = observed_at_by_persona.get(pid)
         ready = []
         for ref, book in books:
-            why = _book_pending(ref, book, obs_at, now, min_watermark=min_wm)
+            why = _book_pending(ref, book, obs_at, now)
             if why:
                 pending.setdefault(pid, []).append(why)
             else:
@@ -628,7 +626,7 @@ def run(fetch, *, now=None, evidence_mode="hosted_live", minimum_watermark=None)
     for pid in trading:
         results[pid] = ("failed" if pid in failed else "pending" if pid in pending
                         else "no_active_members" if pid in empty_pools else "ok")
-    report = {"probe_time": now.isoformat(), "minimum_watermark": min_wm,
+    report = {"probe_time": now.isoformat(), "minimum_watermark": MIN_WATERMARK,
               "latest_official_bar": max(bars) if bars else None,
               "personas_listed": len(personas), "personas_read": read, "trading_personas": len(trading),
               "books_expected": expected, "books_checked": checked, "results": dict(sorted(results.items())),
@@ -654,7 +652,7 @@ def run(fetch, *, now=None, evidence_mode="hosted_live", minimum_watermark=None)
 
 def replay(bundle):
     """Run deterministic offline L15 member-book official-open replay with zero network calls."""
-    def invalid(reason):
+    def invalid(reason, *, source=None):
         report = {
             "passed": False,
             "skipped": False,
@@ -667,6 +665,8 @@ def replay(bundle):
             "decision_not_judged_multi_member": [],
             "open_mismatch": [],
         }
+        if source is not None:
+            report["input_source"] = source
         report["verification_boundary"] = _verification_boundary(report, evidence_mode="deterministic_replay")
         return report
 
@@ -676,12 +676,12 @@ def replay(bundle):
     responses = bundle.get("responses")
     if not isinstance(input_source, str) or not input_source.strip() or not isinstance(responses, dict):
         return invalid("bundle_contract")
+    source = input_source.strip()
+    if "minimum_watermark" in bundle:
+        return invalid("minimum_watermark_override_forbidden", source=source)
     parsed_now = _instant(bundle.get("now"))
     if parsed_now is None:
-        return invalid("now")
-    min_wm = bundle.get("minimum_watermark")
-    if min_wm is not None and (not isinstance(min_wm, str) or not min_wm.strip()):
-        return invalid("minimum_watermark")
+        return invalid("now", source=source)
 
     def fetch(path):
         if path not in responses or not isinstance(responses[path], dict):
@@ -689,11 +689,10 @@ def replay(bundle):
         return copy.deepcopy(responses[path])
 
     try:
-        report = run(fetch, now=parsed_now, evidence_mode="deterministic_replay",
-                     minimum_watermark=min_wm.strip() if isinstance(min_wm, str) else None)
-    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-        return invalid("evaluation_error")
-    report["input_source"] = input_source.strip()
+        report = run(fetch, now=parsed_now, evidence_mode="deterministic_replay")
+    except Exception:
+        return invalid("evaluation_error", source=source)
+    report["input_source"] = source
     return report
 
 

@@ -249,8 +249,8 @@ def check(fetch, manifest_fetch, source_read, *, expected=binding.DEFAULT_PERSON
 
 def replay(bundle):
     """Run deterministic offline L06 paper-risk-journey replay with zero network calls."""
-    def invalid(reason):
-        return {
+    def invalid(reason, *, source=None):
+        report = {
             "passed": False,
             "verdict": "failed",
             "exit_code": 1,
@@ -260,33 +260,37 @@ def replay(bundle):
                 "failed", [], evidence_mode="deterministic_replay"
             ),
         }
+        if source is not None:
+            report["input_source"] = source
+        return report
 
     if not isinstance(bundle, dict):
         return invalid("not_object")
     input_source = bundle.get("input_source")
     if not isinstance(input_source, str) or not input_source.strip():
         return invalid("input_source")
+    source = input_source.strip()
     try:
         parsed_now = timestamp(bundle.get("now", ""))
     except (ValueError, TypeError, AttributeError):
-        return invalid("now")
+        return invalid("now", source=source)
     backend_sha = bundle.get("backend_sha")
     frontend_sha = bundle.get("frontend_sha")
     if not isinstance(backend_sha, str) or not isinstance(frontend_sha, str):
-        return invalid("sha_pair")
+        return invalid("sha_pair", source=source)
     expected = bundle.get("expected")
     if (not isinstance(expected, list) or not expected or len(expected) > 10
             or not all(isinstance(pid, str) and pid.strip() for pid in expected)
             or len(set(expected)) != len(expected)):
-        return invalid("expected")
+        return invalid("expected", source=source)
     manifest = bundle.get("manifest")
     responses = bundle.get("responses")
     sources = bundle.get("sources")
     pool_policies = bundle.get("pool_policies")
     if not isinstance(manifest, dict) or not isinstance(responses, dict) or not isinstance(sources, dict):
-        return invalid("payloads")
+        return invalid("payloads", source=source)
     if pool_policies is not None and not isinstance(pool_policies, dict):
-        return invalid("pool_policies")
+        return invalid("pool_policies", source=source)
 
     def fetch(path):
         if path not in responses or not isinstance(responses[path], dict):
@@ -317,12 +321,12 @@ def replay(bundle):
             pool_policy_reader=pool_reader,
             now=parsed_now,
         )
-    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-        return invalid("evaluation_error")
+    except Exception:
+        return invalid("evaluation_error", source=source)
     report["verification_boundary"] = _verification_boundary(
         report["verdict"], report["pending"], evidence_mode="deterministic_replay"
     )
-    report["input_source"] = input_source.strip()
+    report["input_source"] = source
     return report
 
 
@@ -358,7 +362,7 @@ def main(argv=None):
             return 1
         try:
             report = replay(bundle)
-        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        except Exception:
             report = {
                 "passed": False,
                 "verdict": "failed",
@@ -369,6 +373,8 @@ def main(argv=None):
                     "failed", [], evidence_mode="deterministic_replay"
                 ),
             }
+            if isinstance(bundle, dict) and isinstance(bundle.get("input_source"), str) and bundle["input_source"].strip():
+                report["input_source"] = bundle["input_source"].strip()
         print(json.dumps(report, sort_keys=True, ensure_ascii=False))
         return report["exit_code"]
     required = ("ACCEPTANCE_FE_URL", "ACCEPTANCE_BACKEND_SHA", "ACCEPTANCE_FRONTEND_SHA")

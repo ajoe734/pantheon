@@ -1169,8 +1169,8 @@ def _replay_fetch(docs: Mapping[str, Any]) -> Fetch:
 
 def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
     """Run deterministic offline L15 meeting-action replay with zero network calls."""
-    def invalid(reason: str) -> dict[str, Any]:
-        return {
+    def invalid(reason: str, *, source: str | None = None) -> dict[str, Any]:
+        report = {
             "passed": False,
             "pending": False,
             "verdict": "unavailable",
@@ -1183,6 +1183,9 @@ def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
                 "unavailable", evidence_mode="deterministic_replay"
             ),
         }
+        if source is not None:
+            report["input_source"] = source
+        return report
 
     if not isinstance(bundle, Mapping):
         return invalid("invalid_bundle_contract")
@@ -1190,10 +1193,11 @@ def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
     operator_docs = bundle.get("operator_responses")
     if not isinstance(input_source, str) or not input_source.strip() or not isinstance(operator_docs, Mapping):
         return invalid("invalid_bundle_contract")
+    source = input_source.strip()
     m1 = bundle.get("m1")
     m2 = bundle.get("m2")
     if (m1 is not None and not isinstance(m1, str)) or (m2 is not None and not isinstance(m2, str)):
-        return invalid("invalid_bundle_contract")
+        return invalid("invalid_bundle_contract", source=source)
     raw_scope = bundle.get("scope")
     if raw_scope is None:
         scope = None
@@ -1201,69 +1205,78 @@ def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
           and all(isinstance(v, str) and v.strip() for v in raw_scope)):
         scope = tuple(v.strip() for v in raw_scope)
     else:
-        return invalid("invalid_bundle_contract")
+        return invalid("invalid_bundle_contract", source=source)
     raw_packets = bundle.get("packet_ids")
     if raw_packets is None:
         packet_ids = None
     elif isinstance(raw_packets, list) and all(isinstance(p, str) for p in raw_packets):
         packet_ids = list(raw_packets)
     else:
-        return invalid("invalid_bundle_contract")
+        return invalid("invalid_bundle_contract", source=source)
     viewer_docs = bundle.get("viewer_responses")
     if viewer_docs is not None and not isinstance(viewer_docs, Mapping):
-        return invalid("invalid_bundle_contract")
+        return invalid("invalid_bundle_contract", source=source)
     in_round_cfg = bundle.get("in_round")
-    if in_round_cfg is not None and not isinstance(in_round_cfg, Mapping):
-        return invalid("invalid_bundle_contract")
-
-    operator_fetch = _replay_fetch(operator_docs)
-    report = check_chain(
-        operator_fetch,
-        m1.strip() if isinstance(m1, str) and m1.strip() else None,
-        m2.strip() if isinstance(m2, str) and m2.strip() else None,
-        expected_scope=scope,
-        packet_ids=packet_ids,
-        evidence_mode="deterministic_replay",
-    )
-    if report.get("tickets"):
-        if viewer_docs is None:
-            report["unavailable"].append("Replay:viewer_responses_missing")
-            report["passed"], report["pending"] = False, False
-        elif scope is not None:
-            report = check_viewer_negative(_replay_fetch(viewer_docs), report, scope)
     if in_round_cfg is not None:
-        inround = check_in_round_evidence(
+        if not isinstance(in_round_cfg, Mapping):
+            return invalid("invalid_bundle_contract", source=source)
+        in_round_mid = in_round_cfg.get("meeting_id")
+        in_round_ticket = in_round_cfg.get("expected_ticket")
+        if ((in_round_mid is not None and not isinstance(in_round_mid, str))
+                or (in_round_ticket is not None and not isinstance(in_round_ticket, Mapping))):
+            return invalid("invalid_bundle_contract", source=source)
+
+    try:
+        operator_fetch = _replay_fetch(operator_docs)
+        report = check_chain(
             operator_fetch,
-            in_round_cfg.get("meeting_id"),
+            m1.strip() if isinstance(m1, str) and m1.strip() else None,
+            m2.strip() if isinstance(m2, str) and m2.strip() else None,
             expected_scope=scope,
-            expected_ticket=in_round_cfg.get("expected_ticket"),
+            packet_ids=packet_ids,
+            evidence_mode="deterministic_replay",
         )
-        report["in_round_evidence"] = inround
-        report["failed"] = list(report.get("failed") or []) + [
-            f"in_round_evidence:{x}" for x in inround.get("failed") or []
-        ]
-        report["unavailable"] = list(report.get("unavailable") or []) + [
-            f"in_round_evidence:{x}" for x in inround.get("unavailable") or []
-        ]
-        if inround.get("pending") and report.get("passed"):
-            report["passed"], report["pending"] = False, True
-        elif not inround.get("passed") and not inround.get("pending"):
-            report["passed"], report["pending"] = False, False
-    report["denied"] = [s for s in (report.get("unavailable") or []) if s.endswith((":http_401", ":http_403"))]
-    report["verdict"] = (
-        "violation" if report["failed"]
-        else "denied" if report["denied"]
-        else "unavailable" if report["unavailable"]
-        else "pending" if report["pending"]
-        else "passed"
-    )
-    report["input_source"] = input_source.strip()
-    report["verification_boundary"] = build_verification_boundary(
-        report["verdict"],
-        evidence_mode="deterministic_replay",
-        pending_observations=report.get("pending_observations") or [],
-        not_applicable_reasons=_not_applicable_reasons(report),
-    )
+        if report.get("tickets"):
+            if viewer_docs is None:
+                report["unavailable"].append("Replay:viewer_responses_missing")
+                report["passed"], report["pending"] = False, False
+            elif scope is not None:
+                report = check_viewer_negative(_replay_fetch(viewer_docs), report, scope)
+        if in_round_cfg is not None:
+            inround = check_in_round_evidence(
+                operator_fetch,
+                in_round_cfg.get("meeting_id"),
+                expected_scope=scope,
+                expected_ticket=in_round_cfg.get("expected_ticket"),
+            )
+            report["in_round_evidence"] = inround
+            report["failed"] = list(report.get("failed") or []) + [
+                f"in_round_evidence:{x}" for x in inround.get("failed") or []
+            ]
+            report["unavailable"] = list(report.get("unavailable") or []) + [
+                f"in_round_evidence:{x}" for x in inround.get("unavailable") or []
+            ]
+            if inround.get("pending") and report.get("passed"):
+                report["passed"], report["pending"] = False, True
+            elif not inround.get("passed") and not inround.get("pending"):
+                report["passed"], report["pending"] = False, False
+        report["denied"] = [s for s in (report.get("unavailable") or []) if s.endswith((":http_401", ":http_403"))]
+        report["verdict"] = (
+            "violation" if report["failed"]
+            else "denied" if report["denied"]
+            else "unavailable" if report["unavailable"]
+            else "pending" if report["pending"]
+            else "passed"
+        )
+        report["input_source"] = source
+        report["verification_boundary"] = build_verification_boundary(
+            report["verdict"],
+            evidence_mode="deterministic_replay",
+            pending_observations=report.get("pending_observations") or [],
+            not_applicable_reasons=_not_applicable_reasons(report),
+        )
+    except Exception:
+        return invalid("evaluation_error", source=source)
     return report
 
 

@@ -1411,6 +1411,33 @@ def test_meeting_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):
         assert out_broken["verification_boundary"]["blocking"] is True
         assert out_broken["verification_boundary"]["hosted_acceptance_claim"] is False
 
+    # Malformed viewer roles or invalid in_round fields must emit structured unavailable/1 (no traceback)
+    bad_roles = copy.deepcopy(valid_bundle)
+    bad_roles["viewer_responses"]["/bff/me"]["data"]["roles"] = [{}]
+    res_roles = _run_maf_replay_cli(tmp_path, json.dumps(bad_roles))
+    assert res_roles.returncode == 1 and res_roles.stderr == ""
+    out_roles = json.loads(res_roles.stdout)
+    assert out_roles["verdict"] == "unavailable" and out_roles["passed"] is False and out_roles["pending"] is False
+    assert out_roles["unavailable"] == ["Replay:evaluation_error"]
+    assert out_roles["input_source"] == valid_bundle["input_source"]
+    assert out_roles["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_roles["verification_boundary"]["blocking"] is True
+
+    for label, in_round in (
+        ("string_expected_ticket", {"meeting_id": M2, "expected_ticket": "not-a-mapping"}),
+        ("non_string_meeting_id", {"meeting_id": 123}),
+    ):
+        bad_in_round = copy.deepcopy(valid_bundle)
+        bad_in_round["in_round"] = in_round
+        res_ir = _run_maf_replay_cli(tmp_path, json.dumps(bad_in_round))
+        assert res_ir.returncode == 1 and res_ir.stderr == "", (label, res_ir.stderr)
+        out_ir = json.loads(res_ir.stdout)
+        assert out_ir["verdict"] == "unavailable" and out_ir["passed"] is False and out_ir["pending"] is False, (label, out_ir)
+        assert out_ir["unavailable"] == ["Replay:invalid_bundle_contract"], (label, out_ir)
+        assert out_ir["input_source"] == valid_bundle["input_source"], (label, out_ir)
+        assert out_ir["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out_ir["verification_boundary"]["blocking"] is True
+
     # Empty M1 without viewer_responses preserves pending (m1_not_yet_observed)
     empty_m1 = {
         "input_source": "empty_m1_replay",
