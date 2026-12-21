@@ -862,6 +862,72 @@ def _tool_experience_outbox_keys(outbox: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _pending_tool_experience_eids(
+    outbox: Mapping[str, Any] | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    tool_id: str | None = None,
+) -> list[str]:
+    if not isinstance(outbox, Mapping):
+        return []
+    clean_tool = str(tool_id or "").strip() if tool_id is not None else ""
+    pending: list[str] = []
+    for k in _tool_experience_outbox_keys(outbox):
+        row = outbox[k]
+        if row.get("status") == "delivered":
+            continue
+        payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+        if payload.get("tenant_id") != tenant_id or payload.get("sponsor_persona_id") != persona_id:
+            continue
+        if clean_tool:
+            te = payload.get("tool_experience") if isinstance(payload.get("tool_experience"), Mapping) else {}
+            if str(te.get("tool_id") or "").strip() != clean_tool:
+                continue
+        pending.append(k)
+    return pending
+
+
+def _pending_tool_experience_tool_ids(
+    outbox: Mapping[str, Any] | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+) -> set[str]:
+    if not isinstance(outbox, Mapping):
+        return set()
+    tool_ids: set[str] = set()
+    for k in _tool_experience_outbox_keys(outbox):
+        row = outbox[k]
+        if row.get("status") == "delivered":
+            continue
+        payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+        if payload.get("tenant_id") != tenant_id or payload.get("sponsor_persona_id") != persona_id:
+            continue
+        te = payload.get("tool_experience") if isinstance(payload.get("tool_experience"), Mapping) else {}
+        tid = str(te.get("tool_id") or "").strip()
+        if tid:
+            tool_ids.add(tid)
+    return tool_ids
+
+
+def _has_pending_tool_experience(
+    outbox: Mapping[str, Any] | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    tool_id: str | None = None,
+) -> bool:
+    return bool(
+        _pending_tool_experience_eids(
+            outbox,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            tool_id=tool_id,
+        )
+    )
+
+
 def _compact_delivered_ledger_entry(eid: str, row: Mapping[str, Any]) -> dict[str, Any]:
     """Extract compact canonical metadata for durable post-eviction dedup and outcome replay."""
     payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
@@ -1215,18 +1281,28 @@ class PersistentToolExperienceOwner:
             min_real_works=min_real_works,
             now_fn=self._now_fn,
         )
+        existing_outbox = harness_state.get("outbox") if isinstance(harness_state, Mapping) else None
         if not consolidated.get("write_eligible"):
+            retry_attempted = False
+            if deliver_now and _has_pending_tool_experience(
+                existing_outbox,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                tool_id=consolidated["tool_id"],
+            ):
+                self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                retry_attempted = True
             return {
                 **consolidated,
                 "queued": False,
                 "delivery_status": "held",
                 "memory_receipt": None,
+                "pending_retry_attempted": retry_attempted,
             }
 
         payload = consolidated["writeback_payload"]
         eid = payload["source_event_id"]
 
-        existing_outbox = harness_state.get("outbox") if isinstance(harness_state, Mapping) else None
         existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) else None
         existing_delivered = (
             harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY)
@@ -1236,6 +1312,15 @@ class PersistentToolExperienceOwner:
         canonical_row: Mapping[str, Any] | None = None
         if isinstance(existing_row, Mapping):
             if existing_row.get("status") == "delivered":
+                retry_attempted = False
+                if deliver_now and _has_pending_tool_experience(
+                    existing_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    tool_id=consolidated["tool_id"],
+                ):
+                    self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                    retry_attempted = True
                 return {
                     **_canonical_result_from_stored_outbox_row(consolidated, existing_row),
                     "queued": True,
@@ -1243,6 +1328,7 @@ class PersistentToolExperienceOwner:
                     "delivery_status": "delivered",
                     "delivery_error": None,
                     "memory_receipt": copy.deepcopy(existing_row.get("receipt")),
+                    "pending_retry_attempted": retry_attempted,
                 }
             canonical_row = existing_row
             queue_res: dict[str, Any] = {"queued": True, "already_present": True}
@@ -1251,6 +1337,15 @@ class PersistentToolExperienceOwner:
                 existing_delivered, eid, persona_id=persona_id, tenant_id=tenant_id
             )
         ) is not None:
+            retry_attempted = False
+            if deliver_now and _has_pending_tool_experience(
+                existing_outbox,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                tool_id=consolidated["tool_id"],
+            ):
+                self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                retry_attempted = True
             return {
                 **_canonical_result_from_delivered_ledger(consolidated, archived_row),
                 "queued": True,
@@ -1258,9 +1353,21 @@ class PersistentToolExperienceOwner:
                 "delivery_status": "delivered",
                 "delivery_error": None,
                 "memory_receipt": copy.deepcopy(archived_row.get("receipt")),
+                "pending_retry_attempted": retry_attempted,
             }
         else:
-            _validate_tool_experience_memory_contract(payload)
+            try:
+                _validate_tool_experience_memory_contract(payload)
+            except ToolExperienceError as exc:
+                if deliver_now and _has_pending_tool_experience(
+                    existing_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    tool_id=consolidated["tool_id"],
+                ):
+                    self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                    exc.extra["pending_retry_attempted"] = True
+                raise
 
             def _reduce(p: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
                 if not state:
@@ -1400,6 +1507,61 @@ class PersistentToolExperienceOwner:
             "delivery_status": delivery_status,
             "delivery_error": delivery_error,
             "memory_receipt": memory_receipt,
+        }
+
+    def drain_pending_experiences(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        actor_id: str,
+        max_intents: int = 4,
+    ) -> dict[str, Any]:
+        """Bounded retry of existing pending tool-experience outbox rows without re-sending delivered rows."""
+        if not tool_experience_projection_enabled():
+            raise ToolExperienceError(
+                "tool_experience_projection_disabled",
+                503,
+                "Tool experience projection is disabled by PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false",
+            )
+        persona = self._personas.get(persona_id)
+        if not persona.tenant_id or persona.tenant_id != tenant_id:
+            raise ToolExperienceError("tenant_mismatch", 403, "persona tenant scope mismatch")
+        if persona.lifecycle_state == "consultable":
+            raise ToolExperienceError("consultable_persona_forbidden", 403, "Consultation personas remain deny-all")
+
+        state = self._harness.read(persona_id)
+        outbox = state.get("outbox") if isinstance(state, Mapping) else None
+        pending_before = _pending_tool_experience_eids(
+            outbox,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+        )
+        if not pending_before:
+            return {
+                "attempted": False,
+                "pending_before": 0,
+                "pending_after": 0,
+                "delivered_eids": [],
+            }
+        bounded = max(1, min(int(max_intents), 4))
+        outbox_after = self._harness.adoption.deliver(persona_id, actor_id, max_intents=bounded)
+        pending_after_set = set(
+            _pending_tool_experience_eids(
+                outbox_after,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        )
+        delivered_eids = [
+            eid for eid in pending_before
+            if isinstance(outbox_after.get(eid), Mapping) and outbox_after[eid].get("status") == "delivered"
+        ]
+        return {
+            "attempted": True,
+            "pending_before": len(pending_before),
+            "pending_after": len(pending_after_set),
+            "delivered_eids": delivered_eids,
         }
 
     def list_experiences(self, *, persona_id: str, tenant_id: str) -> dict[str, Any]:
@@ -2040,6 +2202,11 @@ def _select_cycle_synthesis_tools(
     if not recency:
         return []
 
+    pending_tool_ids = _pending_tool_experience_tool_ids(
+        existing_outbox,
+        persona_id=persona_id,
+        tenant_id=tenant_id,
+    )
     candidates: list[dict[str, Any]] = []
     for tid, (latest_ts, latest_idx) in recency.items():
         tier = 4
@@ -2062,24 +2229,24 @@ def _select_cycle_synthesis_tools(
                 eid = preview_payload.get("source_event_id")
                 existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) and eid else None
                 if isinstance(existing_row, Mapping):
-                    tier = 1 if existing_row.get("status") != "delivered" else 3
+                    tier = 1 if (existing_row.get("status") != "delivered" or tid in pending_tool_ids) else 3
                 elif (
                     _delivered_ledger_match(
                         delivered_ledger, eid, persona_id=persona_id, tenant_id=tenant_id
                     )
                     is not None
                 ):
-                    tier = 3
+                    tier = 1 if tid in pending_tool_ids else 3
                 else:
                     try:
                         _validate_tool_experience_memory_contract(preview_payload)
                         tier = 0
                     except ToolExperienceError:
-                        tier = 2
+                        tier = 1 if tid in pending_tool_ids else 2
             else:
-                tier = 4
+                tier = 1 if tid in pending_tool_ids else 4
         except ToolExperienceError:
-            tier = 2
+            tier = 1 if tid in pending_tool_ids else 2
         candidates.append({
             "tool_id": tid,
             "latest_ts": latest_ts,
@@ -2123,6 +2290,7 @@ def build_cycle_tool_experience_writer(
             "error_count": 0,
             "replayed_count": 0,
             "backlog_delivered_count": 0,
+            "backlog_memory_ids": [],
             "outbox_pending_count": 0,
             "memory_ids": [],
             "source_event_ids": [],
@@ -2172,8 +2340,25 @@ def build_cycle_tool_experience_writer(
                 tenant_id=tenant_id,
             )
 
+        try:
+            harness_state = experience_owner._harness.read(persona_id)
+        except Exception:
+            harness_state = {}
+        existing_outbox = (
+            harness_state.get("outbox")
+            if isinstance(harness_state, Mapping) and isinstance(harness_state.get("outbox"), Mapping)
+            else {}
+        )
+        pre_pending_eids = set(
+            _pending_tool_experience_eids(
+                existing_outbox,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        )
+
         receipts = list(meas.get("receipts") or []) if isinstance(meas, Mapping) else []
-        if not receipts:
+        if not receipts and not pre_pending_eids:
             return _empty_result(
                 status="no_receipts",
                 reason="no_tool_receipts_recorded",
@@ -2188,20 +2373,6 @@ def build_cycle_tool_experience_writer(
         packet_id = str((packet or {}).get("packet_id") or "").strip() if isinstance(packet, Mapping) else ""
         cycle_ids = (packet_id,) if packet_id else ()
 
-        try:
-            harness_state = experience_owner._harness.read(persona_id)
-        except Exception:
-            harness_state = {}
-        existing_outbox = (
-            harness_state.get("outbox")
-            if isinstance(harness_state, Mapping) and isinstance(harness_state.get("outbox"), Mapping)
-            else {}
-        )
-        pre_pending_eids = {
-            k
-            for k in _tool_experience_outbox_keys(existing_outbox)
-            if existing_outbox[k].get("status") != "delivered"
-        }
         delivered_ledger = (
             harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY)
             if isinstance(harness_state, Mapping)
@@ -2214,22 +2385,26 @@ def build_cycle_tool_experience_writer(
             else None
         )
 
-        tool_ids = _select_cycle_synthesis_tools(
-            receipts=receipts,
-            replay_receipts=replay_receipts,
-            persona_id=persona_id,
-            tenant_id=tenant_id,
-            hypothesis_class=hypothesis_class,
-            applicable_data=applicable_data,
-            market_regime_context=market_regime_context,
-            cycle_ids=cycle_ids,
-            existing_outbox=existing_outbox,
-            delivered_ledger=delivered_ledger,
-            active_harness_version=active_harness_version,
-            cap_tools=cap_tools,
-            now_fn=getattr(experience_owner, "_now_fn", None),
+        tool_ids = (
+            _select_cycle_synthesis_tools(
+                receipts=receipts,
+                replay_receipts=replay_receipts,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                hypothesis_class=hypothesis_class,
+                applicable_data=applicable_data,
+                market_regime_context=market_regime_context,
+                cycle_ids=cycle_ids,
+                existing_outbox=existing_outbox,
+                delivered_ledger=delivered_ledger,
+                active_harness_version=active_harness_version,
+                cap_tools=cap_tools,
+                now_fn=getattr(experience_owner, "_now_fn", None),
+            )
+            if receipts
+            else []
         )
-        if not tool_ids:
+        if not tool_ids and not pre_pending_eids:
             return _empty_result(
                 status="no_receipts",
                 reason="no_tool_receipts_recorded",
@@ -2241,6 +2416,8 @@ def build_cycle_tool_experience_writer(
         source_event_ids: list[str] = []
         replayed_count = 0
         synthesized_count = 0
+        delivery_attempted_in_loop = False
+        terminal_error_hit = False
 
         for tool_id in tool_ids:
             try:
@@ -2256,6 +2433,10 @@ def build_cycle_tool_experience_writer(
                     deliver_now=deliver_now,
                 )
             except ToolExperienceError as exc:
+                if exc.extra.get("pending_retry_attempted") or (
+                    exc.reason == "tool_experience_outbox_full" and deliver_now
+                ):
+                    delivery_attempted_in_loop = True
                 err_entry: dict[str, Any] = {
                     "tool_id": tool_id,
                     "status": "error",
@@ -2278,6 +2459,7 @@ def build_cycle_tool_experience_writer(
                     )
                 tool_results.append(err_entry)
                 if exc.reason in _TERMINAL_CYCLE_WRITER_ERRORS:
+                    terminal_error_hit = True
                     break
                 continue
 
@@ -2287,6 +2469,10 @@ def build_cycle_tool_experience_writer(
             m_ids = [str(mid) for mid in (m_receipt.get("persona_memory_ids") or []) if str(mid).strip()]
             already = bool(res.get("already_present"))
             te = res.get("tool_experience") if isinstance(res.get("tool_experience"), Mapping) else {}
+            if res.get("pending_retry_attempted") or (
+                deliver_now and res.get("write_eligible") and (not already or eid in pre_pending_eids)
+            ):
+                delivery_attempted_in_loop = True
 
             if res.get("write_eligible"):
                 synthesized_count += 1
@@ -2307,6 +2493,17 @@ def build_cycle_tool_experience_writer(
                 "real_work_count": res.get("real_work_count", 0),
                 "outcome_breakdown": dict(te.get("outcome_breakdown") or {}),
             })
+
+        if deliver_now and pre_pending_eids and not delivery_attempted_in_loop and not terminal_error_hit:
+            try:
+                experience_owner.drain_pending_experiences(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                    max_intents=4,
+                )
+            except ToolExperienceError:
+                pass
 
         # Reconcile tool outcomes against the final durable harness state so
         # backlog items delivered by later iterations in this same cycle are
@@ -2394,42 +2591,66 @@ def build_cycle_tool_experience_writer(
             if item.get("source_event_id")
         }
         if isinstance(final_outbox, Mapping):
-            backlog_delivered_count = sum(
-                1
-                for eid in (pre_pending_eids - selected_eids)
-                if (
-                    isinstance(final_outbox.get(eid), Mapping)
-                    and final_outbox[eid].get("status") == "delivered"
+            backlog_delivered_count = 0
+            backlog_memory_ids: list[str] = []
+            for eid in sorted(pre_pending_eids - selected_eids):
+                final_row = final_outbox.get(eid)
+                row_receipt: Mapping[str, Any] | None = None
+                if isinstance(final_row, Mapping) and final_row.get("status") == "delivered":
+                    row_receipt = final_row.get("receipt") if isinstance(final_row.get("receipt"), Mapping) else {}
+                else:
+                    archived_row = _delivered_ledger_match(
+                        final_delivered_ledger, eid, persona_id=persona_id, tenant_id=tenant_id
+                    )
+                    if archived_row is not None:
+                        row_receipt = (
+                            archived_row.get("receipt")
+                            if isinstance(archived_row.get("receipt"), Mapping)
+                            else {}
+                        )
+                if row_receipt is not None:
+                    backlog_delivered_count += 1
+                    for mid in row_receipt.get("persona_memory_ids") or []:
+                        clean_mid = str(mid).strip()
+                        if clean_mid and clean_mid not in backlog_memory_ids:
+                            backlog_memory_ids.append(clean_mid)
+            outbox_pending_count = len(
+                _pending_tool_experience_eids(
+                    final_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
                 )
-                or _delivered_ledger_match(
-                    final_delivered_ledger, eid, persona_id=persona_id, tenant_id=tenant_id
-                )
-                is not None
-            )
-            outbox_pending_count = sum(
-                1
-                for k in _tool_experience_outbox_keys(final_outbox)
-                if final_outbox[k].get("status") != "delivered"
             )
         else:
             backlog_delivered_count = 0
+            backlog_memory_ids = []
             outbox_pending_count = pending_count
 
-        if error_count > 0 and delivered_count == 0 and pending_count == 0 and held_count == 0:
+        total_delivered = delivered_count + backlog_delivered_count
+        if error_count > 0 and total_delivered == 0 and pending_count == 0 and held_count == 0:
             overall_status = "degraded"
             overall_reason = first_error_reason or "tool_experience_write_error"
-        elif delivered_count > 0 and pending_count == 0 and error_count == 0:
+        elif total_delivered > 0 and pending_count == 0 and error_count == 0 and outbox_pending_count == 0:
             overall_status = "delivered"
             overall_reason = None
-        elif delivered_count > 0 and (pending_count > 0 or error_count > 0):
+        elif total_delivered > 0 and (pending_count > 0 or error_count > 0 or outbox_pending_count > 0):
             overall_status = "partial"
-            overall_reason = first_error_reason or "partial_tool_experience_delivery"
+            overall_reason = first_error_reason or (
+                "backlog_delivery_pending" if outbox_pending_count > 0 else "partial_tool_experience_delivery"
+            )
         elif pending_count > 0:
             overall_status = "pending"
             overall_reason = first_error_reason or "delivery_pending"
         elif held_count > 0 and error_count == 0:
-            overall_status = "held"
-            overall_reason = tool_results[0].get("reason") if tool_results else "observation_held"
+            if outbox_pending_count > 0:
+                overall_status = "pending"
+                overall_reason = first_error_reason or "backlog_delivery_pending"
+            else:
+                overall_status = "held"
+                overall_reason = tool_results[0].get("reason") if tool_results else "observation_held"
+        elif outbox_pending_count > 0 and error_count == 0:
+            overall_status = "pending"
+            overall_reason = first_error_reason or "backlog_delivery_pending"
         else:
             overall_status = "degraded"
             overall_reason = first_error_reason or "tool_experience_write_error"
@@ -2446,6 +2667,7 @@ def build_cycle_tool_experience_writer(
             "error_count": error_count,
             "replayed_count": replayed_count,
             "backlog_delivered_count": backlog_delivered_count,
+            "backlog_memory_ids": backlog_memory_ids,
             "outbox_pending_count": outbox_pending_count,
             "memory_ids": memory_ids,
             "source_event_ids": source_event_ids,
@@ -2483,6 +2705,90 @@ def _snapshot_effective_tool_versions(capability_snapshot: Mapping[str, Any] | N
             if str(k).strip() and str(v or "").strip():
                 versions[str(k).strip()] = str(v).strip()
     return effective, versions, profile_rev
+
+
+def _json_utf8_bytes(obj: Any) -> int:
+    """Measure compact UTF-8 JSON byte length matching the bounded OODA projection."""
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _compact_projected_tool_experience(
+    item: Mapping[str, Any],
+    budget_bytes: int,
+) -> dict[str, Any] | None:
+    """Fit a projected tool experience inside budget_bytes while preserving traceability and drift info."""
+    if _json_utf8_bytes(item) <= budget_bytes:
+        return dict(item)
+
+    orig_refs = list(item.get("source_refs") or [])
+    orig_confounders = list(item.get("confounders") or [])
+    orig_summary = str(item.get("summary") or "")
+
+    # Stage 1a: shrink heavy source_refs first, preserving full stats, confounders, summary, and drift info.
+    for ref_limit in dict.fromkeys((min(len(orig_refs), 2), min(len(orig_refs), 1), 0)):
+        if ref_limit < len(orig_refs):
+            cand = {
+                **item,
+                "source_refs": orig_refs[:ref_limit],
+                "source_refs_total_count": len(orig_refs),
+                "projection_compacted": True,
+            }
+            if _json_utf8_bytes(cand) <= budget_bytes:
+                return cand
+
+    # Stage 1b: also trim summary and confounders while keeping remaining fields intact.
+    for ref_limit in dict.fromkeys((min(len(orig_refs), 2), min(len(orig_refs), 1), 0)):
+        cand = {
+            **item,
+            "summary": orig_summary[:160],
+            "confounders": orig_confounders[:2],
+            "source_refs": orig_refs[:ref_limit],
+            "projection_compacted": True,
+        }
+        if ref_limit < len(orig_refs):
+            cand["source_refs_total_count"] = len(orig_refs)
+        if _json_utf8_bytes(cand) <= budget_bytes:
+            return cand
+
+    # Stage 2: minimal traceable core projection preserving identity, counts, outcome, confounders, and drift.
+    compact_confounders = [
+        {"kind": _sanitize_text(c.get("kind") or "", max_chars=64)}
+        for c in orig_confounders[:4]
+        if isinstance(c, Mapping) and c.get("kind")
+    ]
+    core: dict[str, Any] = {
+        "canonical_ref": item.get("canonical_ref"),
+        "memory_id": item.get("memory_id"),
+        "source_event_id": item.get("source_event_id"),
+        "written_at": item.get("written_at"),
+        "hypothesis_class": item.get("hypothesis_class"),
+        "tool_id": item.get("tool_id"),
+        "tool_version": item.get("tool_version"),
+        "profile_revision": item.get("profile_revision"),
+        "work_count": item.get("work_count"),
+        "success_count": item.get("success_count"),
+        "failure_count": item.get("failure_count"),
+        "retry_count": item.get("retry_count", 0),
+        "outcome": item.get("outcome"),
+        "recommendation": item.get("recommendation"),
+        "confounders": compact_confounders,
+        "reread_capability_snapshot_required": item.get("reread_capability_snapshot_required"),
+        "drift_reasons": list(item.get("drift_reasons") or []),
+        "projection_compacted": True,
+    }
+    if orig_refs:
+        core["source_refs_total_count"] = len(orig_refs)
+
+    for ref_limit, sum_limit in ((1, 160), (0, 160), (0, 80), (0, 0)):
+        cand = {
+            **core,
+            "source_refs": orig_refs[:ref_limit] if ref_limit else [],
+            "summary": orig_summary[:sum_limit] if sum_limit else "",
+        }
+        if _json_utf8_bytes(cand) <= budget_bytes:
+            return cand
+
+    return None
 
 
 def project_relevant_tool_experiences(
@@ -2617,24 +2923,56 @@ def project_relevant_tool_experiences(
 
     scored.sort(key=lambda item: (item[0], item[1], item[2]["memory_id"]), reverse=True)
     bounded: list[dict[str, Any]] = []
-    used_bytes = 2  # JSON array brackets
+    used_bytes = 2  # JSON array brackets "[]"
+    skipped_for_budget = 0
     cap_items = max(1, min(int(max_items), MAX_OBSERVED_TOOL_EXPERIENCES))
     cap_bytes = max(512, min(int(max_bytes), MAX_OBSERVED_TOOL_EXPERIENCES_BYTES))
     for _score, _ts, item in scored:
         if len(bounded) >= cap_items:
             break
-        item_bytes = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-        if used_bytes + item_bytes > cap_bytes:
-            # Try trimming summary once if this is the very first item; otherwise stop cleanly.
-            if not bounded:
-                trimmed = {**item, "summary": item["summary"][:160], "confounders": item["confounders"][:2]}
-                t_bytes = len(json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-                if used_bytes + t_bytes <= cap_bytes:
-                    bounded.append(trimmed)
-                    used_bytes += t_bytes
-            break
-        bounded.append(item)
-        used_bytes += item_bytes
+        sep = 1 if bounded else 0
+        remaining = cap_bytes - used_bytes - sep
+        chosen = _compact_projected_tool_experience(item, remaining) if remaining > 2 else None
+        if chosen is None:
+            skipped_for_budget += 1
+            continue
+        chosen_bytes = _json_utf8_bytes(chosen)
+        if used_bytes + sep + chosen_bytes > cap_bytes:
+            skipped_for_budget += 1
+            continue
+        bounded.append(chosen)
+        used_bytes += sep + chosen_bytes
+    if skipped_for_budget > 0:
+        if not bounded:
+            prior = get_last_tool_experience_readback_status(
+                persona_id=clean_persona,
+                tenant_id=clean_tenant,
+            ) or {}
+            _record_tool_experience_readback_status(
+                persona_id=clean_persona,
+                tenant_id=clean_tenant,
+                status="unavailable",
+                reason="tool_experience_projection_budget_exceeded",
+                http_status=prior.get("http_status"),
+                entry_count=int(prior.get("entry_count") or len(scored)),
+            )
+            _LOGGER.warning(
+                "tool_experience_projection_budget_exceeded persona_id=%s tenant_id=%s candidates=%d skipped=%d max_bytes=%d",
+                clean_persona,
+                clean_tenant,
+                len(scored),
+                skipped_for_budget,
+                cap_bytes,
+            )
+        else:
+            _LOGGER.warning(
+                "tool_experience_projection_partial_skip persona_id=%s tenant_id=%s kept=%d skipped=%d max_bytes=%d",
+                clean_persona,
+                clean_tenant,
+                len(bounded),
+                skipped_for_budget,
+                cap_bytes,
+            )
     return bounded
 
 

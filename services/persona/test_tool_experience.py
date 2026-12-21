@@ -3667,3 +3667,527 @@ def test_backlog_recovery_reconciles_cycle_summary_against_final_durable_state(
     assert wb3["status"] == "delivered"
     assert wb3["outbox_pending_count"] == 0
     assert wb3["backlog_delivered_count"] == 0
+
+
+def test_startup_recall_compacts_near_cap_experience_and_never_drops_batch_silently(
+    tmp_path, monkeypatch
+):
+    from services.persona.tool_experience import (
+        MAX_OBSERVED_TOOL_EXPERIENCES_BYTES,
+        MAX_TOOL_EXPERIENCE_BYTES,
+        _tool_experience_utf8_bytes,
+        clear_last_tool_experience_readback_status,
+        consolidate_tool_measurements_for_experience,
+        get_last_tool_experience_readback_status,
+        project_relevant_tool_experiences,
+    )
+
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", TEST_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", TEST_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+
+    main_mod = _load_isolated_persona_main(tmp_path, monkeypatch, "persona_p02_recall_compact_test")
+    persona_owner = main_mod.PERSONA_OWNER_API.state.persona_owner
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    meas_owner = main_mod.PERSONA_OWNER_API.state.tool_measurement_owner
+
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-alpha",
+            name="Alpha",
+            mandate="TW equity quantitative research",
+            tenant_id="tenant-a",
+            strategy_family="momentum_stat_test",
+            metadata={"profile_revision": "rev-1", "market": "TW"},
+        )
+    )
+    raw = persona_owner._records.get("p-alpha")
+    assert persona_owner._records.compare_and_set("p-alpha", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness_owner.initialize("p-alpha", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+    p_dict = persona_owner.get("p-alpha").model_dump(mode="json")
+
+    def _make_n_receipts(
+        tool: str,
+        count: int,
+        outcome: str,
+        pad_n: int,
+        started_at: str,
+    ) -> list[dict[str, Any]]:
+        return [
+            _make_receipt(
+                source_event_id=f"rc-{tool}-{i:02d}",
+                attempt_id=f"ra-{tool}-{i:02d}",
+                work_ref=f"work-{tool}-{i}-" + ("測試" * pad_n),
+                persona_id="p-alpha",
+                tool=tool,
+                server_id=tool,
+                outcome_category=outcome,
+                started_at=started_at,
+            )
+            for i in range(count)
+        ]
+
+    pm_store = PersonaMemoryStore(tmp_path / "compact_pm.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "compact_im.json")
+    monkeypatch.setattr(memory_main, "_persona_store", lambda: pm_store)
+    monkeypatch.setattr(memory_main, "_store", lambda: im_store)
+
+    read_token = _jwt(
+        sub="persona_cycle_controller",
+        roles=["persona_session"],
+        tenant_id="tenant-a",
+    )
+    write_token = _jwt(
+        sub="persona-svc",
+        roles=["persona-svc"],
+        tenant_id="tenant-a",
+    )
+    read_tok_file = _write_token_file(tmp_path / "COMPACT_READ_TOKEN", read_token)
+    write_tok_file = _write_token_file(tmp_path / "COMPACT_WRITE_TOKEN", write_token)
+
+    with _serve_uvicorn(memory_main.app) as memory_url:
+        monkeypatch.setenv("MEMORY_API_URL", memory_url)
+        monkeypatch.setenv("PANTHEON_MEMORY_API_URL", memory_url)
+        monkeypatch.setenv("PERSONA_MEMORY_SERVICE_TOKEN", "")
+        monkeypatch.setenv("PERSONA_MEMORY_SERVICE_TOKEN_FILE", read_tok_file)
+        monkeypatch.setenv("PANTHEON_MEMORY_SERVICE_TOKEN", "")
+        monkeypatch.setenv("PANTHEON_MEMORY_SERVICE_TOKEN_FILE", read_tok_file)
+        monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "")
+        monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN_FILE", write_tok_file)
+        monkeypatch.setenv("PERSONA_MEMORY_WRITE_TOKEN_FILE", write_tok_file)
+
+        cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "compact_caps.json")
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                snapshot_id="snap-p-alpha-v1",
+                persona_id="p-alpha",
+                actor_id="owner-actor",
+                generated_at="2026-12-20T08:00:00Z",
+                capabilities=["daily_cycle", "research_tools"],
+                effective_tools=["research.statsmodels.ols", "research.quantlib.vol"],
+                metadata={
+                    "tenant_id": "tenant-a",
+                    "run_purpose": "daily_cycle",
+                    "profile_revision": "rev-1",
+                    "tool_versions": {
+                        "research.statsmodels.ols": "1.0.0",
+                        "research.quantlib.vol": "1.0.0",
+                    },
+                },
+            )
+        )
+        controller = _boot_startup_controller(main_mod, monkeypatch)
+        controller.owners._action_capability_owner = cap_owner
+
+        # 1. Write research.quantlib.vol (2 success, N=0) and verify recall.
+        meas_owner.record_receipts(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            actor_id="openclaw-tool-broker",
+            receipts=_make_n_receipts(
+                "research.quantlib.vol", 2, "success", 0, "2026-12-20T09:00:00Z"
+            ),
+        )
+        wb_vol = controller.owners.write_tool_experiences(
+            p_dict, observe={}, packet={"packet_id": "pkt-cmp-1"}
+        )
+        assert wb_vol["status"] == "delivered"
+        obs_initial: dict[str, Any] = {}
+        controller._observe_tool_experiences(p_dict, obs_initial, {})
+        assert [e["tool_id"] for e in (obs_initial.get("tool_experiences") or [])] == [
+            "research.quantlib.vol"
+        ]
+
+        # 2. Write newer research.statsmodels.ols (16 timeout, N=60 -> near-cap nested ~7879 B < 8192 B).
+        ols_receipts = _make_n_receipts(
+            "research.statsmodels.ols", 16, "timeout", 60, "2026-12-20T10:00:00Z"
+        )
+        ols_preview = consolidate_tool_measurements_for_experience(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool="research.statsmodels.ols",
+            receipts=ols_receipts,
+            applicable_data={"market": "TW"},
+        )
+        ols_nested_bytes = _tool_experience_utf8_bytes(ols_preview["tool_experience"])
+        assert 6144 < ols_nested_bytes <= MAX_TOOL_EXPERIENCE_BYTES
+        meas_owner.record_receipts(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            actor_id="openclaw-tool-broker",
+            receipts=ols_receipts,
+        )
+        wb_ols = controller.owners.write_tool_experiences(
+            p_dict, observe={}, packet={"packet_id": "pkt-cmp-2"}
+        )
+        assert wb_ols["status"] == "delivered"
+        assert len(pm_store.list(active_only=False)) == 2
+
+        # 3a. Matching snapshot: both compacted ols and unmodified vol are recalled within 6144 B.
+        matching_snap = {
+            "effective_tools": ["research.statsmodels.ols", "research.quantlib.vol"],
+            "profile_revision": "rev-1",
+            "tool_versions": {
+                "research.statsmodels.ols": "1.0.0",
+                "research.quantlib.vol": "1.0.0",
+            },
+        }
+        obs_match: dict[str, Any] = {}
+        controller._observe_tool_experiences(p_dict, obs_match, {})
+        assert "tool_experience_readback" not in obs_match
+        recalled_match = obs_match.get("tool_experiences") or []
+        match_status = get_last_tool_experience_readback_status(
+            persona_id="p-alpha", tenant_id="tenant-a"
+        )
+        assert match_status is not None and match_status["entry_count"] == 2
+        assert len(json.dumps(recalled_match, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= MAX_OBSERVED_TOOL_EXPERIENCES_BYTES
+        by_tool_match = {e["tool_id"]: e for e in recalled_match}
+        assert set(by_tool_match.keys()) == {"research.statsmodels.ols", "research.quantlib.vol"}
+        ols_match = by_tool_match["research.statsmodels.ols"]
+        vol_match = by_tool_match["research.quantlib.vol"]
+        assert ols_match["projection_compacted"] is True
+        assert ols_match["source_refs_total_count"] == 16
+        assert ols_match["canonical_ref"].startswith("persona_memory:")
+        assert ols_match["memory_id"]
+        assert ols_match["source_event_id"]
+        assert ols_match["outcome"] == "hurt"
+        assert ols_match["work_count"] == 16
+        assert ols_match["failure_count"] == 16
+        assert ols_match["reread_capability_snapshot_required"] is False
+        assert vol_match["outcome"] == "helped"
+        assert "projection_compacted" not in vol_match
+
+        # 3b. Drifted snapshot: drift flags remain preserved on the compacted projection.
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                snapshot_id="snap-p-alpha-v2",
+                persona_id="p-alpha",
+                actor_id="owner-actor",
+                generated_at="2026-12-20T11:00:00Z",
+                capabilities=["daily_cycle", "research_tools"],
+                effective_tools=["research.quantlib.vol"],
+                metadata={
+                    "tenant_id": "tenant-a",
+                    "run_purpose": "daily_cycle",
+                    "profile_revision": "rev-2",
+                    "tool_versions": {
+                        "research.statsmodels.ols": "2.0.0",
+                        "research.quantlib.vol": "1.0.0",
+                    },
+                },
+            )
+        )
+        obs_drift: dict[str, Any] = {}
+        controller._observe_tool_experiences(p_dict, obs_drift, {})
+        assert "tool_experience_readback" not in obs_drift
+        by_tool_drift = {e["tool_id"]: e for e in (obs_drift.get("tool_experiences") or [])}
+        assert set(by_tool_drift.keys()) == {"research.statsmodels.ols", "research.quantlib.vol"}
+        ols_drift = by_tool_drift["research.statsmodels.ols"]
+        assert ols_drift["projection_compacted"] is True
+        assert ols_drift["reread_capability_snapshot_required"] is True
+        assert "profile_revision_changed" in ols_drift["drift_reasons"]
+        assert "tool_grant_changed_or_revoked" in ols_drift["drift_reasons"]
+        assert "tool_version_changed" in ols_drift["drift_reasons"]
+
+        # 4. Skip-and-continue: an unshrinkable newer entry must never swallow the usable vol entry.
+        raw_mem = [e.to_dict() for e in pm_store.list(active_only=False)]
+        vol_entry = next(
+            e for e in raw_mem
+            if e["content"]["structured_payload"]["tool_experience"]["tool_id"] == "research.quantlib.vol"
+        )
+        giant_unshrinkable = copy.deepcopy(vol_entry)
+        giant_unshrinkable["memory_id"] = "pmem-giant-" + ("x" * 3500)
+        giant_unshrinkable["written_at"] = "2026-12-21T00:00:00Z"
+        skipped_res = project_relevant_tool_experiences(
+            [giant_unshrinkable, vol_entry],
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            capability_snapshot=matching_snap,
+            max_bytes=1200,
+        )
+        assert [e["tool_id"] for e in skipped_res] == ["research.quantlib.vol"]
+
+        # 5. All-dropped non-silent check: when nothing fits, record unavailable budget reason.
+        clear_last_tool_experience_readback_status(persona_id="p-alpha", tenant_id="tenant-a")
+        all_dropped = project_relevant_tool_experiences(
+            [giant_unshrinkable],
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            capability_snapshot=matching_snap,
+            max_bytes=512,
+        )
+        assert all_dropped == []
+        budget_status = get_last_tool_experience_readback_status(
+            persona_id="p-alpha", tenant_id="tenant-a"
+        )
+        assert budget_status is not None
+        assert budget_status["status"] == "unavailable"
+        assert budget_status["reason"] == "tool_experience_projection_budget_exceeded"
+
+        # Confirm _observe_tool_experiences surfaces that non-silent diagnostic via real startup wiring.
+        orig_reader = controller.owners.tool_experience_reader
+        controller.owners.tool_experience_reader = lambda *, persona_id, tenant_id: [giant_unshrinkable]
+        try:
+            obs_all_drop: dict[str, Any] = {"capability_snapshot": matching_snap}
+            controller._observe_tool_experiences(p_dict, obs_all_drop, {})
+            assert "tool_experiences" not in obs_all_drop
+            assert obs_all_drop["tool_experience_readback"]["status"] == "unavailable"
+            assert (
+                obs_all_drop["tool_experience_readback"]["reason"]
+                == "tool_experience_projection_budget_exceeded"
+            )
+        finally:
+            controller.owners.tool_experience_reader = orig_reader
+
+
+def test_pending_outbox_retries_bounded_when_eid_changes_and_new_synthesis_rejected(
+    tmp_path, monkeypatch
+):
+    from services.persona.tool_experience import (
+        MAX_TOOL_EXPERIENCE_BYTES,
+        PersistentToolExperienceOwner,
+        ToolExperienceError,
+        _tool_experience_outbox_keys,
+        _tool_experience_utf8_bytes,
+        build_cycle_tool_experience_writer,
+        consolidate_tool_measurements_for_experience,
+    )
+
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "p_eid_retry.json")
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    meas_owner = PersistentToolMeasurementOwner(persona_owner)
+    exp_owner = PersistentToolExperienceOwner(persona_owner, harness_owner, meas_owner)
+    cycle_writer = build_cycle_tool_experience_writer(exp_owner)
+
+    pm_store = PersonaMemoryStore(tmp_path / "eid_retry_pm.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "eid_retry_im.json")
+    sender_calls = 0
+    fail_sender = True
+
+    def _sender(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal sender_calls
+        assert kind == "memory"
+        sender_calls += 1
+        if fail_sender:
+            raise ConnectionError("memory_unavailable")
+        return write_learn_feedback(
+            payload,
+            persona_store=pm_store,
+            institutional_store=im_store,
+        )
+
+    harness_owner.adoption.sender = _sender
+
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-eid",
+            name="EidRetry",
+            mandate="TW equity quantitative research",
+            tenant_id="tenant-a",
+            strategy_family="momentum_stat_test",
+            metadata={"profile_revision": "rev-1", "market": "TW"},
+        )
+    )
+    raw = persona_owner._records.get("p-eid")
+    assert persona_owner._records.compare_and_set("p-eid", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness_owner.initialize("p-eid", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+    p_dict = persona_owner.get("p-eid").model_dump(mode="json")
+
+    tool = "research.quantlib.vol"
+
+    def _make_vol_receipts(start: int, stop: int) -> list[dict[str, Any]]:
+        return [
+            _make_receipt(
+                source_event_id=f"ev-vol-{i:02d}",
+                attempt_id=f"av-vol-{i:02d}",
+                work_ref=f"work-{tool}-{i}-" + ("測試" * 80),
+                persona_id="p-eid",
+                tool=tool,
+                server_id=tool,
+                outcome_category="success",
+                started_at=f"2026-12-20T09:{i:02d}:00Z",
+            )
+            for i in range(start, stop)
+        ]
+
+    # Round 1 (offline): 2 success works -> eid_v1 enqueued pending with attempts=1, Memory 0 entries.
+    meas_owner.record_receipts(
+        persona_id="p-eid",
+        tenant_id="tenant-a",
+        actor_id="openclaw-tool-broker",
+        receipts=_make_vol_receipts(0, 2),
+    )
+    wb1 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-eid-1"})
+    outbox_1 = harness_owner.read("p-eid")["outbox"]
+    keys_1 = _tool_experience_outbox_keys(outbox_1)
+    assert len(keys_1) == 1
+    eid_v1 = keys_1[0]
+    assert outbox_1[eid_v1]["status"] == "pending"
+    assert outbox_1[eid_v1]["attempts"] == 1
+    assert sender_calls == 1
+    assert len(pm_store.list(active_only=False)) == 0
+    assert wb1["status"] == "pending"
+    assert wb1["outbox_pending_count"] == 1
+
+    # Add 14 more works for the same tool -> eid_v2 changes and exceeds 8192 UTF-8 B (~9034 B).
+    meas_owner.record_receipts(
+        persona_id="p-eid",
+        tenant_id="tenant-a",
+        actor_id="openclaw-tool-broker",
+        receipts=_make_vol_receipts(2, 16),
+    )
+    meas_all = meas_owner.get_measurements(persona_id="p-eid", tenant_id="tenant-a")
+    preview_v2 = consolidate_tool_measurements_for_experience(
+        persona_id="p-eid",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool=tool,
+        receipts=meas_all["receipts"],
+        applicable_data={"market": "TW"},
+    )
+    eid_v2 = preview_v2["source_event_id"]
+    assert eid_v2 != eid_v1
+    assert _tool_experience_utf8_bytes(preview_v2["tool_experience"]) > MAX_TOOL_EXPERIENCE_BYTES
+
+    # Round 2a (still offline): eid_v2 rejected pre-enqueue; eid_v1 retried ONCE (attempts=2).
+    calls_before_2a = sender_calls
+    wb2a = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-eid-2a"})
+    outbox_2a = harness_owner.read("p-eid")["outbox"]
+    assert _tool_experience_outbox_keys(outbox_2a) == [eid_v1]
+    assert eid_v2 not in outbox_2a
+    assert outbox_2a[eid_v1]["status"] == "pending"
+    assert outbox_2a[eid_v1]["attempts"] == 2
+    assert sender_calls - calls_before_2a == 1
+    assert len(pm_store.list(active_only=False)) == 0
+    assert wb2a["status"] == "degraded"
+    assert wb2a["reason"] == "tool_experience_payload_too_large"
+    assert wb2a["error_count"] == 1
+    assert wb2a["backlog_delivered_count"] == 0
+    assert wb2a["backlog_memory_ids"] == []
+    assert wb2a["outbox_pending_count"] == 1
+
+    # Round 2b (Memory recovers): eid_v2 still rejected; eid_v1 retried ONCE and delivered (attempts=3).
+    fail_sender = False
+    calls_before_2b = sender_calls
+    wb2b = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-eid-2b"})
+    outbox_2b = harness_owner.read("p-eid")["outbox"]
+    assert _tool_experience_outbox_keys(outbox_2b) == [eid_v1]
+    assert eid_v2 not in outbox_2b
+    assert outbox_2b[eid_v1]["status"] == "delivered"
+    assert outbox_2b[eid_v1]["attempts"] == 3
+    assert sender_calls - calls_before_2b == 1
+    mem_entries = pm_store.list(active_only=False)
+    assert len(mem_entries) == 1
+    assert mem_entries[0].source_event_id == eid_v1
+    pmem_id = mem_entries[0].memory_id
+    assert wb2b["status"] == "partial"
+    assert wb2b["reason"] == "tool_experience_payload_too_large"
+    assert wb2b["error_count"] == 1
+    assert wb2b["backlog_delivered_count"] == 1
+    assert wb2b["backlog_memory_ids"] == [pmem_id]
+    assert wb2b["outbox_pending_count"] == 0
+
+    # Round 3 (steady state): 0 sender calls, 0 CAS writes, delivered eid_v1 never re-sent.
+    calls_before_3 = sender_calls
+    cas_calls = 0
+    orig_cas = persona_owner.try_metadata_cas
+
+    def _spy_cas(*args, **kwargs):
+        nonlocal cas_calls
+        cas_calls += 1
+        return orig_cas(*args, **kwargs)
+
+    monkeypatch.setattr(persona_owner, "try_metadata_cas", _spy_cas)
+    wb3 = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-eid-3"})
+    monkeypatch.setattr(persona_owner, "try_metadata_cas", orig_cas)
+    outbox_3 = harness_owner.read("p-eid")["outbox"]
+    assert sender_calls == calls_before_3
+    assert cas_calls == 0
+    assert outbox_3[eid_v1]["attempts"] == 3
+    assert len(pm_store.list(active_only=False)) == 1
+    assert wb3["status"] == "degraded"
+    assert wb3["reason"] == "tool_experience_payload_too_large"
+    assert wb3["backlog_delivered_count"] == 0
+    assert wb3["backlog_memory_ids"] == []
+    assert wb3["outbox_pending_count"] == 0
+
+    # Direct synthesize_and_deliver with a pending eid_v1 and oversized eid_v2 retries eid_v1 and raises.
+    def _reset_to_pending(persona: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        row = state["outbox"][eid_v1]
+        row.update(status="pending", receipt=None, error="ConnectionError")
+        return state, {"reset": True}
+
+    harness_owner._mutate("p-eid", "owner-actor", _reset_to_pending, paper_only=False)
+    calls_before_direct = sender_calls
+    with pytest.raises(ToolExperienceError) as direct_exc:
+        exp_owner.synthesize_and_deliver(
+            persona_id="p-eid",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool=tool,
+            actor_id="persona-daily-cycle",
+            applicable_data={"market": "TW"},
+            deliver_now=True,
+        )
+    assert direct_exc.value.reason == "tool_experience_payload_too_large"
+    assert direct_exc.value.status_code == 422
+    assert direct_exc.value.extra.get("pending_retry_attempted") is True
+    assert sender_calls - calls_before_direct == 1
+    outbox_direct = harness_owner.read("p-eid")["outbox"]
+    assert eid_v2 not in outbox_direct
+    assert outbox_direct[eid_v1]["status"] == "delivered"
+
+    # Multi-tool bounded retry: pending row for a tool NOT in tool_ids still drains bounded (<=4)
+    # via post-loop drain without re-sending already delivered rows.
+    def _seed_unselected_pending(persona: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        outbox = state.setdefault("outbox", {})
+        for idx in range(5):
+            seed_tool = f"unselected-tool-{idx:02d}"
+            payload = consolidate_tool_measurements_for_experience(
+                persona_id="p-eid",
+                tenant_id="tenant-a",
+                hypothesis_class="momentum_stat_test",
+                target_tool=seed_tool,
+                receipts=[
+                    _make_receipt(
+                        source_event_id=f"us-{idx}-a",
+                        attempt_id=f"usa-{idx}-a",
+                        work_ref=f"usw-{idx}-a",
+                        persona_id="p-eid",
+                        tool=seed_tool,
+                        server_id=f"srv-{seed_tool}",
+                    ),
+                    _make_receipt(
+                        source_event_id=f"us-{idx}-b",
+                        attempt_id=f"usa-{idx}-b",
+                        work_ref=f"usw-{idx}-b",
+                        persona_id="p-eid",
+                        tool=seed_tool,
+                        server_id=f"srv-{seed_tool}",
+                    ),
+                ],
+                applicable_data={"market": "TW"},
+            )["writeback_payload"]
+            outbox[payload["source_event_id"]] = {
+                "kind": "memory",
+                "payload": payload,
+                "status": "pending",
+                "attempts": 0,
+            }
+        return state, {"seeded": 5}
+
+    harness_owner._mutate("p-eid", "owner-actor", _seed_unselected_pending, paper_only=False)
+    calls_before_drain = sender_calls
+    wb_drain = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-eid-drain"})
+    assert sender_calls - calls_before_drain == 4
+    assert wb_drain["backlog_delivered_count"] == 4
+    assert len(wb_drain["backlog_memory_ids"]) == 4
+    assert wb_drain["outbox_pending_count"] == 1
+    assert wb_drain["status"] == "partial"
