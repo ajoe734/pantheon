@@ -32,7 +32,7 @@
   },
   "workflow_and_summary_alignment": {
     "workflow": ".github/workflows/dev-state-probes-acceptance.yml (PR #9096 merged at b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065, untouched)",
-    "stage": "scripts/dev_acceptance_stage.py (untouched): build_state_verdict (line 1368), summary_markdown (line 1422), _state_inputs (line 727), _reason_codes (line 634), DETAIL_LIMIT=2000 _clip (line 46/239)",
+    "stage": "scripts/dev_acceptance_stage.py (untouched): state mode calls build_state_verdict (line 1368), writes --verdict-out, outputs acceptance, prints the compact JSON summary, and returns at line 1519 WITHOUT running summary_markdown (line 1422; called at line 1534 in non-state mode only). Other helpers referenced: _state_inputs (line 727), _reason_codes (line 634), DETAIL_LIMIT=2000 _clip (line 46/239).",
     "isolated_persona_input_contract": "ACCEPTANCE_EXPECTED_PERSONA_IDS exported only on manual workflow_dispatch on refs/heads/dev with explicit isolated_persona_ids + exact expected_bff_sha + expected_fe_sha, masked via ::add-mask::, GITHUB_EVENT_PATH unset, ambient values cleared on workflow_run/schedule/non-dev refs. Blank/unset exits 77 with zero HTTP requests.",
     "verdict_truthfulness": "Advisory exit 0 never rewrites skipped (exit 77), pending, failed, or missing-sample results into passed/accepted. Compact verification_boundary keeps failure codes within the 2000-byte tail clip, omits top-level reason on member-book failures, omits official_receipt, and excludes Persona/pool/approval IDs."
   },
@@ -66,7 +66,7 @@
       "entrypoint": "acceptance/probes/paper-risk-journey --replay <bundle.json>",
       "deterministic_input_source": "Offline JSON replay bundle (synthetic_l06_journey_replay) using recorded hosted DTO shape (fixtures/paper_risk_journey_history_20261121.json)",
       "deterministic_results": {
-        "missing": "empty env -> exit 77 skipped; missing/malformed --replay -> exit 1 failed (blocking=true, hosted_acceptance_claim=false)",
+        "missing": "empty env -> exit 77 skipped; missing/malformed/oversized (>8 MiB) --replay -> exit 1 failed (blocking=true, hosted_acceptance_claim=false); check() omits verification_boundary so paper_risk_journey_day never inherits premature hosted acceptance",
         "empty": "historical-only rows -> exit 77 pending (passed=false, natural_event_wait=true, hosted_acceptance_claim=false)",
         "invalid": "replay source_mode / served_pair_mismatch -> exit 1 failed; variance / missing refusal amounts -> rejected as qualifying samples (exit 77 pending, passed=false)",
         "valid": "complete governed decision + refusal + reconciled fill -> exit 0 passed (evidence_mode=deterministic_replay, hosted_acceptance_claim=false)"
@@ -92,7 +92,7 @@
       "entrypoint": "acceptance/probes/meeting-action-followthrough --replay <bundle.json>",
       "deterministic_input_source": "Redacted hosted M1 shape (hosted-shapes.redacted.json) and synthetic component two-meeting replay bundle",
       "deterministic_results": {
-        "missing": "empty env -> exit 77 pending (m1_not_yet_observed); missing/malformed --replay -> exit 1 unavailable",
+        "missing_and_invalid": "empty env -> exit 77 pending (m1_not_yet_observed); missing/malformed/oversized (>8 MiB) --replay -> exit 1 unavailable; missing viewer_responses, missing ticket/me/list entries, non-dict [], or non-int http_error -> exit 1 unavailable (never http_404 denied); empty M1 without viewer_responses -> exit 77 pending",
         "empty": "redacted M1 without natural M2 -> exit 77 pending (passed=false, natural_event_wait=true, hosted_acceptance_claim=false)",
         "invalid": "viewer reads private ticket -> exit 1 violation (blocking=true, hosted_acceptance_claim=false)",
         "valid": "two-meeting chain + viewer 404 negative -> exit 0 passed (evidence_mode=deterministic_replay, hosted_acceptance_claim=false, not_applicable_reasons preserves return_feedback:<tid>:not_applicable)"
@@ -120,7 +120,7 @@
       "entrypoint": "acceptance/probes/persona-member-book-official-open --replay <bundle.json>",
       "deterministic_input_source": "Offline JSON replay bundle modeling empty active members (50673380577 shape), stale watermark, mismatch, and completed official open matching settlement",
       "deterministic_results": {
-        "missing": "empty env -> exit 77 skipped; missing/malformed --replay -> exit 1 failed (no top-level reason)",
+        "missing": "empty env -> exit 77 skipped; missing/malformed/oversized (>8 MiB) --replay -> exit 1 failed (no top-level reason)",
         "empty": "empty active members -> exit 77 skipped (no_member_books_to_check); stale watermark -> exit 77 skipped (member_books_pending_the_latest_official_bar)",
         "invalid": "settlement price mismatch -> exit 1 failed (no top-level reason, blocking=true, hosted_acceptance_claim=false)",
         "valid": "completed official open matching settlement price -> exit 0 passed (evidence_mode=deterministic_replay, hosted_acceptance_claim=false, no official_receipt)"
@@ -134,7 +134,7 @@
       "entrypoint": "acceptance/probes/persona-risk-profile-change --replay <bundle.json> (and hosted workflow_dispatch per PR #9096)",
       "deterministic_input_source": "Offline JSON replay bundle for isolated dev paper Personas (effective and pending_approval); existing blank/unset ACCEPTANCE_EXPECTED_PERSONA_IDS tests retained",
       "deterministic_results": {
-        "missing": "unset or whitespace ACCEPTANCE_EXPECTED_PERSONA_IDS -> exit 77 skipped with zero HTTP requests; missing --replay -> exit 1 failed",
+        "missing": "unset or whitespace ACCEPTANCE_EXPECTED_PERSONA_IDS -> exit 77 skipped with zero HTTP requests; missing/oversized (>8 MiB) --replay -> exit 1 failed; valid contract + single ID with responses={} -> exit 1 structured failed JSON (replay_bundle_invalid:evaluation_error)",
         "empty": "missing/blank/[] expected_persona_ids in --replay -> exit 77 skipped (explicit_isolated_personas_required, hosted_acceptance_claim=false)",
         "invalid": ">3 personas, duplicate IDs, live capitalMode, or rejected approval -> exit 1 failed (blocking=true, hosted_acceptance_claim=false)",
         "valid": "effective and pending_approval isolated paper replays -> exit 0 passed (evidence_mode=deterministic_replay, hosted_acceptance_claim=false, zero IDs in verification_boundary)"
@@ -146,9 +146,13 @@
   "runtime_budget": {
     "cadence": "Zero new schedules or recurring jobs. Existing manual/scheduled invocations unchanged.",
     "storage": "Zero new emitters, persistent writers, files, tables, queues, caches, or temporary runtime directories. All 5 probes write stdout only.",
-    "bounds": "All --replay readers bounded to 8 MiB (paper-corporate-action-quantity snapshot 32 MiB); zero network requests in offline replay or unconfigured runs."
+    "bounds": "All 4 --replay readers use bounded source.read(8 MiB + 1) (paper-corporate-action-quantity snapshot/owner readers use read(32 MiB + 1)); zero network requests in offline replay or unconfigured runs."
   },
   "residual_findings": [
+    {
+      "owner_chain": "FIX-EVOLUTION-OWNER-SOURCES-20261221 / PERSONA-DAY-DUE-WINDOW-FIX-20261221 (workflow/stage owner)",
+      "finding": "Cross-scope finding handed off (untouched per parallel-work boundary): scripts/dev_acceptance_stage.py state mode returns at line 1519 before summary_markdown (line 1422, invoked at line 1534 in non-state mode only), and .github/workflows/dev-state-probes-acceptance.yml does not write a $GITHUB_STEP_SUMMARY Markdown summary table."
+    },
     {
       "owner_chain": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123",
       "finding": "Hosted acceptance of persona-risk-profile-change still requires an operator to supply 1-3 approved isolated dev paper Persona IDs on manual workflow_dispatch of Dev State Probes on refs/heads/dev with exact expected_bff_sha and expected_fe_sha (PR #9096). No real or live Persona is borrowed."
@@ -158,72 +162,74 @@
       "finding": "Natural meeting pairs, corporate actions, binding replacements holding positions, fresh paper fills/refusals, and active member books remain non-blocking post-deploy monitoring under AGENTS 2026-12-20. This PR provides deterministic offline verification and does not claim hosted acceptance."
     }
   ],
-  "base_sha": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
-  "tested_source_sha": "ba11d0c0b863ab3482f31d83c4650f839b492290",
+  "base_sha": "302d4fc3029a12cc7fbd28f6492f5cf6a5f1bb96",
+  "tested_source_sha": "c2fac2d38b09a6827f133c616300df91c8e51d5e",
   "source_blobs": {
-    "acceptance/meeting_action_followthrough.py": "01e421c6f960634b91ec20714facefafaa4e6a9a",
-    "acceptance/probes/meeting-action-followthrough": "19a7abd81742782a2ee03739d0fc70b309f9af4c",
+    "acceptance/meeting_action_followthrough.py": "dde436e6091b1ac04369391233d606b0d1a22016",
+    "acceptance/probes/meeting-action-followthrough": "d17d1749f87f6f04d8d97bd3d3e6693bf105c292",
     "acceptance/probes/paper-corporate-action-quantity": "becbe645ec4bfa52ffcfed45625f82468632420a",
-    "acceptance/probes/paper-risk-journey": "6d64fee004973029d239a3d65c8b83b15d0e1add",
-    "acceptance/probes/persona-member-book-official-open": "c2b3be39865b04bd2d85a293e36784804831e39b",
-    "acceptance/probes/persona-risk-profile-change": "6d770dc87a2c4386ccd9911dc04eacbc8b980430",
-    "acceptance/test_meeting_action_followthrough.py": "576084cdee184649788b7f02a69e9e08f91f78e5",
-    "acceptance/test_paper_risk_journey.py": "b3d89c535689c31e0c588c8e199d21162276a1fb",
-    "acceptance/test_persona_risk_profile_change.py": "dfadc3957702eb1fe24c2ff8cfe4507d64782504"
+    "acceptance/probes/paper-risk-journey": "999fdc1d29a626ab6c620ae37d248a9efc85761a",
+    "acceptance/probes/persona-member-book-official-open": "e7f26e43aca6338b63009cf75a40105409c31675",
+    "acceptance/probes/persona-risk-profile-change": "a7fe60cd9e55be285e6e8b0edd590b13576bed84",
+    "acceptance/test_meeting_action_followthrough.py": "e8fce930d26e92f1d8c4beb0a1d8f61729bf4bc3",
+    "acceptance/test_paper_risk_journey.py": "5221566503086d5ca3d6fa60015c217b1c9ec59b",
+    "acceptance/test_persona_risk_profile_change.py": "c4963856e37aab7c0c01f841fbbe9a7df4d3bc58"
   },
   "validation_context": "py is the checkout interpreter provisioned into a temp venv under $TMPDIR via scripts/dev/provision_python_distribution.py --venv-dir with PYTHONDONTWRITEBYTECODE=1. Offline deterministic verification only; zero hosted writes or network calls.",
   "validations": [
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 180s \"$py\" -m pytest -q -p no:cacheprovider --tb=short acceptance/test_meeting_action_followthrough.py acceptance/test_paper_risk_journey.py acceptance/test_persona_risk_profile_change.py acceptance/test_paper_risk_policy_binding.py acceptance/test_paper_risk_journey_day.py acceptance/test_memory_writeback_readback.py",
-      "commit": "ba11d0c0b863ab3482f31d83c4650f839b492290",
-      "passed": 429,
+      "commit": "c2fac2d38b09a6827f133c616300df91c8e51d5e",
+      "passed": 430,
       "exit": 0,
-      "duration_seconds": 25.62
+      "duration_seconds": 28.18
     },
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 240s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_acceptance_stage.py -k \"not paper_ledger_replacement_continuity\"",
-      "commit": "c5b7b2f552 (all 6 production/probe blobs identical to ba11d0c0b8)",
+      "commit": "c2fac2d38b09a6827f133c616300df91c8e51d5e",
       "passed": 215,
       "deselected": 294,
       "warnings": 1,
       "exit": 0,
-      "duration_seconds": 59.60
+      "duration_seconds": 62.16
     },
     {
-      "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 300s \"$py\" -m pytest -q -p no:cacheprovider --tb=short services/execution/lean_runtime/test_paper_runtime.py -k \"corporate_action\"",
-      "commit": "93b9909310 (paper-corporate-action-quantity blob identical to ba11d0c0b8)",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 180s \"$py\" -m pytest -q -p no:cacheprovider --tb=short services/execution/lean_runtime/test_paper_runtime.py -k \"corporate_action\"",
+      "commit": "4c5af465f48b0d4655b829c058b251671fd48c46 (all 6 production/probe blobs identical to c2fac2d38b)",
+      "passed": 2,
+      "deselected": 202,
+      "exit": 0,
+      "duration_seconds": 1.80
+    },
+    {
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 240s \"$py\" -m pytest -q -p no:cacheprovider --tb=short services/execution/lean_runtime/test_paper_runtime.py scripts/test_dev_acceptance_stage.py -k \"corporate_action\"",
+      "commit": "4c5af465f48b0d4655b829c058b251671fd48c46 (all 6 production/probe blobs identical to c2fac2d38b)",
       "passed": 3,
       "deselected": 654,
       "exit": 0,
-      "duration_seconds": 13.01
+      "duration_seconds": 8.70
     },
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 120s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_stage.py -k \"test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample or test_paper_ledger_replacement_continuity_passes_three_named_accounts_non_flat_flat_and_cross_binding_fill or test_paper_ledger_replacement_continuity_distinguishes_unverifiable_from_failed\"",
-      "commit": "ba11d0c0b863ab3482f31d83c4650f839b492290",
+      "commit": "4c5af465f48b0d4655b829c058b251671fd48c46 (all 6 production/probe blobs identical to c2fac2d38b)",
       "passed": 3,
       "deselected": 450,
       "exit": 0,
-      "duration_seconds": 16.89
+      "duration_seconds": 18.00
     },
-    {
-      "command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/<5 probes>",
-      "passed": "5/5 exited 77 with zero network calls",
-      "exit": 0
-    },
-    {
-      "command": "env -i PATH=/usr/bin:/bin python3 -I -S -B acceptance/probes/{paper-risk-journey,persona-risk-profile-change}",
-      "passed": "2/2 exited 77 with zero network calls",
-      "exit": 0
-    },
-    {
-      "command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/paper-ledger-carry-across-bindings && env -i PATH=/usr/bin:/bin python3 -I acceptance/memory_writeback_readback.py < /dev/null",
-      "passed": "2/2 exited 77 (unverifiable / missing_observations)",
-      "exit": 0
-    },
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/meeting-action-followthrough < /dev/null", "exit": 77, "result": "pending (m1_not_yet_observed)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/paper-corporate-action-quantity < /dev/null", "exit": 77, "result": "unverifiable (paper_corporate_action_read_only_inputs_unavailable)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/paper-risk-journey < /dev/null", "exit": 77, "result": "skipped (missing ACCEPTANCE_FE_URL, ACCEPTANCE_BACKEND_SHA, ACCEPTANCE_FRONTEND_SHA)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/persona-member-book-official-open < /dev/null", "exit": 77, "result": "skipped (missing ACCEPTANCE_BFF_URL, ACCEPTANCE_FE_URL, ACCEPTANCE_VIEWER_CLIENT_ID, ACCEPTANCE_VIEWER_CLIENT_SECRET)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/persona-risk-profile-change < /dev/null", "exit": 77, "result": "skipped (ACCEPTANCE_EXPECTED_PERSONA_IDS required)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I -S -B acceptance/probes/paper-risk-journey < /dev/null", "exit": 77, "result": "skipped (zero network calls)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I -S -B acceptance/probes/persona-risk-profile-change < /dev/null", "exit": 77, "result": "skipped (zero network calls)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/paper-ledger-carry-across-bindings < /dev/null", "exit": 77, "result": "unverifiable (paper_account_read_only_inputs_unavailable)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/memory_writeback_readback.py < /dev/null", "exit": 77, "result": "pending (missing_observations)"},
     {
       "command": "git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit": 0,
-      "totals_before_evidence": "production +844/-88, test +741/-0"
+      "totals_before_evidence_update": "production +787 (+877/-90), test +929 (+929/-0), docs/evidence +233 (+233/-0)"
     }
   ],
   "earlier_runs": [
