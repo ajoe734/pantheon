@@ -1578,7 +1578,7 @@ def test_grounding_packet_ledger_facts_parity_and_bounds():
 
     unmarked = _summary(
         positions=[
-            {"symbol": "2330.TW", "instrument_id": "eq:2330", "quantity": 10.0, "unrealized_pnl": 100.0, "currency": "TWD"},
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "quantity": 10.0, "mark_price": 110.0, "unrealized_pnl": 100.0, "currency": "TWD"},
             {"symbol": "2317.TW", "instrument_id": "eq:2317", "quantity": 5.0, "unrealized_pnl": None, "mark_unavailable_reason": "missing_mark", "currency": "TWD"},
         ],
         af_positions=[
@@ -1610,3 +1610,65 @@ def test_grounding_packet_ledger_facts_parity_and_bounds():
         assert ti_bad["ledger_pnl_status"] == "unavailable"
         assert ti_bad["ledger_pnl_unavailable_reason"] == reason
         assert ti_bad["pnl"] is None and ti_bad["realized_pnl"] is None and ti_bad["unrealized_pnl"] is None
+
+    # R2: runtime_id + id=rb-NEW rejects old ledger; same-symbol eq/ssf preserved; missing mark_price rejects 777; obs currency conflict rejected
+    new_id_binding = {
+        "runtime_id": runtime_id,
+        "id": "rb-NEW",
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    class _NewIdStore:
+        def list_runtime_bindings(self):
+            return [new_id_binding]
+
+        def get_telemetry_summary(self, rid):
+            return open_raw if rid == runtime_id else None
+
+        def read_persona_operating_episodes(self, *_a, **_kw):
+            return {"status": "empty", "episodes": [], "episode_count": 0, "open_episode_count": 0}
+
+    ti_new_id = hydrate_persona_operating_context(
+        persona={"persona_id": persona_id, "tenant_id": tenant_id, "lifecycle_state": "paper_running"},
+        read_store=_NewIdStore(),
+        tenant_id=tenant_id,
+        captured_at=snap,
+        evidence_cutoff=snap,
+        authorization=None,
+    )["telemetry_and_positions"]
+    assert ti_new_id["status"] == "unavailable"
+    assert ti_new_id["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert ti_new_id["realized_pnl"] is None and ti_new_id["pnl"] is None
+
+    no_mark_raw = _summary(
+        positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "kind": "cash_share", "quantity": 10.0, "unrealized_pnl": 777.0, "currency": "TWD"},
+            {"symbol": "2330.TW", "instrument_id": "ssf:QFF:202612", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "mark_price": 100.0, "unrealized_pnl": 0.0, "currency": "TWD"},
+        ],
+        af_positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "kind": "cash_share", "quantity": 10.0, "realized_pnl": 15.0, "costs": 5.0},
+            {"symbol": "2330.TW", "instrument_id": "ssf:QFF:202612", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "realized_pnl": 0.0, "costs": 9.0},
+        ],
+    )
+    ti_nomark = _grounding(no_mark_raw)
+    ti_by_inst = {p["instrument_id"]: p for p in ti_nomark["positions"]}
+    assert set(ti_by_inst) == {"eq:2330", "ssf:QFF:202612"}
+    assert ti_by_inst["eq:2330"]["realized_pnl"] == 10.0
+    assert ti_by_inst["eq:2330"]["unrealized_pnl"] is None
+    assert ti_by_inst["eq:2330"]["pnl_status"] == "unavailable"
+    assert ti_by_inst["eq:2330"]["pnl_unavailable_reason"] == "mark_price_unavailable"
+    assert ti_by_inst["ssf:QFF:202612"]["kind"] == "stock_future"
+    assert ti_by_inst["ssf:QFF:202612"]["realized_pnl"] == -9.0
+
+    obs_conflict = copy.deepcopy(open_raw)
+    obs_conflict["pnl_at"] = "2026-12-12T01:00:00Z"
+    obs_conflict["pnl_currency"] = "TWD"
+    obs_conflict["quarter_equity_observations"][0]["currency"] = "USD"
+    ti_oc = _grounding(obs_conflict)
+    assert ti_oc["ledger_pnl_status"] == "unavailable"
+    assert ti_oc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert ti_oc["realized_pnl"] is None and ti_oc["currency"] is None

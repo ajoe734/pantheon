@@ -9,13 +9,16 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
 from services.control_plane.bff.agora.performance.service import (
     read_agora_ledger_pnl_facts,
     resolve_ledger_position_pnl_detail,
+)
+from services.control_plane.bff.management_read_models.trading_performance import (
+    binding_id_of,
 )
 
 
@@ -709,11 +712,7 @@ def hydrate_persona_operating_context(
     telemetry_info: Dict[str, Any]
     telemetry_not_provided: List[str] = []
     telemetry_pos_refs: List[str] = []
-    active_binding_id = (
-        str(active_rb.get("runtime_binding_id") or active_rb.get("binding_id") or "").strip()
-        if isinstance(active_rb, dict)
-        else ""
-    )
+    active_binding_id = binding_id_of(active_rb) if isinstance(active_rb, Mapping) else ""
     if active_runtime_id and read_store is not None and callable(getattr(read_store, "get_telemetry_summary", None)):
         try:
             raw_telem = read_store.get_telemetry_summary(active_runtime_id)
@@ -765,12 +764,23 @@ def hydrate_persona_operating_context(
                             resolve_ledger_position_pnl_detail(pos, ledger_pnl)
                         )
                         pos_pnl_reason = pos_realized_reason or pos_unrealized_reason
+                        pos_kind = pos.get("kind") or pos.get("instrument_kind")
+                        pos_mark_price = (
+                            pos.get("mark_price")
+                            if pos.get("mark_price") is not None or raw_telem.get("positions_source") == "ledger_book"
+                            else raw_telem.get("mark_price")
+                        )
                         bounded_positions.append({
                             "symbol": pos.get("symbol") or pos.get("instrument"),
+                            "instrument_id": pos.get("instrument_id"),
+                            "kind": pos_kind,
+                            "instrument_kind": pos_kind,
+                            "contract_month": pos.get("contract_month"),
+                            "multiplier": pos.get("multiplier"),
                             "side": pos.get("side"),
                             "quantity": pos.get("quantity") if pos.get("quantity") is not None else pos.get("net_quantity"),
                             "avg_entry_price": pos.get("avg_entry_price") if pos.get("avg_entry_price") is not None else pos.get("entry_price"),
-                            "mark_price": pos.get("mark_price") if pos.get("mark_price") is not None else raw_telem.get("mark_price"),
+                            "mark_price": pos_mark_price,
                             "mark_as_of": pos.get("mark_as_of") or raw_telem.get("mark_as_of") or raw_telem.get("updated_at"),
                             "unrealized_pnl": pos_unrealized,
                             "realized_pnl": pos_realized,

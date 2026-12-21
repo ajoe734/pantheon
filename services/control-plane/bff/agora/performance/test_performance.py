@@ -2941,3 +2941,519 @@ def test_read_agora_ledger_pnl_facts_enforces_required_book_identity_and_revisio
         assert summary["unrealized_pnl"] is None
         assert summary["ledger_pnl_status"] == "unavailable"
         assert summary["ledger_pnl_unavailable_reason"] == expected_reason
+
+
+def _r2_run_all_readers(
+    binding: dict,
+    raw: dict,
+    *,
+    snap: str = "2026-12-12T03:00:00Z",
+    tenant_id: str = "tenant-parity",
+    persona_id: str = "persona-parity",
+    pool_id: str = "pool-parity",
+    runtime_id: str = "rt-parity-1",
+    book_record: dict | None = None,
+    broker_orders: list[dict] | None = None,
+):
+    from services.control_plane.bff.agora.interaction.provider import hydrate_persona_operating_context
+    from services.control_plane.bff.agora.performance import service as perf
+    from services.control_plane.bff.agora.trading_room.paper_book_readback import (
+        BindingTelemetryReadClient,
+        BrokerPaperBookOrderClient,
+        build_trader_paper_book_readback,
+    )
+    from services.control_plane.bff.management_read_models.trading_performance import (
+        extract_binding_ledger_performance,
+    )
+
+    mgmt = extract_binding_ledger_performance(binding, raw, snapshot_at=snap)
+    sources = {
+        "tenant_id": tenant_id,
+        "runtime_bindings": [binding],
+        "plans_by_id": {},
+        "bindings_by_id": {},
+        "pools_by_id": {pool_id: {"name": "Parity Pool"}},
+        "personas_by_id": {persona_id: {"persona_id": persona_id, "tenant_id": tenant_id}},
+        "telemetry_by_runtime_id": {runtime_id: raw},
+    }
+    pm12_resp = perf.pm12_performance_attribution_response(
+        period="latest",
+        tenant_id=tenant_id,
+        sources_fn=lambda _t: sources,
+        utc_now=lambda: snap,
+        dimensions=["runtime"],
+        page_size=10,
+        page_token=None,
+    )
+
+    class _ReadStore:
+        def list_runtime_bindings(self):
+            return [binding]
+
+        def get_telemetry_summary(self, rid):
+            return raw if rid == runtime_id else None
+
+        def read_persona_operating_episodes(self, *_args, **_kw):
+            return {"status": "empty", "episodes": [], "episode_count": 0, "open_episode_count": 0}
+
+    ti = hydrate_persona_operating_context(
+        persona={"persona_id": persona_id, "tenant_id": tenant_id, "lifecycle_state": "paper_running"},
+        read_store=_ReadStore(),
+        tenant_id=tenant_id,
+        captured_at=snap,
+        evidence_cutoff=snap,
+        authorization=None,
+    )["telemetry_and_positions"]
+
+    class _EmptyStore:
+        def list_intents_for_trader(self, **_kw): return []
+        def list_handoffs_for_trader(self, **_kw): return []
+        def list_intents(self, **_kw): return []
+        def list_handoffs(self, **_kw): return []
+
+    class _NoLock:
+        def list_decision_locks(self, **_kw): return []
+
+    orders = list(broker_orders or [])
+
+    class _StubBroker(BrokerPaperBookOrderClient):
+        def list_paper_orders(self, *, capital_pool_id, limit=200):
+            return {"status": "ok", "orders": orders, "source": "stub", "unavailable_reason": None}
+
+    resolved_book = book_record if book_record is not None else {
+        "tenant_id": tenant_id,
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_id": runtime_id,
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding,
+    }
+    readback = build_trader_paper_book_readback(
+        store=_EmptyStore(),
+        decision_lock_owner=_NoLock(),
+        tenant_id=tenant_id,
+        user_id="trader-parity",
+        broker_order_client=_StubBroker(),
+        binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _ReadStore()),
+        paper_book_reader=lambda *_a, **_kw: resolved_book,
+        utc_now=lambda: snap,
+    )
+    return mgmt, pm12_resp, ti, readback
+
+
+def test_review_r2_binding_id_of_runtime_id_plus_id_rejects_old_ledger() -> None:
+    """PR #9103 R2 Finding 1: runtime_id + id=rb-NEW must reject old rb-parity-1 ledger."""
+    binding = {
+        "runtime_id": "rt-parity-1",
+        "id": "rb-NEW",
+        "persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": "tenant-parity",
+    }
+    old_ledger = _build_real_ledger_summary(
+        binding_id="rb-parity-1",
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+    )
+    mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, old_ledger)
+    pm12_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+
+    assert mgmt["realized_pnl"] is None and mgmt["unrealized_pnl"] is None and mgmt["pnl"] is None
+    assert mgmt["valuation_status"] == "binding_mismatch"
+    assert pm12_sum["realized_pnl"] is None and pm12_sum["unrealized_pnl"] is None and pm12_sum["total_pnl"] is None
+    assert pm12_sum["ledger_pnl_status"] == "unavailable"
+    assert pm12_sum["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert ti["realized_pnl"] is None and ti["unrealized_pnl"] is None and ti["pnl"] is None
+    assert ti["ledger_pnl_status"] == "unavailable"
+    assert ti["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert bt["realized_pnl"] is None and bt["unrealized_pnl"] is None and bt["pnl"] is None
+    assert bt["ledger_pnl_status"] == "unavailable"
+    assert bt["unavailable_reason"] in ("binding_mismatch", "telemetry_binding_mismatch")
+
+
+def test_review_r2_snapshot_at_cutoff_excludes_future_observation() -> None:
+    """PR #9103 R2 Finding 2: snapshot_at=03:00Z must select 02:00Z (95) and ignore 04:00Z (999)."""
+    binding = {
+        "runtime_id": "rt-parity-1",
+        "runtime_binding_id": "rb-parity-1",
+        "persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": "tenant-parity",
+    }
+    raw = _build_real_ledger_summary(
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+        event_time="2026-12-12T02:00:00Z",
+    )
+    raw["quarter_equity_observations"].append(
+        {
+            "runtime_id": "rt-parity-1",
+            "binding_id": "rb-parity-1",
+            "status": "known",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "as_of": "2026-12-12T04:00:00Z",
+            "initial_cash": 100_000.0,
+            "equity": 100_999.0,
+            "pnl": 999.0,
+            "cash": 100_999.0,
+            "fill_count": 1,
+            "currency": "TWD",
+            "period_start_at": "2026-10-01T00:00:00Z",
+        }
+    )
+    book_record = {
+        "tenant_id": "tenant-parity",
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_binding_id": "rb-parity-1",
+        "runtime_id": "rt-parity-1",
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding,
+    }
+    mgmt, pm12_resp, ti, readback = _r2_run_all_readers(
+        binding, raw, snap="2026-12-12T03:00:00Z", book_record=book_record
+    )
+    pm12_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert mgmt["pnl"] == 95.0
+    assert pm12_sum["total_pnl"] == 95.0
+    assert ti["pnl"] == 95.0
+    assert bt["pnl"] == 95.0
+
+
+def test_review_r2_preserves_raw_currency_and_checks_selected_observation_currency() -> None:
+    """PR #9103 R2 Finding 3: reject mixed non-ledger currency and selected observation currency conflict."""
+    from services.control_plane.bff.agora.performance import service as perf
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    pool_id = "pool-parity"
+    persona_id = "persona-parity"
+
+    def _pm12_mixed(rt2_payload: dict) -> dict:
+        b1 = {
+            "runtime_id": "rt-1", "runtime_binding_id": "rb-1", "persona_id": persona_id,
+            "capital_pool_id": pool_id, "deployment_stage": "paper", "status": "active", "tenant_id": tenant_id,
+        }
+        b2 = {
+            "runtime_id": "rt-2", "runtime_binding_id": "rb-2", "persona_id": persona_id,
+            "capital_pool_id": pool_id, "deployment_stage": "paper", "status": "active", "tenant_id": tenant_id,
+        }
+        sources = {
+            "tenant_id": tenant_id,
+            "runtime_bindings": [b1, b2],
+            "plans_by_id": {},
+            "bindings_by_id": {},
+            "pools_by_id": {pool_id: {"name": "Parity Pool"}},
+            "personas_by_id": {persona_id: {"persona_id": persona_id, "tenant_id": tenant_id}},
+            "telemetry_by_runtime_id": {
+                "rt-1": {
+                    "runtime_id": "rt-1",
+                    "pnl": 100.0,
+                    "currency": "TWD",
+                    "positions": [{"symbol": "2330.TW", "quantity": 10.0, "pnl": 100.0, "currency": "TWD"}],
+                },
+                "rt-2": rt2_payload,
+            },
+        }
+        return perf.pm12_performance_attribution_response(
+            period="latest",
+            tenant_id=tenant_id,
+            sources_fn=lambda _t: sources,
+            utc_now=lambda: snap,
+            dimensions=["runtime"],
+            page_size=10,
+            page_token=None,
+        )["data"]["summary"]
+
+    # Part 3a: non-ledger mixed currency via singular "position" AND list "positions"
+    for rt2 in (
+        {
+            "runtime_id": "rt-2",
+            "pnl": 5.0,
+            "position": {"symbol": "2330.TW", "quantity": 5.0, "pnl": 5.0, "currency": "USD"},
+        },
+        {
+            "runtime_id": "rt-2",
+            "pnl": 5.0,
+            "positions": [{"symbol": "2330.TW", "quantity": 5.0, "pnl": 5.0, "currency": "USD"}],
+        },
+    ):
+        mixed_sum = _pm12_mixed(rt2)
+        assert mixed_sum["total_pnl"] is None
+        assert mixed_sum["currency"] is None
+        assert mixed_sum["currency_status"] == "mixed"
+        assert mixed_sum["ledger_pnl_status"] == "unavailable"
+        assert mixed_sum["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+        by_inst = {r["instrument_key"]: r for r in mixed_sum["instrument_breakdown"]}
+        assert by_inst["2330.TW"]["total_pnl"] is None
+        assert by_inst["2330.TW"]["currency"] is None
+        assert by_inst["2330.TW"]["currency_status"] == "mixed"
+        assert by_inst["2330.TW"]["ledger_pnl_status"] == "unavailable"
+        assert by_inst["2330.TW"]["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+
+    # Part 3b: ledger summary currency conflicts with selected observation currency when pnl_at != as_of
+    binding = {
+        "runtime_id": "rt-parity-1",
+        "runtime_binding_id": "rb-parity-1",
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+    conflict_raw = _build_real_ledger_summary(
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+        currency="TWD",
+        event_time="2026-12-12T02:00:00Z",
+    )
+    conflict_raw["pnl_at"] = "2026-12-12T01:00:00Z"
+    conflict_raw["pnl_currency"] = "TWD"
+    conflict_raw["quarter_equity_observations"][0]["currency"] = "USD"
+    book_record = {
+        "tenant_id": tenant_id,
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_binding_id": "rb-parity-1",
+        "runtime_id": "rt-parity-1",
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding,
+    }
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(
+        binding, conflict_raw, snap=snap, book_record=book_record
+    )
+    pm12_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert pm12_sum["ledger_pnl_status"] == "unavailable"
+    assert pm12_sum["realized_pnl"] is None and pm12_sum["unrealized_pnl"] is None and pm12_sum["total_pnl"] is None
+    assert pm12_sum["currency"] is None and pm12_sum["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert ti["ledger_pnl_status"] == "unavailable"
+    assert ti["realized_pnl"] is None and ti["unrealized_pnl"] is None and ti["pnl"] is None
+    assert ti["currency"] is None and ti["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert bt["ledger_pnl_status"] == "unavailable"
+    assert bt["realized_pnl"] is None and bt["unrealized_pnl"] is None and bt["pnl"] is None
+    assert bt["currency"] is None and bt["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+
+
+def test_review_r2_same_symbol_stock_and_future_preserved_across_all_three_readers() -> None:
+    """PR #9103 R2 Finding 4: eq:2330 (net 10) and ssf:QFF:202612 (net -9) on 2330.TW stay separate."""
+    binding = {
+        "runtime_id": "rt-parity-1",
+        "runtime_binding_id": "rb-parity-1",
+        "persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": "tenant-parity",
+    }
+    row_eq = {
+        "instrument_id": "eq:2330",
+        "symbol": "2330.TW",
+        "normalised_underlying": "2330",
+        "kind": "cash_share",
+        "contract": None,
+        "contract_month": None,
+        "multiplier": 1.0,
+        "quantity": 10.0,
+        "average_entry_price": 100.0,
+        "costs": 5.0,
+        "realized_pnl": 15.0,
+        "status": "open",
+        "opened_session": "2026-12-03",
+        "last_fill_session": "2026-12-03",
+    }
+    row_fut = {
+        "instrument_id": "ssf:QFF:202612",
+        "symbol": "2330.TW",
+        "normalised_underlying": "2330",
+        "kind": "stock_future",
+        "contract": "QFF",
+        "contract_month": "202612",
+        "multiplier": 2000.0,
+        "quantity": 1.0,
+        "average_entry_price": 100.0,
+        "costs": 9.0,
+        "realized_pnl": 0.0,
+        "status": "open",
+        "opened_session": "2026-12-03",
+        "last_fill_session": "2026-12-03",
+    }
+    raw = _build_real_ledger_summary(
+        gross_realized=15.0,
+        total_costs=14.0,
+        rows=(row_eq, row_fut),
+        total_pnl=101.0,
+        fill_count=2,
+        mark_price=110.0,
+        cash=100_001.0,
+    )
+    raw["positions"] = [
+        {
+            "instrument_id": "eq:2330",
+            "symbol": "2330.TW",
+            "kind": "cash_share",
+            "multiplier": 1.0,
+            "quantity": 10.0,
+            "avg_entry_price": 100.0,
+            "mark_price": 110.0,
+            "unrealized_pnl": 100.0,
+            "currency": "TWD",
+        },
+        {
+            "instrument_id": "ssf:QFF:202612",
+            "symbol": "2330.TW",
+            "kind": "stock_future",
+            "contract_month": "202612",
+            "multiplier": 2000.0,
+            "quantity": 1.0,
+            "avg_entry_price": 100.0,
+            "mark_price": 100.0,
+            "unrealized_pnl": 0.0,
+            "currency": "TWD",
+        },
+    ]
+    book_record = {
+        "tenant_id": "tenant-parity",
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_binding_id": "rb-parity-1",
+        "runtime_id": "rt-parity-1",
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding,
+    }
+    cash_fill_order = {
+        "order_id": "ord-eq-1",
+        "client_order_id": "sig-eq-1",
+        "capital_pool_id": "pool-parity",
+        "symbol": "2330.TW",
+        "side": "Buy",
+        "qty": 10.0,
+        "fill_qty": 10.0,
+        "fill_price": 100.0,
+        "status": "filled",
+        "filled_at": "2026-12-12T01:30:00Z",
+    }
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(
+        binding, raw, book_record=book_record, broker_orders=[cash_fill_order]
+    )
+    by_inst = {r["instrument_key"]: r for r in pm12_resp["data"]["summary"]["instrument_breakdown"]}
+    assert set(by_inst) == {"eq:2330", "ssf:QFF:202612"}
+    assert by_inst["eq:2330"]["realized_pnl"] == pytest.approx(10.0, abs=1e-6)
+    assert by_inst["eq:2330"]["instrument_kind"] == "cash_share"
+    assert by_inst["ssf:QFF:202612"]["realized_pnl"] == pytest.approx(-9.0, abs=1e-6)
+    assert by_inst["ssf:QFF:202612"]["instrument_kind"] == "stock_future"
+
+    ti_pos = {p.get("instrument_id"): p for p in ti["positions"]}
+    assert set(ti_pos) == {"eq:2330", "ssf:QFF:202612"}
+    assert ti_pos["eq:2330"]["realized_pnl"] == pytest.approx(10.0, abs=1e-6)
+    assert ti_pos["eq:2330"]["kind"] == "cash_share"
+    assert ti_pos["ssf:QFF:202612"]["realized_pnl"] == pytest.approx(-9.0, abs=1e-6)
+    assert ti_pos["ssf:QFF:202612"]["kind"] == "stock_future"
+
+    rb_pos = {p.get("instrument_id"): p for p in readback["positions"]}
+    assert set(rb_pos) == {"eq:2330", "ssf:QFF:202612"}
+    assert rb_pos["eq:2330"]["realized_pnl"] == pytest.approx(10.0, abs=1e-6)
+    assert rb_pos["eq:2330"]["kind"] == "cash_share"
+    assert "ord-eq-1" in rb_pos["eq:2330"]["broker_order_ids"]
+    assert rb_pos["ssf:QFF:202612"]["realized_pnl"] == pytest.approx(-9.0, abs=1e-6)
+    assert rb_pos["ssf:QFF:202612"]["kind"] == "stock_future"
+    assert "ord-eq-1" not in rb_pos["ssf:QFF:202612"]["broker_order_ids"]
+
+
+def test_review_r2_missing_mark_price_rejects_unrealized_pnl_and_preserves_net_realized() -> None:
+    """PR #9103 R2 Finding 5: missing mark_price rejects unrealized_pnl=777 and preserves net realized."""
+    binding = {
+        "runtime_id": "rt-parity-1",
+        "runtime_binding_id": "rb-parity-1",
+        "persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": "tenant-parity",
+    }
+    row_eq = {
+        "instrument_id": "eq:2330",
+        "symbol": "2330.TW",
+        "normalised_underlying": "2330",
+        "kind": "cash_share",
+        "contract": None,
+        "contract_month": None,
+        "multiplier": 1.0,
+        "quantity": 10.0,
+        "average_entry_price": 100.0,
+        "costs": 5.0,
+        "realized_pnl": 20.0,
+        "status": "open",
+        "opened_session": "2026-12-03",
+        "last_fill_session": "2026-12-03",
+    }
+    raw = _build_real_ledger_summary(
+        gross_realized=20.0,
+        total_costs=5.0,
+        rows=(row_eq,),
+        total_pnl=15.0,
+        fill_count=1,
+        cash=100_015.0,
+    )
+    raw["positions"] = [
+        {
+            "instrument_id": "eq:2330",
+            "symbol": "2330.TW",
+            "kind": "cash_share",
+            "quantity": 10.0,
+            "avg_entry_price": 100.0,
+            "unrealized_pnl": 777.0,
+            "currency": "TWD",
+        }
+    ]
+    book_record = {
+        "tenant_id": "tenant-parity",
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_binding_id": "rb-parity-1",
+        "runtime_id": "rt-parity-1",
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding,
+    }
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, book_record=book_record)
+
+    pm_inst = {r["instrument_key"]: r for r in pm12_resp["data"]["summary"]["instrument_breakdown"]}["eq:2330"]
+    assert pm_inst["realized_pnl"] == pytest.approx(15.0, abs=1e-6)
+    assert pm_inst["unrealized_pnl"] is None
+    assert pm_inst["total_pnl"] is None
+    assert pm_inst["ledger_pnl_status"] == "unavailable"
+    assert pm_inst["unrealized_pnl_unavailable_reason"] == "mark_price_unavailable"
+
+    ti_p = ti["positions"][0]
+    assert ti_p["realized_pnl"] == pytest.approx(15.0, abs=1e-6)
+    assert ti_p["unrealized_pnl"] is None
+    assert ti_p["pnl_status"] == "unavailable"
+    assert ti_p["pnl_unavailable_reason"] == "mark_price_unavailable"
+
+    rb_p = readback["positions"][0]
+    assert rb_p["realized_pnl"] == pytest.approx(15.0, abs=1e-6)
+    assert rb_p["unrealized_pnl"] is None
+    assert rb_p["pnl_status"] == "unavailable"
+    assert rb_p["pnl_unavailable_reason"] == "mark_price_unavailable"

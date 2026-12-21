@@ -17,6 +17,7 @@ from services.control_plane.bff.management_read_models.trading_performance impor
     _extract_known_ledger_observations,
     _extract_ledger_cash,
     _telemetry_is_explicitly_stale,
+    binding_id_of,
     finite_number,
     normalize_iso_currency,
     normalize_zero,
@@ -721,7 +722,7 @@ def _unavailable_ledger_pnl(
         "ledger_revision": ledger_revision,
         "currency": currency,
         "currency_status": currency_status,
-        "currency_reason": currency_reason if currency_reason is not None else reason,
+        "currency_reason": None if currency is not None else (currency_reason if currency_reason is not None else reason),
         "realized_pnl": None,
         "unrealized_pnl": None,
         "pnl": None,
@@ -733,6 +734,81 @@ def _unavailable_ledger_pnl(
         "account_facts": None,
         "unavailable_reasons": reasons,
     }
+
+
+def _resolve_raw_telemetry_currency(
+    raw: Mapping[str, Any],
+    *,
+    binding_id: Optional[str] = None,
+    latest_obs: Optional[Mapping[str, Any]] = None,
+    facts: Optional[Mapping[str, Any]] = None,
+    paper_account: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[str], str, Optional[str]]:
+    """Resolve currency from telemetry, summary, singular/list positions, selected observation, and ledger book."""
+    currency, currency_status, currency_reason = resolve_ledger_pnl_currency(
+        raw, binding_id=binding_id or None
+    )
+    has_mixed = currency_status == "mixed"
+    all_currencies: set[str] = set()
+    if currency:
+        all_currencies.add(currency)
+
+    raw_summary = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {}
+    if _clean_ledger_id(raw_summary.get("pnl_currency_status")).lower() == "mixed":
+        has_mixed = True
+    for candidate in (raw_summary.get("pnl_currency"), raw_summary.get("currency")):
+        norm = normalize_iso_currency(candidate)
+        if norm:
+            all_currencies.add(norm)
+
+    for pos in _pm12_management_position_records(dict(raw)):
+        if _clean_ledger_id(pos.get("pnl_currency_status")).lower() == "mixed":
+            has_mixed = True
+        for candidate in (pos.get("currency"), pos.get("pnl_currency"), pos.get("quote_currency")):
+            norm = normalize_iso_currency(candidate)
+            if norm:
+                all_currencies.add(norm)
+        nested = _pm12_management_nested_dict(pos, "instrument", "asset", "contract")
+        for candidate in (nested.get("currency"), nested.get("quote_currency")):
+            norm = normalize_iso_currency(candidate)
+            if norm:
+                all_currencies.add(norm)
+
+    has_explicit_override = False
+    if isinstance(latest_obs, Mapping):
+        if _clean_ledger_id(latest_obs.get("pnl_currency_status")).lower() == "mixed":
+            has_mixed = True
+        obs_curr = normalize_iso_currency(
+            latest_obs.get("currency") or latest_obs.get("pnl_currency")
+        )
+        if obs_curr:
+            all_currencies.add(obs_curr)
+            has_explicit_override = True
+        for ref in latest_obs.get("mark_refs") or []:
+            if isinstance(ref, Mapping):
+                norm = normalize_iso_currency(ref.get("quote_currency") or ref.get("currency"))
+                if norm:
+                    all_currencies.add(norm)
+
+    book_currency = normalize_iso_currency(
+        (facts.get("currency") if isinstance(facts, Mapping) else None)
+        or (paper_account.get("currency") if isinstance(paper_account, Mapping) else None)
+    )
+    if book_currency:
+        all_currencies.add(book_currency)
+        has_explicit_override = True
+
+    if has_mixed or len(all_currencies) > 1:
+        return None, "mixed", "mixed_currency_without_fx"
+    if len(all_currencies) == 1:
+        if (
+            currency is None
+            and currency_reason == "ambiguous_position_currency"
+            and not has_explicit_override
+        ):
+            return None, "unknown", "ambiguous_position_currency"
+        return next(iter(all_currencies)), "single_currency", None
+    return None, currency_status, currency_reason
 
 
 def read_agora_ledger_pnl_facts(
@@ -875,6 +951,26 @@ def read_agora_ledger_pnl_facts(
         valuation_failure_code = obs_post_close_failure
     latest_obs: Optional[Dict[str, Any]] = known_obs[-1][1] if known_obs else None
 
+    raw_currency, raw_currency_status, raw_currency_reason = _resolve_raw_telemetry_currency(
+        raw,
+        binding_id=effective_bid or None,
+        latest_obs=latest_obs,
+        facts=raw_facts,
+        paper_account=pa,
+    )
+    if raw_currency_status == "mixed":
+        unavail_curr: Optional[str] = None
+        unavail_curr_status = "mixed"
+        unavail_curr_reason: Optional[str] = raw_currency_reason or "mixed_currency_without_fx"
+    elif exp_currency and raw_currency and raw_currency != exp_currency:
+        unavail_curr = None
+        unavail_curr_status = "mismatch"
+        unavail_curr_reason = "currency_mismatch"
+    else:
+        unavail_curr = raw_currency
+        unavail_curr_status = raw_currency_status
+        unavail_curr_reason = raw_currency_reason
+
     valuation_pnl_num = finite_number(latest_obs.get("pnl")) if latest_obs else None
     initial_cash = finite_number(latest_obs.get("initial_cash")) if latest_obs else None
     equity_num = finite_number(latest_obs.get("equity")) if latest_obs else None
@@ -914,12 +1010,19 @@ def read_agora_ledger_pnl_facts(
         )
 
     if positions_source != "ledger_book":
-        unavail_reason = _clean_ledger_id(raw.get("positions_unavailable_reason")) or "ledger_book_unavailable"
+        unavail_reason = (
+            unavail_curr_reason
+            if unavail_curr_status in ("mixed", "mismatch") and unavail_curr_reason
+            else (_clean_ledger_id(raw.get("positions_unavailable_reason")) or "ledger_book_unavailable")
+        )
         return _unavailable_ledger_pnl(
             unavail_reason,
             stale=explicit_stale,
             positions_source=positions_source,
             binding_id=effective_bid or None,
+            currency=unavail_curr,
+            currency_status=unavail_curr_status,
+            currency_reason=unavail_curr_reason,
             valuation_pnl=valuation_pnl,
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
         )
@@ -1023,19 +1126,13 @@ def read_agora_ledger_pnl_facts(
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
         )
 
-    currency, currency_status, currency_reason = resolve_ledger_pnl_currency(
-        raw, binding_id=effective_bid or None
+    currency, currency_status, currency_reason = _resolve_raw_telemetry_currency(
+        raw,
+        binding_id=effective_bid or None,
+        latest_obs=latest_obs,
+        facts=facts,
+        paper_account=pa,
     )
-    if currency is None and latest_obs is not None and currency_status != "mixed":
-        obs_curr = normalize_iso_currency(latest_obs.get("currency") or latest_obs.get("pnl_currency"))
-        if obs_curr:
-            currency, currency_status, currency_reason = obs_curr, "single_currency", None
-    book_currency = normalize_iso_currency(facts.get("currency") or pa.get("currency"))
-    if book_currency:
-        if currency and book_currency != currency:
-            currency, currency_status, currency_reason = None, "mixed", "mixed_currency_without_fx"
-        elif currency is None and currency_status != "mixed":
-            currency, currency_status, currency_reason = book_currency, "single_currency", None
 
     if currency_status == "mixed":
         return _unavailable_ledger_pnl(
@@ -1216,21 +1313,40 @@ def resolve_ledger_position_pnl_detail(
 
     pos_unrealized: Optional[float] = None
     mark_unavail = _clean_ledger_id(position.get("mark_unavailable_reason"))
+    raw_mark_obj = position.get("mark") if isinstance(position.get("mark"), Mapping) else {}
+    pos_mark_price = finite_number(
+        position.get("mark_price")
+        if position.get("mark_price") is not None
+        else (
+            position.get("market_price")
+            if position.get("market_price") is not None
+            else (
+                raw_mark_obj.get("price")
+                if raw_mark_obj.get("price") is not None
+                else raw_mark_obj.get("mark_price")
+            )
+        )
+    )
+    ledger_reasons = (
+        ledger_pnl.get("unavailable_reasons")
+        if isinstance(ledger_pnl.get("unavailable_reasons"), Mapping)
+        else {}
+    )
     if mark_unavail:
         pos_unrealized_reason: Optional[str] = mark_unavail
     elif position.get("mark_stale") is True:
         pos_unrealized_reason = "mark_stale"
+    elif pos_mark_price is None or pos_mark_price <= 0:
+        pos_unrealized_reason = (
+            _clean_ledger_id(ledger_reasons.get("unrealized_pnl"))
+            or "mark_price_unavailable"
+        )
     else:
         raw_unrealized = finite_number(position.get("unrealized_pnl"))
         if raw_unrealized is not None:
             pos_unrealized = normalize_zero(round(raw_unrealized, 6))
             pos_unrealized_reason = None
         else:
-            ledger_reasons = (
-                ledger_pnl.get("unavailable_reasons")
-                if isinstance(ledger_pnl.get("unavailable_reasons"), Mapping)
-                else {}
-            )
             pos_unrealized_reason = (
                 _clean_ledger_id(ledger_reasons.get("unrealized_pnl"))
                 or "mark_price_unavailable"
@@ -1363,7 +1479,16 @@ def _pm12_ledger_metric_sum(
         values.append(val)
 
     if currency is None:
-        if field == "total_pnl" and not has_any_currency and not has_any_ledger_contract:
+        if (
+            field == "total_pnl"
+            and not has_any_currency
+            and not has_any_ledger_contract
+            and currency_reason not in (
+                "ambiguous_position_currency",
+                "mixed_currency_without_fx",
+                "currency_mismatch",
+            )
+        ):
             return normalize_zero(round(sum(values), 6)), None
         return None, currency_reason or "missing_currency"
 
@@ -1538,7 +1663,11 @@ def pm12_performance_attribution_sources(
     }
 
 
-def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
+def pm12_performance_attribution_facts(
+    sources: Dict[str, Any],
+    *,
+    snapshot_at: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Build attribution facts from the latest runtime telemetry snapshots.
 
     Facts are not windowed; each one is stamped with the applied period
@@ -1551,11 +1680,15 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
     telemetry_by_runtime_id = sources["telemetry_by_runtime_id"]
     scoped_tenant = str(sources.get("tenant_id") or "").strip()
     personas_by_id = sources["personas_by_id"]
+    effective_snapshot_at = (
+        str(snapshot_at or "").strip()
+        or str(sources.get("snapshot_at") or "").strip()
+        or None
+    )
 
     for runtime_index, runtime in enumerate(sources["runtime_bindings"]):
         runtime_id = _pm12_management_record_id(runtime, "runtime_id", "id", "binding_id")
-        runtime_binding_id = _pm12_management_record_id(runtime, "runtime_binding_id", "binding_id", "id")
-        explicit_runtime_binding_id = _pm12_management_record_id(runtime, "runtime_binding_id", "binding_id")
+        runtime_binding_id = binding_id_of(runtime) if isinstance(runtime, Mapping) else ""
         plan_id = _pm12_management_record_id(runtime, "plan_id", "deployment_plan_id")
         plan = plans_by_id.get(plan_id, {})
         plan_binding_ids = [
@@ -1585,9 +1718,10 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
             telemetry,
             expected_tenant_id=scoped_tenant or None,
             expected_runtime_id=runtime_id or None,
-            expected_binding_id=explicit_runtime_binding_id or None,
+            expected_binding_id=runtime_binding_id or None,
             expected_capital_pool_id=runtime_capital_pool_id or None,
             expected_persona_id=runtime_persona_id or None,
+            snapshot_at=effective_snapshot_at,
         )
         positions_unavailable = (
             ledger_pnl["scope_mismatch"]
@@ -1892,6 +2026,35 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
                 or ""
             )
 
+            pos_currencies = {
+                c
+                for c in (
+                    normalize_iso_currency(ledger_pnl["currency"]),
+                    normalize_iso_currency(position.get("currency")),
+                    normalize_iso_currency(position.get("pnl_currency")),
+                    normalize_iso_currency(position.get("quote_currency")),
+                    normalize_iso_currency(instrument.get("currency")),
+                    normalize_iso_currency(instrument.get("quote_currency")),
+                )
+                if c
+            }
+            if ledger_pnl["currency_status"] == "mixed" or len(pos_currencies) > 1:
+                fact_currency: Optional[str] = None
+                fact_currency_status = "mixed"
+                fact_currency_reason: Optional[str] = "mixed_currency_without_fx"
+            elif ledger_pnl["currency_status"] == "mismatch":
+                fact_currency = None
+                fact_currency_status = "mismatch"
+                fact_currency_reason = ledger_pnl["currency_reason"] or "currency_mismatch"
+            elif len(pos_currencies) == 1:
+                fact_currency = next(iter(pos_currencies))
+                fact_currency_status = "single_currency"
+                fact_currency_reason = None
+            else:
+                fact_currency = ledger_pnl["currency"]
+                fact_currency_status = ledger_pnl["currency_status"]
+                fact_currency_reason = ledger_pnl["currency_reason"]
+
             facts.append({
                 "id": f"{runtime_id or runtime_binding_id or 'runtime'}:{index}",
                 "period": PM12_ATTRIBUTION_APPLIED_PERIOD,
@@ -1918,9 +2081,9 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
                 "total_pnl": total_pnl,
                 "unrealized_pnl": unrealized_pnl,
                 "realized_pnl": realized_pnl,
-                "currency": ledger_pnl["currency"],
-                "currency_status": ledger_pnl["currency_status"],
-                "currency_reason": ledger_pnl["currency_reason"],
+                "currency": fact_currency,
+                "currency_status": fact_currency_status,
+                "currency_reason": fact_currency_reason,
                 "has_ledger_contract": has_ledger_contract,
                 "ledger_book_refused": ledger_pnl["ledger_book_refused"],
                 "scope_mismatch": ledger_pnl["scope_mismatch"],
@@ -2418,7 +2581,12 @@ def pm12_performance_attribution_response(
         sources = sources_fn(tenant_id)
     else:
         sources = pm12_performance_attribution_sources(tenant_id, read_store=read_store)
-    facts = pm12_performance_attribution_facts(sources)
+    try:
+        facts = pm12_performance_attribution_facts(sources, snapshot_at=snapshot_at)
+    except TypeError as exc:
+        if "snapshot_at" not in str(exc):
+            raise
+        facts = pm12_performance_attribution_facts({**sources, "snapshot_at": snapshot_at})
     unscoped_runtime_ids = {f.get("runtime_id") for f in facts}
 
     # These PM-12 functions serve Management, independently of Agora's owner-

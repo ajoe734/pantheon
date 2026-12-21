@@ -3488,7 +3488,7 @@ def test_paper_book_readback_ledger_facts_parity_and_bounds():
             },
         },
         "positions": [
-            {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "unrealized_pnl": 100.0, "currency": "TWD"},
+            {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "mark_price": 110.0, "unrealized_pnl": 100.0, "currency": "TWD"},
             {"instrument_id": "eq:2317", "symbol": "2317.TW", "kind": "cash_share", "quantity": 5.0, "unrealized_pnl": None, "mark_unavailable_reason": "missing_mark", "currency": "TWD"},
         ],
     }
@@ -3542,3 +3542,119 @@ def test_paper_book_readback_ledger_facts_parity_and_bounds():
     assert len(seen_urls) == 1
     assert "limit=500" in seen_urls[0][0]
     assert seen_urls[0][1] == 1.5
+
+    # R2: same-symbol eq:2330 (net 10) and ssf:QFF:202612 (net -9) stay separate; cash fill only merges into eq:2330;
+    # missing mark_price rejects unrealized_pnl=777; runtime_binding.id rejects old ledger; obs currency conflict rejected.
+    dual_inst_raw = {
+        **flat_raw,
+        "_currency_by_symbol": {"2330.TW": "TWD"},
+        "ledger_book": {
+            **flat_raw["ledger_book"],
+            "account_facts": {
+                **flat_raw["ledger_book"]["account_facts"],
+                "positions": [
+                    {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "realized_pnl": 15.0, "costs": 5.0},
+                    {"instrument_id": "ssf:QFF:202612", "symbol": "2330.TW", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "realized_pnl": 0.0, "costs": 9.0},
+                ],
+            },
+        },
+        "positions": [
+            {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "unrealized_pnl": 777.0, "currency": "TWD"},
+            {"instrument_id": "ssf:QFF:202612", "symbol": "2330.TW", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "mark_price": 100.0, "unrealized_pnl": 0.0, "currency": "TWD"},
+        ],
+    }
+
+    class _DualFillBroker(BrokerPaperBookOrderClient):
+        def list_paper_orders(self, *, capital_pool_id, limit=200):
+            return {
+                "status": "ok",
+                "orders": [{
+                    "order_id": "ord-eq-only",
+                    "client_order_id": "sig-eq-only",
+                    "capital_pool_id": capital_pool_id,
+                    "symbol": "2330.TW",
+                    "side": "Buy",
+                    "qty": 10.0,
+                    "fill_qty": 10.0,
+                    "fill_price": 100.0,
+                    "status": "filled",
+                    "filled_at": "2026-12-12T01:30:00Z",
+                }],
+                "source": "stub",
+                "unavailable_reason": None,
+            }
+
+    class _DualRS:
+        def get_telemetry_summary(self, rid):
+            return dual_inst_raw if rid == runtime_id else None
+
+    rb_dual = build_trader_paper_book_readback(
+        store=_EmptyStore(),
+        decision_lock_owner=_NoLockOwner(),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        broker_order_client=_DualFillBroker(),
+        binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _DualRS()),
+        paper_book_reader=lambda *_a, **_kw: book_record,
+        utc_now=lambda: snap,
+    )
+    by_inst = {p["instrument_id"]: p for p in rb_dual["positions"]}
+    assert set(by_inst) == {"eq:2330", "ssf:QFF:202612"}
+    assert by_inst["eq:2330"]["realized_pnl"] == 10.0
+    assert by_inst["eq:2330"]["unrealized_pnl"] is None
+    assert by_inst["eq:2330"]["pnl_status"] == "unavailable"
+    assert by_inst["eq:2330"]["pnl_unavailable_reason"] == "mark_price_unavailable"
+    assert "ord-eq-only" in by_inst["eq:2330"]["broker_order_ids"]
+    assert by_inst["ssf:QFF:202612"]["realized_pnl"] == -9.0
+    assert by_inst["ssf:QFF:202612"]["kind"] == "stock_future"
+    assert "ord-eq-only" not in by_inst["ssf:QFF:202612"]["broker_order_ids"]
+
+    new_id_book = {
+        "tenant_id": tenant_id,
+        "agora_user_id": user_id,
+        "servant_persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "persona_capital_binding_id": "pcb-pb",
+        "runtime_id": runtime_id,
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": {
+            "runtime_id": runtime_id,
+            "id": "rb-NEW",
+            "persona_id": persona_id,
+            "capital_pool_id": pool_id,
+            "deployment_stage": "paper",
+            "status": "active",
+            "tenant_id": tenant_id,
+        },
+    }
+
+    class _FlatRS:
+        def get_telemetry_summary(self, rid):
+            return flat_raw if rid == runtime_id else None
+
+    rb_new_id = build_trader_paper_book_readback(
+        store=_EmptyStore(),
+        decision_lock_owner=_NoLockOwner(),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        broker_order_client=_StubBroker(),
+        binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _FlatRS()),
+        paper_book_reader=lambda *_a, **_kw: new_id_book,
+        utc_now=lambda: snap,
+    )
+    assert rb_new_id["binding_telemetry"]["available"] is False
+    assert rb_new_id["binding_telemetry"]["unavailable_reason"] == "telemetry_binding_mismatch"
+    assert rb_new_id["binding_telemetry"]["realized_pnl"] is None
+
+    obs_conflict_raw = {
+        **flat_raw,
+        "pnl_at": "2026-12-12T01:00:00Z",
+        "pnl_currency": "TWD",
+        "quarter_equity_observations": [
+            {**flat_raw["quarter_equity_observations"][0], "currency": "USD"}
+        ],
+    }
+    bt_oc = _readback(obs_conflict_raw)["binding_telemetry"]
+    assert bt_oc["ledger_pnl_status"] == "unavailable"
+    assert bt_oc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert bt_oc["realized_pnl"] is None and bt_oc["currency"] is None
