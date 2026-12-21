@@ -19,7 +19,7 @@
   "retained_release_records_per_tenant": "select coalesce(max(v),0) from (select count(*) from agora.library_releases group by tenant_id) t(v)",
   "release_listing_bytes": "select coalesce(max(listing_bytes),0) from agora.library_releases",
   "search_row_bytes": "select coalesce(max(octet_length(projection_json::text)),0) from agora.library_search_index",
-  "search_row_changes_per_mutation": "select coalesce(max(v),0) from (select count(*) from agora.library_search_index group by tenant_id, asset_id) t(v)",
+  "search_row_changes_per_mutation": "select max((summary_json->>'search_changed_rows')::integer) from agora.library_audit_events where outcome='succeeded' and summary_json ? 'search_changed_bytes'",
   "idempotency_receipt_bytes": "select coalesce(max(receipt_bytes),0) from agora.trading_room_idempotency",
   "idempotency_records_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency where created_at >= now() - interval '24 hours' group by tenant_id, user_id, ((created_at at time zone 'UTC')::date)) t(v)",
   "idempotency_records_retained_per_user": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency group by tenant_id, user_id) t(v)",
@@ -82,6 +82,7 @@
   {"id": "fe-per-route-renderer-build-costs", "keys": ["resource_operation.checks.per_route_renderer_build_costs"], "type": "fe_build_budget", "repo": "fe", "chunks": {"vega_lite_adapter": "^VegaLiteChartAdapter-.*\\.js$", "echarts_adapter": "^EChartsAdapter-.*\\.js$", "plugin_host": "^PluginWidgetHost-.*\\.js$", "agora_route": "^agora-.*\\.js$"}}
  ],
  "pg_checks": [
+  {"id": "library-search-changed-bytes-per-mutation", "keys": ["resource_operation.journeys.journey_10"], "sql": "select max((summary_json->>'search_changed_bytes')::integer) from agora.library_audit_events where outcome='succeeded' and summary_json ? 'search_changed_rows'", "gte": 0, "lte": 16384},
   {"id": "library-normalized-tables", "keys": ["resource_operation.checks.migration_backfill", "resource_operation.journeys.journey_10"], "sql": "select count(*) from information_schema.tables where table_schema='agora' and table_name like 'library\\_%'", "gte": 9},
   {"id": "legacy-library-jsonb-cell-retired", "keys": ["resource_operation.checks.migration_backfill", "resource_operation.journeys.journey_10"], "sql": "select count(*) from agora.trading_room_store_state where state_id='library-v1'", "equals": 0}
  ],

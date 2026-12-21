@@ -191,8 +191,8 @@ def test_suspension_is_known_only_where_page_and_official_list_both_cover_the_se
     root = tmp_path / "store"
     store_all(official_files, root, tmp_path, monkeypatch)
     _, _, captures = feed._read_bars(feed._partitions(root, "tw_price_daily"))
-    known, unknown = feed._suspension_captures(
-        feed._partitions(root, "tw_trading_suspension"), ["2026-06-18", "2026-11-10", "2026-11-16"], captures)
+    known, unknown = feed._suspension_captures_from_store(
+        root, ["2026-06-18", "2026-11-10", "2026-11-16"], captures)
     # TWSE 2026-11-10: the page's 14 no-close rows plus the TWTAWU record (2314 halted 11/10, resumes 11/11)
     assert "2314.TWSE" in known[("2026-11-10", "TWSE")]["suspended_symbols"]
     assert known[("2026-06-18", "TPEx")]["suspended_symbols"] and "1788.TPEx" in known[("2026-06-18", "TPEx")]["suspended_symbols"]
@@ -205,14 +205,14 @@ def test_list_requested_before_the_session_does_not_cover_it(tmp_path, monkeypat
     root = tmp_path / "store"
     store_all(files, root, tmp_path, monkeypatch)
     _, _, captures = feed._read_bars(feed._partitions(root, "tw_price_daily"))
-    known, unknown = feed._suspension_captures(feed._partitions(root, "tw_trading_suspension"), ["2026-11-10"], captures)
+    known, unknown = feed._suspension_captures_from_store(root, ["2026-11-10"], captures)
     assert ("2026-11-10", "TWSE") not in known and "covering 2026-11-10" in unknown[("2026-11-10", "TWSE")]
 
 
 def test_one_venue_closed_does_not_account_for_a_day(official_files, tmp_path, monkeypatch):
     root = tmp_path / "store"
     store_all(official_files, root, tmp_path, monkeypatch, sources=(HOLIDAYS,))
-    closed = feed._read_closed_days(feed._partitions(root, "tw_trading_holidays"))
+    closed = feed._read_closed_days_from_store(root)
     assert "2026-09-25" in closed and "twse.com.tw" in closed["2026-09-25"]["ref"] and "tpex.org.tw" in closed["2026-09-25"]["ref"]
     # keep only the TWSE rows: no day is closed on both venues any more
     only_twse = [p for p in feed._partitions(root, "tw_trading_holidays")]
@@ -223,7 +223,7 @@ def test_one_venue_closed_does_not_account_for_a_day(official_files, tmp_path, m
     twse_dir = tmp_path / "twse_only" / "normalized" / "tw_trading_holidays" / "date=2026-11-15"
     twse_dir.mkdir(parents=True)
     (twse_dir / "r.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-    assert feed._read_closed_days(feed._partitions(tmp_path / "twse_only", "tw_trading_holidays")) == {}
+    assert feed._read_closed_days_from_store(tmp_path / "twse_only") == {}
 
 
 def test_malformed_rows_and_changed_formats_fail_closed():
@@ -345,7 +345,7 @@ def test_window_ending_at_d_attests_suspension_only_with_the_post_close_capture(
     # TPEx all-market page for D is outside this fixture set: stand in an equivalent stored capture so the
     # attestation isolates the TWSE suspension list (TPEx sprcHis date=2026 covers D in both cases).
     captures = {**captures, (session, "TPEx"): {"ref": "bundle://collector-tw-tpex-price-history/test", "non_traded": set()}}
-    known, unknown = feed._suspension_captures(feed._partitions(root, "tw_trading_suspension"), [session], captures)
+    known, unknown = feed._suspension_captures_from_store(root, [session], captures)
     attestation = attest_survivorship([session], captures, known, closed_days={}, suspension_unknown=unknown)
     assert attestation["includes_delisted"] is True
     if post_close:

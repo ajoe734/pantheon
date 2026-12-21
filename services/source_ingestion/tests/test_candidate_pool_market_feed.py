@@ -236,7 +236,8 @@ def test_survivorship_attestation_reads_daily_bars_and_the_cleanup_guard_marks_i
     parts = [r for r in KNOWN_RUN_FILE_READERS if r["file"].endswith("candidate_pool_market_feed.py")]
     assert {r["part"]: r["switched"] for r in parts} == {"bars and sessions": True, "survivorship attestation (G2)": True}
     text = open(feed.__file__, encoding="utf-8").read()
-    assert "def _read_bars(" in text and "_read_captures_from_daily_bars" in text and "_read_bars_from_daily_bars" in text
+    assert "def _read_bars(" in text and "_read_captures_from_daily_bars" in text
+    assert "price_adjustment = _read_bars_from_daily_bars_with_adjustment(root)" in text
 
 
 # --- SOURCE-DAILY-BARS-VALUE-TIME-STATUS-COLUMNS-20261118: traded value and available time -----------------------
@@ -358,21 +359,21 @@ def _status_observation(root, day, venue, *, empty=False, non_traded=(), run='r'
 
 
 def test_two_dated_empty_responses_close_a_past_weekday_only(tmp_path):
-    from datetime import date, timedelta
-
     day = '2026-07-10'
-    one = _status_observation(tmp_path, day, 'TWSE', empty=True)
-    assert feed._read_closed_days([], [one]) == {}
-    two = _status_observation(tmp_path, day, 'TPEx', empty=True)
-    closed = feed._read_closed_days([], [one, two])
+    today = '2026-11-30'
+    _status_observation(tmp_path, day, 'TWSE', empty=True)
+    assert feed._read_closed_days_from_store(tmp_path, today=today) == {}
+    _status_observation(tmp_path, day, 'TPEx', empty=True)
+    closed = feed._read_closed_days_from_store(tmp_path, today=today)
     assert day in closed and 'a' * 64 in closed[day]['ref'] and 'b' * 64 in closed[day]['ref']
-    assert feed._read_closed_days([], [one, two], today=day) == {}
+    assert feed._read_closed_days_from_store(tmp_path, today=day) == {}
     # Even later readers may not convert a same-day empty observation into a closure.
-    two = _status_observation(tmp_path, day, 'TPEx', empty=True, observed=day + 'T01:00:00Z')
-    assert feed._read_closed_days([], [one, two]) == {}
-    for other in ('2026-07-11', (date.today() + timedelta(days=50)).isoformat()):
-        ps = [_status_observation(tmp_path, other, v, empty=True) for v in ('TWSE', 'TPEx')]
-        assert feed._read_closed_days([], ps) == {}
+    _status_observation(tmp_path, day, 'TPEx', empty=True, observed=day + 'T01:00:00Z')
+    assert feed._read_closed_days_from_store(tmp_path, today=today) == {}
+    for other in ('2026-07-11', '2026-12-01'):  # weekend and future weekday
+        for venue in ('TWSE', 'TPEx'):
+            _status_observation(tmp_path, other, venue, empty=True, observed='2026-12-02T01:00:00Z')
+        assert feed._read_closed_days_from_store(tmp_path, today=today) == {}
 
 
 def test_status_observation_cannot_invent_missing_prices_or_use_an_unrelated_source(tmp_path):

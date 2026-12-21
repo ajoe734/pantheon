@@ -109,7 +109,7 @@ def test_compaction_keeps_tombstones_in_force(tmp_path):
     minute = "tw_price_1m"
     rec = lambda day: SourceRecord(
         source_id="m", connector_id="c", source_type="market", title="t", content_ref=f"ref://m/{day}",
-        metadata={"dataset": minute, "symbol": "2330", "close": 1.0, "event_time": f"{day}T02:00:00Z", "market": "TW"})
+        metadata={"dataset": minute, "symbol": "2330.TWSE", "symbol_canonical": "2330.TWSE", "close": 1.0, "event_time": f"{day}T02:00:00Z", "market": "TWSE"})
     store.append_normalized_records([rec("2026-11-10")], ingest_run_id="a", dataset=minute)
     store.append_normalized_records([rec("2026-11-11")], ingest_run_id="b", dataset=minute)
     _ingest(store, [_daily("2330", "2026-11-10")], "d")
