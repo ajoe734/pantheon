@@ -1044,14 +1044,18 @@ def test_e2e_qualified_isolated_refill_chain_and_idempotent_retry(tmp_path, monk
     # the next cycle confirms the exact dispatch without opening a second consultation.
     confirm_packets = [p4]
     if pub["status"] == "unconfirmed":
+        pre_hist = world.publisher.history(_E2E_TENANT, _E2E_PERSONA)
+        pre_latest = max(pre_hist["published"].values(), key=lambda e: int(e["pool_version"]))
+        assert pre_latest["status"] == "dispatched", pre_latest
         p4b = world.run_day("2026-12-18", 5)
         confirm_packets.append(p4b)
         pub = p4b["pool_autonomy"]["act"]["publication"]
         assert pub["status"] in ("published", "unchanged"), pub
-        next_day, next_num = "2026-12-21", 6
+        confirmed_day, next_day, next_num = "2026-12-18", "2026-12-21", 6
     else:
         assert pub["status"] == "published", pub
-        next_day, next_num = "2026-12-18", 5
+        confirmed_day, next_day, next_num = "2026-12-17", "2026-12-18", 5
+    confirmed_at = datetime.fromisoformat(confirmed_day + "T12:00:00+00:00")
     history = world.publisher.history(_E2E_TENANT, _E2E_PERSONA)
     latest_pub = max(history["published"].values(), key=lambda e: int(e["pool_version"]))
     assert latest_pub["status"] == "published", latest_pub
@@ -1060,35 +1064,68 @@ def test_e2e_qualified_isolated_refill_chain_and_idempotent_retry(tmp_path, monk
     active = [b for b in bindings_rows if b["artifact_id"] == env_id and b["status"] == "active"]
     assert len(active) == 1
 
-    # Full 9-stage probe check over the refill episode (paginated over 2 pages).
-    padded_full = list(packets) + [{"packet_id": f"filler-{i}"} for i in range(25)]
+    # Replay scope for the original no_live_members refill episode (9-stage pass):
+    # Days 1-3 OODA packets (the active window of demand_id before Day 4 marks it satisfied
+    # and opens the follow-up gross_utilisation demand), paired with the confirmed publish-history
+    # and active runtime-bindings observed at confirmed_at (Day 5 when deferred confirmation ran).
+    no_live_members_packets = list(packets)
+    padded_full = no_live_members_packets + [{"packet_id": f"filler-{i}"} for i in range(25)]
     full_report = _paginated_probe_check(
-        padded_full, {_E2E_PERSONA: history}, bindings_rows,
-        datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+        padded_full, {_E2E_PERSONA: history}, bindings_rows, confirmed_at,
     )
     assert full_report["verdict"] == "passed", full_report
     assert full_report["failed_personas"] == []
     assert [s["status"] for s in full_report["personas"][0]["stages"]] == ["passed"] * 9
+    assert stage(full_report, _E2E_PERSONA, "demand_open")["values"]["demand_id"] == demand_id
     assert stage(full_report, _E2E_PERSONA, "admitted")["values"]["candidate_ref"] == artifact_id
     assert stage(full_report, _E2E_PERSONA, "published")["values"]["envelope_artifact_id"] == env_id
     assert stage(full_report, _E2E_PERSONA, "running")["values"]["envelope_artifact_id"] == env_id
+    assert stage(full_report, _E2E_PERSONA, "running")["values"]["member"] == artifact_id
 
-    # Retry idempotency -> no_live_members demand is satisfied (never reopened),
-    # and repeating the next cycle creates zero duplicate demands, tickets, or publications.
+    # Retry idempotency -> no_live_members demand is satisfied (never reopened);
+    # the follow-up gross_utilisation demand (fixture gross_utilisation=0.2 < low_utilisation=0.6)
+    # is opened once, and repeating the next cycle creates zero duplicate demands, tickets, or publications.
     demands_before_retry = world.research_env.research.research_demand_store.list(_E2E_TENANT, _E2E_PERSONA)
     tickets_before_retry = world.http_calls.count(("POST", "research", "/api/research/tickets"))
     by_id = {d["demand_id"]: d for d in demands_before_retry}
     assert by_id[demand_id]["status"] == "satisfied"
     assert sum(d["short_measure"] == "no_live_members" for d in demands_before_retry) == 1
+    gross_demands = [d for d in demands_before_retry if d["short_measure"] == "gross_utilisation"]
+    assert len(gross_demands) == 1, demands_before_retry
+    gross_demand_id = gross_demands[0]["demand_id"]
+    assert gross_demand_id != demand_id
+    assert gross_demands[0]["status"] == "open"
     p_next = world.run_day(next_day, next_num)
     assert p_next["pool_autonomy"]["act"]["publication"]["status"] == "unchanged"
     assert world.http_calls.count(("POST", "research", "/api/research/tickets")) == tickets_before_retry
     assert len(world.research_env.research.research_demand_store.list(_E2E_TENANT, _E2E_PERSONA)) == len(demands_before_retry)
+
+    # Full packet stream (Days 1-6, including confirm_packets and retry p_next):
+    # follow-up gross_utilisation demand is open and pending at registered=registration_failed
+    # within budget, while the original admitted member stays admitted/published/running passed.
     post_report = _paginated_probe_check(
-        packets + confirm_packets + [p_next], {_E2E_PERSONA: world.publisher.history(_E2E_TENANT, _E2E_PERSONA)},
-        list(world.runtime.bindings.values()), datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc),
+        packets + confirm_packets + [p_next],
+        {_E2E_PERSONA: world.publisher.history(_E2E_TENANT, _E2E_PERSONA)},
+        list(world.runtime.bindings.values()),
+        datetime.fromisoformat(next_day + "T12:00:00+00:00"),
     )
-    assert post_report["verdict"] in ("passed", "pending") and post_report["failed_personas"] == []
+    assert post_report["verdict"] == "pending" and post_report["failed_personas"] == [], post_report
+    assert post_report["personas"][0]["short_measures"] == ["gross_utilisation"]
+    assert stage(post_report, _E2E_PERSONA, "demand_open")["status"] == "passed"
+    assert stage(post_report, _E2E_PERSONA, "demand_open")["values"]["demand_id"] == gross_demand_id
+    assert stage(post_report, _E2E_PERSONA, "search_attempted")["status"] == "passed"
+    assert stage(post_report, _E2E_PERSONA, "registered")["status"] == "pending"
+    assert stage(post_report, _E2E_PERSONA, "registered")["reason"] == "registration_failed"
+    assert stage(post_report, _E2E_PERSONA, "registered")["values"]["demand_id"] == gross_demand_id
+    assert stage(post_report, _E2E_PERSONA, "candidate_visible")["status"] == "pending"
+    assert stage(post_report, _E2E_PERSONA, "candidate_visible")["reason"] == "candidate_count_0"
+    assert stage(post_report, _E2E_PERSONA, "admitted")["status"] == "passed"
+    assert stage(post_report, _E2E_PERSONA, "admitted")["values"]["candidate_ref"] == artifact_id
+    assert stage(post_report, _E2E_PERSONA, "published")["status"] == "passed"
+    assert stage(post_report, _E2E_PERSONA, "published")["values"]["envelope_artifact_id"] == env_id
+    assert stage(post_report, _E2E_PERSONA, "running")["status"] == "passed"
+    assert stage(post_report, _E2E_PERSONA, "running")["values"]["envelope_artifact_id"] == env_id
+    assert stage(post_report, _E2E_PERSONA, "running")["values"]["member"] == artifact_id
 
 
 def test_e2e_persona_6507_search_only_stall_and_retry_idempotency(tmp_path, monkeypatch):

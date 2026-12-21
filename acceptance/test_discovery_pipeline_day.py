@@ -1539,12 +1539,77 @@ def test_hosted_50673380577_shape_and_2000_char_tail_preserves_failed_stages():
     assert "FAILED_STAGE" not in passing_rendered
 
     # All-8-failed fixture keeps every FAILED_STAGE line plus VERDICT inside the 2000-char tail.
+    from scripts import dev_acceptance_stage
+
     fixture_now = datetime.fromisoformat(FIXTURE["now"].replace("Z", "+00:00"))
     fixture_report = dpd.judge(FIXTURE["board"], FIXTURE["health"], fixture_now)
-    fixture_tail = dpd.render(fixture_report)[-2000:]
+    fixture_rendered = dpd.render(fixture_report)
+    fixture_tail = dev_acceptance_stage._clip(
+        json.dumps(fixture_report, sort_keys=True, ensure_ascii=False) + "\n" + fixture_rendered + "\n"
+    )
     for name in dpd.STAGES:
         assert f"FAILED_STAGE {name} " in fixture_tail
     assert "VERDICT failed" in fixture_tail
+
+    # Also verify dev_acceptance_stage._clip on the 50673380577 full stdout.
+    clipped_5067 = dev_acceptance_stage._clip(
+        json.dumps(report, sort_keys=True, ensure_ascii=False) + "\n" + rendered + "\n"
+    )
+    assert "FAILED_STAGE hypothesis_cards reason=no_verified_hypothesis_card_last_24h" in clipped_5067
+    assert "STRATEGIES no strategy passed" in clipped_5067
+    assert "VERDICT failed failed=hypothesis_cards" in clipped_5067
+
+
+def test_all_eight_failed_stages_with_long_fields_survive_dev_acceptance_clip():
+    """AC4 regression: 8 failing stages with long errors/IDs/reasons never clip any FAILED_STAGE."""
+    from scripts import dev_acceptance_stage
+
+    board = good_board()
+    health = good_health()
+    # 1. external_records: collected_text_records unavailable with 82-char read error.
+    board["data"]["counts"]["collected_text_records"] = {
+        "value": None,
+        "status": "unavailable",
+        "reason": "owner_read_failed:" + "r" * 64,
+    }
+    # 2. hypothesis_cards + 3. no_fallback_drafts: claim_missing with long source_id.
+    board["data"]["discovered"][0].update(
+        claim_status="claim_missing",
+        source_id="src-" + "a" * 80,
+    )
+    # 4. governed_market_dataset + 6. templates_evaluated: stale gmd snapshot with long ID.
+    board["data"]["templates"][0]["evaluation"]["evaluation_context"].update(
+        governed_snapshot_id="gmd-2026-10-01-" + "f" * 40,
+        window_end="2026-10-01",
+    )
+    # 5. template_search + 7. gate_attempts: templates_attempted=0 + 80-char BFF reason_code.
+    board["data"]["scaffolded"][0].update(
+        templates_attempted=0,
+        outcome="failed",
+        reason_code="x" * 80,
+        reason="x" * 80 + ":detail",
+    )
+    # 8. distillation_dead_letters: unresolved dead letters with long last_failure.
+    health["data"]["downstream_actual_state"]["summary"] = "4204 terminal drafts; 142 unresolved dead letters"
+    health["data"]["last_failure"] = {
+        "at": "2026-11-28T11:25:00Z",
+        "reason": "distillation_worker_failed:" + "e" * 60,
+    }
+
+    report = dpd.judge(board, health, NOW)
+    assert report["failed_stages"] == list(dpd.STAGES)
+
+    rendered = dpd.render(report)
+    tail_from_first = rendered[rendered.index("FAILED_STAGE "):]
+    assert len(tail_from_first) <= dev_acceptance_stage.DETAIL_LIMIT, len(tail_from_first)
+
+    clipped = dev_acceptance_stage._clip(
+        json.dumps(report, sort_keys=True, ensure_ascii=False) + "\n" + rendered + "\n"
+    )
+    for name in dpd.STAGES:
+        assert f"FAILED_STAGE {name} " in clipped, f"missing {name} in:\n{clipped}"
+    assert "STRATEGIES no strategy passed" in clipped
+    assert f"VERDICT failed failed={','.join(dpd.STAGES)}" in clipped
 
 
 def test_real_compiler_refetch_supersession_and_friday_sunday_monday_freshness(tmp_path, monkeypatch):
