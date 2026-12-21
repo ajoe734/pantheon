@@ -527,9 +527,11 @@ with TestClient(module.app) as client:
     if mode == "readback":
         r = client.get("/api/source-ingest/controller/readback")
         body = r.json()
+        snapshot = body.get("requirement_snapshot") or {}
         out.update(status=r.status_code, connector_count=body.get("connector_count"),
                    state_present=body.get("controller_state") is not None,
-                   snapshot_bindings=(body.get("requirement_snapshot") or {}).get("binding_count"))
+                   snapshot_bindings=snapshot.get("binding_count"),
+                   agora_bindings=list(snapshot.get("bindings", {}).values()).count("agora-platform-source"))
         print(json.dumps(out)); sys.exit(0)
     r = client.post("/api/source-ingest/persona-source-provisioning/reconcile", headers=headers, json=payload)
     out["status"] = r.status_code
@@ -605,7 +607,8 @@ def test_rollback_proof_previous_releases_read_state_written_by_this_change(tmp_
     data_dir = tmp_path / "volume"
     data_dir.mkdir()
     written = _through_harness(CURRENT_REVISION, driver, data_dir, "write-with-state")
-    assert written["status"] == 200 and written["bindings"] == 35 and written["skipped_count"] == 0
+    assert written["status"] == 200 and written["skipped_count"] == 0
+    assert written["bindings"] == written["requirement_count"] == 36
     raw_state = json.loads((data_dir / "controller_state.json").read_text(encoding="utf-8"))["state"]
     assert raw_state["reconcile"]["skipped_count"] == 3 and len(raw_state["reconcile"]["skipped_ids"]) == 3
 
@@ -615,7 +618,9 @@ def test_rollback_proof_previous_releases_read_state_written_by_this_change(tmp_
         # Reads controller_state.json, the connector store, the schedule store and the requirement log.
         read = _through_harness(revision, driver, snapshot, "readback")
         assert read["status"] == 200, revision
-        assert read["connector_count"] == 35 and read["state_present"] is True and read["snapshot_bindings"] == 35
+        assert read["state_present"] is True
+        assert read["connector_count"] == read["snapshot_bindings"] == written["bindings"]
+        assert read["agora_bindings"] == 1, revision
         # Difference, named: these releases do not know reconcile.skipped_count / skipped_ids; their
         # ControllerState.from_dict ignores unknown keys (checksum is over the payload as written), so
         # the read is safe; the next save by them rewrites the file without the two fields.
