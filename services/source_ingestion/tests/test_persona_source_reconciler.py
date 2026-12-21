@@ -1100,3 +1100,31 @@ def test_finmind_broker_requirement_skips_when_token_is_not_configured(
     assert result.actions[0].connector_action == "finmind_credential_not_configured"
     assert connectors.get_config("tw-finmind-broker-daily-report") is None
     assert schedules.get_schedule("tw-finmind-broker-daily-report") is None
+
+
+@pytest.mark.parametrize("change", [
+    "foreign_holder", "dataset", "candidate", "gates", "lifecycle", "disabled", "duplicate", "extra",
+])
+def test_agora_direct_snapshot_rejected_before_public_writes(tmp_path, change):
+    from services.source_ingestion.connectors.agora_owner import load_agora_platform_source_desired_state
+
+    reconciler, connectors, schedules = _reconciler(tmp_path)
+    platform, = load_agora_platform_source_desired_state()
+    req = platform["required_data_sources"][0]
+    if change == "foreign_holder":
+        platform["persona_id"] = "persona-other"
+    elif change == "dataset":
+        req["dataset"] = "tw_price_daily"
+    elif change == "candidate":
+        req["connector_candidates"].append("tw-finmind-datasets")
+    elif change == "gates":
+        req["policy_gates"].remove("no_live_capital")
+    elif change == "lifecycle":
+        platform["lifecycle_state"] = "active"
+    elif change == "disabled":
+        platform["enabled"] = False
+    elif change == "extra":
+        platform["required_data_sources"].extend(_persona()["required_data_sources"])
+    with pytest.raises(SourceEvidenceError, match="Agora"):
+        reconciler.reconcile_personas([_persona(), platform] + ([platform] if change == "duplicate" else []))
+    assert connectors.list_configs() == schedules.list_schedules() == []

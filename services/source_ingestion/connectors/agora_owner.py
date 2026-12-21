@@ -243,6 +243,7 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             ),
             metadata={
                 "definition_id": AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
+                "tenant_id": self.tenant_id,
                 "provenance": "agora",
                 "dataset": AGORA_PLATFORM_SOURCE_DATASET,
                 "dataset_schema_hash": AGORA_PLATFORM_SOURCE_SCHEMA_HASH,
@@ -1083,7 +1084,6 @@ def load_agora_platform_source_desired_state(
     """Admit one deployment-owned, research-only binding from the controller's file snapshot."""
     from ..persona_source_reconciler import _requirements
 
-    register_agora_provider_adapter()
     if payload is None:
         path = (Path(desired_state_path) if desired_state_path is not None
                 else Path(__file__).resolve().parent.parent / "default_desired_state.json")
@@ -1152,35 +1152,11 @@ def _register_adapter_spec() -> None:
 
 
 def register_agora_provider_adapter() -> None:
-    """Bind the provider once the catalog used by the reconciler has loaded."""
+    """Register the adapter token independently of reconciler import order."""
     _register_adapter_spec()
-    try:
-        from .. import persona_source_reconciler as psr
-    except ImportError as exc:
-        # The controller imports the catalog via chip_publication_schedule.
-        # Retry at load time once its margin_chain_wiring import is available.
-        if exc.name != "services.source_ingestion.chip_publication_schedule":
-            raise
-        return
-    # A reconciler-first import can still be building the class. The loader
-    # also calls this function after imports have completed.
-    reconciler = getattr(psr, "SourceProvisioningReconciler", None)
-    if reconciler is None or getattr(reconciler.__init__, "_agora_owner_registered", False):
-        return
-    orig_init = reconciler.__init__
-
-    def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
-        orig_init(self, *args, **kwargs)
-        self.provider_factories.setdefault(
-            AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
-            lambda cid: AgoraOwnerAdapter(connector_id=cid),
-        )
-
-    setattr(_wrapped_init, "_agora_owner_registered", True)
-    reconciler.__init__ = _wrapped_init
 
 
-_register_adapter_spec()
+register_agora_provider_adapter()
 
 __all__ = [
     "AGORA_OWNER_ADAPTER_TOKEN",

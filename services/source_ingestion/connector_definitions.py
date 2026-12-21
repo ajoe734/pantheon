@@ -29,7 +29,6 @@ from .connectors.agora_owner import (
     AGORA_PLATFORM_SOURCE_DATASET,
     AGORA_PLATFORM_SOURCE_SCHEMA_HASH,
     AGORA_PLATFORM_SOURCE_TOKEN_ENV,
-    register_agora_provider_adapter,
 )
 from .connectors.collector_bundle import (
     COLLECTOR_BUNDLE_ADAPTER_TOKEN,
@@ -1415,8 +1414,3 @@ def validate_connector_definition(definition: ConnectorDefinition) -> None:
             f"Fingerprint mismatch on definition {definition.definition_id}: expected {expected_fp}, got {definition.fingerprint}"
         )
     assert_no_raw_secrets(definition.config_schema)
-
-
-# The API and controller start in separate interpreters. The reconciler imports
-# this catalog, so its factory can only be registered once the catalog is built.
-register_agora_provider_adapter()
