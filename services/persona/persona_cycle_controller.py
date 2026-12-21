@@ -52,6 +52,10 @@ from services.persona.cron_ooda_closure import (
 from services.persona.lesson_cycle import LessonCycle, lesson_summary
 from services.persona.risk_policy_draft import ensuring_turn_runner
 from services.persona.runtime_profile import build_persona_runtime_profile
+from services.persona.tool_usage_measurements import (
+    MAX_RECEIPTS_PER_BATCH, OUTCOME_CATEGORIES, ToolMeasurementError,
+    build_tool_measurement_owner, measurement_projection_enabled,
+)
 
 log = logging.getLogger(__name__)
 CONTROLLER_NAME = "persona_cycle_controller"
@@ -1047,6 +1051,87 @@ def _record_tool_citations(use: dict, output: CaseFileTurnOutput,
     use["cited_native_targets"] = sorted(tool for tool, native in matched if native)
 
 
+def _project_tool_measurements(owner: Any, persona: Mapping[str, Any], binding: Mapping[str, str],
+                               run: Mapping[str, Any], record: Any, tool_use: dict | None,
+                               *, revision: bool) -> list[Mapping[str, Any]]:
+    """Project broker evidence independently of proposal validity and model text."""
+    if not isinstance(record, Mapping) or not isinstance(record.get("calls"), list):
+        return []
+    calls = [c for c in record["calls"] if isinstance(c, Mapping)]
+    native = sum(c.get("reason") == "native_authorized" for c in calls)
+    measured = [c for c in calls if c.get("reason") != "native_authorized" and "measurement" in c]
+    if not measured and not native:
+        return []
+    counts = dict(run_ref=run["run_ref"], added=0, replayed=0, rejected=0, pending=0, native_unmeasured=native)
+    if tool_use is not None:
+        key = "revision_measurement_delivery" if revision else "measurement_delivery"
+        tool_use[key] = counts
+
+    tenant = binding.get("tenant_id")
+    pid = persona["persona_id"]
+    if (not tenant or tenant != persona.get("tenant_id") or not record.get("run_id")
+            or record.get("run_ref") != run["run_ref"] or record.get("persona_id") != pid
+            or record.get("purpose") != "daily_cycle"
+            or any(record.get(k) != v for k, v in binding.items())
+            or any(run.get(k) and run[k] != record.get(k)
+                   for k in ("persona_id", "purpose", "tenant_id", "snapshot_id", "profile_revision"))):
+        counts["rejected"] = len(measured)
+        return []
+
+    receipts = []
+    for call in measured:
+        m = call["measurement"]
+        if (not isinstance(m, Mapping) or m.get("source_kind") != "broker_receipt"
+                or not isinstance(m.get("source_event_id"), str)
+                or any(m.get(k) != record[k] for k in ("tenant_id", "persona_id", "run_ref", "run_id"))
+                or m.get("profile_revision") != (record.get("profile_revision") or "unknown")
+                or m.get("effective_tool") != call.get("tool") or m.get("outcome") != call.get("outcome")
+                or not isinstance(m.get("outcome_category"), str) or m["outcome_category"] not in OUTCOME_CATEGORIES
+                or (m["outcome_category"] == "success") != (call.get("outcome") in ("ok", "recorded"))):
+            counts["rejected"] += 1
+            continue
+        receipts.append(m)
+
+    if not measurement_projection_enabled() or owner is None:
+        counts["pending"] = len(receipts)
+        return []
+
+    delivered = {}
+
+    def deliver(batch: list[Mapping[str, Any]]) -> None:
+        # A lost acknowledgement is safe to retry using the same immutable event IDs.
+        # Never rerun the tool or treat a storage outage as a failed model turn.
+        for _ in range(2):
+            try:
+                result = owner.record_receipts(persona_id=pid, tenant_id=tenant, receipts=batch,
+                                               actor_id=CONTROLLER_NAME)
+            except ToolMeasurementError as exc:
+                if exc.reason == "measurement_projection_disabled":
+                    break
+                if exc.reason == "concurrent_update_conflict" or exc.status_code >= 500:
+                    continue
+                # Keep a conflicting or malformed event from dropping its valid neighbours.
+                if len(batch) > 1 and exc.status_code != 404:
+                    mid = len(batch) // 2
+                    deliver(batch[:mid])
+                    deliver(batch[mid:])
+                else:
+                    counts["rejected"] += len(batch)
+                return
+            except Exception:
+                continue
+            counts["added"] += result["added"]
+            counts["replayed"] += result["deduplicated"]
+            for receipt in batch:
+                delivered[receipt["source_event_id"]] = receipt
+            return
+        counts["pending"] += len(batch)
+
+    for i in range(0, len(receipts), MAX_RECEIPTS_PER_BATCH):
+        deliver(receipts[i:i + MAX_RECEIPTS_PER_BATCH])
+    return list(delivered.values())
+
+
 def output_from_tool_record(record: Any, persona_id: str, run_ref: str) -> tuple[CaseFileTurnOutput, list[str]]:
     """Proposals and returned canonical ids from the run's own broker record; fail closed on any doubt."""
     if not isinstance(record, Mapping):
@@ -1796,7 +1881,27 @@ class PersonaCycleController:
         # lesson/draft callers continue to use the unmodified runner as well.
         transport_options = ({"timeout_seconds": DAILY_CYCLE_TURN_SECONDS, "whole_turn_timeout": True}
                              if self.turn_runner is run_persona_ooda_turn else {})
+
+        def read_record(response_id="", *, failed_turn=False):
+            if failed_turn and (not reg_kwargs.get("tenant_id") or not measurement_projection_enabled()):
+                return
+            try:
+                record = broker.run_record(run["run_ref"])
+            except Exception:
+                if failed_turn:
+                    return  # preserve the original turn failure
+                raise
+            if (isinstance(record, Mapping) and response_id and record.get("run_id")
+                    and record["run_id"] != response_id):
+                if failed_turn:
+                    return
+                raise ToolRecordError("tool_record_ambiguous")
+            delivered = _project_tool_measurements(getattr(owners, "tool_measurement_owner", None),
+                                                   persona, reg_kwargs, run, record, tool_use, revision=revision)
+            return record, delivered
+
         started = time.monotonic()
+        turn = None
         try:
             turn = self.turn_runner(persona_id, prompt, session_user=session_user, **transport_options)
         except Exception as exc:
@@ -1807,6 +1912,8 @@ class PersonaCycleController:
             if cycle is not None:
                 cycle["revision_turn_elapsed_ms" if revision else "turn_elapsed_ms"] = int(
                     (time.monotonic() - started) * 1000)
+            if turn is None:
+                read_record(failed_turn=True)
         if cycle is not None and hasattr(turn, "to_dict"):
             recorded = turn.to_dict()
             if turn.status != "completed" and recorded.get("error") not in _TURN_FAILURE_REASONS | {
@@ -1814,6 +1921,8 @@ class PersonaCycleController:
                 recorded["error"] = "agent_turn_unavailable"
             cycle["revision_turn" if revision else "turn"] = recorded
         if turn.status != "completed" or turn.persona_id != persona_id:
+            if turn.persona_id == persona_id:
+                read_record(getattr(turn, "response_id", ""), failed_turn=True)
             reason = getattr(turn, "failure_reason", "")
             if turn.persona_id != persona_id:
                 reason = "turn_identity_mismatch"
@@ -1826,14 +1935,7 @@ class PersonaCycleController:
             if getattr(turn, "error", None) == "model_auth_failed":
                 raise ToolRecordError(f"persona_tools_blocked:model_auth_failed:model={turn.model}")
             raise ValueError("agent_turn_unavailable")
-        record = broker.run_record(run["run_ref"])
-        # The broker resolves this registered session to one host run; its
-        # public record omits session_user. Bind the successful HTTP response
-        # id to that host run as well as the unique registered run_ref below.
-        if isinstance(record, Mapping) and (
-                getattr(turn, "response_id", "") and record.get("run_id")
-                and record.get("run_id") != turn.response_id):
-            raise ToolRecordError("tool_record_ambiguous")
+        record, measured_calls = read_record(getattr(turn, "response_id", ""))
         if sources is None:
             sources = {}
         if tool_use is not None and isinstance(record, Mapping) and (
@@ -1857,11 +1959,6 @@ class PersonaCycleController:
                 for cid in (c.get("canonical_ids") or [])
                 if isinstance(cid, str) and cid.startswith("capability_snapshot:") and cid.split(":", 1)[1].strip()
             ))
-            measured_calls = [
-                c["measurement"]
-                for c in calls
-                if isinstance(c.get("measurement"), Mapping)
-            ]
             if measured_calls:
                 outcome_breakdown: dict[str, int] = {}
                 work_refs_seen: set[str] = set()
@@ -2504,6 +2601,7 @@ class CycleOwners:
                  regime_transport=None, tool_capability_request_owner=None, tool_gap_receipt_reader=None,
                  tool_experience_reader=None, tool_experience_writer=None):
         self.persona_owner, self.pool_store = persona_owner, pool_store
+        self.tool_measurement_owner = build_tool_measurement_owner(persona_owner)
         self.env = os.environ if env is None else env
         self.telemetry_reader = telemetry_reader
         self.feedback_owner = feedback_owner
