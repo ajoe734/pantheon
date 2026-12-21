@@ -19,7 +19,7 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 
 ### 問題摘要
 
-在 2026-12-20 晚間至 2026-12-21 00:50Z 的 22 張補齊任務平行衝刺中，**至少 8 張任務**在完成程式實作與本地驗證後，於 `handoff` 階段因為「實際修改的相鄰測試檔、同模組檔案或前端檔案不在初始 `artifacts` 契約內」而被 fail-close 退回 `blocked (waiting_for=Human/Ops)`。
+在 2026-12-20 晚間至 2026-12-21 00:50Z 的 22 張補齊任務平行衝刺中，**至少 8 張任務**因「實際需修改的相鄰測試檔、同模組檔案或前端檔案不在初始 `artifacts` 契約內」而進入 `blocked (waiting_for=Human/Ops)`。核對截至 00:50Z 之權威活動紀錄後，其中 **5 張**明載於實作與本地驗證完成後遭 `handoff` 拒絕（`PR #9100`、`PR #9103`、`PR #9101`、`execute-plans PR #1247`、`execute-plans PR #1248`）；另 **3 張**為開發中提前停下申請擴充契約、尚未送交最終 `handoff`（`PR #9104` WIP 標記 Held before review、`PR #9108` 尚待 HTTP transport 遷移、`PR #9107` 僅有 Phase 1 anchor 且 Phase 2 等共享檔釋放與擴約）。分類依據詳見 `docs/deployment/evidence/DEV-TOOLING-UNBLOCK-DOC-20261221/evidence.json`。
 
 上層 `development-supervisor` 其實有偵測到並主動嘗試解除這些阻塞，但接連被以下 **五個結構性缺口** 攔截，導致平行開發反覆停擺等待人工介入：
 
