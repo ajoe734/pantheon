@@ -920,16 +920,15 @@ def _script_related(path, task, original, references):
     return any(old.as_posix() in refs or path.as_posix() in references(old) for old in original)
 
 
-def _scope_request(api, live, state, task, added, runtime):
+def _scope_request(api, live, state, task, added):
     """A worker can ask for an engineering file. It cannot release anyone else's wait."""
     key = task["id"]
     opened = [b for b in state.get("blockers", []) if b["task_id"] == key and b["status"] != "resolved"]
     _require(task["status"] == "blocked" and task.get("waiting_for") == "Human/Ops"
              and len(opened) == 1 and added and task["reviewer"] != task["owner"]
              and not any(task.get(k) for k in ("completion_tracks", "execution_resources",
-                 "external_acceptance", "review_requeue_intent", "pending_review_decision"))
-             and not str(task.get("next", "")).startswith(api.REVIEWER_AUTHORED_HEAD + ":")
-             and all(h["status"] == "done" for h in state.get("handoffs", []) if h["task_id"] == key),
+                 "external_acceptance", "pending_review_decision"))
+             and not str(task.get("next", "")).startswith(api.REVIEWER_AUTHORED_HEAD + ":"),
              "not a standalone engineering wait")
     issue = opened[0]
     gen = api.task_assignment_generation(task)
@@ -965,6 +964,7 @@ def _scope_request(api, live, state, task, added, runtime):
     else:
         # Legacy messages are evidence of the paths only. The Supervisor must
         # separately bind its resolution to this exact open blocker.
+        _require(api.REVIEW_REQUEUE_INTENT_KEY not in task, "returned work requires structured request")
         _require(issue.get("message") and all(p in issue["message"] for p in added),
                  "missing original file request")
     checkout = api.repository_local_path(live, repo_id)
@@ -999,7 +999,6 @@ def _scope_request(api, live, state, task, added, runtime):
                                 allow_archive_lookup=False)
     _require(all(api.dependency_satisfied_for(task, d, resolver) for d in task.get("depends_on", [])),
              "unsatisfied prerequisite")
-    _validate_handoff_runtime(api, runtime, key)
 
 
 def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scope):
@@ -1013,10 +1012,12 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
     task = tasks[task_id]
     _require(api.task_mutation_cas_digest(task) == expected_sha256, "stale plan")
     _editable(api, live, task, resolve_scope=resolve_scope)
-    if api.REVIEW_REQUEUE_INTENT_KEY in task:
+    returned = api.REVIEW_REQUEUE_INTENT_KEY in task
+    if returned:
+        _validate_return_blockers(api, state, task)
+    if returned or resolve_scope:
         _require(all(h["status"] == "done" for h in state.get("handoffs", [])
                      if h["task_id"] == task_id), "outstanding handoff")
-        _validate_return_blockers(api, state, task)
         _validate_handoff_runtime(api, runtime, task_id)
     else:
         api.validate_reassignment_runtime_admission(task_id)
@@ -1054,7 +1055,9 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
     if resolve_scope:
         old, new = set(task["artifacts"]), set(candidate["artifacts"])
         _require(changes.keys() <= {"artifacts", "next"} and old < new, "add files only")
-        _scope_request(api, live, state, task, new - old, runtime)
+        # Match the request to the original assignment, including any verified
+        # return. Only the audited candidate advances to the next generation.
+        _scope_request(api, live, state, task, new - old)
         api.apply_task_lifecycle_transition(candidate, "reopen")
         candidate.pop("waiting_for")
         api.mark_blockers_resolved(prospective, task_id)
