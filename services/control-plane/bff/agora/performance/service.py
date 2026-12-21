@@ -2203,7 +2203,7 @@ def _resolve_raw_telemetry_currency(
 
     fill_provenance_reason: Optional[str] = fill_currency_provenance_reason
     if snapshot_dt is not None:
-        raw_pnl_at_dt, raw_pnl_after_cutoff = _raw_pnl_is_after_cutoff(filtered_raw, snapshot_dt)
+        raw_pnl_at_dt, raw_pnl_after_cutoff = _raw_pnl_is_after_cutoff(raw, snapshot_dt)
         if raw_pnl_after_cutoff:
             for key in (
                 "pnl_currency",

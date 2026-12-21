@@ -7933,7 +7933,7 @@ def test_review_r13_mark_observed_at_respects_snapshot_at_cutoff() -> None:
         expected_currency=None,
     )
 
-    # 5b. Backdated pnl_as_of=02:20Z with mark_refs[0].observed_at=04:00Z
+    # 5b. Backdated pnl_as_of=02:20Z with mark_refs[0].observed_at=04:00Z (with and without fill currency)
     store_bd = _new_store(with_pre_cutoff_fill_currency=True)
     _project_open_pnl(
         store_bd,
@@ -7957,6 +7957,39 @@ def test_review_r13_mark_observed_at_respects_snapshot_at_cutoff() -> None:
         assert reason == "missing_pnl", f"5b_backdated_{reader_label}: reason={reason}"
         assert rp == -30.495 and up is None and tp is None, f"5b_backdated_{reader_label}: ({rp}, {up}, {tp})"
     _assert_pos_masked("5b_backdated_0300", pm12_b3, ti_b3, rb_b3)
+
+    store_bd_nc = _new_store(with_pre_cutoff_fill_currency=False)
+    _project_open_pnl(
+        store_bd_nc,
+        ev_id="pnl-r13-bd-nc-0400",
+        at="2026-12-12T04:00:00Z",
+        pnl_as_of="2026-12-12T02:20:00Z",
+        price=2200.0,
+        pnl=569.505,
+        currency="TWD",
+        mark_as_of="2026-12-12T02:20:00Z",
+        mark_observed_at="2026-12-12T04:00:00Z",
+    )
+    raw_bd_nc = _get_raw(store_bd_nc)
+    _mgmt_bn3, pm12_bn3, ti_bn3, rb_bn3 = _r2_run_all_readers(binding, raw_bd_nc, snap="2026-12-12T03:00:00Z")
+    for reader_label, status, reason, curr, rp, up, tp in (
+        ("pm12", pm12_bn3["data"]["summary"]["ledger_pnl_status"], pm12_bn3["data"]["summary"]["ledger_pnl_unavailable_reason"], pm12_bn3["data"]["summary"]["currency"], pm12_bn3["data"]["summary"]["realized_pnl"], pm12_bn3["data"]["summary"]["unrealized_pnl"], pm12_bn3["data"]["summary"]["total_pnl"]),
+        ("provider", ti_bn3["ledger_pnl_status"], ti_bn3["ledger_pnl_unavailable_reason"], ti_bn3["currency"], ti_bn3["realized_pnl"], ti_bn3["unrealized_pnl"], ti_bn3["pnl"]),
+        ("readback", rb_bn3["binding_telemetry"]["ledger_pnl_status"], rb_bn3["binding_telemetry"]["ledger_pnl_unavailable_reason"], rb_bn3["binding_telemetry"]["currency"], rb_bn3["binding_telemetry"]["realized_pnl"], rb_bn3["binding_telemetry"]["unrealized_pnl"], rb_bn3["binding_telemetry"]["pnl"]),
+    ):
+        assert status == "unavailable", f"5b_backdated_no_curr_{reader_label}: status={status}"
+        assert reason == "no_currency_fact", f"5b_backdated_no_curr_{reader_label}: reason={reason}"
+        assert curr is None, f"5b_backdated_no_curr_{reader_label}: curr={curr}"
+        assert rp is None and up is None and tp is None, f"5b_backdated_no_curr_{reader_label}: ({rp}, {up}, {tp})"
+    _assert_pos_masked(
+        "5b_backdated_no_curr_0300",
+        pm12_bn3,
+        ti_bn3,
+        rb_bn3,
+        expected_reason="no_currency_fact",
+        expected_realized=None,
+        expected_currency=None,
+    )
 
     # 5c. Invalid mark_observed_at -> mark_observed_at_invalid
     raw_inv = copy.deepcopy(raw_fill)
