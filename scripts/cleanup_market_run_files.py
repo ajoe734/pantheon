@@ -79,7 +79,7 @@ KNOWN_RUN_FILE_READERS: tuple[dict[str, Any], ...] = (
      "marker": "_iter_normalized_rows(path)", "switched_marker": "_reader.list_symbols()", "switched": True},
     {"file": "services/source_ingestion/candidate_pool_market_feed.py", "part": "bars and sessions",
      "reads": "bars and sessions of the newest dates", "marker": "def _partitions(",
-     "switched_marker": "_read_bars_from_daily_bars", "switched": True},
+     "switched_marker": "price_adjustment = _read_bars_from_daily_bars_with_adjustment(root)", "switched": True},
     {"file": "services/source_ingestion/candidate_pool_market_feed.py", "part": "survivorship attestation (G2)",
      "reads": "all-market capture rows (collector.source_id, upstream_endpoint, trading_status): in daily bars mode "
               "the status column, the status only files and the lineage entry of each run (design 5.2a)",
