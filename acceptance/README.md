@@ -38,7 +38,10 @@ deploys skip the job and produce no state verdict. The separate `persona-day-acc
 workflow keeps its own daily and manual checks.
 
 Only the `acceptance-state-verdict-<run>-<attempt>` artifact (30 days) reports probe results
-and owners. The workflow conclusion carries no probe result. Compare `servedPair` with the
+and owners. The workflow conclusion carries no probe result. `dev_acceptance_stage.py state` and
+`dev-state-probes-acceptance.yml` also write a step summary reporting `acceptance`, separate
+`passed`/`failed`/`skipped` counts, `servedPair`/`probeRevision`, stage exit/verdict presence,
+and artifact upload outcome separately from advisory `exit 0`. Compare `servedPair` with the
 backend and frontend commits in the deploy-triggered run title. The stage reads `/bff/version`
 and the frontend `deployment.json` before and after probing. A change makes the verdict
 `pending`. A passing state probe on a stable pair whose backend contains a chain's merge
@@ -114,9 +117,13 @@ Task: PERSONA-DAY-ACCEPTANCE-PROBE-TRUTHFUL-20261118. Workflow `.github/workflow
   printed or written. No new secret. GET only apart from that exchange.
 - **Failure reasons carry the status:** `auth_failed:401`, `read_failed:503`, `credential_missing:viewer_client`.
   Exit 77 is only for an unset `ACCEPTANCE_BFF_URL`.
-- **Cycle day is UTC.** The persona cycle fires at 10:00 UTC; a day is judged once its window ended (10:45 UTC),
-  earlier clocks judge the previous UTC day. Reports state `cycle_day` and `cycle_due_at_utc`, so a late-started run
-  still judges the stated day. The workflow cron is `30 11 * * 1-5` (one run per weekday, no hosted writer).
+- **Cycle day follows the weekday cron in UTC.** `PERSONA_DAILY_CYCLE_WORKFLOW` (`services/control-plane/cron/workflows.py`)
+  fires at `10:00 UTC` Monday through Friday (`0 10 * * 1-5`), including weekday TWSE market holidays. A scheduled weekday
+  is judged once its 45-minute settling window ends at `10:45 UTC`; earlier clocks (and Saturdays, Sundays, or Mondays before
+  `10:45 UTC`) judge the latest prior scheduled weekday instead of the previous calendar UTC day. Reports state `cycle_day`
+  and `cycle_due_at_utc`, so late-started or weekend/manual runs still judge the stated scheduled weekday, and a missing
+  packet on a scheduled weekday (including a weekday TWSE holiday) still fails `daily_cycle_cron_job`. The workflow cron is
+  `30 11 * * 1-5` (one run per weekday, no hosted writer).
 - Artifact `persona-day.json`: a few KB (one line per persona report), 30-day retention.
 
 ## persona-pool-member-rules probe (`acceptance/probes/persona-pool-member-rules`)
