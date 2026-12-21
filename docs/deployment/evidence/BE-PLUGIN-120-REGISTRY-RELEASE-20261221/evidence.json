@@ -1,0 +1,157 @@
+{
+  "task_id": "BE-PLUGIN-120-REGISTRY-RELEASE-20261221",
+  "owner": "Codex2",
+  "assigned_reviewer": "Antigravity",
+  "scope": "Source release only. No hosted activation, deployment or acceptance.",
+  "frontend": {
+    "repo": "ajoe734/execute-plans",
+    "pr": 1247,
+    "candidate_sha": "080f61948b4da67eaeedeb24bdf127ced39ae5ad",
+    "merge_sha": "7f026ba82688f979f13ee1602fe02a24e888c009",
+    "evidence_blob": "23827805445cf0c1b5796df17444704aeacae428",
+    "emission_sha": "d82926295fbafabb3ac7c22ecef60aeef1bb289c",
+    "d1_reviewer": "Antigravity",
+    "source_digest": "sha256:dc8f569bb91b35f7c43e40cd19f8bd0e27f979acf6ce5122a2a85b9eca961381",
+    "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
+    "build_manifest_sha256": "bbbd405f9bb636718a1506df9eaf7c37e851cfb6920e94321b8c282bf858e388",
+    "plugin_manifest": {
+      "manifest_version": "plugin_build_manifest.v2",
+      "catalog_version": "widget_plugin_catalog.v1",
+      "host_api_version": "1.0.0",
+      "artifacts": [
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.0.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js",
+              "kind": "js",
+              "bytes": 1365,
+              "sha256": "5421e4504dc61a78b2667d50289f5e6e89d5e55e7e006f6a7fce237136c88324"
+            }
+          ]
+        },
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.1.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js",
+              "kind": "js",
+              "bytes": 1414,
+              "sha256": "fb3e18b7c88a7c336de31ef31968f3d276c503598993b46518281b9d4ed33db8"
+            }
+          ]
+        },
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.2.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:dc8f569bb91b35f7c43e40cd19f8bd0e27f979acf6ce5122a2a85b9eca961381",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.2.0-BDrYeT-0.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.2.0-BDrYeT-0.js",
+              "kind": "js",
+              "bytes": 1566,
+              "sha256": "69af1d24f00afbd59e526a35c760384ea39c91b1f1f8a6c45714917afa8ca8e6"
+            }
+          ]
+        }
+      ],
+      "integrity": {
+        "candidate-funnel-bars@1.0.0": {
+          "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js": "sha384-FFWMIEmSsISoM4A0JjJZj4/8QCiOksO8rKFZ5hEoe8WaTmykD88LGnscsHuyeJ2b"
+        },
+        "candidate-funnel-bars@1.1.0": {
+          "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js": "sha384-mOD9uVV4sJjNyO4+d5L53FzPIwQuMLxehpCisn83P4t4aVDs1jLpQwEMuFMzgDMq"
+        },
+        "candidate-funnel-bars@1.2.0": {
+          "assets/candidateFunnelBars.1.2.0-BDrYeT-0.js": "sha384-st2JXqmXwj0lOZ6b14qHX39Av23dLHhyJzyfa9fPtMQtM2rlVMOrLPhBpUuADcKk"
+        }
+      }
+    }
+  },
+  "registry": {
+    "registry_version": "widget_registry.v5",
+    "file": "widget_registry.v5.json",
+    "sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b",
+    "state": "active",
+    "created_at": "2026-12-21T00:00:00Z"
+  },
+  "verification": {
+    "review_refresh": {
+      "backend_commit": "8605f11ac737421a844ee70b439bef96e7a3631b",
+      "dev_base": "aa7d1b791e643c79be833e35c9f19b7b25573aeb",
+      "result": "After merging #9110, all 19 bundle indexes verified. The bundle and focused commands passed 36 and 9 tests respectively, with one shared build preflight. The #1247 merge passed 68 plugin tests. Both read-only contract drift checks below reproduced the recorded failures. The full PostgreSQL suite result below is from the prior run."
+    },
+    "frontend_checkout": "Isolated checkout of execute-plans merge 7f026ba82688f979f13ee1602fe02a24e888c009. Verified the same evidence blob at the PR head and merge. The canonical FE task records Antigravity after reassignment from Claude.",
+    "frontend_commands": [
+      "timeout 150 npm ci --no-audit --no-fund --prefer-offline",
+      "timeout 180 npm test -- src/agora/plugins",
+      "VITE_BFF_MODE=live VITE_BFF_BASE_URL=https://api.dev.mvl-cap.tw VITE_BFF_FALLBACK=strict VITE_BFF_REAL_WRITES=false timeout 360 npm run build -- --outDir \"$out\"",
+      "timeout 30 node scripts/generate-plugin-manifest.mjs --check \"$out\""
+    ],
+    "frontend_result": "68 passed across six files. All seven source inputs match emission and merge. Recomputed source inventory, emitted JS, canonical graph and complete build manifest digests match #1247. Checked all three catalog pins via approved_plugin_release.",
+    "focused_command": "python -m pytest -q services/control-plane/bff/agora/trading_room/test_library_entitlement.py scripts/test_run_agora_viz_v23_hosted_proof.py -k 'v5 or plugin_120' --tb=short --disable-warnings",
+    "focused_result": "9 passed. The real v5 file and #1247 graph passed local preflight. Library and runtime tests use an isolated memory store. Fresh install, reload, upgrade from v4 or v5, rollback, stale workspace revision, revocation, wrong version, ABI and digest tested. Historical source-only pins remain unavailable without a matching active graph record.",
+    "registry": "Verified v1 through v4 rows against the base, verified all exact file hashes, schema and regenerated manifest. The default for unpinned adapter records stays v4. No hosted state was changed.",
+    "bundle_commands": [
+      "python -m pytest -q tests/contracts/test_agora_registry_v3_bundle.py integrations/openclaw/skills/agora/trading_room_workspace/test_skill.py scripts/test_run_agora_viz_v23_hosted_proof.py::test_v5_fixture_matches_the_complete_plugin_120_build --tb=short --disable-warnings",
+      "python3 scripts/agora_schema_bundle.py --verify"
+    ],
+    "bundle_result": "36 passed, including the OpenClaw workspace suite and the v5 build preflight. All 19 bundle indexes verified. Reconstructed v1.16 and v1.17 manifests match historical pins. The original v1.16 and v1.17 indexes and Registry v1 through v4 are byte-identical to dev.",
+    "suite_command": "python -m pytest -q services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/control-plane/bff/agora/test_widget_runtime_status.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py scripts/test_run_agora_viz_v23_hosted_proof.py --tb=short --disable-warnings -rs -vv",
+    "suite_result": "464 passed, 1 failed, 0 skipped on 273b5f87935a8d05e0d37b8394e08399c4c830fd using disposable PostgreSQL 16.16 and the #1247 merge. The shallow FE clone also lacked historical ancestry. After fetching full history, reran python -m pytest -vv scripts/test_run_agora_viz_v23_hosted_proof.py::test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys --tb=short --disable-warnings -rs on 3ce7e1a83a550d04a2bf95784f181dcfaaad6658. Exit 1 with only registry-release-be-fe failing. Canonical JSON SHA-256 prefixes are 275ed8032e86 for BE and df9814ee1ca2 for FE. FE has four releases, BE has five. All 20 PR ancestors verified and the embedded OpenClaw and registry bundle suite passed 35 tests.",
+    "fe_read_only_checks": [
+      "PANTHEON_CONTRACT_ROOT=\"$PWD\" node \"$AGORA_VIZ_FE_REPO/scripts/contract-drift-check.mjs\" --check --summary",
+      "PANTHEON_CONTRACT_ROOT=\"$PWD\" AGORA_CONTRACT_BUNDLE=bundle_index.v1_18.json node \"$AGORA_VIZ_FE_REPO/scripts/contract-drift-check.mjs\" --check --summary"
+    ],
+    "fe_read_only_results": [
+      "Exit 1. The #1247 default v1.17 expects manifest SHA-256 623f8d519efd4e83bb0f65ce1f2397e7889703d730d2bd84633e079ba49d8a2b.",
+      "Exit 1. v1.18 resolves five releases, 62 schemas and 296 generated types. The first stale file is src/lib/bff-v1/agora/types.ts. All four existing FE registry files and release rows agree with BE. The generated loader pins match all three plugin versions. No FE source was changed."
+    ]
+  },
+  "runtime_budget": "No new or changed writer, recurring job, storage, queue, cache or container in the product. Zero recurring writes and zero daily growth. Build and test files are isolated under the worker temporary directory.",
+  "open_items": [
+    "RC4 residual for the execute-plans mirror task. Use frontend_mirror to sync the v5 registry and manifest, update the default to bundle 1.18, regenerate the FE contract projection and bind its handoff. Rerun contract drift and the cross-repository fixture check against that FE commit.",
+    "Independent backend review and required CI remain pending."
+  ],
+  "frontend_mirror": {
+    "task_id": "AGORA-VIZ-R2-REGISTRY-V5-SYNC-FE-20261221",
+    "repository": "ajoe734/execute-plans",
+    "registry_source_commit": "81ca10a5578b8e0595245c7ae5c1fb4c617771cf",
+    "bundle_source_commit": "273b5f87935a8d05e0d37b8394e08399c4c830fd",
+    "bundle_version": "1.18",
+    "bundle_file": "services/control-plane/specs/agora/bundle_index.v1_18.json",
+    "bundle_sha256": "ed95c2eed3f4c12c6d8b2a66f29c90cdde2cdb22d92241eb2a37af4c779c8051",
+    "extends": {
+      "bundle_path": "services/control-plane/specs/agora/bundle_index.v1_17.json",
+      "bundle_version": "1.17",
+      "bundle_index_sha256": "a6260accc859fe3a7c34d78f458aa5eed316cd2e2985a4ea32f79901342d7b65"
+    },
+    "files_sha256": {
+      "specs/agora/v3_1/widget_registry_v5.schema.json": "9b8cb148426d3f027775dab1b9ef5c064e451565c0b4bec466ed721cd6e6705c",
+      "specs/agora/widget_registry.release.json": "2773ea3fdb1767868562f9191700802b29cacc63fd3f8c625ed90e21a089a8c2",
+      "specs/agora/widget_registry.v5.json": "2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
+    },
+    "projection": {
+      "src/agora/widgets/registry.release.json": "specs/agora/widget_registry.release.json",
+      "src/agora/widgets/widget_registry.v5.json": "specs/agora/widget_registry.v5.json"
+    },
+    "plugin": "candidate-funnel-bars@1.2.0",
+    "host_api_version": "1.0.0"
+  }
+}

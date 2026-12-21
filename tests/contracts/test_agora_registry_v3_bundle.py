@@ -1,4 +1,4 @@
-"""WP-2 BE contract tests: immutable Registry v2 re-validation, v3 pin, v2.3 schema bundle."""
+"""Agora contracts for immutable Registry v1 through v5 and the v2.3 schema bundle."""
 import hashlib
 import json
 from pathlib import Path
@@ -13,6 +13,8 @@ SPECS = bundle.AGORA_SPECS
 V3_1 = SPECS / "v3_1"
 V2_SHA = "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
 V3_SHA = "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f"
+V4_SHA = "sha256:6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc"
+V5_SHA = "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
 V1_SHA = "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
 
 
@@ -68,9 +70,9 @@ def test_pin_negatives_fail_closed(version, checksum, code):
 
 def test_manifest_and_drift_clean():
     manifest = json.loads((SPECS / "widget_registry.release.json").read_text())
-    assert {r["registry_version"]: r["sha256"] for r in manifest["releases"]} == {
-        "widget_registry.v1": V1_SHA, "widget_registry.v2": V2_SHA, "widget_registry.v3": V3_SHA,
-        "widget_registry.v4": _sha(SPECS / "widget_registry.v4.json")}
+    assert [(r["registry_version"], r["sha256"]) for r in manifest["releases"]] == [
+        ("widget_registry.v1", V1_SHA), ("widget_registry.v2", V2_SHA), ("widget_registry.v3", V3_SHA),
+        ("widget_registry.v4", V4_SHA), ("widget_registry.v5", V5_SHA)]
     assert wr.check_registry_drift() == []
     assert wr.DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS == "widget_registry.v2"
 
@@ -199,24 +201,37 @@ def test_library_v1_1_requires_prefixed_registry_pin():
 
 
 # ── bundle ─────────────────────────────────────────────────────────────────
-def test_bundle_v1_16_complete_and_verified():
-    idx = json.loads((SPECS / "bundle_index.v1_16.json").read_text())
-    assert idx["bundle_version"] == "1.16" and idx["extends"]["bundle_version"] == "1.15"
+@pytest.mark.parametrize("minor,count", [(16, 3), (17, 4), (18, 5)])
+def test_bundle_chain_pins_exact_registry_history(minor, count):
+    idx = json.loads((SPECS / f"bundle_index.v1_{minor}.json").read_bytes())
+    assert idx["bundle_version"] == f"1.{minor}"
+    assert idx["extends"]["bundle_version"] == f"1.{minor - 1}"
+    assert idx["extends"]["bundle_path"] == f"services/control-plane/specs/agora/bundle_index.v1_{minor - 1}.json"
     assert idx["openapi"]["path"].endswith("agora_v1_14.openapi.yaml")
-    members = set(idx["files"])
-    idx17 = json.loads((SPECS / "bundle_index.v1_17.json").read_text())
-    members |= set(idx17["files"])
-    assert idx17["extends"]["bundle_version"] == "1.16" and bundle.verify_index(idx17)
-    assert idx17["registry_releases"]["widget_registry.v4"] == _sha(SPECS / "widget_registry.v4.json")
-    # the superseded manifest pin is only tolerated because v1_17 re-pins the current bytes
-    assert idx17["files"]["specs/agora/widget_registry.release.json"] == _sha(SPECS / "widget_registry.release.json").split(":")[1]
-    for key in ("chart_v2_1", "widget_v2_2", "data_v2", "plugin_v1", "library_v1_1", "registry_v3", "registry_v4"):
+    assert bundle.verify_index(idx)
+    manifest = SPECS / "widget_registry.release.json"
+    rows = json.loads(manifest.read_bytes())["releases"][:count]
+    assert idx["registry_releases"] == {r["registry_version"]: r["sha256"] for r in rows}
+    # Reconstruct each historical manifest to catch changes to old release metadata too.
+    historical = (json.dumps({"releases": rows}, indent=2) + "\n").encode()
+    pin = idx["files"]["specs/agora/widget_registry.release.json"]
+    assert pin == hashlib.sha256(historical).hexdigest()
+    assert f"specs/agora/widget_registry.v{count}.json" in idx["files"]
+    assert f"specs/agora/v3_1/widget_registry_v{count}.schema.json" in idx["files"]
+    if minor == 18:
+        assert pin == _sha(manifest).split(":")[1]
+        assert idx["extends"]["bundle_index_sha256"] == "a6260accc859fe3a7c34d78f458aa5eed316cd2e2985a4ea32f79901342d7b65"
+
+
+def test_bundle_v1_18_complete():
+    members = set()
+    for minor in (16, 17, 18):
+        members.update(json.loads((SPECS / f"bundle_index.v1_{minor}.json").read_bytes())["files"])
+    for key in ("chart_v2_1", "widget_v2_2", "data_v2", "plugin_v1", "library_v1_1", "registry_v3", "registry_v4", "registry_v5"):
         assert "specs/agora/" + str(Path(wr._SUCCESSOR_SCHEMA_FILES.get(key) or wr._SCHEMA_FILES[key]).relative_to(SPECS)) in members, key
-    for v in ("v1", "v2", "v3", "v4"):
+    for v in ("v1", "v2", "v3", "v4", "v5"):
         assert f"specs/agora/widget_registry.{v}.json" in members
     assert "specs/agora/widget_registry.release.json" in members
-    assert idx["registry_releases"]["widget_registry.v2"] == V2_SHA
-    assert bundle.verify_index(idx)
     # every released schema member of every schema key is in the bundle
     for p in [*wr._SCHEMA_FILES.values(), *wr._SUCCESSOR_SCHEMA_FILES.values()]:
         assert "specs/agora/" + str(Path(p).relative_to(SPECS)) in members, p

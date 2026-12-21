@@ -1,6 +1,7 @@
 """Pantheon Dev plan revisions inside the shared supervisor's board transaction."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -22,9 +23,18 @@ _PLAN_FIELDS = {"artifacts", "depends_on", "brief", "next"}
 _SENSITIVE_WORK = {"staging", "credential", "credentials", "funds", "security", "live", "production", "prod", "paper", "hosted", "external", "capital"}
 _SERVICE_CONTROLS = {
     "broker", "capital", "execution", "deployment", "dev-paper-principal-issuer", "governance",
-    "control-plane", "control_plane", "runtime_manager", "runtime-manager", "runtime_auth.py",
-    "runtime_auth_inbound.py", "service_token_file.py", "paper_fleet_reconciler",
+    "runtime_manager", "runtime-manager", "paper_fleet_reconciler",
 }
+_BFF = Path("services/control-plane/bff")
+_SENSITIVE_NAMES = ("auth", "token", "credential", "secret", "permission", "rbac", "signing")
+_CONTROL_NAMES = ("broker", "capital", "execution", "governance", "deploy", "live_order")
+_SCRIPT_CONTROLS = (
+    "ai_status", "disposable_container", "compensat", "release", "dev_environment_lease",
+    "supervisor", "bridge", "grant", "dispatch", "task_state", "dev_task_packet", "auto_integrator",
+    "command_runtime", "dev_remote", "dev_paper_principal", "identity_set_roles", "jwt",
+    "dev_acceptance_stage", "dev_candidate_receipt", "dev_steady_state_rows", "fetch_dev_artifact_evidence",
+)
+_SUPPLEMENT = "\n\n[Dev engineering supplement]\n"
 _RESERVED = {
     "execution_authorization", "execution_authorization_policy", "operator_authorization_required",
     "catalog_task_contract_sha256", "artifact_conflict_guard", "proof_ownership",
@@ -180,7 +190,7 @@ def _strings(value, label):
     return list(value)
 
 
-def _check_new_file(path):
+def _check_new_file(path, *, scope_request=False):
     # A plan must not grant control of the machinery that admits, runs,
     # stores or deploys it. Existing grants are not widened by retaining them.
     parts = path.parts
@@ -192,11 +202,24 @@ def _check_new_file(path):
                                    "loop-catalog.registry.json", "ci-test-inventory.json"}
              and not path.name.startswith(("Dockerfile", "docker-compose")),
              "cannot expand repository or deployment controls")
+    name = path.as_posix().casefold()
+    _require(not any(word in name for word in _SENSITIVE_NAMES)
+             and not path.match("package*.json") and path.name != "pnpm-lock.yaml",
+             "cannot expand sensitive files or package controls")
     if parts[0] == "scripts":
-        _require((len(parts) == 2 or parts[1] == "tests") and path.match("test_*.py"),
+        _require(scope_request is True and len(parts) == 2 and path.suffix == ".py"
+                 and not path.name.casefold().startswith("ci_")
+                 and not any(word in name for word in _SCRIPT_CONTROLS + _CONTROL_NAMES),
                  "cannot expand operational scripts or dispatch controls")
-    _require(not (parts[0] == "services" and len(parts) > 1 and parts[1] in _SERVICE_CONTROLS),
-             "cannot expand sensitive service controls")
+    if parts[0] == "services" and len(parts) > 1:
+        _require(not _SERVICE_CONTROLS.intersection(name.split("/")),
+                 "cannot expand sensitive service controls")
+        if parts[1] in {"control-plane", "control_plane"}:
+            _require(scope_request is True and path.is_relative_to(_BFF)
+                     and path.suffix in {".py", ".json", ".md", ".sql"}
+                     and "admin" not in name.split("/")
+                     and not any(word in name for word in _CONTROL_NAMES),
+                     "cannot expand control plane outside ordinary BFF work")
 
 
 def _artifacts(api, live, task, value, *, scope_request=False):
@@ -215,7 +238,7 @@ def _artifacts(api, live, task, value, *, scope_request=False):
         _require(api.repository_relative_artifact_path(live, raw, "pantheon") == path,
                  "use a literal path without a repository alias")
         if not (scope_request and raw == "docs/operations/storage-manifest.json"):
-            _check_new_file(path)
+            _check_new_file(path, scope_request=scope_request)
         if "tool_capability_intake" in bridge:
             # A governance-scoped tool grant is narrower than ordinary Dev.
             # The admission proves the signed paths, never a larger grant.
@@ -450,7 +473,7 @@ def _return_revision(api, task, record, delivered, blocker):
 def _brief_prefix(task):
     original = task.get("brief", "")
     _require(isinstance(original, str), "invalid original brief")
-    return original + "\n\n[Dev engineering supplement]\n"
+    return original + _SUPPLEMENT
 
 
 def _audited_return_source(api, task, record, delivered, blockers):
@@ -520,6 +543,57 @@ def _validate_return_blockers(api, state, task):
     api._dependency_contract_validate_review_requeue(task["id"], source)
 
 
+def _original_files(api, live, task, checkout):
+    """Only concrete pre-revision files can establish a relationship."""
+    for raw in task["artifacts"]:
+        path = api.repository_relative_artifact_path(live, raw, "pantheon")
+        if path.is_absolute() or ".." in path.parts or any(c in raw for c in "*?[]"):
+            continue
+        target = checkout / path
+        if target.resolve() == target and target.is_file():
+            yield path
+
+
+def _python_references(source):
+    """Static absolute imports and literal paths only. Never import task code."""
+    if source.suffix != ".py" or source.stat().st_size > 1_048_576:
+        return set()
+    try:
+        tree = ast.parse(common.read_regular_file_bytes(source, source="Dev scope reference").decode("utf-8"))
+    except (SyntaxError, UnicodeError, RecursionError):
+        return set()
+    refs = set()
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        # A constant fragment of a computed path is not a literal reference.
+        if isinstance(node, (ast.JoinedStr, ast.BinOp)):
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            refs.add(node.value)
+        elif isinstance(node, ast.Import):
+            refs.update(alias.name.replace(".", "/") + ".py" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            module = node.module.replace(".", "/")
+            refs.add(module + ".py")
+            refs.update(f"{module}/{alias.name}.py" for alias in node.names)
+    return refs
+
+
+def _script_related(path, task, original, references):
+    if path.match("test_*.py") and path.with_name(path.name[5:]) in original:
+        return True
+    # A later plan supplement, next step or blocker cannot grant ownership.
+    texts = [task.get("brief", "").partition(_SUPPLEMENT)[0], *task.get("acceptance", [])]
+    literal = re.compile(r"(?<![\w./:\\-])(?:pantheon:)?" + re.escape(path.as_posix())
+                         + r"(?![\w/\\-]|\.\w)")
+    if any(literal.search(text) for text in texts):
+        return True
+    refs = references(path)
+    return any(old.as_posix() in refs or path.as_posix() in references(old) for old in original)
+
+
 def _scope_request(api, live, state, task, added, runtime):
     """A worker can ask for an engineering file. It cannot release anyone else's wait."""
     key = task["id"]
@@ -540,7 +614,8 @@ def _scope_request(api, live, state, task, added, runtime):
              and not any(issue.get(k) for k in _RESERVED), "not the current owner's scope request")
     requested = issue.get("requested_artifacts")
     if requested is not None:
-        _require(issue.get("task_generation") == gen and set(requested) == added,
+        _require(type(issue.get("task_generation")) is int and issue["task_generation"] == gen
+                 and set(_strings(requested, "requested artifacts")) == added,
                  "scope differs from worker request")
     else:
         # Legacy messages are evidence of the paths only. The Supervisor must
@@ -548,10 +623,29 @@ def _scope_request(api, live, state, task, added, runtime):
         _require(issue.get("message") and all(p in issue["message"] for p in added),
                  "missing original file request")
     checkout = api.repository_local_path(live, "pantheon")
+    original = set(_original_files(api, live, task, checkout))
+    # Parse each file at most once under the board locks, never across revisions.
+    parsed = {}
+
+    def references(path):
+        if path not in parsed:
+            parsed[path] = _python_references(checkout / path)
+        return parsed[path]
+
     for p in added:
-        _require((Path(p).match("test_*.py") or p == "docs/operations/storage-manifest.json")
-                 and (checkout / p).is_file() and (checkout / p).resolve() == checkout / p,
-                 "existing development test or storage manifest required")
+        path = Path(p)
+        _require((checkout / path).is_file() and (checkout / path).resolve() == checkout / path,
+                 "existing engineering file required")
+        if path.is_relative_to(_BFF):
+            _require(requested and any(old.is_relative_to(_BFF) and
+                     (path.match("test_*.py") or old.parent == path.parent) for old in original),
+                     "requested BFF test or same-directory sibling required")
+        elif path.parts[0] == "scripts":
+            _require(requested and _script_related(path, task, original, references),
+                     "requested script needs an original task reference")
+        else:
+            _require(path.match("test_*.py") or p == "docs/operations/storage-manifest.json",
+                     "existing development test or storage manifest required")
     resolver = api.TaskResolver(state["tasks"], terminal_facts=state.get("terminal_facts"),
                                 allow_archive_lookup=False)
     _require(all(api.dependency_satisfied_for(task, d, resolver) for d in task.get("depends_on", [])),

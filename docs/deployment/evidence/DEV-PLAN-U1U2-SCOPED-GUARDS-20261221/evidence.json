@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-PLAN-U1U2-SCOPED-GUARDS-20261221",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "WP-U1 and WP-U2 only. Development tooling source. No runtime promotion, configuration, authority, U3/U4 or product changes.",
+  "specification": {
+    "pr": 9113,
+    "commit": "2ec759b77ff3a984dba75b64249c9b3827580754",
+    "path": "docs/operations/supervisor-autoworker-unblock-collaboration-20261221.md"
+  },
+  "base": "302d4fc3029a12cc7fbd28f6492f5cf6a5f1bb96",
+  "base_check": "Merged dev at cd66236fb1f4ff71ee1ff0f75b3e3b06d1706ffa and repeated both isolated suites. The three scoped source and documentation blobs match the previous PR head.",
+  "tested_source_blobs": {
+    ".orchestrator/rewrite/dev_plan.py": "bebf046d79a5b2ace8e6b3767d40cf894dc2c2c5",
+    ".orchestrator/rewrite/test_dev_plan.py": "2d61ffeb5b97c4e97622ecd4c2d2b093e9a54c48",
+    "docs/operations/supervisor-dev-plan.md": "4bd575fb3589c219189a0d907e34071fc0dc0ddf"
+  },
+  "reproduction": {
+    "base": "249dc0b4f9970e341475c5f4cab7af54068427d9",
+    "tests": "First branch commit, before any changes to dev_plan.py",
+    "command": "timeout 90 \"$py\" -m pytest -q -p no:cacheprovider .orchestrator/rewrite/test_dev_plan.py --tb=short -k scoped_engineering_examples",
+    "exit": 1,
+    "observed": "3 expected failures. L02 and G03 hit cannot expand sensitive service controls. P10 hit cannot expand operational scripts or dispatch controls."
+  },
+  "isolation": {
+    "setup": "export AI_NAME=Codex2 PYTHONDONTWRITEBYTECODE=1; work=$(mktemp -d); py=$(timeout 80 python3 scripts/dev/provision_python_distribution.py --venv-dir \"$work/venv\" --print-python); export DEV_PLAN_BOARD_DIR=\"$work/adapter\"; mkdir \"$DEV_PLAN_BOARD_DIR\" \"$work/legacy\"; d=\"$HOME/.local/share/development-supervisor\"; cp \"$d/f24c5cba35b7/\"*.py \"$DEV_PLAN_BOARD_DIR/\"; cp \"$d/a2841d8cb1ce/\"*.py \"$work/legacy/\"",
+    "board_sha256": "05eaeac2386684816bf3fef09d2920bcfeaee9dc6988786dad657f94870bbfad",
+    "plan_sha256": "b9f6b41e9ff5303a55c95e7c903c8ea21eedbef4723c23fbffc78401bccc93c4",
+    "historical_editor": "833d145b4e886d20a1b01c2c2d1881e3c1e1f075",
+    "note": "Current and historical adapter tests run in separate processes. Copy all adapter Python dependencies including recheck, continuation and adaptive. Each sandbox uses disposable status, journal, runtime and Git paths."
+  },
+  "validation": {
+    "command": "set -eo pipefail; tree=$(mktemp -d); git archive HEAD scripts .orchestrator | tar -C \"$tree\" -xf -; git show efb6269901^:.orchestrator/rewrite/dev_plan.py > \"$tree/.orchestrator/rewrite/pre_9057.py\"; cd \"$tree\"; timeout 150 \"$py\" -m pytest -q -p no:cacheprovider --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'not legacy_board'; unset DEV_PLAN_BOARD_DIR; export DEV_PLAN_LEGACY_BOARD_DIR=\"$work/legacy\"; timeout 70 \"$py\" -m pytest -q -p no:cacheprovider --tb=short .orchestrator/rewrite/test_dev_plan.py -k legacy_board",
+    "exit": 0,
+    "current_and_historical_editor": {
+      "passed": 424,
+      "deselected": 3
+    },
+    "legacy_board": {
+      "passed": 3,
+      "deselected": 424
+    },
+    "total_passed": 427,
+    "skipped": 0,
+    "git_diff_check": "passed"
+  },
+  "coverage": [
+    "L02 BFF unit test and G03 same-parent router plus test. P10 production and test paths separately named in the original brief.",
+    "Original module, acceptance, static imports and literal file references. No evaluation, dynamic expressions, later supplements or chaining through sibling additions.",
+    "Current-generation structured requests only for these paths. Block protected services, CI, deployment, authority and dispatch scripts even with explicit text. Reject missing files, symlinks, cross-service and unrelated additions.",
+    "Rejection and failed audit preserve task, blockers, buffered events, V2 journal and head, status projection, activity and runtime bytes. Board commit resumes the owner on permitted additions."
+  ],
+  "runtime_budget": "No new jobs, product-host writes, persistent writers or file types. Each successful edit retains one existing dev_plan_revised event up to 1 MiB plus existing V2 records. N edits per day produce N events up to N MiB payload. Existing 5 MiB rotation keeps the latest 1000 lines and existing archive and journal retention applies. Static analysis reads up to 1 MiB per Python source once per transaction. Temporary test data is under worker TMPDIR.",
+  "ci_return": {
+    "pr": 9119,
+    "previous_head": "5fd93765b656f25836587aacd90708b06e679dae",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50707305727/job/156480483619",
+    "shard_1": "test_dev_plan.py passed 395 tests and skipped 32. Only scripts/test_dev_remote_watchdog.py failed on the individual rerun.",
+    "comparison": "git diff --exit-code origin/dev -- scripts/test_dev_remote_watchdog.py scripts/dev_remote_guarded_exec.py scripts/dev_remote_watchdog.py",
+    "comparison_exit": 0,
+    "watchdog_command": "From the same disposable archive before the plan tests, run timeout 40 \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_remote_watchdog.py three times.",
+    "watchdog_passed_per_run": [5, 5, 5],
+    "watchdog_exit_per_run": [0, 0, 0]
+  },
+  "residual_findings": [
+    "PR #9119 shard 1 reported exit 75 instead of 0 at scripts/test_dev_remote_watchdog.py:251 in test_runtime_pause_still_triggers_at_pause_after_launch. Local reruns did not reproduce it. The cause remains unconfirmed. Route to the RC1 required-check timing work tracked under TEST-WALL-CLOCK-SWEEP-TOOLING-20261209. No watchdog or CI changes in WP-U1/U2."
+  ]
+}

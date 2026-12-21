@@ -52,9 +52,29 @@ apply_dev_plan(
 
 一般 Dev 來源保留 dev_bridge 全部欄位、原始路由、目標、驗收與執行資源。已治理的角色調整不會改寫原始簽署身分。允許修訂頂層工程範圍及相依。受治理的工具授權不允許超出已簽署路徑。paper、live、資金、外部及敏感類別不得透過本介面變更。原生 worker 仍按現有身分、等待與執行規則派工。
 
-新增檔案不能取得倉庫管理、工作流、派工、儲存、部署及敏感服務控制權。scripts 下只開放直屬或 tests 下的一般 Python 測試。禁止以倉庫別名繞過路徑檢查。路徑檢查無法判斷任意程式內容或文字的實際作用，仍須經範圍檢查、獨審及 CI。
+新增檔案不能取得倉庫管理、工作流、派工、儲存、部署及敏感服務控制權。禁止以倉庫別名繞過路徑檢查。路徑檢查無法判斷任意程式內容或文字的實際作用，仍須經範圍檢查、獨審及 CI。
 
 原始封包的 `read_dev_bridge_materialized_batch` 會逐項比對頂層 artifacts 和 depends_on。工程修訂後重播原封包可能報 immutable task-spec mismatch。這項原生驗證保持嚴格，回讀計畫須使用 V2 和修訂稽核，不得藉重播覆寫原卡。此相容性問題交由協調端追蹤。
+
+## 原卡請求補列 BFF 與腳本（WP-U1、WP-U2）
+
+只有一般 Pantheon Dev 任務的現任 owner 可透過既有 `blocker <task-id> <reason> Human/Ops artifact-contract <paths...>` 提出請求。共用層驗證解除依據後，在原交易呼叫 `apply_dev_plan(..., resolve_scope=True)`。原生層要求單一開放 blocker、同一世代、無重複的 `requested_artifacts` 與新增集合完全一致。只可保留原契約並補列 checkout 中既有的實體檔案，可同時更新 `next`。一般背景修訂、文字求助或退修補件都不能藉此增加控制面或腳本檔案。
+
+| 新增路徑 | 每個檔案須分別提出的依據 |
+| --- | --- |
+| `services/control-plane/bff/**/test_*.py` | 原契約已有 BFF 檔案。L02 的 `agora/trading_room/paper_book_readback.py` 可補列 BFF 的 `tests/test_agora_paper_book_readback.py`。 |
+| BFF 其他非敏感檔案 | 與原檔同一父目錄，限現有的 Python、JSON、Markdown、SQL 類型。G03 的 `agora/trading_data/factor_executor.py` 可補同目錄的 `router.py`，不能擴至其他子領域或服務。 |
+| `scripts/*.py` 直屬檔案 | `test_x.py` 對應原契約的 `scripts/x.py`，或原始 `brief`／`acceptance` 明列完整路徑，或原檔和新增檔之間有任一方向的靜態直接引用。P10 同批新增清理腳本與測試時，兩者均須有原卡依據。 |
+
+原檔必須是修訂前已授權的實體檔案。目錄、萬用字元、符號連結、同批新增檔、工程補述、`next` 及 blocker 文字均不提供歸屬證明。每筆交易只讀取一次各個需要分析的 Python 檔案，單檔上限 1 MiB。以語法樹辨識絕對 import 和完整字串路徑，不載入或執行任務程式。動態組合、註解或無法解析的原始碼不提供證明。
+
+下列排除條件優先於上述歸屬證明。
+
+- 任一層路徑含 `auth`（含 `oauth`）、`token`、`credential`、`secret`、`permission`、`rbac`、`signing`，不分大小寫，含測試。倉庫控制檔、套件清單及部署檔仍受保護。
+- 保留 broker、capital、execution、governance、deployment、dev-paper-principal-issuer、runtime-manager、paper_fleet_reconciler 及 runtime 認證檔的限制。BFF 的 auth、governance、admin 與資金、下單及部署控制檔也不能自動補列。
+- 排除 shell、子目錄（含 `scripts/git/`）、`ai_status.py`、`disposable_container.py`、部署、補償、發布、租約、派工、CI 控制、任務狀態及含 supervisor、bridge、grant 的腳本。
+
+通過原有 CAS、簽署範圍、相依、寫入衝突及 runtime 檢查後，原生層在同一筆修訂中恢復 `in_progress`、解除該 blocker 並將世代加一。任一新增檔被拒絕或稽核緩衝失敗，整批不生效。此變更沒有修改現役 supervisor 設定、安裝版本或使用者權限。
 
 ## 稽核、回讀與回滾
 
@@ -66,11 +86,11 @@ apply_dev_plan(
 
 ```sh
 adapter=$(mktemp -d)
-cp "$HOME/.local/share/development-supervisor/active/"{board,plan}.py "$adapter/"
-AI_NAME=Codex DEV_PLAN_BOARD_DIR="$adapter" timeout 90 \
-  .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py
+cp "$HOME/.local/share/development-supervisor/active/"*.py "$adapter/"
+AI_NAME=Codex2 DEV_PLAN_BOARD_DIR="$adapter" timeout 150 \
+  .venv-pantheon/bin/python3 -m pytest -q -rs .orchestrator/rewrite/test_dev_plan.py
 ```
 
-外部測試從隔離副本載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。受阻案例新增三個檔案，第三個檔案落在已合併卡的目錄內。缺少 blocker 處理證據、對方缺合併收據或仍有排隊事件時交易失敗，不留下修訂或恢復紀錄。條件滿足時，共用層處理恢復，原生與共用層分別記錄工程修訂和狀態轉移，世代只增加一次。未指定目錄時略過五項共用層整合測試。CI、獨審與原生安裝仍須分別確認。
+外部測試從隔離副本載入既有 board.py 與相依模組，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。受阻案例新增三個檔案，第三個檔案落在已合併卡的目錄內。缺少 blocker 處理證據、對方缺合併收據或仍有排隊事件時交易失敗，不留下修訂或恢復紀錄。條件滿足時，共用層處理恢復，世代只增加一次。未指定目錄時略過共用層整合測試。歷史重現需在暫存副本加入 #9057 前的 `pre_9057.py`，舊版 board 測試須另開程序，僅設定 `DEV_PLAN_LEGACY_BOARD_DIR`。CI、獨審與原生安裝仍須分別確認。
 
 無定時執行，無產品主機寫入。開發端每次成功操作新增一筆既有活動事件，事件內容上限 1 MiB，另有既有封裝與 V2 差異紀錄。每日 N 次即 N 筆，內容最多 N MiB，零次為零。沒有新增檔案類型或保留副本。既有活動日誌預設 5 MiB 觸發輪替、保留最近 1000 行，歸檔和 V2 journal 仍由既有保留流程管理，沒有新增自動刪除或總量硬上限。隔離資料由測試暫存目錄管理。
