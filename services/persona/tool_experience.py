@@ -31,10 +31,13 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import http.client
 import json
+import logging
 import math
 import os
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -60,7 +63,11 @@ TOOL_EXPERIENCE_CANARY_SCHEMA_VERSION = "persona_tool_canary_comparison.v1"
 TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION = "p3b_tool_experience_probe.v1"
 
 # Strict bounded runtime budget caps (0 new tables, files, or recurring jobs).
+TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY = "tool_experience_delivered"
 MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40
+MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128
+MAX_TOOL_EXPERIENCE_EVENTS = 40
+MAX_TOOL_EXPERIENCE_BYTES = 8192
 MAX_OBSERVED_TOOL_EXPERIENCES = 5
 MAX_EXPERIENCE_SUMMARY_CHARS = 512
 MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144
@@ -68,6 +75,100 @@ MAX_EXPERIENCE_SOURCE_REFS = 16
 DEFAULT_EXPERIENCE_TTL_DAYS = 90
 MIN_REAL_WORKS_FOR_EXPERIENCE = 2
 MAX_CANARY_REPEATS = 10
+MAX_CYCLE_SYNTHESIS_TOOLS = 8
+MAX_READBACK_STATUS_CACHE_ENTRIES = 256
+
+_LOGGER = logging.getLogger(__name__)
+_LAST_READBACK_LOCK = threading.Lock()
+_LAST_READBACK_STATUS: dict[tuple[str, str], dict[str, Any]] = {}
+
+_READER_ROLE_PREFERENCE = (
+    "persona_memory_reader",
+    "operator",
+    "admin",
+    "reviewer",
+    "auditor",
+    "persona_session",
+)
+_ADVERSE_REGIME_VALUES = frozenset({
+    "adverse_market",
+    "bad_market",
+    "volatility_shock",
+    "market_disruption",
+    "provider_outage",
+})
+_TERMINAL_CYCLE_WRITER_ERRORS = frozenset({
+    "harness_not_initialized",
+    "consultable_persona_forbidden",
+    "tenant_mismatch",
+    "tool_experience_outbox_full",
+})
+
+
+class _OutboxCapacityFull(Exception):
+    """Internal CAS-abort sentinel when the tool-experience outbox has no delivered slots to prune."""
+
+    def __init__(self, pending_count: int) -> None:
+        super().__init__("tool_experience_outbox_full")
+        self.pending_count = int(pending_count)
+
+
+def _record_tool_experience_readback_status(
+    *,
+    persona_id: str,
+    tenant_id: str,
+    status: str,
+    reason: str | None = None,
+    http_status: int | None = None,
+    entry_count: int = 0,
+    dropped_count: int = 0,
+) -> dict[str, Any]:
+    """Record bounded, secret-free machine diagnostics for the latest readback attempt."""
+    clean_persona = str(persona_id or "").strip()
+    clean_tenant = str(tenant_id or "").strip()
+    record: dict[str, Any] = {
+        "status": str(status or "unavailable"),
+        "reason": _sanitize_text(reason, max_chars=120) if reason else None,
+        "http_status": int(http_status) if http_status is not None else None,
+        "entry_count": int(entry_count),
+        "persona_id": clean_persona,
+        "tenant_id": clean_tenant,
+    }
+    if int(dropped_count) > 0:
+        record["dropped_count"] = int(dropped_count)
+    if clean_persona and clean_tenant:
+        key = (clean_tenant, clean_persona)
+        with _LAST_READBACK_LOCK:
+            if key in _LAST_READBACK_STATUS:
+                del _LAST_READBACK_STATUS[key]
+            elif len(_LAST_READBACK_STATUS) >= MAX_READBACK_STATUS_CACHE_ENTRIES:
+                oldest_key = next(iter(_LAST_READBACK_STATUS))
+                _LAST_READBACK_STATUS.pop(oldest_key, None)
+            _LAST_READBACK_STATUS[key] = dict(record)
+    return record
+
+
+def get_last_tool_experience_readback_status(
+    *,
+    persona_id: str,
+    tenant_id: str,
+) -> dict[str, Any] | None:
+    """Return a shallow copy of the latest recorded readback status for (tenant_id, persona_id)."""
+    key = (str(tenant_id or "").strip(), str(persona_id or "").strip())
+    with _LAST_READBACK_LOCK:
+        stored = _LAST_READBACK_STATUS.get(key)
+        return dict(stored) if stored is not None else None
+
+
+def clear_last_tool_experience_readback_status(
+    *,
+    persona_id: str,
+    tenant_id: str,
+) -> None:
+    """Clear any prior readback status so stale diagnostics never leak across cycles."""
+    key = (str(tenant_id or "").strip(), str(persona_id or "").strip())
+    with _LAST_READBACK_LOCK:
+        _LAST_READBACK_STATUS.pop(key, None)
 
 _SIMULATION_PRODUCER_TOKENS = ("sim", "mock", "fixture", "stub", "synthetic", "fake")
 _EXPERIENCE_PROMPT_TIP = (
@@ -754,22 +855,358 @@ def consolidate_tool_measurements_for_experience(
     }
 
 
-def _prune_tool_experience_outbox(outbox: dict[str, Any]) -> dict[str, Any]:
-    """Synchronously bound tool-experience outbox rows inside metadata.persona_harness.outbox."""
-    tool_keys = [
+def _tool_experience_outbox_keys(outbox: Mapping[str, Any]) -> list[str]:
+    return [
         k for k, v in outbox.items()
         if isinstance(v, Mapping)
         and v.get("kind") == "memory"
         and isinstance(v.get("payload"), Mapping)
         and v["payload"].get("experience_kind") == TOOL_EXPERIENCE_KIND
     ]
-    if len(tool_keys) <= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+
+
+def _pending_tool_experience_eids(
+    outbox: Mapping[str, Any] | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    tool_id: str | None = None,
+) -> list[str]:
+    if not isinstance(outbox, Mapping):
+        return []
+    clean_tool = str(tool_id or "").strip() if tool_id is not None else ""
+    pending: list[str] = []
+    for k in _tool_experience_outbox_keys(outbox):
+        row = outbox[k]
+        if row.get("status") == "delivered":
+            continue
+        payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+        if payload.get("tenant_id") != tenant_id or payload.get("sponsor_persona_id") != persona_id:
+            continue
+        if clean_tool:
+            te = payload.get("tool_experience") if isinstance(payload.get("tool_experience"), Mapping) else {}
+            if str(te.get("tool_id") or "").strip() != clean_tool:
+                continue
+        pending.append(k)
+    return pending
+
+
+def _pending_tool_experience_tool_ids(
+    outbox: Mapping[str, Any] | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+) -> set[str]:
+    if not isinstance(outbox, Mapping):
+        return set()
+    tool_ids: set[str] = set()
+    for k in _tool_experience_outbox_keys(outbox):
+        row = outbox[k]
+        if row.get("status") == "delivered":
+            continue
+        payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+        if payload.get("tenant_id") != tenant_id or payload.get("sponsor_persona_id") != persona_id:
+            continue
+        te = payload.get("tool_experience") if isinstance(payload.get("tool_experience"), Mapping) else {}
+        tid = str(te.get("tool_id") or "").strip()
+        if tid:
+            tool_ids.add(tid)
+    return tool_ids
+
+
+def _has_pending_tool_experience(
+    outbox: Mapping[str, Any] | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    tool_id: str | None = None,
+) -> bool:
+    return bool(
+        _pending_tool_experience_eids(
+            outbox,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            tool_id=tool_id,
+        )
+    )
+
+
+def _compact_delivered_ledger_entry(eid: str, row: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract compact canonical metadata for durable post-eviction dedup and outcome replay."""
+    payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+    te = payload.get("tool_experience") if isinstance(payload.get("tool_experience"), Mapping) else {}
+    sample_suff = te.get("sample_sufficiency") if isinstance(te.get("sample_sufficiency"), Mapping) else {}
+    entry: dict[str, Any] = {
+        "source_event_id": str(payload.get("source_event_id") or eid),
+        "tenant_id": payload.get("tenant_id"),
+        "persona_id": payload.get("sponsor_persona_id"),
+        "tool_id": te.get("tool_id"),
+        "hypothesis_class": te.get("hypothesis_class"),
+        "outcome": te.get("outcome") if "outcome" in te else payload.get("outcome"),
+        "recommendation": te.get("recommendation"),
+        "confounders": copy.deepcopy(te.get("confounders")) if isinstance(te.get("confounders"), list) else [],
+        "eligible_for_preference_promotion": te.get("eligible_for_preference_promotion"),
+        "confidence": payload.get("confidence"),
+        "cue": payload.get("cue"),
+        "lesson": payload.get("lesson"),
+        "summary": payload.get("summary"),
+        "tags": list(payload.get("tags") or []),
+        "expires_at": payload.get("expires_at"),
+        "work_count": te.get("work_count"),
+        "simulated_receipts_excluded": sample_suff.get("simulated_receipts_excluded"),
+        "receipt": copy.deepcopy(row.get("receipt")),
+    }
+    if "harness_version" in payload:
+        entry["harness_version"] = payload.get("harness_version")
+    return entry
+
+
+def _archive_delivered_tool_experience(
+    delivered_ledger: dict[str, Any],
+    eid: str,
+    row: Mapping[str, Any],
+    *,
+    max_entries: int = MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES,
+) -> dict[str, Any]:
+    """Archive a delivered tool-experience outbox row with true FIFO retention across sort_keys reloads."""
+    if not isinstance(row, Mapping) or row.get("status") != "delivered":
+        return delivered_ledger
+    cap = max(1, int(max_entries))
+    next_seq = (
+        max(
+            (int(v.get("archived_seq") or 0) for v in delivered_ledger.values() if isinstance(v, Mapping)),
+            default=0,
+        )
+        + 1
+    )
+    entry = _compact_delivered_ledger_entry(eid, row)
+    entry["archived_seq"] = next_seq
+    delivered_ledger.pop(eid, None)
+    delivered_ledger[eid] = entry
+    while len(delivered_ledger) > cap:
+        oldest_key = min(
+            delivered_ledger,
+            key=lambda k: (
+                int(delivered_ledger[k].get("archived_seq") or 0)
+                if isinstance(delivered_ledger[k], Mapping)
+                else 0,
+                k,
+            ),
+        )
+        delivered_ledger.pop(oldest_key, None)
+    return delivered_ledger
+
+
+def _delivered_ledger_match(
+    ledger: Any,
+    eid: str | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+) -> Mapping[str, Any] | None:
+    """Return matching compact delivered ledger entry for (eid, persona_id, tenant_id), or None."""
+    if not eid or not isinstance(ledger, Mapping):
+        return None
+    entry = ledger.get(eid)
+    if not isinstance(entry, Mapping):
+        return None
+    rec_tenant = entry.get("tenant_id")
+    rec_persona = entry.get("persona_id")
+    if rec_tenant is not None and rec_tenant != tenant_id:
+        return None
+    if rec_persona is not None and rec_persona != persona_id:
+        return None
+    return entry
+
+
+def _canonical_result_from_delivered_ledger(
+    consolidated: Mapping[str, Any],
+    ledger_entry: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Overlay canonical archived fields so post-eviction/restart replays never drift from Memory."""
+    out = copy.deepcopy(dict(consolidated))
+    payload = out.get("writeback_payload")
+    payload_copy = copy.deepcopy(dict(payload)) if isinstance(payload, Mapping) else {}
+    te = payload_copy.get("tool_experience")
+    if not isinstance(te, Mapping):
+        te = out.get("tool_experience")
+    te_copy = copy.deepcopy(dict(te)) if isinstance(te, Mapping) else {}
+
+    eid = ledger_entry.get("source_event_id")
+    if eid:
+        out["source_event_id"] = eid
+        payload_copy["source_event_id"] = eid
+    if ledger_entry.get("persona_id"):
+        out["persona_id"] = ledger_entry["persona_id"]
+        payload_copy["sponsor_persona_id"] = ledger_entry["persona_id"]
+    if ledger_entry.get("tenant_id"):
+        out["tenant_id"] = ledger_entry["tenant_id"]
+        payload_copy["tenant_id"] = ledger_entry["tenant_id"]
+    if ledger_entry.get("hypothesis_class"):
+        out["hypothesis_class"] = ledger_entry["hypothesis_class"]
+        te_copy["hypothesis_class"] = ledger_entry["hypothesis_class"]
+    if ledger_entry.get("tool_id"):
+        out["tool_id"] = ledger_entry["tool_id"]
+        te_copy["tool_id"] = ledger_entry["tool_id"]
+    if ledger_entry.get("outcome") is not None:
+        out["outcome"] = ledger_entry["outcome"]
+        payload_copy["outcome"] = ledger_entry["outcome"]
+        te_copy["outcome"] = ledger_entry["outcome"]
+    if ledger_entry.get("recommendation") is not None:
+        out["recommendation"] = ledger_entry["recommendation"]
+        te_copy["recommendation"] = ledger_entry["recommendation"]
+    if isinstance(ledger_entry.get("confounders"), list):
+        out["confounders"] = copy.deepcopy(ledger_entry["confounders"])
+        te_copy["confounders"] = copy.deepcopy(ledger_entry["confounders"])
+    if ledger_entry.get("eligible_for_preference_promotion") is not None:
+        out["eligible_for_preference_promotion"] = ledger_entry["eligible_for_preference_promotion"]
+        te_copy["eligible_for_preference_promotion"] = ledger_entry["eligible_for_preference_promotion"]
+    if ledger_entry.get("work_count") is not None:
+        out["real_work_count"] = ledger_entry["work_count"]
+        te_copy["work_count"] = ledger_entry["work_count"]
+    if ledger_entry.get("simulated_receipts_excluded") is not None:
+        out["simulated_receipt_count"] = ledger_entry["simulated_receipts_excluded"]
+        sample_suff = te_copy.get("sample_sufficiency")
+        sample_suff_copy = dict(sample_suff) if isinstance(sample_suff, Mapping) else {}
+        sample_suff_copy["simulated_receipts_excluded"] = ledger_entry["simulated_receipts_excluded"]
+        te_copy["sample_sufficiency"] = sample_suff_copy
+    for pkey in ("confidence", "cue", "lesson", "summary", "expires_at", "harness_version"):
+        if pkey in ledger_entry and ledger_entry[pkey] is not None:
+            payload_copy[pkey] = copy.deepcopy(ledger_entry[pkey])
+    if isinstance(ledger_entry.get("tags"), list):
+        payload_copy["tags"] = list(ledger_entry["tags"])
+    if te_copy:
+        payload_copy["tool_experience"] = te_copy
+        out["tool_experience"] = copy.deepcopy(te_copy)
+    if payload_copy:
+        out["writeback_payload"] = payload_copy
+    return out
+
+
+def _prune_tool_experience_outbox(
+    outbox: dict[str, Any],
+    *,
+    max_entries: int = MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+    delivered_ledger: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Synchronously bound tool-experience outbox rows without dropping pending rows."""
+    tool_keys = _tool_experience_outbox_keys(outbox)
+    if len(tool_keys) <= max_entries:
         return outbox
-    delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
-    excess = len(tool_keys) - MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    delivered = sorted(
+        (k for k in tool_keys if outbox[k].get("status") == "delivered"),
+        key=lambda k: (int(outbox[k].get("queued_seq") or 0), k),
+    )
+    excess = len(tool_keys) - max_entries
     for key in delivered[:excess]:
-        outbox.pop(key, None)
+        evicted = outbox.pop(key, None)
+        if delivered_ledger is not None and isinstance(evicted, Mapping):
+            _archive_delivered_tool_experience(delivered_ledger, key, evicted)
     return outbox
+
+
+def _prune_tool_experience_events(
+    events: list[Any],
+    *,
+    max_entries: int = MAX_TOOL_EXPERIENCE_EVENTS,
+) -> list[Any]:
+    """Keep only the newest bounded slice of tool_experience_queued events; preserve all other history."""
+    cap = max(1, int(max_entries))
+    matching = [
+        idx
+        for idx, ev in enumerate(events)
+        if isinstance(ev, Mapping) and ev.get("action") == "tool_experience_queued"
+    ]
+    if len(matching) <= cap:
+        return events
+    drop_indices = set(matching[: len(matching) - cap])
+    events[:] = [ev for idx, ev in enumerate(events) if idx not in drop_indices]
+    return events
+
+
+def _canonical_result_from_stored_outbox_row(
+    consolidated: Mapping[str, Any],
+    row: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Overlay canonical stored outbox payload/outcome so replays and pending retries never drift."""
+    out = copy.deepcopy(dict(consolidated))
+    stored_payload = row.get("payload")
+    if not isinstance(stored_payload, Mapping):
+        return out
+    payload_copy = copy.deepcopy(dict(stored_payload))
+    out["writeback_payload"] = payload_copy
+    if payload_copy.get("source_event_id"):
+        out["source_event_id"] = payload_copy["source_event_id"]
+    if payload_copy.get("sponsor_persona_id"):
+        out["persona_id"] = payload_copy["sponsor_persona_id"]
+    if payload_copy.get("tenant_id"):
+        out["tenant_id"] = payload_copy["tenant_id"]
+    if "outcome" in payload_copy:
+        out["outcome"] = payload_copy["outcome"]
+    stored_te = payload_copy.get("tool_experience")
+    if isinstance(stored_te, Mapping):
+        out["tool_experience"] = copy.deepcopy(dict(stored_te))
+        if "outcome" in stored_te:
+            out["outcome"] = stored_te["outcome"]
+        if "recommendation" in stored_te:
+            out["recommendation"] = stored_te["recommendation"]
+        if "confounders" in stored_te:
+            out["confounders"] = copy.deepcopy(stored_te["confounders"])
+        if "eligible_for_preference_promotion" in stored_te:
+            out["eligible_for_preference_promotion"] = stored_te["eligible_for_preference_promotion"]
+        if stored_te.get("hypothesis_class"):
+            out["hypothesis_class"] = stored_te["hypothesis_class"]
+        if stored_te.get("tool_id"):
+            out["tool_id"] = stored_te["tool_id"]
+        if "work_count" in stored_te:
+            out["real_work_count"] = stored_te["work_count"]
+        sample_suff = stored_te.get("sample_sufficiency")
+        if isinstance(sample_suff, Mapping) and "simulated_receipts_excluded" in sample_suff:
+            out["simulated_receipt_count"] = sample_suff["simulated_receipts_excluded"]
+    return out
+
+
+def _tool_experience_utf8_bytes(tool_experience: Mapping[str, Any]) -> int:
+    """Measure nested tool_experience using Memory's exact compact UTF-8 serialization contract."""
+    cleaned = json.loads(json.dumps(dict(tool_experience), ensure_ascii=False, allow_nan=False))
+    return len(
+        json.dumps(cleaned, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+
+
+def _validate_tool_experience_memory_contract(payload: Mapping[str, Any]) -> int:
+    """Reject oversized or unserializable tool_experience payloads before outbox enqueue."""
+    te = payload.get("tool_experience")
+    if not isinstance(te, Mapping):
+        raise ToolExperienceError(
+            "tool_experience_payload_invalid",
+            422,
+            "writeback_payload.tool_experience must be an object",
+        )
+    try:
+        encoded_bytes = _tool_experience_utf8_bytes(te)
+    except (TypeError, ValueError) as exc:
+        raise ToolExperienceError(
+            "tool_experience_payload_invalid",
+            422,
+            f"tool_experience failed JSON serialization: {type(exc).__name__}",
+        ) from None
+    if encoded_bytes > MAX_TOOL_EXPERIENCE_BYTES:
+        raise ToolExperienceError(
+            "tool_experience_payload_too_large",
+            422,
+            (
+                f"tool_experience serialized size ({encoded_bytes} UTF-8 bytes) exceeds "
+                f"Memory limit ({MAX_TOOL_EXPERIENCE_BYTES} UTF-8 bytes); refused before outbox enqueue"
+            ),
+            extra={
+                "encoded_bytes": encoded_bytes,
+                "max_bytes": MAX_TOOL_EXPERIENCE_BYTES,
+                "source_event_id": str(payload.get("source_event_id") or ""),
+                "tool_id": str(te.get("tool_id") or ""),
+            },
+        )
+    return encoded_bytes
 
 
 class PersistentToolExperienceOwner:
@@ -805,6 +1242,7 @@ class PersistentToolExperienceOwner:
         min_real_works: int = MIN_REAL_WORKS_FOR_EXPERIENCE,
         extra_receipts: Sequence[Mapping[str, Any]] = (),
         deliver_now: bool = True,
+        retry_existing_pending: bool = True,
     ) -> dict[str, Any]:
         """Consolidate P3-A receipts, queue durable persona-private outbox intent, and deliver to Memory."""
         if not tool_experience_projection_enabled():
@@ -847,30 +1285,166 @@ class PersistentToolExperienceOwner:
             min_real_works=min_real_works,
             now_fn=self._now_fn,
         )
+        existing_outbox = harness_state.get("outbox") if isinstance(harness_state, Mapping) else None
         if not consolidated.get("write_eligible"):
+            retry_attempted = False
+            if (
+                deliver_now
+                and retry_existing_pending
+                and _has_pending_tool_experience(
+                    existing_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    tool_id=consolidated["tool_id"],
+                )
+            ):
+                self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                retry_attempted = True
             return {
                 **consolidated,
                 "queued": False,
                 "delivery_status": "held",
                 "memory_receipt": None,
+                "pending_retry_attempted": retry_attempted,
             }
 
         payload = consolidated["writeback_payload"]
         eid = payload["source_event_id"]
 
-        def _reduce(p: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-            if not state:
-                raise ToolExperienceError("harness_not_initialized", 409, "Persona harness must be initialized first")
-            outbox = state.setdefault("outbox", {})
-            existing = outbox.get(eid)
-            if existing is None:
+        existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) else None
+        existing_delivered = (
+            harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY)
+            if isinstance(harness_state, Mapping)
+            else None
+        )
+        canonical_row: Mapping[str, Any] | None = None
+        if isinstance(existing_row, Mapping):
+            if existing_row.get("status") == "delivered":
+                retry_attempted = False
+                if (
+                    deliver_now
+                    and retry_existing_pending
+                    and _has_pending_tool_experience(
+                        existing_outbox,
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        tool_id=consolidated["tool_id"],
+                    )
+                ):
+                    self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                    retry_attempted = True
+                return {
+                    **_canonical_result_from_stored_outbox_row(consolidated, existing_row),
+                    "queued": True,
+                    "already_present": True,
+                    "delivery_status": "delivered",
+                    "delivery_error": None,
+                    "memory_receipt": copy.deepcopy(existing_row.get("receipt")),
+                    "pending_retry_attempted": retry_attempted,
+                }
+            canonical_row = existing_row
+            queue_res: dict[str, Any] = {"queued": True, "already_present": True}
+        elif (
+            archived_row := _delivered_ledger_match(
+                existing_delivered, eid, persona_id=persona_id, tenant_id=tenant_id
+            )
+        ) is not None:
+            retry_attempted = False
+            if (
+                deliver_now
+                and retry_existing_pending
+                and _has_pending_tool_experience(
+                    existing_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    tool_id=consolidated["tool_id"],
+                )
+            ):
+                self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                retry_attempted = True
+            return {
+                **_canonical_result_from_delivered_ledger(consolidated, archived_row),
+                "queued": True,
+                "already_present": True,
+                "delivery_status": "delivered",
+                "delivery_error": None,
+                "memory_receipt": copy.deepcopy(archived_row.get("receipt")),
+                "pending_retry_attempted": retry_attempted,
+            }
+        else:
+            try:
+                _validate_tool_experience_memory_contract(payload)
+            except ToolExperienceError as exc:
+                if (
+                    deliver_now
+                    and retry_existing_pending
+                    and _has_pending_tool_experience(
+                        existing_outbox,
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        tool_id=consolidated["tool_id"],
+                    )
+                ):
+                    self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                    exc.extra["pending_retry_attempted"] = True
+                raise
+
+            def _reduce(p: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+                if not state:
+                    raise ToolExperienceError("harness_not_initialized", 409, "Persona harness must be initialized first")
+                outbox = state.setdefault("outbox", {})
+                existing = outbox.get(eid)
+                if existing is not None:
+                    return state, {"queued": True, "already_present": True, "stored_row": copy.deepcopy(existing)}
+                archived = _delivered_ledger_match(
+                    state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY),
+                    eid,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                )
+                if archived is not None:
+                    return state, {
+                        "queued": True,
+                        "already_present": True,
+                        "stored_delivered": copy.deepcopy(archived),
+                    }
+                tool_keys = _tool_experience_outbox_keys(outbox)
+                next_queued_seq = (
+                    max(
+                        (int(outbox[k].get("queued_seq") or 0) for k in tool_keys if isinstance(outbox.get(k), Mapping)),
+                        default=0,
+                    )
+                    + 1
+                )
+                if len(tool_keys) >= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+                    need_to_free = len(tool_keys) - (MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES - 1)
+                    delivered = sorted(
+                        (k for k in tool_keys if outbox[k].get("status") == "delivered"),
+                        key=lambda k: (int(outbox[k].get("queued_seq") or 0), k),
+                    )
+                    if len(delivered) < need_to_free:
+                        pending_count = sum(
+                            1 for k in tool_keys if outbox[k].get("status") != "delivered"
+                        )
+                        raise _OutboxCapacityFull(pending_count)
+                    delivered_ledger = state.setdefault(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY, {})
+                    for key in delivered[:need_to_free]:
+                        evicted = outbox.pop(key, None)
+                        if isinstance(evicted, Mapping):
+                            _archive_delivered_tool_experience(delivered_ledger, key, evicted)
+                _validate_tool_experience_memory_contract(payload)
                 outbox[eid] = {
                     "kind": "memory",
                     "payload": copy.deepcopy(payload),
                     "status": "pending",
                     "attempts": 0,
+                    "queued_seq": next_queued_seq,
                 }
-                _prune_tool_experience_outbox(outbox)
+                if len(_tool_experience_outbox_keys(outbox)) > MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+                    _prune_tool_experience_outbox(
+                        outbox,
+                        delivered_ledger=state.setdefault(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY, {}),
+                    )
                 self._harness._event(
                     state,
                     "tool_experience_queued",
@@ -879,27 +1453,135 @@ class PersistentToolExperienceOwner:
                     tool_id=consolidated["tool_id"],
                     outcome=consolidated["outcome"],
                 )
+                _prune_tool_experience_events(state.setdefault("events", []))
                 return state, {"queued": True, "already_present": False}
-            return state, {"queued": True, "already_present": True}
 
-        queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
-        delivery_status = "pending"
-        memory_receipt = None
-        delivery_error = None
+            try:
+                queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
+            except _OutboxCapacityFull as full_exc:
+                if not deliver_now:
+                    raise ToolExperienceError(
+                        "tool_experience_outbox_full",
+                        503,
+                        f"Tool experience outbox is at capacity ({MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES} undelivered entries); pending rows preserved until Memory delivery recovers",
+                        extra={
+                            "max_entries": MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+                            "pending_count": full_exc.pending_count,
+                        },
+                    ) from None
+                self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                try:
+                    queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
+                except _OutboxCapacityFull as retry_exc:
+                    raise ToolExperienceError(
+                        "tool_experience_outbox_full",
+                        503,
+                        f"Tool experience outbox is at capacity ({MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES} undelivered entries); pending rows preserved until Memory delivery recovers",
+                        extra={
+                            "max_entries": MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+                            "pending_count": retry_exc.pending_count,
+                        },
+                    ) from None
+            if queue_res.get("already_present") and isinstance(queue_res.get("stored_row"), Mapping):
+                canonical_row = queue_res["stored_row"]
+                if canonical_row.get("status") == "delivered":
+                    return {
+                        **_canonical_result_from_stored_outbox_row(consolidated, canonical_row),
+                        "queued": True,
+                        "already_present": True,
+                        "delivery_status": "delivered",
+                        "delivery_error": None,
+                        "memory_receipt": copy.deepcopy(canonical_row.get("receipt")),
+                    }
+            if queue_res.get("already_present") and isinstance(queue_res.get("stored_delivered"), Mapping):
+                archived_row = queue_res["stored_delivered"]
+                return {
+                    **_canonical_result_from_delivered_ledger(consolidated, archived_row),
+                    "queued": True,
+                    "already_present": True,
+                    "delivery_status": "delivered",
+                    "delivery_error": None,
+                    "memory_receipt": copy.deepcopy(archived_row.get("receipt")),
+                }
+        delivery_status = str(canonical_row.get("status") or "pending") if canonical_row is not None else "pending"
+        memory_receipt = copy.deepcopy(canonical_row.get("receipt")) if canonical_row is not None else None
+        delivery_error = canonical_row.get("error") if canonical_row is not None else None
         if deliver_now:
             outbox_after = self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
-            row = outbox_after.get(eid) or {}
+            row = outbox_after.get(eid) or (canonical_row if canonical_row is not None else {})
+            if isinstance(row, Mapping) and row:
+                canonical_row = row
             delivery_status = str(row.get("status") or "pending")
-            memory_receipt = row.get("receipt")
+            memory_receipt = copy.deepcopy(row.get("receipt"))
             delivery_error = row.get("error")
 
+        result_base = (
+            _canonical_result_from_stored_outbox_row(consolidated, canonical_row)
+            if canonical_row is not None
+            else consolidated
+        )
         return {
-            **consolidated,
+            **result_base,
             "queued": bool(queue_res.get("queued")),
             "already_present": bool(queue_res.get("already_present")),
             "delivery_status": delivery_status,
             "delivery_error": delivery_error,
             "memory_receipt": memory_receipt,
+        }
+
+    def drain_pending_experiences(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        actor_id: str,
+        max_intents: int = 4,
+    ) -> dict[str, Any]:
+        """Bounded retry of existing pending tool-experience outbox rows without re-sending delivered rows."""
+        if not tool_experience_projection_enabled():
+            raise ToolExperienceError(
+                "tool_experience_projection_disabled",
+                503,
+                "Tool experience projection is disabled by PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false",
+            )
+        persona = self._personas.get(persona_id)
+        if not persona.tenant_id or persona.tenant_id != tenant_id:
+            raise ToolExperienceError("tenant_mismatch", 403, "persona tenant scope mismatch")
+        if persona.lifecycle_state == "consultable":
+            raise ToolExperienceError("consultable_persona_forbidden", 403, "Consultation personas remain deny-all")
+
+        state = self._harness.read(persona_id)
+        outbox = state.get("outbox") if isinstance(state, Mapping) else None
+        pending_before = _pending_tool_experience_eids(
+            outbox,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+        )
+        if not pending_before:
+            return {
+                "attempted": False,
+                "pending_before": 0,
+                "pending_after": 0,
+                "delivered_eids": [],
+            }
+        bounded = max(1, min(int(max_intents), 4))
+        outbox_after = self._harness.adoption.deliver(persona_id, actor_id, max_intents=bounded)
+        pending_after_set = set(
+            _pending_tool_experience_eids(
+                outbox_after,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        )
+        delivered_eids = [
+            eid for eid in pending_before
+            if isinstance(outbox_after.get(eid), Mapping) and outbox_after[eid].get("status") == "delivered"
+        ]
+        return {
+            "attempted": True,
+            "pending_before": len(pending_before),
+            "pending_after": len(pending_after_set),
+            "delivered_eids": delivered_eids,
         }
 
     def list_experiences(self, *, persona_id: str, tenant_id: str) -> dict[str, Any]:
@@ -944,6 +1626,31 @@ class PersistentToolExperienceOwner:
 # Day N+1 independent Memory readback, snapshot drift detection & disposition
 # ---------------------------------------------------------------------------
 
+def _validate_memory_api_url(url: str) -> str | None:
+    """Return bounded error code when a Memory API base URL is malformed, else None."""
+    if not url or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        return "memory_api_url_invalid"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return "memory_api_url_invalid"
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return "memory_api_url_invalid"
+    return None
+
+
+def _select_http_reader_roles(auth_token: str, actor_roles: Sequence[str] | None) -> tuple[str, ...]:
+    """Select explicit or JWT-compatible reader role(s); never selects consultation_session."""
+    if actor_roles is not None:
+        return tuple(str(r).strip() for r in actor_roles if str(r).strip())
+    token_roles = _jwt_roles_hint(auth_token)
+    for role in _READER_ROLE_PREFERENCE:
+        if role in token_roles:
+            return (role,)
+    return ("persona_memory_reader",)
+
+
 def read_canonical_tool_experiences_http(
     *,
     memory_api_url: str,
@@ -951,7 +1658,7 @@ def read_canonical_tool_experiences_http(
     tenant_id: str,
     persona_id: str,
     actor_id: str | None = None,
-    actor_roles: Sequence[str] = ("persona_memory_reader",),
+    actor_roles: Sequence[str] | None = None,
     session_id: str = "p3b-independent-readback",
     query: str = "",
     limit: int = 20,
@@ -960,8 +1667,48 @@ def read_canonical_tool_experiences_http(
     """Read canonical persona-private tool experiences via an independent Memory HTTP reader."""
     base = str(memory_api_url or "").strip().rstrip("/")
     token = str(auth_token or "").strip()
-    if not base or not token:
+    if not base:
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason="memory_api_url_unconfigured",
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_api_url_unconfigured",
+            persona_id,
+            tenant_id,
+        )
         return []
+    if not token:
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason="memory_auth_token_unconfigured",
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_auth_token_unconfigured",
+            persona_id,
+            tenant_id,
+        )
+        return []
+    url_err = _validate_memory_api_url(base)
+    if url_err:
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=url_err,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            url_err,
+        )
+        raise ValueError(url_err)
+    resolved_roles = _select_http_reader_roles(token, actor_roles)
     params: list[tuple[str, str]] = [
         ("scope", "persona"),
         ("persona_id", persona_id),
@@ -973,7 +1720,7 @@ def read_canonical_tool_experiences_http(
     ]
     if query.strip():
         params.append(("query", query.strip()))
-    for role in actor_roles:
+    for role in resolved_roles:
         if str(role).strip():
             params.append(("actor_roles", str(role).strip()))
     url = f"{base}/api/memory/retrieve?{urllib.parse.urlencode(params)}"
@@ -982,20 +1729,973 @@ def read_canonical_tool_experiences_http(
         "Authorization": f"Bearer {token}",
         "X-Tenant-Id": tenant_id,
     }
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
-        data = json.loads(resp.read().decode("utf-8") or "{}")
-    hits = data.get("hits") if isinstance(data, Mapping) else []
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+    except (ValueError, http.client.HTTPException) as exc:
+        reason = f"memory_request_invalid:{type(exc).__name__}"
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=reason,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            reason,
+        )
+        raise
+    resp_status: int | None = None
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
+            resp_status = int(getattr(resp, "status", 200) or 200)
+            raw_text = resp.read().decode("utf-8")
+        if not raw_text.strip():
+            raise ValueError("memory_response_malformed")
+        data = json.loads(raw_text)
+    except urllib.error.HTTPError as exc:
+        reason = f"memory_http_error:{int(exc.code)}"
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=reason,
+            http_status=int(exc.code),
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            reason,
+        )
+        raise
+    except TimeoutError:
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason="memory_read_timeout",
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_read_timeout",
+            persona_id,
+            tenant_id,
+        )
+        raise
+    except http.client.HTTPException as exc:
+        reason = f"memory_http_protocol_error:{type(exc).__name__}"
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=reason,
+            http_status=resp_status,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            reason,
+        )
+        raise
+    except (urllib.error.URLError, OSError) as exc:
+        reason = (
+            "memory_read_timeout"
+            if isinstance(getattr(exc, "reason", None), TimeoutError)
+            else f"memory_transport_unavailable:{type(exc).__name__}"
+        )
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=reason,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            reason,
+        )
+        raise
+    except (ValueError, json.JSONDecodeError) as exc:
+        reason = (
+            f"memory_request_invalid:{type(exc).__name__}"
+            if resp_status is None
+            else "memory_response_malformed"
+        )
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason=reason,
+            http_status=resp_status,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+            persona_id,
+            tenant_id,
+            reason,
+        )
+        raise
+    if not isinstance(data, Mapping) or "hits" not in data or not isinstance(data.get("hits"), list):
+        _record_tool_experience_readback_status(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            status="unavailable",
+            reason="memory_response_malformed",
+            http_status=resp_status,
+        )
+        _LOGGER.warning(
+            "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+            persona_id,
+            tenant_id,
+        )
+        raise ValueError("memory_response_malformed")
+    hits = data["hits"]
     entries: list[dict[str, Any]] = []
-    for hit in hits or []:
+    for hit in hits:
         if not isinstance(hit, Mapping):
-            continue
-        if hit.get("type") != "persona":
-            continue
-        entry = hit.get("entry")
-        if isinstance(entry, Mapping):
+            _record_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                status="unavailable",
+                reason="memory_response_malformed",
+                http_status=resp_status,
+            )
+            _LOGGER.warning(
+                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+                persona_id,
+                tenant_id,
+            )
+            raise ValueError("memory_response_malformed")
+        hit_type = hit.get("type")
+        if not isinstance(hit_type, str) or not hit_type.strip():
+            _record_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                status="unavailable",
+                reason="memory_response_malformed",
+                http_status=resp_status,
+            )
+            _LOGGER.warning(
+                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+                persona_id,
+                tenant_id,
+            )
+            raise ValueError("memory_response_malformed")
+        if hit_type == "persona":
+            entry = hit.get("entry")
+            if not isinstance(entry, Mapping):
+                _record_tool_experience_readback_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    status="unavailable",
+                    reason="memory_response_malformed",
+                    http_status=resp_status,
+                )
+                _LOGGER.warning(
+                    "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+                    persona_id,
+                    tenant_id,
+                )
+                raise ValueError("memory_response_malformed")
             entries.append(dict(entry))
+    _record_tool_experience_readback_status(
+        persona_id=persona_id,
+        tenant_id=tenant_id,
+        status="ok",
+        reason=None,
+        http_status=resp_status,
+        entry_count=len(entries),
+    )
     return entries
+
+
+def read_canonical_tool_experiences_http_with_status(
+    *,
+    memory_api_url: str,
+    auth_token: str,
+    tenant_id: str,
+    persona_id: str,
+    actor_id: str | None = None,
+    actor_roles: Sequence[str] | None = None,
+    session_id: str = "p3b-independent-readback",
+    query: str = "",
+    limit: int = 20,
+    timeout_seconds: float = 10.0,
+) -> dict[str, Any]:
+    """Read canonical tool experiences and return explicit availability diagnostics."""
+    clear_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id)
+    try:
+        entries = read_canonical_tool_experiences_http(
+            memory_api_url=memory_api_url,
+            auth_token=auth_token,
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+            actor_id=actor_id,
+            actor_roles=actor_roles,
+            session_id=session_id,
+            query=query,
+            limit=limit,
+            timeout_seconds=timeout_seconds,
+        )
+    except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+        recorded = get_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id) or {}
+        return {
+            "status": "unavailable",
+            "reason": recorded.get("reason") or f"memory_readback_unavailable:{type(exc).__name__}",
+            "http_status": recorded.get("http_status"),
+            "entries": [],
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+        }
+    recorded = get_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id) or {}
+    status = str(recorded.get("status") or "ok")
+    return {
+        "status": status,
+        "reason": recorded.get("reason"),
+        "http_status": recorded.get("http_status"),
+        "entries": entries,
+        "persona_id": persona_id,
+        "tenant_id": tenant_id,
+    }
+
+
+def _resolve_tool_experience_reader_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Resolve Memory HTTP readback URL and dedicated read-only credential without exposing secrets.
+
+    Prefers dedicated read-only service tokens (PERSONA_MEMORY_SERVICE_TOKEN[_FILE] /
+    PANTHEON_MEMORY_SERVICE_TOKEN[_FILE]) over PANTHEON_MEMORY_AUTH_TOKEN[_FILE] so write-only
+    persona-svc credentials never mask the read-only persona_session principal. Unreadable or
+    empty configured *_FILE credentials fail closed rather than falling back to another token.
+    """
+    from services.service_token_file import configured_service_token
+
+    source_env = os.environ if env is None else env
+    mem_url = (
+        str(source_env.get("PANTHEON_MEMORY_API_URL") or "").strip()
+        or str(source_env.get("MEMORY_API_URL") or "").strip()
+    ).rstrip("/")
+    if not mem_url:
+        return {
+            "configured": False,
+            "reason": "memory_api_url_unconfigured",
+            "memory_api_url": "",
+            "auth_token": "",
+        }
+    url_err = _validate_memory_api_url(mem_url)
+    if url_err:
+        return {
+            "configured": False,
+            "reason": url_err,
+            "memory_api_url": "",
+            "auth_token": "",
+        }
+    for var in ("PERSONA_MEMORY_SERVICE_TOKEN", "PANTHEON_MEMORY_SERVICE_TOKEN"):
+        if str(source_env.get(f"{var}_FILE") or "").strip():
+            try:
+                token = configured_service_token(var, source_env)
+            except RuntimeError:
+                return {
+                    "configured": False,
+                    "reason": "memory_reader_token_unreadable",
+                    "memory_api_url": mem_url,
+                    "auth_token": "",
+                }
+            if not token:
+                return {
+                    "configured": False,
+                    "reason": "memory_reader_token_unreadable",
+                    "memory_api_url": mem_url,
+                    "auth_token": "",
+                }
+            return {
+                "configured": True,
+                "reason": None,
+                "memory_api_url": mem_url,
+                "auth_token": token,
+            }
+    # Inspect the underlying mapping when wrapped in OwnerPortEnvView so write-token aliasing
+    # does not masquerade as a dedicated read-only token.
+    raw_env = getattr(source_env, "_base", source_env)
+    for var in ("PERSONA_MEMORY_SERVICE_TOKEN", "PANTHEON_MEMORY_SERVICE_TOKEN"):
+        token = str(raw_env.get(var) or "").strip()
+        if token:
+            return {
+                "configured": True,
+                "reason": None,
+                "memory_api_url": mem_url,
+                "auth_token": token,
+            }
+    if str(source_env.get("PANTHEON_MEMORY_AUTH_TOKEN_FILE") or "").strip():
+        try:
+            token = configured_service_token("PANTHEON_MEMORY_AUTH_TOKEN", source_env)
+        except RuntimeError:
+            return {
+                "configured": False,
+                "reason": "memory_auth_token_unreadable",
+                "memory_api_url": mem_url,
+                "auth_token": "",
+            }
+        if not token:
+            return {
+                "configured": False,
+                "reason": "memory_auth_token_unreadable",
+                "memory_api_url": mem_url,
+                "auth_token": "",
+            }
+        return {
+            "configured": True,
+            "reason": None,
+            "memory_api_url": mem_url,
+            "auth_token": token,
+        }
+    raw_auth = str(source_env.get("PANTHEON_MEMORY_AUTH_TOKEN") or "").strip()
+    if raw_auth:
+        return {
+            "configured": True,
+            "reason": None,
+            "memory_api_url": mem_url,
+            "auth_token": raw_auth,
+        }
+    return {
+        "configured": False,
+        "reason": "memory_auth_token_unconfigured",
+        "memory_api_url": mem_url,
+        "auth_token": "",
+    }
+
+
+def diagnose_tool_experience_readback_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Inspect Memory HTTP readback configuration without exposing secrets."""
+    cfg = _resolve_tool_experience_reader_config(env)
+    return {"configured": bool(cfg["configured"]), "reason": cfg["reason"]}
+
+
+def build_cycle_tool_experience_reader(
+    env_or_getter: Mapping[str, str] | Callable[[], Mapping[str, str]] | None = None,
+    *,
+    timeout_seconds: float = 10.0,
+) -> Callable[..., list[dict[str, Any]]]:
+    """Build the CycleOwners tool_experience_reader HTTP fallback using the dedicated read-only Memory principal."""
+
+    def read_tool_experiences(*, persona_id: str, tenant_id: str) -> list[dict[str, Any]]:
+        clear_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id)
+        try:
+            env = env_or_getter() if callable(env_or_getter) else env_or_getter
+            cfg = _resolve_tool_experience_reader_config(env)
+            if not cfg["configured"]:
+                _record_tool_experience_readback_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    status="unavailable",
+                    reason=cfg["reason"],
+                )
+                _LOGGER.warning(
+                    "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+                    persona_id,
+                    tenant_id,
+                    cfg["reason"],
+                )
+                return []
+            return read_canonical_tool_experiences_http(
+                memory_api_url=cfg["memory_api_url"],
+                auth_token=cfg["auth_token"],
+                tenant_id=tenant_id,
+                persona_id=persona_id,
+                timeout_seconds=timeout_seconds,
+            )
+        except Exception as exc:
+            if get_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id) is None:
+                reason = f"memory_readback_error:{type(exc).__name__}"
+                _record_tool_experience_readback_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    status="unavailable",
+                    reason=reason,
+                )
+                _LOGGER.warning(
+                    "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+                    persona_id,
+                    tenant_id,
+                    reason,
+                )
+            raise
+
+    return read_tool_experiences
+
+
+def _derive_cycle_hypothesis_class(
+    persona: Mapping[str, Any],
+    observe: Mapping[str, Any] | None,
+) -> str:
+    family = _sanitize_text(persona.get("strategy_family") or "", max_chars=120)
+    if family:
+        return family
+    subject = (observe or {}).get("cycle_subject") if isinstance(observe, Mapping) else None
+    if isinstance(subject, Mapping):
+        for fam in subject.get("families") or []:
+            clean = _sanitize_text(fam, max_chars=120)
+            if clean:
+                return clean
+    return "daily_cycle_tool_usage"
+
+
+def _derive_cycle_applicable_data(persona: Mapping[str, Any]) -> dict[str, Any]:
+    markets: set[str] = set()
+    dataset_refs: set[str] = set()
+    meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+    meta_market = _sanitize_text(meta.get("market") or "", max_chars=64)
+    if meta_market:
+        markets.add(meta_market)
+    for ds in persona.get("required_data_sources") or []:
+        if isinstance(ds, Mapping):
+            m = _sanitize_text(ds.get("market") or "", max_chars=64)
+            if m:
+                markets.add(m)
+            ref = _sanitize_text(ds.get("dataset_ref") or ds.get("ref") or "", max_chars=160)
+            if ref:
+                dataset_refs.add(ref)
+        elif isinstance(ds, str) and ds.strip():
+            dataset_refs.add(_sanitize_text(ds, max_chars=160))
+    out: dict[str, Any] = {}
+    if markets:
+        out["market"] = ",".join(sorted(markets))[:120]
+    if dataset_refs:
+        out["dataset_refs"] = sorted(dataset_refs)[:8]
+    return out or {"scope": "daily_cycle"}
+
+
+def _derive_cycle_regime_context(observe: Mapping[str, Any] | None) -> dict[str, Any]:
+    regime = (observe or {}).get("regime") if isinstance(observe, Mapping) else None
+    if not isinstance(regime, Mapping):
+        return {}
+    regime_name = str(regime.get("regime") or "").strip().lower()
+    adverse = bool(regime.get("adverse_market"))
+    outage = bool(regime.get("shared_outage"))
+    if adverse or outage or regime_name in _ADVERSE_REGIME_VALUES:
+        ctx: dict[str, Any] = {}
+        if regime_name:
+            ctx["regime"] = _sanitize_text(regime_name, max_chars=80)
+        if adverse:
+            ctx["adverse_market"] = True
+        if outage:
+            ctx["shared_outage"] = True
+        if regime.get("reason"):
+            ctx["reason"] = _sanitize_text(regime.get("reason"), max_chars=200)
+        return ctx
+    return {}
+
+
+def _select_cycle_synthesis_tools(
+    *,
+    receipts: Sequence[Mapping[str, Any]],
+    replay_receipts: Sequence[Mapping[str, Any]],
+    persona_id: str,
+    tenant_id: str,
+    hypothesis_class: str,
+    applicable_data: Mapping[str, Any],
+    market_regime_context: Mapping[str, Any],
+    cycle_ids: Sequence[str],
+    existing_outbox: Mapping[str, Any],
+    delivered_ledger: Mapping[str, Any] | None = None,
+    active_harness_version: int | None,
+    cap_tools: int,
+    now_fn: Callable[[], datetime] | None = None,
+) -> list[str]:
+    """Prioritize eligible new/pending tools ahead of delivered replays and held history."""
+    recency: dict[str, tuple[str, int]] = {}
+    for idx, rec in enumerate(receipts):
+        if not isinstance(rec, Mapping):
+            continue
+        tid = _sanitize_text(rec.get("effective_tool") or rec.get("tool") or "", max_chars=120)
+        if not tid:
+            continue
+        timing = rec.get("timing") if isinstance(rec.get("timing"), Mapping) else {}
+        ts = str(timing.get("completed_at") or timing.get("started_at") or rec.get("recorded_at") or "").strip()
+        cand_key = (ts, idx)
+        prev = recency.get(tid)
+        if prev is None or cand_key > prev:
+            recency[tid] = cand_key
+
+    if not recency:
+        return []
+
+    pending_tool_ids = _pending_tool_experience_tool_ids(
+        existing_outbox,
+        persona_id=persona_id,
+        tenant_id=tenant_id,
+    )
+    candidates: list[dict[str, Any]] = []
+    for tid, (latest_ts, latest_idx) in recency.items():
+        tier = 4
+        try:
+            preview = consolidate_tool_measurements_for_experience(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                hypothesis_class=hypothesis_class,
+                target_tool=tid,
+                receipts=receipts,
+                replay_receipts=replay_receipts,
+                applicable_data=applicable_data,
+                market_regime_context=market_regime_context,
+                cycle_ids=cycle_ids,
+                harness_version=active_harness_version,
+                now_fn=now_fn,
+            )
+            if preview.get("write_eligible"):
+                preview_payload = preview.get("writeback_payload") or {}
+                eid = preview_payload.get("source_event_id")
+                existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) and eid else None
+                if isinstance(existing_row, Mapping):
+                    tier = 1 if (existing_row.get("status") != "delivered" or tid in pending_tool_ids) else 3
+                elif (
+                    _delivered_ledger_match(
+                        delivered_ledger, eid, persona_id=persona_id, tenant_id=tenant_id
+                    )
+                    is not None
+                ):
+                    tier = 1 if tid in pending_tool_ids else 3
+                else:
+                    try:
+                        _validate_tool_experience_memory_contract(preview_payload)
+                        tier = 0
+                    except ToolExperienceError:
+                        tier = 1 if tid in pending_tool_ids else 2
+            else:
+                tier = 1 if tid in pending_tool_ids else 4
+        except ToolExperienceError:
+            tier = 1 if tid in pending_tool_ids else 2
+        candidates.append({
+            "tool_id": tid,
+            "latest_ts": latest_ts,
+            "latest_idx": latest_idx,
+            "tier": tier,
+        })
+
+    # Stable sort: tool_id asc -> recency desc -> tier asc.
+    candidates.sort(key=lambda item: item["tool_id"])
+    candidates.sort(key=lambda item: (item["latest_ts"], item["latest_idx"]), reverse=True)
+    candidates.sort(key=lambda item: item["tier"])
+    return [item["tool_id"] for item in candidates[:cap_tools]]
+
+
+def build_cycle_tool_experience_writer(
+    experience_owner: PersistentToolExperienceOwner,
+    *,
+    max_tools_per_cycle: int = MAX_CYCLE_SYNTHESIS_TOOLS,
+    actor_id: str = "persona-daily-cycle",
+    deliver_now: bool = True,
+) -> Callable[..., dict[str, Any]]:
+    """Build the production CycleOwners tool_experience_writer port wrapping PersistentToolExperienceOwner."""
+    cap_tools = max(1, min(int(max_tools_per_cycle), MAX_CYCLE_SYNTHESIS_TOOLS))
+
+    def _empty_result(
+        *,
+        status: str,
+        reason: str | None,
+        persona_id: str = "",
+        tenant_id: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "reason": reason,
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "synthesized_count": 0,
+            "delivered_count": 0,
+            "held_count": 0,
+            "pending_count": 0,
+            "error_count": 0,
+            "replayed_count": 0,
+            "backlog_delivered_count": 0,
+            "backlog_memory_ids": [],
+            "outbox_pending_count": 0,
+            "memory_ids": [],
+            "source_event_ids": [],
+            "tools": [],
+        }
+
+    def write_tool_experiences(
+        persona: Mapping[str, Any],
+        *,
+        observe: Mapping[str, Any] | None = None,
+        packet: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not tool_experience_projection_enabled():
+            return _empty_result(
+                status="skipped",
+                reason="tool_experience_projection_disabled",
+                persona_id=str(persona.get("persona_id") or "").strip(),
+                tenant_id=str(persona.get("tenant_id") or "").strip(),
+            )
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return _empty_result(
+                status="skipped",
+                reason="experience_identity_incomplete",
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        if str(persona.get("lifecycle_state") or "").strip() == "consultable":
+            return _empty_result(
+                status="skipped",
+                reason="consultable_persona_forbidden",
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+
+        try:
+            meas = experience_owner._measurements.get_measurements(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        except Exception as exc:
+            return _empty_result(
+                status="degraded",
+                reason=str(getattr(exc, "reason", None) or type(exc).__name__),
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+
+        try:
+            harness_state = experience_owner._harness.read(persona_id)
+        except Exception:
+            harness_state = {}
+        existing_outbox = (
+            harness_state.get("outbox")
+            if isinstance(harness_state, Mapping) and isinstance(harness_state.get("outbox"), Mapping)
+            else {}
+        )
+        pre_pending_eids = set(
+            _pending_tool_experience_eids(
+                existing_outbox,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        )
+
+        receipts = list(meas.get("receipts") or []) if isinstance(meas, Mapping) else []
+        if not receipts and not pre_pending_eids:
+            return _empty_result(
+                status="no_receipts",
+                reason="no_tool_receipts_recorded",
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+
+        replay_receipts = list(meas.get("replay_receipts") or []) if isinstance(meas, Mapping) else []
+        hypothesis_class = _derive_cycle_hypothesis_class(persona, observe)
+        applicable_data = _derive_cycle_applicable_data(persona)
+        market_regime_context = _derive_cycle_regime_context(observe)
+        packet_id = str((packet or {}).get("packet_id") or "").strip() if isinstance(packet, Mapping) else ""
+        cycle_ids = (packet_id,) if packet_id else ()
+
+        delivered_ledger = (
+            harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY)
+            if isinstance(harness_state, Mapping)
+            and isinstance(harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY), Mapping)
+            else {}
+        )
+        active_harness_version = (
+            harness_state.get("active_version")
+            if isinstance(harness_state, Mapping) and isinstance(harness_state.get("active_version"), int)
+            else None
+        )
+
+        tool_ids = (
+            _select_cycle_synthesis_tools(
+                receipts=receipts,
+                replay_receipts=replay_receipts,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                hypothesis_class=hypothesis_class,
+                applicable_data=applicable_data,
+                market_regime_context=market_regime_context,
+                cycle_ids=cycle_ids,
+                existing_outbox=existing_outbox,
+                delivered_ledger=delivered_ledger,
+                active_harness_version=active_harness_version,
+                cap_tools=cap_tools,
+                now_fn=getattr(experience_owner, "_now_fn", None),
+            )
+            if receipts
+            else []
+        )
+        if not tool_ids and not pre_pending_eids:
+            return _empty_result(
+                status="no_receipts",
+                reason="no_tool_receipts_recorded",
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+
+        tool_results: list[dict[str, Any]] = []
+        source_event_ids: list[str] = []
+        replayed_count = 0
+        synthesized_count = 0
+        delivery_attempted_in_loop = False
+        terminal_error_hit = False
+
+        for tool_id in tool_ids:
+            try:
+                res = experience_owner.synthesize_and_deliver(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    hypothesis_class=hypothesis_class,
+                    target_tool=tool_id,
+                    actor_id=actor_id,
+                    applicable_data=applicable_data,
+                    market_regime_context=market_regime_context,
+                    cycle_ids=cycle_ids,
+                    deliver_now=deliver_now,
+                    retry_existing_pending=False,
+                )
+            except ToolExperienceError as exc:
+                if exc.extra.get("pending_retry_attempted") or (
+                    exc.reason == "tool_experience_outbox_full" and deliver_now
+                ):
+                    delivery_attempted_in_loop = True
+                err_entry: dict[str, Any] = {
+                    "tool_id": tool_id,
+                    "status": "error",
+                    "reason": exc.reason,
+                    "status_code": exc.status_code,
+                }
+                if "encoded_bytes" in exc.extra:
+                    err_entry["encoded_bytes"] = int(exc.extra["encoded_bytes"])
+                if "max_bytes" in exc.extra:
+                    err_entry["max_bytes"] = int(exc.extra["max_bytes"])
+                if exc.reason in {"tool_experience_payload_too_large", "tool_experience_payload_invalid"}:
+                    _LOGGER.warning(
+                        "tool_experience_enqueue_rejected persona_id=%s tenant_id=%s tool_id=%s reason=%s encoded_bytes=%s max_bytes=%s",
+                        persona_id,
+                        tenant_id,
+                        tool_id,
+                        exc.reason,
+                        exc.extra.get("encoded_bytes"),
+                        exc.extra.get("max_bytes"),
+                    )
+                tool_results.append(err_entry)
+                if exc.reason in _TERMINAL_CYCLE_WRITER_ERRORS:
+                    terminal_error_hit = True
+                    break
+                continue
+
+            d_status = str(res.get("delivery_status") or "held")
+            eid = str(res.get("source_event_id") or "")
+            m_receipt = res.get("memory_receipt") if isinstance(res.get("memory_receipt"), Mapping) else {}
+            m_ids = [str(mid) for mid in (m_receipt.get("persona_memory_ids") or []) if str(mid).strip()]
+            already = bool(res.get("already_present"))
+            te = res.get("tool_experience") if isinstance(res.get("tool_experience"), Mapping) else {}
+            if res.get("pending_retry_attempted") or (
+                deliver_now and res.get("write_eligible") and (not already or eid in pre_pending_eids)
+            ):
+                delivery_attempted_in_loop = True
+
+            if res.get("write_eligible"):
+                synthesized_count += 1
+            if eid and eid not in source_event_ids:
+                source_event_ids.append(eid)
+            if already:
+                replayed_count += 1
+
+            tool_results.append({
+                "tool_id": tool_id,
+                "status": d_status,
+                "outcome": res.get("outcome"),
+                "reason": res.get("reason"),
+                "source_event_id": eid or None,
+                "already_present": already,
+                "memory_ids": m_ids,
+                "delivery_error": res.get("delivery_error"),
+                "real_work_count": res.get("real_work_count", 0),
+                "outcome_breakdown": dict(te.get("outcome_breakdown") or {}),
+            })
+
+        if deliver_now and pre_pending_eids and not delivery_attempted_in_loop and not terminal_error_hit:
+            try:
+                experience_owner.drain_pending_experiences(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                    max_intents=4,
+                )
+            except ToolExperienceError:
+                pass
+
+        # Reconcile tool outcomes against the final durable harness state so
+        # backlog items delivered by later iterations in this same cycle are
+        # reported truthfully with their memory_ids and final statuses.
+        try:
+            final_harness_state = experience_owner._harness.read(persona_id)
+        except Exception:
+            final_harness_state = None
+        final_outbox = (
+            final_harness_state.get("outbox")
+            if isinstance(final_harness_state, Mapping)
+            and isinstance(final_harness_state.get("outbox"), Mapping)
+            else None
+        )
+        final_delivered_ledger = (
+            final_harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY)
+            if isinstance(final_harness_state, Mapping)
+            and isinstance(final_harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY), Mapping)
+            else {}
+        )
+        if isinstance(final_outbox, Mapping):
+            for item in tool_results:
+                if item.get("status") in {"held", "error"}:
+                    continue
+                eid = str(item.get("source_event_id") or "")
+                if not eid:
+                    continue
+                final_row = final_outbox.get(eid)
+                if isinstance(final_row, Mapping):
+                    final_status = str(final_row.get("status") or "pending")
+                    final_receipt = (
+                        final_row.get("receipt")
+                        if isinstance(final_row.get("receipt"), Mapping)
+                        else {}
+                    )
+                    item["status"] = final_status
+                    item["memory_ids"] = [
+                        str(mid) for mid in (final_receipt.get("persona_memory_ids") or []) if str(mid).strip()
+                    ]
+                    item["delivery_error"] = None if final_status == "delivered" else final_row.get("error")
+                elif (
+                    archived_row := _delivered_ledger_match(
+                        final_delivered_ledger, eid, persona_id=persona_id, tenant_id=tenant_id
+                    )
+                ) is not None:
+                    archived_receipt = (
+                        archived_row.get("receipt")
+                        if isinstance(archived_row.get("receipt"), Mapping)
+                        else {}
+                    )
+                    item["status"] = "delivered"
+                    item["memory_ids"] = [
+                        str(mid)
+                        for mid in (archived_receipt.get("persona_memory_ids") or [])
+                        if str(mid).strip()
+                    ]
+                    item["delivery_error"] = None
+
+        delivered_count = sum(1 for item in tool_results if item["status"] == "delivered")
+        pending_count = sum(1 for item in tool_results if item["status"] == "pending")
+        held_count = sum(1 for item in tool_results if item["status"] == "held")
+        error_count = sum(1 for item in tool_results if item["status"] == "error")
+        memory_ids: list[str] = []
+        for item in tool_results:
+            for mid in item.get("memory_ids") or []:
+                if mid not in memory_ids:
+                    memory_ids.append(mid)
+        first_error_reason: str | None = None
+        for item in tool_results:
+            if item["status"] == "error":
+                first_error_reason = item.get("reason")
+                break
+        if first_error_reason is None:
+            for item in tool_results:
+                if item["status"] == "pending":
+                    first_error_reason = _sanitize_text(
+                        item.get("delivery_error") or "delivery_pending",
+                        max_chars=120,
+                    )
+                    break
+
+        selected_eids = {
+            str(item.get("source_event_id") or "")
+            for item in tool_results
+            if item.get("source_event_id")
+        }
+        if isinstance(final_outbox, Mapping):
+            backlog_delivered_count = 0
+            backlog_memory_ids: list[str] = []
+            for eid in sorted(pre_pending_eids - selected_eids):
+                final_row = final_outbox.get(eid)
+                row_receipt: Mapping[str, Any] | None = None
+                if isinstance(final_row, Mapping) and final_row.get("status") == "delivered":
+                    row_receipt = final_row.get("receipt") if isinstance(final_row.get("receipt"), Mapping) else {}
+                else:
+                    archived_row = _delivered_ledger_match(
+                        final_delivered_ledger, eid, persona_id=persona_id, tenant_id=tenant_id
+                    )
+                    if archived_row is not None:
+                        row_receipt = (
+                            archived_row.get("receipt")
+                            if isinstance(archived_row.get("receipt"), Mapping)
+                            else {}
+                        )
+                if row_receipt is not None:
+                    backlog_delivered_count += 1
+                    for mid in row_receipt.get("persona_memory_ids") or []:
+                        clean_mid = str(mid).strip()
+                        if clean_mid and clean_mid not in backlog_memory_ids:
+                            backlog_memory_ids.append(clean_mid)
+            outbox_pending_count = len(
+                _pending_tool_experience_eids(
+                    final_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                )
+            )
+        else:
+            backlog_delivered_count = 0
+            backlog_memory_ids = []
+            outbox_pending_count = pending_count
+
+        total_delivered = delivered_count + backlog_delivered_count
+        if error_count > 0 and total_delivered == 0 and pending_count == 0 and held_count == 0:
+            overall_status = "degraded"
+            overall_reason = first_error_reason or "tool_experience_write_error"
+        elif total_delivered > 0 and pending_count == 0 and error_count == 0 and outbox_pending_count == 0:
+            overall_status = "delivered"
+            overall_reason = None
+        elif total_delivered > 0 and (pending_count > 0 or error_count > 0 or outbox_pending_count > 0):
+            overall_status = "partial"
+            overall_reason = first_error_reason or (
+                "backlog_delivery_pending" if outbox_pending_count > 0 else "partial_tool_experience_delivery"
+            )
+        elif pending_count > 0:
+            overall_status = "pending"
+            overall_reason = first_error_reason or "delivery_pending"
+        elif held_count > 0 and error_count == 0:
+            if outbox_pending_count > 0:
+                overall_status = "pending"
+                overall_reason = first_error_reason or "backlog_delivery_pending"
+            else:
+                overall_status = "held"
+                overall_reason = tool_results[0].get("reason") if tool_results else "observation_held"
+        elif outbox_pending_count > 0 and error_count == 0:
+            overall_status = "pending"
+            overall_reason = first_error_reason or "backlog_delivery_pending"
+        else:
+            overall_status = "degraded"
+            overall_reason = first_error_reason or "tool_experience_write_error"
+
+        return {
+            "status": overall_status,
+            "reason": overall_reason,
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "synthesized_count": synthesized_count,
+            "delivered_count": delivered_count,
+            "held_count": held_count,
+            "pending_count": pending_count,
+            "error_count": error_count,
+            "replayed_count": replayed_count,
+            "backlog_delivered_count": backlog_delivered_count,
+            "backlog_memory_ids": backlog_memory_ids,
+            "outbox_pending_count": outbox_pending_count,
+            "memory_ids": memory_ids,
+            "source_event_ids": source_event_ids,
+            "tools": tool_results,
+        }
+
+    return write_tool_experiences
 
 
 def _snapshot_effective_tool_versions(capability_snapshot: Mapping[str, Any] | None) -> tuple[set[str], dict[str, str], str]:
@@ -1010,22 +2710,108 @@ def _snapshot_effective_tool_versions(capability_snapshot: Mapping[str, Any] | N
     ).strip()
     effective: set[str] = set()
     versions: dict[str, str] = {}
-    for item in capability_snapshot.get("effective_tools") or []:
-        if isinstance(item, str) and item.strip():
-            effective.add(item.strip())
-        elif isinstance(item, Mapping):
-            tid = str(item.get("tool_id") or item.get("name") or item.get("capability_id") or "").strip()
-            if tid:
-                effective.add(tid)
-                ver = str(item.get("version") or item.get("tool_version") or "").strip()
-                if ver:
-                    versions[tid] = ver
+    raw_eff = capability_snapshot.get("effective_tools")
+    if isinstance(raw_eff, (list, tuple, set, frozenset)):
+        for item in raw_eff:
+            if isinstance(item, str) and item.strip():
+                effective.add(item.strip())
+            elif isinstance(item, Mapping):
+                tid = str(item.get("tool_id") or item.get("name") or item.get("capability_id") or "").strip()
+                if tid:
+                    effective.add(tid)
+                    ver = str(item.get("version") or item.get("tool_version") or "").strip()
+                    if ver:
+                        versions[tid] = ver
     raw_versions = capability_snapshot.get("tool_versions") or meta.get("tool_versions")
     if isinstance(raw_versions, Mapping):
         for k, v in raw_versions.items():
             if str(k).strip() and str(v or "").strip():
                 versions[str(k).strip()] = str(v).strip()
     return effective, versions, profile_rev
+
+
+def _json_utf8_bytes(obj: Any) -> int:
+    """Measure compact UTF-8 JSON byte length matching the bounded OODA projection."""
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+
+
+def _compact_projected_tool_experience(
+    item: Mapping[str, Any],
+    budget_bytes: int,
+) -> dict[str, Any] | None:
+    """Fit a projected tool experience inside budget_bytes while preserving traceability and drift info."""
+    if _json_utf8_bytes(item) <= budget_bytes:
+        return dict(item)
+
+    orig_refs = list(item.get("source_refs") or [])
+    orig_confounders = list(item.get("confounders") or [])
+    orig_summary = str(item.get("summary") or "")
+
+    # Stage 1a: shrink heavy source_refs first, preserving full stats, confounders, summary, and drift info.
+    for ref_limit in dict.fromkeys((min(len(orig_refs), 2), min(len(orig_refs), 1), 0)):
+        if ref_limit < len(orig_refs):
+            cand = {
+                **item,
+                "source_refs": orig_refs[:ref_limit],
+                "source_refs_total_count": len(orig_refs),
+                "projection_compacted": True,
+            }
+            if _json_utf8_bytes(cand) <= budget_bytes:
+                return cand
+
+    # Stage 1b: also trim summary and confounders while keeping remaining fields intact.
+    for ref_limit in dict.fromkeys((min(len(orig_refs), 2), min(len(orig_refs), 1), 0)):
+        cand = {
+            **item,
+            "summary": orig_summary[:160],
+            "confounders": orig_confounders[:2],
+            "source_refs": orig_refs[:ref_limit],
+            "projection_compacted": True,
+        }
+        if ref_limit < len(orig_refs):
+            cand["source_refs_total_count"] = len(orig_refs)
+        if _json_utf8_bytes(cand) <= budget_bytes:
+            return cand
+
+    # Stage 2: minimal traceable core projection preserving identity, counts, outcome, confounders, and drift.
+    compact_confounders = [
+        {"kind": _sanitize_text(c.get("kind") or "", max_chars=64)}
+        for c in orig_confounders[:4]
+        if isinstance(c, Mapping) and c.get("kind")
+    ]
+    core: dict[str, Any] = {
+        "canonical_ref": item.get("canonical_ref"),
+        "memory_id": item.get("memory_id"),
+        "source_event_id": item.get("source_event_id"),
+        "written_at": item.get("written_at"),
+        "hypothesis_class": item.get("hypothesis_class"),
+        "tool_id": item.get("tool_id"),
+        "tool_version": item.get("tool_version"),
+        "profile_revision": item.get("profile_revision"),
+        "work_count": item.get("work_count"),
+        "success_count": item.get("success_count"),
+        "failure_count": item.get("failure_count"),
+        "retry_count": item.get("retry_count", 0),
+        "outcome": item.get("outcome"),
+        "recommendation": item.get("recommendation"),
+        "confounders": compact_confounders,
+        "reread_capability_snapshot_required": item.get("reread_capability_snapshot_required"),
+        "drift_reasons": list(item.get("drift_reasons") or []),
+        "projection_compacted": True,
+    }
+    if orig_refs:
+        core["source_refs_total_count"] = len(orig_refs)
+
+    for ref_limit, sum_limit in ((1, 160), (0, 160), (0, 80), (0, 0)):
+        cand = {
+            **core,
+            "source_refs": orig_refs[:ref_limit] if ref_limit else [],
+            "summary": orig_summary[:sum_limit] if sum_limit else "",
+        }
+        if _json_utf8_bytes(cand) <= budget_bytes:
+            return cand
+
+    return None
 
 
 def project_relevant_tool_experiences(
@@ -1047,138 +2833,290 @@ def project_relevant_tool_experiences(
     clean_tenant = str(tenant_id or "").strip()
     if not clean_persona or not clean_tenant:
         return []
-    now_dt = _utc_now(now_fn)
-    effective_tools, current_versions, current_profile_rev = _snapshot_effective_tool_versions(capability_snapshot)
-    has_snapshot = bool(effective_tools or current_versions or current_profile_rev)
+    try:
+        now_dt = _utc_now(now_fn)
+        effective_tools, current_versions, current_profile_rev = _snapshot_effective_tool_versions(capability_snapshot)
+        has_snapshot = bool(effective_tools or current_versions or current_profile_rev)
 
-    wanted_hyps = {str(h).strip().lower() for h in work_hypothesis_classes if str(h or "").strip()}
-    wanted_data = {str(d).strip().lower() for d in work_markets_or_datasets if str(d or "").strip()}
+        wanted_hyps = {str(h).strip().lower() for h in work_hypothesis_classes if str(h or "").strip()}
+        wanted_data = {str(d).strip().lower() for d in work_markets_or_datasets if str(d or "").strip()}
 
-    scored: list[tuple[int, str, dict[str, Any]]] = []
-    seen_ids: set[str] = set()
-    for raw in raw_entries:
-        if not isinstance(raw, Mapping):
-            continue
-        # Defense-in-depth strict private scope, owner, tenant, and active checks.
-        if str(raw.get("persona_id") or "").strip() != clean_persona:
-            continue
-        if str(raw.get("tenant_id") or "").strip() != clean_tenant:
-            continue
-        if str(raw.get("relevance_scope") or "").strip() != "persona_private":
-            continue
-        if str(raw.get("source_event_type") or "").strip() != "harness_experience":
-            continue
-        if str(raw.get("write_authority") or "").strip() != "persona-svc":
-            continue
-        if raw.get("superseded_by") or raw.get("archived_at"):
-            continue
-        exp_at = raw.get("expires_at")
-        if isinstance(exp_at, str) and exp_at.strip():
-            try:
-                parsed_exp = datetime.fromisoformat(exp_at.replace("Z", "+00:00"))
-                if parsed_exp <= now_dt:
+        scored: list[tuple[int, str, dict[str, Any]]] = []
+        seen_ids: set[str] = set()
+        malformed_count = 0
+        first_malformed_exc: str | None = None
+        for raw in raw_entries:
+            if not isinstance(raw, Mapping):
+                malformed_count += 1
+                first_malformed_exc = first_malformed_exc or "TypeError"
+                _LOGGER.warning(
+                    "tool_experience_projection_entry_malformed persona_id=%s tenant_id=%s memory_id=unknown exc=TypeError",
+                    clean_persona,
+                    clean_tenant,
+                )
+                continue
+            # Defense-in-depth strict private scope, owner, tenant, and active checks.
+            if str(raw.get("persona_id") or "").strip() != clean_persona:
+                continue
+            if str(raw.get("tenant_id") or "").strip() != clean_tenant:
+                continue
+            if str(raw.get("relevance_scope") or "").strip() != "persona_private":
+                continue
+            if str(raw.get("source_event_type") or "").strip() != "harness_experience":
+                continue
+            if str(raw.get("write_authority") or "").strip() != "persona-svc":
+                continue
+            if raw.get("superseded_by") or raw.get("archived_at"):
+                continue
+            exp_at = raw.get("expires_at")
+            if isinstance(exp_at, str) and exp_at.strip():
+                try:
+                    parsed_exp = datetime.fromisoformat(exp_at.replace("Z", "+00:00"))
+                    if parsed_exp.tzinfo is None:
+                        parsed_exp = parsed_exp.replace(tzinfo=timezone.utc)
+                    if parsed_exp <= now_dt:
+                        continue
+                except ValueError:
                     continue
-            except ValueError:
+
+            memory_id = str(raw.get("memory_id") or "").strip()
+            if not memory_id or memory_id in seen_ids:
+                continue
+            content = raw.get("content") if isinstance(raw.get("content"), Mapping) else {}
+            sp = content.get("structured_payload") if isinstance(content.get("structured_payload"), Mapping) else {}
+            if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
+                continue
+            te = sp.get("tool_experience")
+            if not isinstance(te, Mapping):
+                malformed_count += 1
+                first_malformed_exc = first_malformed_exc or "TypeError"
+                _LOGGER.warning(
+                    "tool_experience_projection_entry_malformed persona_id=%s tenant_id=%s memory_id=%s exc=TypeError",
+                    clean_persona,
+                    clean_tenant,
+                    _sanitize_text(memory_id, max_chars=80),
+                )
+                continue
+            if te.get("schema_version") != TOOL_EXPERIENCE_SCHEMA_VERSION:
+                continue
+            if _scan_forbidden_privacy_keys(te):
                 continue
 
-        memory_id = str(raw.get("memory_id") or "").strip()
-        if not memory_id or memory_id in seen_ids:
-            continue
-        content = raw.get("content") if isinstance(raw.get("content"), Mapping) else {}
-        sp = content.get("structured_payload") if isinstance(content.get("structured_payload"), Mapping) else {}
-        if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
-            continue
-        te = sp.get("tool_experience")
-        if not isinstance(te, Mapping) or te.get("schema_version") != TOOL_EXPERIENCE_SCHEMA_VERSION:
-            continue
-        if _scan_forbidden_privacy_keys(te):
-            continue
+            try:
+                tool_id = str(te.get("tool_id") or "").strip()
+                exp_tool_version = str(te.get("tool_version") or "unknown").strip()
+                exp_profile_rev = str(te.get("profile_revision") or "unknown").strip()
+                hyp = str(te.get("hypothesis_class") or "").strip()
 
-        seen_ids.add(memory_id)
-        tool_id = str(te.get("tool_id") or "").strip()
-        exp_tool_version = str(te.get("tool_version") or "unknown").strip()
-        exp_profile_rev = str(te.get("profile_revision") or "unknown").strip()
-        hyp = str(te.get("hypothesis_class") or "").strip()
-        app_data = te.get("applicable_data") if isinstance(te.get("applicable_data"), Mapping) else {}
+                raw_app_data = te.get("applicable_data")
+                if raw_app_data is not None and not isinstance(raw_app_data, Mapping):
+                    raise TypeError("applicable_data must be a mapping")
+                app_data = raw_app_data if isinstance(raw_app_data, Mapping) else {}
+                raw_dataset_refs = app_data.get("dataset_refs")
+                if raw_dataset_refs is not None and not isinstance(raw_dataset_refs, (list, tuple, set, frozenset)):
+                    raise TypeError("applicable_data.dataset_refs must be a sequence")
+                dataset_refs = raw_dataset_refs if raw_dataset_refs is not None else ()
 
-        # Compute relevance score against current cycle work / data scope.
-        rel_score = 1
-        if wanted_hyps and hyp.lower() in wanted_hyps:
-            rel_score += 10
-        data_tokens = {
-            str(app_data.get("market") or "").strip().lower(),
-            str(app_data.get("universe") or "").strip().lower(),
-            str(app_data.get("timeframe") or "").strip().lower(),
-            *(str(r).strip().lower() for r in (app_data.get("dataset_refs") or [])),
-        } - {""}
-        if wanted_data and data_tokens.intersection(wanted_data):
-            rel_score += 5
+                mapping_fields: dict[str, dict[str, Any]] = {}
+                for field_name in (
+                    "observation_window",
+                    "cost_summary",
+                    "latency_summary",
+                    "replay_distribution",
+                    "quality_distribution",
+                ):
+                    raw_val = te.get(field_name)
+                    if raw_val is not None and not isinstance(raw_val, Mapping):
+                        raise TypeError(f"{field_name} must be a mapping")
+                    mapping_fields[field_name] = dict(raw_val or {})
 
-        # Version / grant drift detection against current P0 capability snapshot.
-        drift_reasons: list[str] = []
-        if not has_snapshot:
-            drift_reasons.append("capability_snapshot_unavailable")
-        else:
-            if current_profile_rev and exp_profile_rev != "unknown" and current_profile_rev != exp_profile_rev:
-                drift_reasons.append("profile_revision_changed")
-            if effective_tools and tool_id not in effective_tools:
-                drift_reasons.append("tool_grant_changed_or_revoked")
-            cur_ver = current_versions.get(tool_id)
-            if cur_ver and exp_tool_version != "unknown" and cur_ver != exp_tool_version:
-                drift_reasons.append("tool_version_changed")
+                raw_confounders = te.get("confounders")
+                if raw_confounders is not None and not isinstance(raw_confounders, (list, tuple)):
+                    raise TypeError("confounders must be a list")
+                raw_source_refs = te.get("source_refs")
+                if raw_source_refs is not None and not isinstance(raw_source_refs, (list, tuple)):
+                    raise TypeError("source_refs must be a list")
 
-        reread_required = bool(drift_reasons)
-        projected = {
-            "canonical_ref": f"persona_memory:{memory_id}",
-            "memory_id": memory_id,
-            "source_event_id": str(raw.get("source_event_id") or ""),
-            "written_at": str(raw.get("written_at") or ""),
-            "hypothesis_class": hyp,
-            "tool_id": tool_id,
-            "tool_version": exp_tool_version,
-            "profile_revision": exp_profile_rev,
-            "applicable_data": dict(app_data),
-            "observation_window": dict(te.get("observation_window") or {}),
-            "work_count": te.get("work_count"),
-            "success_count": te.get("success_count"),
-            "failure_count": te.get("failure_count"),
-            "retry_count": te.get("retry_count", 0),
-            "cost_summary": dict(te.get("cost_summary") or {}),
-            "latency_summary": dict(te.get("latency_summary") or {}),
-            "replay_distribution": dict(te.get("replay_distribution") or {}),
-            "quality_distribution": dict(te.get("quality_distribution") or {}),
-            "confounders": list(te.get("confounders") or [])[:6],
-            "outcome": str(te.get("outcome") or sp.get("outcome") or "unknown"),
-            "recommendation": str(te.get("recommendation") or ""),
-            "source_refs": list(te.get("source_refs") or [])[:MAX_EXPERIENCE_SOURCE_REFS],
-            "reread_capability_snapshot_required": reread_required,
-            "drift_reasons": drift_reasons,
-            "summary": _sanitize_text(content.get("summary") or "", max_chars=MAX_EXPERIENCE_SUMMARY_CHARS),
-            "guidance_prompt": _EXPERIENCE_PROMPT_TIP,
-        }
-        scored.append((rel_score, str(raw.get("written_at") or ""), projected))
+                # Compute relevance score against current cycle work / data scope.
+                rel_score = 1
+                if wanted_hyps and hyp.lower() in wanted_hyps:
+                    rel_score += 10
+                data_tokens = {
+                    str(app_data.get("market") or "").strip().lower(),
+                    str(app_data.get("universe") or "").strip().lower(),
+                    str(app_data.get("timeframe") or "").strip().lower(),
+                    *(str(r).strip().lower() for r in dataset_refs),
+                } - {""}
+                if wanted_data and data_tokens.intersection(wanted_data):
+                    rel_score += 5
 
-    scored.sort(key=lambda item: (item[0], item[1], item[2]["memory_id"]), reverse=True)
-    bounded: list[dict[str, Any]] = []
-    used_bytes = 2  # JSON array brackets
-    cap_items = max(1, min(int(max_items), MAX_OBSERVED_TOOL_EXPERIENCES))
-    cap_bytes = max(512, min(int(max_bytes), MAX_OBSERVED_TOOL_EXPERIENCES_BYTES))
-    for _score, _ts, item in scored:
-        if len(bounded) >= cap_items:
-            break
-        item_bytes = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-        if used_bytes + item_bytes > cap_bytes:
-            # Try trimming summary once if this is the very first item; otherwise stop cleanly.
+                # Version / grant drift detection against current P0 capability snapshot.
+                drift_reasons: list[str] = []
+                if not has_snapshot:
+                    drift_reasons.append("capability_snapshot_unavailable")
+                else:
+                    if current_profile_rev and exp_profile_rev != "unknown" and current_profile_rev != exp_profile_rev:
+                        drift_reasons.append("profile_revision_changed")
+                    if effective_tools and tool_id not in effective_tools:
+                        drift_reasons.append("tool_grant_changed_or_revoked")
+                    cur_ver = current_versions.get(tool_id)
+                    if cur_ver and exp_tool_version != "unknown" and cur_ver != exp_tool_version:
+                        drift_reasons.append("tool_version_changed")
+
+                reread_required = bool(drift_reasons)
+                projected = {
+                    "canonical_ref": f"persona_memory:{memory_id}",
+                    "memory_id": memory_id,
+                    "source_event_id": str(raw.get("source_event_id") or ""),
+                    "written_at": str(raw.get("written_at") or ""),
+                    "hypothesis_class": hyp,
+                    "tool_id": tool_id,
+                    "tool_version": exp_tool_version,
+                    "profile_revision": exp_profile_rev,
+                    "applicable_data": dict(app_data),
+                    "observation_window": mapping_fields["observation_window"],
+                    "work_count": te.get("work_count"),
+                    "success_count": te.get("success_count"),
+                    "failure_count": te.get("failure_count"),
+                    "retry_count": te.get("retry_count", 0),
+                    "cost_summary": mapping_fields["cost_summary"],
+                    "latency_summary": mapping_fields["latency_summary"],
+                    "replay_distribution": mapping_fields["replay_distribution"],
+                    "quality_distribution": mapping_fields["quality_distribution"],
+                    "confounders": list(raw_confounders or [])[:6],
+                    "outcome": str(te.get("outcome") or sp.get("outcome") or "unknown"),
+                    "recommendation": str(te.get("recommendation") or ""),
+                    "source_refs": list(raw_source_refs or [])[:MAX_EXPERIENCE_SOURCE_REFS],
+                    "reread_capability_snapshot_required": reread_required,
+                    "drift_reasons": drift_reasons,
+                    "summary": _sanitize_text(content.get("summary") or "", max_chars=MAX_EXPERIENCE_SUMMARY_CHARS),
+                    "guidance_prompt": _EXPERIENCE_PROMPT_TIP,
+                }
+                _json_utf8_bytes(projected)
+            except Exception as exc:
+                exc_name = type(exc).__name__
+                malformed_count += 1
+                first_malformed_exc = first_malformed_exc or exc_name
+                _LOGGER.warning(
+                    "tool_experience_projection_entry_malformed persona_id=%s tenant_id=%s memory_id=%s exc=%s",
+                    clean_persona,
+                    clean_tenant,
+                    _sanitize_text(memory_id, max_chars=80),
+                    exc_name,
+                )
+                continue
+
+            seen_ids.add(memory_id)
+            scored.append((rel_score, str(raw.get("written_at") or ""), projected))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]["memory_id"]), reverse=True)
+        bounded: list[dict[str, Any]] = []
+        used_bytes = 2  # JSON array brackets "[]"
+        skipped_for_budget = 0
+        cap_items = max(1, min(int(max_items), MAX_OBSERVED_TOOL_EXPERIENCES))
+        cap_bytes = max(512, min(int(max_bytes), MAX_OBSERVED_TOOL_EXPERIENCES_BYTES))
+        for _score, _ts, item in scored:
+            if len(bounded) >= cap_items:
+                break
+            sep = 1 if bounded else 0
+            remaining = cap_bytes - used_bytes - sep
+            chosen = _compact_projected_tool_experience(item, remaining) if remaining > 2 else None
+            if chosen is None:
+                skipped_for_budget += 1
+                continue
+            chosen_bytes = _json_utf8_bytes(chosen)
+            if used_bytes + sep + chosen_bytes > cap_bytes:
+                skipped_for_budget += 1
+                continue
+            bounded.append(chosen)
+            used_bytes += sep + chosen_bytes
+
+        if malformed_count > 0 or skipped_for_budget > 0:
+            prior = get_last_tool_experience_readback_status(
+                persona_id=clean_persona,
+                tenant_id=clean_tenant,
+            ) or {}
+            total_entry_count = int(prior.get("entry_count") or (len(scored) + malformed_count))
             if not bounded:
-                trimmed = {**item, "summary": item["summary"][:160], "confounders": item["confounders"][:2]}
-                t_bytes = len(json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-                if used_bytes + t_bytes <= cap_bytes:
-                    bounded.append(trimmed)
-                    used_bytes += t_bytes
-            break
-        bounded.append(item)
-        used_bytes += item_bytes
-    return bounded
+                if malformed_count > 0 and skipped_for_budget > 0:
+                    fail_reason = "tool_experience_projection_malformed_and_budget_exceeded"
+                    total_dropped = malformed_count + skipped_for_budget
+                elif malformed_count > 0:
+                    fail_reason = f"tool_experience_projection_malformed:{first_malformed_exc or 'ValueError'}"
+                    total_dropped = malformed_count
+                else:
+                    fail_reason = "tool_experience_projection_budget_exceeded"
+                    total_dropped = skipped_for_budget
+                _record_tool_experience_readback_status(
+                    persona_id=clean_persona,
+                    tenant_id=clean_tenant,
+                    status="unavailable",
+                    reason=fail_reason,
+                    http_status=prior.get("http_status"),
+                    entry_count=total_entry_count,
+                    dropped_count=total_dropped,
+                )
+                _LOGGER.warning(
+                    "%s persona_id=%s tenant_id=%s candidates=%d malformed=%d skipped_budget=%d max_bytes=%d",
+                    fail_reason,
+                    clean_persona,
+                    clean_tenant,
+                    len(scored) + malformed_count,
+                    malformed_count,
+                    skipped_for_budget,
+                    cap_bytes,
+                )
+            elif malformed_count > 0:
+                partial_reason = f"tool_experience_projection_entry_malformed:{first_malformed_exc or 'ValueError'}"
+                _record_tool_experience_readback_status(
+                    persona_id=clean_persona,
+                    tenant_id=clean_tenant,
+                    status="partial",
+                    reason=partial_reason,
+                    http_status=prior.get("http_status"),
+                    entry_count=total_entry_count,
+                    dropped_count=malformed_count,
+                )
+                _LOGGER.warning(
+                    "tool_experience_projection_partial_malformed persona_id=%s tenant_id=%s kept=%d malformed=%d skipped_budget=%d max_bytes=%d",
+                    clean_persona,
+                    clean_tenant,
+                    len(bounded),
+                    malformed_count,
+                    skipped_for_budget,
+                    cap_bytes,
+                )
+            else:
+                _LOGGER.warning(
+                    "tool_experience_projection_partial_skip persona_id=%s tenant_id=%s kept=%d skipped=%d max_bytes=%d",
+                    clean_persona,
+                    clean_tenant,
+                    len(bounded),
+                    skipped_for_budget,
+                    cap_bytes,
+                )
+        return bounded
+    except Exception as exc:
+        exc_name = type(exc).__name__
+        prior = get_last_tool_experience_readback_status(
+            persona_id=clean_persona,
+            tenant_id=clean_tenant,
+        ) or {}
+        _record_tool_experience_readback_status(
+            persona_id=clean_persona,
+            tenant_id=clean_tenant,
+            status="unavailable",
+            reason=f"tool_experience_projection_failed:{exc_name}",
+            http_status=prior.get("http_status"),
+            entry_count=int(prior.get("entry_count") or 0),
+        )
+        _LOGGER.warning(
+            "tool_experience_projection_failed persona_id=%s tenant_id=%s exc=%s",
+            clean_persona,
+            clean_tenant,
+            exc_name,
+        )
+        return []
 
 
 def evaluate_tool_experience_decisions(
@@ -1523,6 +3461,25 @@ def _jwt_sub_hint(token: str) -> str:
         return ""
 
 
+def _jwt_roles_hint(token: str) -> set[str]:
+    """Best-effort extract JWT 'roles' claim for query binding (never used for trust)."""
+    import base64
+    parts = str(token or "").strip().split(".")
+    if len(parts) != 3:
+        return set()
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        raw_roles = claims.get("roles") if isinstance(claims, Mapping) else None
+        if isinstance(raw_roles, list):
+            return {str(r).strip() for r in raw_roles if str(r or "").strip()}
+        if isinstance(raw_roles, str) and raw_roles.strip():
+            return {r.strip() for r in raw_roles.split(",") if r.strip()}
+        return set()
+    except Exception:
+        return set()
+
+
 def probe_p3b_tool_experience(
     *,
     persona_url: str,
@@ -1698,10 +3655,12 @@ if __name__ == "__main__":
 __all__ = [
     "DEFAULT_EXPERIENCE_TTL_DAYS",
     "MAX_CANARY_REPEATS",
+    "MAX_CYCLE_SYNTHESIS_TOOLS",
     "MAX_EXPERIENCE_SOURCE_REFS",
     "MAX_EXPERIENCE_SUMMARY_CHARS",
     "MAX_OBSERVED_TOOL_EXPERIENCES",
     "MAX_OBSERVED_TOOL_EXPERIENCES_BYTES",
+    "MAX_READBACK_STATUS_CACHE_ENTRIES",
     "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES",
     "MIN_REAL_WORKS_FOR_EXPERIENCE",
     "TOOL_EXPERIENCE_CANARY_SCHEMA_VERSION",
@@ -1711,11 +3670,16 @@ __all__ = [
     "PersistentToolExperienceOwner",
     "SynthesizeToolExperienceRequest",
     "ToolExperienceError",
+    "build_cycle_tool_experience_writer",
+    "clear_last_tool_experience_readback_status",
     "consolidate_tool_measurements_for_experience",
+    "diagnose_tool_experience_readback_config",
     "evaluate_tool_experience_decisions",
+    "get_last_tool_experience_readback_status",
     "probe_p3b_tool_experience",
     "project_relevant_tool_experiences",
     "read_canonical_tool_experiences_http",
+    "read_canonical_tool_experiences_http_with_status",
     "register_tool_experience_routes",
     "run_authorized_tool_canary_comparison",
     "tool_experience_projection_enabled",

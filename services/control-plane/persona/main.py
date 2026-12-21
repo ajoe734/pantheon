@@ -190,6 +190,129 @@ class _OwnerPortAwareCycleController(OutcomeTrackingController):
             registrar.record_heartbeat("persona_daily_cycle", report)
         return report
 
+    def _observe_tool_experiences(
+        self,
+        persona: Any,
+        observe: Any,
+        snapshots: Any,
+    ) -> None:
+        """Preserve advisory HTTP readback while surfacing non-silent unavailability/partial diagnostics."""
+        if self._inner is not None:
+            inner_fn = getattr(self._inner, "_observe_tool_experiences", None)
+            if callable(inner_fn):
+                inner_fn(persona, observe, snapshots)
+            return
+        from services.persona.persona_cycle_controller import is_daily_cycle_persona
+        from services.persona.tool_experience import (
+            _LOGGER as _te_logger,
+            _record_tool_experience_readback_status,
+            clear_last_tool_experience_readback_status,
+            diagnose_tool_experience_readback_config,
+            get_last_tool_experience_readback_status,
+            tool_experience_projection_enabled,
+        )
+        persona_id = str(persona.get("persona_id") or "").strip() if hasattr(persona, "get") else ""
+        tenant_id = str(persona.get("tenant_id") or "").strip() if hasattr(persona, "get") else ""
+        lifecycle = persona.get("lifecycle_state") if hasattr(persona, "get") else None
+        if (
+            lifecycle == "consultable"
+            or not is_daily_cycle_persona(persona)
+            or not tool_experience_projection_enabled()
+            or not persona_id
+            or not tenant_id
+        ):
+            super()._observe_tool_experiences(persona, observe, snapshots)
+            return
+        clear_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id)
+        reader = getattr(self.owners, "observe_tool_experiences", None)
+        if not callable(reader):
+            return
+        try:
+            items = reader(persona, observe=observe, snapshots=snapshots)
+        except Exception as exc:
+            exc_name = type(exc).__name__
+            prior = get_last_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            ) or {}
+            _record_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                status="unavailable",
+                reason=f"tool_experience_projection_failed:{exc_name}",
+                http_status=prior.get("http_status"),
+                entry_count=int(prior.get("entry_count") or 0),
+            )
+            _te_logger.warning(
+                "tool_experience_projection_failed persona_id=%s tenant_id=%s exc=%s",
+                persona_id,
+                tenant_id,
+                exc_name,
+            )
+            items = []
+        if isinstance(observe, dict) and isinstance(items, list) and items:
+            observe["tool_experiences"] = items
+        if isinstance(observe, dict):
+            last_status = get_last_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+            if not observe.get("tool_experiences"):
+                if last_status is not None and last_status.get("status") == "unavailable":
+                    diag: dict[str, Any] = {
+                        "status": "unavailable",
+                        "reason": str(last_status.get("reason") or "memory_readback_unavailable"),
+                    }
+                    if last_status.get("http_status") is not None:
+                        diag["http_status"] = int(last_status["http_status"])
+                    if int(last_status.get("dropped_count") or 0) > 0:
+                        diag["dropped_count"] = int(last_status["dropped_count"])
+                    observe["tool_experience_readback"] = diag
+                elif last_status is None and not callable(getattr(self.owners, "tool_experience_reader", None)):
+                    cfg = diagnose_tool_experience_readback_config(getattr(self.owners, "env", os.environ))
+                    if not cfg.get("configured"):
+                        observe["tool_experience_readback"] = {
+                            "status": "unavailable",
+                            "reason": str(cfg.get("reason") or "memory_readback_unconfigured"),
+                        }
+            elif last_status is not None and last_status.get("status") == "partial":
+                diag = {
+                    "status": "partial",
+                    "reason": str(last_status.get("reason") or "tool_experience_projection_partial"),
+                }
+                if last_status.get("http_status") is not None:
+                    diag["http_status"] = int(last_status["http_status"])
+                if int(last_status.get("dropped_count") or 0) > 0:
+                    diag["dropped_count"] = int(last_status["dropped_count"])
+                observe["tool_experience_readback"] = diag
+
+
+def _build_tool_experience_reader(env_getter):
+    """Bind CycleOwners.tool_experience_reader to the HTTP fallback using the dedicated read-only Memory principal."""
+    from services.persona.tool_experience import build_cycle_tool_experience_reader
+
+    return build_cycle_tool_experience_reader(env_getter)
+
+
+def _build_tool_experience_writer():
+    """Bind CycleOwners.tool_experience_writer to the active Persona tool experience owner."""
+    from services.persona.harness import PersistentHarnessOwner
+    from services.persona.tool_experience import (
+        PersistentToolExperienceOwner,
+        build_cycle_tool_experience_writer,
+    )
+    from services.persona.tool_usage_measurements import PersistentToolMeasurementOwner
+
+    persona_owner = PERSONA_OWNER_API.state.persona_owner
+    exp_owner = getattr(PERSONA_OWNER_API.state, "tool_experience_owner", None)
+    if exp_owner is None or getattr(exp_owner, "_personas", None) is not persona_owner:
+        exp_owner = PersistentToolExperienceOwner(
+            persona_owner,
+            PersistentHarnessOwner(persona_owner),
+            PersistentToolMeasurementOwner(persona_owner),
+        )
+    return build_cycle_tool_experience_writer(exp_owner)
+
 
 def _bootstrap_panel_personas(app):
     """Local startup uses the owner's normal create/CAS path, before HTTP listens."""
@@ -331,9 +454,20 @@ async def persona_lifespan(app):
         dataset_loader = _sync_canonical_dataset_pointer(governed_dataset_loader(env_view))
         discovery_loader = governed_discovery_loader(
             seeds=_seed_store_reads, route_policy=_route_policy, capability_snapshot=_capability_snapshot)
+        owners_ref: list[Any] = []
+        owners = CycleOwners(
+            PERSONA_OWNER_API.state.persona_owner,
+            _pool_store(),
+            env=env_view,
+            tool_experience_reader=_build_tool_experience_reader(
+                lambda: owners_ref[0].env if owners_ref else env_view
+            ),
+            tool_experience_writer=_build_tool_experience_writer(),
+        )
+        owners_ref.append(owners)
         controller = _OwnerPortAwareCycleController(
             PersonaCronRegistrar(),
-            CycleOwners(PERSONA_OWNER_API.state.persona_owner, _pool_store(), env=env_view),
+            owners,
             pool_cycle=PoolAutonomyCycle(
                 HttpPoolCyclePorts(
                     pool_store=_pool_store(),
