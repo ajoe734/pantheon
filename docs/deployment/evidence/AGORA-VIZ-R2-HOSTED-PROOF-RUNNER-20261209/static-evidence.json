@@ -1,7 +1,7 @@
 {
  "_comment": "Reviewed static evidence for the v2.3 hosted proof. Source-level only: merged and retirement facts, never hosted acceptance. Merge commits come from `gh pr view`; retirement rows were checked against pantheon dev and execute-plans dev (95a26459a635cc591d1bfb9b0dab843a249f9d2a) source at authoring time.",
  "expected_identity": {
-  "registry_release": "widget_registry.v4",
+  "registry_release": "widget_registry.v5",
   "plugin_artifacts": [
    {
     "plugin_id": "candidate-funnel-bars",
@@ -12,6 +12,11 @@
     "plugin_id": "candidate-funnel-bars",
     "plugin_version": "1.1.0",
     "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1"
+   },
+   {
+    "plugin_id": "candidate-funnel-bars",
+    "plugin_version": "1.2.0",
+    "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45"
    }
   ]
  },
