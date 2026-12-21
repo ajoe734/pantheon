@@ -10,6 +10,7 @@ import pytest
 
 from . import library_budgets as B
 from . import library_pg
+from .library_repository import SearchChanges
 from . import store as store_module
 from .library_test_support import Clock, h, idem, make_app, make_workspace
 from .test_library_persistence import A, K, apply, create_widget, install, publish, published
@@ -869,6 +870,9 @@ def _pg_state_snapshot(schema: str):
     tables = (
         "trading_room_store_state",
         "library_assets",
+        "library_search_index",
+        "library_collections",
+        "library_access_grants",
         "library_asset_revisions",
         "library_releases",
         "library_installations",
@@ -3260,10 +3264,227 @@ def test_pg16_unicode_lowercase_expansion_regression_and_tsvector_bounds():
 
         # 3. Prove tenant_retained_bytes counts projection_json only (library_repository.py:358), not search_vector/index overhead
         retained_with = repo.tenant_retained_bytes("t1")
-        repo.delete_search_row(row_id1)
+        repo.delete_search_row(row_id1, SearchChanges())
         retained_without = repo.tenant_retained_bytes("t1")
         assert retained_with - retained_without == proj_b
     finally:
         with psycopg.connect(_dsn(), autocommit=True) as aconn:
             aconn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
+
+
+def _search_versions(schema):
+    return {key: (xmin, size) for key, xmin, size in _q(
+        schema, "SELECT search_row_id, xmin::text, octet_length(projection_json::text) FROM {s}.library_search_index"
+    )}
+
+
+def test_pg16_search_diff_at_twenty_revisions_and_hosted_budget_sql():
+    """Compare the audit with physical tuple changes, including old bytes on DELETE."""
+    from pathlib import Path
+
+    schema = _schema()
+    clock = Clock()
+    client = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), clock)
+    ws = make_workspace(client)
+    previous, seen, sizes = {}, set(), []
+
+    def check(*keys):
+        nonlocal previous
+        current = _search_versions(schema)
+        changed = {k for k in previous.keys() | current.keys() if current.get(k) != previous.get(k)}
+        assert changed == set(keys)
+        size = sum((current.get(k) or previous[k])[1] for k in changed)
+        audits = dict(_q(schema, "SELECT audit_id, summary_json FROM {s}.library_audit_events"))
+        new, = audits.keys() - seen
+        assert audits[new]["search_changed_rows"] == len(changed) <= 8
+        assert audits[new]["search_changed_bytes"] == size <= 16384
+        assert all(n <= 2048 for _, n in current.values())
+        seen.add(new)
+        sizes.append(size)
+        previous = current
+
+    asset, etag = create_widget(client, ws, title="testbudget")
+    aid = asset["assetId"]
+    url = f"{A}/assets/{aid}"
+    check(f"priv:{aid}")
+    releases = []
+    # Workspace setup can also charge the shared daily replay payload allowance.
+    clock.iso = "2026-06-23T10:00:00Z"
+    for i in range(19):
+        result = publish(client, asset, etag, "shared" if i % 2 == 0 else "tenant_published",
+                         listingTitle="中" * 150, listingSummary="文" * 400)
+        assert result.status_code == 201, result.text
+        releases.append(result.json()["data"]["release"]["releaseId"])
+        etag = result.headers["etag"]
+        check(f"rel:{releases[-1]}")
+    assert len(previous) == 20
+    assert _q(schema, "SELECT count(*) FROM {s}.library_asset_revisions") == [(20,)]
+    clock.iso = "2026-06-24T10:00:00Z"
+    assert publish(client, asset, etag).json()["detail"]["reason"] == "library_quota_reached"
+    for title, keys in [("changed", [f"priv:{aid}"]), ("changed", [])]:
+        result = client.patch(url, headers=h(**{**K(), "If-Match": etag}), json={"title": title})
+        assert result.status_code == 200
+        etag = result.headers["etag"]
+        check(*keys)
+
+    def total(scope, tenant="t1"):
+        return client.get(f"{A}/search", headers=h("u2", tenant), params={"scope": scope}).json()["data"]["total"]
+
+    assert total("all") == 9 and total("shared") == 0
+    grant = client.put(f"{url}/grants", headers=h(**{**K(), "If-Match": etag}),
+                       json={"principalType": "user", "principalId": "u2", "permission": "view"})
+    gid = grant.json()["data"]["grant"]["grantId"]
+    check()
+    assert total("all") == 19 and total("all", "t2") == 0
+    assert client.post(f"{A}/collections", headers=h("u2", **K()),
+                       json={"assetId": aid, "releaseId": releases[0]}).status_code == 201
+    check(f"col:t1:u2:{aid}")
+    assert total("collection") == 1
+    assert client.delete(f"{url}/grants/{gid}", headers=h(**K())).status_code == 200
+    check()
+    assert total("collection") == total("shared") == 0 and total("tenant") == 9
+    assert client.get(f"{A}/releases/{releases[0]}", headers=h("u2")).status_code == 404
+
+    fixture = json.loads((Path(__file__).parents[5] / "docs/deployment/evidence"
+                          / "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json").read_text())
+    rows_sql = fixture["writer_budget_sql"]["search_row_changes_per_mutation"]
+    bytes_check = next(c for c in fixture["pg_checks"] if c["id"] == "library-search-changed-bytes-per-mutation")
+    assert len(previous) == 21
+    assert _q(schema, rows_sql.replace("agora.", "{s}.")) == [(1,)]
+    assert _q(schema, bytes_check["sql"].replace("agora.", "{s}.")) == [(max(sizes),)]
+    assert bytes_check["lte"] == 16384
+    etag = client.get(url, headers=h()).headers["etag"]
+    deleted = client.delete(url, headers=h(**{**K(), "If-Match": etag}))
+    assert deleted.json()["data"]["result"] == "tombstoned"
+    check(f"priv:{aid}")
+    assert total("tenant") == 9
+    for action, idx in [("deprecate", 1), ("unlist", 1), ("revoke", 1), ("revoke", 3)]:
+        result = client.post(f"{A}/releases/{releases[idx]}/{action}", headers=h("admin", roles="admin", **K()))
+        assert result.status_code == 200, result.text
+        if action == "revoke" and idx == 1:
+            check()  # Already unlisted
+        else:
+            check(f"rel:{releases[idx]}")
+    assert total("tenant") == 7
+    print("PG16 search bytes in operation order", sizes)
+
+
+def test_pg16_search_diff_hard_delete_limits_and_rollback(monkeypatch):
+    schema, _, client = _pg_app()
+    asset, etag = create_widget(client, make_workspace(client))
+    aid = asset["assetId"]
+    assert client.post(f"{A}/collections", headers=h(**K()), json={"assetId": aid}).status_code == 201
+    before = _pg_state_snapshot(schema)
+    rows = _search_versions(schema)
+    size = sum(n for _, n in rows.values())
+    assert len(rows) == 2
+    headers = h(**{**K(), "If-Match": etag})
+
+    def remove():
+        return client.delete(f"{A}/assets/{aid}", headers=headers)
+
+    for limit, value in [("LIBRARY_MAX_SEARCH_ROW_CHANGES_PER_MUTATION", 1),
+                         ("LIBRARY_MAX_SEARCH_BYTES_PER_MUTATION", size - 1)]:
+        with monkeypatch.context() as patch:
+            patch.setattr(B, limit, value)
+            refused = remove()
+            assert refused.status_code == 429 and refused.json()["detail"]["reason"] == "library_quota_reached"
+            assert _pg_state_snapshot(schema) == before
+    monkeypatch.setattr(B, "LIBRARY_MAX_SEARCH_BYTES_PER_MUTATION", size)
+    assert remove().json()["data"]["result"] == "deleted"
+    assert _search_versions(schema) == {}
+    summary, = _q(schema, "SELECT summary_json FROM {s}.library_audit_events WHERE operation_type='asset_delete'")[0]
+    assert (summary["search_changed_rows"], summary["search_changed_bytes"]) == (2, size)
+    committed = _pg_state_snapshot(schema)
+    assert remove().headers["Idempotency-Replayed"] == "true"
+    assert _pg_state_snapshot(schema) == committed
+    print("PG16 hard delete bytes", size)
+
+
+def test_pg16_search_diff_concurrent_etags_and_identical_retries():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    schema, _, first = _pg_app()
+    second = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), Clock())
+    asset, etag = create_widget(first, make_workspace(first))
+    url = f"{A}/assets/{asset['assetId']}"
+    for identical in (False, True):
+        barrier = Barrier(2, timeout=10)
+        common = K()
+        old = _search_versions(schema)
+        before = _pg_state_snapshot(schema)
+
+        def edit(i):
+            barrier.wait()
+            return (first, second)[i].patch(
+                url, headers=h(**{**(common if identical else K()), "If-Match": etag}),
+                json={"title": "retry" if identical else f"edit-{i}"},
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(edit, range(2)))
+        assert sorted(r.status_code for r in results) == ([200, 200] if identical else [200, 412])
+        assert sum("Idempotency-Replayed" in r.headers for r in results) == int(identical)
+        winner = next(r for r in results if r.status_code == 200)
+        etag = winner.headers["etag"]
+        title = winner.json()["data"]["asset"]["title"]
+        assert _q(schema, "SELECT projection_json->>'title' FROM {s}.library_search_index") == [(title,)]
+        assert _search_versions(schema) != old
+        after = _pg_state_snapshot(schema)
+        for table in ("library_audit_events", "trading_room_idempotency"):
+            assert len(after[table]) == len(before[table]) + 1
+
+
+def test_pg16_search_diff_import_and_partial_install_copy(monkeypatch):
+    from .test_library_persistence import _template
+
+    schema, _, client = _pg_app()
+    ws = make_workspace(client)
+    asset, _ = create_widget(client, ws, canExport=True)
+    pkg = client.post(f"{A}/assets/{asset['assetId']}/export", headers=h(**K())).json()["data"]["package"]
+    imported = client.post(f"{A}/import", headers=h("u2", **K()), json={"package": pkg})
+    imported_id = imported.json()["data"]["asset"]["assetId"]
+    view, rel = _template(client, ws)
+    ws2 = make_workspace(client, "u2", strategy="copy")
+    preview = client.post(f"{A}/installations/preview", headers=h("u2", **K()), json={
+        "releaseId": rel["releaseId"], "workspaceId": ws2["workspace"]["id"],
+        "deselectedOptionalWidgetIds": [view["widgets"][0]["id"]],
+    }).json()["data"]
+    before = _pg_state_snapshot(schema)
+    key = idem()
+    with monkeypatch.context() as patch:
+        patch.setattr(B, "LIBRARY_MAX_SEARCH_BYTES_PER_MUTATION", 1)
+        assert apply(client, preview["previewId"], ws2["etag"], "u2", key=key).status_code == 429
+        assert _pg_state_snapshot(schema) == before
+    copied = apply(client, preview["previewId"], ws2["etag"], "u2", key=key)
+    copied_id = copied.json()["data"]["draftAssetId"]
+    rows = _search_versions(schema)
+    assert {f"priv:{imported_id}", f"priv:{copied_id}"} <= rows.keys()
+    observed = _q(schema, "SELECT summary_json FROM {s}.library_audit_events WHERE actor_user_id='u2'")
+    assert sorted((s["search_changed_rows"], s["search_changed_bytes"]) for s, in observed) == [
+        (0, 0), *sorted((1, rows[f"priv:{i}"][1]) for i in (imported_id, copied_id))
+    ]
+
+
+def test_pg16_search_diff_legacy_revoke_charges_old_bytes_and_rolls_back(monkeypatch):
+    schema, _, client = _pg_app()
+    _, rel, _ = published(client, make_workspace(client))
+    rid = rel["releaseId"]
+    # Old writers used compact JSON for admission. JSONB spacing can put those rows over 2 KiB.
+    size, = _q(schema, "UPDATE {s}.library_search_index SET projection_json = "
+               "projection_json || jsonb_build_object('summary', repeat('x', 1770)) "
+               "WHERE release_id = %s RETURNING octet_length(projection_json::text)", (rid,))[0]
+    assert 2048 < size < 3072
+    before = _pg_state_snapshot(schema)
+    headers = h("admin", roles="admin", **K())
+    with monkeypatch.context() as patch:
+        patch.setattr(B, "LIBRARY_MAX_SEARCH_BYTES_PER_MUTATION", size - 1)
+        refused = client.post(f"{A}/releases/{rid}/revoke", headers=headers)
+        assert refused.status_code == 429
+        assert _pg_state_snapshot(schema) == before
+    assert client.post(f"{A}/releases/{rid}/revoke", headers=headers).status_code == 200
+    assert f"rel:{rid}" not in _search_versions(schema)
+    assert _q(schema, "SELECT (summary_json->>'search_changed_bytes')::int FROM {s}.library_audit_events "
+                      "WHERE operation_type='release_revoke'") == [(size,)]
