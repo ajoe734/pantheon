@@ -542,8 +542,7 @@ class MountCoverageAndDeduplication(unittest.TestCase):
     def test_only_verified_binding_names_are_legacy_ledgers(self):
         sample = "/data/runtime/paper-performance/rb-d16978f8faaa402090d9f8d3fb04936d-05e2ae7da5a3.json"
         raw = audit_raw([("runtime", 11, OLD, sample), ("runtime", 19, OLD, sample.replace("05e2", "ffff"))])
-        manifest = {"entries": [], "runtime_budgets": [
-            {"name": "Legacy paper binding ledgers", "kind": "runtime_budget", "owner": "paper"}]}
+        manifest = json.loads(mhs.MANIFEST_PATH.read_text())
         report = mhs.build_report(raw, manifest)
         self.assertEqual(report["measurements"]["runtime_budget:Legacy paper binding ledgers"]["bytes"], 11)
         self.assertTrue(any(f["finding"] == "unknown_state_file" and f["bytes"] == 19 for f in report["findings"]))

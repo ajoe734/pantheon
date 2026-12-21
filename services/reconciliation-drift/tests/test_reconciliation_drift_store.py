@@ -1754,20 +1754,40 @@ def test_postgres_physical_claim_budget_and_replay(tmp_path):
             """, (json.dumps(first),))
             conn.execute(f"DELETE FROM {owner.table} WHERE record_id IN "
                          f"(SELECT record_id FROM {owner.table} WHERE payload->>'status'='completed' LIMIT 6000)")
-        before = store._reclaim_claim_space(1)
-        assert before["storage_bytes"] > 50_000_000
-        store.complete_work(claim_id=first["claim_id"], lease_token=first["lease_token"],
-                            result={"status": "ok", "event_id": "first"}, now=now)
-        after = store.prune_work_claims(now=now, batch_size=5000, max_batches=9)
-        print("PostgreSQL claim bytes before/after/live", before["storage_bytes"],
-              after["storage_bytes"], after["live_row_bytes"])
+            before = conn.execute("SELECT pg_total_relation_size(%s::regclass)", (owner.table,)).fetchone()[0]
+        assert before > 50_000_000
+        result = {"status": "ok", "event_id": "first", "drift_report_id": "report-id"}
+        # A real identity and result from the previous writer must survive migration.
+        legacy = dict(first, status="completed", result=result, completed_at=now.isoformat(),
+                      lease_token=None, lease_expires_at=None)
+        assert owner.compare_and_set(first["claim_id"], first, legacy)[0]
+        for index in range(9):
+            after = store.prune_work_claims(now=now)
+            assert after["deleted_count"] == (1 if index == 0 else 0)
+            assert after["compacted_count"] == (5000 if index < 8 else 1)
+        print("PostgreSQL claim bytes before/after/live", before, after["storage_bytes"], after["live_row_bytes"])
         assert after["status"] == "ok"
         assert 0 < after["storage_bytes"] <= 50_000_000
-        assert after["deleted_count"] == 1 and after["compacted_count"] == 39999
         store = restart()
         assert store.count_work_claims() == 40002
         assert store.claim_work(**args, window_id="live", now=now)["claim"] == active
-        assert store.claim_work(**args, window_id="first", now=now)["reason"] == "completed"
+        replay = store.claim_work(**args, window_id="first", now=now)
+        assert replay["reason"] == "completed" and replay["claim"]["result"] == result
+
+        # More than the entire budget in protected live rows. A rewrite cannot
+        # fix this case. Keep the leases, report the floor and remain over budget.
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f"""
+                INSERT INTO {owner.table} (record_id, payload)
+                SELECT cid, %s::jsonb || jsonb_build_object('id',cid,'claim_id',cid,'window_id',cid)
+                FROM (SELECT 'active-'||md5(i::text)||md5(i::text) cid FROM generate_series(1,60000) i) seed
+            """, (json.dumps(active),))
+        floor = store.prune_work_claims(now=now)
+        print("Protected rows/physical bytes", floor["live_row_bytes"], floor["storage_bytes"])
+        assert floor["live_row_bytes"] > 50_000_000
+        assert floor["status"] == "over_budget" and floor["deleted_count"] == 0
+        assert store.count_work_claims() == 100002
+        assert store.claim_work(**args, window_id="live", now=now)["claim"] == active
     finally:
         with psycopg.connect(dsn) as conn:
             conn.execute(f"DROP SCHEMA {schema} CASCADE")

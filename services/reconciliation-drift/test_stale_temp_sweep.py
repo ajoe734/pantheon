@@ -142,7 +142,7 @@ def test_local_sweep_requires_exact_owner_age_and_exclusive_writer_lock(tmp_path
     for directory, name, lock, token in (
         ("paper-performance", book, book + ".lock", HEX),
         ("incidents", "incidents.json", ".incidents.json.lock", HEX),
-        ("reconciliation-drift", "work_claims.json", ".work_claims.json.lock", HEX),
+        ("reconciliation-drift", "work_claims.json", ".work_claims.json.lock", "w1_r3t5y"),
         ("evolution", "decisions.json", ".decisions.json.lock", "v7_4rt63"),
         ("governance", "freeze_orders.json", ".freeze_orders.json.flock", HEX),
     ):
@@ -172,6 +172,9 @@ def test_local_sweep_requires_exact_owner_age_and_exclusive_writer_lock(tmp_path
         assert temp.read_text() == "partial"
         assert sweep_local_temp(target, "../" + temp.name, apply=True) == "unknown_sibling"
         assert sweep_local_temp(root / "unknown.json", temp.name, apply=True) == "unknown_owner"
+        with temp.open("r") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            assert check() == "busy_or_unavailable"
         assert check() == "removed"
         assert not temp.exists() and target.read_text() == "{}"
         temp.symlink_to(target)

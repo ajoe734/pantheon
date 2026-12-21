@@ -240,13 +240,15 @@ if [ -n "$mount_candidates" ]; then
       if [ -d "$m" ]; then
         [ -r "$m" ] && [ -x "$m" ] || exit 13
       fi
-      if find "$m" -maxdepth 0 -ignore_readdir_race -printf "" >/dev/null 2>&1; then
+      find "$m" -maxdepth 0 -ignore_readdir_race -printf "" >/dev/null 2>&1
+      find_rc=$?
+      if [ "$find_rc" -eq 0 ]; then
         exec find "$m" -xdev -ignore_readdir_race -type f -printf "${c}\t%s\t%T@\t%p\t%D\t%i\n"
       fi
       tab="$(printf "\t")"
       fmt="${c}${tab}%s${tab}%Y${tab}%n${tab}%d${tab}%i"
       command -v stat >/dev/null || exit 127
-      if command -v find >/dev/null; then
+      if [ "$find_rc" -ne 127 ] && command -v find >/dev/null; then
         exec find "$m" -xdev -type f -exec stat -c "$fmt" {} +
       fi
       # Minimal MinIO images may have sh and stat but no find. Include dotfiles,
@@ -1197,6 +1199,9 @@ def sweep_local_temp(target: Path, sibling: str, *, apply: bool = False) -> str:
         pattern = rf"\.{name}\.[a-z0-9_]{{8}}\.tmp"  # NamedTemporaryFile
     else:
         pattern = rf"\.?{name}(?:\.[0-9a-f]{{32}})?\.tmp"
+    if target.parent.name == "reconciliation-drift":
+        # Releases before the deterministic name used Python's 8-character suffix.
+        pattern += rf"|\.{name}\.[a-z0-9_]{{8}}\.tmp"
     if not re.fullmatch(pattern, sibling):
         return "unknown_sibling"
     candidate = target.with_name(sibling)
