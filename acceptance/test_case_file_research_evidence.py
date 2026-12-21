@@ -11,13 +11,17 @@ from scripts import dev_acceptance_stage as stage
 from services.knowledge import case_file as composer
 
 
-@pytest.fixture(scope="module")
-def probe():
-    path = Path(__file__).with_name("probes") / "case-file-research-evidence"
-    loader = SourceFileLoader("case_file_readback", str(path))
+def load_probe(name):
+    path = Path(__file__).with_name("probes") / name
+    loader = SourceFileLoader(name.replace("-", "_"), str(path))
     module = module_from_spec(spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module
+
+
+@pytest.fixture(scope="module")
+def probe():
+    return load_probe("case-file-research-evidence")
 
 
 def excerpt(page, text):
@@ -270,3 +274,110 @@ def test_bad_term_list_cannot_match_by_individual_character(probe):
     report = read(probe, [case("missing", question={"version": probe.QUESTION_VERSION,
                                                     "keyword_terms": "topic"})])
     assert not report["passed"] and report["case_files"][0]["why"] == "insufficient_term_matches"
+
+
+@pytest.fixture(scope="module")
+def demand_probe():
+    return load_probe("case-file-research-demand-evidence")
+
+
+@pytest.mark.parametrize("outcome,expected", [
+    ("timeout", "search_timeout"),
+    ("empty", "search_no_results"),
+    ("legacy", "empty_without_known_reason"),
+    ("filtered", "search_candidates_rejected"),
+    ("no_question", "no_question"),
+    ("denied", "search_access_denied"),
+    ("foreign", "snapshot_mismatch"),
+    ("tampered", "snapshot_mismatch"),
+    ("unavailable", "snapshot_unavailable"),
+    ("lost_id", "saved_excerpt_without_inline_id"),
+    ("lost_row", "inline_search_id_absent_from_readback"),
+    ("hits", None),
+])
+def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch, demand_probe, outcome, expected):
+    """Replay the count vector. The saved open demand only explains the result."""
+    from copy import deepcopy
+    from datetime import datetime, timezone
+
+    from services.control_plane.bff.core import owner_reads
+    from services.control_plane.bff.management_read_models import cited_evidence
+    from services.control_plane.bff.management_read_models.service import ManagementService
+    from services.control_plane.bff.models import OperatorIdentity
+    from services.control_plane.bff.research import client
+    from services.research.research_demand import ResearchDemandStore
+
+    def owner(endpoint, path, **kwargs):
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 2, "members": []}
+        if path.endswith("/strategy-pool/versions"):
+            return {"versions": [{"pool_version": 2, "members": [
+                {"stage": "removed", "artifact_ref": "private-artifact"}]}]}
+        if path.endswith("/instruments"):
+            return {"instruments": [] if outcome == "no_question" else ["2330.TWSE"]}
+        if path == "/api/search/v2/query":
+            assert outcome != "no_question"
+            if outcome == "timeout":
+                raise composer.OwnerUnavailable("owner_timeout:8s")
+            if outcome == "denied":
+                raise composer.OwnerUnavailable("http_403:private-detail")
+            if outcome in ("hits", "lost_id", "lost_row"):
+                return {"results": [{"result_id": "ko-news", "answer_context": "台積電 2330 月營收"}]}
+            if outcome == "legacy":
+                return {"results": []}
+            return {"results": [], "results_incomplete": False, "rejected_items_count": int(outcome == "filtered")}
+        raise composer.OwnerUnavailable("owner_unconfigured")
+
+    monkeypatch.setattr(composer, "http_json", owner)
+    monkeypatch.setenv("RESEARCH_CASE_FILE_ACTOR_ID", "reader")
+    monkeypatch.setenv("RESEARCH_CASE_FILE_ACTOR_ROLES", "researcher")
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    store = ResearchDemandStore(tmp_path / "demands.json", now=lambda: now)
+    body = {"persona_id": "private-persona", "mandate": "momentum", "tried_families": ["a"],
+            "short_measure": "no_live_members", "pool_version": 2}
+    first = store.open("tenant-a", body)
+    saved, = ResearchDemandStore(store.path, now=lambda: now).list("tenant-a")
+    assert first["case_file"] == saved["case_file"]
+    assert not store.open("tenant-a", body)["created"]
+    if outcome == "lost_id":
+        saved["retrieval_influence"]["metadata"]["cited_item_ids"].remove("evidence:search_excerpt:ko-news")
+    cited = deepcopy(saved)
+    if outcome == "lost_row":
+        cited["retrieval_influence"]["metadata"]["cited_item_ids"].remove("evidence:search_excerpt:ko-news")
+    if outcome == "foreign":
+        saved["tenant_id"] = "tenant-b"
+    if outcome == "tampered":
+        saved["case_file"]["groups"]["evidence"]["reason"] = "private-reason"
+    monkeypatch.setattr(client, "resolve_orchestrator_base_url", lambda: "http://research.invalid")
+    monkeypatch.setattr(owner_reads, "read_records", lambda *args: [cited])
+    monkeypatch.setattr(cited_evidence, "DEFAULT_SOURCE_READERS",
+                        {"research_demands": cited_evidence.read_research_demands})
+    paths = []
+
+    def fetch(path):
+        paths.append(path)
+        if path == demand_probe.PATH:
+            return ManagementService().get_cited_evidence(
+                identity=OperatorIdentity(operator_id="reader", roles=["viewer"]), tenant_id="tenant-a")
+        assert path == "/bff/personas/private-persona"
+        if outcome == "unavailable":
+            raise RuntimeError("private-error")
+        return {"data": {"id": "private-persona", "tenantId": "tenant-a",
+                         "strategyPool": {"openDemands": [saved]}},
+                "meta": {"surfaces": {"open_demands": {"status": "ok"}}}}
+
+    report = demand_probe.run(fetch, demand_probe._instant(demand_probe.FIXED_AFTER))
+    assert report["counts_complete"] and report["research_demands_citing_after_release"] == 1
+    assert not report["passed"] and not report["skipped"]
+    assert "private" not in str(report) and saved["demand_id"] not in str(report)
+    if outcome == "hits":
+        assert paths == [demand_probe.PATH]
+        assert report["citation_counts"]["redacted"] == 1
+        assert report["reason"] == "no_verified_search_excerpt"
+        return
+    assert len(paths) == 2
+    assert report["citation_counts"] == dict(non_search=2, test=0, redacted=0, unresolved=0, visible=0)
+    assert report["non_search_kinds"] == {"strategy_pool": 1, "removed_member": 1}
+    assert report["reason"] == "only_non_search_citations"
+    assert report["sample_snapshot_reason"] == expected
+    assert json.loads(stage._clip(json.dumps(report, sort_keys=True))) == report

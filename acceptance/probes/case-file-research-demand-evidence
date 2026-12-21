@@ -14,6 +14,8 @@ login exchange. The cut-off is FIXED_AFTER (the operator decision instant; resea
 0 Search rows before it, so an earlier instant cannot produce a false pass); a valid ACCEPTANCE_RD_CASE_FILE_AFTER
 (ISO-8601) overrides it and an invalid one fails (exit 1). The report states the instant and its source.
 Output lists counts and verified visible reference ids only, never excerpt text, tokens or environment values.
+For a complete negative with only non-Search citations, one additional viewer GET of
+/bff/personas/{id} can explain a sampled open demand. It cannot establish visibility or change the verdict.
 Each post-cutoff demand/reference pair counts once. Redacted counts refer to Search-shaped rows only.
 Incomplete counts are observations only. One verified pair still proves existence,
 but an incomplete negative cannot establish absence or skip as no demand.
@@ -22,8 +24,10 @@ Exit 0 passed, 1 failed (read failure, invalid override, incomplete negative or 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -36,6 +40,9 @@ NO_DEMAND = "no_natural_research_demand_citation_after_release"
 TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
 MAX_PAGES = 50
 PATH = "/bff/management/evidence?scope=cited&cited_source=research_demands&page_size=100"
+SEARCH_PREFIX = "evidence:search_excerpt:"
+NON_SEARCH_KINDS = ("strategy_pool", "member_virtual_book", "removed_member", "pool_refusal",
+                    "registry_artifact", "retired_strategy")
 
 
 def _instant(value):
@@ -57,7 +64,7 @@ def _classification(row, by):
     """Only the BFF can verify a saved item for this specific citing demand."""
     ref = row.get("ref_id")
     aliases = row.get("cited_as")
-    prefix = "evidence:search_excerpt:"
+    prefix = SEARCH_PREFIX
     if not isinstance(ref, str) or not ref.strip():
         return "unresolved"
     if not ref.startswith(prefix):
@@ -114,10 +121,70 @@ def _pages(fetch):
     raise RuntimeError("pagination_exceeded")
 
 
+def _snapshot_reason(fetch, persona, demand, when):
+    """Explain one saved group without copying references, text or arbitrary owner reasons."""
+    try:
+        detail = fetch("/bff/personas/" + urllib.parse.quote(persona, safe=""))
+        data = detail["data"]
+        if data["id"] != persona or detail["meta"]["surfaces"]["open_demands"]["status"] != "ok":
+            return "snapshot_unavailable"
+        pool = data["strategyPool"]
+        tenant = data.get("tenantId") or (pool.get("current") or {}).get("tenant_id")
+        rows = [d for d in pool["openDemands"] if d["demand_id"] == demand]
+        if len(rows) != 1:
+            return "snapshot_unavailable"
+        row = rows[0]
+        case = row["case_file"]
+        subject = case["subject"]
+        meta = row["retrieval_influence"]["metadata"]
+        if (not tenant or row["status"] != "open" or _instant(row["created_at"]) != when
+                or any(x["tenant_id"] != tenant for x in (row, subject, meta))
+                or any(x["persona_id"] != persona for x in (row, subject))
+                or any(x["decision_type"] != "research_demand" for x in (subject, meta))
+                or meta["demand_id"] != demand):
+            return "snapshot_mismatch"
+        content = {k: v for k, v in case.items() if k not in ("case_file_id", "digest")}
+        digest = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False).encode()).hexdigest()
+        if (case["digest"] != digest or any(x["case_file_id"] != "casefile-" + digest[:24]
+                                            for x in (row, case, meta))
+                or any(x["case_file_digest"] != digest for x in (row, meta))):
+            return "snapshot_mismatch"
+        group = case["groups"]["evidence"]
+        ids = meta["cited_item_ids"]
+        if not isinstance(ids, list) or not isinstance(group["items"], list):
+            return "snapshot_unavailable"
+        if any(ref.startswith(SEARCH_PREFIX) for ref in ids):
+            return "inline_search_id_absent_from_readback"
+        if any(i["kind"] == "search_excerpt" for i in group["items"]):
+            return "saved_excerpt_without_inline_id"
+        if group["items"]:
+            return "unknown"
+        if group["status"] == "unavailable":
+            failure, = group["unavailable"]
+            if failure["owner"] == "search_gateway":
+                code = failure["reason"].partition(":")[0]
+                return {"owner_timeout": "search_timeout", "http_401": "search_access_denied",
+                        "http_403": "search_access_denied", "owner_unconfigured": "search_unconfigured",
+                        "owner_unreachable": "search_unreachable",
+                        "search_incomplete": "search_incomplete"}.get(code, "search_unavailable")
+        if group["status"] == "empty" and not group.get("truncated"):
+            reason = group.get("reason")
+            if reason in ("no_question", "search_no_results", "search_candidates_rejected",
+                          "search_no_usable_excerpt"):
+                return reason
+            return "empty_without_known_reason"
+        return "unknown"
+    except (RuntimeError, AttributeError, KeyError, TypeError, ValueError):
+        return "snapshot_unavailable"
+
+
 def run(fetch, after, source="constant"):
     demands_after, cited, seen = set(), {}, set()
     references = set()
     counts = dict(redacted=0, test=0, non_search=0, unresolved=0, visible=0)
+    non_search_kinds = {}
+    sample = None
     truncated = False
     complete = True
     for rows, summary, page_complete in _pages(fetch):
@@ -158,6 +225,16 @@ def run(fetch, after, source="constant"):
                 counts[category] += 1
                 if category == "visible":
                     cited.setdefault(demand, set()).add(row["ref_id"])
+                elif category == "non_search":
+                    kind = row.get("ref_kind")
+                    if kind not in NON_SEARCH_KINDS:
+                        kind = "other"
+                    non_search_kinds[kind] = non_search_kinds.get(kind, 0) + 1
+                    parts = by.get("parts")
+                    persona = parts.get("persona_id") if isinstance(parts, dict) else None
+                    if (sample is None and by.get("source") == "research_demands"
+                            and isinstance(persona, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", persona)):
+                        sample = (persona, demand, when)
     report = {"after": after.isoformat(), "after_source": source,
               "citation_counts": counts, "references_truncated": truncated, "counts_complete": complete,
               "research_demands_citing_after_release": len(demands_after) if complete else None,
@@ -173,6 +250,12 @@ def run(fetch, after, source="constant"):
             report["reason"] = "incomplete_research_demand_citations"
     elif report["skipped"]:
         report["reason"] = NO_DEMAND
+    elif not cited:
+        report["reason"] = "no_verified_search_excerpt"
+        if counts["non_search"] == sum(counts.values()):
+            report["reason"] = "only_non_search_citations"
+            report["non_search_kinds"] = non_search_kinds
+            report["sample_snapshot_reason"] = _snapshot_reason(fetch, *sample) if sample else "snapshot_unavailable"
     return report
 
 
