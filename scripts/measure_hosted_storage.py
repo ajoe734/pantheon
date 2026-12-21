@@ -3,7 +3,7 @@
 
 RC3 WP3.3 of docs/operations/remediation-plan-20261117.md.
 
-Two modes:
+Two read-only measurement modes:
 
   collect   Runs on the CI runner. Sends ONE fixed read-only script to the hosted VM through
             scripts/dev_vm_ssh.sh (``bash -s`` on stdin) and writes the raw output to a file.
@@ -20,11 +20,15 @@ Two modes:
             /data mount cannot be read, or /data/source-ingest free space is below the source
             guard floor or unmeasured; 0 otherwise.
 
+Separate local maintenance: sweep-local checks one named temporary sibling under the owner lock.
+Only explicit --apply removes an eligible file. This command has no SSH or collection path.
+
 Growth of the measurement itself: one JSON report per day, kept by workflow artifact retention.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import posixpath
 import re
@@ -205,38 +209,71 @@ $(printf '%s\n' "$ordered_mounts" | grep -F '|/data/source-ingest|'; printf '%s\
 EOF_CAPACITY
 
 echo "@@files"
-declare -A mount_scanned=()
+declare -A mount_scanned=() timed_out=()
 mount_report=""
 scan_start=$SECONDS
 if [ -n "$mount_candidates" ]; then
-  sorted_mounts="$(printf '%s' "$mount_candidates" | LC_ALL=C sort -t'|' -k1,1 -k2,2 -k3,3)"
+  # Keep writable views canonical. Within each group, scan the large source last.
+  sorted_mounts="$(printf '%s\n' "$ordered_mounts" | awk -F'|' '
+    { print $1, ($2 == "/data/source-ingest" ? 1 : 0), NR, $0 }
+  ' | sort -k1,1n -k2,2n -k3,3n | cut -d" " -f4-)"
   while IFS='|' read -r rw_rank dst c svc mtype mkey mrw; do
     [ -n "$dst" ] || continue
     if [ -n "${mount_scanned["$mkey"]:-}" ]; then
       mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|deduplicated|0"$'\n'
       continue
     fi
-    if [ $((SECONDS - scan_start)) -ge 240 ]; then
-      # Total scan budget exhausted: report truthfully as unreadable (124) so coverage stays red.
+    # Never restart a timed-out tree through every container sharing it.
+    remaining=$((360 - (SECONDS - scan_start)))
+    if [ "$remaining" -le 0 ] || [ -n "${timed_out["$mkey"]:-}" ]; then
       mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|unreadable|124"$'\n'
       continue
     fi
-    out="$(timeout -k 2 60 docker exec "$c" sh -c '
+    budget=60
+    [ "$dst" != /data/source-ingest ] || budget=240
+    [ "$remaining" -ge "$budget" ] || budget=$remaining
+    # Stream large listings. Only a matching success marker commits their metadata.
+    echo "@@scan"
+    timeout -k 2 "$budget" docker exec "$c" sh -c '
       m="$1"; c="$2"
-      [ -e "$m" ] || exit 2
+      [ -e "$m" ] && [ ! -L "$m" ] || exit 2
       if [ -d "$m" ]; then
         [ -r "$m" ] && [ -x "$m" ] || exit 13
       fi
-      if find / -maxdepth 0 -ignore_readdir_race -printf "" >/dev/null 2>&1; then
+      find "$m" -maxdepth 0 -ignore_readdir_race -printf "" >/dev/null 2>&1
+      find_rc=$?
+      if [ "$find_rc" -eq 0 ]; then
         exec find "$m" -xdev -ignore_readdir_race -type f -printf "${c}\t%s\t%T@\t%p\t%D\t%i\n"
       fi
       tab="$(printf "\t")"
-      exec find "$m" -xdev -type f -exec stat -c "${c}${tab}%s${tab}%Y${tab}%n${tab}%d${tab}%i" {} +
-    ' sh "$dst" "$c" 2>/dev/null)"
+      fmt="${c}${tab}%s${tab}%Y${tab}%n${tab}%d${tab}%i"
+      command -v stat >/dev/null || exit 127
+      if [ "$find_rc" -ne 127 ] && command -v find >/dev/null; then
+        exec find "$m" -xdev -type f -exec stat -c "$fmt" {} +
+      fi
+      # Minimal MinIO images may have sh and stat but no find. Include dotfiles,
+      # stay on the mount device and never follow links or open file bodies.
+      device="$(stat -c %d "$m")" || exit 1
+      walk() {
+        [ ! -L "$1" ] || return 0
+        dev="$(stat -c %d "$1")" || exit 1
+        [ "$dev" = "$device" ] || return 0
+        if [ -f "$1" ]; then
+          stat -c "$fmt" "$1" || exit 1
+        elif [ -d "$1" ]; then
+          [ -r "$1" ] && [ -x "$1" ] || exit 13
+          for item in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ -e "$item" ] || continue
+            walk "$item"
+          done
+        fi
+        return 0
+      }
+      walk "$m"
+    ' sh "$dst" "$c" 2>/dev/null
     rc=$?
-    if [ -n "$out" ]; then
-      printf '%s\n' "$out"
-    fi
+    printf '\n@@scan_end %s\n' "$rc"
+    [ "$rc" -ne 124 ] || timed_out["$mkey"]=1
     if [ "$rc" -eq 0 ]; then
       mount_scanned["$mkey"]=1
       mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|scanned|0"$'\n'
@@ -296,8 +333,16 @@ def collect(output: Path, transport: Path) -> None:
 def _sections(raw: str) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     cur: list[str] | None = None
+    pending = None
     for line in raw.splitlines():
-        if line.startswith("@@"):
+        if line == "@@scan":
+            pending = []
+            cur = pending
+        elif line.startswith("@@scan_end "):
+            if pending is not None and line == "@@scan_end 0":
+                out.setdefault("files", []).extend(pending)
+            pending = cur = None
+        elif line.startswith("@@"):
             cur = out.setdefault(line[2:].strip(), [])
         elif cur is not None and line.strip():
             cur.append(line)
@@ -734,6 +779,8 @@ def parse_collection(raw: str) -> dict:
     now = int(float((sec.get("time") or ["0"])[0]))
     mounts = parse_mounts(sec.get("mounts", []))
     mount_errors = parse_mount_errors(sec.get("mount_errors", []))
+    if "@@scan\n" in raw and "@@mounts" not in raw:
+        mount_errors.append({"stage": "scan_incomplete", "container_id": "-", "exit_code": None})
     diagnostics = []
     for line in sec.get("diagnostics", []):
         p = line.split("|")
@@ -860,10 +907,10 @@ def entry_id(entry: dict) -> str:
     return f"{entry['kind']}:{entry.get('name') or entry.get('pattern')}"
 
 
-def _entry_matches(entry: dict, key: str) -> bool:
-    if "pattern" in entry:
-        return re.fullmatch(entry["pattern"], key) is not None
-    return entry.get("name") == key
+def _legacy_paper_state(path: str) -> bool:
+    """Verify the fleet reconciler's per-binding slug and digest, never a wildcard directory."""
+    match = re.fullmatch(r"/data/runtime/paper-performance/(rb-[0-9a-f]{32})-([0-9a-f]{12})\.json", path)
+    return bool(match and hashlib.sha256(match[1].encode()).hexdigest()[:12] == match[2])
 
 
 def _finding(kind: str, entry: dict | None, **extra) -> dict:
@@ -912,8 +959,18 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
     # canonical cap and historical-comparison attribution.
     sums: dict[str, dict] = {}
     unmatched, orphans = [], []
-    compose = [e for e in entries if e["kind"] == "compose_path"]
-    named = [e for e in entries if e["kind"] in ("jsonl", "sqlite")]
+    # Index exact names once instead of comparing every source file with the entire manifest.
+    exact = {}
+    patterns = []
+    for entry in entries:
+        if entry["kind"] in ("compose_path", "jsonl", "sqlite"):
+            full = entry["kind"] == "compose_path"
+            if "pattern" in entry:
+                patterns.append((full, re.compile(entry["pattern"]), entry))
+            else:
+                exact.setdefault((full, entry["name"]), []).append(entry)
+    legacy = next((e for e in manifest.get("runtime_budgets", [])
+                   if e.get("name") == "Legacy paper binding ledgers"), None)
     for f in data["files"]:
         paths = f.get("paths") or [f["path"]]
         if any(TEMP_RE.search(p) for p in paths) and now - f["mtime"] > ORPHAN_TEMP_AGE_SECONDS:
@@ -922,13 +979,15 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         matched_by_id: dict[str, dict] = {}
         for p in paths:
             base_path = SIDECAR_RE.sub("", p)
-            for e in compose:
-                if _entry_matches(e, base_path):
-                    matched_by_id.setdefault(entry_id(e), e)
             base_name = posixpath.basename(base_path)
-            for e in named:
-                if _entry_matches(e, base_name):
+            for key in ((True, base_path), (False, base_name)):
+                for e in exact.get(key, ()):
                     matched_by_id.setdefault(entry_id(e), e)
+            for full, pattern, e in patterns:
+                if pattern.fullmatch(base_path if full else base_name):
+                    matched_by_id.setdefault(entry_id(e), e)
+            if legacy and _legacy_paper_state(p):
+                matched_by_id.setdefault(entry_id(legacy), legacy)
         if not matched_by_id:
             if now - f["mtime"] > UNKNOWN_AGE_SECONDS:
                 unmatched.append(f)
@@ -1098,6 +1157,81 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
     }
 
 
+# The operator reviews one exact sibling locally. Neither daily command calls
+# this path. Never infer ownership from the broad TEMP_RE used for reporting.
+_STORE_LOCKS = {
+    "incidents": {"incidents.json", "delivered_suggestions.json", "downstream_pending_work.json"},
+    "reconciliation-drift": {"drift_evaluations.json", "alert_handoffs.json", "reconciliation_records.json",
+                             "drift_reports.json", "work_claims.json", "worker_states.json",
+                             "consumer-worker-state.json", "incident-listener-state.json"},
+    "evolution": {"decisions.json", "proposal_delivery_inbox.json", "programs.json"},
+    "governance": {"freeze_orders.json", "rollbacks.json", "human_gate_decisions.json",
+                   "consultation_handoffs.json"},
+}
+
+
+def _writer_lock(target: Path) -> str | None:
+    directory, name = target.parent.name, target.name
+    # MemberVirtualBooks.observe uses a trailing lock. The ledger and lifecycle
+    # outbox have no such fence: only the fleet may sweep them on retirement.
+    if directory == "paper-performance":
+        suffix = ".lifecycle-outbox.json.member-books.json"
+        if name.endswith(suffix) and _legacy_paper_state("/data/runtime/paper-performance/" + name[:-len(suffix)]):
+            return name + ".lock"
+    if name in _STORE_LOCKS.get(directory, ()):
+        suffix = "flock" if directory == "governance" or name == "programs.json" else "lock"
+        return f".{name}.{suffix}"
+    return None
+
+
+def sweep_local_temp(target: Path, sibling: str, *, apply: bool = False) -> str:
+    """Check one local candidate under the writer's existing exclusive lock."""
+    import fcntl
+    import os
+    import stat
+    import time
+
+    lock = _writer_lock(target)
+    if not lock or target.parent.absolute() != target.parent.resolve():
+        return "unknown_owner"
+    name = re.escape(target.name)
+    if target.name in {"decisions.json", "proposal_delivery_inbox.json"}:
+        pattern = rf"\.{name}\.[a-z0-9_]{{8}}\.tmp"  # NamedTemporaryFile
+    else:
+        pattern = rf"\.?{name}(?:\.[0-9a-f]{{32}})?\.tmp"
+    if target.parent.name == "reconciliation-drift":
+        # Releases before the deterministic name used Python's 8-character suffix.
+        pattern += rf"|\.{name}\.[a-z0-9_]{{8}}\.tmp"
+    if not re.fullmatch(pattern, sibling):
+        return "unknown_sibling"
+    candidate = target.with_name(sibling)
+    lock_path = target.with_name(lock)
+    try:
+        with os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            owner, real, temp = os.fstat(guard.fileno()), target.lstat(), candidate.lstat()
+            if (not all(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 for s in (owner, real, temp))
+                    or real.st_size == 0 or len({owner.st_uid, real.st_uid, temp.st_uid}) != 1):
+                return "unsafe_identity"
+            if time.time_ns() - temp.st_mtime_ns <= ORPHAN_TEMP_AGE_SECONDS * 10**9:
+                return "recent"
+            if temp.st_mtime_ns >= real.st_mtime_ns:
+                return "possible_recovery"
+            if not apply:
+                return "eligible"
+            with os.fdopen(os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.fstat(handle.fileno()) != temp or any(
+                    path.lstat() != snapshot for path, snapshot in
+                    ((lock_path, owner), (target, real), (candidate, temp))
+                ):
+                    return "changed"
+                candidate.unlink()
+            return "removed"
+    except OSError:
+        return "busy_or_unavailable"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1109,7 +1243,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--output", required=True, type=Path)
     r.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     r.add_argument("--previous", type=Path)
+    local = sub.add_parser("sweep-local", help="check one local sibling, never connect to hosted")
+    local.add_argument("target", type=Path)
+    local.add_argument("sibling", help="exact basename of the temporary sibling")
+    local.add_argument("--apply", action="store_true")
     args = ap.parse_args(argv)
+    if args.cmd == "sweep-local":
+        outcome = sweep_local_temp(args.target, args.sibling, apply=args.apply)
+        print(outcome)
+        return 0 if outcome in {"eligible", "removed"} else 1
     if args.cmd == "collect":
         collect(args.output, args.transport)
         return 0
