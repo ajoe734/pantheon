@@ -496,6 +496,7 @@ def test_trading_pulse_routes_require_read_authentication() -> None:
 # --- BFF-TRADING-PULSE-CURRENT-FLEET-20261105 -------------------------------
 from services.control_plane.bff.management_read_models.service import (  # noqa: E402
     ManagementService,
+    read_strategy_runtime_truth,
 )
 
 
@@ -773,6 +774,53 @@ class _OperatorStore:
 
 def _operator_pulse(store):
     return ManagementService(read_store=store).get_trading_pulse(snapshot_at=SNAP)
+
+
+def test_rejected_ledger_pnl_cannot_contribute_to_a_valid_peer_total(monkeypatch):
+    from services.control_plane.bff.management_read_models import service
+
+    store = _OperatorStore()
+    store.bindings[0]["strategy_id"] = "s1"
+    store.records[0].update(pnl=95, ledger_fill_count=4, _valuation_failure={"code": "marks_unavailable"})
+    store.records[1].update(pnl=7, ledger_fill_count=1)
+    extract = service.extract_binding_ledger_performance
+    reason = "ledger_valuation_fill_count_mismatch"
+
+    def reject_old_sample(binding, raw, **kwargs):
+        result = extract(binding, raw, **kwargs)
+        if binding["runtime_binding_id"] == "b-p1":
+            result.update(pnl=None, realized_pnl=195, has_valued_sample=False,
+                          valuation_status="unavailable", valuation_failure_reason=reason,
+                          unavailable_reasons={"pnl": reason})
+        return result
+
+    monkeypatch.setattr(service, "extract_binding_ledger_performance", reject_old_sample)
+    data = _operator_pulse(store)["data"]
+    row = next(r for r in data["runtime_rows"] if r["persona_id"] == "p1")
+    strategy = read_strategy_runtime_truth(store, SNAP)["by_strategy"]["s1"]
+    assert row["telemetry_summary"]["metrics"]["pnl"] is strategy["pnl"] is None
+    assert row["performance_context"]["metric_reasons"]["pnl"] == strategy["metricsReason"] == reason
+    assert row["performance_context"]["valuation_failure_reason"] == reason
+    assert row["realized_pnl"] == 195
+    assert data["summary"]["total_pnl"] == 7
+    assert data["summary"]["pnl_groups"][0]["covered_runtime_count"] == 1
+    assert store.records[0]["pnl"] == 95
+
+
+@pytest.mark.parametrize("status", ["unavailable", "last_valued_sample"])
+def test_pulse_keeps_legacy_scalar_and_last_valued_sample(status):
+    store = _OperatorStore()
+    store.bindings[0]["strategy_id"] = "s1"
+    store.records[0].update(pnl=95)
+    if status == "last_valued_sample":
+        store.records[0].update(initial_cash=1000, portfolio_value=1095,
+                                _valuation_failure={"code": "marks_unavailable"})
+    data = _operator_pulse(store)["data"]
+    row = next(r for r in data["runtime_rows"] if r["persona_id"] == "p1")
+    strategy = read_strategy_runtime_truth(store, SNAP)["by_strategy"]["s1"]
+    assert row["performance_context"]["valuation_status"] == status
+    assert row["telemetry_summary"]["metrics"]["pnl"] == strategy["pnl"] == data["summary"]["total_pnl"] == 95
+    assert strategy["metricsAsOf"] == SNAP and strategy["metricsReason"] is None
 
 
 @pytest.mark.parametrize("surface", ["pulse", "rankings", "cockpit"])

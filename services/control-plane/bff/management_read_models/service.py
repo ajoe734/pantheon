@@ -2256,6 +2256,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     valuation_failure = raw.get("_valuation_failure")
     ledger_perf = extract_binding_ledger_performance(
         {
+            "tenant_id": row.get("tenant_id"),
             "runtime_id": row.get("runtime_id"),
             "runtime_binding_id": row.get("runtime_binding_id"),
             "persona_id": row.get("persona_id"),
@@ -2266,7 +2267,18 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
         raw,
         snapshot_at=snap,
     )
-    if ledger_perf["has_valued_sample"]:
+    # A projected scalar may echo a rejected observation. An incomplete
+    # valuation alone (e.g. legacy telemetry without capital) is not a veto.
+    pnl_reason = ledger_perf["unavailable_reasons"].get("pnl")
+    rejected = not ledger_perf["has_valued_sample"] and pnl_reason in {
+        "ledger_valuation_fill_count_mismatch", "ledger_valuation_fill_count_unavailable",
+        "ledger_book_account_mismatch", "ledger_book_revision_mismatch",
+        "binding_mismatch", "mixed_currency_without_fx",
+    }
+    if rejected:
+        metrics["pnl"] = None
+        reasons["pnl"] = pnl_reason
+    elif ledger_perf["has_valued_sample"]:
         if metrics.get("pnl") is None and ledger_perf["pnl"] is not None:
             metrics["pnl"] = ledger_perf["pnl"]
         if not ctx.get("pnl_at") and ledger_perf["as_of"]:
@@ -2290,6 +2302,8 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
                 row["telemetry_summary"]["pnl_currency_status"] = currency_status
                 row["telemetry_summary"]["pnl_currency_reason"] = currency_reason
     row["initial_cash"] = ledger_perf["initial_cash"]
+    if ledger_perf["realized_pnl"] is not None:
+        row["realized_pnl"] = ledger_perf["realized_pnl"]
     row["portfolio_value"] = ledger_perf["portfolio_value"]
     row["cash"] = ledger_perf["cash"]
     row["return"] = ledger_perf["return"]
@@ -2306,7 +2320,9 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     ctx["valuation_status"] = ledger_perf["valuation_status"]
     ctx["valuation_failure_reason"] = ledger_perf["valuation_failure_reason"]
 
-    if isinstance(valuation_failure, dict) and valuation_failure:
+    if rejected:
+        ctx["valuation_failure_reason"] = pnl_reason
+    elif isinstance(valuation_failure, dict) and valuation_failure:
         failure_code = valuation_failure.get("code") or valuation_failure.get("status")
         ctx["valuation_failure_reason"] = failure_code
         if not ledger_perf["has_valued_sample"]:
@@ -2475,8 +2491,13 @@ def read_strategy_runtime_truth(
         if not isinstance(sid, str) or not sid.strip():
             continue
         raw = _pulse_binding_telemetry(binding, index, snapshot_at)
-        row: Dict[str, Any] = {"runtime_binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or ""),
-                               "telemetry_summary": _project_runtime_state_telemetry_summary(raw)}
+        row: Dict[str, Any] = {
+            "runtime_binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or ""),
+            "runtime_id": _trading_pulse_runtime_id(binding),
+            "tenant_id": binding.get("tenant_id"),
+            "capital_pool_id": binding.get("capital_pool_id"),
+            "telemetry_summary": _project_runtime_state_telemetry_summary(raw),
+        }
         _pulse_performance(row, raw, snapshot_at)
         metrics, ctx = _trading_pulse_metric_map(row), row["performance_context"]
         reasons = ctx.get("metric_reasons") or {}
