@@ -1275,6 +1275,7 @@ def _raw_pnl_is_after_cutoff(
     if raw_pnl_at_dt is not None and raw_pnl_at_dt > snapshot_dt:
         return raw_pnl_at_dt, True
     raw_pnl_obs = raw.get("pnl_observed_at")
+    raw_pnl_obs_in_cutoff = False
     if raw_pnl_obs not in (None, ""):
         if _explicit_mark_timestamp_reason(
             raw_pnl_obs,
@@ -1282,6 +1283,7 @@ def _raw_pnl_is_after_cutoff(
             invalid_reason="mark_observed_at_invalid",
         ) is not None:
             return raw_pnl_at_dt, True
+        raw_pnl_obs_in_cutoff = True
 
     scoped_obs = [
         obs
@@ -1346,17 +1348,25 @@ def _raw_pnl_is_after_cutoff(
                 return False
             mark_at_val = next((mark.get(k) for k in _MARK_TIME_KEYS if mark.get(k) not in (None, "")), None)
             mark_at_dt = parse_rfc3339(mark_at_val) if mark_at_val is not None else None
-            if mark_at_dt is None or mark_at_dt > raw_pnl_at_dt:
+            if _mark_entry_cutoff_reason(mark, snapshot_dt)[0] is None:
                 return False
-            if (
-                require_open_match
-                and open_pos_keys
-                and mark_keys
-                and mark_keys.isdisjoint(open_pos_keys)
-                and mark_at_dt < raw_pnl_at_dt
-            ):
+            if mark_at_dt is not None and mark_at_dt == raw_pnl_at_dt:
+                return True
+            if mark_at_dt is not None and mark_at_dt < raw_pnl_at_dt:
+                if (
+                    require_open_match
+                    and open_pos_keys is not None
+                    and mark_keys
+                    and mark_keys.isdisjoint(open_pos_keys)
+                ):
+                    return False
+                return True
+            # Later or invalid post-cutoff mark supersedes single-slot mark provenance.
+            if raw_pnl_obs_in_cutoff:
                 return False
-            return _mark_entry_cutoff_reason(mark, snapshot_dt)[0] is not None
+            if open_pos_keys is not None:
+                return bool(open_pos_keys and mark_keys and not mark_keys.isdisjoint(open_pos_keys))
+            return not require_open_match
 
         raw_marks_map = raw.get("_marks_by_symbol")
         if isinstance(raw_marks_map, Mapping):
@@ -1391,40 +1401,60 @@ def _raw_pnl_is_after_cutoff(
                 if _mark_taints_unpaired_scalar(mark, mark_keys=mark_keys, require_open_match=False):
                     return raw_pnl_at_dt, True
 
-        raw_positions = raw.get("positions")
-        if isinstance(raw_positions, list):
-            for pos in raw_positions:
-                if not isinstance(pos, Mapping):
-                    continue
-                raw_qty = pos.get("quantity") if pos.get("quantity") is not None else pos.get("net_quantity")
-                qty = finite_number(raw_qty)
-                if qty is not None and abs(qty) <= 1e-12:
-                    continue
-                pos_keys = set(_position_lookup_keys(pos))
-                if _mark_taints_unpaired_scalar(pos, mark_keys=pos_keys, require_open_match=False):
-                    return raw_pnl_at_dt, True
-                nested_mark = pos.get("mark")
-                if isinstance(nested_mark, Mapping):
-                    inherited = {
-                        k: pos.get(k)
-                        for k in (
-                            "tenant_id",
-                            "runtime_id",
-                            "capital_pool_id",
-                            "pool_id",
-                            "persona_id",
-                            "servant_persona_id",
-                            "runtime_binding_id",
-                            "binding_id",
-                        )
-                        if pos.get(k) not in (None, "")
-                    }
-                    if _mark_taints_unpaired_scalar(
-                        {**inherited, **nested_mark},
-                        mark_keys=pos_keys,
-                        require_open_match=False,
-                    ):
+        def _check_compact_open_position(pos: Mapping[str, Any], *, fallback_symbol: str = "") -> bool:
+            raw_qty = pos.get("quantity") if pos.get("quantity") is not None else pos.get("net_quantity")
+            qty = finite_number(raw_qty)
+            if qty is not None and abs(qty) <= 1e-12:
+                return False
+            pos_keys = set(_position_lookup_keys(pos, fallback_symbol=fallback_symbol))
+            if _mark_taints_unpaired_scalar(pos, mark_keys=pos_keys, require_open_match=False):
+                return True
+            nested_mark = pos.get("mark")
+            if isinstance(nested_mark, Mapping):
+                inherited = {
+                    k: pos.get(k)
+                    for k in (
+                        "tenant_id",
+                        "runtime_id",
+                        "capital_pool_id",
+                        "pool_id",
+                        "persona_id",
+                        "servant_persona_id",
+                        "runtime_binding_id",
+                        "binding_id",
+                    )
+                    if pos.get(k) not in (None, "")
+                }
+                if _mark_taints_unpaired_scalar(
+                    {**inherited, **nested_mark},
+                    mark_keys=pos_keys,
+                    require_open_match=False,
+                ):
+                    return True
+            return False
+
+        perf = raw.get("performance_telemetry") if isinstance(raw.get("performance_telemetry"), Mapping) else None
+        for container in (raw, perf):
+            if not isinstance(container, Mapping):
+                continue
+            for key in _TELEMETRY_POSITION_COLLECTION_KEYS:
+                for pos in _iter_position_mappings(container.get(key), preserve_map_symbol=True):
+                    if _check_compact_open_position(pos):
                         return raw_pnl_at_dt, True
+            for key in _TELEMETRY_SINGLE_POSITION_KEYS:
+                value = container.get(key)
+                if isinstance(value, Mapping) and _check_compact_open_position(value):
+                    return raw_pnl_at_dt, True
+
+        raw_by_underlying = raw.get("positions_by_underlying")
+        if isinstance(raw_by_underlying, Mapping):
+            for sym_key, group in raw_by_underlying.items():
+                if isinstance(group, Mapping) and isinstance(group.get("instruments"), list):
+                    for inst in group["instruments"]:
+                        if isinstance(inst, Mapping) and _check_compact_open_position(
+                            inst, fallback_symbol=str(sym_key)
+                        ):
+                            return raw_pnl_at_dt, True
 
     return raw_pnl_at_dt, False
 
