@@ -232,7 +232,7 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 ```sh
 # 1. Pantheon dev_plan 單元與整合測試（含隔離 board.py 副本）
 adapter=$(mktemp -d)
-cp "$HOME/.local/share/development-supervisor/active/"{board,plan}.py "$adapter/"
+cp "$HOME/.local/share/development-supervisor/active/"*.py "$adapter/"
 AI_NAME=Codex DEV_PLAN_BOARD_DIR="$adapter" timeout 90 \
   .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py
 

@@ -53,6 +53,10 @@
     {
       "section": "Section 5 delivery status note",
       "change": "Clarified that PR #9118 (WP-U6) merged to origin/dev (pending runtime promotion) and local development-supervisor/active switched to 20261221-u3u4u5 after the original snapshot, while this document itself modifies no code or guardrails."
+    },
+    {
+      "section": "Section 5 isolated verification command",
+      "change": "Fixed line 235 from `cp \"$HOME/.local/share/development-supervisor/active/\"{board,plan}.py \"$adapter/\"` to `cp \"$HOME/.local/share/development-supervisor/active/\"*.py \"$adapter/\"` because development-supervisor release 20261221-u3u4u5 board.py:10-11 also imports recheck and continuation (previously failing with ModuleNotFoundError: recheck at test_dev_plan.py:513 test_external_board_transaction)."
     }
   ],
   "verified_references": {
@@ -138,6 +142,14 @@
       "location": "board.py:16, 21, 255",
       "finding": "REGISTERED_DEV_REPOS is ('pantheon', 'execute-plans'), whereas .orchestrator/multi_repo_registry.py:validate_task_repository_scope returns canonical repo id 'execute_plans' (underscore). As a result, execute-plans tasks still fail _task_repo_scope with 'wrong actor or project'.",
       "recommended_owner_lane": "WP-U3 / development-supervisor"
+    },
+    {
+      "severity": "medium",
+      "scope": "outside_task_scope",
+      "component": "docs/operations/supervisor-dev-plan.md",
+      "location": "docs/operations/supervisor-dev-plan.md:69",
+      "finding": "Isolated verification snippet also copies only {board,plan}.py instead of *.py, omitting recheck.py and continuation.py required by development-supervisor release 20261221-u3u4u5 board.py:10-11. Left untouched because docs/operations/supervisor-dev-plan.md is outside DEV-TOOLING-UNBLOCK-DOC-20261221 declared artifacts; track via coordination.",
+      "recommended_owner_lane": "coordination / supervisor-dev-plan doc follow-up"
     }
   ],
   "validation": [
@@ -155,6 +167,21 @@
       "command": "python3 scripts/git/check_commit_trailers.py --skip-merge --delivery-class auto --range origin/dev..HEAD (after Commit 1)",
       "exit_code": 0,
       "summary": "Commit 9dd593d74a3315df21b359ccfa76d85168ebf8aa passed as delivery_class=product with Author ajoe734 <bjoe734@gmail.com> preserved."
+    },
+    {
+      "command": "adapter=$(mktemp -d); trap 'rm -rf \"$adapter\"' EXIT; cp \"$HOME/.local/share/development-supervisor/active/\"*.py \"$adapter/\"; AI_NAME=Codex DEV_PLAN_BOARD_DIR=\"$adapter\" timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py",
+      "exit_code": 0,
+      "summary": "315 passed, 6 skipped in 45.54s (isolated adapter copied with *.py including recheck.py and continuation.py)."
+    },
+    {
+      "command": "python3 -m unittest discover -s \"$HOME/.local/share/development-supervisor/active\" -p 'test_*.py'",
+      "exit_code": 0,
+      "summary": "Ran 351 tests in 1.418s — OK."
+    },
+    {
+      "command": "python3 -m json.tool docs/deployment/evidence/DEV-TOOLING-UNBLOCK-DOC-20261221/evidence.json >/dev/null",
+      "exit_code": 0,
+      "summary": "Valid JSON syntax verified after updating diff summary, residual findings, and validation results."
     }
   ],
   "runtime_budget": {
