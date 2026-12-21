@@ -453,6 +453,8 @@ def test_state_verdict_and_summary_keep_skipped_and_advisory_exit_separate(tmp_p
 
     skip_verdict, skip_out, skip_md = _run_case("skipped_only", [("skip", 77)], served)
     assert skip_verdict["counts"] == {"passed": 0, "failed": 0, "skipped": 1, "total": 1}
+    assert skip_verdict["probes"][0]["status"] == "skipped"
+    assert skip_verdict["skipped"] == [{"id": "probe:skip", "owner": "OWN-skip", "exit_code": 77}]
     assert skip_out["passed_count"] == "0"
     assert skip_out["failed_count"] == "0"
     assert skip_out["skipped_count"] == "1"
@@ -541,3 +543,83 @@ def test_state_workflow_separates_execution_upload_and_verdict_summary(tmp_path)
     assert ok_outputs["stage_exit_code"] == "0"
     assert ok_outputs["verdict_present"] == "true"
     assert "execution error" not in ok_summary
+
+    miss_outputs, miss_summary = _exec_stub("missing_verdict", "import sys\nsys.exit(0)\n")
+    assert miss_outputs["stage_exit_code"] == "0"
+    assert miss_outputs["verdict_present"] == "false"
+    assert "unavailable" in miss_summary
+    assert "stage command exit code: `0`" in miss_summary
+    assert "verdict file present: `false`" in miss_summary
+
+    def _exec_summary(case_name: str, extra_env: dict[str, str]) -> str:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True)
+        sum_file = case_dir / "github_summary.md"
+        run_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(case_dir),
+            "GITHUB_STEP_SUMMARY": str(sum_file),
+            "STAGE_EXIT_CODE": "0",
+            "VERDICT_PRESENT": "true",
+            "STATE_VERDICT": "passed",
+            "PASSED_COUNT": "0",
+            "FAILED_COUNT": "0",
+            "SKIPPED_COUNT": "0",
+            "UPLOAD_OUTCOME": "success",
+            **extra_env,
+        }
+        done = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", summary_step["run"]],
+            cwd=case_dir, env=run_env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        return sum_file.read_text(encoding="utf-8")
+
+    failed_sum = _exec_summary("sum_failed_upload_ok", {
+        "STATE_VERDICT": "failed",
+        "PASSED_COUNT": "1",
+        "FAILED_COUNT": "1",
+        "SKIPPED_COUNT": "1",
+        "UPLOAD_OUTCOME": "success",
+    })
+    assert "artifact upload outcome: `success` (separate from state verdict)" in failed_sum
+    assert "state verdict: `failed` (passed=`1`, failed=`1`, skipped=`1`)" in failed_sum
+
+    skipped_sum = _exec_summary("sum_skipped_only_upload_ok", {
+        "STATE_VERDICT": "passed",
+        "PASSED_COUNT": "0",
+        "FAILED_COUNT": "0",
+        "SKIPPED_COUNT": "1",
+        "UPLOAD_OUTCOME": "success",
+    })
+    assert "artifact upload outcome: `success` (separate from state verdict)" in skipped_sum
+    assert "passed=`0`, failed=`0`, skipped=`1`" in skipped_sum
+
+    missing_verdict_sum = _exec_summary("sum_missing_verdict_stale_passed", {
+        "VERDICT_PRESENT": "false",
+        "STATE_VERDICT": "passed",
+        "UPLOAD_OUTCOME": "success",
+    })
+    assert "artifact upload outcome: `success` (separate from state verdict)" in missing_verdict_sum
+    assert "state verdict: `unavailable`" in missing_verdict_sum
+
+    nonzero_rc_sum = _exec_summary("sum_nonzero_rc_stale_passed", {
+        "STAGE_EXIT_CODE": "2",
+        "VERDICT_PRESENT": "true",
+        "STATE_VERDICT": "passed",
+        "UPLOAD_OUTCOME": "success",
+    })
+    assert "artifact upload outcome: `success` (separate from state verdict)" in nonzero_rc_sum
+    assert "state verdict: `unavailable`" in nonzero_rc_sum
+
+    upload_fail_sum = _exec_summary("sum_upload_fail_verdict_passed", {
+        "STAGE_EXIT_CODE": "0",
+        "VERDICT_PRESENT": "true",
+        "STATE_VERDICT": "passed",
+        "PASSED_COUNT": "2",
+        "FAILED_COUNT": "0",
+        "SKIPPED_COUNT": "0",
+        "UPLOAD_OUTCOME": "failure",
+    })
+    assert "artifact upload outcome: `failure` (separate from state verdict)" in upload_fail_sum
+    assert "state verdict: `passed` (passed=`2`, failed=`0`, skipped=`0`)" in upload_fail_sum

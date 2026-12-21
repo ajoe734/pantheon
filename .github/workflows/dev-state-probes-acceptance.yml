@@ -195,11 +195,15 @@ jobs:
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
         run: |
           if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            effective_verdict="${STATE_VERDICT}"
+            if [[ "${STAGE_EXIT_CODE}" != "0" || "${VERDICT_PRESENT}" != "true" ]]; then
+              effective_verdict="unavailable"
+            fi
             {
               echo "### Workflow execution vs. state verdict"
               echo "- artifact upload outcome: \`${UPLOAD_OUTCOME}\` (separate from state verdict)"
               echo "- stage process exit code: \`${STAGE_EXIT_CODE}\`, verdict artifact present: \`${VERDICT_PRESENT}\` (job exits 0 advisory)"
-              echo "- state verdict: \`${STATE_VERDICT}\` (passed=\`${PASSED_COUNT}\`, failed=\`${FAILED_COUNT}\`, skipped=\`${SKIPPED_COUNT}\`)"
+              echo "- state verdict: \`${effective_verdict}\` (passed=\`${PASSED_COUNT}\`, failed=\`${FAILED_COUNT}\`, skipped=\`${SKIPPED_COUNT}\`)"
             } >> "${GITHUB_STEP_SUMMARY}"
           fi
       - name: Remove SSH credentials and trusted command path
