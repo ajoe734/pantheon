@@ -1,6 +1,7 @@
 {
   "task_id": "BE-PLUGIN-120-REGISTRY-RELEASE-20261221",
   "owner": "Codex2",
+  "assigned_reviewer": "Antigravity",
   "scope": "Source release only. No hosted activation, deployment or acceptance.",
   "frontend": {
     "repo": "ajoe734/execute-plans",
@@ -91,6 +92,11 @@
     "created_at": "2026-12-21T00:00:00Z"
   },
   "verification": {
+    "review_refresh": {
+      "backend_commit": "8605f11ac737421a844ee70b439bef96e7a3631b",
+      "dev_base": "aa7d1b791e643c79be833e35c9f19b7b25573aeb",
+      "result": "After merging #9110, all 19 bundle indexes verified. The bundle and focused commands passed 36 and 9 tests respectively, with one shared build preflight. The #1247 merge passed 68 plugin tests. Both read-only contract drift checks below reproduced the recorded failures. The full PostgreSQL suite result below is from the prior run."
+    },
     "frontend_checkout": "Isolated checkout of execute-plans merge 7f026ba82688f979f13ee1602fe02a24e888c009. Verified the same evidence blob at the PR head and merge. The canonical FE task records Antigravity after reassignment from Claude.",
     "frontend_commands": [
       "timeout 150 npm ci --no-audit --no-fund --prefer-offline",
@@ -124,6 +130,7 @@
     "Independent backend review and required CI remain pending."
   ],
   "frontend_mirror": {
+    "task_id": "AGORA-VIZ-R2-REGISTRY-V5-SYNC-FE-20261221",
     "repository": "ajoe734/execute-plans",
     "registry_source_commit": "81ca10a5578b8e0595245c7ae5c1fb4c617771cf",
     "bundle_source_commit": "273b5f87935a8d05e0d37b8394e08399c4c830fd",
