@@ -4296,8 +4296,10 @@ def test_broker_only_resume_schedules_match_workflow_and_preserve_other_profile_
         assert "tw-finmind-broker-daily-report" not in plan_run(cron, True, now=allowed_now)["profiles"]
     acquire = next(s for s in steps if s.get("id") == "lease")
     assert acquire["env"]["SCHEDULE"] == "${{ env.REFRESH_SLOT }}"
-    assert acquire["run"].index("--broker-lease-window") < acquire["run"].index("--ttl-seconds")
-    assert workflow["jobs"]["refresh"]["timeout-minutes"] == 150
+    assert acquire["run"].index("--broker-lease-window") < acquire["run"].index("--lease-ttl-seconds")
+    assert "--acquire-refresh-lease" in acquire["run"]
+    assert "--lease-cli" in acquire["run"]
+    assert workflow["jobs"]["refresh"]["timeout-minutes"] == 210
 
 
 def test_delayed_broker_run_refuses_lease_before_quiet_window(monkeypatch, capsys):
@@ -4507,7 +4509,7 @@ def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch
     monkeypatch.setattr(summary, "datetime", Clock)
     assert summary.main(["--broker-lease-window", "", "--print-wait-seconds"]) == 0
     lease_out = capsys.readouterr().out
-    assert "wait_seconds=0\n" in lease_out and "poll_seconds=5\n" in lease_out
+    assert "wait_seconds=1800\n" in lease_out and "poll_seconds=60\n" in lease_out
     step_rc = summary.main(["--broker-step-window", ""])
     assert step_rc == (0 if broker_open else 75)
     out = capsys.readouterr().out
@@ -4533,10 +4535,10 @@ def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch
         ("2026-12-08T22:19:59+00:00", "broker_window", (0, 60)),
         ("2026-12-08T22:20:00+00:00", "broker_window", None),
         ("2026-12-08T00:43:00+00:00", "broker_window", None),
-        ("2026-12-08T11:30:00+00:00", "", (0, 5)),
-        ("2026-12-08T06:40:00+00:00", "", (0, 5)),
-        ("2026-12-08T00:25:00+00:00", "", (0, 5)),
-        ("2026-12-08T07:00:00+00:00", "0 7 * * 1-5", (0, 5)),
+        ("2026-12-08T11:30:00+00:00", "", (1800, 60)),
+        ("2026-12-08T06:40:00+00:00", "", (1800, 60)),
+        ("2026-12-08T00:25:00+00:00", "", (1800, 60)),
+        ("2026-12-08T07:00:00+00:00", "0 7 * * 1-5", (1800, 60)),
     ],
 )
 def test_broker_lease_wait_seconds_respects_admission_cutoff(stamp, schedule, expected):
@@ -4789,6 +4791,272 @@ def test_format_lease_busy_summary_names_holder_and_cursor_resume(tmp_path, caps
     assert "durable cursor" in line
 
 
+# TW-MARKET-REFRESH-LEASE-HARDENING-L09-20261221: controllable-clock non-broker lease hardening tests.
+@pytest.mark.parametrize("slot", ["", "0 7 * * 1-5", "30 10 * * 1-5"])
+@pytest.mark.parametrize("active_status", ["queued", "waiting", "in_progress"])
+def test_acquire_refresh_lease_non_broker_waits_for_active_deploy_gap_then_acquires_once(
+    tmp_path, slot, active_status
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    clock = [datetime(2026, 12, 18, 13, 44, 50, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    deploy_checks: list[datetime] = []
+    acquire_cmds: list[list[str]] = []
+
+    def sleep_fn(seconds: float) -> None:
+        sleeps.append(seconds)
+        mono[0] += seconds
+        clock[0] += timedelta(seconds=seconds)
+
+    def check_deploy():
+        deploy_checks.append(clock[0])
+        if len(deploy_checks) <= 2:
+            return {
+                "id": "50303849844",
+                "status": active_status,
+                "html_url": "https://github.com/ajoe734/pantheon/actions/runs/50303849844",
+            }
+        return None
+
+    def run_acquire(cmd: list[str]) -> tuple[int, str]:
+        acquire_cmds.append(cmd)
+        return 0, ""
+
+    rc, summary_line = summary.acquire_refresh_lease(
+        schedule=slot,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:50307769605:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/50307769605",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+    )
+    assert rc == 0 and summary_line == ""
+    assert sleeps == [60.0, 60.0]
+    assert len(deploy_checks) == 3
+    assert len(acquire_cmds) == 1
+    cmd = acquire_cmds[0]
+    assert cmd[cmd.index("--wait-seconds") + 1] == "0"
+    assert cmd[cmd.index("--poll-seconds") + 1] == "5"
+
+
+def test_acquire_refresh_lease_non_broker_waits_for_busy_holder_release_and_times_out_with_unverified_freshness(
+    tmp_path,
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    def _run(schedule: str, *, now_iso: str, check_fn, acquire_fn):
+        clock = [datetime.fromisoformat(now_iso.replace("Z", "+00:00"))]
+        mono = [0.0]
+        sleeps: list[float] = []
+
+        def sleep_fn(seconds: float) -> None:
+            sleeps.append(seconds)
+            mono[0] += seconds
+            clock[0] += timedelta(seconds=seconds)
+
+        rc, line = summary.acquire_refresh_lease(
+            schedule=schedule,
+            lease_cli=tmp_path / "dev_environment_lease.py",
+            lease_repository="ajoe734/execute-plans",
+            lease_branch="environment-coordination",
+            lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+            lease_resource="pantheon-dev-environment",
+            lease_mode="deployment",
+            lease_owner="pantheon:ajoe734/pantheon:50315706379:1",
+            lease_ttl_seconds=300,
+            lease_state_file=tmp_path / "state.json",
+            lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/50315706379",
+            deploy_repository="ajoe734/pantheon",
+            now_fn=lambda: clock[0],
+            monotonic_fn=lambda: mono[0],
+            sleep_fn=sleep_fn,
+            check_deploy_fn=check_fn,
+            acquire_cli_fn=acquire_fn,
+        )
+        return rc, line, sleeps
+
+    # 1. Non-deploy lease holder busy for 2 polls, then released on poll 3.
+    attempts_1: list[list[str]] = []
+    holder_stderr = (
+        "environment lease busy: dev environment is leased by "
+        "pantheon:ajoe734/pantheon:50305375311:1 (deployment) until 2026-12-18T14:34:23Z\n"
+    )
+    rc1, line1, sleeps1 = _run(
+        "0 8 * * 1-5",
+        now_iso="2026-12-18T14:29:33Z",
+        check_fn=lambda: None,
+        acquire_fn=lambda cmd: (attempts_1.append(cmd) or ((75, holder_stderr) if len(attempts_1) <= 2 else (0, ""))),
+    )
+    assert rc1 == 0 and line1 == ""
+    assert sleeps1 == [60.0, 60.0]
+    assert len(attempts_1) == 3
+
+    # 2. Non-deploy lease holder stays busy for full 1800s budget.
+    attempts_2: list[list[str]] = []
+    rc2, line2, sleeps2 = _run(
+        "0 8 * * 1-5",
+        now_iso="2026-12-18T14:29:33Z",
+        check_fn=lambda: None,
+        acquire_fn=lambda cmd: (attempts_2.append(cmd) or (75, holder_stderr)),
+    )
+    assert rc2 == 75
+    assert len(sleeps2) == 30 and sum(sleeps2) == 1800.0
+    assert len(attempts_2) == 31
+    assert "pantheon:ajoe734/pantheon:50305375311:1" in line2
+    assert "waited up to 1800s" in line2
+    assert "no data written, source freshness unverified" in line2
+    assert "will retry" in line2
+
+    # 3. Active deploy stays in_progress for full 1800s budget.
+    attempts_3: list[list[str]] = []
+    root_url = "https://github.com/ajoe734/pantheon/actions/runs/50303849844"
+    rc3, line3, sleeps3 = _run(
+        "0 7 * * 1-5",
+        now_iso="2026-12-18T13:44:50Z",
+        check_fn=lambda: {"id": "50303849844", "status": "in_progress", "html_url": root_url},
+        acquire_fn=lambda cmd: (attempts_3.append(cmd) or (0, "")),
+    )
+    assert rc3 == 75
+    assert attempts_3 == []
+    assert len(sleeps3) == 30 and sum(sleeps3) == 1800.0
+    assert root_url in line3 and "(in_progress)" in line3
+    assert "waited up to 1800s" in line3
+    assert "no data written, source freshness unverified" in line3
+
+    # 4. Subsequent continuation after blocker clears acquires immediately with no sleep.
+    attempts_4: list[list[str]] = []
+    rc4, line4, sleeps4 = _run(
+        "0 7 * * 1-5",
+        now_iso="2026-12-18T14:20:00Z",
+        check_fn=lambda: None,
+        acquire_fn=lambda cmd: (attempts_4.append(cmd) or (0, "")),
+    )
+    assert rc4 == 0 and line4 == ""
+    assert sleeps4 == [] and len(attempts_4) == 1
+
+
+def test_acquire_refresh_lease_non_broker_fails_closed_on_deploy_read_error(tmp_path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    sleeps: list[float] = []
+    acquires: list[list[str]] = []
+
+    def fail_check():
+        raise summary.DeployRunReadError("HTTP 500 reading nonprod-deploy.yml runs")
+
+    rc, line = summary.acquire_refresh_lease(
+        schedule="0 7 * * 1-5",
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:50307769605:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/50307769605",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: datetime(2026, 12, 18, 13, 44, 50, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=sleeps.append,
+        check_deploy_fn=fail_check,
+        acquire_cli_fn=lambda cmd: (acquires.append(cmd) or (0, "")),
+    )
+    assert rc == 75
+    assert acquires == []
+    assert sleeps == []
+    assert "deploy run-state read failed" in line
+    assert "HTTP 500" in line
+    assert "no data written, source freshness unverified" in line
+
+
+def test_evaluate_rejects_failed_lease_and_all_skipped_runs_and_supports_controllable_clock(tmp_path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    # 1. Failed lease with skipped downstream steps must fail and never claim all statuses passing.
+    rows1, failures1 = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        tmp_path,
+    )
+    assert failures1
+    rendered1 = summary.render(rows1, failures1)
+    assert "**Result: FAILED**" in rendered1
+    assert "**Result: all statuses passing**" not in rendered1
+    assert "source freshness unverified" in rendered1
+
+    # 2. All profile steps + steady check skipped without verified preflight skip must fail.
+    rows2, failures2 = summary.evaluate(
+        {"refresh": "skipped", "taifex_refresh": "skipped", "steady_check": "skipped"},
+        tmp_path,
+    )
+    assert any("refresh_execution" in f and "not_run" in f for f in failures2)
+    rendered2 = summary.render(rows2, failures2)
+    assert "**Result: FAILED**" in rendered2
+    assert "**Result: all statuses passing**" not in rendered2
+
+    # 3. Legitimate broker preflight skip requires broker_preflight=success and an explicit read-only proof.
+    valid_proof = {
+        "passed": True,
+        "status": "pass",
+        "read_only": True,
+        "trade_date": "2026-12-18",
+        "collection_mode": "per_symbol",
+        "receipt": {"status": "complete", "collection_mode": "per_symbol"},
+        "coverage": {"partition_verified": True, "expected_symbols": 1820, "missing_count": 0},
+    }
+    rows3, failures3 = summary.evaluate(
+        {"broker_preflight": "success", "lease": "skipped", "finmind_refresh": "skipped", "steady_check": "skipped"},
+        tmp_path,
+        broker_preflight_proof=valid_proof,
+    )
+    assert failures3 == []
+    assert "**Result: all statuses passing**" in summary.render(rows3, failures3)
+    assert "trade_date=2026-12-18" in summary.render(rows3, failures3)
+
+    # 4. Controllable clock governs per-symbol broker completion deadline.
+    due = datetime(2026, 12, 19, 9, 45, 0, tzinfo=timezone.utc)
+    wm = {
+        "collection_mode": "per_symbol",
+        "status": "partial",
+        "trade_date": "2026-12-18",
+        "symbols_done": 700,
+        "symbols_total": 2000,
+        "requests_made": 300,
+        "completion_due_at": due.isoformat(),
+    }
+    (tmp_path / "finmind-broker-refresh-outcome.json").write_text(
+        json.dumps({"status": "collecting", "reason": "window_exhausted", "broker_whole_market": wm}),
+        encoding="utf-8",
+    )
+    (tmp_path / "steady-restore-check.json").write_text(json.dumps({"status": "healthy"}), encoding="utf-8")
+    _, failures_before = summary.evaluate(
+        {"finmind_refresh": "success", "steady_check": "success"},
+        tmp_path,
+        now=due - timedelta(seconds=1),
+    )
+    _, failures_at_due = summary.evaluate(
+        {"finmind_refresh": "success", "steady_check": "success"},
+        tmp_path,
+        now=due,
+    )
+    assert failures_before == []
+    assert failures_at_due
+
+
 def test_summary_step_reason_surfaces_closed_broker_window_and_passes(tmp_path):
     from scripts import tw_refresh_outcome_summary as summary
 
@@ -4817,6 +5085,305 @@ def test_summary_step_reason_surfaces_closed_broker_window_and_passes(tmp_path):
     table = summary_file.read_text(encoding="utf-8")
     assert "| Execute bounded FinMind broker branch refresh | step | skipped | broker window closed: quiet or market window | yes |" in table
     assert "**Result: all statuses passing**" in table
+
+
+def test_broker_lease_wait_seconds_caps_requested_wait_and_preserves_zero_wait():
+    from scripts import tw_refresh_outcome_summary as summary
+
+    assert summary.broker_lease_wait_seconds("", max_wait_seconds=7200) == (1800, 60)
+    assert summary.broker_lease_wait_seconds("0 7 * * 1-5", max_wait_seconds=7200) == (1800, 60)
+    assert summary.broker_lease_wait_seconds("", max_wait_seconds=300, poll_seconds=10) == (300, 60)
+    assert summary.broker_lease_wait_seconds("", max_wait_seconds=0) == (0, 60)
+    assert summary.broker_lease_wait_seconds(
+        summary.BROKER_WINDOW_SLOT,
+        now=datetime(2026, 12, 8, 11, 30, 0, tzinfo=timezone.utc),
+        max_wait_seconds=7200,
+    ) == (3600, 60)
+
+
+@pytest.mark.parametrize("slot", ["", "0 7 * * 1-5"])
+def test_acquire_refresh_lease_rechecks_deadline_after_io_non_broker_latency_overshoot(tmp_path, slot):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    clock = [datetime(2026, 12, 18, 13, 44, 50, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    deploy_calls = [0]
+    acquire_cmds: list[list[str]] = []
+    root_url = "https://github.com/ajoe734/pantheon/actions/runs/50303849844"
+
+    def sleep_fn(seconds: float) -> None:
+        sleeps.append(seconds)
+        mono[0] += seconds
+        clock[0] += timedelta(seconds=seconds)
+
+    def check_deploy():
+        deploy_calls[0] += 1
+        if deploy_calls[0] <= 29:
+            mono[0] += 2.0
+            clock[0] += timedelta(seconds=2.0)
+            return {"id": "50303849844", "status": "in_progress", "html_url": root_url}
+        # Final clear read starts at t=1798 and takes 6s -> finishes at t=1804 > 1800.
+        assert mono[0] == 1798.0
+        mono[0] += 6.0
+        clock[0] += timedelta(seconds=6.0)
+        return None
+
+    rc, line = summary.acquire_refresh_lease(
+        schedule=slot,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:50307769605:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/50307769605",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=lambda cmd: (acquire_cmds.append(cmd) or (0, "")),
+    )
+    assert rc == 75
+    assert acquire_cmds == []
+    assert sleeps == [60.0] * 29
+    assert deploy_calls[0] == 30
+    assert mono[0] == 1804.0
+    assert root_url in line
+    assert "no data written, source freshness unverified" in line
+
+
+def test_acquire_refresh_lease_rechecks_deadline_and_broker_cutoff_after_io(tmp_path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    def _base_kwargs(**overrides):
+        kwargs = {
+            "lease_cli": tmp_path / "dev_environment_lease.py",
+            "lease_repository": "ajoe734/execute-plans",
+            "lease_branch": "environment-coordination",
+            "lease_path": ".pantheon/environment-leases/pantheon-dev-environment.json",
+            "lease_resource": "pantheon-dev-environment",
+            "lease_mode": "deployment",
+            "lease_owner": "pantheon:ajoe734/pantheon:50307769605:1",
+            "lease_ttl_seconds": 300,
+            "lease_state_file": tmp_path / "state.json",
+            "lease_run_url": "https://github.com/ajoe734/pantheon/actions/runs/50307769605",
+            "deploy_repository": "ajoe734/pantheon",
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    # 1. First-read latency overshoot with no prior blocker exits 75 with no acquire.
+    mono1 = [0.0]
+    clock1 = [datetime(2026, 12, 18, 13, 44, 50, tzinfo=timezone.utc)]
+    acquires1: list[list[str]] = []
+
+    def slow_clear_read():
+        mono1[0] += 6.0
+        clock1[0] += timedelta(seconds=6.0)
+        return None
+
+    rc1, line1 = summary.acquire_refresh_lease(
+        **_base_kwargs(
+            schedule="",
+            max_wait_seconds=5,
+            now_fn=lambda: clock1[0],
+            monotonic_fn=lambda: mono1[0],
+            sleep_fn=lambda _s: pytest.fail("should not sleep"),
+            check_deploy_fn=slow_clear_read,
+            acquire_cli_fn=lambda cmd: (acquires1.append(cmd) or (0, "")),
+        )
+    )
+    assert rc1 == 75
+    assert acquires1 == []
+    assert "wait budget exceeded" in line1
+    assert "no data written, source freshness unverified" in line1
+
+    # 2. Intentional zero-wait attempt is preserved even when deploy read takes > 0s.
+    mono2 = [0.0]
+    clock2 = [datetime(2026, 12, 18, 13, 44, 50, tzinfo=timezone.utc)]
+    acquires2: list[list[str]] = []
+
+    def clear_read_2s():
+        mono2[0] += 2.0
+        clock2[0] += timedelta(seconds=2.0)
+        return None
+
+    rc2, line2 = summary.acquire_refresh_lease(
+        **_base_kwargs(
+            schedule="",
+            max_wait_seconds=0,
+            now_fn=lambda: clock2[0],
+            monotonic_fn=lambda: mono2[0],
+            sleep_fn=lambda _s: pytest.fail("zero-wait must not sleep"),
+            check_deploy_fn=clear_read_2s,
+            acquire_cli_fn=lambda cmd: (acquires2.append(cmd) or (0, "")),
+        )
+    )
+    assert rc2 == 0 and line2 == ""
+    assert len(acquires2) == 1
+
+    # Zero-wait busy acquire calls run_acquire once, never sleeps, returns 75.
+    mono2b = [0.0]
+    clock2b = [datetime(2026, 12, 18, 13, 44, 50, tzinfo=timezone.utc)]
+    acquires2b: list[list[str]] = []
+    sleeps2b: list[float] = []
+    rc2b, line2b = summary.acquire_refresh_lease(
+        **_base_kwargs(
+            schedule="",
+            max_wait_seconds=0,
+            now_fn=lambda: clock2b[0],
+            monotonic_fn=lambda: mono2b[0],
+            sleep_fn=sleeps2b.append,
+            check_deploy_fn=lambda: (mono2b.__setitem__(0, mono2b[0] + 2.0) or None),
+            acquire_cli_fn=lambda cmd: (acquires2b.append(cmd) or (75, "environment lease busy\n")),
+        )
+    )
+    assert rc2b == 75
+    assert sleeps2b == []
+    assert len(acquires2b) == 1
+    assert "no data written, source freshness unverified" in line2b
+
+    # 3. Dedicated broker post-I/O cutoff: 22:19:56Z + 6s clear read -> 22:20:02Z exits 75 with no acquire.
+    clock3 = [datetime(2026, 12, 8, 22, 19, 56, tzinfo=timezone.utc)]
+    mono3 = [0.0]
+    acquires3: list[list[str]] = []
+
+    def broker_slow_clear():
+        mono3[0] += 6.0
+        clock3[0] += timedelta(seconds=6.0)
+        return None
+
+    rc3, line3 = summary.acquire_refresh_lease(
+        **_base_kwargs(
+            schedule=summary.BROKER_WINDOW_SLOT,
+            now_fn=lambda: clock3[0],
+            monotonic_fn=lambda: mono3[0],
+            sleep_fn=lambda _s: pytest.fail("should not sleep"),
+            check_deploy_fn=broker_slow_clear,
+            acquire_cli_fn=lambda cmd: (acquires3.append(cmd) or (0, "")),
+        )
+    )
+    assert rc3 == 75
+    assert acquires3 == []
+    assert "quiet or market window" in line3
+
+    # 4. Dedicated broker post-I/O control before cutoff: 22:19:56Z + 2s -> 22:19:58Z acquires once.
+    clock4 = [datetime(2026, 12, 8, 22, 19, 56, tzinfo=timezone.utc)]
+    mono4 = [0.0]
+    acquires4: list[list[str]] = []
+
+    def broker_fast_clear():
+        mono4[0] += 2.0
+        clock4[0] += timedelta(seconds=2.0)
+        return None
+
+    rc4, line4 = summary.acquire_refresh_lease(
+        **_base_kwargs(
+            schedule=summary.BROKER_WINDOW_SLOT,
+            now_fn=lambda: clock4[0],
+            monotonic_fn=lambda: mono4[0],
+            sleep_fn=lambda _s: pytest.fail("should not sleep"),
+            check_deploy_fn=broker_fast_clear,
+            acquire_cli_fn=lambda cmd: (acquires4.append(cmd) or (0, "")),
+        )
+    )
+    assert rc4 == 0 and line4 == ""
+    assert len(acquires4) == 1
+
+
+def _valid_broker_preflight_proof() -> dict[str, object]:
+    return {
+        "passed": True,
+        "status": "pass",
+        "read_only": True,
+        "trade_date": "2026-12-18",
+        "collection_mode": "per_symbol",
+        "receipt": {"status": "complete", "collection_mode": "per_symbol"},
+        "coverage": {"partition_verified": True, "expected_symbols": 1820, "missing_count": 0},
+    }
+
+
+@pytest.mark.parametrize(
+    ("case_name", "broker_preflight_step", "lease_reason", "proof_override"),
+    [
+        ("busy_reason_no_proof", None, "lease busy, source freshness unverified", None),
+        ("forged_preflight_reason_no_proof", None, "broker preflight already complete", None),
+        ("valid_proof_without_preflight_step", None, "", _valid_broker_preflight_proof()),
+        ("valid_proof_preflight_skipped", "skipped", "", _valid_broker_preflight_proof()),
+        ("missing_proof_file", "success", "", "missing"),
+        ("proof_passed_false", "success", "", {**_valid_broker_preflight_proof(), "passed": False}),
+        ("proof_not_read_only", "success", "", {**_valid_broker_preflight_proof(), "read_only": False}),
+        (
+            "proof_receipt_partial",
+            "success",
+            "",
+            {**_valid_broker_preflight_proof(), "receipt": {"status": "partial", "collection_mode": "per_symbol"}},
+        ),
+        (
+            "proof_partition_unverified",
+            "success",
+            "",
+            {**_valid_broker_preflight_proof(), "coverage": {"partition_verified": False, "expected_symbols": 1820}},
+        ),
+    ],
+)
+def test_summary_cli_requires_explicit_broker_completion_proof_for_skipped_lease(
+    tmp_path, case_name, broker_preflight_step, lease_reason, proof_override
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    summary_file = tmp_path / f"{case_name}.md"
+    args = [
+        "--outcomes-dir", str(tmp_path),
+        "--summary-file", str(summary_file),
+        "--step", "lease=skipped",
+        "--step", "taifex_refresh=skipped",
+        "--step", "finmind_refresh=skipped",
+        "--step", "refresh=skipped",
+        "--step", "chip_refresh=skipped",
+        "--step", "finmind_fundamentals_refresh=skipped",
+        "--step", "steady_check=skipped",
+    ]
+    if broker_preflight_step is not None:
+        args.extend(["--step", f"broker_preflight={broker_preflight_step}"])
+    if lease_reason:
+        args.extend(["--step-reason", f"lease={lease_reason}"])
+    if proof_override == "missing":
+        args.extend(["--broker-preflight-proof", str(tmp_path / "missing-proof.json")])
+    elif isinstance(proof_override, dict):
+        proof_path = tmp_path / f"{case_name}-proof.json"
+        proof_path.write_text(json.dumps(proof_override), encoding="utf-8")
+        args.extend(["--broker-preflight-proof", str(proof_path)])
+
+    rc = summary.main(args)
+    assert rc == 1
+    rendered = summary_file.read_text(encoding="utf-8")
+    assert "**Result: FAILED**" in rendered
+    assert "**Result: all statuses passing**" not in rendered
+
+    # Positive control: genuine verified read-only broker preflight proof with broker_preflight=success passes.
+    if case_name == "busy_reason_no_proof":
+        valid_path = tmp_path / "valid-proof.json"
+        valid_path.write_text(json.dumps(_valid_broker_preflight_proof()), encoding="utf-8")
+        ok_summary = tmp_path / "valid.md"
+        ok_rc = summary.main([
+            "--outcomes-dir", str(tmp_path),
+            "--summary-file", str(ok_summary),
+            "--broker-preflight-proof", str(valid_path),
+            "--step", "broker_preflight=success",
+            "--step", "lease=skipped",
+            "--step", "finmind_refresh=skipped",
+            "--step", "steady_check=skipped",
+        ])
+        assert ok_rc == 0
+        ok_rendered = ok_summary.read_text(encoding="utf-8")
+        assert "**Result: all statuses passing**" in ok_rendered
+        assert "trade_date=2026-12-18" in ok_rendered
 
 
 def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
