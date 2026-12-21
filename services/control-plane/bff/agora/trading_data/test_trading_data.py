@@ -416,7 +416,7 @@ def test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffec
 @pytest.mark.parametrize("mode", ["task_cancel", "client_disconnect"])
 @pytest.mark.parametrize("window", ["inspect_ast_and_cost", "try_acquire_queue"])
 def test_v2_http_cancel_before_executor_registration_does_not_wedge(window, mode, monkeypatch):
-    """A token cancelled before ``execute`` registers its callback must not self-deadlock."""
+    """Cancellation during validation or fairness acquisition must release all reservations."""
     from . import factor_executor
     from .test_factor_series import Data, Rules
     case = _case()
@@ -473,7 +473,7 @@ def test_v2_http_cancel_before_executor_registration_does_not_wedge(window, mode
 @pytest.mark.parametrize("mode", ["none", "task_cancel", "client_disconnect"])
 def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatch):
     """Cancel after ``_cache_put`` sized the response, while it is entering the cache lock."""
-    from . import router
+    from .factor_executor import CancellationToken
     from .models import WidgetDataQueryResponse
     from .test_factor_series import Data, Rules
     case = _case()
@@ -494,10 +494,11 @@ def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatc
         def __exit__(self, *exc):
             return lock.__exit__(*exc)
 
-    class Token(router._RequestCancellationToken):
-        def __init__(self):
-            super().__init__()
-            tokens.append(self)
+    cache_put = adapter._cache_put
+
+    def observe_publication(*args, **kwargs):
+        tokens.append(kwargs["cancel_token"])
+        return cache_put(*args, **kwargs)
 
     dump = WidgetDataQueryResponse.model_dump_json
 
@@ -506,7 +507,7 @@ def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatc
         return dump(self, *a, **kw)
 
     monkeypatch.setattr(adapter, "_lock", Gate())
-    monkeypatch.setattr(router, "_RequestCancellationToken", Token)
+    monkeypatch.setattr(adapter, "_cache_put", observe_publication)
     monkeypatch.setattr(WidgetDataQueryResponse, "model_dump_json", signalling_dump)
 
     async def run():
@@ -514,6 +515,7 @@ def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatc
         try:
             task = asyncio.ensure_future(_asgi_post(app, body, disconnect=disc))
             await _wait_for(waiting.is_set)
+            assert type(tokens[0]) is CancellationToken
             if mode == "task_cancel":
                 task.cancel()
             elif mode == "client_disconnect":
@@ -540,3 +542,96 @@ def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatc
         asyncio.run(run())
     finally:
         adapter.close()
+
+
+@pytest.mark.parametrize("mode", ["repeated_cancel", "client_disconnect"])
+def test_v2_http_waits_for_single_reap_before_releasing_capacity(mode, monkeypatch):
+    from . import factor_executor
+    from .test_factor_series import Data, Rules, _STALLED_WORKER, _assert_released
+
+    ex = factor_executor.BoundedFactorExecutor(worker_command=_STALLED_WORKER)
+    case = _case()
+    app, svc = _asgi_app(Rules(case), Data(), executor=ex)
+    reaping, release = threading.Event(), threading.Event()
+    reap = factor_executor._terminate_and_reap
+
+    def hold_reap(proc, grace):
+        reaping.set()
+        release.wait(5)
+        reap(proc, grace)
+
+    monkeypatch.setattr(factor_executor, "_terminate_and_reap", hold_reap)
+
+    async def run():
+        disconnect = asyncio.Event()
+        task = asyncio.create_task(_asgi_post(app, _factor_body(case), disconnect))
+        try:
+            await _wait_for(lambda: ex.stats()["live_worker_count"] == 1)
+            (pid,) = ex.stats()["live_worker_pids"]
+            if mode == "repeated_cancel":
+                task.cancel()
+            else:
+                disconnect.set()
+            await _wait_for(reaping.is_set)
+            if mode == "repeated_cancel":
+                task.cancel()
+            done, _ = await asyncio.wait([task], timeout=0.05)
+            assert not done
+            assert ex.stats()["in_flight_count"] == 1
+        finally:
+            release.set()
+        if mode == "repeated_cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=3)
+        else:
+            status, payload = await asyncio.wait_for(task, timeout=3)
+            assert status == 200 and payload["data"]["unavailable_reason"] == "COMPUTE_BUSY"
+        _assert_released(ex, pid)
+        assert ex.stats()["cancelled_count"] == 1
+        assert svc.registry.get("factor_series").cache_stats()["entries"] == 0
+        assert _no_leaked_tasks() == []
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        ex.shutdown()
+
+
+def test_v2_http_drain_uses_factor_profile_when_request_thread_stalls():
+    from .factor_executor import BoundedFactorExecutor, FactorExecutionProfile
+    from .test_factor_series import Data, Rules
+
+    entered, release = threading.Event(), threading.Event()
+
+    def held_identity(authorization):
+        entered.set()
+        release.wait(5)
+        return _identity(authorization)
+
+    profile = FactorExecutionProfile(total_deadline_seconds=0.05, terminate_grace_seconds=0.01)
+    ex = BoundedFactorExecutor(profile=profile)
+    case = _case()
+    app, svc = _asgi_app(Rules(case), Data(), executor=ex, extract_identity=held_identity)
+
+    async def run():
+        task = asyncio.create_task(_asgi_post(app, _factor_body(case)))
+        try:
+            await _wait_for(entered.is_set)
+            task.cancel()
+            done, _ = await asyncio.wait([task], timeout=2)
+            assert task in done and task.cancelled()
+            # The watcher has exited. Only the shielded threadpool work remains.
+            (owner,) = _no_leaked_tasks()
+        finally:
+            release.set()
+        await asyncio.wait_for(owner, timeout=3)
+        assert _no_leaked_tasks() == []
+        assert ex.stats()["restarted_worker_count"] == 0
+        assert svc.registry.get("factor_series").cache_stats()["entries"] == 0
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        ex.shutdown()

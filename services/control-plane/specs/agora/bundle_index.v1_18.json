@@ -1,0 +1,25 @@
+{
+  "bundle_version": "1.18",
+  "extends": {
+    "bundle_path": "services/control-plane/specs/agora/bundle_index.v1_17.json",
+    "bundle_version": "1.17",
+    "bundle_index_sha256": "a6260accc859fe3a7c34d78f458aa5eed316cd2e2985a4ea32f79901342d7b65"
+  },
+  "openapi": {
+    "path": "services/control-plane/openapi/agora_v1_14.openapi.yaml",
+    "sha256": "defe60396bb53d912ff6c4be004a94ac43e2a23c4040d8f1ba960ee413763e48"
+  },
+  "files": {
+    "specs/agora/v3_1/widget_registry_v5.schema.json": "9b8cb148426d3f027775dab1b9ef5c064e451565c0b4bec466ed721cd6e6705c",
+    "specs/agora/widget_registry.release.json": "2773ea3fdb1767868562f9191700802b29cacc63fd3f8c625ed90e21a089a8c2",
+    "specs/agora/widget_registry.v5.json": "2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
+  },
+  "registry_releases": {
+    "widget_registry.v1": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+    "widget_registry.v2": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "widget_registry.v3": "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f",
+    "widget_registry.v4": "sha256:6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc",
+    "widget_registry.v5": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
+  },
+  "note": "BE-PLUGIN-120-REGISTRY-RELEASE-20261221 pins widget_registry.v5, its schema and the republished release manifest. The candidate-funnel-bars 1.2.0 descriptor records separate artifact and source digests. Registry v1 through v4 and all prior bundles remain unchanged."
+}

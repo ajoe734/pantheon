@@ -1,0 +1,39 @@
+{
+  "task_id": "WORKER-UNBLOCK-PROTOCOL-U6-20261221",
+  "work_package": "WP-U6",
+  "spec_commit": "2ec759b77ff3a984dba75b64249c9b3827580754",
+  "scope": "Worker guidance and dispatch messages for development tooling. Activation requires normal supervisor runtime promotion.",
+  "acceptance": [
+    "Coordinator scans origin/dev for related tests and sibling files. Owners check canonical artifacts against planned, tracked and untracked files before substantial edits and before handoff.",
+    "New and resumed owners receive the preflight skill and blocker instructions even when a different endpoint executes the request. Reviewer and finalize messages retain their role guards.",
+    "Parallel tasks lacking initial manifest ownership leave storage-manifest.json untouched. Writer changes require full budgets, proposed entries and manifest_sync_required=true in task evidence for serialized registration."
+  ],
+  "command_contract": {
+    "source": "scripts/ai_status.py command_blocker",
+    "syntax": "blocker <task-id> <reason> Human/Ops artifact-contract <exact-paths...>",
+    "verification": "Source and command runtime 161b693b065ed9dd2e04114235eb14be74a482bd use artifact-contract as the fourth argument. The brief's scope_request example reverses reason and recipient and uses an unsupported keyword.",
+    "coverage": "The blocker records requested_artifacts and task_generation without amending the task. Wrong recipient, missing paths and duplicate paths fail before mutation."
+  },
+  "validation": [
+    {
+      "command": "AI_NAME=Codex timeout 120 \"$PANTHEON_PY\" -m pytest -q --tb=short .orchestrator/test_supervisor.py .orchestrator/test_watch_events.py scripts/test_ai_status.py -k 'SharedPlannerContractTests or test_watch_events or PantheonWorkerTaskBriefHygieneTests or CrossRepositoryWorkerWorkspaceTests or scope_request or blocker or declared_dependency'",
+      "exit_code": 0,
+      "passed": 93,
+      "subtests_passed": 7,
+      "deselected": 1006
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "Existing worker dispatch only",
+    "new_schedules": 0,
+    "new_product_writes": 0,
+    "new_file_types": 0,
+    "new_persistent_writers": 0,
+    "additional_hosted_records": 0,
+    "additional_hosted_bytes": 0,
+    "additional_hosted_bytes_per_day": 0,
+    "cap": "One fixed instruction block per implementation request and one additional skill reference in default context.",
+    "cleanup": "Existing request lifecycle and task evidence retention. No new cleanup job."
+  },
+  "manifest_sync_required": false
+}

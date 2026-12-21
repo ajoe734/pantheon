@@ -31,6 +31,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -612,6 +613,122 @@ def test_http_dedup_retry_concurrency_restart_legacy_isolation_rollback_and_caps
     assert len(capped_view["works"]) <= MAX_WORK_SUMMARIES_PER_PERSONA
 
 
+@pytest.fixture
+def receipt_cycle(tmp_path):
+    from services.persona.persona_cycle_controller import CycleOwners, PersonaCycleController
+
+    owner, _ = _make_persona_owner(tmp_path)
+    persona = owner.list_json()[0]
+    run = dict(run_ref="ptr-run-1", purpose="daily_cycle", tenant_id="tenant-alpha",
+               persona_id="persona-alpha", profile_revision="rev-1")
+    record = dict(run, run_id="run-host-1", calls=[], proposals=[])
+    broker = SimpleNamespace(register_run=lambda *a, **kw: run, run_record=lambda ref: record)
+    controller = PersonaCycleController(
+        None, CycleOwners(owner, None), store_path=tmp_path / "cycle.jsonl", tool_broker=broker,
+        turn_runner=lambda pid, *a, **kw: SimpleNamespace(status="completed", persona_id=pid, response_id="run-host-1"),
+    )
+    return controller, persona, record
+
+
+def _broker_call(i):
+    m = _make_receipt(source_event_id=f"broker:ptr-run-1:{i}", attempt_id=str(i),
+                      work_ref=f"work:{i}", source_kind="broker_receipt")
+    m["outcome"] = "ok"
+    return {"tool": m["effective_tool"], "outcome": "ok", "measurement": m}
+
+
+def test_receipt_cycle_scope_provenance_and_native_authorization(receipt_cycle):
+    from services.persona.persona_cycle_controller import ToolRecordError
+
+    controller, persona, record = receipt_cycle
+    valid = _broker_call(0)
+    record["calls"] = [valid, {"tool": "tool_search", "outcome": "ok", "reason": "native_authorized"},
+                       {"tool": "read", "outcome": "ok"}]
+    for i, (key, value) in enumerate([
+        ("tenant_id", "tenant-other"), ("persona_id", "persona-other"), ("run_ref", "ptr-other"),
+        ("run_id", "other"), ("profile_revision", "rev-other"), ("effective_tool", "other"),
+        ("source_kind", "natural_language"), ("producer", "model:self"), ("raw_params", "private"),
+        ("source_event_id", ["invalid"]),
+    ], 1):
+        bad = _broker_call(i)
+        bad["measurement"][key] = value
+        record["calls"].append(bad)
+    # A forged success cannot override the actual broker refusal.
+    record["calls"].append(dict(_broker_call(11), outcome="refused"))
+    use = {}
+    with pytest.raises(ToolRecordError, match="no_proposal_submitted"):
+        controller._brokered_turn(persona, "private", use)
+    assert use["measurement_delivery"] == {
+        "run_ref": "ptr-run-1", "added": 1, "replayed": 0, "rejected": 11, "pending": 0, "native_unmeasured": 1,
+    }
+    assert use["tool_measurements_summary"]["outcome_counts"] == {"success": 1}
+    assert "private" not in json.dumps(use)
+    owner = controller.owners.tool_measurement_owner
+    with pytest.raises(ToolMeasurementError, match="Persona not found"):
+        owner.get_measurements(persona_id="persona-alpha", tenant_id="tenant-other")
+
+    # Even an internally consistent foreign envelope must fail owner registration checks.
+    foreign = _broker_call(12)
+    foreign["measurement"]["tenant_id"] = record["tenant_id"] = "tenant-other"
+    record["calls"] = [foreign]
+    with pytest.raises(ToolRecordError, match="no_proposal_submitted"):
+        controller._brokered_turn(persona, "revision", use, revision=True)
+    assert use["revision_measurement_delivery"]["rejected"] == 1
+    assert use["measurement_delivery"]["added"] == 1
+    view = owner.get_measurements(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert [r["source_event_id"] for r in view["receipts"]] == [valid["measurement"]["source_event_id"]]
+
+
+def test_receipt_cycle_timeout_lost_ack_replay_and_rollback(receipt_cycle, monkeypatch):
+    from services.persona.persona_cycle_controller import ToolRecordError
+
+    controller, persona, record = receipt_cycle
+    record["calls"] = [_broker_call(i) for i in range(51)]
+    owner = controller.owners.tool_measurement_owner
+    write = owner.record_receipts
+    sizes = []
+
+    def lose_first_ack(**kwargs):
+        sizes.append(len(kwargs["receipts"]))
+        result = write(**kwargs)
+        if len(sizes) == 1:
+            raise OSError("private storage detail")
+        return result
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("private turn detail")
+
+    monkeypatch.setattr(owner, "record_receipts", lose_first_ack)
+    controller.turn_runner = timeout
+    use = {}
+    with pytest.raises(ToolRecordError, match="agent_turn_timeout"):
+        controller._brokered_turn(persona, "prompt", use)
+    assert sizes == [50, 50, 1]
+    assert use["measurement_delivery"]["replayed"] == 50
+    assert use["measurement_delivery"]["added"] == 1
+    assert "private" not in json.dumps(use)
+    scope = dict(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert owner.get_measurements(**scope)["aggregates"]["attempt_denominator"] == 51
+
+    record["calls"] = [_broker_call(51)]
+
+    def unavailable(**kwargs):
+        sizes.append(len(kwargs["receipts"]))
+        raise OSError("private storage detail")
+
+    monkeypatch.setattr(owner, "record_receipts", unavailable)
+    with pytest.raises(ToolRecordError, match="agent_turn_timeout"):
+        controller._brokered_turn(persona, "prompt", use)
+    assert sizes == [50, 50, 1, 1, 1]
+    assert use["measurement_delivery"]["pending"] == 1
+    assert "private" not in json.dumps(use)
+    monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "false")
+    with pytest.raises(ToolRecordError, match="agent_turn_timeout"):
+        controller._brokered_turn(persona, "prompt", use)
+    assert sizes == [50, 50, 1, 1, 1]
+    assert owner.get_measurements(**scope)["aggregates"]["receipt_count"] == 51
+
+
 def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -633,6 +750,8 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
     _configure_auth_env(monkeypatch)
     monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
     monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "true")
+    monkeypatch.setenv("REGISTRY_STORE_BACKEND", "memory")
+    monkeypatch.setenv("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN", "p3a-local-compute")
 
     # 1. Start REAL HTTP uvicorn research-orchestrator service.
     repo_root = Path(__file__).resolve().parents[2]
@@ -738,7 +857,7 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
         grants = {
             PERSONA_RESEARCH_BACKTEST_TOOL: {
                 "governance_decision_id": "dec-bt-e2e",
-                "read_write_behavior": "read_only",
+                "read_write_behavior": "draft_write",
                 "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST,
                 "tool_version": RESEARCH_BACKTEST_TOOL_VERSION,
                 "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
@@ -790,6 +909,8 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
                 research_worker_mcp_enabled=True,
                 research_backtest_connector_enabled=True,
                 research_orchestrator_url=research_url,
+                research_compute_service_url=research_url,
+                research_compute_service_token="p3a-local-compute",
             ),
             agent_lookup=lambda aid: agent_entry if aid == "persona-e2e" else None,
             memory_get=lambda *a, **k: {},
@@ -900,9 +1021,24 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
                 "tenant_id": "tenant-e2e",
                 "strategy_spec_id": "spec-p3a-e2e-1",
                 "approval_decision_id": "dec-spec-p3a-1",
+                "backtest_params": {"short_window": 4, "long_window": 10},
             },
         }
         spec_checksum = strategy_spec_checksum(StrategySpec.from_dict(spec_dict))
+        # The current compute endpoint verifies both external owners. Supply
+        # fixed Registry and Source responses for this isolated dataset.
+        from services.research.experiment_orchestrator import persona_research_workflow as workflow
+        from services.research import governed_market_dataset
+
+        monkeypatch.setattr(workflow, "fetch_registry_strategy_spec_entry", lambda sid: {
+            "registry_id": "spec-p3a-e2e-1", "artifact_type": "strategy_spec",
+            "artifact_state": "approved", "checksum": spec_checksum,
+            "approval_decision_id": "dec-spec-p3a-1", "approver": "risk-approver",
+            "approved_at": "2026-12-07T08:00:00Z",
+            "metadata": {"tenant_id": "tenant-e2e", "strategy_spec": spec_dict},
+        })
+        monkeypatch.setattr(governed_market_dataset, "snapshot_manifest_digest",
+                            lambda sid: "sha256:" + "e" * 64 if sid == "gmd-p3a-e2e-001" else None)
 
         # A) 1 REAL SUCCESS: formal vectorbt Experiment via Broker -> Research Authority HTTP!
         r_bt = _invoke(
@@ -921,6 +1057,7 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
                 "approved_at": "2026-12-07T08:00:00Z",
                 "snapshot_id": "gmd-p3a-e2e-001",
                 "dataset_manifest_digest": "sha256:" + "e" * 64,
+                "as_of": "2026-10-12T00:00:00Z",
                 "asset_class": "equity",
                 "market": "TWSE",
                 "seed": 0,
@@ -980,7 +1117,25 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
         )
         assert len(broker_receipts) == 3
 
-        # Push broker receipts to REAL HTTP Persona owner (including an intentional duplicate replay!).
+        # Read the persisted MCP run through the production daily caller. There is
+        # no proposal on this research-only turn. Its receipts still reach the
+        # same Persona store that serves HTTP readback and replay.
+        from services.persona.persona_cycle_controller import CycleOwners, PersonaCycleController, ToolRecordError
+
+        controller = PersonaCycleController(
+            None, CycleOwners(persona_owner, None), store_path=tmp_path / "cycle.jsonl",
+            tool_broker=SimpleNamespace(register_run=lambda *a, **kw: reg, run_record=broker.run_record),
+            turn_runner=lambda pid, *a, **kw: SimpleNamespace(
+                status="completed", persona_id=pid, response_id="run-e2e-1"),
+        )
+        use = {}
+        with pytest.raises(ToolRecordError, match="no_proposal_submitted"):
+            controller._brokered_turn(persona_owner.list_json()[0], "research", use)
+        assert use["measurement_delivery"] == {
+            "run_ref": reg["run_ref"], "added": 3, "replayed": 0, "rejected": 0, "pending": 0, "native_unmeasured": 0,
+        }
+
+        # HTTP redelivery must deduplicate against the controller's writes.
         tok_e2e_mut = _mint_jwt(sub="ops-e2e", roles=["persona.admin", "operator"], tenant_id="tenant-e2e")
         tok_e2e_read = _mint_jwt(sub="reader-e2e", roles=["operator"], tenant_id="tenant-e2e")
         tok_other_read = _mint_jwt(sub="reader-other", roles=["operator"], tenant_id="tenant-other")
@@ -999,13 +1154,6 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
             )
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
-
-        st1, body1 = _http_post(
-            "/api/personas/persona-e2e/tool-measurements/receipts",
-            {"receipts": broker_receipts},
-            "e2e-ingest-1",
-        )
-        assert st1 == 201 and body1["added"] == 3 and body1["deduplicated"] == 0
 
         # Replay exact same receipts -> deduplicated=3, added=0, zero double-counting!
         st2, body2 = _http_post(

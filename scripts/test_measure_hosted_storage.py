@@ -294,8 +294,13 @@ if cmd == "exec":
         path_parts.append(cfg["exec_bin_dir"])
     if path_parts:
         env["PATH"] = ":".join(path_parts) + ":" + env.get("PATH", "")
+    if m.get("stat_only"):
+        env["PATH"] = m["stat_only"]
+    if m.get("scan_exit"):
+        print(f"{{cname}}\\t7\\t1\\t{{dst}}/partial.sqlite3")
+        sys.exit(int(m["scan_exit"]))
     # Run the real shell body against real_dir, then rewrite real_dir prefix back to container dst.
-    proc = subprocess.run(["sh", "-c", body, "sh", real_dir, *extra], capture_output=True, text=True, env=env)
+    proc = subprocess.run(["/bin/sh", "-c", body, "sh", real_dir, *extra], capture_output=True, text=True, env=env)
     out = proc.stdout.replace(real_dir, dst)
     sys.stdout.write(out)
     sys.exit(proc.returncode)
@@ -482,6 +487,65 @@ class MountCoverageAndDeduplication(unittest.TestCase):
             self.assertEqual(snap_m["files"], 1)
             self.assertEqual(snap_m["bytes"], snap.stat().st_size)
             self.assertIsNone(snap_m["lines"])
+
+    def test_minimal_minio_and_shared_scan_timeout_do_not_starve_peers(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            minimal = root / "minimal"
+            minimal.mkdir()
+            (minimal / "stat").symlink_to(shutil.which("stat"))
+            containers = []
+            for name in ("source-ingest", "source-ingest", "telemetry", "training-session", "minio"):
+                directory = root / name
+                directory.mkdir(exist_ok=True)
+                m = {"type": "volume", "name": name, "rw": True, "host_dir": str(directory),
+                     "destination": "/data/" + name}
+                if name == "minio":
+                    m.update(destination="/data", stat_only=str(minimal))
+                    (directory / ".hidden").mkdir()
+                    (directory / ".hidden/object").write_bytes(b"abc")
+                    (directory / "link").symlink_to(root)
+                elif name == "source-ingest" and not containers:
+                    m["scan_exit"] = 124
+                else:
+                    (directory / "ok").touch()
+                cid = f"c{len(containers)}"
+                containers.append(dict(id=cid, name=cid, service=name, mounts=[m]))
+            cfg = root / "cfg"
+            _write_fake_docker(root, cfg)
+
+            def collect():
+                cfg.write_text(json.dumps({"containers": containers}))
+                return subprocess.run(["bash", "-s"], input=mhs.REMOTE_SCRIPT, text=True,
+                                      capture_output=True, timeout=20, check=True,
+                                      env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}")).stdout
+
+            raw = collect()
+            self.assertEqual(raw.count("partial.sqlite3"), 1)
+            self.assertEqual(raw.count("@@scan_end"), 4)
+            report = mhs.build_report(raw, {"entries": []})
+            self.assertEqual(report["coverage"]["unreadable_destinations"], ["/data/source-ingest"])
+            files = mhs.parse_collection(raw)["files"]
+            self.assertEqual(sorted(f["size"] for f in files), [0, 0, 3])
+            self.assertIn("/data/.hidden/object", [f["path"] for f in files])
+            (minimal / "stat").unlink()
+            for c in containers[2:4]:
+                c["mounts"][0]["scan_exit"] = 124
+            report = mhs.build_report(collect(), {"entries": []})
+            failures = {f["mount_key"]: f["exit_codes"] for f in report["findings"]
+                        if f["finding"] == "unreadable_data_mount"}
+            self.assertEqual(failures, {"volume:minio": [127], "volume:source-ingest": [124],
+                                        "volume:telemetry": [124], "volume:training-session": [124]})
+            self.assertEqual(report["measurements"], {})
+            self.assertEqual(report["status"], "red")
+
+    def test_only_verified_binding_names_are_legacy_ledgers(self):
+        sample = "/data/runtime/paper-performance/rb-d16978f8faaa402090d9f8d3fb04936d-05e2ae7da5a3.json"
+        raw = audit_raw([("runtime", 11, OLD, sample), ("runtime", 19, OLD, sample.replace("05e2", "ffff"))])
+        manifest = json.loads(mhs.MANIFEST_PATH.read_text())
+        report = mhs.build_report(raw, manifest)
+        self.assertEqual(report["measurements"]["runtime_budget:Legacy paper binding ledgers"]["bytes"], 11)
+        self.assertTrue(any(f["finding"] == "unknown_state_file" and f["bytes"] == 19 for f in report["findings"]))
 
     def test_unreadable_declared_mount_is_explicit_red_coverage_failure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1154,7 +1218,9 @@ class StageBoundTests(unittest.TestCase):
         s = mhs.REMOTE_SCRIPT
         self.assertIn("timeout -k 2 25 docker system df", s)
         self.assertIn("timeout -k 2 15 docker stats", s)
-        self.assertIn("timeout -k 2 60 docker exec", s)
+        self.assertIn('timeout -k 2 "$budget" docker exec', s)
+        self.assertIn('remaining=$((360 - (SECONDS - scan_start)))', s)
+        self.assertIn('budget=240', s)
         self.assertIn("@@diagnostics", s)
 
     def test_stalled_headline_does_not_suppress_report(self):

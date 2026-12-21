@@ -4830,16 +4830,17 @@ def scheduled_reconcile(body: ScheduledReconcileBody) -> Dict[str, Any]:
                 "telemetry_auth_failed",
                 "telemetry_unavailable",
             }
-            default_max_batches = int(
-                os.getenv("RECONCILIATION_DRIFT_WORK_CLAIM_PRUNE_MAX_BATCHES", "10")
-            )
             try:
-                prune_work_claims(
+                retention = prune_work_claims(
                     now=timestamp,
                     runtime_summaries=fetched_summaries if summaries_fetched_ok else None,
-                    max_batches=default_max_batches,
                     include_telemetry_consume=summaries_fetched_ok,
                 )
+                if retention.get("status") == "over_budget":
+                    logging.getLogger(__name__).warning(
+                        "work claims still over budget after safe prune: %s bytes (cap %s)",
+                        retention["storage_bytes"], retention["max_bytes"],
+                    )
             except Exception:
                 logging.getLogger(__name__).warning(
                     "scheduled work claim prune failed", exc_info=True
