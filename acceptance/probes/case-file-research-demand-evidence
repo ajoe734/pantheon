@@ -121,7 +121,7 @@ def _pages(fetch):
     raise RuntimeError("pagination_exceeded")
 
 
-def _snapshot_reason(fetch, persona, demand, when):
+def _snapshot_reason(fetch, persona, demand, when, aliases):
     """Explain one saved group without copying references, text or arbitrary owner reasons."""
     try:
         detail = fetch("/bff/personas/" + urllib.parse.quote(persona, safe=""))
@@ -129,7 +129,8 @@ def _snapshot_reason(fetch, persona, demand, when):
         if data["id"] != persona or detail["meta"]["surfaces"]["open_demands"]["status"] != "ok":
             return "snapshot_unavailable"
         pool = data["strategyPool"]
-        tenant = data.get("tenantId") or (pool.get("current") or {}).get("tenant_id")
+        pool_tenant = (pool.get("current") or {}).get("tenant_id")
+        tenant = data.get("tenantId") or pool_tenant
         rows = [d for d in pool["openDemands"] if d["demand_id"] == demand]
         if len(rows) != 1:
             return "snapshot_unavailable"
@@ -137,7 +138,8 @@ def _snapshot_reason(fetch, persona, demand, when):
         case = row["case_file"]
         subject = case["subject"]
         meta = row["retrieval_influence"]["metadata"]
-        if (not tenant or row["status"] != "open" or _instant(row["created_at"]) != when
+        if (not isinstance(tenant, str) or not tenant.strip() or pool_tenant not in (None, tenant)
+                or row["status"] != "open" or _instant(row["created_at"]) != when
                 or any(x["tenant_id"] != tenant for x in (row, subject, meta))
                 or any(x["persona_id"] != persona for x in (row, subject))
                 or any(x["decision_type"] != "research_demand" for x in (subject, meta))
@@ -154,6 +156,8 @@ def _snapshot_reason(fetch, persona, demand, when):
         ids = meta["cited_item_ids"]
         if not isinstance(ids, list) or not isinstance(group["items"], list):
             return "snapshot_unavailable"
+        if not any(ref in aliases for ref in ids):
+            return "snapshot_mismatch"
         if any(ref.startswith(SEARCH_PREFIX) for ref in ids):
             return "inline_search_id_absent_from_readback"
         if any(i["kind"] == "search_excerpt" for i in group["items"]):
@@ -233,8 +237,9 @@ def run(fetch, after, source="constant"):
                     parts = by.get("parts")
                     persona = parts.get("persona_id") if isinstance(parts, dict) else None
                     if (sample is None and by.get("source") == "research_demands"
+                            and isinstance(row.get("cited_as"), list)
                             and isinstance(persona, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", persona)):
-                        sample = (persona, demand, when)
+                        sample = (persona, demand, when, row["cited_as"])
     report = {"after": after.isoformat(), "after_source": source,
               "citation_counts": counts, "references_truncated": truncated, "counts_complete": complete,
               "research_demands_citing_after_release": len(demands_after) if complete else None,

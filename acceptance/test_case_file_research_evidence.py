@@ -129,11 +129,13 @@ def test_real_stage_tail_has_full_summary_and_no_raw_fields(probe, monkeypatch, 
     assert not any(s in output for s in ("private", "topic", '"other"', "matched_term", '"excerpt"'))
     tail = stage._clip(output)
     assert '"detail_truncated":"yes"' in tail and '"passed":false' in tail
+    assert '"population":"cumulative_history"' in tail and '"reason":"insufficient_excerpts"' in tail
     assert '"diagnostics":' + json.dumps(report["diagnostics"], sort_keys=True, separators=(",", ":")) in tail
     assert report["diagnostics"]["primary_reasons"]["insufficient_excerpts"] == 12
     large = read(probe, [case(str(i)) for i in range(50)] + [case("last", GOOD[:1])])
     assert len(large["case_files"]) == 40 and large["diagnostics"]["examples_omitted"] == 11
     assert '"insufficient_excerpts":1' in stage._clip(probe._output(large)) and not large["passed"]
+    assert large["reason"] == "insufficient_excerpts"
 
 
 def test_composer_selection_agrees_with_exhaustive_three_page_oracle(probe):
@@ -215,6 +217,7 @@ def test_all_empty_source_counts_survive_stage_tail(probe):
     assert "private" not in output and "topic" not in output and "http_403" not in output
     tail = stage._clip(output)
     assert '"detail_truncated":"yes"' in tail
+    assert '"reason":"multiple_rejection_reasons"' in tail
     assert '"diagnostics":' + json.dumps(diag, sort_keys=True, separators=(",", ":")) in tail
 
 
@@ -289,6 +292,7 @@ def demand_probe():
     ("no_question", "no_question"),
     ("denied", "search_access_denied"),
     ("foreign", "snapshot_mismatch"),
+    ("wrong_refs", "snapshot_mismatch"),
     ("tampered", "snapshot_mismatch"),
     ("unavailable", "snapshot_unavailable"),
     ("lost_id", "saved_excerpt_without_inline_id"),
@@ -346,6 +350,8 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         cited["retrieval_influence"]["metadata"]["cited_item_ids"].remove("evidence:search_excerpt:ko-news")
     if outcome == "foreign":
         saved["tenant_id"] = "tenant-b"
+    if outcome == "wrong_refs":
+        saved["retrieval_influence"]["metadata"]["cited_item_ids"] = ["private-other"]
     if outcome == "tampered":
         saved["case_file"]["groups"]["evidence"]["reason"] = "private-reason"
     monkeypatch.setattr(client, "resolve_orchestrator_base_url", lambda: "http://research.invalid")
@@ -374,6 +380,12 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         assert paths == [demand_probe.PATH]
         assert report["citation_counts"]["redacted"] == 1
         assert report["reason"] == "no_verified_search_excerpt"
+        # Even a privileged reader in a different tenant cannot see this saved citation.
+        foreign = ManagementService().get_cited_evidence(
+            identity=OperatorIdentity(operator_id="operator", roles=["operator"]),
+            tenant_id="tenant-b", is_operator=True)
+        assert foreign["data"]["items"] == []
+        assert foreign["data"]["sources"]["research_demands"]["withheld_count"] == 1
         return
     assert len(paths) == 2
     assert report["citation_counts"] == dict(non_search=2, test=0, redacted=0, unresolved=0, visible=0)

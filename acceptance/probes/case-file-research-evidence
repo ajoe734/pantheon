@@ -326,6 +326,11 @@ def run(fetch):
     if report["skipped"]:
         report["reason"] = NO_CASE_FILE
     report["passed"] = bool(judged) and counts["relevant"] >= 1 and counts["not_relevant"] == 0 and counts["failed"] == 0
+    if judged and not report["passed"]:
+        # Use the full population even if the only rejection falls beyond MAX_EXAMPLES.
+        failures = [reason for reason, total in reasons.items() if total]
+        report["reason"] = (failures[0] if len(failures) == 1 else
+                            "multiple_rejection_reasons" if failures else "no_relevant_case")
     return report
 
 
