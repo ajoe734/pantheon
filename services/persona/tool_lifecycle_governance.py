@@ -57,6 +57,7 @@ from services.persona.tool_profile_revisions import (
 )
 from services.persona.tool_usage_measurements import (
     FAILURE_OUTCOME_CATEGORIES,
+    TOOL_MEASUREMENTS_METADATA_KEY,
     _OUTCOME_PRECEDENCE,
     _recompute_work_summary,
 )
@@ -3014,6 +3015,20 @@ class PersistentToolLifecycleOwner:
                 503,
                 "Tool lifecycle execution is paused by rollback switch",
             )
+        if (
+            recommendation_id is None
+            and self.measurements is not None
+            and (id(self), str(persona_id)) not in getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set())
+        ):
+            try:
+                self.produce_recommendations_from_measurements(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                )
+            except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+                if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
+                    raise
         state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
         all_recs = [dict(r) for r in (state.get("lifecycle_recommendations") or []) if isinstance(r, Mapping)]
         if recommendation_id:
@@ -3309,12 +3324,13 @@ class PersistentToolLifecycleOwner:
         latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
         active_rev_id = str(latest_state.get("active_revision") or "")
         active_rev_obj = _find_revision(latest_state, active_rev_id)
-        active_gs = (
-            active_rev_obj.get("gateway_sync")
-            if isinstance(active_rev_obj, Mapping) and isinstance(active_rev_obj.get("gateway_sync"), Mapping)
-            else None
-        )
         attempted_failed_sync = any(r.get("gateway_verified") is False for r in results)
+        active_needs_repair = self.profiles._active_revision_needs_sync_repair(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            state=latest_state,
+            revision=active_rev_obj,
+        )
         active_needs_converge = (
             active_rev_obj is not None
             and self.profiles._active_revision_has_invalid_grants_local(
@@ -3326,28 +3342,58 @@ class PersistentToolLifecycleOwner:
                 check_governance=True,
             )
         )
-        if (
-            not attempted_failed_sync
-            and active_gs is not None
-            and active_gs.get("pending_retry") is True
-        ) or active_needs_converge:
+        active_revision_reconcile: dict[str, Any] | None = None
+        if (not attempted_failed_sync and active_needs_repair) or active_needs_converge:
             try:
-                self.profiles.reconcile_pending_active_gateway_sync(
+                rec_out = self.profiles.reconcile_pending_active_gateway_sync(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     actor_id=actor_id,
                     force=active_needs_converge,
                 )
-            except Exception:
-                pass
-            latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
-        return {
+                latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+                post_active_obj = _find_revision(latest_state, str(latest_state.get("active_revision") or ""))
+                post_gs = (
+                    post_active_obj.get("gateway_sync")
+                    if isinstance(post_active_obj, Mapping) and isinstance(post_active_obj.get("gateway_sync"), Mapping)
+                    else {}
+                )
+                active_revision_reconcile = {
+                    "status": "pending_retry" if post_gs.get("pending_retry") is True else "ok",
+                    "active_revision": str(latest_state.get("active_revision") or ""),
+                    "snapshot_id": (post_active_obj or {}).get("snapshot_id"),
+                    "gateway_sync_status": rec_out.get("gateway_sync_status") if isinstance(rec_out, Mapping) else None,
+                    "snapshot_sync_status": rec_out.get("snapshot_sync_status") if isinstance(rec_out, Mapping) else None,
+                    "pending_retry": bool(post_gs.get("pending_retry") is True),
+                    "error": (rec_out.get("snapshot_error") if isinstance(rec_out, Mapping) else None) or post_gs.get("last_error"),
+                }
+            except Exception as exc:
+                latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+                post_active_obj = _find_revision(latest_state, str(latest_state.get("active_revision") or ""))
+                post_gs = (
+                    post_active_obj.get("gateway_sync")
+                    if isinstance(post_active_obj, Mapping) and isinstance(post_active_obj.get("gateway_sync"), Mapping)
+                    else {}
+                )
+                active_revision_reconcile = {
+                    "status": "pending_retry",
+                    "active_revision": str(latest_state.get("active_revision") or ""),
+                    "snapshot_id": (post_active_obj or {}).get("snapshot_id"),
+                    "gateway_sync_status": "deferred_owner_already_revoked",
+                    "snapshot_sync_status": "pending_retry" if not (post_active_obj or {}).get("snapshot_id") else "synced",
+                    "pending_retry": bool(post_gs.get("pending_retry", True)),
+                    "error": f"{type(exc).__name__}:{exc}"[:180],
+                }
+        payload: dict[str, Any] = {
             "persona_id": persona_id,
             "tenant_id": tenant_id,
             "active_profile_revision": str(latest_state.get("active_revision") or ""),
             "processed_count": len(results),
             "results": results,
         }
+        if active_revision_reconcile is not None:
+            payload["active_revision_reconcile"] = active_revision_reconcile
+        return payload
 
     def list_recommendations(
         self,
@@ -3583,6 +3629,101 @@ def register_tool_lifecycle_routes(
 
 
 _OWNER_RECONCILE_GUARD = threading.local()
+_MEASUREMENT_PRODUCER_GUARD = threading.local()
+
+
+def _extract_affected_tools_from_measurement_commit(
+    prev_meta: Mapping[str, Any],
+    updates: Mapping[str, Any],
+) -> list[str]:
+    """Identify real tools touched by a committed tool_usage_measurements metadata update."""
+    new_m = updates.get(TOOL_MEASUREMENTS_METADATA_KEY)
+    if not isinstance(new_m, Mapping):
+        return []
+    old_m = prev_meta.get(TOOL_MEASUREMENTS_METADATA_KEY) if isinstance(prev_meta, Mapping) else None
+    old_receipts = (
+        {
+            str(r.get("source_event_id") or ""): str(r.get("receipt_digest") or "")
+            for r in (old_m.get("receipts") or [])
+            if isinstance(r, Mapping) and str(r.get("source_event_id") or "")
+        }
+        if isinstance(old_m, Mapping)
+        else {}
+    )
+    old_replays = (
+        {
+            str(r.get("replay_receipt_id") or "")
+            for r in (old_m.get("replay_receipts") or [])
+            if isinstance(r, Mapping) and str(r.get("replay_receipt_id") or "")
+        }
+        if isinstance(old_m, Mapping)
+        else set()
+    )
+    affected: set[str] = set()
+    work_summaries = new_m.get("work_summaries") if isinstance(new_m.get("work_summaries"), Mapping) else {}
+    for rec in new_m.get("receipts") or []:
+        if not isinstance(rec, Mapping) or _is_simulated_receipt(rec):
+            continue
+        ev_id = str(rec.get("source_event_id") or "")
+        digest = str(rec.get("receipt_digest") or "")
+        if ev_id and old_receipts.get(ev_id) == digest:
+            continue
+        tool_name = str(rec.get("effective_tool") or rec.get("tool") or "").strip()
+        if tool_name:
+            affected.add(tool_name)
+    for rep in new_m.get("replay_receipts") or []:
+        if not isinstance(rep, Mapping):
+            continue
+        rep_id = str(rep.get("replay_receipt_id") or "")
+        if rep_id and rep_id in old_replays:
+            continue
+        wref = str(rep.get("work_ref") or "")
+        ws = work_summaries.get(wref) if isinstance(work_summaries, Mapping) else None
+        if isinstance(ws, Mapping):
+            tool_name = str(ws.get("effective_tool") or "").strip()
+            if tool_name:
+                affected.add(tool_name)
+    return sorted(affected)
+
+
+def _run_measurement_producer_and_reconcile(
+    lifecycle_owner: PersistentToolLifecycleOwner,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    actor_id: str,
+    target_tools: Sequence[str] | None,
+) -> None:
+    """Reentrancy-safe producer evaluation + owner reconciliation after measurement commits."""
+    active_keys: set[tuple[int, str]] = getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set())
+    guard_key = (id(lifecycle_owner), str(persona_id))
+    if guard_key in active_keys:
+        return
+    active_keys = set(active_keys)
+    active_keys.add(guard_key)
+    _MEASUREMENT_PRODUCER_GUARD.active_keys = active_keys
+    try:
+        try:
+            lifecycle_owner.produce_recommendations_from_measurements(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+                target_tools=list(target_tools) if target_tools else None,
+            )
+        except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+            # Keep P3-A measurement ingestion intact for consultable/non-enrolled personas or paused intake.
+            if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
+                raise
+        _trigger_owner_reconcile(
+            lifecycle_owner,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+        )
+    finally:
+        cur_keys = set(getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set()))
+        cur_keys.discard(guard_key)
+        _MEASUREMENT_PRODUCER_GUARD.active_keys = cur_keys
 
 
 def _trigger_owner_reconcile(
@@ -3603,6 +3744,19 @@ def _trigger_owner_reconcile(
     active_keys.add(guard_key)
     _OWNER_RECONCILE_GUARD.active_keys = active_keys
     try:
+        if (
+            lifecycle_owner.measurements is not None
+            and guard_key not in getattr(_MEASUREMENT_PRODUCER_GUARD, "active_keys", set())
+        ):
+            try:
+                lifecycle_owner.produce_recommendations_from_measurements(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                )
+            except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+                if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
+                    return None
         try:
             profile_state = lifecycle_owner.profiles.get_profile_state(
                 persona_id=persona_id,
@@ -3625,12 +3779,12 @@ def _trigger_owner_reconcile(
         )
         active_rev_id = str(profile_state.get("active_revision") or "")
         active_rev_obj = _find_revision(profile_state, active_rev_id)
-        active_gs = (
-            active_rev_obj.get("gateway_sync")
-            if isinstance(active_rev_obj, Mapping) and isinstance(active_rev_obj.get("gateway_sync"), Mapping)
-            else None
+        active_needs_repair = lifecycle_owner.profiles._active_revision_needs_sync_repair(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            state=profile_state,
+            revision=active_rev_obj,
         )
-        has_pending_gw_retry = active_gs is not None and active_gs.get("pending_retry") is True
         active_needs_converge = (
             active_rev_obj is not None
             and lifecycle_owner.profiles._active_revision_has_invalid_grants_local(
@@ -3643,7 +3797,7 @@ def _trigger_owner_reconcile(
             )
         )
         if not has_actionable:
-            if has_pending_gw_retry or active_needs_converge:
+            if active_needs_repair or active_needs_converge:
                 try:
                     return lifecycle_owner.profiles.reconcile_pending_active_gateway_sync(
                         persona_id=persona_id,
@@ -3673,7 +3827,43 @@ def wire_measurement_lifecycle_producer(
     measurement_owner: Any,
     lifecycle_owner: PersistentToolLifecycleOwner,
 ) -> None:
-    """Idempotently wire P3-A measurement commits into the P3-C producer and owner reconciler (no self-approval)."""
+    """Idempotently wire P3-A measurement commits into the P3-C producer and owner reconciler (no self-approval).
+
+    Registers a post-commit hook on the sole ``PersistentPersonaOwner`` so writes from separate
+    ``PersistentToolMeasurementOwner`` instances (e.g. ``CycleOwners`` in ``persona_cycle_controller``)
+    produce recommendations and reconcile automatically without double-invoking the wrapped API instance.
+    """
+    hook_id = f"tool_lifecycle_producer:{id(lifecycle_owner)}"
+
+    def _on_measurement_metadata_committed(
+        persona_body: Any,
+        metadata_updates: Mapping[str, Any],
+        prev_metadata: Mapping[str, Any],
+        actor_id: str,
+    ) -> None:
+        pid = str(getattr(persona_body, "persona_id", "") or "")
+        tid = str(getattr(persona_body, "tenant_id", "") or "")
+        if not pid or not tid:
+            return
+        seq_map: dict[tuple[int, str], int] = getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {})
+        seq_key = (id(lifecycle_owner), pid)
+        new_seq_map = dict(seq_map)
+        new_seq_map[seq_key] = int(new_seq_map.get(seq_key) or 0) + 1
+        _MEASUREMENT_PRODUCER_GUARD.commit_hook_seq = new_seq_map
+        affected = _extract_affected_tools_from_measurement_commit(prev_metadata, metadata_updates)
+        _run_measurement_producer_and_reconcile(
+            lifecycle_owner,
+            persona_id=pid,
+            tenant_id=tid,
+            actor_id=actor_id,
+            target_tools=affected or None,
+        )
+
+    for candidate_owner in (lifecycle_owner.personas, getattr(measurement_owner, "_persona_owner", None)):
+        reg_fn = getattr(candidate_owner, "register_metadata_commit_hook", None)
+        if callable(reg_fn):
+            reg_fn(TOOL_MEASUREMENTS_METADATA_KEY, hook_id, _on_measurement_metadata_committed)
+
     if getattr(measurement_owner, "_lifecycle_producer_wired_id", None) == id(lifecycle_owner):
         return
 
@@ -3687,13 +3877,16 @@ def wire_measurement_lifecycle_producer(
         receipts: Sequence[Mapping[str, Any]],
         actor_id: str,
     ) -> dict[str, Any]:
+        seq_key = (id(lifecycle_owner), str(persona_id))
+        seq_before = int(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}).get(seq_key) or 0)
         res = orig_record_receipts(
             persona_id=persona_id,
             tenant_id=tenant_id,
             receipts=receipts,
             actor_id=actor_id,
         )
-        if int(res.get("added") or 0) > 0 or int(res.get("deduplicated") or 0) > 0:
+        seq_after = int(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}).get(seq_key) or 0)
+        if seq_after == seq_before and (int(res.get("added") or 0) > 0 or int(res.get("deduplicated") or 0) > 0):
             affected_tools = {
                 str(w.get("effective_tool") or "").strip()
                 for w in (res.get("affected_works") or {}).values()
@@ -3704,22 +3897,12 @@ def wire_measurement_lifecycle_producer(
                     tool_name = str(r.get("effective_tool") or r.get("tool") or "").strip()
                     if tool_name:
                         affected_tools.add(tool_name)
-            try:
-                lifecycle_owner.produce_recommendations_from_measurements(
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    actor_id=actor_id,
-                    target_tools=sorted(affected_tools) or None,
-                )
-            except (ToolLifecycleError, ToolProfileRevisionError) as exc:
-                # Keep P3-A measurement ingestion intact for consultable/non-enrolled personas or paused intake.
-                if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
-                    raise
-            _trigger_owner_reconcile(
+            _run_measurement_producer_and_reconcile(
                 lifecycle_owner,
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 actor_id=actor_id,
+                target_tools=sorted(affected_tools) or None,
             )
         return res
 
@@ -3730,30 +3913,25 @@ def wire_measurement_lifecycle_producer(
         replay_receipt: Mapping[str, Any],
         actor_id: str,
     ) -> dict[str, Any]:
+        seq_key = (id(lifecycle_owner), str(persona_id))
+        seq_before = int(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}).get(seq_key) or 0)
         res = orig_record_replay(
             persona_id=persona_id,
             tenant_id=tenant_id,
             replay_receipt=replay_receipt,
             actor_id=actor_id,
         )
-        ws = res.get("work_summary") if isinstance(res.get("work_summary"), Mapping) else {}
-        eff_tool = str(ws.get("effective_tool") or "").strip()
-        try:
-            lifecycle_owner.produce_recommendations_from_measurements(
+        seq_after = int(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}).get(seq_key) or 0)
+        if seq_after == seq_before:
+            ws = res.get("work_summary") if isinstance(res.get("work_summary"), Mapping) else {}
+            eff_tool = str(ws.get("effective_tool") or "").strip()
+            _run_measurement_producer_and_reconcile(
+                lifecycle_owner,
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 actor_id=actor_id,
                 target_tools=[eff_tool] if eff_tool else None,
             )
-        except (ToolLifecycleError, ToolProfileRevisionError) as exc:
-            if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
-                raise
-        _trigger_owner_reconcile(
-            lifecycle_owner,
-            persona_id=persona_id,
-            tenant_id=tenant_id,
-            actor_id=actor_id,
-        )
         return res
 
     measurement_owner.record_receipts = _record_receipts_with_producer

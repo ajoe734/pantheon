@@ -1035,6 +1035,26 @@ class PersistentPersonaOwner:
 
     def __init__(self, records: _OwnerRecordStore) -> None:
         self._records = records
+        self._metadata_commit_hooks: list[
+            tuple[str, str, Callable[[PersonaBody, Mapping[str, Any], Mapping[str, Any], str], None]]
+        ] = []
+
+    def register_metadata_commit_hook(
+        self,
+        metadata_key: str,
+        hook_id: str,
+        callback: Callable[[PersonaBody, Mapping[str, Any], Mapping[str, Any], str], None],
+    ) -> None:
+        """Idempotently register a post-commit hook for metadata updates on the sole Persona owner."""
+        clean_key = str(metadata_key or "").strip()
+        clean_id = str(hook_id or "").strip()
+        if not clean_key or not clean_id:
+            return
+        for idx, (existing_key, existing_id, _existing_cb) in enumerate(self._metadata_commit_hooks):
+            if existing_key == clean_key and existing_id == clean_id:
+                self._metadata_commit_hooks[idx] = (clean_key, clean_id, callback)
+                return
+        self._metadata_commit_hooks.append((clean_key, clean_id, callback))
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> "PersistentPersonaOwner":
@@ -1201,7 +1221,13 @@ class PersistentPersonaOwner:
             persona_id, current_raw, updated
         )
         if committed:
-            return True, PersonaBody.model_validate(canonical or updated)
+            body = PersonaBody.model_validate(canonical or updated)
+            if self._metadata_commit_hooks and updates:
+                prev_meta = dict(current.metadata or {})
+                for hook_key, _hook_id, hook_cb in list(self._metadata_commit_hooks):
+                    if hook_key in updates:
+                        hook_cb(body, updates, prev_meta, actor_id)
+            return True, body
         raise PersonaConcurrentUpdate(
             f"Persona {persona_id!r} changed concurrently; retry against a fresh read"
         )

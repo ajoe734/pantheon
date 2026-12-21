@@ -4276,3 +4276,187 @@ def test_p03_inherited_expiry_during_sync_rebuilds_safe_revision_and_supports_ro
     assert "research_run_backtest" in pins_c
     assert "pricing_run_analytics" not in pins_c
     assert "market_data_get_snapshot" not in pins_c
+
+
+def test_p03_mark_revoked_snapshot_timeout_and_rollback_mid_sync_revoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-8: atomic pending_retry/snapshot_pending on snapshot outage and rollback live re-check."""
+    def _create_approve_apply(
+        env: dict[str, Any],
+        admin_hdr: dict[str, str],
+        tool_name: str,
+        tool_ver: str,
+        ttl_h: int,
+        base_rev: str,
+        tag: str,
+    ) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-r8p-{tag}"
+        tcr = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": f"tcr-r8p-{tag}"},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr_doc, grant_scope=gs, expires_delta_hours=ttl_h).status_code == 200
+        ap = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**admin_hdr, "Idempotency-Key": f"ap-r8p-{tag}"},
+            json={
+                "request_id": tcr_doc["request_id"],
+                "decision_id": tcr_doc["governance_decision_id"],
+                "expected_base_revision": base_rev,
+            },
+        )
+        assert ap.status_code == 201, ap.text
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"], ap.json()["revision_id"]
+
+    # Case 1: _mark_decision_revoked_local survives capabilities.upsert TimeoutError and repairs snapshot/GW/P1.
+    dir_1 = tmp_path / "snap_timeout"
+    dir_1.mkdir(parents=True, exist_ok=True)
+    env_1 = _build_stack(dir_1, monkeypatch)
+    hdr_1 = {"Authorization": f"Bearer {env_1['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    _req_a1, dec_a1, rev_a1 = _create_approve_apply(
+        env_1, hdr_1, "market_data_get_snapshot", "1.0.9", 24, env_1["base_rev"], "r8p-a1"
+    )
+    assert env_1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_1,
+        json={"revision_id": rev_a1, "decision_id": dec_a1},
+    ).status_code == 200
+    req_b1, dec_b1, rev_b1 = _create_approve_apply(
+        env_1, hdr_1, "pricing_run_analytics", "1.0.0", 24, rev_a1, "r8p-b1"
+    )
+    assert env_1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_1,
+        json={"revision_id": rev_b1, "decision_id": dec_b1},
+    ).status_code == 200
+
+    assert env_1["gov_client"].post(
+        f"/api/governance/approvals/{dec_b1}/revoke",
+        json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+        headers={"Authorization": f"Bearer {env_1['reviewer_token']}", "Idempotency-Key": "r8p-rev-b1"},
+    ).status_code == 200
+
+    orig_upsert = env_1["cap_owner"].upsert
+    fail_once = {"flag": True}
+
+    def _flaky_upsert(*args: Any, **kwargs: Any) -> Any:
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise TimeoutError("cap_upsert_timeout")
+        return orig_upsert(*args, **kwargs)
+
+    env_1["cap_owner"].upsert = _flaky_upsert
+    res_1 = env_1["profile_owner"].reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        actor_id="system:test",
+        force=True,
+    )
+    env_1["cap_owner"].upsert = orig_upsert
+    assert res_1["snapshot_sync_status"] == "pending_retry"
+    assert res_1["gateway_sync_status"] == "deferred_owner_already_revoked"
+    st_1 = env_1["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    r4_id = st_1["active_revision"]
+    r4_row = next(r for r in st_1["revisions"] if r["revision_id"] == r4_id)
+    assert r4_row["snapshot_id"] is None
+    assert r4_row["gateway_sync"]["pending_retry"] is True
+    assert r4_row["gateway_sync"]["snapshot_pending"] is True
+
+    # Repair without force=True succeeds solely via _active_revision_needs_sync_repair.
+    res_2 = env_1["profile_owner"].reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        actor_id="system:test",
+    )
+    assert res_2["snapshot_sync_status"] == "synced"
+    assert res_2["gateway_sync_status"] == "synced"
+    st_1_healed = env_1["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    r4_healed = next(r for r in st_1_healed["revisions"] if r["revision_id"] == r4_id)
+    assert r4_healed["snapshot_id"] is not None
+    assert r4_healed["gateway_sync"]["verified"] is True
+    assert r4_healed["gateway_sync"]["pending_retry"] is False
+    assert r4_healed["gateway_sync"]["snapshot_pending"] is False
+    assert env_1["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_b1
+    )["status"] == "revoked"
+    gw_1 = env_1["gw"].lookup("persona-alpha")
+    assert gw_1 is not None and gw_1["profile_revision"] == r4_id
+    assert "pricing_run_analytics" not in gw_1["tools"]["allow"]
+    assert set(gw_1.get("pantheon_tool_grants", {}).keys()) == {"market_data_get_snapshot"}
+
+    # Case 2: rollback_to_safe_revision re-checks live Governance after capabilities.upsert.
+    dir_2 = tmp_path / "rb_mid_revoke"
+    dir_2.mkdir(parents=True, exist_ok=True)
+    env_2 = _build_stack(dir_2, monkeypatch)
+    hdr_2 = {"Authorization": f"Bearer {env_2['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_a2, dec_a2, rev_a2 = _create_approve_apply(
+        env_2, hdr_2, "market_data_get_snapshot", "1.0.9", 24, env_2["base_rev"], "r8p-a2"
+    )
+    assert env_2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_2,
+        json={"revision_id": rev_a2, "decision_id": dec_a2},
+    ).status_code == 200
+    _req_b2, dec_b2, rev_b2 = _create_approve_apply(
+        env_2, hdr_2, "pricing_run_analytics", "1.0.0", 24, rev_a2, "r8p-b2"
+    )
+    assert env_2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr_2,
+        json={"revision_id": rev_b2, "decision_id": dec_b2},
+    ).status_code == 200
+
+    orig_upsert_2 = env_2["cap_owner"].upsert
+    did_rev = {"flag": False}
+
+    def _upsert_then_revoke(*args: Any, **kwargs: Any) -> Any:
+        out = orig_upsert_2(*args, **kwargs)
+        if not did_rev["flag"]:
+            did_rev["flag"] = True
+            assert env_2["gov_client"].post(
+                f"/api/governance/approvals/{dec_a2}/revoke",
+                json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+                headers={"Authorization": f"Bearer {env_2['reviewer_token']}", "Idempotency-Key": "r8p-rev-a2"},
+            ).status_code == 200
+        return out
+
+    env_2["cap_owner"].upsert = _upsert_then_revoke
+    rb_res = env_2["profile_owner"].rollback_to_safe_revision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        target_revision_id=rev_a2,
+        reason="r8p_rollback",
+        actor_id="persona-admin-1",
+    )
+    env_2["cap_owner"].upsert = orig_upsert_2
+    assert "market_data_get_snapshot" not in rb_res["allowed_tools"]
+    assert "pricing_run_analytics" not in rb_res["allowed_tools"]
+    assert rb_res["gateway_sync_status"] == "synced"
+    assert dec_a2 in rb_res["revoked_decisions"]
+    gw_2 = env_2["gw"].lookup("persona-alpha")
+    assert gw_2 is not None and gw_2["profile_revision"] == rb_res["active_revision"]
+    assert "market_data_get_snapshot" not in gw_2["tools"]["allow"]
+    assert gw_2.get("pantheon_tool_grants", {}) == {}
+    snap_2 = env_2["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+    snap_2_meta = snap_2.get("metadata") if isinstance(snap_2.get("metadata"), dict) else {}
+    eff_2 = set(snap_2.get("effective_tools") or [])
+    granted_2 = set((snap_2_meta.get("granted_tools") or {}).keys())
+    pins_2 = set((snap_2_meta.get("tool_pins") or {}).keys())
+    assert "market_data_get_snapshot" not in eff_2
+    assert granted_2 == set()
+    assert "market_data_get_snapshot" not in pins_2
+    assert env_2["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a2
+    )["status"] == "revoked"

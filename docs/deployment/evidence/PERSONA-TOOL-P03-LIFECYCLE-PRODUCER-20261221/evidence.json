@@ -12,7 +12,7 @@
   },
   "base_branch": "dev",
   "initial_branch_base_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
-  "base_dev_sha": "8664783d2861be8739a87efc18da54168d84aab2",
+  "base_dev_sha": "56b4f3d7e41f0ab57b7b78c659a8988f23204a5c",
   "manifest_sync_required": true,
   "delivery_states": {
     "merged": false,
@@ -49,7 +49,8 @@
       "PR #9114 re-review round-4 hardening (inherited terminal P1 grants): _resolve_request_id_for_decision; _find_invalid_inherited_grant (validates active_grants allowlist, local revocations/expiries with ignore_expired_only=(base_rev.state=='effective') in apply to preserve P1-B expired-tool stripping, live P1 terminal request status, optional Governance validity, and pending ancestor chain); _heal_pending_active_gateway_if_needed; _abort_for_invalid_inherited_grant; _restore_safe_capability_snapshot_if_tainted; _invalidate_tainted_pending_revision and _mark_decision_revoked_local (fixed-point transitive descendant invalidation collecting both added_tools and active_grants keys into revoked_added_tools); guarded apply_approved_decision, apply_replacement_decision (using inherited_request_status, never request_status), all 6 checkpoints of sync_and_activate_revision (excluding rev_exclude_on_abort on every Gateway rollback and healing pending_retry on revision_not_activatable), _verify_surviving_grants_live, rollback_to_safe_revision, and live_verify_active_grants",
       "PR #9114 re-review round-5 hardening (own-pin expiry & safe rollback convergence): _issue_capability_snapshot delegates to _issue_capability_snapshot_impl (preserves exact monkeypatchable signature, advances generated_at strictly past previous snapshot timestamp); _restore_safe_capability_snapshot_if_tainted writes unique restore snapshot_id via _issue_capability_snapshot_impl without re-triggering monkeypatched _issue_capability_snapshot; _is_own_revision_expired and _active_revision_has_invalid_grants_local; sync_and_activate_revision checks own-pin expiry at early/pre-sync/exception/readback/post-sync/_activate_guard/post-commit checkpoints (using governance_state='approval_expired' to distinguish clock expiry -> HTTP 409 approval_expired from P1 terminal approval_revoked); _abort_for_invalid_inherited_grant, _reconcile_gateway_to_owner_active (_allow_converge=True/False), and _heal_pending_active_gateway_if_needed rebuild a monotonic safe active revision instead of writing expired/stale active revisions back to Gateway while preserving must_exclude_tools across pending_retry; _mark_decision_revoked_local records P1 request status='expired' for governance_state='approval_expired'",
       "PR #9114 re-review round-6 hardening (live Governance re-checks after snapshot & effective transition): _find_invalid_inherited_grant checks live Governance validity for pending ancestors when check_governance=True; sync_and_activate_revision re-verifies own decision via verify_decision_for_request and inherited/ancestor decisions via _find_invalid_inherited_grant(check_governance=True, include_own_local_check=True) both inside _activate_guard (post-snapshot, pre-activation commit) and post-commit after _record_request_apply_transition_guarded(status='effective') before returning success, rolling back/revoking safely, restoring tainted capability snapshots, and adding an unexpected-exception rollback guard; _mark_decision_revoked_local writes convergence/rollback snapshots via _issue_capability_snapshot_impl to avoid monkeypatch re-entrancy",
-      "PR #9114 re-review round-7 hardening (rollback target/live-Gov verification & active-grant replay convergence): _active_revision_has_invalid_grants_local accepts check_governance=False and verifies surviving grants against live Governance when True (without treating transient ApprovalUnavailable as invalid); _mark_decision_revoked_local marks revisions matching newly_revoked_map as revoked (collecting revoked_added_tools, setting revoked_had_sync_attempt, and updating non-terminal P1 requests); rollback_to_safe_revision refuses pending/never-effective targets (409 rollback_target_never_effective pre-CAS and inside _rb_guard), verifies target grants against live Governance via _verify_surviving_grants_live (503 approval_unavailable on outage for live-grant targets while baseline r1 still succeeds), marks rolled-back/revoked/superseded revisions and pops applied_decisions, computes removed_tools across prev_active/must_exclude_tools/target_grants, issues snapshot via _issue_capability_snapshot_impl, and verifies exact Gateway readback (recording pending_retry=True + must_exclude_tools on failure/mismatch)"
+      "PR #9114 re-review round-7 hardening (rollback target/live-Gov verification & active-grant replay convergence): _active_revision_has_invalid_grants_local accepts check_governance=False and verifies surviving grants against live Governance when True (without treating transient ApprovalUnavailable as invalid); _mark_decision_revoked_local marks revisions matching newly_revoked_map as revoked (collecting revoked_added_tools, setting revoked_had_sync_attempt, and updating non-terminal P1 requests); rollback_to_safe_revision refuses pending/never-effective targets (409 rollback_target_never_effective pre-CAS and inside _rb_guard), verifies target grants against live Governance via _verify_surviving_grants_live (503 approval_unavailable on outage for live-grant targets while baseline r1 still succeeds), marks rolled-back/revoked/superseded revisions and pops applied_decisions, computes removed_tools across prev_active/must_exclude_tools/target_grants, issues snapshot via _issue_capability_snapshot_impl, and verifies exact Gateway readback (recording pending_retry=True + must_exclude_tools on failure/mismatch)",
+      "PR #9114 re-review round-8 hardening (AC2① atomic pending-repair on snapshot failure & AC2② live Governance re-verification): _is_revision_gateway_verified returns False when snapshot_pending=True; added _reconcile_revoked_p1_requests (converges all non-rolled_back entries in revoked_decisions + newly_revoked_map to terminal P1 status) and _active_revision_needs_sync_repair (detects pending_retry, snapshot_pending, missing snapshot_id on rev>1 or revoked/rollback revisions, and non-terminal revoked P1 requests); reconcile_pending_active_gateway_sync uses _active_revision_needs_sync_repair; _reconcile_gateway_to_owner_active passes check_governance=_allow_converge; _mark_decision_revoked_local and rollback_to_safe_revision atomically initialize new_safe_rev/rollback_rev with gateway_sync={verified:False, pending_retry:True, snapshot_pending:True, must_exclude_tools:...}, wrap _issue_capability_snapshot_impl without aborting Gateway/P1 convergence (never marking verified=True while snapshot_id is missing), and re-verify live Governance both after capabilities.upsert (before Gateway sync) and after Gateway sync (before attaching verified=True / returning synced), failing closed on ApprovalUnavailable and converging safely on mid-flight revocation"
     ],
     "services/persona/tool_lifecycle_governance.py": [
       "constants: MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION = 2, DISABLE_FAILURE_RATE_THRESHOLD = 0.75, DEPRIORITISE_FAILURE_RATE_THRESHOLD = 0.34, MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10, MAX_CANARY_REASON_ITEMS = 16, MAX_CANARY_REASON_LENGTH = 120, MAX_CANARY_SUMMARY_BYTES = 4096, MAX_IDEMPOTENCY_KEY_LENGTH = 200, MAX_DECISION_RATIONALE_LENGTH = 1000, _TERMINAL_RECOMMENDATION_STATUSES, _PRODUCER_NONBLOCKING_REASONS",
@@ -72,9 +73,12 @@
       "PR #9114 re-review round-4 hardening: _tombstone_pending_revision_for_request_or_decision scans ALL applied revisions (preserving strict AND match when both request_id and decision_id are supplied) and adds a fail-closed fallback pass for pruned or already-effective ancestors inherited by an applied descendant",
       "PR #9114 re-review round-5 hardening: _tombstone_pending_revision_for_request_or_decision checks inherited active_grants pins on effective revisions (still enforcing canonical request_id <-> governance_decision_id binding, passing req_for_revoke without borrowing B's request_id, and forcing Gateway reconcile); reconcile_governance_decisions and _trigger_owner_reconcile invoke reconcile_pending_active_gateway_sync(force=active_needs_converge) when active revision has invalid/expired/revoked/terminal-P1 grants locally",
       "PR #9114 re-review round-6 hardening: reconcile_governance_decisions maps approval_revoked_during_sync/approval_expired_during_sync/approval_superseded_during_sync to terminal non-mutating outcomes (decision_revoked/expired, grant_mutated=False) and preserves gateway_verified on both terminal-request and sync-time Governance revocation result rows so failed rollback syncs heal on the next /retry-pending",
-      "PR #9114 re-review round-7 hardening: added _is_unknown_tool_version and _normalize_tool_version_sentinel and applied consistently across _derive_real_work_summary, evaluate_measurement_recommendations, _verify_evidence_refs_belong_to_scope (measurement works/receipts and experience outbox), and submit_recommendation (current_version and scope.tool_version) so case-insensitive 'unknown' sentinels match without weakening real version mismatch checks; reconcile_governance_decisions and _trigger_owner_reconcile pass check_governance=True to _active_revision_has_invalid_grants_local so live-revoked active grants converge on replay even when all recommendations are terminal"
+      "PR #9114 re-review round-7 hardening: added _is_unknown_tool_version and _normalize_tool_version_sentinel and applied consistently across _derive_real_work_summary, evaluate_measurement_recommendations, _verify_evidence_refs_belong_to_scope (measurement works/receipts and experience outbox), and submit_recommendation (current_version and scope.tool_version) so case-insensitive 'unknown' sentinels match without weakening real version mismatch checks; reconcile_governance_decisions and _trigger_owner_reconcile pass check_governance=True to _active_revision_has_invalid_grants_local so live-revoked active grants converge on replay even when all recommendations are terminal",
+      "PR #9114 re-review round-8 hardening (AC1 cycle measurement commit-hook wiring & AC2① repair surfacing): imported TOOL_MEASUREMENTS_METADATA_KEY; added _MEASUREMENT_PRODUCER_GUARD, _extract_affected_tools_from_measurement_commit, and _run_measurement_producer_and_reconcile; wire_measurement_lifecycle_producer registers an idempotent post-commit hook on PersistentPersonaOwner (so separate CycleOwners measurement-owner instances automatically produce recommendations and reconcile without double-invoking wrapped API instances); reconcile_governance_decisions (when recommendation_id is None) and _trigger_owner_reconcile backfill measurements into recommendations; both use _active_revision_needs_sync_repair and reconcile_governance_decisions surfaces active_revision_reconcile instead of swallowing exceptions"
     ],
     "services/persona/write_owner.py": [
+      "PersistentPersonaOwner.__init__ and register_metadata_commit_hook (idempotent post-commit hook registry keyed by (metadata_key, hook_id))",
+      "PersistentPersonaOwner.try_metadata_cas (invokes matching registered metadata commit hooks with committed body, updates, prev_metadata, and actor_id after CAS commit)",
       "create_app (calls wire_measurement_lifecycle_producer and wire_capability_request_lifecycle_reconciler after register_tool_lifecycle_routes)"
     ],
     "services/persona/test_tool_lifecycle_governance.py": [
@@ -99,7 +103,9 @@
       "test_p03_long_persona_id_and_tool_version_bounded_producer_idempotency_key",
       "test_p03_governance_revoke_after_snapshot_or_effective_transition_converges_and_preserves_valid_grants",
       "test_p03_rollback_blocks_pending_verifies_live_gov_and_replay_converges_revoked_active_grants",
-      "test_p03_unknown_version_sentinel_case_insensitive_and_real_version_checks_preserved"
+      "test_p03_unknown_version_sentinel_case_insensitive_and_real_version_checks_preserved",
+      "test_p03_cycle_owners_project_tool_measurements_wires_producer_and_reconcile_without_manual_post",
+      "test_p03_round8_ac2_snapshot_timeout_repair_and_rollback_live_gov_reverify"
     ],
     "services/persona/test_tool_profile_revisions.py": [
       "test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_approved_tool_revoke_and_prunes_expired_recs",
@@ -113,7 +119,8 @@
       "test_p03_inherited_terminal_bypass_rollback_retry_apply_and_chain_invalidation",
       "test_p03_own_pin_expiry_during_snapshot_or_post_cas_blocks_activation_and_restores_safe_state",
       "test_p03_reject_inherited_active_grant_removes_a_preserves_b_across_owner_gateway_snapshot",
-      "test_p03_inherited_expiry_during_sync_rebuilds_safe_revision_and_supports_rollback_retry"
+      "test_p03_inherited_expiry_during_sync_rebuilds_safe_revision_and_supports_rollback_retry",
+      "test_p03_mark_revoked_snapshot_timeout_and_rollback_mid_sync_revoke"
     ]
   },
   "governance_boundary_and_replay_verification": {
@@ -163,7 +170,8 @@
       "PR #9114 re-review round-4 fix (inherited terminal P1 grant activation blocked across all 4x2 timings + bypass/rollback/chain): Approve A (pricing_run_analytics@1.0.0) and B (market_data_get_snapshot@1.0.9), apply A -> r2 and B -> r3 (neither synced), transition A to rejected/declined/expired/revoked either before B sync or after orig_syncer writes r3 before returning receipt. Both POST /tool-profile/sync B attempts return HTTP 409 (never 200/effective/replay); owner active_revision stays r1 with r2 revoked, r3 superseded, pending_revision=None, dec_A in revoked_decisions, dec_B freed; capability snapshot and Gateway tools.allow/pantheon_tool_grants exclude both tools; clean reapply of B onto r1 -> r4 activates B alone. Also verified wrapper-bypass during sync + failed rollback healed on retry sync (409 revision_not_activatable), wrapper-bypass before apply (409 inherited_grant_revoked), lost-response TimeoutError after Gateway write (409 inherited_grant_revoked_during_sync), 3-deep pending chain (r2->r3->r4) transitive supersession, and exclusion in live_verify_active_grants and rollback_to_safe_revision; P1-B expired-only stripping on effective base_rev preserved.",
       "PR #9114 re-review round-5 fixes (own-pin expiry, inherited active grant rejection, inherited expiry rollback convergence): (1) A (1h) apply r2, initial Gateway TimeoutError 503, retry at +3599s with clock pushed to +3601s after snapshot write -> HTTP 409 approval_expired_during_sync (r2 revoked, A request expired, owner/Gateway/snapshot exclude A), 3rd sync -> 409 approval_expired; rollback-outage retry heals pending_retry; post-commit final-check expiry also revokes A and restores safe state. (2) A effective r2, B effective r3 inheriting A; canonical mismatch (req_A, dec_B) still returns False; POST /tool-capability-requests/{req_A}/status rejected twice and /retry-pending all return 200; first reject immediately moves active_revision to safe r4 preserving B and stripping A across owner, Gateway allow/grants, and snapshot (req_A rejected, req_B effective); Gateway outage on reject heals via /retry-pending; wrapper-bypass on A converges via /retry-pending. (3) A (1h) effective r2, B (24h) applied r3, at +3599s B sync advances clock to +3601s after Gateway write -> HTTP 409 inherited_grant_revoked_during_sync (gateway_verified=True), rebuilds monotonic safe r4 stripping A & B without mislabeling dec_A revoked, frees dec_B, Gateway/snapshot clean at r4; retry B -> 409 revision_not_activatable; clean reapply B -> r5 activates B alone; rollback outage heals on retry sync; valid surviving grant C is preserved across owner, Gateway, and snapshot.",
       "PR #9114 re-review round-6 fixes (live Governance revocation after snapshot write or effective transition): All 4 combinations of (after_snapshot_before_activate, after_effective_transition_before_return) x (revoke A=market_data_get_snapshot, revoke B=pricing_run_analytics) during POST /recommendations/reconcile retry after Gateway 503 never return executed or grant_mutated=True, never leave r3 effective, converge owner active_grants / Gateway tools.allow & pantheon_tool_grants / latest capability snapshot safely while preserving valid grants, block direct /tool-profile/sync on r3 (409 approval_revoked for B, 409 revision_not_activatable for A), and remain clean across /retry-pending and replay /reconcile; rollback-outage + surviving grant C subcase preserves C across snapshot outage and heals B+C (excluding A) after /retry-pending. Trailing blank line at EOF of services/persona/test_tool_profile_revisions.py removed (git diff --check clean).",
-      "PR #9114 re-review round-7 fixes (AC1/AC2 rollback/live-Gov convergence + unknown sentinel normalization): (1) Pending/never-effective target rollback (r3 after 503, B revoked in Governance) fails closed HTTP 409 rollback_target_never_effective keeping A intact across owner/Gateway/snapshot, and follow-up /retry-pending + /reconcile tombstone r3 (revoked); rollback to previously effective r2 after executing B and revoking A verifies live Governance (503 approval_unavailable on Governance outage for live-grant target r2, 200 synced for baseline r1), strips A and B, and preserves valid grant C across all three planes (plus exact 2-grant A+B variant converging to empty grants); terminal recommendation replay (/retry-pending + /reconcile, direct /reconcile without /retry-pending, and one-shot Gateway outage healed via /retry-pending) converges live-revoked B across owner/Gateway/snapshot while preserving A and marking req_b revoked. (2) Tool version sentinel variants 'UNKNOWN', 'Unknown', and 'unknown' return HTTP 201 on initial POST /tool-measurements/receipts and HTTP 200 (deduplicated=2) on exact resend, emitting exactly 1 retain recommendation pinned to 1.0.0; manual recommendation citing 'UNKNOWN' receipt with current_version='1.0.0' returns 201; negative checks confirm real mismatches (2.0.0 vs 1.0.0 on work_ref or source_event_id, and V1.0.0 vs v1.0.0) still fail closed HTTP 422 evidence_scope_mismatch. manifest_sync_required remains true."
+      "PR #9114 re-review round-7 fixes (AC1/AC2 rollback/live-Gov convergence + unknown sentinel normalization): (1) Pending/never-effective target rollback (r3 after 503, B revoked in Governance) fails closed HTTP 409 rollback_target_never_effective keeping A intact across owner/Gateway/snapshot, and follow-up /retry-pending + /reconcile tombstone r3 (revoked); rollback to previously effective r2 after executing B and revoking A verifies live Governance (503 approval_unavailable on Governance outage for live-grant target r2, 200 synced for baseline r1), strips A and B, and preserves valid grant C across all three planes (plus exact 2-grant A+B variant converging to empty grants); terminal recommendation replay (/retry-pending + /reconcile, direct /reconcile without /retry-pending, and one-shot Gateway outage healed via /retry-pending) converges live-revoked B across owner/Gateway/snapshot while preserving A and marking req_b revoked. (2) Tool version sentinel variants 'UNKNOWN', 'Unknown', and 'unknown' return HTTP 201 on initial POST /tool-measurements/receipts and HTTP 200 (deduplicated=2) on exact resend, emitting exactly 1 retain recommendation pinned to 1.0.0; manual recommendation citing 'UNKNOWN' receipt with current_version='1.0.0' returns 201; negative checks confirm real mismatches (2.0.0 vs 1.0.0 on work_ref or source_event_id, and V1.0.0 vs v1.0.0) still fail closed HTTP 422 evidence_scope_mismatch. manifest_sync_required remains true.",
+      "PR #9114 re-review round-8 fixes (AC1 CycleOwners commit-hook wiring + AC2① atomic pending-repair on snapshot timeout + AC2② live Governance re-verification during rollback): (1) CycleOwners(persona_owner) creates a separate PersistentToolMeasurementOwner over the shared PersistentPersonaOwner; calling _project_tool_measurements with zero manual POSTs to /receipts, /recommendations, /retry-pending, or /reconcile emits 1 retain recommendation citing both work_refs (grant_mutated=False; API replay deduplicates 2 without duplicates), emits risk_clue_recorded on 1 refused receipt and submitted revoke on 2 refused receipts (grant_mutated=False, zero self-approval), automatically reconciles and strips a Governance-revoked grant on the next cycle write, and backfills measurements persisted while PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false upon reconcile after re-enable. (2) One-shot capabilities.upsert TimeoutError during live-revocation convergence atomically preserves r4 with snapshot_id=None, verified=False, pending_retry=True, snapshot_pending=True and surfaces active_revision_reconcile without swallowing; subsequent /retry-pending or direct /reconcile issues the snapshot, syncs/verifies Gateway, preserves surviving valid grant A, excludes revoked pricing_run_analytics across all three planes, and transitions P1 request B to revoked. (3) rollback_to_safe_revision re-verifies live Governance after capabilities.upsert (before Gateway sync, both 2-grant and 3-grant surviving-C variants) and during Gateway sync (before reporting verified=True/synced), stripping revoked A and B across owner/Gateway/snapshot and marking P1 request A revoked; ApprovalUnavailable after snapshot upsert fails closed (deferred_owner_rolled_back, 0 Gateway calls) and heals safely on /retry-pending once Governance recovers with A revoked. manifest_sync_required remains true."
     ]
   },
   "grep_proofs": {
@@ -173,37 +181,45 @@
       "result": "ZERO_MATCHES (replaced with PersistentToolMeasurementOwner.get_measurements)"
     },
     "production_callers_after_wiring": {
-      "command": "git grep -n \"tool-lifecycle/recommendations\\|submit_recommendation\\|execute_governance_decision\\|wire_measurement_lifecycle_producer\\|wire_capability_request_lifecycle_reconciler\\|reconcile_governance_decisions\\|_trigger_owner_reconcile\" -- services/persona/ | grep -v \"test_\"",
+      "command": "git grep -n \"tool-lifecycle/recommendations\\|submit_recommendation\\|execute_governance_decision\\|wire_measurement_lifecycle_producer\\|wire_capability_request_lifecycle_reconciler\\|reconcile_governance_decisions\\|_trigger_owner_reconcile\\|register_metadata_commit_hook\\|_active_revision_needs_sync_repair\\|_reconcile_revoked_p1_requests\" -- services/persona/ | grep -v \"test_\"",
       "matches": [
-        "services/persona/tool_lifecycle_governance.py:1584:    def submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:1971:            rec, created = self.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:2136:    def execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:2968:    def reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:3097:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3167:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3213:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3346:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
-        "services/persona/tool_lifecycle_governance.py:3364:            rec, created = lifecycle_owner.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:3377:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
-        "services/persona/tool_lifecycle_governance.py:3406:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
-        "services/persona/tool_lifecycle_governance.py:3421:            return lifecycle_owner.reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:3434:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
-        "services/persona/tool_lifecycle_governance.py:3458:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
-        "services/persona/tool_lifecycle_governance.py:3486:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
-        "services/persona/tool_lifecycle_governance.py:3502:            return lifecycle_owner.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:3518:def _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:3576:            return lifecycle_owner.reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:3590:def wire_measurement_lifecycle_producer(",
-        "services/persona/tool_lifecycle_governance.py:3636:            _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:3669:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:3682:def wire_capability_request_lifecycle_reconciler(",
-        "services/persona/tool_lifecycle_governance.py:3706:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:3750:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:3805:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
-        "services/persona/write_owner.py:2280:        wire_capability_request_lifecycle_reconciler,",
-        "services/persona/write_owner.py:2281:        wire_measurement_lifecycle_producer,",
-        "services/persona/write_owner.py:2295:    wire_measurement_lifecycle_producer(",
-        "services/persona/write_owner.py:2299:    wire_capability_request_lifecycle_reconciler("
+        "services/persona/tool_lifecycle_governance.py:1611:    def submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:2001:            rec, created = self.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:2166:    def execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2998:    def reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:3141:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3211:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3257:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3328:        active_needs_repair = self.profiles._active_revision_needs_sync_repair(",
+        "services/persona/tool_lifecycle_governance.py:3462:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
+        "services/persona/tool_lifecycle_governance.py:3480:            rec, created = lifecycle_owner.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:3493:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
+        "services/persona/tool_lifecycle_governance.py:3522:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
+        "services/persona/tool_lifecycle_governance.py:3537:            return lifecycle_owner.reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:3550:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
+        "services/persona/tool_lifecycle_governance.py:3574:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
+        "services/persona/tool_lifecycle_governance.py:3602:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
+        "services/persona/tool_lifecycle_governance.py:3618:            return lifecycle_owner.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3717:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:3729:def _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:3782:        active_needs_repair = lifecycle_owner.profiles._active_revision_needs_sync_repair(",
+        "services/persona/tool_lifecycle_governance.py:3812:            return lifecycle_owner.reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:3826:def wire_measurement_lifecycle_producer(",
+        "services/persona/tool_lifecycle_governance.py:3863:        reg_fn = getattr(candidate_owner, \"register_metadata_commit_hook\", None)",
+        "services/persona/tool_lifecycle_governance.py:3942:def wire_capability_request_lifecycle_reconciler(",
+        "services/persona/tool_lifecycle_governance.py:3966:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:4010:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:4065:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
+        "services/persona/tool_profile_revisions.py:1738:    def _reconcile_revoked_p1_requests(",
+        "services/persona/tool_profile_revisions.py:1803:    def _active_revision_needs_sync_repair(",
+        "services/persona/tool_profile_revisions.py:1867:        needs_repair = self._active_revision_needs_sync_repair(",
+        "services/persona/tool_profile_revisions.py:4743:        self._reconcile_revoked_p1_requests(",
+        "services/persona/tool_profile_revisions.py:5260:        self._reconcile_revoked_p1_requests(",
+        "services/persona/write_owner.py:1042:    def register_metadata_commit_hook(",
+        "services/persona/write_owner.py:2306:        wire_capability_request_lifecycle_reconciler,",
+        "services/persona/write_owner.py:2307:        wire_measurement_lifecycle_producer,",
+        "services/persona/write_owner.py:2321:    wire_measurement_lifecycle_producer(",
+        "services/persona/write_owner.py:2325:    wire_capability_request_lifecycle_reconciler("
       ]
     },
     "controller_caller_for_reconcile_trigger": {
@@ -328,12 +344,17 @@
     "focused_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
-      "summary": "45 passed, 5 warnings in 66.74s (0:01:06)"
+      "summary": "48 passed, 5 warnings in 118.03s (0:01:58)"
     },
     "adjacent_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py",
       "exit_code": 0,
-      "summary": "29 passed, 15 warnings in 26.35s"
+      "summary": "29 passed, 15 warnings in 29.77s"
+    },
+    "cycle_controller_tool_tests": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"cycle_tool_use or tool_dev_a or capability_requests\"",
+      "exit_code": 0,
+      "summary": "3 passed, 163 deselected in 6.65s"
     },
     "cli_probe_standalone": {
       "command": "env -i PATH=/usr/bin:/bin \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe",
