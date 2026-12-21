@@ -5471,3 +5471,66 @@ def test_agora_retry_uses_only_committed_watermark(agora_scheduler, tmp_path, mo
     assert committed.value.endswith("ins-20261116-002")
     assert committed.last_ingest_run_id == result.run.ingest_run_id
     assert not standalone_cursor.exists()
+
+
+def test_agora_private_evidence_and_controller_projection(agora_scheduler, monkeypatch):
+    import time
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    runtime, api, _, tick, _ = agora_scheduler
+    assert tick()["status"] == "ok"
+    readback = runtime._controller_readback_payload()
+    record = readback["connectors"][0]["latest_source_record"]
+    assert "metadata" not in record and "title" not in record
+    assert record["provenance"]["source_ingest_run_id"]
+    for private in ("trader-bob", "acct-tw-cash-02", "Bob afternoon", "raw_text", "agora_record"):
+        assert private not in json.dumps(readback)
+
+    secret = "agora-source-test-secret"
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", secret)
+
+    def headers(actor, role="viewer"):
+        token = encode_jwt_hs256({"sub": actor, "roles": [role], "tenant_id": "tenant-alpha",
+                                  "exp": int(time.time()) + 600}, secret=secret)
+        return {"Authorization": f"Bearer {token}"}
+
+    operator = headers("ops", "operator")
+    alice = headers("trader-alice")
+    bob = headers("trader-bob")
+    viewer = {**headers("unrelated"), "X-User-Id": "trader-bob", "X-Pantheon-Role": "operator"}
+    for route, field, key in (
+        ("source-records", "source_records", "source_id"),
+        ("evidence/items", "items", "evidence_item_id"),
+        ("evidence/knowledge-objects", "knowledge_objects", "knowledge_object_id"),
+        ("evidence/bundles", "bundles", "evidence_bundle_id"),
+    ):
+        url = "/api/source-ingest/" + route
+        rows = api.get(url, headers=operator).json()[field]
+        assert len(rows) == (1 if field == "bundles" else 5)
+        assert api.get(url, headers=viewer).json()[field] == []
+        assert api.get(url, headers={**operator, "X-Tenant-Id": "tenant-beta"}).status_code == 403
+        visible = api.get(url, headers=bob).json()[field]
+        if field == "bundles":
+            assert not visible  # One mixed-owner bundle.
+            selected = rows[0]
+        else:
+            selected, = visible
+            assert selected["source_id"] == record["source_id"]
+        detail = url + "/" + selected[key]
+        assert api.get(detail, headers=operator).status_code == 200
+        assert api.get(detail, headers=bob).status_code == (404 if field == "bundles" else 200)
+        assert api.get(detail, headers=alice).status_code == 404
+        assert api.get(detail, headers=viewer).status_code == 404
+
+    for route, field in (("source-records?connector_id=agora-platform-source&", "source_records"),
+                         ("evidence/items?", "items")):
+        url = "/api/source-ingest/" + route + "page_size=2"
+        visible = []
+        token = None
+        for _ in range(3):
+            page = api.get(url + (f"&page_token={token}" if token else ""), headers=bob).json()
+            visible.extend(page[field])
+            token = page["next_page_token"]
+            if token is None:
+                break
+        assert [row["source_id"] for row in visible] == [record["source_id"]]

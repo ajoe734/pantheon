@@ -2564,6 +2564,16 @@ class SourceIngestionRuntime:
             return None
         payload = record.to_dict()
         metadata = dict(record.metadata)
+        if record.connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
+            # Controller diagnostics are shared. Only expose the fields needed
+            # to attest the source identity, timestamps and completed run.
+            keys = ("provider", "dataset", "event_time", "available_time", "api_endpoint",
+                    "access_scope", "license_scope", "schema_hash", "source_ingest_run_id", "tenant_id")
+            return {
+                **{key: payload[key] for key in ("source_id", "connector_id", "source_type", "content_ref",
+                                                 "status", "trace_id", "created_at")},
+                "provenance": {key: metadata[key] for key in keys if key in metadata},
+            }
         provenance_keys = (
             "provider",
             "dataset",
