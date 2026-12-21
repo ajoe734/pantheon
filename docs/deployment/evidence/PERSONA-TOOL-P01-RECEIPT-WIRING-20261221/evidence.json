@@ -1,0 +1,85 @@
+{
+  "task_id": "PERSONA-TOOL-P01-RECEIPT-WIRING-20261221",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "problem_register_class": "RC2 / Same persona tool chain (R1) / P01",
+  "source_head_before_evidence": "0e8016b75471064952b8e9f35e929c3b9bfced4e",
+  "base_dev_sha": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
+  "scope": "Local deterministic verification of production daily and revision turn receipt delivery. No hosted deployment, trading action or change to broker authorization.",
+  "delivery": {
+    "source": "Only calls[].measurement from the daily broker record. Check owner tenant, persona, registered run and host run, original snapshot and profile binding, broker source, tool and outcome. A mismatched response ID never contributes measurements.",
+    "destination": "CycleOwners builds the existing PersistentToolMeasurementOwner over the same Persona owner passed by services/control-plane/persona/main.py. The HTTP app reads the same metadata through its own owner facade. There is no additional database, queue, job or HTTP credential.",
+    "accounting": "The broker supplies source_event_id, attempt_id, work_ref, producer/version, profile_revision, run_ref, timing, cost and outcome. Retained identical events deduplicate. A new attempt on the same work contributes its own cost. The existing owner resolves terminal precedence per attempt and per work. Missing metering stays unknown.",
+    "failures": "Unavailable and refused calls retain broker categories including timeout. Native authorization-only rows are counted under native_unmeasured. A failed turn permits one evidence read and no proposal execution. Missing records do not generate receipts.",
+    "recovery": "Up to 50 receipts per batch. Invalid scope is rejected before delivery. Atomic validation or payload conflicts are isolated by splitting the batch. A transient error or uncertain acknowledgement is retried once immediately with the same receipts. After both failures, pending counts unconfirmed receipts. Recovery requires redelivery of the original retained broker measurements through the existing owner before broker expiry. There is no durable retry queue or tool rerun.",
+    "readers": "The cycle packet retains per-turn tool_measurements_summary for diagnostics and measurement_delivery plus revision_measurement_delivery for transport counts. The Persona tool-measurements API serves canonical work, attempt and cost aggregates."
+  },
+  "local_evidence": {
+    "capability_request": "Reproduced the metadata equality failure from PR #9101 job 156441226860 at a5cd41807d. The pending proposal now checks all metadata except tool_usage_measurements for equality, along with the original tool profile ID, effective tools and snapshot metadata. Exactly three successful receipts match the recall, capability snapshot and proposal calls by tool call ID, tenant, persona, profile revision, run and source event.",
+    "daily_broker": "Real adapter client registration and SQLite broker handling with a local Persona HTTP app and controlled memory responses. Five events retain the original capability revision despite snapshot widening. One refusal, one timeout, three successes. Memory retry shares the work with the timeout and keeps two unknown-cost attempts.",
+    "native": "Six refused tool_call receipts produced six failed works and zero successful works. Authorization-only rows and legacy rows without measurements produced no attempts.",
+    "research": "SQLite broker, local HTTP Research compute and real vectorbt, fixture Registry and Source readbacks, controlled diagnostic timeout and retry, local HTTP Persona readback and independent replay. The controller delivered all three before rejecting a missing proposal. HTTP redelivery added zero and replayed three. Two works, three attempts, two successes, one timeout, USD 0.02 metered, one sourced zero and one unknown cost. Producer reconciliation and the read-only probe passed locally.",
+    "isolation_and_retry": "Foreign tenant, persona, run, profile, tool, source, self-report, forbidden data, invalid event identity and contradictory success excluded. In a 51-event test the first successful write lost its acknowledgement. Batch sizes were 50, 50 and 1. Exactly 51 attempts persisted. A continuing outage reports pending and the rollback flag prevents new writes.",
+    "byte_sample": "One local Research integration run, compact UTF-8 JSON with separators comma and colon. Normalized receipts measured 4037, 2643 and 3802 bytes. Two summaries measured 1220 and 1159 bytes excluding keys. The independent replay measured 1235 bytes. Metadata totaled 14381 bytes. Timing fields can vary between runs."
+  },
+  "runtime_budget": {
+    "cadence": "Event-driven per daily broker run readback, including revision turns and available receipts on failed turns. Batches of up to 50 use the existing record_receipts owner. One immediate retry on uncertain writes. Existing HTTP receipt and replay routes remain available. No polling or new recurring jobs.",
+    "count_at_hosted_scale": "Three dev personas, one existing metadata object each. Planning estimate of 1-3 turns per persona/day including revisions and ~15 receipts/turn gives 3-9 routine batches and 45-135 receipts/day. No new Persona rows or independent replay writes.",
+    "size": "Local P01 Research integration fixture, compact UTF-8 JSON, 2643-4037 B per normalized receipt, 1159-1220 B per summary before its key and 1235 B per independent replay. Budget ~4100 B/receipt and ~1500 B/keyed summary. Hosted estimate excludes database overhead.",
+    "growth_per_day": "45-135 receipts/day at ~4.1 KB plus up to one ~1.5 KB keyed summary each gives ~252-756 KB/day before compaction across three personas. At capacity retained counts plateau and bytes fluctuate with payloads. Duplicate delivery adds 0 rows and 0 receipts.",
+    "cap": "Per persona MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100. Up to 16 evidence refs per list and 200 characters per reason/ref. Estimate ~970 KB/persona for receipts and keyed summaries, ~2.91 MB for three, plus ~125 KB/persona if the separate replay route fills. Metadata is count-bounded, with no hard byte limit. Broker input is capped at 8192 B per stored measurement.",
+    "cleanup": "On writes _prune_bounded_measurement_state evicts oldest terminal receipts and works first, then excess pending entries, and keeps the newest 100 replays. PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false stops new projections while retaining readback. Broker runs expire under the existing 3600 s default TTL and 500 run/10000 call limits."
+  },
+  "packet_budget": {
+    "task": "PERSONA-TOOL-P01-RECEIPT-WIRING-20261221",
+    "cadence": "One counter block per measured turn, up to two per cycle including revision. No additional packet writes.",
+    "size_and_count": "About 160-200 B per block with a broker run_ref and five counters. Three dev personas x 1-3 turns/day gives 3-9 blocks/day.",
+    "growth_per_day": "About 480-1800 B/day across three personas, ~54 KB over 30 days at that rate.",
+    "cap": "Two blocks per packet, existing 30-day/1000-packet defaults. No receipt payloads.",
+    "cleanup": "Existing append_ooda_packet retention and compact_ooda_packet_store on the hosted JSON store."
+  },
+  "validation": [
+    {
+      "command": "COMPOSE_PROFILES=core python -X faulthandler -m pytest -q -p no:cacheprovider -o faulthandler_timeout=180 services/persona --tb=short --disable-warnings",
+      "context": "Local run at ae1286a26f with temporary EVOLUTION_DATA_DIR, INCIDENT_DATA_DIR and TMPDIR. Finished in 640.45 seconds within the 810 second CI test budget. The subsequent dev merge left services/persona and services/openclaw-gateway-adapter unchanged. The updated persona_day suite and storage manifest check ran after that merge.",
+      "passed": 978,
+      "skipped": 2,
+      "exit_code": 0
+    },
+    {
+      "command": "COMPOSE_PROFILES=core python -X faulthandler -m pytest -q -o faulthandler_timeout=180 --tb=short -p no:cacheprovider services/persona/test_tool_capability_requests.py services/persona/test_tool_usage_measurements.py services/persona/test_persona_cycle_controller.py --disable-warnings",
+      "context": "The first batch reached its 180 second limit (exit 124). A fresh run at ae1286a26f with a 600 second limit passed in 209.37 seconds, including the OODA regression from review.",
+      "passed": 190,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q --tb=short -p no:cacheprovider services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'p3a_broker_call or native_audit_rows or p2b_quant_diagnostics_broker or zero_hit_recall' --disable-warnings",
+      "passed": 5,
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q --tb=short -p no:cacheprovider acceptance/test_persona_day.py --disable-warnings",
+      "passed": 79,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "failures": [],
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit_code": 0
+    }
+  ],
+  "acceptance_probe": "services/persona/tool_usage_measurements.py --probe exercises tenant-scoped HTTP readback. test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe also reconciles the exact broker receipts with HTTP readback. Hosted stage integration remains outside the declared artifacts.",
+  "limits": [
+    "Broker receipts arriving after the turn read are outside this snapshot.",
+    "The owner deduplicates within retained history. No permanent event ledger was added.",
+    "No terminal success is inferred from a native authorization hook."
+  ]
+}

@@ -2306,6 +2306,14 @@
     "reference_budget": "Owner metadata <=16 KiB/assignment, <=8 adopted tickets/origin; summary evidence metadata <=4 KiB/8 refs. Producer snapshots must page outstanding work, retain explicit continuation and cap prompt bytes; producer-specific caps/bytes verified in MEETING-ACTION-ADOPTION-AND-REVIEW-20261123 and PERSONA-MEETING-ACTION-EXECUTION-20261123 before integrated acceptance.",
     "retention": "Existing consultation append-only lifecycle/outbox retention remains RC3 WP3.1; OODA packets retain existing 30-day/1000-record write-time cleanup, list bound64. These snapshots cannot be authority for open-obligation retention.",
     "measurement_status": "Owner bytes measured locally; producer/hosted bytes pending their normal-entrypoint evidence. No whole-writer bounded claim."
+   },
+   "tool_measurement_delivery": {
+    "task": "PERSONA-TOOL-P01-RECEIPT-WIRING-20261221",
+    "cadence": "One counter block per measured turn, up to two per cycle including revision. No additional packet writes.",
+    "size_and_count": "About 160-200 B per block with a broker run_ref and five counters. Three dev personas x 1-3 turns/day gives 3-9 blocks/day.",
+    "growth_per_day": "About 480-1800 B/day across three personas, ~54 KB over 30 days at that rate.",
+    "cap": "Two blocks per packet, existing 30-day/1000-packet defaults. No receipt payloads.",
+    "cleanup": "Existing append_ooda_packet retention and compact_ooda_packet_store on the hosted JSON store."
    }
   },
   {
@@ -5832,10 +5840,10 @@
     "file": "services/persona/tool_profile_revisions.py"
    },
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-table legacy persona row cardinality (tracked under RC3 WP3.1); incremental metadata.tool_profile_state (PERSONA-TOOL-P1-B-20261201) bounded by 50/200/200; incremental metadata.tool_usage_measurements (PERSONA-TOOL-P3-A-20261201) bounded synchronously by MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 (~1.5 KB/receipt, <= ~350 KB/persona steady-state cap; blocked on direct POST/PATCH /api/personas and HarnessPatch)",
+   "cap": "none verified in code for whole-table legacy persona row cardinality (tracked under RC3 WP3.1); incremental metadata.tool_profile_state (PERSONA-TOOL-P1-B-20261201) bounded by 50/200/200; incremental metadata.tool_usage_measurements (PERSONA-TOOL-P3-A-20261201) bounded synchronously by MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 (P01 estimate ~1 MB/persona excluding independent replays, count limits only; blocked on direct POST/PATCH /api/personas and HarnessPatch)",
    "cleanup": "none verified for whole-table legacy persona rows (tracked under RC3 WP3.1); synchronous write-time compaction in tool_profile_revisions.py::_prune_bounded_state (strictly <= 50 revisions via two-pass compaction dropping non-protected historical revisions of any state while preserving baseline r1, active_revision, and pending_revision; plus <= 200 revoked_decisions / <= 200 applied_decisions protecting active/pending refs) and services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state (drops oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write)",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; incremental metadata.tool_profile_state (P1-B) and metadata.tool_usage_measurements (P3-A) updates are event-driven via atomic PersistentPersonaOwner.try_metadata_cas (0 new recurring jobs, 0 new rows)",
-   "growth_per_day": "whole-table legacy rows unmeasured on hosted (RC3 WP3.3); incremental metadata.tool_profile_state ~1-2 KB/day; incremental metadata.tool_usage_measurements at hosted dev scale (3 trading personas x 1-3 cycles/day x <=15 measured receipts/cycle x ~1.5 KB/receipt = ~68-200 KB/day before steady-state compaction and 0 B/day net once 200-receipt/100-work/100-replay caps per persona are reached)",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; incremental metadata.tool_profile_state (P1-B) and metadata.tool_usage_measurements (P3-A) updates are event-driven via atomic PersistentPersonaOwner.try_metadata_cas (0 new recurring jobs, 0 new rows). P01 delivers verified daily broker measurements via the existing owner.",
+   "growth_per_day": "whole-table legacy rows unmeasured on hosted (RC3 WP3.3); incremental metadata.tool_profile_state ~1-2 KB/day; incremental metadata.tool_usage_measurements at hosted dev scale (P01) 45-135 receipts/day at ~4.1 KB plus up to one ~1.5 KB keyed summary each gives ~252-756 KB/day before compaction across three personas. At capacity retained counts plateau and bytes fluctuate with payloads. Duplicate delivery adds 0 rows and 0 receipts.",
    "kind": "schema_table",
    "name": "persona.personas",
    "owner": "schema:persona",
@@ -8018,11 +8026,11 @@
     "contains": "MAX_RECEIPT_RECORDS_PER_PERSONA = 200",
     "file": "services/persona/tool_usage_measurements.py"
    },
-   "cadence": "Event-driven on verified owner receipt ingestion (POST /api/personas/{id}/tool-measurements/receipts) or independent replay attachment (POST /api/personas/{id}/tool-measurements/replays); 0 new recurring jobs.",
-   "cap": "MAX_RECEIPT_RECORDS_PER_PERSONA = 200 receipts, MAX_WORK_SUMMARIES_PER_PERSONA = 100 work summaries, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 replay receipts, MAX_EVIDENCE_REFS_PER_RECEIPT = 16 refs per receipt (<= ~350 KB/persona steady-state cap; <= ~1.05 MB across 3 hosted personas); direct POST/PATCH /api/personas and HarnessPatch cannot write metadata.tool_usage_measurements.",
-   "cleanup": "Synchronous write-time compaction in services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state evicts oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write; PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false stops new writes immediately while preserving readback.",
-   "count_at_hosted_scale": "3 enrolled ordinary dev personas -> 1 in-place metadata.tool_usage_measurements object per persona row (~15-45 measured tool receipts/persona/day; 0 new rows).",
-   "growth_per_day": "~68-200 KB/day across all 3 enrolled personas prior to steady-state compaction; 0 B/day net persistent growth once per-persona caps (200 receipts / 100 works / 100 replays) are reached.",
+   "cadence": "Event-driven per daily broker run readback, including revision turns and available receipts on failed turns. Batches of up to 50 use the existing record_receipts owner. One immediate retry on uncertain writes. Existing HTTP receipt and replay routes remain available. No polling or new recurring jobs.",
+   "cap": "Per persona MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100. Up to 16 evidence refs per list and 200 characters per reason/ref. Estimate ~970 KB/persona for receipts and keyed summaries, ~2.91 MB for three, plus ~125 KB/persona if the separate replay route fills. Metadata is count-bounded, with no hard byte limit. Broker input is capped at 8192 B per stored measurement.",
+   "cleanup": "On writes _prune_bounded_measurement_state evicts oldest terminal receipts and works first, then excess pending entries, and keeps the newest 100 replays. PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false stops new projections while retaining readback. Broker runs expire under the existing 3600 s default TTL and 500 run/10000 call limits.",
+   "count_at_hosted_scale": "Three dev personas, one existing metadata object each. Planning estimate of 1-3 turns per persona/day including revisions and ~15 receipts/turn gives 3-9 routine batches and 45-135 receipts/day. No new Persona rows or independent replay writes.",
+   "growth_per_day": "45-135 receipts/day at ~4.1 KB plus up to one ~1.5 KB keyed summary each gives ~252-756 KB/day before compaction across three personas. At capacity retained counts plateau and bytes fluctuate with payloads. Duplicate delivery adds 0 rows and 0 receipts.",
    "kind": "in_place_jsonb_metadata_state",
    "name": "Persona tool_usage_measurements (key metadata.tool_usage_measurements inside persona.personas)",
    "owner": "persona (services/persona/tool_usage_measurements.py)",
@@ -8030,9 +8038,10 @@
     "services/persona/write_owner.py",
     "services/persona/tool_usage_measurements.py"
    ],
-   "size": "~1.2-1.8 KB per normalized receipt (no raw params/rows/secrets); <= ~350 KB/persona steady-state cap (<= ~1.05 MB across 3 personas).",
-   "task": "PERSONA-TOOL-P3-A-20261201",
-   "writer": "PersistentToolMeasurementOwner writes metadata.tool_usage_measurements in place on existing persona.personas rows via PersistentPersonaOwner.try_metadata_cas; no new table, file, queue, or recurring job."
+   "size": "Local P01 Research integration fixture, compact UTF-8 JSON, 2643-4037 B per normalized receipt, 1159-1220 B per summary before its key and 1235 B per independent replay. Budget ~4100 B/receipt and ~1500 B/keyed summary. Hosted estimate excludes database overhead.",
+   "task": "PERSONA-TOOL-P01-RECEIPT-WIRING-20261221",
+   "writer": "PersonaCycleController._brokered_turn forwards calls[].measurement to PersistentToolMeasurementOwner.record_receipts. PersistentPersonaOwner.try_metadata_cas updates metadata.tool_usage_measurements in place. No new store, queue or service.",
+   "original_task": "PERSONA-TOOL-P3-A-20261201"
   },
   {
    "bound_proof": {
