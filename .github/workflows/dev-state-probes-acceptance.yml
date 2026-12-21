@@ -189,6 +189,7 @@ jobs:
           STAGE_EXIT_CODE: ${{ steps.state.outputs.stage_exit_code || 'unknown' }}
           VERDICT_PRESENT: ${{ steps.state.outputs.verdict_present || 'false' }}
           STATE_VERDICT: ${{ steps.state.outputs.acceptance || 'unavailable' }}
+          PENDING_REASON: ${{ steps.state.outputs.pending_reason || '' }}
           PASSED_COUNT: ${{ steps.state.outputs.passed_count || '0' }}
           FAILED_COUNT: ${{ steps.state.outputs.failed_count || '0' }}
           SKIPPED_COUNT: ${{ steps.state.outputs.skipped_count || '0' }}
@@ -196,14 +197,23 @@ jobs:
         run: |
           if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             effective_verdict="${STATE_VERDICT}"
+            effective_reason="${PENDING_REASON}"
             if [[ "${STAGE_EXIT_CODE}" != "0" || "${VERDICT_PRESENT}" != "true" ]]; then
               effective_verdict="unavailable"
+              effective_reason=""
+            elif [[ "${effective_verdict}" == "passed" && "${PASSED_COUNT}" == "0" && "${FAILED_COUNT}" == "0" && "${SKIPPED_COUNT}" != "0" ]]; then
+              effective_verdict="pending"
+              effective_reason="${effective_reason:-all_probes_skipped}"
+            fi
+            reason_suffix=""
+            if [[ -n "${effective_reason}" ]]; then
+              reason_suffix=" (\`${effective_reason}\`)"
             fi
             {
               echo "### Workflow execution vs. state verdict"
               echo "- artifact upload outcome: \`${UPLOAD_OUTCOME}\` (separate from state verdict)"
               echo "- stage process exit code: \`${STAGE_EXIT_CODE}\`, verdict artifact present: \`${VERDICT_PRESENT}\` (job exits 0 advisory)"
-              echo "- state verdict: \`${effective_verdict}\` (passed=\`${PASSED_COUNT}\`, failed=\`${FAILED_COUNT}\`, skipped=\`${SKIPPED_COUNT}\`)"
+              echo "- state verdict: \`${effective_verdict}\`${reason_suffix} (passed=\`${PASSED_COUNT}\`, failed=\`${FAILED_COUNT}\`, skipped=\`${SKIPPED_COUNT}\`)"
             } >> "${GITHUB_STEP_SUMMARY}"
           fi
       - name: Remove SSH credentials and trusted command path

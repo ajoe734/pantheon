@@ -451,14 +451,57 @@ def test_state_verdict_and_summary_keep_skipped_and_advisory_exit_separate(tmp_p
     assert f"backend=`{sha_a}`, frontend=`{sha_b}`" in mixed_md
     assert "advisory `exit 0`" in mixed_md
 
+    partial_verdict, partial_out, partial_md = _run_case(
+        "partial_skip", [("ok", 0), ("skip", 77)], served
+    )
+    assert partial_verdict["acceptance"] == "passed"
+    assert partial_verdict["pendingReason"] == ""
+    assert partial_verdict["counts"] == {"passed": 1, "failed": 0, "skipped": 1, "total": 2}
+    assert partial_verdict["probes"][1]["status"] == "skipped"
+    assert partial_verdict["skipped"] == [{"id": "probe:skip", "owner": "OWN-skip", "exit_code": 77}]
+    assert partial_out["acceptance"] == "passed"
+    assert partial_out["pending_reason"] == ""
+    assert partial_out["passed_count"] == "1"
+    assert partial_out["failed_count"] == "0"
+    assert partial_out["skipped_count"] == "1"
+    assert "skipped (not passed): `probe:skip`" in partial_md
+
     skip_verdict, skip_out, skip_md = _run_case("skipped_only", [("skip", 77)], served)
+    assert skip_verdict["acceptance"] == "pending"
+    assert skip_verdict["acceptance"] != "passed"
+    assert skip_verdict["pendingReason"] == "all_probes_skipped"
+    assert skip_verdict["pendingDetail"]
+    assert skip_verdict["failed"] == []
     assert skip_verdict["counts"] == {"passed": 0, "failed": 0, "skipped": 1, "total": 1}
     assert skip_verdict["probes"][0]["status"] == "skipped"
     assert skip_verdict["skipped"] == [{"id": "probe:skip", "owner": "OWN-skip", "exit_code": 77}]
+    assert skip_out["acceptance"] == "pending"
+    assert skip_out["pending_reason"] == "all_probes_skipped"
     assert skip_out["passed_count"] == "0"
     assert skip_out["failed_count"] == "0"
     assert skip_out["skipped_count"] == "1"
+    assert "state verdict (`acceptance`): `pending` (`all_probes_skipped`)" in skip_md
+    assert "state verdict (`acceptance`): `passed`" not in skip_md
     assert "skipped (not passed): `probe:skip`" in skip_md
+
+    # Defense-in-depth: build_state_verdict refuses passed when every state probe skipped.
+    raw_outcome = {
+        "status": "passed",
+        "served": {"backend_sha": sha_a, "frontend_sha": sha_b},
+        "reason": "",
+        "detail": "",
+        "results": [
+            {"id": "check:deployed-pair-identity", "owner": "stage", "status": "passed",
+             "exit_code": 0, "detail": "ok", "seconds": 0.0},
+            {"id": "probe:skip", "owner": "OWN-skip", "status": "skipped",
+             "exit_code": 77, "detail": "skip", "seconds": 0.0},
+        ],
+    }
+    defended = stage.build_state_verdict(raw_outcome, state={}, run={})
+    assert defended["acceptance"] == "pending"
+    assert defended["pendingReason"] == "all_probes_skipped"
+    # Release-mode verdict_status semantics remain unchanged for non-required skipped probes.
+    assert stage.verdict_status(raw_outcome["results"]) == "passed"
 
     def broken(*, fe_url, bff_url, fetch=None):
         raise OSError("identity down")
@@ -484,6 +527,7 @@ def test_state_workflow_separates_execution_upload_and_verdict_summary(tmp_path)
     assert env["STAGE_EXIT_CODE"] == "${{ steps.state.outputs.stage_exit_code || 'unknown' }}"
     assert env["VERDICT_PRESENT"] == "${{ steps.state.outputs.verdict_present || 'false' }}"
     assert env["STATE_VERDICT"] == "${{ steps.state.outputs.acceptance || 'unavailable' }}"
+    assert env["PENDING_REASON"] == "${{ steps.state.outputs.pending_reason || '' }}"
     assert env["PASSED_COUNT"] == "${{ steps.state.outputs.passed_count || '0' }}"
     assert env["FAILED_COUNT"] == "${{ steps.state.outputs.failed_count || '0' }}"
     assert env["SKIPPED_COUNT"] == "${{ steps.state.outputs.skipped_count || '0' }}"
@@ -562,6 +606,7 @@ def test_state_workflow_separates_execution_upload_and_verdict_summary(tmp_path)
             "STAGE_EXIT_CODE": "0",
             "VERDICT_PRESENT": "true",
             "STATE_VERDICT": "passed",
+            "PENDING_REASON": "",
             "PASSED_COUNT": "0",
             "FAILED_COUNT": "0",
             "SKIPPED_COUNT": "0",
@@ -593,7 +638,8 @@ def test_state_workflow_separates_execution_upload_and_verdict_summary(tmp_path)
         "UPLOAD_OUTCOME": "success",
     })
     assert "artifact upload outcome: `success` (separate from state verdict)" in skipped_sum
-    assert "passed=`0`, failed=`0`, skipped=`1`" in skipped_sum
+    assert "state verdict: `pending` (`all_probes_skipped`) (passed=`0`, failed=`0`, skipped=`1`)" in skipped_sum
+    assert "state verdict: `passed`" not in skipped_sum
 
     missing_verdict_sum = _exec_summary("sum_missing_verdict_stale_passed", {
         "VERDICT_PRESENT": "false",
@@ -623,3 +669,94 @@ def test_state_workflow_separates_execution_upload_and_verdict_summary(tmp_path)
     })
     assert "artifact upload outcome: `failure` (separate from state verdict)" in upload_fail_sum
     assert "state verdict: `passed` (passed=`2`, failed=`0`, skipped=`0`)" in upload_fail_sum
+
+
+def test_state_all_skipped_end_to_end_never_reports_passed(tmp_path, monkeypatch):
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import dev_acceptance_stage as stage
+
+    sha_a, sha_b = "a" * 40, "b" * 40
+    probes_dir = tmp_path / "probes"
+    probes_dir.mkdir()
+    _write_probe(probes_dir, "skip", 77)
+    state_file = tmp_path / "state_probes.json"
+    state_file.write_text(
+        json.dumps({
+            "schemaVersion": stage.STATE_PROBES_SCHEMA,
+            "probes": [{"id": "skip", "owner": "OWN-skip", "reason": "skipped only"}],
+        }),
+        encoding="utf-8",
+    )
+    verdict_file = tmp_path / "verdict.json"
+    output_file = tmp_path / "github_output.txt"
+    first_summary_file = tmp_path / "first_summary.md"
+    second_summary_file = tmp_path / "second_summary.md"
+
+    monkeypatch.setattr(
+        stage,
+        "read_served_identity",
+        lambda *, fe_url, bff_url, fetch=None: {
+            "backend_sha": sha_a, "frontend_sha": sha_b, "manifest_backend_sha": sha_a,
+        },
+    )
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(first_summary_file))
+    monkeypatch.setenv("GITHUB_SHA", "c" * 40)
+
+    rc = stage.main([
+        "state",
+        "--probes-dir", str(probes_dir),
+        "--state-probes", str(state_file),
+        "--fe-url", "https://fe.invalid",
+        "--bff-url", "https://bff.invalid",
+        "--verdict-out", str(verdict_file),
+    ])
+    assert rc == 0
+
+    verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
+    outputs = dict(
+        line.split("=", 1)
+        for line in output_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    first_summary = first_summary_file.read_text(encoding="utf-8")
+
+    assert verdict["acceptance"] == "pending"
+    assert verdict["acceptance"] != "passed"
+    assert verdict["pendingReason"] == "all_probes_skipped"
+    assert verdict["counts"] == {"passed": 0, "failed": 0, "skipped": 1, "total": 1}
+    assert outputs["acceptance"] == "pending"
+    assert outputs["acceptance"] != "passed"
+    assert outputs["pending_reason"] == "all_probes_skipped"
+    assert "state verdict (`acceptance`): `pending` (`all_probes_skipped`)" in first_summary
+    assert "state verdict (`acceptance`): `passed`" not in first_summary
+
+    state = yaml.safe_load(STATE.read_text(encoding="utf-8"))
+    steps = state["jobs"]["state-probes"]["steps"]
+    upload_idx = next(i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses")))
+    summary_step = steps[upload_idx + 1]
+    run_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "GITHUB_STEP_SUMMARY": str(second_summary_file),
+        "STAGE_EXIT_CODE": str(rc),
+        "VERDICT_PRESENT": "true",
+        "STATE_VERDICT": outputs["acceptance"],
+        "PENDING_REASON": outputs["pending_reason"],
+        "PASSED_COUNT": outputs["passed_count"],
+        "FAILED_COUNT": outputs["failed_count"],
+        "SKIPPED_COUNT": outputs["skipped_count"],
+        "UPLOAD_OUTCOME": "success",
+    }
+    done = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", summary_step["run"]],
+        cwd=tmp_path, env=run_env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    second_summary = second_summary_file.read_text(encoding="utf-8")
+    assert "state verdict: `pending` (`all_probes_skipped`) (passed=`0`, failed=`0`, skipped=`1`)" in second_summary
+    assert "state verdict: `passed`" not in second_summary

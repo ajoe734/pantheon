@@ -41,7 +41,8 @@ Only the `acceptance-state-verdict-<run>-<attempt>` artifact (30 days) reports p
 and owners. The workflow conclusion carries no probe result. `dev_acceptance_stage.py state` and
 `dev-state-probes-acceptance.yml` also write a step summary reporting `acceptance`, separate
 `passed`/`failed`/`skipped` counts, `servedPair`/`probeRevision`, stage exit/verdict presence,
-and artifact upload outcome separately from advisory `exit 0`. Compare `servedPair` with the
+and artifact upload outcome separately from advisory `exit 0`. If all state probes skip (exit 77)
+with none passing, state mode records `pending` (`all_probes_skipped`) rather than `passed`. Compare `servedPair` with the
 backend and frontend commits in the deploy-triggered run title. The stage reads `/bff/version`
 and the frontend `deployment.json` before and after probing. A change makes the verdict
 `pending`. A passing state probe on a stable pair whose backend contains a chain's merge

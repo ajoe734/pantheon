@@ -1122,6 +1122,16 @@ def verdict_status(results: list[dict]) -> str:
     return "passed"
 
 
+def state_verdict_status(results: list[dict]) -> tuple[str, str, str]:
+    status = verdict_status(results)
+    if status != "passed":
+        return status, "", ""
+    probe_rows = [item for item in results if item["id"] != "check:deployed-pair-identity"]
+    if probe_rows and all(item["status"] == "skipped" for item in probe_rows):
+        return "pending", "all_probes_skipped", "all state probes skipped; no probe passed"
+    return status, "", ""
+
+
 def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict,
                   state_probes: list[dict] | None = None) -> dict:
     failed = [{"id": item["id"], "kind": item["kind"], "owner": item["owner"], "detail": item["detail"]}
@@ -1361,7 +1371,8 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
     if after is None or after != before:
         return {"status": "pending", "served": before, "after": after, "reason": "identity_changed",
                 "detail": detail or "served pair changed while the state probes ran", "results": results, **pinned}
-    return {"status": verdict_status(results), "served": before, "reason": "", "detail": "", "results": results,
+    status, reason, status_detail = state_verdict_status(results)
+    return {"status": status, "served": before, "reason": reason, "detail": status_detail, "results": results,
             **pinned}
 
 
@@ -1388,14 +1399,21 @@ def build_state_verdict(outcome: dict, *, state: dict[str, dict], run: dict) -> 
         {"id": row["id"], "owner": row["owner"], "exit_code": row["exit_code"]}
         for row in rows if row["status"] == "skipped"
     ]
+    acceptance = outcome["status"]
+    pending_reason = outcome.get("reason", "")
+    pending_detail = outcome.get("detail", "")
+    if acceptance == "passed" and rows and skipped_count == len(rows):
+        acceptance = "pending"
+        pending_reason = pending_reason or "all_probes_skipped"
+        pending_detail = pending_detail or "all state probes skipped; no probe passed"
     return {
         "schemaVersion": STATE_SCHEMA,
         "mode": "state",
-        "acceptance": outcome["status"],
+        "acceptance": acceptance,
         "generatedAt": _now(),
         "servedPair": {"backendSha": served.get("backend_sha", ""), "frontendSha": served.get("frontend_sha", "")},
-        "pendingReason": outcome.get("reason", ""),
-        "pendingDetail": outcome.get("detail", ""),
+        "pendingReason": pending_reason,
+        "pendingDetail": pending_detail,
         "probeRevision": outcome.get("probeRevision", ""),
         "probeSource": outcome.get("probeSource", ""),
         "checkoutRevision": os.environ.get("GITHUB_SHA", ""),
@@ -1573,6 +1591,7 @@ def main(argv=None) -> int:
         document = build_state_verdict(outcome, state=state, run=_run_info())
         _write(args.verdict_out, document)
         _output("acceptance", document["acceptance"])
+        _output("pending_reason", document["pendingReason"])
         _output("passed_count", str(document["counts"]["passed"]))
         _output("failed_count", str(document["counts"]["failed"]))
         _output("skipped_count", str(document["counts"]["skipped"]))
