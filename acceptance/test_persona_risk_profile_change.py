@@ -438,4 +438,3 @@ def test_member_book_official_open_replay_cli_missing_empty_invalid_and_valid(tm
     assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
     assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
     assert "official_receipt" not in res_ok.stdout
-
