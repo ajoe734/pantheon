@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Antigravity",
   "register": "RC2 P06",
-  "base": "91c02819b1a15953c3b1315bf2b0374ae409a529",
+  "base": "17e7a85ed2da9240a1b2e3ca2d88eb852d215d37",
   "scope": "Local deterministic verification of the deployment loader, shared scheduler, evidence commit and read authorization. Independent review and CI are tracked separately on PR #9104. No hosted acceptance or deployment claimed.",
   "contract": {
     "authority": "The deployment file alone declares platform_sources. Persona API data can update active public requirements but cannot claim the reserved holder, dataset or connector. Invalid inputs abort before authoritative reconcile.",
@@ -17,7 +17,8 @@
     "trace": "The isolated owner fixture produced 5 facts across 4 record kinds. The latest source agora:tenant-alpha:servant_insight:ins-20261116-002 is linked by source_ingest_run_id to its completed agora-platform-source receipt. Re-enable resumed at the cursor with zero new rows and five existing jobs.",
     "admission": "The API requires a controller-authorized authoritative snapshot to mutate the platform binding. The reconciler validates the reserved holder through the same deployment helper before public writes. Operator connector configuration cannot alias the Agora adapter or claim the reserved ID.",
     "access": "The configured tenant must match the controller and the deployment before fetching. Controller readback exposes only provenance and run identity. Strict tenant and source-reader checks precede the existing Agora operator or owner check on lists, bounded pages and individual reads. Derived objects are checked against their private sources. A bundle containing both Alice and Bob is withheld from either individual. Pagination and aggregate counts retain the whole-tenant window contract.",
-    "recovery": "The scheduled adapter ignores standalone cursor files. A forced evidence persistence exception left no watermark and the retry read the identical first page. Only the completed receipt advanced the shared watermark. An initially empty owner produced a completed zero-row receipt and no invented source ID."
+    "recovery": "The scheduled adapter ignores standalone cursor files. A forced evidence persistence exception left no watermark and the retry read the identical first page. Only the completed receipt advanced the shared watermark. An initially empty owner produced a completed zero-row receipt and no invented source ID.",
+    "rollback_and_planning": "Both e7ec353d6 and d88a1a86f read the 36 connectors and 36 bindings written by the current default, including exactly one Agora binding. Full-snapshot dry runs leave the drifted schedule unchanged with no accepted snapshot. The apply step repairs it and the next reconcile is stable."
   },
   "bridge_audit": {
     "command": "git grep -nE 'extract_agora_seed|AgoraSeedBridge|agora_seed_bridge' -- '*.py'",
@@ -61,7 +62,7 @@
       "24_empty": 231624
     },
     "cap": "Default 200 records, definition allows 500, response 16 MiB and timeout 15 seconds. Daily projections depend on record size and exclude hosted PostgreSQL overhead.",
-    "cleanup": "The shared journal expires unpinned receipts after 30 days by default. No verified aggregate cap or automatic deletion of watermark history, Agora raw/normalized files, source evidence or distillation history. RC3 WP3.1 remains open."
+    "cleanup": "The shared journal expires unpinned receipts after 30 days by default. Distillation controller maintenance prunes terminal payloads and inbox rows after 7 days and eligible resolved dead letters after 30 days by default, up to 500 per kind per pass subject to tick time. The 100000000 B compaction threshold permits retained job identities to grow. No verified automatic deletion of watermark history, Agora raw/normalized files or source evidence."
   },
   "validation": [
     {
@@ -74,13 +75,26 @@
     },
     {
       "command": "python scripts/check_storage_manifest.py",
-      "result": "passed, 397 entries, 0 failures"
+      "result": "passed, 398 entries, 0 failures"
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_{reconcile_tolerates_newer_state,steady_tick_overhead}.py -rs",
+      "result": "21 passed, 1 warning. Corrected the dry-run check to compare persisted schedules because the summary counts proposed repairs."
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_distillation_queue_lifetime.py -k 'prune or compaction'",
+      "result": "4 passed, 26 deselected"
+    },
+    {
+      "command": "python -m pytest -q --tb=short scripts/test_auto_deploy_dev_pair.py -k 'repository_readers_are_covered_by_build_input_inventory or scope_edit_outside_delivery_paths_is_guarded_replay_20261201'",
+      "result": "2 failed, 260 deselected. Advisory in branch-ci.yml. All seven changed runtime files have identical reader keys to the base using _reader_sites and _reader_site_key, including the three runtime.py walks."
     }
   ],
   "residual_findings": [
-    "RC3 WP3.1 needs aggregate retention and cleanup for the inherited stores described in the budget.",
+    "RC3 WP3.1 still needs aggregate limits for retained queue identities and retention for watermark history, raw and normalized files and source evidence.",
     "The default schedule needs a pull-capable caller. Collector-only and reconcile-only deployments do not execute this private connector. Verify the hosted caller separately.",
-    "P06 mentions gating seed materialization. The existing Agora connector test expressly permits drafts and guards promotion. No strategy policy change or seed bridge removal in this task."
+    "P06 mentions gating seed materialization. The existing Agora connector test expressly permits drafts and guards promotion. No strategy policy change or seed bridge removal in this task.",
+    "The build-input reader inventory guard reports 29 unaudited reader sites inherited from dev. Refer these to the existing delivery tooling reader guard work package."
   ],
   "prior_validation_note": "An earlier all-scheduler batch timed out at 310 seconds (exit 124). The focused scheduler rerun above is the only scheduler suite result counted."
 }
