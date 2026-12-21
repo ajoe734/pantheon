@@ -124,10 +124,15 @@ def test_window_public_read_equals_builder_without_price_reads(window_store, mon
 def test_omitted_stored_session_is_a_gap_even_if_calendar_says_closed(window_store, monkeypatch):
     from services.source_ingestion import candidate_pool_market_feed as feed
 
-    monkeypatch.setattr(feed, "_read_closed_days", lambda *args: {S[1]: {"ref": "holiday"}})
+    def closed_days(root, *, parsed_holiday_manifests, status_observations):
+        assert root == window_store
+        return {S[1]: {"ref": "holiday"}}
+
+    monkeypatch.setattr(feed, "_read_closed_days_from_store", closed_days)
     result = att.attest_daily_bars_window(window_store, [S[0], S[2]])
     assert not result["includes_delisted"] and not result["includes_suspended"]
-    assert {"session": S[1], "reason": "stored session omitted from requested window"} in result["delisted"]["gaps"]
+    assert "holiday" in result["delisted"]["evidence_refs"]
+    assert result["delisted"]["gaps"] == [{"session": S[1], "reason": "stored session omitted from requested window"}]
 
 
 def test_requested_session_without_manifest_is_a_gap(window_store):
@@ -380,7 +385,7 @@ def test_full_window_evidence_keeps_status_known_without_retaining_symbol_sets(w
     evidence = feed._read_captures_from_daily_bars(window_store, S, include_symbols=False)
     assert all(len(c['non_traded']) == 6000 for c in full.values())
     assert all(c['non_traded'] == set() for c in evidence.values())
-    known, unknown = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, full)
+    known, unknown = feed._suspension_captures_from_store(window_store, S, full)
     expected = att.attest_survivorship(S, full, known, suspension_unknown=unknown)
     result = att.attest_daily_bars_window(window_store, S)
     assert result['includes_suspended'] == expected['includes_suspended'] is True
@@ -425,7 +430,7 @@ def test_feed_suspension_capture_tags_each_symbol_with_its_input(window_store):
     from services.source_ingestion import candidate_pool_market_feed as feed
 
     captures = feed._read_captures_from_daily_bars(window_store, S)
-    known, _ = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, captures)
+    known, _ = feed._suspension_captures_from_store(window_store, S, captures)
     entry = known[(S[0], "TWSE")]
     assert entry["no_close_row"] == sorted(captures[(S[0], "TWSE")]["non_traded"]) and entry["suspension_record"] == []
     assert entry["suspended_symbols"] == entry["no_close_row"]  # existing field unchanged
@@ -542,7 +547,7 @@ def test_legacy_capture_without_status_rows_keeps_unknown_without_expanding_row_
     assert read_days == S  # lineage still supplies both venues' provenance
     assert set(captures) == {(day, venue) for day in S for venue in ('TWSE', 'TPEx')}
     assert all('non_traded' not in cap and '#0123456789ab' in cap['ref'] for cap in captures.values())
-    known, unknown = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, captures)
+    known, unknown = feed._suspension_captures_from_store(window_store, S, captures)
     result = att.attest_survivorship(S, captures, known, suspension_unknown=unknown)
     assert result['includes_delisted'] and not result['includes_suspended']
     assert len(result['suspended']['gaps']) == len(S)
@@ -561,15 +566,15 @@ def test_recollected_suspension_intervals_are_unique_and_projected_before_sessio
             records.append(row)
     path.write_text('\n'.join(json.dumps(row) for row in coverage + records))
     captures = feed._read_captures_from_daily_bars(window_store, S)
-    expected = feed._suspension_captures([path], S, captures)
+    expected = feed._suspension_captures_from_store(window_store, S, captures)
     # Repeated observations must not multiply work by the number of sessions.
     path.write_text('\n'.join(json.dumps(row) for row in coverage + records * 1000))
-    assert feed._suspension_captures([path], S, captures) == expected
+    assert feed._suspension_captures_from_store(window_store, S, captures) == expected
     selected = frozenset({'2317.TWSE'})
     windows, events = feed._suspension_windows([path], symbols=selected)
     assert set(windows) == {'TWSE', 'TPEx'}  # projection retains other-venue range proof
     assert events == {'TWSE': {('2317.TWSE', S[0], S[1]), ('2317.TWSE', S[2], None)}}
-    projected, unknown = feed._suspension_captures([path], S, captures, symbols=selected)
+    projected, unknown = feed._suspension_captures_from_store(window_store, S, captures, symbols=selected)
     assert not unknown
     assert [projected[(day, 'TWSE')]['suspension_record'] for day in S] == [
         ['2317.TWSE'], [], ['2317.TWSE']]
@@ -577,7 +582,7 @@ def test_recollected_suspension_intervals_are_unique_and_projected_before_sessio
     # A relevant event in an uncovered venue cannot invent its range evidence.
     only_twse = [row for row in coverage + records if row['metadata']['normalized_row']['venue'] == 'TWSE']
     path.write_text('\n'.join(json.dumps(row) for row in only_twse))
-    _, unknown = feed._suspension_captures([path], S, captures, symbols=selected)
+    _, unknown = feed._suspension_captures_from_store(window_store, S, captures, symbols=selected)
     assert set(unknown) == {(day, 'TPEx') for day in S}
 
 

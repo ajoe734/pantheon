@@ -1,0 +1,169 @@
+{
+  "task_id": "SURVIVORSHIP-TEST-BRANCH-CLEANUP-P10-20261221",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": "RC2 P10 survivorship store readers and the candidate pool cleanup marker",
+  "tested_source_commit": "da9f18e1788b87b7d68fde672b4bfa50136f199d",
+  "changes": [
+    "Both window reads use _read_closed_days_from_store. The summary path still shares parsed holiday manifests and status observations. The evidence digest retains auxiliary signatures without returning unused file lists.",
+    "Holiday and suspension fixtures enter through store readers. The omitted-session case requires the injected holiday reference and exactly the stored-session gap.",
+    "The cleanup inventory matches the live adjusted bars assignment. The cleanup dry-run test requires zero eligible files and the full set of unswitched readers. Reader flags and historical run-file fallback are unchanged."
+  ],
+  "verification": [
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py scripts/test_cleanup_market_run_files.py",
+      "exit_code": 0,
+      "passed": 163,
+      "warnings": 1,
+      "seconds": 86.24
+    },
+    {
+      "command": "python -m pytest -q services/research/tests/test_template_demand_search.py::test_consumer_imports_only_the_public_survivorship_reader",
+      "exit_code": 0,
+      "passed": 1,
+      "warnings": 5,
+      "seconds": 2.77
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    }
+  ],
+  "environment": "Checkout-scoped Python 3.12 via scripts/dev/provision_python_distribution.py, PyArrow 26.0.1. Deprecation warnings from Starlette and jsonschema.",
+  "reference_audit": "The first two searches show the original code and the migrated tests before removal. After removal the sole exact match outside documentation is a negative import assertion in Research. No calls, imports, monkeypatch targets or Compose bindings remain for the three removed helpers. The store readers still use _official_rows, _status_captures and _suspension_windows for legacy data.",
+  "grep": [
+    {
+      "command": "git grep -nIwE '_read_closed_days|_suspension_captures|_read_bars_from_daily_bars' 9dc10d434080966a4714e828a3810659685c4a7a -- '*.py'",
+      "exit_code": 0,
+      "stdout": [
+        "9dc10d434080966a4714e828a3810659685c4a7a:scripts/cleanup_market_run_files.py:82:     \"switched_marker\": \"_read_bars_from_daily_bars\", \"switched\": True},",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/research/tests/test_template_demand_search.py:323:    assert not {'_capture', '_suspension_captures', '_read_closed_days'} & set(imports)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/candidate_pool_market_feed.py:290:def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/candidate_pool_market_feed.py:592:def _read_closed_days(",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/candidate_pool_market_feed.py:748:def _suspension_captures(",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/survivorship_attestation.py:17:suspended / non-traded securities known (``candidate_pool_market_feed._suspension_captures``): the",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/survivorship_attestation.py:273:            _read_closed_days,",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/survivorship_attestation.py:295:        if getattr(_read_closed_days, \"__name__\", \"\") == \"_read_closed_days\":",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/survivorship_attestation.py:302:            closed_days = _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET])",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_candidate_pool_market_feed.py:239:    assert \"def _read_bars(\" in text and \"_read_captures_from_daily_bars\" in text and \"_read_bars_from_daily_bars\" in text",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_candidate_pool_market_feed.py:365:    assert feed._read_closed_days([], [one]) == {}",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_candidate_pool_market_feed.py:367:    closed = feed._read_closed_days([], [one, two])",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_candidate_pool_market_feed.py:369:    assert feed._read_closed_days([], [one, two], today=day) == {}",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_candidate_pool_market_feed.py:372:    assert feed._read_closed_days([], [one, two]) == {}",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_candidate_pool_market_feed.py:375:        assert feed._read_closed_days([], ps) == {}",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:127:    monkeypatch.setattr(feed, \"_read_closed_days\", lambda *args: {S[1]: {\"ref\": \"holiday\"}})",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:383:    known, unknown = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, full)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:428:    known, _ = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, captures)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:545:    known, unknown = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, captures)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:564:    expected = feed._suspension_captures([path], S, captures)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:567:    assert feed._suspension_captures([path], S, captures) == expected",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:572:    projected, unknown = feed._suspension_captures([path], S, captures, symbols=selected)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_survivorship_attestation.py:580:    _, unknown = feed._suspension_captures([path], S, captures, symbols=selected)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_tw_suspension_holidays_intake.py:194:    known, unknown = feed._suspension_captures(",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_tw_suspension_holidays_intake.py:208:    known, unknown = feed._suspension_captures(feed._partitions(root, \"tw_trading_suspension\"), [\"2026-11-10\"], captures)",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_tw_suspension_holidays_intake.py:215:    closed = feed._read_closed_days(feed._partitions(root, \"tw_trading_holidays\"))",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_tw_suspension_holidays_intake.py:226:    assert feed._read_closed_days(feed._partitions(tmp_path / \"twse_only\", \"tw_trading_holidays\")) == {}",
+        "9dc10d434080966a4714e828a3810659685c4a7a:services/source_ingestion/tests/test_tw_suspension_holidays_intake.py:348:    known, unknown = feed._suspension_captures(feed._partitions(root, \"tw_trading_suspension\"), [session], captures)"
+      ]
+    },
+    {
+      "command": "git grep -nIwE '_read_closed_days|_suspension_captures|_read_bars_from_daily_bars' 6329ee39c8e435c4ff33561e5ca03afc8b037eb6 -- '*.py'",
+      "exit_code": 0,
+      "stdout": [
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/research/tests/test_template_demand_search.py:323:    assert not {'_capture', '_suspension_captures', '_read_closed_days'} & set(imports)",
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/source_ingestion/candidate_pool_market_feed.py:290:def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:",
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/source_ingestion/candidate_pool_market_feed.py:592:def _read_closed_days(",
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/source_ingestion/candidate_pool_market_feed.py:748:def _suspension_captures(",
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/source_ingestion/survivorship_attestation.py:17:suspended / non-traded securities known (``candidate_pool_market_feed._suspension_captures``): the",
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/source_ingestion/survivorship_attestation.py:273:            _read_closed_days,",
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/source_ingestion/survivorship_attestation.py:295:        if getattr(_read_closed_days, \"__name__\", \"\") == \"_read_closed_days\":",
+        "6329ee39c8e435c4ff33561e5ca03afc8b037eb6:services/source_ingestion/survivorship_attestation.py:302:            closed_days = _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET])"
+      ]
+    },
+    {
+      "command": "git grep -nIwE '_read_closed_days|_suspension_captures|_read_bars_from_daily_bars' -- ':!docs/**'",
+      "exit_code": 0,
+      "stdout": [
+        "services/research/tests/test_template_demand_search.py:323:    assert not {'_capture', '_suspension_captures', '_read_closed_days'} & set(imports)"
+      ]
+    },
+    {
+      "command": "git grep -lIwE '_read_closed_days|_suspension_captures|_read_bars_from_daily_bars' -- 'docs/**' ':!docs/deployment/evidence/SURVIVORSHIP-TEST-BRANCH-CLEANUP-P10-20261221/**'",
+      "exit_code": 0,
+      "stdout": [
+        "docs/04/pantheon_delivery_work_packages_2026-12-15/01_PERSONA_RESEARCH_TASKS.md",
+        "docs/04/pantheon_delivery_work_packages_2026-12-15/04_ENTRYPOINT_AND_DELETION_REGISTER.md",
+        "docs/deployment/evidence/GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202/evidence.json",
+        "docs/deployment/evidence/SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202/evidence.json",
+        "docs/deployment/evidence/SCREEN-SURVIVORSHIP-ATTESTATION-20261115/evidence.json",
+        "docs/deployment/evidence/SOURCE-SURVIVORSHIP-ATTESTATION-WINDOW-READ-20261129/evidence.json",
+        "docs/deployment/evidence/SOURCE-SURVIVORSHIP-COLD-READ-BOUND-20261203/evidence.json",
+        "docs/deployment/evidence/SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204/evidence.json",
+        "docs/operations/problem-register.md"
+      ]
+    },
+    {
+      "command": "git grep -nIwE '_read_closed_days|_suspension_captures|_read_bars_from_daily_bars' -- '*.py' ':!services/research/tests/test_template_demand_search.py'",
+      "exit_code": 1,
+      "stdout": []
+    },
+    {
+      "command": "git grep -nI _read_closed_days -- '*.py'",
+      "exit_code": 0,
+      "stdout": [
+        "services/research/tests/test_template_demand_search.py:323:    assert not {'_capture', '_suspension_captures', '_read_closed_days'} & set(imports)",
+        "services/source_ingestion/candidate_pool_market_feed.py:585:def _read_closed_days_from_store(",
+        "services/source_ingestion/candidate_pool_market_feed.py:954:    closed_days = _read_closed_days_from_store(root, status_observations=status_observations)",
+        "services/source_ingestion/connectors/collector_bundle.py:2286:        from ..candidate_pool_market_feed import _read_closed_days_from_store",
+        "services/source_ingestion/connectors/collector_bundle.py:2288:        closed = _read_closed_days_from_store(self._raw_root())",
+        "services/source_ingestion/survivorship_attestation.py:270:            _read_closed_days_from_store,",
+        "services/source_ingestion/survivorship_attestation.py:291:        closed_days = _read_closed_days_from_store(",
+        "services/source_ingestion/survivorship_attestation.py:487:            _read_closed_days_from_store,",
+        "services/source_ingestion/survivorship_attestation.py:504:        closed_days = _read_closed_days_from_store(",
+        "services/source_ingestion/survivorship_attestation.py:561:        from .candidate_pool_market_feed import _read_captures_from_daily_bars, _read_closed_days_from_store",
+        "services/source_ingestion/survivorship_attestation.py:567:        closed = _read_closed_days_from_store(args.root)",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py:365:    assert feed._read_closed_days_from_store(tmp_path, today=today) == {}",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py:367:    closed = feed._read_closed_days_from_store(tmp_path, today=today)",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py:369:    assert feed._read_closed_days_from_store(tmp_path, today=day) == {}",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py:372:    assert feed._read_closed_days_from_store(tmp_path, today=today) == {}",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py:376:        assert feed._read_closed_days_from_store(tmp_path, today=today) == {}",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py:492:        closed = feed._read_closed_days_from_store(tmp_path)",
+        "services/source_ingestion/tests/test_survivorship_attestation.py:131:    monkeypatch.setattr(feed, \"_read_closed_days_from_store\", closed_days)",
+        "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py:215:    closed = feed._read_closed_days_from_store(root)",
+        "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py:226:    assert feed._read_closed_days_from_store(tmp_path / \"twse_only\") == {}"
+      ]
+    },
+    {
+      "command": "git grep -nI _scan_run_file_symbols -- '*.py'",
+      "exit_code": 0,
+      "stdout": [
+        "services/source_ingestion/runtime.py:423:def _scan_run_file_symbols(path: Path) -> tuple[tuple[str, str], ...]:",
+        "services/source_ingestion/runtime.py:424:    return _scan_run_file_symbols_checked(path)[0]",
+        "services/source_ingestion/runtime.py:443:def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:",
+        "services/source_ingestion/runtime.py:762:                pairs, digest = _scan_run_file_symbols_checked(p)",
+        "services/source_ingestion/tests/test_cold_start_stage_bounds.py:63:            original = rt._scan_run_file_symbols",
+        "services/source_ingestion/tests/test_cold_start_stage_bounds.py:69:            monkeypatch.setattr(rt, \"_scan_run_file_symbols\", counting)",
+        "services/source_ingestion/tests/test_cold_start_stage_bounds.py:71:            monkeypatch.setattr(rt, \"_scan_run_file_symbols\", original)",
+        "services/source_ingestion/tests/test_controller_worker.py:4570:        \"_scan_run_file_symbols\",",
+        "services/source_ingestion/tests/test_controller_worker.py:4663:    scanned = dict(rt_mod._scan_run_file_symbols(run))",
+        "services/source_ingestion/tests/test_store_copy_content_binding.py:94:    monkeypatch.setattr(runtime, \"_scan_run_file_symbols_checked\", unexpected)",
+        "services/source_ingestion/tests/test_store_copy_content_binding.py:177:    pairs, digest = runtime._scan_run_file_symbols_checked(path)"
+      ]
+    }
+  ],
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_files_per_day": 0,
+    "growth_bytes_per_day": 0,
+    "cap_and_cleanup": "Existing bounded window memo and store retention unchanged."
+  },
+  "residual_findings": [
+    "RC2 instrument authority test coverage outside this change. test_controller_worker.py:4570 patches _scan_run_file_symbols but runtime.py:762 uses _scan_run_file_symbols_checked. The patch cannot detect that scan. Keep the wrapper pending migration of the controller and cold-start tests, including the direct call at test_controller_worker.py:4663."
+  ],
+  "pending_at_submission": [
+    "Independent review by Claude",
+    "Required GitHub checks",
+    "Supervisor integration"
+  ]
+}

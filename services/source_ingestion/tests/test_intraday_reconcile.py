@@ -967,7 +967,7 @@ def test_scheduled_active_universe_post_close_connects_k1_k2_k3_and_projection_i
     assert snap_body["event_time"] == f"{DAY}T05:31:00Z"
     assert (
         datetime.fromisoformat(snap_body["observed_at"].replace("Z", "+00:00"))
-        == datetime.fromisoformat(rec1["bar_availability_ts"].replace("Z", "+00:00")).replace(microsecond=0)
+        == datetime.fromisoformat(rec1["bar_availability_ts"].replace("Z", "+00:00"))
     )
     assert snap_body["lineage"]["connector_ids"] == ["tw-finmind-kbar-1m"]
 
