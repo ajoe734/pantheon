@@ -2957,6 +2957,35 @@ def test_unsent_refund_uses_reservation_day_across_midnight(tmp_path, monkeypatc
         assert conn.execute("SELECT day, n, unsent, sources FROM calls").fetchall() == [("2026-11-27", 0, 1, 0)]
 
 
+def test_midnight_refetch_cannot_reset_day_before_same_source_unsent_refund(tmp_path, monkeypatch):
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    day = "2026-12-21"
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: day)
+    peer, _, _, clock = _queue_worker(tmp_path, _Transport(ABSTAIN))
+
+    def refused(payload):
+        nonlocal day
+        day = "2026-12-22"
+        clock[0] += 1
+        peer.enqueue_from_source_record(_refetch(2))
+        peer.run_pending(limit=1)
+        raise SemanticExtractionClientError(
+            "refused", ExtractionFailureCode.TRANSPORT_ERROR, 503, unsent_reason="connection_refused",
+        )
+
+    first, _, ledger, _ = _queue_worker(tmp_path, refused, clock=clock)
+    first.enqueue_from_source_record(_refetch(1))
+    assert first.run_pending(limit=1).deferred == 1
+    peer.run_pending()
+    with ledger._conn() as conn:
+        assert conn.execute("SELECT day, n, sources, unsent FROM calls ORDER BY day").fetchall() == [
+            ("2026-12-21", 0, 0, 1),
+            ("2026-12-22", 1, 1, 0),
+        ]
+
+
 def test_unsent_migration_and_event_cap_preserve_spent_history(tmp_path):
     import sqlite3
     path = tmp_path / "ledger.sqlite"
