@@ -1929,6 +1929,95 @@ class PersistentToolProfileRevisionOwner:
         )
         return False, None, "snapshot_reconcile_exhausted"
 
+    def _sync_quarantined_verified_subset_to_gateway(
+        self,
+        *,
+        persona: Any,
+        tenant_id: str,
+        active_revision: Mapping[str, Any],
+        verified_grants: Mapping[str, Any],
+        unverifiable_decisions: Sequence[str],
+        rev_removed: Sequence[str],
+        extra_exclude_tools: Sequence[str] | None = None,
+    ) -> tuple[bool, str | None, list[str], str]:
+        """Push strictly live-verified grants to Gateway while quarantining unverifiable/removed tools."""
+        if self._gateway_syncer is None:
+            return False, None, [], "gateway_syncer_unconfigured"
+        persona_id = str(getattr(persona, "persona_id", "") or "").strip()
+        cur_rev_id = str(active_revision.get("revision_id") or "").strip()
+        unv_set = {str(d).strip() for d in (unverifiable_decisions or ()) if str(d).strip()}
+        safe_grants: dict[str, dict[str, Any]] = {}
+        for tool_name, pin in (verified_grants or {}).items():
+            clean_tool = str(tool_name).strip()
+            if not clean_tool or not isinstance(pin, Mapping):
+                continue
+            pin_dec = str(pin.get("governance_decision_id") or "").strip()
+            if not pin_dec or pin_dec in unv_set:
+                continue
+            safe_grants[clean_tool] = copy.deepcopy(dict(pin))
+        fallback_profile = build_governed_persona_tool_profile(
+            extra_granted_tools=sorted(safe_grants.keys()),
+            enable_native_search_and_subagent=_native_v3_enabled_for_revision(active_revision, persona_id),
+        )
+        fallback_digest = persona_tool_profile_config_digest(fallback_profile)
+        fallback_rev_id = f"{cur_rev_id}:quarantine:{fallback_digest[:12]}"
+        fallback_allowed_set = {
+            str(t).strip() for t in (fallback_profile.get("allow") or []) if str(t).strip()
+        }
+        active_grant_tools = (
+            active_revision.get("active_grants")
+            if isinstance(active_revision.get("active_grants"), Mapping)
+            else {}
+        )
+        raw_quarantine_excl: set[str] = set()
+        for src in (
+            rev_removed or (),
+            extra_exclude_tools or (),
+            active_grant_tools.keys(),
+        ):
+            for item in src:
+                clean_t = str(item).strip()
+                if clean_t and clean_t not in fallback_allowed_set:
+                    raw_quarantine_excl.add(clean_t)
+        quarantine_excluded = sorted(raw_quarantine_excl)
+        err_msg = ""
+        sync_receipt: Any = None
+        try:
+            sync_receipt = self._invoke_gateway_syncer(
+                persona.model_dump(mode="json"),
+                tool_profile=fallback_profile,
+                expected_revision=fallback_rev_id,
+                tenant_id=tenant_id,
+                tool_grants=dict(safe_grants),
+                must_exclude_tools=quarantine_excluded or None,
+            )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}:{exc}"
+        readback_ok = False
+        if not err_msg:
+            if (
+                isinstance(sync_receipt, Mapping)
+                and sync_receipt.get("verified") is True
+                and str(sync_receipt.get("profile_revision") or "") == fallback_rev_id
+                and str(sync_receipt.get("config_digest") or "") == fallback_digest
+            ):
+                readback_ok = True
+                receipt_tools = sync_receipt.get("allowed_tools")
+                if isinstance(receipt_tools, list):
+                    readback_ok = readback_ok and (
+                        set(receipt_tools) == fallback_allowed_set
+                        and not any(t in receipt_tools for t in quarantine_excluded)
+                    )
+                receipt_grants = sync_receipt.get("pantheon_tool_grants")
+                if isinstance(receipt_grants, Mapping):
+                    readback_ok = readback_ok and (
+                        set(receipt_grants.keys()) == set(safe_grants.keys())
+                        and not any(t in receipt_grants for t in quarantine_excluded)
+                    )
+            if not readback_ok:
+                err_msg = "gateway_quarantine_readback_mismatch"
+        return readback_ok, (fallback_rev_id if readback_ok else None), quarantine_excluded, err_msg
+
     def _reconcile_gateway_to_owner_active(
         self,
         *,
@@ -1970,61 +2059,6 @@ class PersistentToolProfileRevisionOwner:
             if cur_active is None:
                 return "not_needed"
             cur_rev_id = str(cur_active["revision_id"])
-            cur_active_stale = self._active_revision_has_invalid_grants_local(
-                persona_id=persona_id,
-                tenant_id=tenant_id,
-                state=cur_state,
-                revision=cur_active,
-                now_dt=self.now(),
-                check_governance=_allow_converge,
-            )
-            if cur_active_stale:
-                if _allow_converge:
-                    res = self._mark_decision_revoked_local(
-                        persona_id=persona_id,
-                        tenant_id=tenant_id,
-                        decision_id=None,
-                        request_id=None,
-                        actor_id=actor_id,
-                        reason="reconcile_safe_active_revision",
-                        governance_state="reconciled",
-                        force_gateway_reconcile=True,
-                        extra_exclude_tools=sorted(accum_exclude) or None,
-                    )
-                    return str(res.get("gateway_sync_status") or "deferred_owner_already_revoked")
-                attached_stale = self._attach_revision_sync_cas(
-                    persona_id,
-                    cur_rev_id,
-                    gateway_sync={
-                        "attempted_at": _utc_now(self.now),
-                        "verified": False,
-                        "pending_retry": True,
-                        "last_error": "active_revision_has_invalid_grants",
-                        "must_exclude_tools": sorted(accum_exclude),
-                    },
-                    actor_id=actor_id,
-                    require_active=True,
-                    allow_downgrade_verified=True,
-                )
-                if attached_stale:
-                    return "deferred_owner_already_revoked"
-                accum_exclude.update(
-                    str(t).strip()
-                    for t in ((cur_active.get("active_grants") or {}).keys())
-                    if str(t).strip()
-                )
-                last_err = "active_revision_has_invalid_grants"
-                continue
-            cur_profile = {
-                "allow": list(cur_active["allowed_tools"]),
-                "deny": list(cur_active["denied_tools"]),
-                "exec": dict(cur_active["exec_policy"]),
-                **(
-                    {"toolSearch": dict(cur_active["tool_search"])}
-                    if isinstance(cur_active.get("tool_search"), Mapping)
-                    else {}
-                ),
-            }
             target_grants = (
                 cur_active.get("active_grants")
                 if isinstance(cur_active.get("active_grants"), Mapping)
@@ -2043,6 +2077,137 @@ class PersistentToolProfileRevisionOwner:
                     if clean_t and clean_t not in allowed_set:
                         raw_removed.add(clean_t)
             rev_removed = sorted(raw_removed)
+            cur_active_stale_local = self._active_revision_has_invalid_grants_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=cur_state,
+                revision=cur_active,
+                now_dt=self.now(),
+                check_governance=False,
+            )
+            if target_grants:
+                verified_live_grants, live_nrev, live_excl, live_unv = self._verify_surviving_grants_live(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    grants=target_grants,
+                    revoked_decisions=set((cur_state.get("revoked_decisions") or {}).keys()),
+                    now_dt=self.now(),
+                    now_iso=_utc_now(self.now),
+                    actor_id=actor_id,
+                    state=cur_state,
+                )
+            else:
+                verified_live_grants, live_nrev, live_excl, live_unv = {}, {}, set(), []
+            if cur_active_stale_local or live_nrev or live_excl:
+                if _allow_converge:
+                    res = self._mark_decision_revoked_local(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        decision_id=None,
+                        request_id=None,
+                        actor_id=actor_id,
+                        reason="reconcile_safe_active_revision",
+                        governance_state="reconciled",
+                        force_gateway_reconcile=True,
+                        extra_exclude_tools=sorted(accum_exclude) or None,
+                    )
+                    return str(res.get("gateway_sync_status") or "deferred_owner_already_revoked")
+                q_ok, q_rev, q_excluded, q_err = self._sync_quarantined_verified_subset_to_gateway(
+                    persona=target_persona,
+                    tenant_id=tenant_id,
+                    active_revision=cur_active,
+                    verified_grants=verified_live_grants,
+                    unverifiable_decisions=live_unv,
+                    rev_removed=rev_removed,
+                    extra_exclude_tools=sorted(accum_exclude),
+                )
+                attached_stale = self._attach_revision_sync_cas(
+                    persona_id,
+                    cur_rev_id,
+                    gateway_sync={
+                        "attempted_at": _utc_now(self.now),
+                        "verified": False,
+                        "pending_retry": True,
+                        "quarantine_synced": q_ok,
+                        "quarantine_revision": q_rev,
+                        "quarantine_excluded_tools": q_excluded,
+                        "unverifiable_decisions": sorted(live_unv),
+                        "last_error": (
+                            "active_revision_has_invalid_grants"
+                            if q_ok
+                            else f"active_revision_has_invalid_grants;quarantine:{q_err}"
+                        )[:180],
+                        "must_exclude_tools": rev_removed,
+                    },
+                    actor_id=actor_id,
+                    require_active=True,
+                    allow_downgrade_verified=True,
+                )
+                if attached_stale:
+                    return "deferred_owner_already_revoked"
+                accum_exclude.update(
+                    str(t).strip()
+                    for t in target_grants.keys()
+                    if str(t).strip()
+                )
+                last_err = "active_revision_has_invalid_grants"
+                continue
+            if live_unv:
+                q_ok, q_rev, q_excluded, q_err = self._sync_quarantined_verified_subset_to_gateway(
+                    persona=target_persona,
+                    tenant_id=tenant_id,
+                    active_revision=cur_active,
+                    verified_grants=verified_live_grants,
+                    unverifiable_decisions=live_unv,
+                    rev_removed=rev_removed,
+                    extra_exclude_tools=sorted(accum_exclude),
+                )
+                snap_pending_flag = bool(
+                    cur_gs.get("snapshot_pending") is True
+                    or not self._capability_snapshot_matches_revision(persona_id=persona_id, revision=cur_active)
+                )
+                attached_unv = self._attach_revision_sync_cas(
+                    persona_id,
+                    cur_rev_id,
+                    gateway_sync={
+                        "attempted_at": _utc_now(self.now),
+                        "verified": False,
+                        "pending_retry": True,
+                        "snapshot_pending": snap_pending_flag,
+                        "quarantine_synced": q_ok,
+                        "quarantine_revision": q_rev,
+                        "quarantine_excluded_tools": q_excluded,
+                        "unverifiable_decisions": sorted(live_unv),
+                        "last_error": (
+                            "surviving_grant_governance_verification_unavailable"
+                            if q_ok
+                            else f"surviving_grant_governance_verification_unavailable;quarantine:{q_err}"
+                        )[:180],
+                        "must_exclude_tools": rev_removed,
+                    },
+                    actor_id=actor_id,
+                    require_active=True,
+                    allow_downgrade_verified=True,
+                )
+                if attached_unv:
+                    return "deferred_owner_already_revoked"
+                accum_exclude.update(
+                    str(t).strip()
+                    for t in target_grants.keys()
+                    if str(t).strip()
+                )
+                last_err = "surviving_grant_governance_verification_unavailable"
+                continue
+            cur_profile = {
+                "allow": list(cur_active["allowed_tools"]),
+                "deny": list(cur_active["denied_tools"]),
+                "exec": dict(cur_active["exec_policy"]),
+                **(
+                    {"toolSearch": dict(cur_active["tool_search"])}
+                    if isinstance(cur_active.get("tool_search"), Mapping)
+                    else {}
+                ),
+            }
             err_msg = ""
             sync_receipt: Any = None
             try:
@@ -2082,6 +2247,113 @@ class PersistentToolProfileRevisionOwner:
                     err_msg = "gateway_readback_mismatch"
 
             if readback_ok:
+                if target_grants:
+                    post_p = self.personas.get(persona_id)
+                    post_st = self._ensure_state_dict(post_p)
+                    post_verified, post_nrev, post_excl, post_unv = self._verify_surviving_grants_live(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        grants=target_grants,
+                        revoked_decisions=set((post_st.get("revoked_decisions") or {}).keys()),
+                        now_dt=self.now(),
+                        now_iso=_utc_now(self.now),
+                        actor_id=actor_id,
+                        state=post_st,
+                    )
+                    if post_nrev or post_excl:
+                        if _allow_converge:
+                            res = self._mark_decision_revoked_local(
+                                persona_id=persona_id,
+                                tenant_id=tenant_id,
+                                decision_id=None,
+                                request_id=None,
+                                actor_id=actor_id,
+                                reason="reconcile_post_sync_invalid_grants",
+                                governance_state="reconciled",
+                                force_gateway_reconcile=True,
+                                extra_exclude_tools=sorted(accum_exclude | set(target_grants.keys())),
+                            )
+                            return str(res.get("gateway_sync_status") or "deferred_owner_already_revoked")
+                        q_ok, q_rev, q_excluded, q_err = self._sync_quarantined_verified_subset_to_gateway(
+                            persona=post_p,
+                            tenant_id=tenant_id,
+                            active_revision=cur_active,
+                            verified_grants=post_verified,
+                            unverifiable_decisions=post_unv,
+                            rev_removed=rev_removed,
+                            extra_exclude_tools=sorted(accum_exclude),
+                        )
+                        attached_post_inv = self._attach_revision_sync_cas(
+                            persona_id,
+                            cur_rev_id,
+                            gateway_sync={
+                                "attempted_at": _utc_now(self.now),
+                                "verified": False,
+                                "pending_retry": True,
+                                "quarantine_synced": q_ok,
+                                "quarantine_revision": q_rev,
+                                "quarantine_excluded_tools": q_excluded,
+                                "unverifiable_decisions": sorted(post_unv),
+                                "last_error": (
+                                    "post_sync_invalid_grants"
+                                    if q_ok
+                                    else f"post_sync_invalid_grants;quarantine:{q_err}"
+                                )[:180],
+                                "must_exclude_tools": rev_removed,
+                            },
+                            actor_id=actor_id,
+                            require_active=True,
+                            allow_downgrade_verified=True,
+                        )
+                        if attached_post_inv:
+                            return "deferred_owner_already_revoked"
+                        accum_exclude.update(str(t).strip() for t in target_grants.keys() if str(t).strip())
+                        last_err = "post_sync_invalid_grants"
+                        continue
+                    if post_unv:
+                        q_ok, q_rev, q_excluded, q_err = self._sync_quarantined_verified_subset_to_gateway(
+                            persona=post_p,
+                            tenant_id=tenant_id,
+                            active_revision=cur_active,
+                            verified_grants=post_verified,
+                            unverifiable_decisions=post_unv,
+                            rev_removed=rev_removed,
+                            extra_exclude_tools=sorted(accum_exclude),
+                        )
+                        snap_pending_flag = bool(
+                            cur_gs.get("snapshot_pending") is True
+                            or not self._capability_snapshot_matches_revision(
+                                persona_id=persona_id, revision=cur_active
+                            )
+                        )
+                        attached_post_unv = self._attach_revision_sync_cas(
+                            persona_id,
+                            cur_rev_id,
+                            gateway_sync={
+                                "attempted_at": _utc_now(self.now),
+                                "verified": False,
+                                "pending_retry": True,
+                                "snapshot_pending": snap_pending_flag,
+                                "quarantine_synced": q_ok,
+                                "quarantine_revision": q_rev,
+                                "quarantine_excluded_tools": q_excluded,
+                                "unverifiable_decisions": sorted(post_unv),
+                                "last_error": (
+                                    "post_sync_governance_verification_unavailable"
+                                    if q_ok
+                                    else f"post_sync_governance_verification_unavailable;quarantine:{q_err}"
+                                )[:180],
+                                "must_exclude_tools": rev_removed,
+                            },
+                            actor_id=actor_id,
+                            require_active=True,
+                            allow_downgrade_verified=True,
+                        )
+                        if attached_post_unv:
+                            return "deferred_owner_already_revoked"
+                        accum_exclude.update(str(t).strip() for t in target_grants.keys() if str(t).strip())
+                        last_err = "post_sync_governance_verification_unavailable"
+                        continue
                 snap_ok = self._capability_snapshot_matches_revision(
                     persona_id=persona_id,
                     revision=cur_active,
@@ -4629,7 +4901,6 @@ class PersistentToolProfileRevisionOwner:
             if status == "unverifiable":
                 if dec_id not in unverifiable_decisions:
                     unverifiable_decisions.append(dec_id)
-                verified_grants[clean_tool] = copy.deepcopy(dict(pin))
                 continue
             verified_grants[clean_tool] = copy.deepcopy(dict(pin))
 
@@ -4665,7 +4936,7 @@ class PersistentToolProfileRevisionOwner:
         initial_revoked_set = set((initial_state.get("revoked_decisions") or {}).keys())
         if clean_dec:
             initial_revoked_set.add(clean_dec)
-        _, newly_revoked_map, extra_excluded_decisions, unverifiable_decisions = (
+        initial_verified_grants, newly_revoked_map, extra_excluded_decisions, unverifiable_decisions = (
             self._verify_surviving_grants_live(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
@@ -4677,6 +4948,14 @@ class PersistentToolProfileRevisionOwner:
                 state=initial_state,
             )
         )
+        live_verified_decs: set[str] = {
+            str(pin.get("governance_decision_id") or "").strip()
+            for pin in initial_verified_grants.values()
+            if isinstance(pin, Mapping) and str(pin.get("governance_decision_id") or "").strip()
+        }
+        all_unverifiable_decs: set[str] = set(unverifiable_decisions)
+        all_excluded_decs: set[str] = set(newly_revoked_map.keys()) | set(extra_excluded_decisions)
+        live_verified_decs -= (all_unverifiable_decs | all_excluded_decs)
         checked_decisions: set[str] = {
             str(pin.get("governance_decision_id") or "").strip()
             for pin in initial_grants.values()
@@ -4951,7 +5230,7 @@ class PersistentToolProfileRevisionOwner:
             cur_rev_set = set((out_holder.get("state") or {}).get("revoked_decisions") or {})
             if clean_dec:
                 cur_rev_set.add(clean_dec)
-            _, more_revoked, more_excluded, more_unverifiable = self._verify_surviving_grants_live(
+            more_verified, more_revoked, more_excluded, more_unverifiable = self._verify_surviving_grants_live(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 grants=unchecked_grants,
@@ -4970,6 +5249,15 @@ class PersistentToolProfileRevisionOwner:
             for udec in more_unverifiable:
                 if udec not in unverifiable_decisions:
                     unverifiable_decisions.append(udec)
+            live_verified_decs.update(
+                str(p.get("governance_decision_id") or "").strip()
+                for p in more_verified.values()
+                if isinstance(p, Mapping) and str(p.get("governance_decision_id") or "").strip()
+            )
+            all_unverifiable_decs.update(more_unverifiable)
+            all_excluded_decs.update(more_revoked.keys())
+            all_excluded_decs.update(more_excluded)
+            live_verified_decs -= (all_unverifiable_decs | all_excluded_decs)
             if not more_revoked and not (more_excluded - extra_excluded_decisions):
                 break
             extra_excluded_decisions.update(more_excluded)
@@ -5153,7 +5441,7 @@ class PersistentToolProfileRevisionOwner:
                 and not target_has_unverifiable
                 and target_grants
             ):
-                _, pre_nrev, pre_excl, pre_unv = self._verify_surviving_grants_live(
+                pre_verified, pre_nrev, pre_excl, pre_unv = self._verify_surviving_grants_live(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     grants=target_grants,
@@ -5163,6 +5451,15 @@ class PersistentToolProfileRevisionOwner:
                     actor_id=actor_id,
                     state=fresh_st,
                 )
+                live_verified_decs.update(
+                    str(p.get("governance_decision_id") or "").strip()
+                    for p in pre_verified.values()
+                    if isinstance(p, Mapping) and str(p.get("governance_decision_id") or "").strip()
+                )
+                all_unverifiable_decs.update(pre_unv)
+                all_excluded_decs.update(pre_nrev.keys())
+                all_excluded_decs.update(pre_excl)
+                live_verified_decs -= (all_unverifiable_decs | all_excluded_decs)
                 if pre_nrev or pre_excl:
                     pre_reverify_revoked = True
                     if _reverify_depth < 2:
@@ -5199,6 +5496,30 @@ class PersistentToolProfileRevisionOwner:
                     snapshot_err = "snapshot_attach_cas_failed"
                     snapshot_id_out = None
                 if pre_reverify_revoked or target_has_unverifiable:
+                    q_ok, q_rev, q_excluded, q_err = False, None, [], ""
+                    if self._gateway_syncer is not None:
+                        quarantine_verified_grants = {
+                            t: p
+                            for t, p in target_grants.items()
+                            if isinstance(p, Mapping)
+                            and str(p.get("governance_decision_id") or "").strip() in live_verified_decs
+                            and str(p.get("governance_decision_id") or "").strip()
+                            not in (all_unverifiable_decs | all_excluded_decs)
+                        }
+                        q_ok, q_rev, q_excluded, q_err = self._sync_quarantined_verified_subset_to_gateway(
+                            persona=fresh_persona,
+                            tenant_id=tenant_id,
+                            active_revision=sync_target_rev,
+                            verified_grants=quarantine_verified_grants,
+                            unverifiable_decisions=sorted(all_unverifiable_decs),
+                            rev_removed=rev_removed,
+                            extra_exclude_tools=extra_exclude_tools,
+                        )
+                    base_err = (
+                        "surviving_grant_revoked_during_reverify"
+                        if pre_reverify_revoked
+                        else "surviving_grant_governance_verification_unavailable"
+                    )
                     attached_unv = self._attach_revision_sync_cas(
                         persona_id,
                         sync_target_rev["revision_id"],
@@ -5207,16 +5528,20 @@ class PersistentToolProfileRevisionOwner:
                             "verified": False,
                             "pending_retry": True,
                             "snapshot_pending": bool(snapshot_err),
+                            "quarantine_synced": q_ok,
+                            "quarantine_revision": q_rev,
+                            "quarantine_excluded_tools": q_excluded,
+                            "unverifiable_decisions": sorted(all_unverifiable_decs),
                             "last_error": (
-                                "surviving_grant_revoked_during_reverify"
-                                if pre_reverify_revoked
-                                else "surviving_grant_governance_verification_unavailable"
-                            ),
+                                base_err
+                                if (q_ok or self._gateway_syncer is None)
+                                else f"{base_err};quarantine:{q_err}"
+                            )[:180],
                             "must_exclude_tools": rev_removed,
                         },
                         actor_id=actor_id,
                         require_active=True,
-                        allow_downgrade_verified=allow_downgrade,
+                        allow_downgrade_verified=True,
                     )
                     if not attached_unv:
                         self._reconcile_capability_snapshot_to_owner_active(
@@ -5281,10 +5606,12 @@ class PersistentToolProfileRevisionOwner:
                     attached = False
                     if readback_ok:
                         post_reverify_unv = False
+                        post_verified: dict[str, dict[str, Any]] = {}
+                        post_persona = fresh_persona
                         if target_grants:
                             post_persona = self.personas.get(persona_id)
                             post_st = self._ensure_state_dict(post_persona)
-                            _, post_nrev, post_excl, post_unv = self._verify_surviving_grants_live(
+                            post_verified, post_nrev, post_excl, post_unv = self._verify_surviving_grants_live(
                                 persona_id=persona_id,
                                 tenant_id=tenant_id,
                                 grants=target_grants,
@@ -5294,6 +5621,15 @@ class PersistentToolProfileRevisionOwner:
                                 actor_id=actor_id,
                                 state=post_st,
                             )
+                            live_verified_decs.update(
+                                str(p.get("governance_decision_id") or "").strip()
+                                for p in post_verified.values()
+                                if isinstance(p, Mapping) and str(p.get("governance_decision_id") or "").strip()
+                            )
+                            all_unverifiable_decs.update(post_unv)
+                            all_excluded_decs.update(post_nrev.keys())
+                            all_excluded_decs.update(post_excl)
+                            live_verified_decs -= (all_unverifiable_decs | all_excluded_decs)
                             if post_nrev or post_excl:
                                 if _reverify_depth < 2:
                                     return self._mark_decision_revoked_local(
@@ -5313,6 +5649,23 @@ class PersistentToolProfileRevisionOwner:
                                 post_reverify_unv = True
 
                         if post_reverify_unv:
+                            quarantine_post_grants = {
+                                t: p
+                                for t, p in post_verified.items()
+                                if isinstance(p, Mapping)
+                                and str(p.get("governance_decision_id") or "").strip() in live_verified_decs
+                                and str(p.get("governance_decision_id") or "").strip()
+                                not in (all_unverifiable_decs | all_excluded_decs)
+                            }
+                            q_ok, q_rev, q_excluded, q_err = self._sync_quarantined_verified_subset_to_gateway(
+                                persona=post_persona,
+                                tenant_id=tenant_id,
+                                active_revision=sync_target_rev,
+                                verified_grants=quarantine_post_grants,
+                                unverifiable_decisions=sorted(all_unverifiable_decs),
+                                rev_removed=rev_removed,
+                                extra_exclude_tools=extra_exclude_tools,
+                            )
                             attached = self._attach_revision_sync_cas(
                                 persona_id,
                                 sync_target_rev["revision_id"],
@@ -5321,7 +5674,15 @@ class PersistentToolProfileRevisionOwner:
                                     "verified": False,
                                     "pending_retry": True,
                                     "snapshot_pending": bool(snapshot_err),
-                                    "last_error": "post_sync_governance_verification_unavailable",
+                                    "quarantine_synced": q_ok,
+                                    "quarantine_revision": q_rev,
+                                    "quarantine_excluded_tools": q_excluded,
+                                    "unverifiable_decisions": sorted(all_unverifiable_decs),
+                                    "last_error": (
+                                        "post_sync_governance_verification_unavailable"
+                                        if q_ok
+                                        else f"post_sync_governance_verification_unavailable;quarantine:{q_err}"
+                                    )[:180],
                                     "must_exclude_tools": rev_removed,
                                 },
                                 actor_id=actor_id,

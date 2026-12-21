@@ -1627,8 +1627,24 @@ def test_r3_p1b_strict_allowlist_capability_binding_and_lifecycle_repros(
         po._governance_reader = real_reader
     assert po_sync.status_code == 503 and po_sync.json()["detail"]["reason"] == "governance_unavailable"
     gw_after_po = env["gw"].lookup("persona-alpha")
-    assert gw_after_po["profile_revision"] == pre_po_active
+    assert str(gw_after_po["profile_revision"]).startswith(f"{pre_po_active}:quarantine:")
     assert "market_data_get_snapshot" not in gw_after_po["tools"]["allow"]
+    assert "tool_search" not in gw_after_po["tools"]["allow"]
+    assert gw_after_po.get("pantheon_tool_grants", {}) == {}
+    st_after_po = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_after_po["active_revision"] == pre_po_active
+    r_po_act = next(r for r in st_after_po["revisions"] if r["revision_id"] == pre_po_active)
+    assert r_po_act["gateway_sync"]["verified"] is False and r_po_act["gateway_sync"]["pending_retry"] is True
+    rec_po = po.reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        actor_id="ops",
+    )
+    assert rec_po["gateway_sync_status"] == "synced"
+    gw_recovered = env["gw"].lookup("persona-alpha")
+    assert gw_recovered["profile_revision"] == pre_po_active
+    assert "tool_search" in gw_recovered["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_recovered["tools"]["allow"]
 
     # 7. Revoke AND rollback fail closed (409 concurrent_profile_update) when CAS never commits!
     _revoke_gov(req_c2["governance_decision_id"], "r3-cas-rev")
@@ -4968,3 +4984,173 @@ def test_p03_round14_sync_lost_response_recovery_and_offline_pending_expiry(
     assert gw_3 is not None and gw_3["profile_revision"] == env3["base_rev"]
     assert "pricing_run_analytics" not in gw_3["tools"]["allow"]
     assert "pricing_run_analytics" not in gw_3.get("pantheon_tool_grants", {})
+
+
+def test_p03_round15_multi_grant_quarantine_preserves_verified_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-15: direct /sync lost-response quarantines unverifiable A + pending B while keeping verified C."""
+    from services.governance.approval_authority import ApprovalUnavailable
+
+    def _create_approve_apply(
+        env_i: dict[str, Any],
+        hdr_i: dict[str, str],
+        tool_name: str,
+        tool_ver: str,
+        base_rev: str,
+        tag: str,
+    ) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-r15p-{tag}"
+        tcr = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**hdr_i, "Idempotency-Key": f"tcr-r15p-{tag}"},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env_i, tcr_doc, grant_scope=gs, expires_delta_hours=24).status_code == 200
+        ap = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**hdr_i, "Idempotency-Key": f"ap-r15p-{tag}"},
+            json={
+                "request_id": tcr_doc["request_id"],
+                "decision_id": tcr_doc["governance_decision_id"],
+                "expected_base_revision": base_rev,
+            },
+        )
+        assert ap.status_code == 201, ap.text
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"], ap.json()["revision_id"]
+
+    for variant in ("a_valid_recovery", "a_revoked_recovery"):
+        sub_dir = tmp_path / variant
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        env = _build_stack(sub_dir, monkeypatch)
+        hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+        po = env["profile_owner"]
+
+        req_a, dec_a, rev_a = _create_approve_apply(
+            env, hdr, "market_data_get_snapshot", "1.0.9", env["base_rev"], f"{variant}-a"
+        )
+        assert env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=hdr,
+            json={"revision_id": rev_a, "decision_id": dec_a},
+        ).status_code == 200
+
+        _req_c, dec_c, rev_c = _create_approve_apply(
+            env, hdr, "research_run_backtest", "1.0.0", rev_a, f"{variant}-c"
+        )
+        assert env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=hdr,
+            json={"revision_id": rev_c, "decision_id": dec_c},
+        ).status_code == 200
+
+        _req_b, dec_b, rev_b = _create_approve_apply(
+            env, hdr, "pricing_run_analytics", "1.0.0", rev_c, f"{variant}-b"
+        )
+
+        orig_sync = po._gateway_syncer
+        orig_reader = po._governance_reader
+        calls = {"n": 0}
+
+        def _gov_a_unavailable(did: str) -> Any:
+            if did == dec_a:
+                raise ApprovalUnavailable("gov_a_unavailable_r15p")
+            return orig_reader(did)
+
+        def _write_b_then_partial_outage(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                orig_sync(persona_dict, **kw)
+                po._governance_reader = _gov_a_unavailable
+                raise TimeoutError("lost_response_r15p_b")
+            return orig_sync(persona_dict, **kw)
+
+        po._gateway_syncer = _write_b_then_partial_outage
+        s_fail = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=hdr,
+            json={"revision_id": rev_b, "decision_id": dec_b},
+        )
+        assert s_fail.status_code == 503, s_fail.text
+        assert s_fail.json()["detail"]["gateway_rollback_status"] == "deferred_owner_already_revoked"
+
+        # Gateway keeps live-verified C and excludes both unverifiable A and pending B.
+        gw_q = env["gw"].lookup("persona-alpha")
+        assert gw_q is not None
+        assert ":quarantine:" in str(gw_q.get("profile_revision") or "")
+        assert "research_run_backtest" in gw_q["tools"]["allow"]
+        assert "market_data_get_snapshot" not in gw_q["tools"]["allow"]
+        assert "pricing_run_analytics" not in gw_q["tools"]["allow"]
+        assert set((gw_q.get("pantheon_tool_grants") or {}).keys()) == {"research_run_backtest"}
+
+        st_q = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+        assert st_q["active_revision"] == rev_c
+        assert dec_a not in st_q["revoked_decisions"]
+        rev_c_row = next(r for r in st_q["revisions"] if r["revision_id"] == rev_c)
+        assert rev_c_row["gateway_sync"]["verified"] is False
+        assert rev_c_row["gateway_sync"]["pending_retry"] is True
+        assert rev_c_row["gateway_sync"]["quarantine_synced"] is True
+
+        # Recovery.
+        po._gateway_syncer = orig_sync
+        po._governance_reader = orig_reader
+        if variant == "a_revoked_recovery":
+            dec_a_obj = env["gov_store"].get(dec_a)
+            assert env["gov_client"].post(
+                f"/api/governance/approvals/{dec_a}/revoke",
+                headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": f"rev-{variant}"},
+                json={"expected_version": dec_a_obj.version, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+            ).status_code == 200
+            rec_res = po.reconcile_pending_active_gateway_sync(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                actor_id="admin-1",
+            )
+            assert rec_res["gateway_sync_status"] == "synced"
+            st_fin = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+            assert st_fin["active_revision"] not in {rev_a, rev_c, rev_b}
+            assert set((st_fin.get("active_grants") or {}).keys()) == {"research_run_backtest"}
+            assert dec_a in st_fin["revoked_decisions"]
+            fin_row = next(r for r in st_fin["revisions"] if r["revision_id"] == st_fin["active_revision"])
+            assert fin_row["gateway_sync"]["verified"] is True
+            assert fin_row["gateway_sync"]["pending_retry"] is False
+            gw_fin = env["gw"].lookup("persona-alpha")
+            assert gw_fin is not None and gw_fin["profile_revision"] == st_fin["active_revision"]
+            assert set((gw_fin.get("pantheon_tool_grants") or {}).keys()) == {"research_run_backtest"}
+            assert "market_data_get_snapshot" not in gw_fin["tools"]["allow"]
+            assert "pricing_run_analytics" not in gw_fin["tools"]["allow"]
+            assert po.requests.get(
+                persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a
+            )["status"] == "revoked"
+        else:
+            rec_res = po.reconcile_pending_active_gateway_sync(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                actor_id="admin-1",
+            )
+            assert rec_res["gateway_sync_status"] == "synced"
+            st_fin = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+            assert st_fin["active_revision"] == rev_c
+            assert set((st_fin.get("active_grants") or {}).keys()) == {
+                "market_data_get_snapshot",
+                "research_run_backtest",
+            }
+            fin_row = next(r for r in st_fin["revisions"] if r["revision_id"] == rev_c)
+            assert fin_row["gateway_sync"]["verified"] is True
+            assert fin_row["gateway_sync"]["pending_retry"] is False
+            gw_fin = env["gw"].lookup("persona-alpha")
+            assert gw_fin is not None and gw_fin["profile_revision"] == rev_c
+            assert set((gw_fin.get("pantheon_tool_grants") or {}).keys()) == {
+                "market_data_get_snapshot",
+                "research_run_backtest",
+            }
