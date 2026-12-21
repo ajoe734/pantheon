@@ -6803,6 +6803,26 @@
  ],
  "runtime_budgets": [
   {
+   "name": "agora-platform-source scheduled evidence, cursor, run files and queue",
+   "kind": "existing ingestion stores",
+   "owner": "source_ingestion",
+   "task": "AGORA-PLATFORM-SOURCES-LOADER-20261221",
+   "register_class": "RC3",
+   "writer": "SourceProvisioningReconciler, AgoraOwnerAdapter and the shared ingestion pipeline. No separate timer or database.",
+   "cadence": "One hourly schedule per deployment, up to 24 ordinary due polls/day with a pull-capable caller. Reconcile-only and Collector-only modes do not pull Agora. Explicit forced runs and retries are additional.",
+   "count_at_hosted_scale": "One tenant-bound connector, schedule and overwritten cursor. Up to 200 records per default poll, 4800/day. Per nonempty poll one bundle, up to 200 source records, 200 items, 200 knowledge objects, 200 distillation jobs and raw/normalized files per event date.",
+   "size": "Local 200-record measurement with 195 extra 512-character insights and five mixed owner fixtures. HTTP body 1059107 B. File deltas in bytes: evidence JSONL 3876609, queue SQLite 1904640, raw 1423166, normalized 1387007, journals and cursor 13094. The next empty poll added 9513 B. Unchanged reconcile added zero bytes. These are reference sizes, not measurements of hosted PostgreSQL.",
+   "growth_driver": "New event versions and their evidence, partitions and jobs. Health, run and fetch journals also update for polls.",
+   "growth_per_day": "24 full pages of this shape project to 206508384 B/day of local file growth. 24 empty polls at the sampled rate project to 228312 B/day. Excludes PostgreSQL storage overhead, downstream consumers, retries and forced runs.",
+   "cap": "Default page 200 records, 16 MiB response, 15 s timeout, definition maximum configurable 500 records. 384 MiB/day of responses for 24 polls at the byte ceiling. Receipt line budget 16384 B. No aggregate byte cap verified for evidence, run files or distillation under RC3 WP3.1.",
+   "cleanup": "Reconcile retires the controller-owned schedule on removal or disable. The cursor is replaced in place. Receipt retention defaults to 30 days (SOURCE_INGEST_RECEIPT_RETENTION_DAYS). No automatic purge verified for Agora raw/normalized files, source_ingest.source_evidence or the distillation queue. Disabling preserves history.",
+   "readers": [
+    "services/source_ingestion/runtime.py",
+    "services/source_ingestion/distillation_worker.py",
+    "services/search/pg_store.py"
+   ]
+  },
+  {
    "name": "/tmp/lifecycle-projector.health",
    "kind": "ephemeral_health_file",
    "owner": "trade_journey / RC3 WP3.4",

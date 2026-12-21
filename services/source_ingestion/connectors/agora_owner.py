@@ -118,7 +118,9 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
     connector_id: str = AGORA_PLATFORM_SOURCE_CONNECTOR_ID
     api_url: Optional[str] = None
     secret_ref_id: str = f"env://{AGORA_PLATFORM_SOURCE_TOKEN_ENV}"
-    service_actor: str = field(default_factory=lambda: _clean(os.getenv("AGORA_PLATFORM_SOURCE_SERVICE_ACTOR")) or "source-ingest")
+    service_actor: str = field(default_factory=lambda: (
+        _clean(os.getenv("AGORA_PLATFORM_SOURCE_SERVICE_ACTOR")) or "source-ingest"
+    ))
     tenant_id: str = field(default_factory=lambda: (
         _clean(os.getenv("PANTHEON_TENANT_ID")) or _clean(os.getenv("PANTHEON_BFF_TENANT_ID")) or "default"
     ))
@@ -398,6 +400,14 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             kind=kind,
             tenant_id=tenant_id,
         )
+        # Only the owner's successful page contract can attest an empty poll.
+        items = payload.get("items")
+        if (payload.get("status") != "ok" or payload.get("provenance") != "agora"
+                or payload.get("tenant_id") != self.tenant_id
+                or not isinstance(items, list) or not all(isinstance(row, Mapping) for row in items)
+                or payload.get("count") != len(items) or len(items) > (limit or self.max_records)
+                or (items and not _clean(payload.get("next_cursor")))):
+            raise SourceEvidenceError("invalid Agora owner page or tenant mismatch")
         records = self.records_from_payload(
             payload,
             tenant_id=tenant_id,
@@ -408,16 +418,11 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
         next_cursor = _clean(payload.get("next_cursor")) or effective_cursor
         if persist_cursor and next_cursor:
             self.save_resume_cursor(next_cursor)
-        raw_items = tuple(
-            dict(item)
-            for item in (payload.get("items") or payload.get("records") or ())
-            if isinstance(item, Mapping)
-        )
         return AgoraOwnerPullResult(
             records=records,
             next_cursor=next_cursor,
             has_more=bool(payload.get("has_more", False)),
-            raw_items=raw_items,
+            raw_items=tuple(dict(item) for item in items),
         )
 
     def records_from_payload(
@@ -1123,8 +1128,7 @@ def load_agora_platform_source_desired_state(
     return list(bindings.values())
 
 
-def register_agora_provider_adapter() -> None:
-    """Idempotently register AgoraOwnerAdapter in provider_adapters and SourceProvisioningReconciler."""
+def _register_adapter_spec() -> None:
     from .. import provider_adapters as pa
 
     if AGORA_OWNER_ADAPTER_TOKEN not in pa.ALLOWED_PROVIDER_ADAPTERS:
@@ -1145,29 +1149,41 @@ def register_agora_provider_adapter() -> None:
         )
     pa.PROVIDER_ADAPTER_ALIASES.setdefault("AgoraOwnerAdapter", AGORA_OWNER_ADAPTER_TOKEN)
 
+
+def register_agora_provider_adapter() -> None:
+    """Bind the provider once the catalog used by the reconciler has loaded."""
+    _register_adapter_spec()
     try:
         from .. import persona_source_reconciler as psr
+    except ImportError as exc:
+        # The controller imports the catalog via chip_publication_schedule.
+        # Retry at load time once its margin_chain_wiring import is available.
+        if exc.name != "services.source_ingestion.chip_publication_schedule":
+            raise
+        return
+    # A reconciler-first import can still be building the class. The loader
+    # also calls this function after imports have completed.
+    reconciler = getattr(psr, "SourceProvisioningReconciler", None)
+    if reconciler is None or getattr(reconciler.__init__, "_agora_owner_registered", False):
+        return
+    orig_init = reconciler.__init__
 
-        orig_init = psr.SourceProvisioningReconciler.__init__
-        if not getattr(orig_init, "_agora_owner_registered", False):
+    def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        self.provider_factories.setdefault(
+            AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
+            lambda cid: AgoraOwnerAdapter(connector_id=cid),
+        )
 
-            def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
-                orig_init(self, *args, **kwargs)
-                self.provider_factories.setdefault(
-                    AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
-                    lambda cid: AgoraOwnerAdapter(connector_id=cid),
-                )
-
-            setattr(_wrapped_init, "_agora_owner_registered", True)
-            psr.SourceProvisioningReconciler.__init__ = _wrapped_init  # type: ignore[method-assign]
-    except Exception:
-        pass
+    setattr(_wrapped_init, "_agora_owner_registered", True)
+    reconciler.__init__ = _wrapped_init
 
 
-register_agora_provider_adapter()
+_register_adapter_spec()
 
 __all__ = [
     "AGORA_OWNER_ADAPTER_TOKEN",
+    "AGORA_PLATFORM_HOLDER_ID",
     "AGORA_PLATFORM_SOURCE_CONNECTOR_ID",
     "AGORA_PLATFORM_SOURCE_DATASET",
     "AGORA_PLATFORM_SOURCE_SCHEMA_HASH",

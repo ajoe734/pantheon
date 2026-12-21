@@ -5408,3 +5408,14 @@ def test_agora_duplicate_schedule_receipt_and_disable(agora_desired, tmp_path, m
     assert tick()["status"] == "ok"
     assert runtime.schedule_config_store.get_schedule("agora-platform-source").enabled is False
     assert len(requests) == 1
+
+    # A fresh reconcile after re-enabling reads only the cursor delta. The
+    # retained fact still belongs to its first completed receipt.
+    path.write_text(json.dumps({"platform_sources": [platform]}))
+    config = replace(config, exclusive_connector_ids=("agora-platform-source",))
+    assert tick()["status"] == "ok"
+    assert len(requests) == 2 and "cursor=" in requests[-1]
+    actual = runtime._controller_readback_payload()
+    assert actual["source_record_count"] == 5
+    assert actual["connectors"][0]["freshness"]["latest_receipt"]["raw_count"] == 0
+    assert len(runtime.distillation_job_queue.list_all()) == 5
