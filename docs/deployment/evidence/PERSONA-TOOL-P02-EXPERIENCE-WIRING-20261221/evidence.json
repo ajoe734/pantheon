@@ -14,14 +14,19 @@
     "deployed": false,
     "accepted": false
   },
+  "manifest_sync_required": true,
   "git_identity": {
     "branch": "task/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
     "base_ref": "origin/dev",
-    "base_commit": "9141763a8735943d3af6b66bf5fc57485a4e29b7",
+    "base_commit": "e8bdca6f636d08388c761d63294bdee7cd6c0e8f",
     "initial_branch_base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
-    "previous_merge_refresh_commit": "e8a2d8e1abbfb5e64e99e84279f53281990316f4",
-    "merge_refresh_commit": "d4aefd2cc808f4943323cd19c030620edafd314b",
-    "previous_reopened_head": "e6bc46b39ec7b8415744b59ca1d529d1fdb9d74f"
+    "previous_merge_refresh_commit": "d4aefd2cc808f4943323cd19c030620edafd314b",
+    "merge_refresh_commit": "218f88d346d43aeaced7f4d24dfa248f9c50ba89",
+    "previous_reopened_head": "8b2c7bd4cceaa16b17dbbcabc8f1e054dc946323",
+    "prior_reopened_heads": [
+      "e6bc46b39ec7b8415744b59ca1d529d1fdb9d74f",
+      "8b2c7bd4cceaa16b17dbbcabc8f1e054dc946323"
+    ]
   },
   "changes": {
     "services/control-plane/persona/main.py": [
@@ -100,13 +105,6 @@
         "delivered_ledger_entry_bytes": 2727,
         "tool_experience_queued_event_max_bytes": 366
       },
-      "ooda_writeback_summary_bytes": {
-        "1_tool": 744,
-        "3_tools": 1602,
-        "8_tools_typical": 3747,
-        "8_tools_worst_case": 5040,
-        "8_tools_oversized_rejected": 1467
-      },
       "recalled_compacted_ols_N60_plus_vol_N0_bytes": "ols_nested=7778B -> compacted=2684B (refs=2/16, drift preserved); vol=1893B (unmodified); total=4580B <= 6144B",
       "eid_drift_retry_budget": "1 bounded drain_pending_experiences(max_intents<=4) shared per cycle across all rejected/held/replayed tools via retry_existing_pending=False in build_cycle_tool_experience_writer's loop; verified on 5-tool vol0..4 N=80 eid-drift (new payloads 8895B > 8192B rejected): 4 offline sender calls (attempt deltas [1,1,1,1,0], not 20), recovery 4 then 1, steady state 0 calls / 0 CAS; direct synthesize_and_deliver retains single-call retry_existing_pending=True.",
       "readback_diagnostic_dict_bytes": "63-79 unavailable without dropped_count; 118 unavailable with dropped_count; 120 partial with dropped_count (in-memory/packet field only when unavailable or partial)",
@@ -124,85 +122,395 @@
         "burst_16w_1p_bytes": "50,192 typical / 187,696 heavy / 302,528 near-cap",
         "burst_36w_1p_bytes": "112,932 typical / 422,316 heavy / 680,688 near-cap",
         "burst_108w_3p_bytes": "338,796 typical / 1,266,948 heavy / 2,042,064 near-cap"
+      },
+      "ooda_store_retention_cap_verification": {
+        "env_override": "PANTHEON_OODA_PACKET_MAX_RECORDS=1",
+        "packets_written": 2,
+        "json_retained_records": 1,
+        "jsonl_retained_lines": 2,
+        "json_format_and_cap": "docker-compose.yml:2261 defaults PANTHEON_BFF_OODA_PACKET_STORE to /data/bff/ooda_packets.json; cron_ooda_closure.py:306 writes indent=2 JSON array and lines 287-295,386-395 enforce _apply_cap() (30-day retention, 1000-record cap, packet_id dedupe) plus bound_packet_payload().",
+        "jsonl_format_and_cap": "cron_ooda_closure.py:382-384 routes .jsonl paths to OodaJsonlAppendStore.append_packet() (services/control-plane/ooda/jsonl_store.py:186 compact single-line append-only JSONL); compact_ooda_packet_store() at cron_ooda_closure.py:331 explicitly no-ops on .jsonl; no TTL, no record cap, no packet_id dedupe, no bound_packet_payload()."
+      },
+      "ooda_packet_writeback_delta_measured": {
+        "measurement_basis": "Same empty observe_bundle, delta of append_ooda_packet() on-disk bytes with vs without persona_cycle.tool_experience_writeback",
+        "1_tool_typical": {
+          "compact_bytes": 743,
+          "delta_json_indent2_bytes": 1293,
+          "delta_jsonl_bytes": 772
+        },
+        "3_tools_typical": {
+          "compact_bytes": 1599,
+          "delta_json_indent2_bytes": 2703,
+          "delta_jsonl_bytes": 1628
+        },
+        "8_tools_typical": {
+          "compact_bytes": 3739,
+          "delta_json_indent2_bytes": 6228,
+          "delta_jsonl_bytes": 3768
+        },
+        "8_tools_offline_pending_ascii120_err120": {
+          "compact_bytes": 4034,
+          "delta_json_indent2_bytes": 6152,
+          "delta_jsonl_bytes": 4063
+        },
+        "8_tools_oversized_rejected": {
+          "compact_bytes": 1467
+        },
+        "recovery_8_backlog_plus_8_new_typical": {
+          "writes": 16,
+          "delivered": 8,
+          "backlog_memory_ids": 8,
+          "compact_bytes": 4090,
+          "delta_json_indent2_bytes": 6694,
+          "delta_jsonl_bytes": 4119
+        },
+        "recovery_40_backlog_plus_8_new_typical": {
+          "writes": 36,
+          "delivered": 6,
+          "pending": 2,
+          "backlog_memory_ids": 30,
+          "compact_bytes": 4894,
+          "delta_json_indent2_bytes": 7694,
+          "delta_jsonl_bytes": 4923
+        },
+        "recovery_40_backlog_plus_8_new_ascii120_8d_28b": {
+          "scenario": "p-recov, 48x120-char ASCII tool_id, 2 success works each, 5 batches x 8 deliver_now=False (40 pending), then 8 normal -> 36 real writes (8 delivered + 28 backlog IDs, reason='backlog_delivery_pending')",
+          "compact_bytes": 5896,
+          "delta_json_indent2_bytes": 8760,
+          "delta_jsonl_bytes": 5925,
+          "variant_7d_1p_29b_delivery_pending": {
+            "compact_bytes": 5843,
+            "delta_json_indent2_bytes": 8675,
+            "delta_jsonl_bytes": 5872
+          },
+          "variant_6d_2p_30b_delivery_pending": {
+            "compact_bytes": 5798,
+            "delta_json_indent2_bytes": 8598,
+            "delta_jsonl_bytes": 5827
+          }
+        },
+        "recovery_40_backlog_plus_8_new_cjk120_8d_28b": {
+          "scenario": "p-recov, 48x120-char 3-byte UTF-8 CJK tool_id, 2 success works each, 5 batches x 8 deliver_now=False (40 pending), then 8 normal -> 36 real writes (8 delivered + 28 backlog IDs)",
+          "compact_bytes": 7688,
+          "delta_json_indent2_bytes": 10552,
+          "delta_jsonl_bytes": 7717
+        }
+      },
+      "ooda_packet_writeback_hard_upper_bounds": {
+        "basis": "Structural ceiling combining MAX_CYCLE_SYNTHESIS_TOOLS=8, structural outbox cap MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 backlog_memory_ids, tool_id<=120 chars, and top-level reason<=120 chars (distinguished from empirical single-cycle 36-write measurements above)",
+        "ascii120_8_delivered_40_backlog": {
+          "compact_bytes": 6520,
+          "delta_json_indent2_bytes": 9540,
+          "delta_jsonl_bytes": 6549
+        },
+        "ascii120_8_pending_120char_err_40_backlog": {
+          "compact_bytes": 6753,
+          "delta_json_indent2_bytes": 9402,
+          "delta_jsonl_bytes": 6782
+        },
+        "utf8_3byte_120char_8_pending_120char_err_40_backlog": {
+          "compact_bytes": 10705,
+          "delta_json_indent2_bytes": 13354,
+          "delta_jsonl_bytes": 10734
+        },
+        "unbounded_field_note": "tool_experience_writeback has no single aggregate byte truncation cap; size is structurally bounded by component caps (MAX_CYCLE_SYNTHESIS_TOOLS=8, tool_id<=120 chars in tool_usage_measurements.py:690, backlog_memory_ids<=40 from MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40, top-level reason<=120 chars). Note that harness_adoption.py:263-264 stores type(exc).__name__ (+':'+str(exc.code) for HTTPError, <=25 chars) and does not truncate custom HarnessError message strings on individual pending rows."
+      },
+      "ooda_packet_recall_side_deltas_at_cap": {
+        "observe_bundle_tool_experiences_at_6144_cap": {
+          "compact_bytes": 6136,
+          "delta_json_indent2_bytes": 8447,
+          "delta_jsonl_bytes": 6155
+        },
+        "observe_bundle_tool_experience_readback_diagnostic": {
+          "compact_bytes": 120,
+          "compact_range_bytes": "63-120 (0 B on ok)",
+          "delta_json_indent2_bytes": 235,
+          "delta_jsonl_bytes": 147
+        },
+        "cycle_tool_experience_decisions_5_items": {
+          "compact_bytes": 2386,
+          "delta_json_indent2_bytes": 3314,
+          "delta_jsonl_bytes": 2415
+        },
+        "combined_recall_at_cap": {
+          "delta_json_indent2_bytes": 11988,
+          "delta_jsonl_bytes": 8718
+        }
       }
     },
     "writers": [
       {
         "target": "memory.persona_memory_entries (existing, persona_private, persona_only=true; 0 institutional writes)",
+        "existing_manifest_key": "schema_table:memory.persona_memory_entries",
+        "manifest_action": "update_existing_entry",
         "cadence": "Event-driven at end of Persona daily_cycle (<= MAX_CYCLE_SYNTHESIS_TOOLS=8 tools/cycle) when >= MIN_REAL_WORKS_FOR_EXPERIENCE=2 real works exist; 0 new schedulers.",
         "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= MAX_CYCLE_SYNTHESIS_TOOLS=8 newly synthesized tools/persona/cycle (sustained average <= 24 rows/day across 3 personas; typical ~1-3/persona/day). With backlog recovery, a single cycle can deliver more than 8 rows: empirically 8 pending + 8 new delivers 16 writes/persona (50.2 KB typical / 187.7 KB heavy / 302.5 KB near-cap); full 40-pending + 8-new healthy recovery delivers 36 writes/persona (7 new + 29 backlog, 12 remaining pending; 112.9 KB typical / 422.3 KB heavy / 680.7 KB near-cap) or up to 108 writes across 3 personas (338.8 KB typical / 1.27 MB heavy / 2.04 MB near-cap). Single-cycle delivery attempts: 8 healthy, 26 outage from empty, 32 outage with >=4 backlog, <= 64 adversarial flapping cap (8 x (4 drain + 4 deliver)). Measured compact UTF-8 row size (PersonaMemoryEntry.to_dict()): 3,137 B typical (2 works), 11,731 B heavy (16 works, 165-char refs), 18,908 B near-cap accepted (nested=7,893 B under 8,192 B cap). Sustained daily volume: ~9.4-28.2 KB/day typical (up to ~75.3 KB/day at 8/persona/day), ~35-106 KB/day heavy (up to ~281.5 KB/day), <= ~454-461 KB/day theoretical sustained near-cap; active 90-day TTL working set ~0.85-2.5 MB typical, ~3.2-9.5 MB heavy, <= ~40.8 MB theoretical max.",
         "growth_per_day": "Active working set stabilizes after 90-day TTL via soft-archiving/supersession. Sustained multi-day physical growth is bounded by the synthesis rate (<= 24 new rows/day across 3 personas; backlog recovery shifts deferred outage days forward without exceeding 1 row per synthesized source_event_id). Physical table growth does NOT reach 0 B/day because archive_expired() and supersede() retain rows physically (archived_count=1, total_retained=1, active=0); gross physical growth continues at ~9.4-28.2 KB/day typical (~35-106 KB/day heavy, <= ~454-461 KB/day sustained near-cap) until physical compaction/purge under RC3 WP3.1.",
         "caps": "MAX_TOOL_EXPERIENCE_BYTES=8192/entry enforced pre-enqueue in tool_experience.py and on write in learn_feedback_writeback.py:822 (nested tool_experience object only; oversized poison pills rejected with 0 CAS writes), MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_EXPERIENCE_SOURCE_REFS=16, MAX_CYCLE_SYNTHESIS_TOOLS=8 new tools/cycle, max_intents=4 per deliver(), idempotent deterministic source_event_id.",
-        "cleanup": "90-day TTL (DEFAULT_EXPERIENCE_TTL_DAYS=90) soft-archived by PersonaMemoryStore.archive_expired() plus same-persona supersession; physical row purge/compaction is outside P02 and tracked under RC3 WP3.1."
+        "cleanup": "90-day TTL (DEFAULT_EXPERIENCE_TTL_DAYS=90) soft-archived by PersonaMemoryStore.archive_expired() plus same-persona supersession; physical row purge/compaction is outside P02 and tracked under RC3 WP3.1.",
+        "proposed_manifest_entry": {
+          "owner": "schema:memory",
+          "kind": "schema_table",
+          "pattern": "^memory\\.persona_memory_entries$",
+          "bound_status": "unreviewed",
+          "register_class": "RC3",
+          "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+          "bound_proof": {
+            "file": "services/memory/learn_feedback_writeback.py",
+            "contains": "if encoded_bytes > MAX_TOOL_EXPERIENCE_BYTES:"
+          },
+          "additional_bound_proofs": [
+            {
+              "file": "services/persona/tool_experience.py",
+              "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"
+            },
+            {
+              "file": "services/persona/tool_experience.py",
+              "contains": "DEFAULT_EXPERIENCE_TTL_DAYS = 90"
+            }
+          ],
+          "growth_driver": "owner-store or SQL table rows written by the owner service; P02 adds event-driven persona_private tool_usage_experience writebacks at end of Persona daily_cycle (<=8 new tools/persona/cycle, deterministic source_event_id)",
+          "growth_per_day": "P02 incremental: ~9.4-28.2 KB/day typical (~35-106 KB/day heavy, <= ~454-461 KB/day sustained near-cap across 3 personas; recovery burst up to 36 writes/persona or 108 across 3 personas); physical growth continues until RC3 WP3.1 purge/compaction",
+          "cap": "Whole-table physical retention unreviewed under RC3 WP3.1; P02 nested tool_experience payload capped by MAX_TOOL_EXPERIENCE_BYTES = 8192 (outer row measured 3,137 B typical / 11,731 B heavy / 18,908 B near-cap), MAX_CYCLE_SYNTHESIS_TOOLS = 8 new tools/cycle, 90-day TTL soft-archive",
+          "cleanup": "90-day TTL (DEFAULT_EXPERIENCE_TTL_DAYS=90) soft-archived by PersonaMemoryStore.archive_expired() plus supersession; physical purge/compaction tracked under RC3 WP3.1",
+          "readers": [
+            "services/memory/persona_memory_store.py",
+            "services/memory/learn_feedback_writeback.py",
+            "services/persona/tool_experience.py"
+          ]
+        }
       },
       {
         "target": "persona.personas metadata.persona_harness.outbox (existing)",
+        "existing_manifest_key": "schema_table:persona.personas",
+        "manifest_action": "update_existing_entry_incremental_subpath",
         "cadence": "Event-driven on new source_event_id only; idempotent replays (in outbox or tool_experience_delivered ledger) perform 0 CAS writes.",
         "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 40 retained tool-experience outbox rows/persona. Measured compact UTF-8 row size: 3,131 B typical (2 works), 8,623 B heavy (16 works, 165-char refs), 15,606 B near-cap accepted. Per persona: <= ~125 KB typical, <= ~345 KB heavy, <= ~624 KB near-cap. Across 3 personas: <= ~376 KB typical, <= ~1.03 MB heavy, <= ~1.87 MB near-cap.",
         "growth_per_day": "Before cap: ~9.4-28.2 KB/day typical across 3 personas. Steady-state: 0 B/day net once MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 is reached (evicted delivered rows archive into compact tool_experience_delivered ledger). Under Memory outage: hard atomic admission cap stays strictly at 40 tool-experience rows/persona (0 pending rows dropped); at 40 undelivered rows new admissions run one bounded 4-intent drain attempt (if deliver_now=True) and otherwise refuse atomically with ToolExperienceError('tool_experience_outbox_full', 503) and 0 committed CAS writes. Recovers automatically when Memory returns.",
         "caps": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 per persona enforced atomically inside try_metadata_cas.",
-        "cleanup": "Synchronous write-time eviction of delivered tool-experience intents inside _reduce / _prune_tool_experience_outbox() into the compact delivered ledger; pending rows are never dropped or archived."
+        "cleanup": "Synchronous write-time eviction of delivered tool-experience intents inside _reduce / _prune_tool_experience_outbox() into the compact delivered ledger; pending rows are never dropped or archived.",
+        "proposed_manifest_entry": {
+          "owner": "schema:persona",
+          "kind": "schema_table",
+          "pattern": "^persona\\.personas$",
+          "bound_status": "unreviewed",
+          "register_class": "RC3",
+          "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+          "bound_proof": {
+            "file": "services/persona/tool_experience.py",
+            "contains": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40"
+          },
+          "growth_driver": "owner-store or SQL table rows written by the owner service; P02 incremental metadata.persona_harness.outbox updated via atomic try_metadata_cas on new source_event_id only",
+          "growth_per_day": "Whole-table legacy rows unmeasured (RC3 WP3.3); P02 outbox ~9.4-28.2 KB/day typical before cap, 0 B/day net steady-state once 40-row cap/persona is reached",
+          "cap": "Whole-table legacy persona row cardinality unreviewed (RC3 WP3.1); P02 metadata.persona_harness.outbox bounded at MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40 per persona (<= ~376 KB typical / ~1.03 MB heavy / ~1.87 MB near-cap across 3 personas)",
+          "cleanup": "Synchronous write-time eviction of delivered tool-experience intents in _prune_tool_experience_outbox() into tool_experience_delivered ledger; pending rows never dropped",
+          "readers": [
+            "services/persona/write_owner.py",
+            "services/persona/harness.py",
+            "services/persona/harness_adoption.py",
+            "services/persona/tool_experience.py",
+            "services/control-plane/persona/main.py"
+          ]
+        }
       },
       {
         "target": "persona.personas metadata.persona_harness.tool_experience_delivered (compact dedup/outcome ledger inside existing persona.personas metadata)",
+        "existing_manifest_key": "schema_table:persona.personas",
+        "manifest_action": "update_existing_entry_incremental_subpath",
         "cadence": "Event-driven only when a delivered tool-experience outbox row is evicted at MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40; 0 writes on normal inserts below cap or on idempotent replays.",
         "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 128 compact ledger entries/persona (combined dedup window = 40 outbox + 128 ledger = 168 delivered entries, exceeding MAX_WORK_SUMMARIES_PER_PERSONA=100). Measured compact UTF-8 entry size: 1,539 B typical (2 works), 1,547 B heavy (16 works), 2,727 B near-cap. Per persona: <= ~197 KB typical, <= ~349 KB near-cap. Across 3 personas: <= ~591 KB typical, <= ~1.05 MB near-cap.",
         "growth_per_day": "0 B/day while outbox has <= 40 rows; up to ~4.6-13.9 KB/day typical (3-9 evictions/day) while filling ledger; 0 B/day net once MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128 is reached.",
         "caps": "MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128 per persona (true monotonic queued_seq/archived_seq FIFO eviction immune to write_owner.py sort_keys=True JSON persistence; count remains strictly capped at 128).",
-        "cleanup": "Synchronous write-time FIFO eviction of lowest archived_seq at cap inside _archive_delivered_tool_experience()."
+        "cleanup": "Synchronous write-time FIFO eviction of lowest archived_seq at cap inside _archive_delivered_tool_experience().",
+        "proposed_manifest_entry": {
+          "owner": "schema:persona",
+          "kind": "schema_table",
+          "pattern": "^persona\\.personas$",
+          "bound_status": "unreviewed",
+          "register_class": "RC3",
+          "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+          "bound_proof": {
+            "file": "services/persona/tool_experience.py",
+            "contains": "MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128"
+          },
+          "growth_driver": "P02 incremental metadata.persona_harness.tool_experience_delivered populated only when delivered outbox rows are evicted past cap=40",
+          "growth_per_day": "0 B/day until outbox hits 40; ~4.6-13.9 KB/day typical while filling; 0 B/day net once 128-entry cap/persona is reached",
+          "cap": "Whole-table legacy persona row cardinality unreviewed (RC3 WP3.1); P02 delivered ledger bounded at MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128 per persona (<= ~591 KB typical / ~1.05 MB near-cap across 3 personas)",
+          "cleanup": "Synchronous write-time FIFO eviction of lowest archived_seq in _archive_delivered_tool_experience()",
+          "readers": [
+            "services/persona/write_owner.py",
+            "services/persona/tool_experience.py"
+          ]
+        }
       },
       {
         "target": "persona.personas metadata.persona_harness.events (tool_experience_queued entries only inside existing persona.personas metadata)",
+        "existing_manifest_key": "schema_table:persona.personas",
+        "manifest_action": "update_existing_entry_incremental_subpath",
         "cadence": "Event-driven on new source_event_id enqueue only (0 events appended on delivered/ledger replays or pending retries).",
         "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 40 tool_experience_queued events/persona. Measured compact UTF-8 event size: 226 B typical, 366 B worst-case (120-char tool_id). Per persona: <= ~9.0 KB typical, <= ~14.6 KB worst-case. Across 3 personas: <= ~27.1 KB typical, <= ~43.9 KB worst-case.",
         "growth_per_day": "Before cap: 3 personas x 1-8 new queued events/day x 226-366 B = ~0.68-8.8 KB/day. Steady-state: 0 B/day net once MAX_TOOL_EXPERIENCE_EVENTS=40 is reached. All non-tool harness events (initialized, proposed, shadow_compared, observed, never_again) are untouched and preserved in exact order.",
         "caps": "MAX_TOOL_EXPERIENCE_EVENTS=40 per persona scoped strictly to action=='tool_experience_queued'.",
-        "cleanup": "Synchronous write-time pruning in _prune_tool_experience_events() drops only the oldest tool_experience_queued entries in place while leaving all other harness history intact."
+        "cleanup": "Synchronous write-time pruning in _prune_tool_experience_events() drops only the oldest tool_experience_queued entries in place while leaving all other harness history intact.",
+        "proposed_manifest_entry": {
+          "owner": "schema:persona",
+          "kind": "schema_table",
+          "pattern": "^persona\\.personas$",
+          "bound_status": "unreviewed",
+          "register_class": "RC3",
+          "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+          "bound_proof": {
+            "file": "services/persona/tool_experience.py",
+            "contains": "MAX_TOOL_EXPERIENCE_EVENTS = 40"
+          },
+          "growth_driver": "P02 incremental metadata.persona_harness.events entries with action=='tool_experience_queued' appended on new source_event_id enqueue only",
+          "growth_per_day": "~0.68-8.8 KB/day across 3 personas before cap; 0 B/day net steady-state once 40-event cap/persona is reached",
+          "cap": "Whole-table legacy persona row cardinality unreviewed (RC3 WP3.1); P02 tool_experience_queued events bounded at MAX_TOOL_EXPERIENCE_EVENTS = 40 per persona (<= ~27.1 KB typical / ~43.9 KB worst-case across 3 personas)",
+          "cleanup": "Synchronous write-time pruning in _prune_tool_experience_events() dropping only oldest tool_experience_queued entries",
+          "readers": [
+            "services/persona/write_owner.py",
+            "services/persona/harness.py",
+            "services/persona/tool_experience.py"
+          ]
+        }
       },
       {
-        "target": "ooda_packets.jsonl incremental fields (existing cycle.tool_experience_writeback, observe_bundle.tool_experience_readback)",
-        "cadence": "At most 1 entry per daily cycle run per enrolled persona (3 runs/day at hosted dev scale).",
-        "hosted_scale_count_and_bytes": "Measured compact UTF-8 writeback summary (incl. backlog_delivered_count, backlog_memory_ids & outbox_pending_count): 744 B (1 tool), 1,602 B (3 tools), 3,747 B (8 typical tools), 5,040 B (8 worst-case pending tools with 120-char tool_id and 120-char delivery_error), 1,467 B (8 oversized rejected tools); plus 0-120 B unavailable/partial readback diagnostic. Across 3 runs/day: ~2.2-4.8 KB/day typical (1-3 tools), ~11.2 KB/day (8 typical tools), <= ~15.5 KB/day worst-case.",
-        "growth_per_day": "~2.2-4.8 KB/day typical (1-3 tools), ~11.2 KB/day at 8 typical tools, <= ~15.5 KB/day worst-case incremental inside existing OODA packet journal.",
-        "caps": "MAX_CYCLE_SYNTHESIS_TOOLS=8 per writeback summary; bounded machine-code reason <= 120 chars; no tokens/headers/raw bodies.",
-        "cleanup": "Existing OODA packet store 30-day / 1000-record write-time retention."
+        "target": "/data/bff/ooda_packets.json incremental fields (default hosted compose store, indent=2 JSON array, bounded; docker-compose.yml:2261)",
+        "existing_manifest_key": "compose_path:/data/bff/ooda_packets.json",
+        "manifest_action": "update_existing_entry",
+        "cadence": "At most 1 finalized daily-cycle packet per enrolled persona/day (3 runs/day at hosted dev scale; claim and final snapshots collapse to 1 record by packet_id in _apply_cap).",
+        "hosted_scale_count_and_bytes": "Empirical single-packet append_ooda_packet() deltas on JSON (indent=2, empty observe_bundle baseline): writeback-only +1,293 B (1 tool), +2,703 B (3 tools), +6,228 B (8 typical tools), +6,694 B (8 backlog + 8 new typical), +8,760 B (40 backlog + 8 new, 120-char ASCII tool_id, 36 writes, 8 delivered + 28 backlog IDs, reason='backlog_delivery_pending'), +10,552 B (same with 120-char 3-byte UTF-8 CJK tool_id); recall-side at cap up to +11,988 B (observe.tool_experiences 6,144 B compact cap -> +8,447 B, readback diagnostic -> +235 B, tool_experience_decisions -> +3,314 B). Structural hard upper bounds (writeback-only, 8 tools + 40 structural max backlog IDs): <= +9,540 B (ASCII 120-char) / <= +13,354 B (3-byte UTF-8 120-char + 120-char error). 3-persona daily writeback-only: ~3.9-8.1 KB/day typical (1-3 tools), ~18.7 KB/day (8 typical tools), ~26.3 KB/day (measured 40+8 ASCII-120 recovery burst across all 3 personas; ~62.2 KB/day incl. max recall+diag+decisions), <= ~28.6 KB/day ASCII structural / <= ~40.1 KB/day UTF-8 3B structural. 30-day retained window (90 records at 3/day): ~116-243 KB typical, ~561 KB (8 typical tools/day), ~788 KB (if all 90 were measured recovery packets). At 1000-record hard cap: ~1.29-2.70 MB typical, ~8.76 MB (measured recovery size), <= ~9.54 MB ASCII / <= ~13.35 MB UTF-8 3B structural.",
+        "growth_per_day": "Writeback-only incremental across 3 personas: ~3.9-8.1 KB/day typical (1-3 tools), ~18.7 KB/day (8 typical tools), ~26.3 KB/day measured recovery burst (~62.2 KB/day incl. max recall+diag+decisions), <= ~28.6 KB/day ASCII structural / <= ~40.1 KB/day UTF-8 3B structural before window fills. Steady-state: 0 B/day net once PANTHEON_OODA_PACKET_RETENTION_DAYS=30 or PANTHEON_OODA_PACKET_MAX_RECORDS=1000 is reached.",
+        "caps": "PANTHEON_OODA_PACKET_RETENTION_DAYS=30, PANTHEON_OODA_PACKET_MAX_RECORDS=1000, PACKET_LIST_BOUND=64; P02 fields bounded by MAX_CYCLE_SYNTHESIS_TOOLS=8, MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 (bounds backlog_memory_ids<=40), MAX_OBSERVED_TOOL_EXPERIENCES=5, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144, top-level reason<=120 chars. Note: no single aggregate byte cap on tool_experience_writeback.",
+        "cleanup": "Synchronous write-time dedupe by packet_id + TTL/record-cap pruning in cron_ooda_closure.py::_apply_cap() / append_ooda_packet() (.json branch L306, L386-395) and first-start compact_ooda_packet_store() (L326-345); verified with MAX_RECORDS=1 (2 distinct packets -> 1 retained).",
+        "proposed_manifest_entry": {
+          "owner": "persona",
+          "kind": "compose_path",
+          "pattern": "^/data/bff/ooda_packets\\.json$",
+          "bound_status": "bounded",
+          "bound_proof": {
+            "file": "services/persona/cron_ooda_closure.py",
+            "contains": "PANTHEON_OODA_PACKET_RETENTION_DAYS"
+          },
+          "additional_bound_proofs": [
+            {
+              "file": "services/persona/cron_ooda_closure.py",
+              "contains": "PANTHEON_OODA_PACKET_MAX_RECORDS"
+            },
+            {
+              "file": "services/persona/tool_experience.py",
+              "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"
+            },
+            {
+              "file": "services/persona/tool_experience.py",
+              "contains": "MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144"
+            }
+          ],
+          "growth_driver": "one daily-cycle packet per persona per day (claim and final collapse by packet_id in _apply_cap), plus P02 observe_bundle.tool_experiences/tool_experience_readback and cycle.tool_experience_decisions/tool_experience_writeback incremental fields",
+          "growth_per_day": "P02 JSON (indent=2) incremental across 3 personas: ~3.9-8.1 KB/day typical (1-3 tools), ~18.7 KB/day (8 typical), ~26.3 KB/day measured 40+8 ASCII-120 recovery burst (~62.2 KB/day incl. max recall+diag+decisions), <= ~28.6 KB/day ASCII structural / <= ~40.1 KB/day UTF-8 3B structural; 0 B/day net after 30-day/1000-record window",
+          "cap": "PANTHEON_OODA_PACKET_RETENTION_DAYS=30, PANTHEON_OODA_PACKET_MAX_RECORDS=1000, PACKET_LIST_BOUND=64; P02 MAX_CYCLE_SYNTHESIS_TOOLS=8, MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 (backlog_memory_ids<=40), MAX_OBSERVED_TOOL_EXPERIENCES=5, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144",
+          "cleanup": "append_ooda_packet() (.json branch) and compact_ooda_packet_store() prune records past 30 days or 1000 records and dedupe by packet_id; watermarks kept in ooda_packets.json.index",
+          "readers": [
+            "docker-compose.yml",
+            "services/persona/persona_cycle_controller.py",
+            "services/persona/cron_ooda_closure.py",
+            "services/control-plane/bff/personas/cycle_views.py",
+            "services/control-plane/bff/ports/persona_pool.py"
+          ]
+        }
+      },
+      {
+        "target": "ooda_packets.jsonl / ooda_loop_packets.jsonl incremental fields (optional .jsonl suffix or fallback when PANTHEON_BFF_OODA_PACKET_STORE is unset; compact single-line append-only JSONL, UNBOUNDED)",
+        "existing_manifest_keys": [
+          "jsonl:ooda_packets.jsonl",
+          "jsonl:ooda_loop_packets.jsonl"
+        ],
+        "manifest_action": "update_existing_entries",
+        "cadence": "Event-driven append per snapshot when a .jsonl path is configured (cron_ooda_closure.py:193,382-384 -> OodaJsonlAppendStore.append_packet at services/control-plane/ooda/jsonl_store.py:186); 3 daily-cycle runs/day at hosted dev scale (claim and final snapshots are NOT deduped on disk in .jsonl, though writeback is only present on the final snapshot).",
+        "hosted_scale_count_and_bytes": "Empirical single-packet append_ooda_packet() deltas on compact JSONL (separators=(',',':'), empty observe_bundle baseline): writeback-only +772 B (1 tool), +1,628 B (3 tools), +3,768 B (8 typical tools), +4,119 B (8 backlog + 8 new typical), +5,925 B (40 backlog + 8 new, 120-char ASCII tool_id, 36 writes, 8 delivered + 28 backlog IDs, reason='backlog_delivery_pending'), +7,717 B (same with 120-char 3-byte UTF-8 CJK tool_id); recall-side at cap up to +8,718 B (observe.tool_experiences 6,144 B compact cap -> +6,155 B, readback diagnostic -> +147 B, tool_experience_decisions -> +2,415 B). Structural hard upper bounds (writeback-only, 8 tools + 40 structural max backlog IDs): <= +6,549 B (ASCII 120-char 8 delivered) / <= +6,782 B (ASCII 120-char 8 pending 120-char error), <= +10,734 B (3-byte UTF-8 120-char + 120-char error). 3-persona daily writeback-only: ~2.3-4.9 KB/day typical (1-3 tools), ~11.3 KB/day (8 typical tools), ~17.8 KB/day (measured 40+8 ASCII-120 recovery burst across all 3 personas; ~43.9 KB/day incl. max recall+diag+decisions), <= ~20.3 KB/day ASCII structural / <= ~32.2 KB/day UTF-8 3B structural.",
+        "growth_per_day": "UNBOUNDED linear append-only growth if a .jsonl path is configured: ~2.3-4.9 KB/day typical (~70-147 KB/30d, ~0.85-1.78 MB/yr writeback-only), ~11.3 KB/day at 8 typical tools (~339 KB/30d, ~4.13 MB/yr), recovery burst day ~17.8 KB/day measured (~20.3-32.2 KB/day structural). Does NOT flatten to 0 B/day.",
+        "caps": "Per-packet P02 fields bounded by MAX_CYCLE_SYNTHESIS_TOOLS=8, MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 (backlog_memory_ids<=40), MAX_OBSERVED_TOOL_EXPERIENCES=5, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144; NO file-level record cap, NO 30-day TTL retention, NO packet_id dedupe, and NO bound_packet_payload() on .jsonl.",
+        "cleanup": "None implemented in code for .jsonl — cron_ooda_closure.py:331 explicitly skips .jsonl in compact_ooda_packet_store(), and cron_ooda_closure.py:382-384 appends directly via OodaJsonlAppendStore.append_packet(). Verified locally with MAX_RECORDS=1 (2 distinct packets -> 2 lines retained). Unbounded append-only residual risk tracked in RES-P02-004 and RC3 WP3.1.",
+        "proposed_manifest_entry": {
+          "owner": "persona",
+          "kind": "jsonl",
+          "pattern": "^ooda_(loop_)?packets\\.jsonl$",
+          "bound_status": "unbounded",
+          "register_class": "RC3",
+          "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+          "bound_proof": {
+            "file": "services/persona/tool_experience.py",
+            "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"
+          },
+          "growth_driver": "append-only compact JSONL written by OodaJsonlAppendStore.append_packet() when PANTHEON_BFF_OODA_PACKET_STORE uses .jsonl or is unset (no _apply_cap, no TTL, no packet_id dedupe)",
+          "growth_per_day": "UNBOUNDED linear growth when .jsonl is active: P02 writeback-only ~2.3-4.9 KB/day typical (~0.85-1.78 MB/yr), ~11.3 KB/day at 8 typical tools (~4.13 MB/yr), recovery burst day ~17.8 KB/day measured (~20.3-32.2 KB/day structural; ~43.9 KB/day incl. max recall+diag+decisions)",
+          "cap": "none at file level (MAX_RECORDS=1 retained 2 lines locally); only per-packet P02 fields are bounded (MAX_CYCLE_SYNTHESIS_TOOLS=8, MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144)",
+          "cleanup": "none in code for .jsonl (compact_ooda_packet_store skips .jsonl at cron_ooda_closure.py:331); residual risk RES-P02-004 tracked under RC3 WP3.1",
+          "readers": [
+            "services/control-plane/ooda/jsonl_store.py",
+            "services/persona/cron_ooda_closure.py",
+            "services/persona/human_management_ooda_validation.py"
+          ]
+        }
       },
       {
         "target": "Process-local in-memory diagnostic cache (_LAST_READBACK_STATUS in tool_experience.py)",
+        "storage_manifest_applicable": false,
+        "manifest_action": "not_applicable_ram_only",
         "cadence": "Updated in RAM on each HTTP readback attempt; 0 disk writes.",
         "hosted_scale_count_and_bytes": "3 entries typical (~300 B RAM); hard ceiling 256 entries (~25-40 KB RAM).",
         "growth_per_day": "0 B/day persistent; bounded FIFO eviction in RAM.",
         "caps": "MAX_READBACK_STATUS_CACHE_ENTRIES=256.",
-        "cleanup": "Oldest-key eviction at cap + clear_last_tool_experience_readback_status() before each cycle readback."
+        "cleanup": "Oldest-key eviction at cap + clear_last_tool_experience_readback_status() before each cycle readback.",
+        "proposed_manifest_entry": {
+          "owner": "persona",
+          "kind": "in_memory_cache",
+          "pattern": "^services/persona/tool_experience\\.py::_LAST_READBACK_STATUS$",
+          "bound_status": "bounded",
+          "bound_proof": {
+            "file": "services/persona/tool_experience.py",
+            "contains": "MAX_READBACK_STATUS_CACHE_ENTRIES = 256"
+          },
+          "growth_driver": "in-memory HTTP readback diagnostic updates (0 disk writes)",
+          "growth_per_day": "0 B/day persistent; bounded FIFO eviction in RAM",
+          "cap": "MAX_READBACK_STATUS_CACHE_ENTRIES = 256 (~25-40 KB RAM ceiling)",
+          "cleanup": "FIFO eviction at cap + clear_last_tool_experience_readback_status() before each cycle readback",
+          "readers": [
+            "services/persona/tool_experience.py",
+            "services/control-plane/persona/main.py"
+          ]
+        }
       }
     ],
     "storage_manifest_registration_deferred": {
+      "manifest_sync_required": true,
       "deferred": true,
       "reason": "Task brief forbids editing docs/operations/storage-manifest.json in P02 to avoid merge conflicts with parallel P01/P03 tasks.",
-      "followup_action": "Register the above runtime budget deltas under memory.persona_memory_entries (including physical vs active retention note and 8192 B nested-only cap note), persona.personas metadata.persona_harness.outbox, persona.personas metadata.persona_harness.tool_experience_delivered, persona.personas metadata.persona_harness.events (tool_experience_queued bounded retention), and ooda_packets.jsonl in a unified follow-up PR after P01/P02/P03 merge."
-    }
+      "followup_action": "Register the proposed_manifest_entry deltas in a single serialized follow-up PR after P01/P02/P03 merge: memory.persona_memory_entries (unreviewed RC3 WP3.1, physical vs active retention note & 8192 B nested-only cap), persona.personas incremental subpaths (metadata.persona_harness.outbox cap=40, tool_experience_delivered cap=128, events tool_experience_queued cap=40), /data/bff/ooda_packets.json (bounded indent=2 30d/1000-record store with P02 deltas), and ooda_packets.jsonl / ooda_loop_packets.jsonl (unbounded compact append-only JSONL, RES-P02-004 under RC3 WP3.1)."
+    },
+    "manifest_sync_required": true
   },
   "local_verification": {
     "commands": [
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "19 passed in 44.02s (incl. malformed-entry recall isolation & 5-tool eid-drift shared per-cycle retry budget regressions)"
+        "result": "19 passed in 55.98s (3 Python files byte-identical to reopened @8b2c7bd4cc; merged origin/dev e8bdca6f636d08388c761d63294bdee7cd6c0e8f with zero overlap)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_cycle.py",
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221/evidence.json >/dev/null && git diff --check origin/dev",
         "exit_code": 0,
-        "result": "246 passed, 13 warnings in 219.49s (0:03:39)"
+        "result": "ALL GUARDS PASSED (storage manifest entries=398, bounded=52, unbounded=18, unreviewed=328, waivers=4, failures=[]; test inventory ok; wall-clock ok; ci_stage0 valid target_count=22; evidence.json valid; diff --check clean)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && .venv-pantheon/bin/python3 -m py_compile services/control-plane/persona/main.py services/persona/tool_experience.py services/persona/test_tool_experience.py && .venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221/evidence.json >/dev/null && git diff --check origin/dev",
+        "command": ".venv-pantheon/bin/python3 -c '<proposed_manifest_entry validation via scripts/check_storage_manifest.py::validate_entry & discover()>'",
         "exit_code": 0,
-        "result": "ALL GUARDS PASSED (storage manifest entries=398, bounded=52, failures=[]; test inventory ok; wall-clock ok; ci_stage0 valid target_count=22; diff_budget exit 0; py_compile ok; evidence.json valid; diff --check clean)"
+        "result": "ALL_PROPOSED_MANIFEST_ENTRIES_VALID checked=6 persistent entries (schema_table/compose_path/jsonl) + 1 non-manifest in_memory_cache bound_proof verified; res_ids=['RES-P02-001', 'RES-P02-002', 'RES-P02-003', 'RES-P02-004']"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -c '<compact UTF-8 projection/OODA summary, diagnostics, multi-tool eid-drift & full-40+8 backlog recovery burst probe>'",
+        "command": ".venv-pantheon/bin/python3 -c '<OODA MAX_RECORDS=1 cap check + 48x120-char ASCII/CJK 40+8 backlog recovery, hard ceilings, and recall-side delta probe>'",
         "exit_code": 0,
-        "result": "ols_N60_nested_bytes=7778 -> compacted=2684B (refs=2/16, drift preserved); vol=1893B (unmodified); total=4580B <= 6144B; WB_SUMMARY: 1_tool=744 3_tools=1602 8_tools_typical=3747 8_tools_worst_case=5040 8_tools_oversized_rejected=1467; FULL40_PLUS_8: calls=36, mem=36, status=partial, delivered=7, backlog_delivered=29, backlog_mids=29, outbox_pending=12; DIAG: unavailable_no_http=63B, unavailable_http_503=75B, unavailable_projection_failed=79B, unavailable_projection_malformed=118B, partial_projection_malformed=120B; MULTI_TOOL_V2_BYTES=8895B (vol0..4)"
+        "result": "MAX_RECORDS=1: json_retained=1, jsonl_retained=2; 48x120-char ASCII 40+8 (36 writes, 8d+28b, reason='backlog_delivery_pending'): compact=5896B, json=+8760B, jsonl=+5925B (7d+1p+29b: 5843/+8675/+5872; 6d+2p+30b: 5798/+8598/+5827); CJK 120-char 40+8: 7688/+10552/+7717; hard structural 8p120+40b: ASCII 6753/+9402/+6782, UTF-8 3B 10705/+13354/+10734; recall at cap combined: json=+11988B, jsonl=+8718B"
       }
     ]
   },
@@ -254,6 +562,14 @@
       "severity": "low",
       "status": "outside_scope",
       "summary": "Pre-existing failure on origin/dev in services/persona/test_tool_usage_measurements.py::test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe (vectorbt-gated): persona_tool_broker.py rejects read_write_behavior='read_only' grants on formal_experiment durable writes with 403 read_only_violation. Unrelated to P02 edits; attach to RC2 / P3-A test owner."
+    },
+    {
+      "id": "RES-P02-004",
+      "category": "unbounded_ooda_jsonl_append_store",
+      "severity": "medium",
+      "status": "outside_scope",
+      "register_class": "RC3",
+      "summary": "When PANTHEON_BFF_OODA_PACKET_STORE points to a .jsonl path (or is unset and falls back to ooda_packets.jsonl / ooda_loop_packets.jsonl), cron_ooda_closure.py:331,382-384 routes writes to OodaJsonlAppendStore without _apply_cap() (30-day / 1000-record retention), packet_id dedupe, or bound_packet_payload(). Verified locally with PANTHEON_OODA_PACKET_MAX_RECORDS=1 writing 2 distinct packets: .json retained 1 record while .jsonl retained 2 lines. Default hosted compose uses /data/bff/ooda_packets.json (docker-compose.yml:2261), which is bounded; any .jsonl configuration grows linearly without cap (tracked under RC3 WP3.1, outside P02 scope)."
     }
   ]
 }
