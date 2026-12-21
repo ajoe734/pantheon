@@ -2267,18 +2267,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
         raw,
         snapshot_at=snap,
     )
-    # A projected scalar may echo a rejected observation. An incomplete
-    # valuation alone (e.g. legacy telemetry without capital) is not a veto.
-    pnl_reason = ledger_perf["unavailable_reasons"].get("pnl")
-    rejected = not ledger_perf["has_valued_sample"] and pnl_reason in {
-        "ledger_valuation_fill_count_mismatch", "ledger_valuation_fill_count_unavailable",
-        "ledger_book_account_mismatch", "ledger_book_revision_mismatch",
-        "binding_mismatch", "mixed_currency_without_fx",
-    }
-    if rejected:
-        metrics["pnl"] = None
-        reasons["pnl"] = pnl_reason
-    elif ledger_perf["has_valued_sample"]:
+    if ledger_perf["has_valued_sample"]:
         if metrics.get("pnl") is None and ledger_perf["pnl"] is not None:
             metrics["pnl"] = ledger_perf["pnl"]
         if not ctx.get("pnl_at") and ledger_perf["as_of"]:
@@ -2320,9 +2309,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     ctx["valuation_status"] = ledger_perf["valuation_status"]
     ctx["valuation_failure_reason"] = ledger_perf["valuation_failure_reason"]
 
-    if rejected:
-        ctx["valuation_failure_reason"] = pnl_reason
-    elif isinstance(valuation_failure, dict) and valuation_failure:
+    if isinstance(valuation_failure, dict) and valuation_failure:
         failure_code = valuation_failure.get("code") or valuation_failure.get("status")
         ctx["valuation_failure_reason"] = failure_code
         if not ledger_perf["has_valued_sample"]:
@@ -2333,6 +2320,18 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
             # withholding ranks after session close when fresh marks are unavailable.
             ctx["valuation_status"] = "last_valued_sample"
             ctx["metric_reasons"].setdefault("latest_valuation_attempt", failure_code)
+    # The projected scalar can echo a rejected sample. A ledger rejection
+    # takes precedence over a later marks failure, while legacy summaries
+    # without a full valuation can still supply an observed scalar.
+    pnl_reason = ledger_perf["unavailable_reasons"].get("pnl")
+    if not ledger_perf["has_valued_sample"] and pnl_reason in {
+        "ledger_valuation_fill_count_mismatch", "ledger_valuation_fill_count_unavailable",
+        "ledger_book_account_mismatch", "ledger_book_revision_mismatch",
+        "binding_mismatch", "mixed_currency_without_fx",
+    }:
+        metrics["pnl"] = None
+        reasons["pnl"] = pnl_reason
+        ctx["valuation_failure_reason"] = pnl_reason
     if not ctx.get("pnl_definition"):
         for observation in raw.get("quarter_equity_observations") or []:
             if (observation.get("status") == "known" and observation.get("as_of") == raw.get("pnl_at")

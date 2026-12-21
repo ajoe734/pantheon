@@ -776,13 +776,15 @@ def _operator_pulse(store):
     return ManagementService(read_store=store).get_trading_pulse(snapshot_at=SNAP)
 
 
-def test_rejected_ledger_pnl_cannot_contribute_to_a_valid_peer_total(monkeypatch):
+@pytest.mark.parametrize("peer_pnl, failure", [(None, None), (7, None), (7, {"code": "marks_unavailable"})])
+def test_rejected_ledger_pnl_cannot_contribute_to_pulse_or_strategy(monkeypatch, peer_pnl, failure):
     from services.control_plane.bff.management_read_models import service
 
     store = _OperatorStore()
     store.bindings[0]["strategy_id"] = "s1"
-    store.records[0].update(pnl=95, ledger_fill_count=4, _valuation_failure={"code": "marks_unavailable"})
-    store.records[1].update(pnl=7, ledger_fill_count=1)
+    store.records[0].update(pnl=95, ledger_fill_count=4, _valuation_failure=failure)
+    if peer_pnl is not None:
+        store.records[1].update(pnl=peer_pnl, ledger_fill_count=1)
     extract = service.extract_binding_ledger_performance
     reason = "ledger_valuation_fill_count_mismatch"
 
@@ -801,9 +803,12 @@ def test_rejected_ledger_pnl_cannot_contribute_to_a_valid_peer_total(monkeypatch
     assert row["telemetry_summary"]["metrics"]["pnl"] is strategy["pnl"] is None
     assert row["performance_context"]["metric_reasons"]["pnl"] == strategy["metricsReason"] == reason
     assert row["performance_context"]["valuation_failure_reason"] == reason
+    assert strategy["metricsAsOf"] is None
     assert row["realized_pnl"] == 195
-    assert data["summary"]["total_pnl"] == 7
-    assert data["summary"]["pnl_groups"][0]["covered_runtime_count"] == 1
+    group, = data["summary"]["pnl_groups"]
+    assert group["value"] == data["summary"]["total_pnl"] == peer_pnl
+    assert group["covered_runtime_count"] == (0 if peer_pnl is None else 1)
+    assert next(c for c in data["cards"] if c["card_id"] == "pnl")["value"] == peer_pnl
     assert store.records[0]["pnl"] == 95
 
 
