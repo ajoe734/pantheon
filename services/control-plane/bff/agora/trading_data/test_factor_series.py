@@ -4,11 +4,14 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import gc
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
+import weakref
 from typing import Any, Dict, List, Optional
 
 import jsonschema
@@ -1297,6 +1300,228 @@ def test_worker_restart_frequency_cap_fails_closed():
         assert ex.stats()["in_flight_count"] == 0
     finally:
         ex.shutdown()
+
+
+def _light_execution():
+    case = _FIX["cases"]["real_ts_mean_3"]
+    return dict(
+        tenant_id="t", user_id="u", expression=case["expression"], inputs={"close": _CLOSES},
+        parameters=case["parameters"], timestamps=_STAMPS, available_at=_STAMPS,
+        input_lags={"close": {"lag_value": 0, "lag_unit": "days"}}, cutoff=CUT_Z,
+        pit_policy_version="pit.v1", calendar_id="TWSE", calendar_version="2026.1",
+    )
+
+
+def _assert_released(ex, pid=None):
+    stats = ex.stats()
+    assert (stats["queued_count"], stats["queued_bytes"], stats["in_flight_count"]) == (0, 0, 0)
+    assert not any(stats["fairness"].values())
+    assert not ex._fairness._tenant_queued_cost and not ex._fairness._user_queued_cost
+    if pid is not None:
+        assert stats["reaped_pids"].count(pid) == 1
+        assert pid not in stats["live_worker_pids"]
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+
+def test_base_token_cancelled_before_and_during_admission(monkeypatch):
+    ex = BoundedFactorExecutor()
+    token = CancellationToken()
+    token.cancel()
+    try:
+        assert ex.execute(cancel_token=token, **_light_execution()).cancelled
+        token = CancellationToken()
+        acquire = ex._fairness.try_acquire_queue
+
+        def cancel_after_acquire(**kwargs):
+            assert acquire(**kwargs)
+            token.cancel()
+            return True
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ex._fairness, "try_acquire_queue", cancel_after_acquire)
+            # Fail on unsafe synchronous registration before the original
+            # callback could wedge the test process on this non-reentrant lock.
+            register = token.on_cancel
+
+            def safe_register(callback):
+                assert not ex._lock.locked()
+                register(callback)
+
+            patch.setattr(token, "on_cancel", safe_register)
+            result = ex.execute(cancel_token=token, **_light_execution())
+        assert result.cancelled and result.error_code == "COMPUTE_CANCELLED"
+        assert ex.stats()["restarted_worker_count"] == 0
+        _assert_released(ex)
+        assert ex.execute(**_light_execution()).ok
+    finally:
+        ex.shutdown()
+
+
+def test_reused_token_does_not_retain_completed_providers_or_executors():
+    token = CancellationToken()
+    ex = BoundedFactorExecutor()
+    ref = weakref.ref(ex)
+    try:
+        for _ in range(8):
+            assert ex.run_provider_call(lambda: 1, cancel_token=token) == ("ok", 1)
+            assert ex.execute(cancel_token=token, **_light_execution()).ok
+            assert not token._callbacks
+    finally:
+        ex.shutdown()
+    del ex
+    gc.collect()
+    assert ref() is None
+
+
+# The child announces readiness but never reads or replies. SIGTERM is
+# ignored to exercise the forced kill path. The alarm bounds a broken test.
+_STALLED_WORKER = [
+    sys.executable, "-c",
+    "import os, signal; signal.alarm(12); signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "os.write(1, b'RDY\\n'); signal.pause()",
+]
+
+
+@pytest.mark.parametrize("entry", ["execute_async", "query_async"])
+def test_async_cancel_waits_for_reap_and_releases_once(entry, monkeypatch):
+    ex = BoundedFactorExecutor(worker_command=_STALLED_WORKER)
+    case = _FIX["cases"]["real_ts_mean_3"]
+    adapter = FactorSeriesWidgetAdapter(Rules(case), Data(), executor=ex)
+    token = CancellationToken()
+    reading, reaping, release = threading.Event(), threading.Event(), threading.Event()
+    read = factor_executor._read_exact_fd
+    reap = factor_executor._terminate_and_reap
+
+    def observe_read(*args, **kwargs):
+        if ex.stats()["live_worker_count"]:  # response read, after startup banner
+            reading.set()
+        return read(*args, **kwargs)
+
+    def hold_reap(proc, grace):
+        reaping.set()
+        release.wait(5)
+        reap(proc, grace)
+
+    monkeypatch.setattr(factor_executor, "_read_exact_fd", observe_read)
+    monkeypatch.setattr(factor_executor, "_terminate_and_reap", hold_reap)
+
+    async def run():
+        if entry == "query_async":
+            call = adapter.query_async(_req(case), utc_now=CUT_Z, cancel_token=token)
+        else:
+            call = ex.execute_async(cancel_token=token, **_light_execution())
+        task = asyncio.create_task(call)
+        try:
+            assert await asyncio.to_thread(reading.wait, 5)
+            (pid,) = ex.stats()["live_worker_pids"]
+            task.cancel()
+            assert await asyncio.to_thread(reaping.wait, 3)
+            assert token.cancelled and not task.done()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert ex.stats()["in_flight_count"] == 1
+            assert ex.stats()["fairness"]["tenant_in_flight"] == {"t": 1}
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+        # Check before asyncio.run shuts down its default executor.
+        _assert_released(ex, pid)
+        assert ex.stats()["cancelled_count"] == 1
+        assert adapter.cache_stats()["entries"] == 0
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        ex.shutdown()
+
+
+def test_stalled_input_pipe_honours_deadline_and_reaps():
+    ex = BoundedFactorExecutor(
+        profile=FactorExecutionProfile(execution_deadline_seconds=0.1),
+        worker_command=_STALLED_WORKER,
+    )
+    try:
+        args = _light_execution()
+        args["inputs"] = {"close": ["1" * (1536 * 1024)]}
+        result = ex.execute(**args)
+        assert result.error_code == "COMPUTE_DEADLINE_EXCEEDED"
+        assert result.worker_pid is not None and ex.stats()["deadline_exceeded_count"] == 1
+        _assert_released(ex, result.worker_pid)
+    finally:
+        ex.shutdown()
+
+
+def test_async_cleanup_budget_bounds_wait_and_preserves_cancellation():
+    async def run():
+        token = CancellationToken()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def held():
+            started.set()
+            await release.wait()
+            raise RuntimeError("late worker failure")
+
+        profile = FactorExecutionProfile(total_deadline_seconds=0.05, terminate_grace_seconds=0.01)
+        work = asyncio.create_task(held())
+        task = asyncio.create_task(factor_executor.await_cancellable(work, token, profile=profile))
+        try:
+            await started.wait()
+            task.cancel()
+            done, _ = await asyncio.wait([task], timeout=2)
+            assert task in done and task.cancelled() and token.cancelled
+            assert not work.done()
+        finally:
+            release.set()
+            await asyncio.wait([work, task], timeout=2)
+        assert work.done() and not work.cancelled()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["shutdown", "cancel"])
+def test_active_and_queued_work_reaps_once(mode, monkeypatch):
+    ex = BoundedFactorExecutor(
+        profile=FactorExecutionProfile(max_workers=1), worker_command=_STALLED_WORKER,
+    )
+    queued = threading.Event()
+    dispatch = ex._try_dispatch_locked
+
+    def observe_queue(now):
+        dispatch(now)
+        if ex._queue:
+            queued.set()
+
+    monkeypatch.setattr(ex, "_try_dispatch_locked", observe_queue)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            running_token, waiting_token = CancellationToken(), CancellationToken()
+            active = pool.submit(ex.execute, cancel_token=running_token, **_light_execution())
+            limit = time.monotonic() + 4
+            while not ex.stats()["live_worker_pids"] and time.monotonic() < limit:
+                time.sleep(0.005)
+            (pid,) = ex.stats()["live_worker_pids"]
+            waiting = pool.submit(ex.execute, cancel_token=waiting_token, **_light_execution())
+            assert queued.wait(1)
+            assert ex.stats()["queued_bytes"] > 0
+            if mode == "shutdown":
+                ex.shutdown()
+                assert active.result(timeout=2).error_code == "COMPUTE_BUSY"
+                assert waiting.result(timeout=2).error_code == "COMPUTE_BUSY"
+            else:
+                waiting_token.cancel()
+                assert waiting.result(timeout=2).cancelled
+                assert ex.stats()["queued_bytes"] == 0
+                assert ex.stats()["live_worker_pids"] == [pid]
+                running_token.cancel()
+                assert active.result(timeout=2).cancelled
+                assert ex.stats()["cancelled_count"] == 2
+            _assert_released(ex, pid)
+        finally:
+            ex.shutdown()
 
 
 def test_async_query_does_not_block_event_loop_and_propagates_cancellation():
