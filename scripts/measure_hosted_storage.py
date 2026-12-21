@@ -3,7 +3,7 @@
 
 RC3 WP3.3 of docs/operations/remediation-plan-20261117.md.
 
-Two modes:
+Two read-only measurement modes:
 
   collect   Runs on the CI runner. Sends ONE fixed read-only script to the hosted VM through
             scripts/dev_vm_ssh.sh (``bash -s`` on stdin) and writes the raw output to a file.
@@ -19,6 +19,9 @@ Two modes:
             bound is exceeded, an orphan temp file exists, mount discovery fails, a declared
             /data mount cannot be read, or /data/source-ingest free space is below the source
             guard floor or unmeasured; 0 otherwise.
+
+Separate local maintenance: sweep-local checks one named temporary sibling under the owner lock.
+Only explicit --apply removes an eligible file. This command has no SSH or collection path.
 
 Growth of the measurement itself: one JSON report per day, kept by workflow artifact retention.
 """
@@ -1152,6 +1155,78 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
     }
 
 
+# The operator reviews one exact sibling locally. Neither daily command calls
+# this path. Never infer ownership from the broad TEMP_RE used for reporting.
+_STORE_LOCKS = {
+    "incidents": {"incidents.json", "delivered_suggestions.json", "downstream_pending_work.json"},
+    "reconciliation-drift": {"drift_evaluations.json", "alert_handoffs.json", "reconciliation_records.json",
+                             "drift_reports.json", "work_claims.json", "worker_states.json",
+                             "consumer-worker-state.json", "incident-listener-state.json"},
+    "evolution": {"decisions.json", "proposal_delivery_inbox.json", "programs.json"},
+    "governance": {"freeze_orders.json", "rollbacks.json", "human_gate_decisions.json",
+                   "consultation_handoffs.json"},
+}
+
+
+def _writer_lock(target: Path) -> str | None:
+    directory, name = target.parent.name, target.name
+    # MemberVirtualBooks.observe uses a trailing lock. The ledger and lifecycle
+    # outbox have no such fence: only the fleet may sweep them on retirement.
+    if directory == "paper-performance":
+        suffix = ".lifecycle-outbox.json.member-books.json"
+        if name.endswith(suffix) and _legacy_paper_state("/data/runtime/paper-performance/" + name[:-len(suffix)]):
+            return name + ".lock"
+    if name in _STORE_LOCKS.get(directory, ()):
+        suffix = "flock" if directory == "governance" or name == "programs.json" else "lock"
+        return f".{name}.{suffix}"
+    return None
+
+
+def sweep_local_temp(target: Path, sibling: str, *, apply: bool = False) -> str:
+    """Check one local candidate under the writer's existing exclusive lock."""
+    import fcntl
+    import os
+    import stat
+    import time
+
+    lock = _writer_lock(target)
+    if not lock or target.parent.absolute() != target.parent.resolve():
+        return "unknown_owner"
+    name = re.escape(target.name)
+    if target.name in {"decisions.json", "proposal_delivery_inbox.json"}:
+        pattern = rf"\.{name}\.[a-z0-9_]{{8}}\.tmp"  # NamedTemporaryFile
+    else:
+        pattern = rf"\.?{name}(?:\.[0-9a-f]{{32}})?\.tmp"
+    if not re.fullmatch(pattern, sibling):
+        return "unknown_sibling"
+    candidate = target.with_name(sibling)
+    lock_path = target.with_name(lock)
+    try:
+        with os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            owner, real, temp = os.fstat(guard.fileno()), target.lstat(), candidate.lstat()
+            if (not all(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 for s in (owner, real, temp))
+                    or real.st_size == 0 or len({owner.st_uid, real.st_uid, temp.st_uid}) != 1):
+                return "unsafe_identity"
+            if time.time_ns() - temp.st_mtime_ns <= ORPHAN_TEMP_AGE_SECONDS * 10**9:
+                return "recent"
+            if temp.st_mtime_ns >= real.st_mtime_ns:
+                return "possible_recovery"
+            if not apply:
+                return "eligible"
+            with os.fdopen(os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.fstat(handle.fileno()) != temp or any(
+                    path.lstat() != snapshot for path, snapshot in
+                    ((lock_path, owner), (target, real), (candidate, temp))
+                ):
+                    return "changed"
+                candidate.unlink()
+            return "removed"
+    except OSError:
+        return "busy_or_unavailable"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1163,7 +1238,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--output", required=True, type=Path)
     r.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     r.add_argument("--previous", type=Path)
+    local = sub.add_parser("sweep-local", help="check one local sibling, never connect to hosted")
+    local.add_argument("target", type=Path)
+    local.add_argument("sibling", help="exact basename of the temporary sibling")
+    local.add_argument("--apply", action="store_true")
     args = ap.parse_args(argv)
+    if args.cmd == "sweep-local":
+        outcome = sweep_local_temp(args.target, args.sibling, apply=args.apply)
+        print(outcome)
+        return 0 if outcome in {"eligible", "removed"} else 1
     if args.cmd == "collect":
         collect(args.output, args.transport)
         return 0

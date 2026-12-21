@@ -256,8 +256,16 @@ class ReconciliationDriftStore:
             sweep_stale_temp_siblings(path, keep_newer=True)
         tmp_name = ""
         try:
-            tmp_name = str(atomic_temp_path(path))
-            with open(tmp_name, "w", encoding="utf-8") as handle:
+            # A retained newer sibling may hold recovery data. Do not truncate
+            # it or follow a symlink through the deterministic name.
+            candidate = atomic_temp_path(path)
+            try:
+                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            except FileExistsError:
+                candidate = path.with_name(f".{path.name}.tmp")
+                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            tmp_name = str(candidate)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 if path == self.work_claims_path:
                     json.dump(payload, handle, separators=(",", ":"), allow_nan=False)
                 else:
