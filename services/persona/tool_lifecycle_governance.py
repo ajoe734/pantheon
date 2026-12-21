@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -38,6 +39,7 @@ from integrations.openclaw.persona_agent_sync import (
 from services.persona.tool_experience import (
     MAX_CANARY_REPEATS,
     ToolExperienceError,
+    _SIMULATION_PRODUCER_TOKENS,
     _is_simulated_receipt,
     run_authorized_tool_canary_comparison,
 )
@@ -50,7 +52,10 @@ from services.persona.tool_profile_revisions import (
     _parse_iso_aware,
     _prune_bounded_state,
 )
-from services.persona.tool_usage_measurements import FAILURE_OUTCOME_CATEGORIES
+from services.persona.tool_usage_measurements import (
+    FAILURE_OUTCOME_CATEGORIES,
+    _recompute_work_summary,
+)
 
 TOOL_LIFECYCLE_RECOMMENDATION_SCHEMA_VERSION = "persona_tool_lifecycle_recommendation.v1"
 TOOL_REPLACEMENT_CANARY_SCHEMA_VERSION = "persona_tool_replacement_canary.v1"
@@ -542,6 +547,72 @@ def _is_severe_failure_work(work: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_simulated_replay_receipt(replay: Mapping[str, Any]) -> bool:
+    if _is_simulated_receipt(replay):
+        return True
+    verifier = str(replay.get("verifier") or "").strip().lower()
+    if verifier and any(
+        tok in verifier.split("-") or tok in verifier.split("_") or verifier.startswith(tok + ":")
+        for tok in _SIMULATION_PRODUCER_TOKENS
+    ):
+        return True
+    return False
+
+
+def _derive_real_work_summary(
+    work_ref: str,
+    receipts: Sequence[Mapping[str, Any]],
+    replays: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    persona_id: str,
+) -> dict[str, Any] | None:
+    """Recompute a P3-A work summary strictly from real (non-simulated) tenant/persona receipts and replays."""
+    real_receipts = [
+        r
+        for r in receipts
+        if isinstance(r, Mapping)
+        and str(r.get("tenant_id") or "") == tenant_id
+        and str(r.get("persona_id") or "") == persona_id
+        and not _is_simulated_receipt(r)
+    ]
+    if not real_receipts:
+        return None
+    real_attempt_ids = {
+        str(r.get("attempt_id") or "").strip()
+        for r in real_receipts
+        if str(r.get("attempt_id") or "").strip()
+    }
+    linked_real_replays = [
+        rp
+        for rp in replays
+        if isinstance(rp, Mapping)
+        and str(rp.get("tenant_id") or "") == tenant_id
+        and str(rp.get("persona_id") or "") == persona_id
+        and not _is_simulated_replay_receipt(rp)
+        and str(rp.get("original_attempt_id") or "").strip() in real_attempt_ids
+    ]
+    summary = _recompute_work_summary(work_ref, real_receipts, linked_real_replays)
+    eff_tool = str(summary.get("effective_tool") or "").strip()
+    ordered_real = sorted(
+        real_receipts,
+        key=lambda r: (
+            str((r.get("timing") or {}).get("started_at") or r.get("recorded_at") or ""),
+            str(r.get("attempt_id") or ""),
+            str(r.get("source_event_id") or ""),
+        ),
+    )
+    eff_versions: list[str] = []
+    for r in ordered_real:
+        if str(r.get("effective_tool") or "").strip() != eff_tool:
+            continue
+        tv = str(r.get("tool_version") or "").strip()
+        if tv and tv.lower() != "unknown" and tv not in eff_versions:
+            eff_versions.append(tv)
+    summary["effective_tool_versions"] = eff_versions
+    return summary
+
+
 def _select_bounded_evidence_works(
     group_works: Sequence[Mapping[str, Any]],
     *,
@@ -618,33 +689,31 @@ def evaluate_measurement_recommendations(
         if wref:
             receipts_by_work.setdefault(wref, []).append(raw_r)
 
-    works_map = measurement_view.get("works") if isinstance(measurement_view.get("works"), Mapping) else {}
+    all_replays = [
+        raw_rp
+        for raw_rp in (measurement_view.get("replay_receipts") or [])
+        if isinstance(raw_rp, Mapping)
+    ]
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for raw_wref, raw_work in works_map.items():
-        if not isinstance(raw_work, Mapping):
+    for wref in sorted(receipts_by_work.keys()):
+        real_work = _derive_real_work_summary(
+            wref,
+            receipts_by_work[wref],
+            all_replays,
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+        )
+        if real_work is None or real_work.get("terminal") is not True:
             continue
-        if raw_work.get("terminal") is not True:
-            continue
-        if str(raw_work.get("tenant_id") or "") != tenant_id:
-            continue
-        if str(raw_work.get("persona_id") or "") != persona_id:
-            continue
-        wref = str(raw_work.get("work_ref") or raw_wref or "").strip()
-        if not wref:
-            continue
-        tool_id = str(raw_work.get("effective_tool") or "").strip()
+        tool_id = str(real_work.get("effective_tool") or "").strip()
         if not tool_id or is_forbidden_persona_tool(tool_id) or tool_id not in allowed_set:
             continue
         if target_filter is not None and tool_id not in target_filter:
             continue
 
-        work_receipts = receipts_by_work.get(wref, [])
-        if not work_receipts or all(_is_simulated_receipt(r) for r in work_receipts):
-            continue
-
         non_unknown_versions = [
             str(v).strip()
-            for v in (raw_work.get("tool_versions") or [])
+            for v in (real_work.get("effective_tool_versions") or [])
             if str(v or "").strip() and str(v).strip().lower() != "unknown"
         ]
         pin = active_grants.get(tool_id) if isinstance(active_grants.get(tool_id), Mapping) else {}
@@ -655,7 +724,7 @@ def evaluate_measurement_recommendations(
         else:
             tool_version = "unknown"
 
-        grouped.setdefault((tool_id, tool_version), []).append({**dict(raw_work), "work_ref": wref})
+        grouped.setdefault((tool_id, tool_version), []).append({**dict(real_work), "work_ref": wref})
 
     candidates: list[dict[str, Any]] = []
     for tool_id, tool_version in sorted(grouped.keys()):
@@ -810,26 +879,40 @@ class PersistentToolLifecycleOwner:
             except Exception:
                 meas_view = {}
             all_receipts = list(meas_view.get("receipts") or []) if isinstance(meas_view, Mapping) else []
+            all_replays = list(meas_view.get("replay_receipts") or []) if isinstance(meas_view, Mapping) else []
             all_works = meas_view.get("works") if isinstance(meas_view, Mapping) and isinstance(meas_view.get("works"), Mapping) else {}
+            receipts_by_work: dict[str, list[Mapping[str, Any]]] = {}
             receipts_by_ref: dict[str, Mapping[str, Any]] = {}
             for r in all_receipts:
                 if not isinstance(r, Mapping):
                     continue
-                for k in ("work_ref", "source_event_id", "receipt_id", "attempt_id", "receipt_digest"):
+                rw = str(r.get("work_ref") or "").strip()
+                if rw:
+                    receipts_by_work.setdefault(rw, []).append(r)
+                for k in ("source_event_id", "receipt_id", "attempt_id", "receipt_digest"):
                     val = str(r.get(k) or "").strip()
                     if val:
                         receipts_by_ref[val] = r
-                        if k in {"work_ref", "source_event_id", "attempt_id"}:
+                        if k in {"source_event_id", "attempt_id"}:
                             receipts_by_ref[f"{k}:{val}"] = r
-            for raw_wref, wsum in all_works.items():
-                if not isinstance(wsum, Mapping):
-                    continue
-                wref = str(wsum.get("work_ref") or raw_wref or "").strip()
-                if wref:
-                    receipts_by_ref.setdefault(wref, wsum)
-                    receipts_by_ref.setdefault(f"work_ref:{wref}", wsum)
+            works_by_ref: dict[str, Mapping[str, Any]] = {}
+            all_work_keys = set(receipts_by_work.keys()) | {str(k or "").strip() for k in all_works.keys() if str(k or "").strip()}
+            for wref in all_work_keys:
+                real_wsum = _derive_real_work_summary(
+                    wref,
+                    receipts_by_work.get(wref, ()),
+                    all_replays,
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
+                )
+                fallback_wsum = all_works.get(wref) if isinstance(all_works.get(wref), Mapping) else None
+                effective_wsum = real_wsum if real_wsum is not None else fallback_wsum
+                if effective_wsum is not None:
+                    works_by_ref[wref] = effective_wsum
+                    works_by_ref[f"work_ref:{wref}"] = effective_wsum
             for ref in clean_refs:
-                matched = receipts_by_ref.get(ref)
+                is_work_match = ref in works_by_ref
+                matched = works_by_ref.get(ref) if is_work_match else receipts_by_ref.get(ref)
                 if matched is not None:
                     r_tenant = str(matched.get("tenant_id") or "")
                     r_persona = str(matched.get("persona_id") or "")
@@ -853,9 +936,14 @@ class PersistentToolLifecycleOwner:
                                 f"Evidence {ref} is for version {r_ver!r}, not {current_version!r}",
                             )
                     elif current_version != "unknown":
+                        ver_source = (
+                            matched.get("effective_tool_versions")
+                            if is_work_match and "effective_tool_versions" in matched
+                            else matched.get("tool_versions")
+                        )
                         non_unknown_vers = [
                             str(v).strip()
-                            for v in (matched.get("tool_versions") or [])
+                            for v in (ver_source or [])
                             if str(v or "").strip() and str(v).strip().lower() != "unknown"
                         ]
                         if non_unknown_vers and current_version not in non_unknown_vers:
@@ -2372,11 +2460,68 @@ def register_tool_lifecycle_routes(
             ) from exc
 
 
+_OWNER_RECONCILE_GUARD = threading.local()
+
+
+def _trigger_owner_reconcile(
+    lifecycle_owner: PersistentToolLifecycleOwner,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    actor_id: str,
+) -> dict[str, Any] | None:
+    """Bounded, reentrancy-safe owner trigger for reconciling actionable Governance decisions."""
+    if not tool_lifecycle_apply_enabled():
+        return None
+    active_keys: set[tuple[int, str]] = getattr(_OWNER_RECONCILE_GUARD, "active_keys", set())
+    guard_key = (id(lifecycle_owner), str(persona_id))
+    if guard_key in active_keys:
+        return None
+    active_keys = set(active_keys)
+    active_keys.add(guard_key)
+    _OWNER_RECONCILE_GUARD.active_keys = active_keys
+    try:
+        try:
+            profile_state = lifecycle_owner.profiles.get_profile_state(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+            if exc.reason in _PRODUCER_NONBLOCKING_REASONS:
+                return None
+            raise
+        has_actionable = any(
+            isinstance(rec, Mapping)
+            and str(rec.get("status") or "") not in _TERMINAL_RECOMMENDATION_STATUSES
+            and str(rec.get("action") or "") not in {"retain", "deprioritise"}
+            and not rec.get("risk_clue_only")
+            and bool(str(rec.get("governance_decision_id") or "").strip())
+            for rec in (profile_state.get("lifecycle_recommendations") or [])
+        )
+        if not has_actionable:
+            return None
+        try:
+            return lifecycle_owner.reconcile_governance_decisions(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+                sync_now=True,
+            )
+        except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+            if exc.reason in _PRODUCER_NONBLOCKING_REASONS:
+                return None
+            raise
+    finally:
+        cur_keys = set(getattr(_OWNER_RECONCILE_GUARD, "active_keys", set()))
+        cur_keys.discard(guard_key)
+        _OWNER_RECONCILE_GUARD.active_keys = cur_keys
+
+
 def wire_measurement_lifecycle_producer(
     measurement_owner: Any,
     lifecycle_owner: PersistentToolLifecycleOwner,
 ) -> None:
-    """Idempotently wire P3-A measurement commits into the P3-C recommendation producer (no self-approval)."""
+    """Idempotently wire P3-A measurement commits into the P3-C producer and owner reconciler (no self-approval)."""
     if getattr(measurement_owner, "_lifecycle_producer_wired_id", None) == id(lifecycle_owner):
         return
 
@@ -2396,23 +2541,34 @@ def wire_measurement_lifecycle_producer(
             receipts=receipts,
             actor_id=actor_id,
         )
-        if int(res.get("added") or 0) > 0:
-            affected_tools = sorted({
+        if int(res.get("added") or 0) > 0 or int(res.get("deduplicated") or 0) > 0:
+            affected_tools = {
                 str(w.get("effective_tool") or "").strip()
                 for w in (res.get("affected_works") or {}).values()
                 if isinstance(w, Mapping) and str(w.get("effective_tool") or "").strip()
-            })
+            }
+            for r in receipts:
+                if isinstance(r, Mapping) and not _is_simulated_receipt(r):
+                    tool_name = str(r.get("effective_tool") or r.get("tool") or "").strip()
+                    if tool_name:
+                        affected_tools.add(tool_name)
             try:
                 lifecycle_owner.produce_recommendations_from_measurements(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     actor_id=actor_id,
-                    target_tools=affected_tools or None,
+                    target_tools=sorted(affected_tools) or None,
                 )
             except (ToolLifecycleError, ToolProfileRevisionError) as exc:
                 # Keep P3-A measurement ingestion intact for consultable/non-enrolled personas or paused intake.
                 if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
                     raise
+            _trigger_owner_reconcile(
+                lifecycle_owner,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+            )
         return res
 
     def _record_replay_with_producer(
@@ -2428,24 +2584,95 @@ def wire_measurement_lifecycle_producer(
             replay_receipt=replay_receipt,
             actor_id=actor_id,
         )
-        if not res.get("deduplicated"):
-            ws = res.get("work_summary") if isinstance(res.get("work_summary"), Mapping) else {}
-            eff_tool = str(ws.get("effective_tool") or "").strip()
-            try:
-                lifecycle_owner.produce_recommendations_from_measurements(
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    actor_id=actor_id,
-                    target_tools=[eff_tool] if eff_tool else None,
-                )
-            except (ToolLifecycleError, ToolProfileRevisionError) as exc:
-                if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
-                    raise
+        ws = res.get("work_summary") if isinstance(res.get("work_summary"), Mapping) else {}
+        eff_tool = str(ws.get("effective_tool") or "").strip()
+        try:
+            lifecycle_owner.produce_recommendations_from_measurements(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+                target_tools=[eff_tool] if eff_tool else None,
+            )
+        except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+            if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
+                raise
+        _trigger_owner_reconcile(
+            lifecycle_owner,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+        )
         return res
 
     measurement_owner.record_receipts = _record_receipts_with_producer
     measurement_owner.record_replay_receipt = _record_replay_with_producer
     measurement_owner._lifecycle_producer_wired_id = id(lifecycle_owner)
+
+
+def wire_capability_request_lifecycle_reconciler(
+    request_owner: Any,
+    lifecycle_owner: PersistentToolLifecycleOwner,
+) -> None:
+    """Idempotently wire existing ToolCapabilityRequest owner paths into P3-C Governance decision reconciliation."""
+    if getattr(request_owner, "_lifecycle_reconciler_wired_id", None) == id(lifecycle_owner):
+        return
+
+    orig_retry_pending = request_owner.retry_pending_governance_deliveries
+    orig_transition_terminal = request_owner.transition_terminal_status
+
+    def _retry_pending_with_reconcile(
+        *,
+        persona_id: str,
+        tenant_id: str,
+        actor_id: str,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        res = orig_retry_pending(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+            limit=limit,
+        )
+        _trigger_owner_reconcile(
+            lifecycle_owner,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+        )
+        return res
+
+    def _transition_terminal_with_reconcile(
+        *,
+        persona_id: str,
+        tenant_id: str,
+        request_id: str,
+        status: Any,
+        actor_id: str,
+        reason: str | None = None,
+        governance_decision_state: str | None = None,
+        governance_rationale: str | None = None,
+    ) -> dict[str, Any]:
+        res = orig_transition_terminal(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            status=status,
+            actor_id=actor_id,
+            reason=reason,
+            governance_decision_state=governance_decision_state,
+            governance_rationale=governance_rationale,
+        )
+        _trigger_owner_reconcile(
+            lifecycle_owner,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+        )
+        return res
+
+    request_owner.retry_pending_governance_deliveries = _retry_pending_with_reconcile
+    request_owner.transition_terminal_status = _transition_terminal_with_reconcile
+    request_owner._lifecycle_reconciler_wired_id = id(lifecycle_owner)
 
 
 # ---------------------------------------------------------------------------

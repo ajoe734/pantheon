@@ -2277,6 +2277,7 @@ def create_app(
     from services.persona.tool_lifecycle_governance import (
         PersistentToolLifecycleOwner,
         register_tool_lifecycle_routes,
+        wire_capability_request_lifecycle_reconciler,
         wire_measurement_lifecycle_producer,
     )
     active_tool_lifecycle_owner = (
@@ -2293,6 +2294,10 @@ def create_app(
     register_tool_lifecycle_routes(app, active_tool_lifecycle_owner)
     wire_measurement_lifecycle_producer(
         active_tool_measurement_owner,
+        active_tool_lifecycle_owner,
+    )
+    wire_capability_request_lifecycle_reconciler(
+        active_tool_capability_owner,
         active_tool_lifecycle_owner,
     )
 
