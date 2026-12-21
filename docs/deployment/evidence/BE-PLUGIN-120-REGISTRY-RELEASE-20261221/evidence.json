@@ -103,17 +103,48 @@
     "focused_result": "9 passed. The real v5 file and #1247 graph passed local preflight. Library and runtime tests use an isolated memory store. Fresh install, reload, upgrade from v4 or v5, rollback, stale workspace revision, revocation, wrong version, ABI and digest tested. Historical source-only pins remain unavailable without a matching active graph record.",
     "registry": "Verified v1 through v4 rows against the base, verified all exact file hashes, schema and regenerated manifest. The default for unpinned adapter records stays v4. No hosted state was changed.",
     "bundle_commands": [
-      "python -m pytest -q tests/contracts/test_agora_registry_v3_bundle.py scripts/test_run_agora_viz_v23_hosted_proof.py::test_v5_fixture_matches_the_complete_plugin_120_build --tb=short --disable-warnings",
+      "python -m pytest -q tests/contracts/test_agora_registry_v3_bundle.py integrations/openclaw/skills/agora/trading_room_workspace/test_skill.py scripts/test_run_agora_viz_v23_hosted_proof.py::test_v5_fixture_matches_the_complete_plugin_120_build --tb=short --disable-warnings",
       "python3 scripts/agora_schema_bundle.py --verify"
     ],
-    "bundle_result": "17 passed and 2 failed. test_manifest_and_drift_clean expects exactly v1-v4. test_bundle_v1_16_complete_and_verified and the bundle verifier require a successor to pin the republished manifest. No historical bundle was edited.",
-    "suite_command": "python -m pytest -q services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/control-plane/bff/agora/test_widget_runtime_status.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py scripts/test_run_agora_viz_v23_hosted_proof.py --tb=short --disable-warnings -rs",
-    "suite_result": "464 passed, 1 failed, 0 skipped using disposable PostgreSQL 16.16 and AGORA_VIZ_FE_REPO at the exact #1247 merge. test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys failed on openclaw-and-registry-bundle-tests (2 failed, 30 passed) and registry-release-be-fe (4 FE releases vs 5 BE). Registry v4 bytes agree. The second build produced the same plugin manifest. No check was disabled."
+    "bundle_result": "36 passed, including the OpenClaw workspace suite and the v5 build preflight. All 19 bundle indexes verified. Reconstructed v1.16 and v1.17 manifests match historical pins. The original v1.16 and v1.17 indexes and Registry v1 through v4 are byte-identical to dev.",
+    "suite_command": "python -m pytest -q services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/control-plane/bff/agora/test_widget_runtime_status.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py scripts/test_run_agora_viz_v23_hosted_proof.py --tb=short --disable-warnings -rs -vv",
+    "suite_result": "464 passed, 1 failed, 0 skipped on 273b5f87935a8d05e0d37b8394e08399c4c830fd using disposable PostgreSQL 16.16 and the #1247 merge. The shallow FE clone also lacked historical ancestry. After fetching full history, reran python -m pytest -vv scripts/test_run_agora_viz_v23_hosted_proof.py::test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys --tb=short --disable-warnings -rs on 3ce7e1a83a550d04a2bf95784f181dcfaaad6658. Exit 1 with only registry-release-be-fe failing. Canonical JSON SHA-256 prefixes are 275ed8032e86 for BE and df9814ee1ca2 for FE. FE has four releases, BE has five. All 20 PR ancestors verified and the embedded OpenClaw and registry bundle suite passed 35 tests.",
+    "fe_read_only_checks": [
+      "PANTHEON_CONTRACT_ROOT=\"$PWD\" node \"$AGORA_VIZ_FE_REPO/scripts/contract-drift-check.mjs\" --check --summary",
+      "PANTHEON_CONTRACT_ROOT=\"$PWD\" AGORA_CONTRACT_BUNDLE=bundle_index.v1_18.json node \"$AGORA_VIZ_FE_REPO/scripts/contract-drift-check.mjs\" --check --summary"
+    ],
+    "fe_read_only_results": [
+      "Exit 1. The #1247 default v1.17 expects manifest SHA-256 623f8d519efd4e83bb0f65ce1f2397e7889703d730d2bd84633e079ba49d8a2b.",
+      "Exit 1. v1.18 resolves five releases, 62 schemas and 296 generated types. The first stale file is src/lib/bff-v1/agora/types.ts. All four existing FE registry files and release rows agree with BE. The generated loader pins match all three plugin versions. No FE source was changed."
+    ]
   },
   "runtime_budget": "No new or changed writer, recurring job, storage, queue, cache or container in the product. Zero recurring writes and zero daily growth. Build and test files are isolated under the worker temporary directory.",
   "open_items": [
-    "Extend the task contract for services/control-plane/specs/agora/bundle_index.v1_18.json and tests/contracts/test_agora_registry_v3_bundle.py. Preserve v1.16 and v1.17 bytes.",
-    "Residual RC4 finding for the frontend owner. execute-plans #1247 and dev still mirror Registry v4. The exact release-manifest check rejects this pair until v5 is synchronized in execute-plans. No hosted acceptance inferred.",
-    "Independent review and required CI remain pending."
-  ]
+    "RC4 residual for the execute-plans mirror task. Use frontend_mirror to sync the v5 registry and manifest, update the default to bundle 1.18, regenerate the FE contract projection and bind its handoff. Rerun contract drift and the cross-repository fixture check against that FE commit.",
+    "Independent backend review and required CI remain pending."
+  ],
+  "frontend_mirror": {
+    "repository": "ajoe734/execute-plans",
+    "registry_source_commit": "81ca10a5578b8e0595245c7ae5c1fb4c617771cf",
+    "bundle_source_commit": "273b5f87935a8d05e0d37b8394e08399c4c830fd",
+    "bundle_version": "1.18",
+    "bundle_file": "services/control-plane/specs/agora/bundle_index.v1_18.json",
+    "bundle_sha256": "ed95c2eed3f4c12c6d8b2a66f29c90cdde2cdb22d92241eb2a37af4c779c8051",
+    "extends": {
+      "bundle_path": "services/control-plane/specs/agora/bundle_index.v1_17.json",
+      "bundle_version": "1.17",
+      "bundle_index_sha256": "a6260accc859fe3a7c34d78f458aa5eed316cd2e2985a4ea32f79901342d7b65"
+    },
+    "files_sha256": {
+      "specs/agora/v3_1/widget_registry_v5.schema.json": "9b8cb148426d3f027775dab1b9ef5c064e451565c0b4bec466ed721cd6e6705c",
+      "specs/agora/widget_registry.release.json": "2773ea3fdb1767868562f9191700802b29cacc63fd3f8c625ed90e21a089a8c2",
+      "specs/agora/widget_registry.v5.json": "2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
+    },
+    "projection": {
+      "src/agora/widgets/registry.release.json": "specs/agora/widget_registry.release.json",
+      "src/agora/widgets/widget_registry.v5.json": "specs/agora/widget_registry.v5.json"
+    },
+    "plugin": "candidate-funnel-bars@1.2.0",
+    "host_api_version": "1.0.0"
+  }
 }
