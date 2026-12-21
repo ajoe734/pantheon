@@ -1412,9 +1412,10 @@ def main(argv: Sequence[str] | None = None, *, transport: Transport | None = Non
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(redact(evidence, secrets), indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(redact({"overall_status": report.get("overall_status"),
+                              "delivery_states": report.get("delivery_states"),
                               "problems": report.get("problems", [])[:40],
                               "unproven_keys": evidence["unproven_keys"]}, secrets), indent=2))
-    return 0 if report.get("overall_status") == "passed" else 1
+    return 0 if verifier.is_accepted(report) else 1
 
 
 if __name__ == "__main__":

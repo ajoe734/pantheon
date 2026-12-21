@@ -393,7 +393,7 @@ def test_every_key_proven_yields_evidence_accepted_by_verifier(tmp_path):
                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE,
                                      expected={"frontend_sha": FE, "backend_sha": BE, **{k: observed[k] for k in ("registry_release", "plugin_artifacts")}})
     report = verifier.verify(evidence, observed, ancestry=anc)
-    assert report["overall_status"] == "passed", report["problems"]
+    assert report["overall_status"] == "accepted", report["problems"]
     assert evidence["unproven_keys"] == []
 
 
@@ -1223,7 +1223,7 @@ def test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(
     dist = runner._fe_production_build(fe_repo, 900)
     assert json.loads((dist / "plugin-manifest.json").read_bytes()) == docs[PLUGIN_MANIFEST_URL]
     assert evidence["unproven_keys"] == []
-    assert report["overall_status"] == "passed", report.get("problems")
+    assert report["overall_status"] == "accepted", report.get("problems")
 
 
 def test_committed_fixtures_bind_the_four_formerly_unproven_keys_to_executable_verifiers():
@@ -1754,7 +1754,7 @@ def _main_bindings(monkeypatch, tmp_path, extra):
 
     def fake_execute(ctx, **kwargs):
         seen.update(kwargs, be_repo=ctx.be_repo)
-        return {"unproven_keys": []}, {"overall_status": "passed"}
+        return {"unproven_keys": []}, {"overall_status": "accepted", "problems": [], "delivery_states": {"accepted": "yes"}}
 
     def fake_make_ancestry(be_repo, fe_repo):
         seen["ancestry_repos"] = (be_repo, fe_repo)
