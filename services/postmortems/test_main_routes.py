@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import sys
 import uuid
+from dataclasses import replace
 from pathlib import Path
+from threading import RLock
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
@@ -23,8 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fastapi.testclient import TestClient
 
-from services.incident.reference_validation import CanonicalReferenceError
-from services.incident.incident import IncidentCase, IncidentStatus
+from services.incident.reference_validation import CanonicalReferenceError, CanonicalReferenceValidator
+from services.incident.incident import IncidentCase, IncidentStatus, IncidentStore
 from services.postmortems.main import app, store
 
 
@@ -811,17 +814,91 @@ def _six_thousand_payloads():
     return out
 
 
+def _pg_page_store(payloads, stats):
+    from services.incident.pg_store import PostgresIncidentStore
+
+    pg = PostgresIncidentStore.__new__(PostgresIncidentStore)
+    pg._postmortem_records = _FakePmOwner(payloads, stats)
+    pg._postmortems = {}
+    pg._incidents = {}
+    pg._refresh_from_disk = lambda: None
+    pg._thread_lock = RLock()
+    return pg
+
+
+@pytest.mark.parametrize("backend", ["json", "postgres_projection"])
+def test_draft_pages_do_not_attest_tenant_from_header_or_default(backend, tmp_path, monkeypatch):
+    """Characterize the legacy read without an authenticated tenant selection."""
+    from services.postmortems import main as m
+
+    monkeypatch.setenv("PANTHEON_TENANT_ID", "alpha")
+    bindings = {
+        key: dict(
+            binding_id=key, deployment_mode="paper", plan_id="plan-1",
+            capital_pool_id="pool-1", persona_capital_binding_id="pcb-1",
+            artifact_id="a", artifact_version="1", runtime_id="r",
+            metadata=metadata,
+        )
+        for key, metadata in (
+            ("k1", {"tenant_id": "alpha"}), ("k2", {"tenant_id": "beta"}), ("k3", {}),
+        )
+    }
+    validator = CanonicalReferenceValidator(binding_lookup=SimpleNamespace(get_binding=bindings.get))
+    monkeypatch.setattr(m, "reference_validator", validator)
+    path = tmp_path / "incidents.json"
+    source = IncidentStore(path=path)
+    for n, key in enumerate(("k1", "k2", "k3", "k1")):
+        incident = replace(_si_drift(f"case-{n}"), binding_id=key)
+        validator.validate_incident(incident)
+        source.create_incident(incident)
+        source.create_postmortem(build_postmortem_draft_from_incident(
+            incident, created_at=f"2026-11-26T01:00:0{n}Z",
+        ))
+    infra = _si_infra_summary_only()
+    source.create_incident(infra)
+    source.create_postmortem(build_postmortem_draft_from_incident(infra, created_at="2026-11-26T01:00:04Z"))
+    reader = IncidentStore(path=path)
+    if backend == "postgres_projection":
+        reader = _pg_page_store([p.to_dict() for p in reader.list_postmortems()], {})
+    monkeypatch.setattr(m, "store", reader)
+
+    params = {"status": "draft", "page_size": 2}
+    for headers in ({}, {"X-Tenant-Id": "alpha"}, {"X-Tenant-Id": "beta"}):
+        seen = []
+        for token, following in (("0", "2"), ("2", None), ("4", None)):
+            response = client.get(
+                "/api/postmortems", params={**params, "page_token": token}, headers=headers,
+            )
+            assert response.status_code == 200
+            body = response.json()
+            assert body["total"] == body["page_info"]["total"] == 4
+            assert body["hidden_infrastructure_count"] == 1
+            assert response.headers["X-Total-Count"] == "4"
+            assert response.headers["X-Hidden-Infrastructure-Count"] == "1"
+            assert body["next_page_token"] == body["page_info"]["next_page_token"] == following
+            assert response.headers.get("X-Next-Page-Token") == following
+            assert body["items"] == body["data"]
+            assert len(body["items"]) == (0 if token == "4" else 2)
+            assert "X-Tenant-Id" not in response.headers
+            assert "tenant_id" not in body and "tenant_id" not in body["page_info"]
+            for row in body["items"]:
+                assert "tenant_id" not in row
+                owner = bindings[row["binding_id"]]["metadata"].get("tenant_id")
+                seen.append((row["incident_id"], owner))
+        assert seen == [("case-3", "alpha"), ("case-2", None), ("case-1", "beta"), ("case-0", "alpha")]
+
+    # A known binding is an exact filter, even when its drafts span global pages.
+    filtered = client.get("/api/postmortems", params={**params, "binding_id": "k1"}).json()
+    assert filtered["total"] == 2 and filtered["next_page_token"] is None
+    assert [row["incident_id"] for row in filtered["items"]] == ["case-3", "case-0"]
+
+
 def test_total_exact_at_6000_rows_postgres_backend_without_loading_all_payloads():
     """Hosted dev/staging/production use the Postgres store backend (see evidence.json)."""
     from services.incident.pg_store import PostgresIncidentStore
     from services.postmortems import main as m
     stats = {}
-    pg = PostgresIncidentStore.__new__(PostgresIncidentStore)
-    pg._postmortem_records = _FakePmOwner(_six_thousand_payloads(), stats)
-    pg._postmortems = {}
-    pg._incidents = {}
-    pg._refresh_from_disk = lambda: None
-    pg._thread_lock = __import__("threading").RLock()
+    pg = _pg_page_store(_six_thousand_payloads(), stats)
     original = m.store
     m.store = pg
     try:
