@@ -182,7 +182,7 @@ def _validate_widget_spec(widget: dict, registry_version: str = LEGACY_VALIDATIO
     }
 
 
-# ── Registry releases (v1 / v2) ─────────────────────────────────────────────
+# ── Registry releases ─────────────────────────────────────────────
 # WP-2: version-aware loader. A record pins its registry release; nothing reads
 # "latest". v1 loaders above stay untouched for WidgetSpec 2.0 readers.
 
@@ -193,12 +193,14 @@ REGISTRY_RELEASE_FILES: Dict[str, str] = {
     "widget_registry.v2": os.path.join(_SPECS_DIR, "widget_registry.v2.json"),
     "widget_registry.v3": os.path.join(_SPECS_DIR, "widget_registry.v3.json"),
     "widget_registry.v4": os.path.join(_SPECS_DIR, "widget_registry.v4.json"),
+    "widget_registry.v5": os.path.join(_SPECS_DIR, "widget_registry.v5.json"),
 }
 # Registry releases are immutable: each has its own schema; released bytes are never edited.
 REGISTRY_SCHEMA_KEY_BY_VERSION: Dict[str, str] = {
     "widget_registry.v2": "registry_v2",
     "widget_registry.v3": "registry_v3",
     "widget_registry.v4": "registry_v4",
+    "widget_registry.v5": "registry_v5",
 }
 _REGISTRY_VERSION_RE = re.compile(r"^widget_registry\.v[1-9][0-9]*$")
 _REGISTRY_CHECKSUM_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
@@ -231,6 +233,7 @@ _SUCCESSOR_SCHEMA_FILES = {
     "plugin_v1": os.path.join(_SPECS_DIR, "v3_1", "plugin_v1.schema.json"),
     "library_v1_1": os.path.join(_SPECS_DIR, "v3_1", "agora_library_v1_1.schema.json"),
     "registry_v4": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v4.schema.json"),
+    "registry_v5": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v5.schema.json"),
 }
 
 
@@ -270,7 +273,7 @@ def resolve_registry_pin(version: Any, checksum: Any) -> Tuple[Dict[str, Any], s
     """Resolve a prefixed exact-byte pin against the supported release manifest.
 
     Re-validates canonical ``sha256:`` + SHA-256(exact released file bytes) for any
-    retained release (v1/v2/v3). Unknown versions never fall back to latest.
+    retained release. Unknown versions never fall back to latest.
     """
     if not isinstance(version, str) or not _REGISTRY_VERSION_RE.match(version) or version not in REGISTRY_RELEASE_FILES:
         raise RegistryPinError("REGISTRY_VERSION_UNSUPPORTED", f"unsupported registry_version {version!r}")
