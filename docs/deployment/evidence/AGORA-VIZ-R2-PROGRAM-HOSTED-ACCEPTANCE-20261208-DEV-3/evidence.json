@@ -1,0 +1,90 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV-3",
+  "parent": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "RC4 Agora R2 offline proof inputs and regression tests. No hosted calls, release changes, activation, frontend edits or acceptance claim.",
+  "baseline": {
+    "dev": "80d18df9c6f85fe5f36cf0d60235cf3fdf71bc9a",
+    "registry_merge": "8cfec4f16d23a56999920874eab927d4ebf4e8a7",
+    "fixtures_sha256": "cecfca81263c21b16f7919ce94cc1bc02d0660d1997dc612d6edeac76f4e311e",
+    "static_evidence_sha256": "d1f9c4f99c9c03d943befbcbfbdf908858d8f7aa47cb2a2e88d60ea695c89a47",
+    "reproduction": "Load both workflow files unchanged into runner.Context. Simulate the observed registry from #9120 and plugin-manifest.json from #1247 with matching test FE and BFF SHAs. check_identity and execute rejected v4 versus v5 and the two-row versus three-row inventory with zero login calls. check_plugin_fixture raised ProofError (exit 1)."
+  },
+  "authority": {
+    "release_evidence": "docs/deployment/evidence/BE-PLUGIN-120-REGISTRY-RELEASE-20261221/evidence.json",
+    "release_evidence_sha256": "5d183b5f6942d2af3168a870db283c8e955b92dfe4348471c993dc791044319c",
+    "registry_manifest": "services/control-plane/specs/agora/widget_registry.release.json",
+    "registry_manifest_sha256": "2773ea3fdb1767868562f9191700802b29cacc63fd3f8c625ed90e21a089a8c2",
+    "registry": {
+      "registry_version": "widget_registry.v5",
+      "file": "widget_registry.v5.json",
+      "sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b",
+      "state": "active",
+      "created_at": "2026-12-21T00:00:00Z"
+    },
+    "frontend_pr": 1247,
+    "frontend_merge": "7f026ba82688f979f13ee1602fe02a24e888c009",
+    "manifest_sha256": "bbbd405f9bb636718a1506df9eaf7c37e851cfb6920e94321b8c282bf858e388",
+    "plugin_120_source_digest": "sha256:dc8f569bb91b35f7c43e40cd19f8bd0e27f979acf6ce5122a2a85b9eca961381",
+    "host_api_version": "1.0.0",
+    "expected_identity": {
+      "registry_release": "widget_registry.v5",
+      "plugin_artifacts": [
+        {
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.0.0",
+          "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc"
+        },
+        {
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.1.0",
+          "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1"
+        },
+        {
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.2.0",
+          "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45"
+        }
+      ]
+    },
+    "selection": "Both plugin pins use the 1.2.0 whole-graph digest. Versions 1.0.0 and 1.1.0 retain their canonical graph inventory entries. Their legacy Registry source pins do not authorize selection by this proof."
+  },
+  "inputs_sha256": {
+    "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json": "5da8824cda7828e75fdc594abf2e5269ba8114e0a37e4d45e3266dccc9758a07",
+    "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/static-evidence.json": "0d04332edda4bfd9ad211d6f9b23be5d075fdb92f28d19cea3cae934bd640c93",
+    "scripts/test_run_agora_viz_v23_hosted_proof.py": "cb2bf513fbc277e379972eb20666c207efa72e3f5e2f14e1256516f4d8e10f22"
+  },
+  "coverage": [
+    "Both Vega registry aliases, both widget checksums and dependency registries resolve to v5. Vega Lite 6.5.0, Vega 6.4.0 and interpreter 2.3.2 match the checked frontend package.json.",
+    "Preserved Library defaults, the unsupported request probe, v3 and v4 compatibility tests, the historical two-version v4 failure, all 20 historical PR rows and the retirement ledger. Added the 1.2.0 lifecycle to the plugin and workspace checks. All 44 source bindings retain their keys across 13 acceptance areas and 72 required keys.",
+    "The exact workflow files reach one deliberately refused mock login. Missing, extra, swapped or wrong-version artifacts, source or entry hashes, incorrect ABI, Registry, checksum or FE/BFF pair stop before login. The v99 case separately checks selection with just one authorized graph."
+  ],
+  "validation": {
+    "source_commit": "e344d7b258ac47ee9688c289ac102fd811171e15",
+    "frontend_checkout": "execute-plans #1250 head e4434d0d6933798b99e210e854089543af26f4b7 in an isolated local clone",
+    "setup": [
+      "W=$(mktemp -d) && mkdir -p $W/test-tmp",
+      "python3 scripts/dev/provision_python_distribution.py --venv-dir $W/venv --print-python",
+      "git clone --quiet --shared --no-checkout $HOME/code/execute-plans $W/front && git -C $W/front checkout --quiet --detach e4434d0d6933798b99e210e854089543af26f4b7",
+      "(cd $W/front && timeout 120 env -i HOME=$HOME PATH=$PATH TMPDIR=$TMPDIR npm ci --offline --ignore-scripts --no-audit --no-fund --userconfig=/dev/null)"
+    ],
+    "contracts": "With TEST_DATABASE_URL supplied by scripts.disposable_container.postgres_container (PostgreSQL 16.16), timeout 190 $W/venv/bin/python3 -m pytest -q -p no:cacheprovider --tb=short -rs services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/control-plane/bff/agora/test_widget_runtime_status.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py tests/contracts/test_agora_registry_v3_bundle.py integrations/openclaw/skills/agora/trading_room_workspace/test_skill.py",
+    "contracts_result": "198 passed, 0 skipped, 3 dependency deprecation warnings. The disposable container was removed on exit.",
+    "library_replay": "Local TestClient and TradingRoomStore via test_library_entitlement._client. For each unchanged Vega and Plugin payload, _create, _publish, GET release, _install_preview and _apply returned 201, 201, 200, 201 and 200. Each installed widget retained widget_registry.v5.",
+    "bundle": "timeout 45 $W/venv/bin/python3 scripts/agora_schema_bundle.py --verify passed all 19 indexes.",
+    "drift": "PANTHEON_CONTRACT_ROOT=$PWD node $W/front/scripts/contract-drift-check.mjs --check --summary passed for bundle v1.18 with 62 schemas, 99 routes, 96 SHA-256 entries and 5 releases.",
+    "suite": "timeout 480 env -i HOME=$HOME PATH=$PATH TMPDIR=$W/test-tmp AGORA_VIZ_FE_REPO=$W/front npm_config_offline=true npm_config_userconfig=/dev/null VITE_BFF_MODE=live VITE_BFF_BASE_URL=https://api.dev.mvl-cap.tw VITE_BFF_FALLBACK=strict VITE_BFF_REAL_WRITES=false $W/venv/bin/python3 -m pytest -q -p no:cacheprovider --tb=short -rs scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+    "suite_commit_before_rebase": "d3787e8440e999ff98f752cff95602313fef3347",
+    "suite_result": "430 passed, 0 skipped in 231.67 seconds. Real local Git, pytest, Vitest, Vite and bundle checks, including full plugin manifest comparison. The hosted transport, browser and remote SQL responses were simulated.",
+    "local_build_manifest_sha256": "bbbd405f9bb636718a1506df9eaf7c37e851cfb6920e94321b8c282bf858e388",
+    "rebase": "Rebased on c84978b9749816c095c54c4d02f724ef2cc13543. Confirmed identical inputs, tests, release evidence, registry specs, Agora BFF, runner and verifier against the full-suite commit. Repeated focused tests on the rebased source commit.",
+    "focused": "timeout 60 $W/venv/bin/python3 -m pytest -q -p no:cacheprovider --tb=short scripts/test_run_agora_viz_v23_hosted_proof.py -k 'v5 or committed_identity or plugin_fixture or historical_v4 or journeys_3_to_9 or candidate_fixtures_fail or required_keys' passed 42 tests."
+  },
+  "runtime_budget": "No new job, emitter or persistent writer. No hosted storage growth. Test dependencies, database and build outputs are disposable.",
+  "parent_handoff": {
+    "resume_at": ".github/workflows/agora-viz-v23-hosted-proof.yml and scripts/run_agora_viz_v23_hosted_proof.py before login and Library journey 5",
+    "remaining": "After independent review, CI and supervisor integration, verify the #1250 merge and actual FE/BFF pair against the hosted manifest and all steady services. Run all 13 acceptance areas, D1 activation, revocation and lease checks, and independent verifier replay on the parent task.",
+    "residual_findings": []
+  }
+}
