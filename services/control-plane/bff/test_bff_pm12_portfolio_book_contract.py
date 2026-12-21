@@ -209,7 +209,7 @@ def _portfolio_store(
                     "id": "pos-alpha-txf",
                     "symbol": "TXF",
                     "asset_class": "future",
-                    "currency": "TWD",
+                    "currency": "USD",
                     "side": "long",
                     "quantity": 2,
                     "average_price": 15200,
@@ -227,6 +227,7 @@ def _portfolio_store(
         "runtime-alpha-live": {
             "runtime_id": "runtime-alpha-live",
             "symbol": "NQ",
+            "currency": "USD",
             "broker_id": "broker-alpha",
             "market_regime": "risk-off",
             "pnl": -2.0,
@@ -1023,7 +1024,10 @@ def test_performance_attribution_groups_requested_dimension(monkeypatch) -> None
     assert txf["source_refs"]["runtime_ids"] == ["runtime-alpha"]
 
     assert rows["NQ"]["metrics"]["total_pnl"] == -2.0
-    assert payload["data"]["summary"]["total_pnl"] == 8.0
+    # runtime-beta has no telemetry, so the all-runtime summary fails closed
+    # instead of silently treating missing telemetry as 0.
+    assert payload["data"]["summary"]["total_pnl"] is None
+    assert payload["data"]["summary"]["total_pnl_unavailable_reason"] == "telemetry_unavailable"
     assert payload["data"]["summary"]["telemetry_runtime_count"] == 2
     assert payload["meta"]["policy"] == "read_only_performance_attribution"
     assert payload["meta"]["surfaces"]["performance_attribution"]["source"] == "bff_composed"
@@ -1164,8 +1168,12 @@ def test_performance_attribution_by_persona_route(monkeypatch) -> None:
     assert rows["persona-alpha"]["links"]["persona"] == "/bff/personas/persona-alpha"
     assert rows["persona-alpha"]["source_refs"]["runtime_ids"] == ["runtime-alpha"]
     assert rows["unassigned"]["label"] == "Unassigned"
-    assert rows["unassigned"]["metrics"]["total_pnl"] == -2.0
-    assert payload["data"]["summary"]["total_pnl"] == 8.0
+    # Both unassigned (includes runtime-beta) and the overall summary fail closed
+    # when any member runtime has unavailable telemetry instead of treating it as 0.
+    assert rows["unassigned"]["metrics"]["total_pnl"] is None
+    assert rows["unassigned"]["metrics"]["total_pnl_unavailable_reason"] == "telemetry_unavailable"
+    assert payload["data"]["summary"]["total_pnl"] is None
+    assert payload["data"]["summary"]["total_pnl_unavailable_reason"] == "telemetry_unavailable"
     assert payload["meta"]["surfaces"]["performance_attribution_by_persona"]["source"] == "bff_composed"
     assert payload["meta"]["surfaces"]["performance_attribution"]["source"] == "bff_composed"
     assert payload["meta"]["policy"] == "read_only_performance_attribution"
@@ -1211,7 +1219,10 @@ def test_performance_attribution_by_pool_route(monkeypatch) -> None:
     assert rows["pool-beta"]["label"] == "Beta Book"
     assert rows["pool-beta"]["metrics"]["total_pnl"] is None
     assert rows["pool-beta"]["metrics"]["telemetry_runtime_count"] == 0
-    assert payload["data"]["summary"]["total_pnl"] == 8.0
+    # pool-beta / runtime-beta has no telemetry, so the overall summary fails closed
+    # while pool-alpha (all member runtimes reporting USD) still totals 8.0.
+    assert payload["data"]["summary"]["total_pnl"] is None
+    assert payload["data"]["summary"]["total_pnl_unavailable_reason"] == "telemetry_unavailable"
     assert payload["meta"]["surfaces"]["performance_attribution_by_pool"]["source"] == "bff_composed"
     assert payload["meta"]["surfaces"]["performance_attribution"]["source"] == "bff_composed"
     assert payload["meta"]["policy"] == "read_only_performance_attribution"
