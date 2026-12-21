@@ -3,8 +3,14 @@
   "owner": "Codex",
   "reviewer": "Antigravity",
   "scope": "RC4 / P07. Read-only acceptance probes and deterministic offline replay. No hosted acceptance claim.",
-  "base": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
-  "tested_code": "e8b26a035370be2599b1a3a740510c4e8bfee81a",
+  "base": "302d4fc3029a12cc7fbd28f6492f5cf6a5f1bb96",
+  "tested_code": "171b5238f31634ea281e5165ff4e31e920a82a15",
+  "postgres_ci_return": {
+    "previous_head": "6be0967c04f9de3ed5becdeff93773b02c67ad23",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50708553666/job/156488912102",
+    "result": "All three pulls of public.ecr.aws/docker/library/postgres:16-alpine failed with toomanyrequests: Data limit exceeded during service initialization. The subsequent log step reported pytest missing. No Postgres suite ran.",
+    "resubmission": "Refreshed dev and exercised the BFF open-demand read boundary in the replay. No shared workflow, image, product or probe logic changed since the previous head. The replacement head requires independent review and a fresh CI result."
+  },
   "ci_return": {
     "previous_head": "71ab4bd860fce3f5f82c144dee41222cda1ddc1d",
     "job": "https://github.com/ajoe734/pantheon/actions/runs/50701648388/job/156457082962",
@@ -124,6 +130,7 @@
     "The relevance report labels cumulative_history and retains an aggregate reason in the 2000-character stage tail even when the failed example is omitted. Blank text, missing item IDs and malformed term lists cannot satisfy the thresholds. The 3 excerpts, 3 distinct pages, 2 matching pages rule remains."
   ],
   "offline_cohort": {
+    "snapshot_control": "The detail fixture uses PersonaPoolViewsPort with a local owner response. A foreign demand is withheld at the port. A same-tenant demand with foreign influence metadata is rejected by the probe. At the exact expiry instant the Research list retains historical citations but the open-only list is empty. In all three cases a complete 2 non-Search / 0 visible result remains a failure without an inferred Search cause.",
     "relevance": "Fixed Search responses through the real composer, OODA projection, meeting projection and probe. Separate name-only 台積電, code-only 2330 and mixed hits pass. Repeated pages, duplicate normalized text, unrelated pages and missing text fail. The packet projection with a different tenant discloses no case. Historical rows are excluded from this test input.",
     "demand": "A fixed-time local Research store, reload, duplicate open and real BFF cited reader reproduce two pairs (strategy_pool and removed_member) and zero visible. These types are fixture facts only. Timeout, denial, no question, no results, candidate rejection, legacy unknown, removed inline ID and missing readback row are distinct. A viewer gets a redacted count for an actual saved hit. A different tenant gets no citation. Broken aliases, tenant, digest or detail reads cannot explain or pass the demand.",
     "disclosure_control": "For the same persisted Search hit, the local viewer gets redacted=1, the same-tenant operator gets visible=1 with that exact reference and the other-tenant operator sees zero rows. The comparison uses the BFF cited_source filter without replacing DEFAULT_SOURCE_READERS. The deployed probe always uses its configured viewer.",
@@ -133,7 +140,8 @@
     {
       "command": "timeout 240 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short acceptance/test_case_file_research_evidence.py services/research/tests/test_research_demand_case_citations.py services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py services/control-plane/bff/tests/test_cited_evidence_list.py services/control-plane/bff/tests/test_case_file_views.py services/control-plane/bff/tests/test_persona_pool_views.py services/search/tests/test_case_file_collector_grant.py scripts/test_dev_acceptance_stage.py -k 'case_file_research or research_demand or retrieval_influence_case_file or cited_evidence_list or case_file_views or persona_pool_views or case_file_collector_grant or rd_case_file_probe' --durations=10",
       "environment": "Task-local Python from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
-      "passed": 258,
+      "passed": 260,
+      "seconds": 140.18,
       "deselected": 435,
       "warnings": 483,
       "exit_code": 0
@@ -142,12 +150,13 @@
       "command": "timeout 50 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short --durations=5 scripts/test_dev_acceptance_stage.py -k 'case_file_research or rd_case_file_probe or test_case_file_probe_main'",
       "passed": 19,
       "deselected": 434,
-      "seconds": 4.61,
+      "seconds": 7.21,
       "exit_code": 0
     },
     {
       "command": "timeout 180 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'receipt or owner_gaps or failed_or_partial_runs or exhausted_family or missing_or_stale_store'",
       "passed": 9,
+      "seconds": 35.10,
       "deselected": 78,
       "warnings": 89,
       "exit_code": 0
@@ -163,6 +172,7 @@
   ],
   "runtime_budget": "Existing state workflow cadence (deploy, weekday, manual). No new jobs, persistent writers or stored objects. Demand probe retains 50 pages of 100, BFF cap 500, and adds at most one persona GET per run (one of three hosted personas, 60 s request timeout). The detail response is processed in memory and released on return. Fixed categories and one reason only. Relevance keeps 40 examples and the existing 2000-character artifact detail cap. No additional files per day, existing verdict artifact retention 30 days.",
   "residual_findings": [
+    "Delivery infrastructure. Refer the public ECR quota failure on job 156488912102 to the Branch CI owner. A service bootstrap failure cannot establish a test result.",
     "CI sweep timing. The stage file has very little batch headroom on some runners. Refer the batch scheduling and ledger replay cost to the CI and ledger owners if the timeout recurs. The focused case-file run does not replace CI.",
     "RC4 / P07. The historical producer outcome cannot be uniquely recovered from the run aggregate. An authorized read of the existing open snapshot can distinguish an unavailable or empty group from an inline or readback gap. Closed records and reasonless old snapshots may require owner records. This is independent of future natural events.",
     "The existing viewer policy withholds real artifact.read Search rows when present. This was reproduced offline and is distinct from the observed zero redacted rows. No permission change or alternate acceptance path is proposed."
