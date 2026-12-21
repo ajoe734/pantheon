@@ -1,6 +1,6 @@
 # Pantheon Dev 原卡工程計畫
 
-RC4 WP4.3 P1 授權本機共用 development-supervisor 在派工前修訂普通 Pantheon Dev 工程卡。模型提出工程決策，受信任的共用層持有原卡版本、選定交易和身分。原生模組只驗證及套用工程欄位。沒有新增 CLI、背景工作、派工器或 Human/Ops 權限。
+RC4 WP4.3 P1 授權本機共用 development-supervisor 在派工前修訂普通已註冊 Dev 工程卡（`pantheon` 與 `execute_plans`）。模型提出工程決策，受信任的共用層持有原卡版本、選定交易和身分。原生模組只驗證及套用工程欄位。沒有新增 CLI、背景工作、派工器或 Human/Ops 權限。
 
 ## 呼叫順序
 
@@ -26,8 +26,8 @@ apply_dev_plan(
 
 | 欄位 | 語意與限制 |
 | --- | --- |
-| `artifacts` | 完整無重複路徑清單。保留 required_artifacts 與既有部署證據。新增項為確切的 Pantheon 檔案，允許尚未建立的檔案。排除路徑指令、萬用字元、目錄、符號連結、受保護狀態及其他任務的證據。既有授權路徑可原樣保留。 |
-| `depends_on` | 完整清單，最多 256 筆。沿用既有 track，新邊預設須 terminal 完成，依原生格式省略 track 覆寫。僅可移除原生 resolver 在指定 track 已判定滿足的邊。缺失、撤回或尚未滿足的義務不可推定完成。 |
+| `artifacts` | 完整無重複路徑清單。保留 required_artifacts 與既有部署證據。維持單卡單倉，新增項為該倉庫的確切檔案，允許尚未建立的檔案（`scope_request=True` 僅放行 checkout 既有實體檔）。排除路徑指令、萬用字元、目錄、符號連結、受保護狀態、倉庫別名及其他任務的證據。既有授權路徑可原樣保留。 |
+| `depends_on` | 完整清單，最多 256 筆。沿用既有 track，新邊須屬於已註冊 Dev 倉庫（`pantheon`／`execute_plans`，`environment=dev`、`target_branch=dev`），預設須 terminal 完成，依原生格式省略 track 覆寫。僅可移除原生 resolver 在指定 track 已判定滿足的邊。缺失、撤回或尚未滿足的義務不可推定完成。 |
 | `brief` | 新增工程補述，完整保留原文與歷次補述，合計最多 16 KiB UTF-8。 |
 | `next` | 下一個工程步驟，最多 6000 字元，沿用原生文字大小限制。保留人工暫停的 todo 指示。 |
 
@@ -75,6 +75,20 @@ apply_dev_plan(
 - 排除 shell、子目錄（含 `scripts/git/`）、`ai_status.py`、`disposable_container.py`、部署、補償、發布、租約、派工、CI 控制、任務狀態及含 supervisor、bridge、grant 的腳本。
 
 通過原有 CAS、簽署範圍、相依、寫入衝突及 runtime 檢查後，原生層在同一筆修訂中恢復 `in_progress`、解除該 blocker 並將世代加一。任一新增檔被拒絕或稽核緩衝失敗，整批不生效。此變更沒有修改現役 supervisor 設定、安裝版本或使用者權限。
+
+## 已註冊 execute-plans Dev 倉庫與 Anchor PR 補範圍（WP-U3、WP-U4）
+
+原生 `dev_plan.py` 已將硬編碼的 `pantheon` 檢查改為讀取 live config 中 `coordination.repositories` 已註冊且滿足 `default_branch="dev"` 與 `environment="dev"`、`target_branch="dev"` 的白名單倉庫（`pantheon` → `ajoe734/pantheon`、`execute_plans` → `ajoe734/execute-plans`）。未明確宣告 `coordination.repositories` 時維持僅 `pantheon` 可用，確保既有設定相容。
+
+- **單卡單倉不變量**：任務本身與全部 `artifacts` 必須解析為同一倉庫，禁止混用 `pantheon:` 與 `execute-plans:`（含省略 `target_repo` 或使用 slash/legacy 別名 `frontend-checkout:`、`execute-plans/` 的混寫），並拒絕重複的倉庫相對路徑。跨倉相依僅允許已註冊且目標分支為 `dev` 的任務。
+- **`execute-plans` 專屬路徑護欄（`_check_new_file_execute_plans`）**：
+  - 永久禁止自動擴充（不論是否為 `scope_request`）：所有隱藏檔與目錄（含 `.github/**`、`.env*`、`.git/**`）、`bin`/`config`/`deploy`/`env`/`ops`/`dependencies`/`tools`/`scripts`/`public` 目錄、`package*.json`、`pnpm-lock.yaml`、`yarn.lock`、`bun.lock*`、`npm-shrinkwrap.json`、`vite.config.*`、`tsconfig*.json`、`playwright.config.*`、`vitest.config.*`、`eslint.config.*`、`Dockerfile*`、`docker-compose*`、`AGENTS.md`、`CODEOWNERS`、`cloudbuild.yaml`，以及路徑任一層含 `auth`（含 `oauth`）、`token`、`credential`、`secret`、`permission`、`rbac`、`signing`、`deploy`（不分大小寫）。
+  - 僅在 `scope_request=True` 且具有結構化 `requested_artifacts` 時，允許補列 checkout 既有實體檔：與既有 `artifacts` 同功能子樹下的 `src/**/*.ts`／`src/**/*.tsx`（`__tests__` 自動歸屬其父目錄，頂層 `src/*` 不得擴入子目錄），或 `e2e/*.spec.ts`（原契約已含 `e2e/` 檔案，或原始 `brief`／`acceptance` 已明列完整路徑）。
+- **Anchor／WIP PR 補範圍（WP-U4）**：當任務處於 `blocked`、`waiting_for == "Human/Ops"`、具 `github_review_bridge` 且僅在 `resolve_scope=True` 時，若符合以下條件，可於單一原子交易補列檔案、解除 blocker、恢復 `in_progress` 並遞增 `generation`：
+  - 無進行中 `review_decision_intent`、無 `integration_receipt`，亦無 `review_binding`、`delivery_binding`、`approved_head`、`review_file`、`manual_hold`、`operator_hold` 等保留綁定。
+  - `github_review_bridge` 必須為未審查的 anchor／WIP PR：`mode != "pull_request_review"`、`decision` 為空／`anchor`／`wip`、無 `github_review_id`／`review_proof_ref`／`intent_nonce`、倉庫與 `base="dev"` 相符、`head_branch` 匹配任務分支、選填 `head_sha` 為 40 位十六進位小寫，且 `pr` 或 `pr_number` 為正整數。
+  - 交易全程嚴格保留 `github_review_bridge` 不可變性；若修訂後值改變或出現於 `dev_plan_revised` diff，立即拒絕。
+- **跨層追蹤**：外部 `~/.local/share/development-supervisor/active/board.py` 對應調整（含其 `REGISTERED_DEV_REPOS` 與 Pantheon 回傳的 `execute_plans` 規範鍵名對齊）不屬於 Pantheon repo 變更範圍，另外追蹤。
 
 ## 稽核、回讀與回滾
 
