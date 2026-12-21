@@ -356,15 +356,22 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         saved["case_file"]["groups"]["evidence"]["reason"] = "private-reason"
     monkeypatch.setattr(client, "resolve_orchestrator_base_url", lambda: "http://research.invalid")
     monkeypatch.setattr(owner_reads, "read_records", lambda *args: [cited])
-    monkeypatch.setattr(cited_evidence, "DEFAULT_SOURCE_READERS",
-                        {"research_demands": cited_evidence.read_research_demands})
     paths = []
+
+    def read_cited(role, tenant):
+        # Use the router's source filter and the registered Research reader.
+        token = cited_evidence.cited_source.set("research_demands")
+        try:
+            return ManagementService().get_cited_evidence(
+                identity=OperatorIdentity(operator_id="reader", roles=[role]),
+                tenant_id=tenant, is_operator=role == "operator", page_size=100)
+        finally:
+            cited_evidence.cited_source.reset(token)
 
     def fetch(path):
         paths.append(path)
         if path == demand_probe.PATH:
-            return ManagementService().get_cited_evidence(
-                identity=OperatorIdentity(operator_id="reader", roles=["viewer"]), tenant_id="tenant-a")
+            return read_cited("viewer", "tenant-a")
         assert path == "/bff/personas/private-persona"
         if outcome == "unavailable":
             raise RuntimeError("private-error")
@@ -380,10 +387,14 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         assert paths == [demand_probe.PATH]
         assert report["citation_counts"]["redacted"] == 1
         assert report["reason"] == "no_verified_search_excerpt"
-        # Even a privileged reader in a different tenant cannot see this saved citation.
-        foreign = ManagementService().get_cited_evidence(
-            identity=OperatorIdentity(operator_id="operator", roles=["operator"]),
-            tenant_id="tenant-b", is_operator=True)
+        # Compare the same saved hit under both tenant and disclosure boundaries.
+        allowed = {demand_probe.PATH: read_cited("operator", "tenant-a")}
+        visible = demand_probe.run(allowed.__getitem__, demand_probe._instant(demand_probe.FIXED_AFTER))
+        assert visible["passed"] and visible["counts_complete"]
+        assert visible["citation_counts"] == dict(non_search=2, test=0, redacted=0, unresolved=0, visible=1)
+        assert visible["cited"] == [{"demand_id": saved["demand_id"], "excerpt_count": 1,
+                                     "excerpt_ref_ids": ["evidence:search_excerpt:ko-news"]}]
+        foreign = read_cited("operator", "tenant-b")
         assert foreign["data"]["items"] == []
         assert foreign["data"]["sources"]["research_demands"]["withheld_count"] == 1
         return
