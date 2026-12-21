@@ -483,6 +483,7 @@ def _extract_telemetry_positions(
     if (
         resolved_ledger.get("scope_mismatch")
         or resolved_ledger.get("ledger_book_refused")
+        or resolved_ledger.get("ledger_book_after_cutoff")
         or telemetry_summary.get("positions_source") == "ledger_book_unavailable"
     ):
         return {}

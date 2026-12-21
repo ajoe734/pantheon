@@ -861,6 +861,7 @@ def hydrate_persona_operating_context(
             else:
                 positions_unavailable = (
                     ledger_pnl["ledger_book_refused"]
+                    or bool(ledger_pnl.get("ledger_book_after_cutoff"))
                     or raw_telem.get("positions_source") == "ledger_book_unavailable"
                 )
                 raw_positions = raw_telem.get("positions")
@@ -915,14 +916,20 @@ def hydrate_persona_operating_context(
                 resolved_realized = ledger_pnl["realized_pnl"]
                 resolved_unrealized = ledger_pnl["unrealized_pnl"]
                 resolved_pnl = ledger_pnl["pnl"] if ledger_pnl["available"] else None
+                book_after_cutoff = bool(ledger_pnl.get("ledger_book_after_cutoff"))
                 resolved_total_trades = (
-                    ledger_pnl["fill_count"]
-                    if ledger_pnl["fill_count"] is not None
-                    else raw_telem.get("total_trades")
+                    None
+                    if book_after_cutoff
+                    else (
+                        ledger_pnl["fill_count"]
+                        if ledger_pnl["fill_count"] is not None
+                        else raw_telem.get("total_trades")
+                    )
                 )
+                resolved_last_fill = None if book_after_cutoff else raw_telem.get("last_fill")
                 resolved_metrics = {
                     "mark_price": raw_telem.get("mark_price"),
-                    "last_fill": raw_telem.get("last_fill"),
+                    "last_fill": resolved_last_fill,
                     "total_trades": resolved_total_trades,
                     "pnl": resolved_pnl,
                     "realized_pnl": resolved_realized,

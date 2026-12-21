@@ -5017,3 +5017,709 @@ def test_review_r6_stale_valuation_incompatible_fill_count_rejected() -> None:
         assert rp == 195.0 and up == 0.0 and tp == 195.0, f"control/{reader_label}: ({rp}, {up}, {tp})"
     assert bt["equity"] == 100_195.0
     assert bt["cash"] == 100_195.0
+
+
+def test_review_r7_rejected_valuation_suppresses_raw_pnl_fallback_and_recovers() -> None:
+    """PR #9103 R7 Finding 1: rejected pnl_snapshot suppresses raw.pnl fallback and recovers on valid snapshot."""
+    import copy
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import heartbeat
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    def _project_book(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        n: int,
+        rev: int,
+        fill_count: int,
+        realized: float,
+        costs: float,
+        at: str,
+    ) -> None:
+        net = realized - costs
+        hb = heartbeat(
+            {
+                "initial_cash": 100_000.0,
+                "cash": 100_000.0 + net,
+                "fill_count": fill_count,
+                "ledger_revision": rev,
+                "realized_pnl": realized,
+                "total_costs": costs,
+                "positions": [],
+                "binding_lineage": [binding_id],
+                "turnover_by_session": {"2026-12-12": 21_400.0},
+                "unavailable_reason": None,
+            },
+            n=n,
+            at=at,
+            binding=binding_id,
+        )
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+
+    def _project_pnl(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        ev_id: str,
+        pnl: float,
+        cash: float,
+        portfolio_value: float,
+        fill_count: int,
+        valuation_mark_count: int,
+        at: str,
+    ) -> None:
+        store.project_event(
+            {
+                "event_id": ev_id,
+                "event_type": "pnl_snapshot",
+                "created_at": at,
+                "pnl_as_of": at,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {
+                    "pnl": pnl,
+                    "portfolio_value": portfolio_value,
+                    "cash": cash,
+                    "initial_cash": 100_000.0,
+                    "fill_count": fill_count,
+                    "pnl_currency": "TWD",
+                    "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                    "valuation_mark_count": valuation_mark_count,
+                },
+                "metadata": {
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "mark_refs": [],
+                },
+            }
+        )
+
+    def _snapshot(store: RuntimeSummaryProjectionStore) -> dict:
+        raw = copy.deepcopy(next(iter(store._summaries.values())))
+        raw["persona_id"] = persona_id
+        raw["runtime_binding_id"] = binding_id
+        return raw
+
+    def _assert_rejected(
+        label: str,
+        raw: dict,
+        *,
+        expected_reason: str,
+        expected_realized: float,
+        expected_cash: float,
+    ) -> None:
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, reason, curr, rp, up, tp in (
+            (
+                "pm12",
+                pm_sum["ledger_pnl_status"],
+                pm_sum["ledger_pnl_unavailable_reason"],
+                pm_sum["currency"],
+                pm_sum["realized_pnl"],
+                pm_sum["unrealized_pnl"],
+                pm_sum["total_pnl"],
+            ),
+            (
+                "provider",
+                ti["ledger_pnl_status"],
+                ti["ledger_pnl_unavailable_reason"],
+                ti["currency"],
+                ti["realized_pnl"],
+                ti["unrealized_pnl"],
+                ti["pnl"],
+            ),
+            (
+                "readback",
+                bt["ledger_pnl_status"],
+                bt["ledger_pnl_unavailable_reason"],
+                bt["currency"],
+                bt["realized_pnl"],
+                bt["unrealized_pnl"],
+                bt["pnl"],
+            ),
+        ):
+            assert status == "unavailable", f"{label}/{reader_label}: status={status}"
+            assert reason == expected_reason, f"{label}/{reader_label}: reason={reason}"
+            assert curr == "TWD", f"{label}/{reader_label}: curr={curr}"
+            assert rp == expected_realized, f"{label}/{reader_label}: realized_pnl={rp}"
+            assert up is None and tp is None, f"{label}/{reader_label}: leaked up/tp=({up}, {tp})"
+        assert bt["unavailable_reason"] == expected_reason
+        assert bt["cash"] == expected_cash
+        assert bt["equity"] is None
+
+    for case_label, pv, mark_count, expected_reason in (
+        ("invalid_equity", 100_901.0, 0, "invalid_or_cash_flow_adjusted_equity"),
+        ("missing_marks", 100_900.0, 1, "missing_marks"),
+    ):
+        store = RuntimeSummaryProjectionStore(None)
+        _project_book(store, n=1, rev=5, fill_count=2, realized=100.0, costs=5.0, at="2026-12-12T02:00:00Z")
+        _project_pnl(
+            store,
+            ev_id=f"pnl-r7-bad-{case_label}",
+            pnl=900.0,
+            cash=100_900.0,
+            portfolio_value=pv,
+            fill_count=2,
+            valuation_mark_count=mark_count,
+            at="2026-12-12T02:01:00Z",
+        )
+        raw_0201 = _snapshot(store)
+        assert raw_0201["pnl"] == 900.0
+        assert raw_0201["quarter_equity_observations"][0]["status"] == "unknown"
+        assert raw_0201["quarter_equity_observations"][0]["reason"] == expected_reason
+        _assert_rejected(
+            f"{case_label}_0201",
+            raw_0201,
+            expected_reason=expected_reason,
+            expected_realized=95.0,
+            expected_cash=100_095.0,
+        )
+
+        # After 02:02Z rev6 fills=4 net=195, rejected scalar 900 must stay suppressed.
+        _project_book(store, n=2, rev=6, fill_count=4, realized=200.0, costs=5.0, at="2026-12-12T02:02:00Z")
+        raw_0202 = _snapshot(store)
+        assert raw_0202["pnl"] == 900.0
+        assert raw_0202["ledger_book"]["account_facts"]["fill_count"] == 4
+        _assert_rejected(
+            f"{case_label}_0202",
+            raw_0202,
+            expected_reason=expected_reason,
+            expected_realized=195.0,
+            expected_cash=100_195.0,
+        )
+
+        # Recovery control: matching 02:03Z valid fills=4 pnl=195 must recover.
+        _project_pnl(
+            store,
+            ev_id=f"pnl-r7-ok-{case_label}",
+            pnl=195.0,
+            cash=100_195.0,
+            portfolio_value=100_195.0,
+            fill_count=4,
+            valuation_mark_count=0,
+            at="2026-12-12T02:03:00Z",
+        )
+        raw_0203 = _snapshot(store)
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw_0203, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "available", f"{case_label}_0203/{reader_label}: status={status}"
+            assert curr == "TWD", f"{case_label}_0203/{reader_label}: curr={curr}"
+            assert rp == 195.0 and up == 0.0 and tp == 195.0, f"{case_label}_0203/{reader_label}: ({rp}, {up}, {tp})"
+        assert bt["cash"] == 100_195.0
+        assert bt["equity"] == 100_195.0
+
+
+def test_review_r7_future_pnl_snapshot_top_level_currency_respects_cutoff() -> None:
+    """PR #9103 R7 Finding 2: future full pnl_snapshot top-level pnl_currency respects snapshot_at cutoff."""
+    import copy
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import heartbeat
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    def _new_store() -> RuntimeSummaryProjectionStore:
+        store = RuntimeSummaryProjectionStore(None)
+        hb = heartbeat(
+            {
+                "initial_cash": 100_000.0,
+                "cash": 100_095.0,
+                "fill_count": 2,
+                "ledger_revision": 5,
+                "realized_pnl": 100.0,
+                "total_costs": 5.0,
+                "positions": [],
+                "binding_lineage": [binding_id],
+                "turnover_by_session": {"2026-12-12": 21_400.0},
+                "unavailable_reason": None,
+            },
+            n=1,
+            at="2026-12-12T02:00:00Z",
+            binding=binding_id,
+        )
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+        return store
+
+    def _project_pnl(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        ev_id: str,
+        at: str,
+        currency: str | None,
+    ) -> None:
+        metrics: dict = {
+            "pnl": 95.0,
+            "portfolio_value": 100_095.0,
+            "cash": 100_095.0,
+            "initial_cash": 100_000.0,
+            "fill_count": 2,
+            "pnl_period_start_at": "2026-10-01T00:00:00Z",
+            "valuation_mark_count": 0,
+        }
+        if currency is not None:
+            metrics["pnl_currency"] = currency
+        store.project_event(
+            {
+                "event_id": ev_id,
+                "event_type": "pnl_snapshot",
+                "created_at": at,
+                "pnl_as_of": at,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": metrics,
+                "metadata": {
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "mark_refs": [],
+                },
+            }
+        )
+
+    def _snapshot(store: RuntimeSummaryProjectionStore) -> dict:
+        raw = copy.deepcopy(next(iter(store._summaries.values())))
+        raw["persona_id"] = persona_id
+        raw["runtime_binding_id"] = binding_id
+        return raw
+
+    def _assert_no_currency(label: str, raw: dict) -> None:
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, reason, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "unavailable", f"{label}/{reader_label}: status={status}"
+            assert reason == "no_currency_fact", f"{label}/{reader_label}: reason={reason}"
+            assert curr is None, f"{label}/{reader_label}: curr={curr}"
+            assert rp is None and up is None and tp is None, f"{label}/{reader_label}: leaked ({rp}, {up}, {tp})"
+
+    def _assert_twd_available(label: str, raw: dict) -> None:
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "available", f"{label}/{reader_label}: status={status}"
+            assert curr == "TWD", f"{label}/{reader_label}: curr={curr}"
+            assert rp == 95.0 and up == 0.0 and tp == 95.0, f"{label}/{reader_label}: ({rp}, {up}, {tp})"
+
+    # 2a: 02:01Z absent currency control + 04:00Z full pnl_snapshot with TWD
+    store_2a = _new_store()
+    _project_pnl(store_2a, ev_id="pnl-r7-2a-0201", at="2026-12-12T02:01:00Z", currency=None)
+    _assert_no_currency("2a_control_0201", _snapshot(store_2a))
+    _project_pnl(store_2a, ev_id="pnl-r7-2a-0400", at="2026-12-12T04:00:00Z", currency="TWD")
+    raw_2a_future = _snapshot(store_2a)
+    assert raw_2a_future["pnl_currency"] == "TWD"
+    assert raw_2a_future["pnl_at"] == "2026-12-12T04:00:00Z"
+    _assert_no_currency("2a_future_0400_twd", raw_2a_future)
+
+    # 2b: 02:01Z TWD control + 04:00Z full pnl_snapshot with USD
+    store_2b = _new_store()
+    _project_pnl(store_2b, ev_id="pnl-r7-2b-0201", at="2026-12-12T02:01:00Z", currency="TWD")
+    _assert_twd_available("2b_control_0201", _snapshot(store_2b))
+    _project_pnl(store_2b, ev_id="pnl-r7-2b-0400", at="2026-12-12T04:00:00Z", currency="USD")
+    raw_2b_future = _snapshot(store_2b)
+    assert raw_2b_future["pnl_currency"] == "USD"
+    assert raw_2b_future["pnl_at"] == "2026-12-12T04:00:00Z"
+    _assert_twd_available("2b_future_0400_usd", raw_2b_future)
+
+
+def test_review_r7_future_ledger_book_event_time_respects_cutoff() -> None:
+    """PR #9103 R7 Finding 3: ledger_book.event_time after snapshot_at fails closed without leaking future facts."""
+    import copy
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import ROW_2330, heartbeat
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    def _project_book(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        n: int,
+        rev: int,
+        fill_count: int,
+        realized: float,
+        costs: float,
+        at: str,
+        cash: float | None = None,
+        rows: tuple = (),
+    ) -> None:
+        net = realized - costs
+        hb = heartbeat(
+            {
+                "initial_cash": 100_000.0,
+                "cash": 100_000.0 + net if cash is None else cash,
+                "fill_count": fill_count,
+                "ledger_revision": rev,
+                "realized_pnl": realized,
+                "total_costs": costs,
+                "positions": [dict(r) for r in rows],
+                "binding_lineage": [binding_id],
+                "turnover_by_session": {"2026-12-12": 21_400.0},
+                "unavailable_reason": None,
+            },
+            n=n,
+            at=at,
+            binding=binding_id,
+        )
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+
+    def _project_pnl(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        ev_id: str,
+        pnl: float,
+        fill_count: int,
+        at: str,
+    ) -> None:
+        eq = 100_000.0 + pnl
+        store.project_event(
+            {
+                "event_id": ev_id,
+                "event_type": "pnl_snapshot",
+                "created_at": at,
+                "pnl_as_of": at,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {
+                    "pnl": pnl,
+                    "portfolio_value": eq,
+                    "cash": eq,
+                    "initial_cash": 100_000.0,
+                    "fill_count": fill_count,
+                    "pnl_currency": "TWD",
+                    "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                    "valuation_mark_count": 0,
+                },
+                "metadata": {
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "mark_refs": [],
+                },
+            }
+        )
+
+    def _snapshot(store: RuntimeSummaryProjectionStore) -> dict:
+        raw = copy.deepcopy(next(iter(store._summaries.values())))
+        raw["persona_id"] = persona_id
+        raw["runtime_binding_id"] = binding_id
+        return raw
+
+    # Case 3a: 02:00Z rev5, 02:01Z valuation, 04:00Z rev6 flat book (no new valuation)
+    store = RuntimeSummaryProjectionStore(None)
+    _project_book(store, n=1, rev=5, fill_count=2, realized=100.0, costs=5.0, at="2026-12-12T02:00:00Z")
+    _project_pnl(store, ev_id="pnl-r7-3a-0201", pnl=95.0, fill_count=2, at="2026-12-12T02:01:00Z")
+    _project_book(store, n=2, rev=6, fill_count=4, realized=200.0, costs=5.0, at="2026-12-12T04:00:00Z")
+    raw_future_flat = _snapshot(store)
+    assert raw_future_flat["ledger_book"]["event_time"] == "2026-12-12T04:00:00Z"
+
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw_future_flat, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    for reader_label, status, reason, rp, up, tp in (
+        ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+        ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+        ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+    ):
+        assert status == "unavailable", f"3a/{reader_label}: status={status}"
+        assert reason == "ledger_book_after_snapshot_cutoff", f"3a/{reader_label}: reason={reason}"
+        assert rp is None and up is None and tp is None, f"3a/{reader_label}: leaked ({rp}, {up}, {tp})"
+    assert ti["cash"] is None and ti["ledger_revision"] is None and ti["total_trades"] is None
+    assert bt["cash"] is None and bt["equity"] is None and bt["ledger_revision"] is None
+    assert bt["unavailable_reason"] == "ledger_book_after_snapshot_cutoff"
+
+    # Case 3b: future 04:00Z open-position book must not leak position facts at 03:00Z cutoff
+    store_pos = RuntimeSummaryProjectionStore(None)
+    _project_book(store_pos, n=1, rev=5, fill_count=2, realized=100.0, costs=5.0, at="2026-12-12T02:00:00Z")
+    _project_pnl(store_pos, ev_id="pnl-r7-3b-0201", pnl=95.0, fill_count=2, at="2026-12-12T02:01:00Z")
+    _project_book(
+        store_pos,
+        n=2,
+        rev=6,
+        fill_count=3,
+        realized=0.0,
+        costs=30.495,
+        at="2026-12-12T04:00:00Z",
+        cash=78_569.505,
+        rows=(ROW_2330,),
+    )
+    raw_future_pos = _snapshot(store_pos)
+    _mgmt_p, pm12_p, ti_p, rb_p = _r2_run_all_readers(binding, raw_future_pos, snap=snap)
+    pm_sum_p = pm12_p["data"]["summary"]
+    bt_p = rb_p["binding_telemetry"]
+    assert pm_sum_p["ledger_pnl_status"] == "unavailable"
+    assert pm_sum_p["ledger_pnl_unavailable_reason"] == "ledger_book_after_snapshot_cutoff"
+    assert all(
+        row["instrument_key"] == "unassigned"
+        and row["instrument_id"] is None
+        and row["symbol"] == ""
+        and row["realized_pnl"] is None
+        and row["unrealized_pnl"] is None
+        and row["total_pnl"] is None
+        and row["ledger_pnl_status"] == "unavailable"
+        and row["ledger_pnl_unavailable_reason"] == "ledger_book_after_snapshot_cutoff"
+        for row in pm_sum_p["instrument_breakdown"]
+    ), f"3b/pm12 leaked position breakdown: {pm_sum_p['instrument_breakdown']}"
+    assert pm_sum_p["realized_pnl"] is None and pm_sum_p["unrealized_pnl"] is None and pm_sum_p["total_pnl"] is None
+    assert ti_p["positions"] is None
+    assert ti_p["cash"] is None and ti_p["ledger_revision"] is None and ti_p["total_trades"] is None
+    assert ti_p["ledger_pnl_unavailable_reason"] == "ledger_book_after_snapshot_cutoff"
+    assert rb_p["positions"] == []
+    assert bt_p["cash"] is None and bt_p["equity"] is None and bt_p["ledger_revision"] is None
+    assert bt_p["unavailable_reason"] == "ledger_book_after_snapshot_cutoff"
+
+    # Positive control at 05:00Z with matching 04:01Z valuation
+    _project_pnl(store, ev_id="pnl-r7-3c-0401", pnl=195.0, fill_count=4, at="2026-12-12T04:01:00Z")
+    raw_0500 = _snapshot(store)
+    _mgmt_ok, pm12_ok, ti_ok, rb_ok = _r2_run_all_readers(binding, raw_0500, snap="2026-12-12T05:00:00Z")
+    pm_sum_ok = pm12_ok["data"]["summary"]
+    bt_ok = rb_ok["binding_telemetry"]
+    for reader_label, status, curr, rp, up, tp in (
+        ("pm12", pm_sum_ok["ledger_pnl_status"], pm_sum_ok["currency"], pm_sum_ok["realized_pnl"], pm_sum_ok["unrealized_pnl"], pm_sum_ok["total_pnl"]),
+        ("provider", ti_ok["ledger_pnl_status"], ti_ok["currency"], ti_ok["realized_pnl"], ti_ok["unrealized_pnl"], ti_ok["pnl"]),
+        ("readback", bt_ok["ledger_pnl_status"], bt_ok["currency"], bt_ok["realized_pnl"], bt_ok["unrealized_pnl"], bt_ok["pnl"]),
+    ):
+        assert status == "available", f"3c/{reader_label}: status={status}"
+        assert curr == "TWD", f"3c/{reader_label}: curr={curr}"
+        assert rp == 195.0 and up == 0.0 and tp == 195.0, f"3c/{reader_label}: ({rp}, {up}, {tp})"
+    assert bt_ok["cash"] == 100_195.0 and bt_ok["equity"] == 100_195.0
+
+
+def test_review_r7_valuation_funding_reconciled_against_account_facts() -> None:
+    """PR #9103 R7 Finding 4: reconcile valuation initial_cash/cash/flat-equity against account_facts."""
+    import copy
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import heartbeat
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    def _new_store() -> RuntimeSummaryProjectionStore:
+        store = RuntimeSummaryProjectionStore(None)
+        hb = heartbeat(
+            {
+                "initial_cash": 100_000.0,
+                "cash": 100_095.0,
+                "fill_count": 2,
+                "ledger_revision": 5,
+                "realized_pnl": 100.0,
+                "total_costs": 5.0,
+                "positions": [],
+                "binding_lineage": [binding_id],
+                "turnover_by_session": {"2026-12-12": 21_400.0},
+                "unavailable_reason": None,
+            },
+            n=1,
+            at="2026-12-12T02:00:00Z",
+            binding=binding_id,
+        )
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+        return store
+
+    def _project_pnl(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        ev_id: str,
+        initial_cash: float,
+        pnl: float,
+        cash: float,
+        portfolio_value: float,
+        at: str,
+    ) -> None:
+        store.project_event(
+            {
+                "event_id": ev_id,
+                "event_type": "pnl_snapshot",
+                "created_at": at,
+                "pnl_as_of": at,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {
+                    "pnl": pnl,
+                    "portfolio_value": portfolio_value,
+                    "cash": cash,
+                    "initial_cash": initial_cash,
+                    "fill_count": 2,
+                    "pnl_currency": "TWD",
+                    "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                    "valuation_mark_count": 0,
+                },
+                "metadata": {
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "mark_refs": [],
+                },
+            }
+        )
+
+    def _snapshot(store: RuntimeSummaryProjectionStore) -> dict:
+        raw = copy.deepcopy(next(iter(store._summaries.values())))
+        raw["persona_id"] = persona_id
+        raw["runtime_binding_id"] = binding_id
+        return raw
+
+    for label, init_cash, pnl, cash, pv, expected_reason in (
+        ("4a_init_200k_pnl_95", 200_000.0, 95.0, 200_095.0, 200_095.0, "valuation_initial_cash_mismatch"),
+        ("4b_init_200k_pnl_900", 200_000.0, 900.0, 200_900.0, 200_900.0, "valuation_initial_cash_mismatch"),
+        ("4c_init_100k_cash_900", 100_000.0, 900.0, 100_900.0, 100_900.0, "valuation_cash_mismatch"),
+    ):
+        store = _new_store()
+        _project_pnl(
+            store,
+            ev_id=f"pnl-r7-{label}",
+            initial_cash=init_cash,
+            pnl=pnl,
+            cash=cash,
+            portfolio_value=pv,
+            at="2026-12-12T02:01:00Z",
+        )
+        raw = _snapshot(store)
+        assert raw["quarter_equity_observations"][0]["status"] == "known"
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, reason, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "unavailable", f"{label}/{reader_label}: status={status}"
+            assert reason == expected_reason, f"{label}/{reader_label}: reason={reason}"
+            assert rp == 95.0, f"{label}/{reader_label}: realized_pnl={rp}"
+            assert up is None and tp is None, f"{label}/{reader_label}: leaked ({up}, {tp})"
+        assert bt["unavailable_reason"] == expected_reason
+        assert bt["cash"] == 100_095.0
+        assert bt["equity"] is None
+
+    # Control: matching 02:02Z valuation recovers cleanly
+    ctrl_store = _new_store()
+    _project_pnl(
+        ctrl_store,
+        ev_id="pnl-r7-4d-ok",
+        initial_cash=100_000.0,
+        pnl=95.0,
+        cash=100_095.0,
+        portfolio_value=100_095.0,
+        at="2026-12-12T02:02:00Z",
+    )
+    raw_ok = _snapshot(ctrl_store)
+    _mgmt_ok, pm12_ok, ti_ok, rb_ok = _r2_run_all_readers(binding, raw_ok, snap=snap)
+    pm_sum_ok = pm12_ok["data"]["summary"]
+    bt_ok = rb_ok["binding_telemetry"]
+    for reader_label, status, curr, rp, up, tp in (
+        ("pm12", pm_sum_ok["ledger_pnl_status"], pm_sum_ok["currency"], pm_sum_ok["realized_pnl"], pm_sum_ok["unrealized_pnl"], pm_sum_ok["total_pnl"]),
+        ("provider", ti_ok["ledger_pnl_status"], ti_ok["currency"], ti_ok["realized_pnl"], ti_ok["unrealized_pnl"], ti_ok["pnl"]),
+        ("readback", bt_ok["ledger_pnl_status"], bt_ok["currency"], bt_ok["realized_pnl"], bt_ok["unrealized_pnl"], bt_ok["pnl"]),
+    ):
+        assert status == "available", f"4d/{reader_label}: status={status}"
+        assert curr == "TWD", f"4d/{reader_label}: curr={curr}"
+        assert rp == 95.0 and up == 0.0 and tp == 95.0, f"4d/{reader_label}: ({rp}, {up}, {tp})"
+    assert bt_ok["cash"] == 100_095.0
+    assert bt_ok["equity"] == 100_095.0
