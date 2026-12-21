@@ -18,9 +18,11 @@ from services.control_plane.bff.agora.performance.service import (
     explicit_binding_ids_of,
     read_agora_ledger_pnl_facts,
     resolve_ledger_position_pnl_detail,
+    resolve_position_mark_cutoff_reason,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
     binding_id_of,
+    parse_rfc3339,
 )
 
 
@@ -878,11 +880,17 @@ def hydrate_persona_operating_context(
                         )
                         pos_pnl_reason = pos_realized_reason or pos_unrealized_reason
                         pos_kind = pos.get("kind") or pos.get("instrument_kind")
-                        pos_mark_price = (
-                            pos.get("mark_price")
-                            if pos.get("mark_price") is not None or raw_telem.get("positions_source") == "ledger_book"
-                            else raw_telem.get("mark_price")
-                        )
+                        pos_mark_cutoff_reason = resolve_position_mark_cutoff_reason(pos, ledger_pnl)
+                        if pos_mark_cutoff_reason is not None:
+                            pos_mark_price = None
+                            pos_mark_as_of = None
+                        else:
+                            pos_mark_price = (
+                                pos.get("mark_price")
+                                if pos.get("mark_price") is not None or raw_telem.get("positions_source") == "ledger_book"
+                                else raw_telem.get("mark_price")
+                            )
+                            pos_mark_as_of = pos.get("mark_as_of") or raw_telem.get("mark_as_of") or raw_telem.get("updated_at")
                         bounded_positions.append({
                             "symbol": pos.get("symbol") or pos.get("instrument"),
                             "instrument_id": pos.get("instrument_id"),
@@ -894,7 +902,7 @@ def hydrate_persona_operating_context(
                             "quantity": pos.get("quantity") if pos.get("quantity") is not None else pos.get("net_quantity"),
                             "avg_entry_price": pos.get("avg_entry_price") if pos.get("avg_entry_price") is not None else pos.get("entry_price"),
                             "mark_price": pos_mark_price,
-                            "mark_as_of": pos.get("mark_as_of") or raw_telem.get("mark_as_of") or raw_telem.get("updated_at"),
+                            "mark_as_of": pos_mark_as_of,
                             "unrealized_pnl": pos_unrealized,
                             "realized_pnl": pos_realized,
                             "pnl_status": "available" if pos_pnl_reason is None else "unavailable",
@@ -927,8 +935,21 @@ def hydrate_persona_operating_context(
                     )
                 )
                 resolved_last_fill = None if book_after_cutoff else raw_telem.get("last_fill")
+                cutoff_dt = parse_rfc3339(cutoff) if cutoff else None
+                raw_top_mark_as_of = raw_telem.get("mark_as_of")
+                top_mark_after_cutoff = bool(book_after_cutoff)
+                if not top_mark_after_cutoff and cutoff_dt is not None and raw_top_mark_as_of not in (None, ""):
+                    top_mark_dt = parse_rfc3339(raw_top_mark_as_of)
+                    if top_mark_dt is None or top_mark_dt > cutoff_dt:
+                        top_mark_after_cutoff = True
+                resolved_top_mark_price = None if top_mark_after_cutoff else raw_telem.get("mark_price")
+                resolved_top_mark_as_of = (
+                    None
+                    if top_mark_after_cutoff
+                    else (raw_top_mark_as_of or raw_telem.get("updated_at"))
+                )
                 resolved_metrics = {
-                    "mark_price": raw_telem.get("mark_price"),
+                    "mark_price": resolved_top_mark_price,
                     "last_fill": resolved_last_fill,
                     "total_trades": resolved_total_trades,
                     "pnl": resolved_pnl,
@@ -958,7 +979,7 @@ def hydrate_persona_operating_context(
                     "positions": bounded_positions,
                     "position_snapshot_refs": telemetry_pos_refs,
                     "mark_price": resolved_metrics["mark_price"],
-                    "mark_as_of": raw_telem.get("mark_as_of") or raw_telem.get("updated_at"),
+                    "mark_as_of": resolved_top_mark_as_of,
                     "mark_source_ref": raw_telem.get("mark_source_ref") or f"telemetry:{active_runtime_id}",
                     "last_fill": resolved_metrics["last_fill"],
                     "total_trades": resolved_total_trades,

@@ -854,6 +854,9 @@ def _unavailable_ledger_pnl(
     valuation_pnl: Optional[float] = None,
     initial_cash: Optional[float] = None,
     fill_count: Optional[int] = None,
+    snapshot_at: Optional[str] = None,
+    future_mark_reasons_by_key: Optional[Mapping[str, str]] = None,
+    raw_pnl_after_cutoff: bool = False,
 ) -> Dict[str, Any]:
     reasons = {
         field: reason
@@ -887,6 +890,9 @@ def _unavailable_ledger_pnl(
         "fill_count": None if scope_mismatch else fill_count,
         "account_facts": None,
         "unavailable_reasons": reasons,
+        "snapshot_at": snapshot_at,
+        "_future_mark_reasons_by_key": dict(future_mark_reasons_by_key or {}),
+        "_raw_pnl_after_cutoff": bool(raw_pnl_after_cutoff),
     }
 
 
@@ -996,6 +1002,253 @@ def _mark_matches_scope_and_cutoff(
             if mark_at is None or mark_at > snapshot_dt:
                 return False
     return True
+
+
+_FUTURE_MARK_POSITION_KEYS = frozenset(
+    {
+        "mark_price",
+        "market_price",
+        "last_price",
+        "mark",
+        "mark_as_of",
+        "marked_at",
+        "mark_source_ref",
+        "mark_observed_at",
+        "mark_lineage",
+        "mark_calendar_evidence",
+        "last_known_mark_price",
+        "last_known_mark_as_of",
+        "last_known_mark_source_ref",
+        "last_known_mark_observed_at",
+        "last_known_mark_lineage",
+        "last_known_mark_calendar_evidence",
+        "market_value",
+        "value",
+        "notional",
+        "gross_notional",
+        "exposure",
+        "gross_exposure",
+        "unrealized_pnl",
+        "total_pnl",
+        "pnl",
+        "realized_plus_unrealized_pnl",
+        "mark_stale",
+        "mark_unavailable_reason",
+    }
+)
+_FUTURE_MARK_POSITION_CURRENCY_KEYS = frozenset(
+    {"currency", "quote_currency", "pnl_currency", "pnl_currency_status"}
+)
+_POSITION_VALUATION_INDICATOR_KEYS = frozenset(
+    {"mark_price", "market_price", "last_price", "mark", "market_value", "value", "unrealized_pnl"}
+)
+
+
+def _position_lookup_keys(
+    position: Mapping[str, Any],
+    *,
+    fallback_symbol: str = "",
+) -> Tuple[str, ...]:
+    pos_inst = _clean_ledger_id(position.get("instrument_id"))
+    pos_sym = _clean_ledger_id(
+        position.get("symbol") or position.get("instrument") or position.get("ticker") or fallback_symbol
+    )
+    pos_kind = _clean_ledger_id(position.get("kind") or position.get("instrument_kind")).lower()
+    if pos_kind == "stock_future" and pos_inst:
+        return (pos_inst,)
+    keys: List[str] = []
+    if pos_sym:
+        keys.append(pos_sym)
+    if pos_inst and pos_inst not in keys:
+        keys.append(pos_inst)
+    return tuple(keys)
+
+
+def _explicit_mark_timestamp_reason(
+    raw_mark_at: Any,
+    snapshot_dt: datetime,
+) -> Optional[str]:
+    if raw_mark_at in (None, ""):
+        return None
+    mark_dt = parse_rfc3339(raw_mark_at)
+    if mark_dt is None:
+        return "mark_as_of_invalid"
+    if mark_dt > snapshot_dt:
+        return "mark_after_snapshot_cutoff"
+    return None
+
+
+def _collect_future_mark_reasons_by_key(
+    raw: Optional[Mapping[str, Any]],
+    snapshot_dt: Optional[datetime],
+) -> Dict[str, str]:
+    """Index position keys whose projected or stored mark timestamps exceed snapshot_dt."""
+    if snapshot_dt is None or not isinstance(raw, Mapping):
+        return {}
+    reasons: Dict[str, str] = {}
+    raw_marks = raw.get("_marks_by_symbol")
+    if isinstance(raw_marks, Mapping):
+        for mark_key, mark in raw_marks.items():
+            if not isinstance(mark, Mapping):
+                continue
+            reason = _explicit_mark_timestamp_reason(
+                mark.get("as_of") or mark.get("mark_as_of") or mark.get("at"),
+                snapshot_dt,
+            )
+            if reason is not None:
+                clean_key = _clean_ledger_id(mark_key)
+                if clean_key:
+                    reasons[clean_key] = reason
+                mark_sym = _clean_ledger_id(mark.get("symbol"))
+                if mark_sym:
+                    reasons.setdefault(mark_sym, reason)
+
+    perf = raw.get("performance_telemetry") if isinstance(raw.get("performance_telemetry"), Mapping) else None
+    for container in (raw, perf):
+        if not isinstance(container, Mapping):
+            continue
+        pos_items: List[Mapping[str, Any]] = []
+        for key in _TELEMETRY_POSITION_COLLECTION_KEYS:
+            pos_items.extend(_iter_position_mappings(container.get(key), preserve_map_symbol=True))
+        for key in _TELEMETRY_SINGLE_POSITION_KEYS:
+            value = container.get(key)
+            if isinstance(value, Mapping):
+                pos_items.append(value)
+        for pos in pos_items:
+            raw_mark_obj = pos.get("mark") if isinstance(pos.get("mark"), Mapping) else {}
+            pos_reason: Optional[str] = None
+            for candidate in (
+                pos.get("mark_as_of"),
+                pos.get("marked_at"),
+                pos.get("last_known_mark_as_of"),
+                raw_mark_obj.get("as_of"),
+                raw_mark_obj.get("mark_as_of"),
+                raw_mark_obj.get("at"),
+            ):
+                pos_reason = _explicit_mark_timestamp_reason(candidate, snapshot_dt)
+                if pos_reason is not None:
+                    break
+            if pos_reason is not None:
+                for k in _position_lookup_keys(pos):
+                    reasons[k] = pos_reason
+    return reasons
+
+
+def _position_mark_cutoff_reason(
+    position: Mapping[str, Any],
+    snapshot_dt: Optional[datetime],
+    *,
+    future_mark_reasons_by_key: Optional[Mapping[str, str]] = None,
+    raw_pnl_after_cutoff: bool = False,
+    fallback_symbol: str = "",
+) -> Optional[str]:
+    """Return an unavailable reason when a position's mark cannot be used at snapshot_dt."""
+    if snapshot_dt is None or not isinstance(position, Mapping):
+        return None
+    raw_mark_obj = position.get("mark") if isinstance(position.get("mark"), Mapping) else {}
+    saw_explicit_ts = False
+    for candidate in (
+        position.get("mark_as_of"),
+        position.get("marked_at"),
+        position.get("last_known_mark_as_of"),
+        raw_mark_obj.get("as_of"),
+        raw_mark_obj.get("mark_as_of"),
+        raw_mark_obj.get("at"),
+    ):
+        if candidate in (None, ""):
+            continue
+        saw_explicit_ts = True
+        reason = _explicit_mark_timestamp_reason(candidate, snapshot_dt)
+        if reason is not None:
+            return reason
+    if not saw_explicit_ts:
+        if future_mark_reasons_by_key:
+            for key in _position_lookup_keys(position, fallback_symbol=fallback_symbol):
+                mapped = _clean_ledger_id(future_mark_reasons_by_key.get(key))
+                if mapped:
+                    return mapped
+        if raw_pnl_after_cutoff and any(
+            position.get(k) is not None for k in _POSITION_VALUATION_INDICATOR_KEYS
+        ):
+            return "mark_after_snapshot_cutoff"
+    return None
+
+
+def resolve_position_mark_cutoff_reason(
+    position: Mapping[str, Any],
+    ledger_pnl: Optional[Mapping[str, Any]],
+) -> Optional[str]:
+    """Public helper returning cutoff rejection reason for a projected position mark."""
+    if not isinstance(position, Mapping) or not isinstance(ledger_pnl, Mapping):
+        return None
+    snapshot_dt = parse_rfc3339(ledger_pnl.get("snapshot_at")) if ledger_pnl.get("snapshot_at") else None
+    if snapshot_dt is None:
+        return None
+    future_reasons = (
+        ledger_pnl.get("_future_mark_reasons_by_key")
+        if isinstance(ledger_pnl.get("_future_mark_reasons_by_key"), Mapping)
+        else None
+    )
+    return _position_mark_cutoff_reason(
+        position,
+        snapshot_dt,
+        future_mark_reasons_by_key=future_reasons,
+        raw_pnl_after_cutoff=bool(ledger_pnl.get("_raw_pnl_after_cutoff")),
+    )
+
+
+def _strip_future_mark_from_position(pos: Mapping[str, Any]) -> Dict[str, Any]:
+    drop_keys = _FUTURE_MARK_POSITION_KEYS | _FUTURE_MARK_POSITION_CURRENCY_KEYS
+    return {k: v for k, v in pos.items() if k not in drop_keys}
+
+
+def _sanitize_position_value_for_cutoff(
+    value: Any,
+    snapshot_dt: datetime,
+    *,
+    future_mark_reasons_by_key: Mapping[str, str],
+    raw_pnl_after_cutoff: bool,
+) -> Any:
+    if isinstance(value, Mapping):
+        sanitized_map: Dict[Any, Any] = {}
+        for sym_key, item in value.items():
+            if isinstance(item, Mapping):
+                if (
+                    _position_mark_cutoff_reason(
+                        item,
+                        snapshot_dt,
+                        future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+                        fallback_symbol=str(sym_key),
+                    )
+                    is not None
+                ):
+                    sanitized_map[sym_key] = _strip_future_mark_from_position(item)
+                else:
+                    sanitized_map[sym_key] = item
+            else:
+                sanitized_map[sym_key] = item
+        return sanitized_map
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        sanitized_list: List[Any] = []
+        for item in value:
+            if isinstance(item, Mapping):
+                if (
+                    _position_mark_cutoff_reason(
+                        item,
+                        snapshot_dt,
+                        future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+                    )
+                    is not None
+                ):
+                    sanitized_list.append(_strip_future_mark_from_position(item))
+                else:
+                    sanitized_list.append(item)
+            else:
+                sanitized_list.append(item)
+        return sanitized_list
+    return value
 
 
 def _agora_mark_valuation_identity(raw_marks: Any) -> Any:
@@ -1304,6 +1557,86 @@ def _resolve_raw_telemetry_currency(
                     for k, v in metrics_map.items()
                     if k not in ("pnl_currency", "pnl_currency_status", "currency", "pnl", "pnl_at", "pnl_as_of")
                 }
+        future_mark_reasons_by_key = _collect_future_mark_reasons_by_key(raw, snapshot_dt)
+        raw_pnl_after_cutoff = bool(raw_pnl_at_dt is not None and raw_pnl_at_dt > snapshot_dt)
+        for pos_key in _TELEMETRY_POSITION_COLLECTION_KEYS:
+            if pos_key in filtered_raw:
+                filtered_raw[pos_key] = _sanitize_position_value_for_cutoff(
+                    filtered_raw[pos_key],
+                    snapshot_dt,
+                    future_mark_reasons_by_key=future_mark_reasons_by_key,
+                    raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+                )
+        for pos_key in _TELEMETRY_SINGLE_POSITION_KEYS:
+            single_pos = filtered_raw.get(pos_key)
+            if isinstance(single_pos, Mapping) and (
+                _position_mark_cutoff_reason(
+                    single_pos,
+                    snapshot_dt,
+                    future_mark_reasons_by_key=future_mark_reasons_by_key,
+                    raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+                )
+                is not None
+            ):
+                filtered_raw[pos_key] = _strip_future_mark_from_position(single_pos)
+        raw_perf = filtered_raw.get("performance_telemetry")
+        if isinstance(raw_perf, Mapping):
+            sanitized_perf = dict(raw_perf)
+            for pos_key in _TELEMETRY_POSITION_COLLECTION_KEYS:
+                if pos_key in sanitized_perf:
+                    sanitized_perf[pos_key] = _sanitize_position_value_for_cutoff(
+                        sanitized_perf[pos_key],
+                        snapshot_dt,
+                        future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+                    )
+            for pos_key in _TELEMETRY_SINGLE_POSITION_KEYS:
+                single_pos = sanitized_perf.get(pos_key)
+                if isinstance(single_pos, Mapping) and (
+                    _position_mark_cutoff_reason(
+                        single_pos,
+                        snapshot_dt,
+                        future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+                    )
+                    is not None
+                ):
+                    sanitized_perf[pos_key] = _strip_future_mark_from_position(single_pos)
+            filtered_raw["performance_telemetry"] = sanitized_perf
+        raw_by_underlying = filtered_raw.get("positions_by_underlying")
+        if isinstance(raw_by_underlying, Mapping):
+            sanitized_by_underlying: Dict[Any, Any] = {}
+            for sym_key, group in raw_by_underlying.items():
+                if isinstance(group, Mapping) and isinstance(group.get("instruments"), list):
+                    sanitized_instruments: List[Any] = []
+                    for inst in group["instruments"]:
+                        if isinstance(inst, Mapping) and (
+                            _position_mark_cutoff_reason(
+                                inst,
+                                snapshot_dt,
+                                future_mark_reasons_by_key=future_mark_reasons_by_key,
+                                raw_pnl_after_cutoff=False,
+                                fallback_symbol=str(sym_key),
+                            )
+                            is not None
+                        ):
+                            sanitized_instruments.append(_strip_future_mark_from_position(inst))
+                        else:
+                            sanitized_instruments.append(inst)
+                    sanitized_by_underlying[sym_key] = {**group, "instruments": sanitized_instruments}
+                else:
+                    sanitized_by_underlying[sym_key] = group
+            filtered_raw["positions_by_underlying"] = sanitized_by_underlying
+        if isinstance(filtered_raw.get("summary"), Mapping):
+            raw_sum_map = filtered_raw["summary"]
+            sum_at_val = raw_sum_map.get("pnl_at") or raw_sum_map.get("pnl_as_of")
+            sum_at_dt = parse_rfc3339(sum_at_val) if sum_at_val not in (None, "") else None
+            if sum_at_dt is not None and sum_at_dt > snapshot_dt:
+                filtered_raw["summary"] = {
+                    k: v
+                    for k, v in raw_sum_map.items()
+                    if k not in ("pnl_currency", "pnl_currency_status", "currency")
+                }
 
     currency, currency_status, currency_reason = resolve_ledger_pnl_currency(
         filtered_raw, binding_id=clean_bid or None
@@ -1339,7 +1672,7 @@ def _resolve_raw_telemetry_currency(
     ):
         _add_curr(candidate)
 
-    raw_summary = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {}
+    raw_summary = filtered_raw.get("summary") if isinstance(filtered_raw.get("summary"), Mapping) else {}
     if _clean_ledger_id(raw_summary.get("pnl_currency_status")).lower() == "mixed":
         has_mixed = True
     for candidate in (raw_summary.get("pnl_currency"), raw_summary.get("currency")):
@@ -1353,7 +1686,7 @@ def _resolve_raw_telemetry_currency(
         _add_curr(ref.get("quote_currency"))
         _add_curr(ref.get("currency"))
 
-    for pos in collect_all_telemetry_position_records(raw, facts):
+    for pos in collect_all_telemetry_position_records(filtered_raw, facts):
         if _clean_ledger_id(pos.get("pnl_currency_status")).lower() == "mixed":
             has_mixed = True
         for candidate in (
@@ -1521,6 +1854,23 @@ def read_agora_ledger_pnl_facts(
     if not isinstance(raw, Mapping) or not raw:
         return _unavailable_ledger_pnl("telemetry_unavailable")
 
+    snapshot_dt = parse_rfc3339(snapshot_at) if snapshot_at else None
+    snapshot_at_norm: Optional[str] = (
+        iso_z(snapshot_dt) if snapshot_dt is not None else (_clean_ledger_id(snapshot_at) or None)
+    )
+    future_mark_reasons_by_key = _collect_future_mark_reasons_by_key(raw, snapshot_dt)
+    raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
+    raw_pnl_after_cutoff = bool(snapshot_dt is not None and raw_pnl_at is not None and raw_pnl_at > snapshot_dt)
+
+    def _unavailable(reason: str, **kwargs: Any) -> Dict[str, Any]:
+        return _unavailable_ledger_pnl(
+            reason,
+            snapshot_at=snapshot_at_norm,
+            future_mark_reasons_by_key=future_mark_reasons_by_key,
+            raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+            **kwargs,
+        )
+
     book = raw.get("ledger_book") if isinstance(raw.get("ledger_book"), Mapping) else None
     pa = book.get("paper_account") if isinstance(book, Mapping) and isinstance(book.get("paper_account"), Mapping) else {}
     raw_facts = (
@@ -1554,7 +1904,7 @@ def read_agora_ledger_pnl_facts(
         if val
     }
     if len(tenant_ids) > 1:
-        return _unavailable_ledger_pnl("account_tenant_mismatch", scope_mismatch=True)
+        return _unavailable("account_tenant_mismatch", scope_mismatch=True)
 
     runtime_ids = {
         val
@@ -1567,7 +1917,7 @@ def read_agora_ledger_pnl_facts(
         if val
     }
     if len(runtime_ids) > 1:
-        return _unavailable_ledger_pnl("account_runtime_mismatch", scope_mismatch=True)
+        return _unavailable("account_runtime_mismatch", scope_mismatch=True)
 
     pool_ids = {
         val
@@ -1586,7 +1936,7 @@ def read_agora_ledger_pnl_facts(
         if val
     }
     if len(pool_ids) > 1:
-        return _unavailable_ledger_pnl("account_pool_mismatch", scope_mismatch=True)
+        return _unavailable("account_pool_mismatch", scope_mismatch=True)
 
     persona_ids = {
         val
@@ -1603,7 +1953,7 @@ def read_agora_ledger_pnl_facts(
         if val
     }
     if len(persona_ids) > 1:
-        return _unavailable_ledger_pnl("account_persona_mismatch", scope_mismatch=True)
+        return _unavailable("account_persona_mismatch", scope_mismatch=True)
 
     effective_tenant = (
         exp_tenant
@@ -1654,7 +2004,7 @@ def read_agora_ledger_pnl_facts(
         if val
     }
     if len(binding_ids) > 1:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "binding_mismatch",
             scope_mismatch=True,
             binding_id=effective_bid or None,
@@ -1662,7 +2012,7 @@ def read_agora_ledger_pnl_facts(
 
     pa_deployment_mode = _clean_ledger_id(pa.get("deployment_mode")).lower()
     if pa_deployment_mode and pa_deployment_mode != "paper":
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "paper_account_deployment_mode_mismatch",
             scope_mismatch=True,
             binding_id=effective_bid or None,
@@ -1675,13 +2025,13 @@ def read_agora_ledger_pnl_facts(
             or not raw_lineage
             or any(not isinstance(item, str) or not item.strip() for item in raw_lineage)
         ):
-            return _unavailable_ledger_pnl(
+            return _unavailable(
                 "binding_lineage_invalid",
                 scope_mismatch=True,
                 binding_id=effective_bid or None,
             )
         if effective_bid and raw_lineage[-1].strip() != effective_bid:
-            return _unavailable_ledger_pnl(
+            return _unavailable(
                 "binding_mismatch",
                 scope_mismatch=True,
                 binding_id=effective_bid or None,
@@ -1696,7 +2046,6 @@ def read_agora_ledger_pnl_facts(
         if valuation_failure
         else None
     )
-    snapshot_dt = parse_rfc3339(snapshot_at) if snapshot_at else None
     known_obs, obs_post_close_failure, obs_conflict_reason, rejected_obs = (
         _extract_agora_known_ledger_observations(
             raw,
@@ -1713,7 +2062,6 @@ def read_agora_ledger_pnl_facts(
         valuation_failure_code = obs_post_close_failure
     latest_obs: Optional[Dict[str, Any]] = known_obs[-1][1] if known_obs else None
     raw_pnl_event_id = _clean_ledger_id(raw.get("pnl_event_id"))
-    raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
     rejected_valuation_reason: Optional[str] = None
     if rejected_obs:
         matched_rejected = (
@@ -1912,7 +2260,7 @@ def read_agora_ledger_pnl_facts(
         if isinstance(refusal, Mapping) and _clean_ledger_id(refusal.get("code")):
             refusal_code = _clean_ledger_id(refusal.get("code"))
     if refusal_code:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             refusal_code,
             ledger_book_refused=True,
             stale=explicit_stale,
@@ -1928,7 +2276,7 @@ def read_agora_ledger_pnl_facts(
             if unavail_curr_status in ("mixed", "mismatch") and unavail_curr_reason
             else (_clean_ledger_id(raw.get("positions_unavailable_reason")) or "ledger_book_unavailable")
         )
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             unavail_reason,
             stale=explicit_stale,
             positions_source=positions_source,
@@ -1944,7 +2292,7 @@ def read_agora_ledger_pnl_facts(
         book_event_raw = book.get("event_time")
         book_event_dt = parse_rfc3339(book_event_raw) if book_event_raw not in (None, "") else None
         if book_event_dt is None:
-            return _unavailable_ledger_pnl(
+            return _unavailable(
                 "ledger_book_event_time_missing" if book_event_raw in (None, "") else "ledger_book_event_time_invalid",
                 ledger_book_after_cutoff=True,
                 stale=explicit_stale,
@@ -1952,7 +2300,7 @@ def read_agora_ledger_pnl_facts(
                 binding_id=effective_bid or None,
             )
         if book_event_dt > snapshot_dt:
-            return _unavailable_ledger_pnl(
+            return _unavailable(
                 "ledger_book_after_snapshot_cutoff",
                 ledger_book_after_cutoff=True,
                 stale=explicit_stale,
@@ -1962,7 +2310,7 @@ def read_agora_ledger_pnl_facts(
 
     facts = ledger_facts(raw_dict)
     if facts is None:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "ledger_book_realized_pnl_unavailable",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -1973,7 +2321,7 @@ def read_agora_ledger_pnl_facts(
 
     facts_reason = facts.get("unavailable_reason")
     if isinstance(facts_reason, str) and facts_reason.strip():
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             facts_reason.strip(),
             ledger_book_refused=True,
             stale=explicit_stale,
@@ -1984,7 +2332,7 @@ def read_agora_ledger_pnl_facts(
         )
 
     if not isinstance(facts.get("positions"), list):
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "paper_ledger_positions_unavailable",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -1994,7 +2342,7 @@ def read_agora_ledger_pnl_facts(
         )
 
     if not book_bid:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "ledger_book_binding_id_missing",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2009,7 +2357,7 @@ def read_agora_ledger_pnl_facts(
         not isinstance(raw_pa.get(key), str) or not raw_pa.get(key).strip()
         for key in required_pa_keys
     ):
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "ledger_book_paper_account_missing",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2018,7 +2366,7 @@ def read_agora_ledger_pnl_facts(
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
         )
     if _clean_ledger_id(raw_pa.get("deployment_mode")).lower() != "paper":
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "paper_account_deployment_mode_mismatch",
             scope_mismatch=True,
             stale=explicit_stale,
@@ -2028,7 +2376,7 @@ def read_agora_ledger_pnl_facts(
 
     book_rev = book.get("revision") if isinstance(book, Mapping) else None
     if isinstance(book_rev, bool) or not isinstance(book_rev, int) or book_rev < 0:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "ledger_book_revision_missing",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2039,7 +2387,7 @@ def read_agora_ledger_pnl_facts(
 
     facts_rev = facts.get("ledger_revision")
     if isinstance(facts_rev, bool) or not isinstance(facts_rev, int) or facts_rev < 0:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "ledger_book_revision_missing",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2049,7 +2397,7 @@ def read_agora_ledger_pnl_facts(
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
         )
     if facts_rev != book_rev:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "ledger_book_revision_mismatch",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2074,7 +2422,7 @@ def read_agora_ledger_pnl_facts(
     )
 
     if currency_status == "mixed":
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             currency_reason or "mixed_currency_without_fx",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2087,7 +2435,7 @@ def read_agora_ledger_pnl_facts(
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
         )
     if expected_currency_conflict:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "currency_mismatch",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2100,7 +2448,7 @@ def read_agora_ledger_pnl_facts(
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
         )
     if currency is None:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             currency_reason or "missing_currency",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2113,7 +2461,7 @@ def read_agora_ledger_pnl_facts(
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
         )
     if effective_exp_currency and currency != effective_exp_currency:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             "currency_mismatch",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2127,7 +2475,7 @@ def read_agora_ledger_pnl_facts(
         )
 
     if obs_conflict_reason:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             obs_conflict_reason,
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2140,7 +2488,7 @@ def read_agora_ledger_pnl_facts(
 
     net_realized, realized_reason = _extract_fill_ledger_realized_pnl(raw)
     if realized_reason is not None or net_realized is None:
-        return _unavailable_ledger_pnl(
+        return _unavailable(
             realized_reason or "ledger_book_realized_pnl_unavailable",
             stale=explicit_stale,
             positions_source=positions_source,
@@ -2234,6 +2582,9 @@ def read_agora_ledger_pnl_facts(
         "fill_count": fill_count,
         "account_facts": dict(facts),
         "unavailable_reasons": unavailable_reasons,
+        "snapshot_at": snapshot_at_norm,
+        "_future_mark_reasons_by_key": dict(future_mark_reasons_by_key),
+        "_raw_pnl_after_cutoff": raw_pnl_after_cutoff,
     }
 
 
@@ -2273,11 +2624,18 @@ def resolve_ledger_position_pnl_detail(
         if len(pos_vals) > 1:
             return None, None, mismatch_reason, mismatch_reason
 
+    mark_cutoff_reason = resolve_position_mark_cutoff_reason(position, ledger_pnl)
     ledger_currency = normalize_iso_currency(ledger_pnl.get("currency"))
     pos_nested = _pm12_management_nested_dict(dict(position), "instrument", "asset", "contract")
-    pos_currency_set = {
-        norm
-        for val in (
+    pos_currency_candidates: Tuple[Any, ...] = (
+        (
+            position.get("ledger_currency"),
+            pos_nested.get("currency"),
+            pos_nested.get("quote_currency"),
+            pos_nested.get("pnl_currency"),
+        )
+        if mark_cutoff_reason is not None
+        else (
             position.get("currency"),
             position.get("pnl_currency"),
             position.get("quote_currency"),
@@ -2286,13 +2644,17 @@ def resolve_ledger_position_pnl_detail(
             pos_nested.get("quote_currency"),
             pos_nested.get("pnl_currency"),
         )
+    )
+    pos_currency_set = {
+        norm
+        for val in pos_currency_candidates
         for norm in [normalize_iso_currency(val)]
         if norm
     }
     if ledger_currency:
         pos_currency_set.add(ledger_currency)
     if (
-        _clean_ledger_id(position.get("pnl_currency_status")).lower() == "mixed"
+        (mark_cutoff_reason is None and _clean_ledger_id(position.get("pnl_currency_status")).lower() == "mixed")
         or len(pos_currency_set) > 1
     ):
         return None, None, "mixed_currency_without_fx", "mixed_currency_without_fx"
@@ -2375,8 +2737,10 @@ def resolve_ledger_position_pnl_detail(
         if isinstance(ledger_pnl.get("unavailable_reasons"), Mapping)
         else {}
     )
-    if mark_unavail:
-        pos_unrealized_reason: Optional[str] = mark_unavail
+    if mark_cutoff_reason is not None:
+        pos_unrealized_reason: Optional[str] = mark_cutoff_reason
+    elif mark_unavail:
+        pos_unrealized_reason = mark_unavail
     elif position.get("mark_stale") is True:
         pos_unrealized_reason = "mark_stale"
     elif pos_mark_price is None or pos_mark_price <= 0:
@@ -2992,41 +3356,52 @@ def pm12_performance_attribution_facts(
                     _pm12_management_dict_value(summary, "quantity", "position_quantity"),
                 )
             )
-            mark_price = _pm12_management_as_float(
-                _pm12_management_first_non_empty(
-                    _pm12_management_dict_value(position, "mark_price", "market_price", "last_price"),
-                    _pm12_management_dict_value(mark, "price", "mark_price", "market_price", "last_price"),
-                    _pm12_management_dict_value(telemetry, "mark_price", "market_price", "last_price"),
-                    _pm12_management_dict_value(summary, "mark_price", "market_price", "last_price"),
-                )
+            pos_mark_cutoff_reason = (
+                resolve_position_mark_cutoff_reason(position, ledger_pnl)
+                if has_real_positions
+                else None
             )
-            market_value = _pm12_management_as_float(
-                _pm12_management_first_non_empty(
-                    _pm12_management_dict_value(position, "market_value", "value"),
-                    _pm12_management_dict_value(telemetry, "market_value"),
-                    _pm12_management_dict_value(summary, "market_value"),
+            if pos_mark_cutoff_reason is not None:
+                mark_price = None
+                market_value = None
+                notional = None
+                exposure = None
+            else:
+                mark_price = _pm12_management_as_float(
+                    _pm12_management_first_non_empty(
+                        _pm12_management_dict_value(position, "mark_price", "market_price", "last_price"),
+                        _pm12_management_dict_value(mark, "price", "mark_price", "market_price", "last_price"),
+                        _pm12_management_dict_value(telemetry, "mark_price", "market_price", "last_price"),
+                        _pm12_management_dict_value(summary, "mark_price", "market_price", "last_price"),
+                    )
                 )
-            )
-            if market_value is None and quantity is not None and mark_price is not None:
-                market_value = round(quantity * multiplier * mark_price, 6)
-            notional = _pm12_management_as_float(
-                _pm12_management_first_non_empty(
-                    _pm12_management_dict_value(position, "notional", "gross_notional"),
-                    _pm12_management_dict_value(telemetry, "notional", "gross_notional"),
-                    _pm12_management_dict_value(summary, "notional", "gross_notional"),
-                    market_value,
+                market_value = _pm12_management_as_float(
+                    _pm12_management_first_non_empty(
+                        _pm12_management_dict_value(position, "market_value", "value"),
+                        _pm12_management_dict_value(telemetry, "market_value"),
+                        _pm12_management_dict_value(summary, "market_value"),
+                    )
                 )
-            )
-            if notional is not None:
-                notional = abs(notional)
-            exposure = _pm12_management_as_float(
-                _pm12_management_first_non_empty(
-                    _pm12_management_dict_value(position, "exposure", "gross_exposure"),
-                    _pm12_management_dict_value(telemetry, "exposure", "gross_exposure"),
-                    _pm12_management_dict_value(summary, "exposure", "gross_exposure"),
-                    notional,
+                if market_value is None and quantity is not None and mark_price is not None:
+                    market_value = round(quantity * multiplier * mark_price, 6)
+                notional = _pm12_management_as_float(
+                    _pm12_management_first_non_empty(
+                        _pm12_management_dict_value(position, "notional", "gross_notional"),
+                        _pm12_management_dict_value(telemetry, "notional", "gross_notional"),
+                        _pm12_management_dict_value(summary, "notional", "gross_notional"),
+                        market_value,
+                    )
                 )
-            )
+                if notional is not None:
+                    notional = abs(notional)
+                exposure = _pm12_management_as_float(
+                    _pm12_management_first_non_empty(
+                        _pm12_management_dict_value(position, "exposure", "gross_exposure"),
+                        _pm12_management_dict_value(telemetry, "exposure", "gross_exposure"),
+                        _pm12_management_dict_value(summary, "exposure", "gross_exposure"),
+                        notional,
+                    )
+                )
             if has_real_positions:
                 if ledger_pnl["account_facts_valid"]:
                     pos_realized, pos_unrealized, pos_realized_reason, pos_unrealized_reason = (
@@ -3136,16 +3511,25 @@ def pm12_performance_attribution_facts(
             )
             collected_at = str(
                 _pm12_management_first_non_empty(
-                    _pm12_management_dict_value(position, "collected_at", "marked_at", "updated_at"),
+                    _pm12_management_dict_value(
+                        position,
+                        *(("collected_at", "updated_at") if pos_mark_cutoff_reason is not None else ("collected_at", "marked_at", "updated_at")),
+                    ),
                     _pm12_management_dict_value(telemetry, "collected_at", "updated_at"),
                     _pm12_management_dict_value(summary, "collected_at", "updated_at"),
                 )
                 or ""
             )
 
-            pos_currencies = {
-                c
-                for c in (
+            pos_currency_values: Tuple[Any, ...] = (
+                (
+                    normalize_iso_currency(ledger_pnl["currency"]),
+                    normalize_iso_currency(position.get("ledger_currency")),
+                    normalize_iso_currency(instrument.get("currency")),
+                    normalize_iso_currency(instrument.get("quote_currency")),
+                )
+                if pos_mark_cutoff_reason is not None
+                else (
                     normalize_iso_currency(ledger_pnl["currency"]),
                     normalize_iso_currency(position.get("currency")),
                     normalize_iso_currency(position.get("pnl_currency")),
@@ -3153,8 +3537,8 @@ def pm12_performance_attribution_facts(
                     normalize_iso_currency(instrument.get("currency")),
                     normalize_iso_currency(instrument.get("quote_currency")),
                 )
-                if c
-            }
+            )
+            pos_currencies = {c for c in pos_currency_values if c}
             if ledger_pnl["currency_status"] == "mixed" or len(pos_currencies) > 1:
                 fact_currency: Optional[str] = None
                 fact_currency_status = "mixed"

@@ -30,6 +30,7 @@ from services.control_plane.bff.agora.performance.service import (
     collect_expected_account_currencies,
     read_agora_ledger_pnl_facts,
     resolve_ledger_position_pnl_detail,
+    resolve_position_mark_cutoff_reason,
     select_telemetry_position_records,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
@@ -464,6 +465,7 @@ def _extract_telemetry_positions(
     servant_persona_id: str,
     tenant_id: str = "",
     ledger_pnl: Optional[Mapping[str, Any]] = None,
+    snapshot_at: Optional[str] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Extract per-symbol position records from a binding telemetry summary payload."""
     if not isinstance(telemetry_summary, Mapping):
@@ -478,6 +480,7 @@ def _extract_telemetry_positions(
             expected_binding_id=runtime_binding_id or None,
             expected_capital_pool_id=capital_pool_id or None,
             expected_persona_id=servant_persona_id or None,
+            snapshot_at=snapshot_at,
         )
     )
     if (
@@ -533,11 +536,15 @@ def _extract_telemetry_positions(
             if item.get("avg_entry_price") is not None
             else (item.get("avg_price") if item.get("avg_price") is not None else item.get("entry_price"))
         )
-        mark_price = _opt_float(
-            item.get("mark_price")
-            if item.get("mark_price") is not None
-            else (item.get("last_price") if item.get("last_price") is not None else item.get("market_price"))
-        )
+        mark_cutoff_reason = resolve_position_mark_cutoff_reason(item, resolved_ledger)
+        if mark_cutoff_reason is not None:
+            mark_price = None
+        else:
+            mark_price = _opt_float(
+                item.get("mark_price")
+                if item.get("mark_price") is not None
+                else (item.get("last_price") if item.get("last_price") is not None else item.get("market_price"))
+            )
         realized_pnl, unrealized_pnl, realized_reason, unrealized_reason = resolve_ledger_position_pnl_detail(
             item, resolved_ledger
         )
@@ -1710,6 +1717,7 @@ def build_trader_paper_book_readback(
         servant_persona_id=active_servant_persona_id,
         tenant_id=clean_tenant,
         ledger_pnl=ledger_pnl,
+        snapshot_at=now_iso,
     )
     positions = _derive_positions_from_fills(
         fills,
