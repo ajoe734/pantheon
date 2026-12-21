@@ -1,5 +1,8 @@
 # Persona、工具學習與研究工作項目 — 2026-12-15
 
+> **2026-12-20 更新說明（必讀）：** 本檔僅保留 12/15 的歷史詳細契約、步驟與證據。**下文中保留之 12/15「處置：需要新任務」、舊／archived `blocked` 任務狀態，以及所有自然事件等待描述（「自然樣本前提」／等自然事件）皆已失效。** 最新進度、實際修正缺口、已建立的 canonical 任務（`*-20261221` 與 `FIX-EVOLUTION-OWNER-SOURCES-20261221`）與處置請看 [00 總索引](00_README.md)、[06 盤點報告](06_PROGRESS_REPORT_2026-12-20.md) 與 [07 修正工作項目](07_REMEDIATION_TASKS_2026-12-20.md)；開工一律核對最新 live TaskStore。依 2026-12-20 `AGENTS.md`（No Natural-Event Waiting Gates），等待罕見自然事件不再是 blocking closeout 條件，改以可重現的確定性驗證結案，未發生的自然觀察列為非阻塞 monitoring。
+
+
 [回到總索引](00_README.md)
 
 以下編號是本文件的交付索引。由既有 owner 對照 canonical TaskStore／Problem Register 接續原工作；不依本清單另開同義任務，也不把已完成的子範圍重開。`current_state` 為固定版本盤點，當日 hosted 狀態須由原正式收證流程確認。

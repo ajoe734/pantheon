@@ -1,0 +1,60 @@
+{
+  "task_id": "PAPER-SELL-TERMINAL-CI-INVENTORY-R01-20261221",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC2, test files omitted from required CI, 2026-12-15 R01",
+  "origin_dev_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
+  "anchor_sha": "0e619f5b315757736a79c52e0d97e65717c82d7d",
+  "reproduction": {
+    "command": "timeout 90 python3 -m pytest -q scripts/test_probe_dev_runtime_paper_lifecycle.py::test_execute_signals_accepts_a_real_negative_sell_fill --tb=short",
+    "exit_status": 1,
+    "result": "1 failed. The active binding-case-terminal resolved pool-usability-persona-terminal. MarketOrder reported order_rejection with invalid_paper_fill, invalid_market_fill and 'starting cash unavailable: capital pool pool-usability-persona-terminal not readable'."
+  },
+  "cause": "The fixture supplied a pool ID but no pool record. With no injected reader, _ensure_starting_cash uses read_capital_pool_record for the bound pool budget. Invalid funding is outside PAPER_GATE_REJECTION_REASONS. The classifier therefore returned zero fills, gate rejections and no-trades for one signal.",
+  "verification_scope": [
+    "Use the real PaperRuntimeService and temporary pool, ledger and outbox paths. The bound record supplies 25000.0 initial cash. One SELL fills at signed quantity -3.0 with fill_rate 1.0, no broker submission, no raw rejection and no no-trade.",
+    "An absent explicit pool store produces an invalid_market_fill rejection with the starting cash read error and zero recognized outcomes.",
+    "Only the lifecycle file exemption was removed. covered_files() reports sweep, shard_of(path, 2) returns 0. No production code, policy, recurring job or hosted writer changed."
+  ],
+  "python": "3.12.3, checkout provisioned by scripts/dev/provision_python_distribution.py in a disposable venv",
+  "validation": [
+    {
+      "command": "timeout 90 python3 -m pytest -q scripts/test_probe_dev_runtime_paper_lifecycle.py -k 'execute_signals and sell' --tb=short",
+      "exit_status": 0,
+      "result": "2 passed, 78 deselected"
+    },
+    {
+      "command": "timeout 180 python3 -m pytest -q scripts/test_probe_dev_runtime_paper_lifecycle.py --tb=short",
+      "exit_status": 0,
+      "result": "80 passed"
+    },
+    {
+      "command": "timeout 90 python3 -m pytest -q scripts/test_ci_test_inventory.py",
+      "exit_status": 0,
+      "result": "20 passed"
+    },
+    {
+      "command": "timeout 90 python3 scripts/ci_test_inventory.py check",
+      "exit_status": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": "timeout 120 python3 scripts/check_test_wall_clock.py check",
+      "exit_status": 0,
+      "result": "test wall-clock check: ok"
+    },
+    {
+      "command": "timeout 160 python3 -m pytest -q --tb=short scripts/test_nonprod_deploy_pair_contract_precheck.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_openclaw_cron_write_scope_smoke_contract.py scripts/test_openclaw_gateway_plugin_rollback_contract.py scripts/test_openclaw_shared_model_pool_contract.py scripts/test_ops_l12_telemetry_discovery_import_evidence.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_probe_dev_runtime_paper_lifecycle.py scripts/test_probe_ibkr_executions.py",
+      "exit_status": 124,
+      "result": "Additional shard 0 batch timed out locally. Excluded from passing results."
+    },
+    {
+      "command": "timeout 600 python3 -m pytest -q --tb=short --durations=4 -rs scripts/test_nonprod_deploy_pair_contract_precheck.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_openclaw_cron_write_scope_smoke_contract.py scripts/test_openclaw_gateway_plugin_rollback_contract.py scripts/test_openclaw_shared_model_pool_contract.py scripts/test_ops_l12_telemetry_discovery_import_evidence.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_probe_dev_runtime_paper_lifecycle.py scripts/test_probe_ibkr_executions.py",
+      "exit_status": 0,
+      "result": "Same 10-file batch at CI timeout, 339 passed, 44 subtests passed, 4 OpenClaw rollback tests skipped without PANTHEON_GATEWAY_TEST_IMAGE, 24 deprecation warnings. No lifecycle skips."
+    }
+  ],
+  "residual_findings": [
+    "The wider run_agent_usability_validations flow uses the same environment-backed lookup for pool-usability-<persona_id>. Provisioning of those pools outside this isolated regression remains unverified, as noted in RC2 R01. No hosted acceptance claim."
+  ]
+}
