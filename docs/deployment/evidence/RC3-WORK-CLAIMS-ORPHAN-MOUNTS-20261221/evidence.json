@@ -1,7 +1,7 @@
 {
   "task_id": "RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221",
   "owner": "Codex2",
-  "reviewer": "Claude",
+  "reviewer": "Antigravity",
   "register_class": "RC3 WP3.1 / WP3.3",
   "scope": "Deterministic source verification. No hosted mutation or acceptance.",
   "source": {
@@ -54,6 +54,14 @@
   "scanner": {
     "method": "MinIO appears under filesystems in the report, so its sh/stat capacity path worked. Exercise a stat-only shell, hidden entries, symlinks and missing tools. Scan source last within writable priority. Stop alias retries on timeout. Commit streamed rows only on successful scan exit. No failed mount becomes a zero-byte measurement.",
     "budget": "27 mounts and 70 views. 60 s per ordinary view, 240 s for source within a shared 360 s allocation, 600 s transport timeout. Daily at 03:17 UTC plus manual runs. Report 155452 B uncompressed, retained 30 days. No hosted writes."
+  },
+  "ci_return": {
+    "pr": 9115,
+    "previous_head": "a94eb9d07a638a34a7fc80ff5eab06615cc7e7d2",
+    "smoke_job": "https://github.com/ajoe734/pantheon/actions/runs/50704775265/job/156469129545",
+    "failure": "All three pulls of public.ecr.aws/docker/library/postgres:16 returned toomanyrequests (Data limit exceeded) during service initialization. Checkout and tests never started.",
+    "refreshed_dev": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
+    "recheck": "On the refreshed branch, 316 reconciliation-drift tests passed against disposable PostgreSQL 16, including the protected-row pressure replay. The storage and sweep suite passed 75 tests and 15 subtests. The Smoke manifest step passed 11 unittest cases and checked 397 entries. Independent review and GitHub checks must run again on the new head."
   },
   "validation": [
     "python3 scripts/check_storage_manifest.py passed with 397 entries on dev 2863ee7968daeceb76d8fc4ff9af13f569810c6f plus this task.",
