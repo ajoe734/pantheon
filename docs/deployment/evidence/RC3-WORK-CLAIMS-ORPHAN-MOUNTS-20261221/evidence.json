@@ -1,0 +1,70 @@
+{
+  "task_id": "RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register_class": "RC3 WP3.1 / WP3.3",
+  "scope": "Deterministic source verification. No hosted mutation or acceptance.",
+  "source": {
+    "workflow_run": 50606980900,
+    "artifact": 17358581925,
+    "report_json_sha256": "daa0b63f281f5d9d41e771f4a4b4cba92cc1984f525eb241ac5cb332adf9a220",
+    "collected_at": "2026-12-20T09:21:57Z",
+    "work_claims": {"bytes": 68542464, "estimated_rows": 37496, "growth_per_day": 1065885},
+    "orphan_candidates_over_86400_seconds": {
+      "/data/runtime/paper-performance": {"count": 1, "bytes": 17416364},
+      "/data/incidents": {"count": 5, "bytes": 15958149},
+      "/data/reconciliation-drift": {"count": 2, "bytes": 15901262},
+      "/data/evolution": {"count": 1, "bytes": 2561161},
+      "/data/governance": {"count": 7, "bytes": 327680}
+    },
+    "mount_exit_codes": {"minio": 127, "source-ingest": 124, "telemetry": 124, "training-session": 124}
+  },
+  "paper_disposition": {
+    "files": 61,
+    "bytes": 529149579,
+    "verified_example": "rb-d16978f8faaa402090d9f8d3fb04936d-05e2ae7da5a3.json",
+    "classification": "The only reported example matches services/paper_fleet_reconciler/paper_fleet_reconciler.py::_binding_state_filename. SHA-256 of its rb- binding ID begins 05e2ae7da5a3. This is a legacy binding ledger. The report contains only aggregate totals and this example. There is no retained raw file listing for the remaining 60.",
+    "policy": "Verify each matching slug and digest on subsequent scans. Preserve other warnings. Retain legacy ledgers for recovery until the fleet confirms retirement, no desired or active worker, no pending work and account adoption. Never infer eligibility from a directory or age alone."
+  },
+  "claims": {
+    "cadence": "Existing event arrivals and scheduled 300-second windows. Default 10 x 500 deletes and up to 5000 metadata compactions per pass.",
+    "hosted_shape": "6000 claims/day model. Existing 150000-row replay converges to 40272 after catch-up and remains there after another day. Preserve runtime and backlog references.",
+    "cleanup": "Compare full snapshots under JSON lock or PostgreSQL conditional batch delete. Reclaim abandoned leases only after expiry plus the applicable 24 h or 7 d horizon. Keep recent expired leases recoverable. Completed receipts retain identity and full result. At 45000000 bytes compact older representations and reclaim allocated pages when possible.",
+    "cap_bytes": 50000000,
+    "daily_growth_alert_bytes": 5000000,
+    "postgres16_replay": {
+      "clock": "2026-12-21T00:00:00Z",
+      "method": "Disposable PostgreSQL. Seed 46000 legacy receipts, delete 6000 to create free pages and retain live, abandoned and replay controls. Nine default prune passes. Restart the store and check original token and exact replay result.",
+      "pg_total_relation_size_before": 53985280,
+      "pg_total_relation_size_after": 28008448,
+      "live_row_bytes_after": 23041232,
+      "rows_after": 40002,
+      "pressure_control": "Add 60000 unexpired leases. All 100002 rows survive. The store returns over_budget.",
+      "protected_live_row_bytes": 70561232,
+      "protected_relation_bytes": 84606976
+    },
+    "locking": "VACUUM FULL is table-local, uses a session advisory lock and requires an exclusive table lock. Lock wait 100 ms, statement timeout 5 s, at most hourly per store instance. Scratch and WAL are additional transient space. Busy, oversized or protected stores can remain above budget and visible to monitoring."
+  },
+  "sweep": {
+    "entry": "python3 scripts/measure_hosted_storage.py sweep-local TARGET SIBLING",
+    "policy": "Local dry run by default. Explicit --apply checks one owner-specific name, existing nonblocking writer and candidate locks, regular single-link files, UID, strict 24 h age, newer nonempty target and identity immediately before unlink. Refuse missing locks and symlinks. Neither collect nor report invokes cleanup.",
+    "owners": "Paper member books use a trailing .lock. Incidents, reconciliation and evolution decisions use a leading dot and .lock. Governance and evolution programs use .flock. Leave unfenced paper outbox and ledger cleanup to the existing retirement owner.",
+    "budget": "16 candidates, 52164616 bytes. Zero retained growth per successful write, up to a document per interruption. Drift uses a second fixed sibling if recovery data occupies the first. Legacy aggregate uncapped. No new job."
+  },
+  "scanner": {
+    "method": "MinIO appears under filesystems in the report, so its sh/stat capacity path worked. Exercise a stat-only shell, hidden entries, symlinks and missing tools. Scan source last within writable priority. Stop alias retries on timeout. Commit streamed rows only on successful scan exit. No failed mount becomes a zero-byte measurement.",
+    "budget": "27 mounts and 70 views. 60 s per ordinary view, 240 s for source within a shared 360 s allocation, 600 s transport timeout. Daily at 03:17 UTC plus manual runs. Report 155452 B uncompressed, retained 30 days. No hosted writes."
+  },
+  "validation": [
+    "python3 scripts/check_storage_manifest.py passed with 397 entries on dev 2863ee7968daeceb76d8fc4ff9af13f569810c6f plus this task.",
+    "Isolated git merge-tree with PR 9110 head 0b8c09e0a26ec30808a27a239a83eec044ce7ee7, archive and run scripts/check_storage_manifest.py on combined sources. Passed with 398 entries. PR 9110 was still open at verification.",
+    "Using scripts.disposable_container.postgres_container with TEST_DATABASE_URL set to its loopback DSN, python -m pytest -q services/reconciliation-drift passed 316 tests. After strengthening the fixture, python -m pytest -q -s services/reconciliation-drift/tests/test_reconciliation_drift_store.py passed 40 tests with PostgreSQL 16.",
+    "python -m pytest -q scripts/test_measure_hosted_storage.py scripts/test_check_storage_manifest.py scripts/test_dev_storage_budget_workflow.py services/reconciliation-drift/test_stale_temp_sweep.py passed 75 tests and 15 subtests.",
+    "python -m pytest -q services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py services/governance/test_stale_temp_sweep.py services/foundation/tests/test_reliable_delivery.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py -k 'stale_temp or retired_binding_state or reliable_delivery' passed 20 tests."
+  ],
+  "residual_findings": [
+    "RC3 WP3.1 protected live data can exceed the numeric cap. Preserve it and retain the red size alarm. No telemetry retention changes.",
+    "RC3 WP3.3 artifact 17358581925 also reported 12 unknown reconciliation files totaling 73545658 bytes, including .work_claims.json.lock. A lock is not an orphan. Preserve for owner attribution.",
+    "RC3 WP3.1 file-level ownership is unavailable for the remaining 60 paper files and the 16 grouped temporary candidates. Do not mass-delete. The local command refuses unknown ownership. Existing paper retirement and adoption checks remain authoritative."
+  ]
+}
