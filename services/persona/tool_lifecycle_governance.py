@@ -36,6 +36,7 @@ from integrations.openclaw.persona_agent_sync import (
     PERSONA_AGENT_TOOL_PROFILE,
     is_forbidden_persona_tool,
 )
+from services.persona.tool_capability_requests import TERMINAL_REQUEST_STATES
 from services.persona.tool_experience import (
     MAX_CANARY_REPEATS,
     ToolExperienceError,
@@ -48,6 +49,8 @@ from services.persona.tool_profile_revisions import (
     PROFILE_STATE_KEY,
     PersistentToolProfileRevisionOwner,
     ToolProfileRevisionError,
+    _active_non_revoked_grants,
+    _extract_tool_pins_from_grant_scope,
     _find_revision,
     _parse_iso_aware,
     _prune_bounded_state,
@@ -81,6 +84,11 @@ _FORBIDDEN_EVIDENCE_REF_PREFIXES = ("shell:", "exec:", "secret:", "order:", "cap
 MAX_EVIDENCE_REFS = 16
 MAX_ALTERNATIVES = 10
 MAX_AFFECTED_WORKFLOWS = 10
+MAX_CANARY_REASON_ITEMS = 16
+MAX_CANARY_REASON_LENGTH = 120
+MAX_CANARY_SUMMARY_BYTES = 4096
+MAX_IDEMPOTENCY_KEY_LENGTH = 200
+MAX_DECISION_RATIONALE_LENGTH = 1000
 MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION = 2
 DISABLE_FAILURE_RATE_THRESHOLD = 0.75
 DEPRIORITISE_FAILURE_RATE_THRESHOLD = 0.34
@@ -672,6 +680,400 @@ def _derive_real_work_summary(
     return summary
 
 
+def _recommendation_terminal_status_for_request(req_status: str) -> str:
+    clean = str(req_status or "").strip().lower()
+    if clean in {"rejected", "declined"}:
+        return "rejected"
+    if clean == "expired":
+        return "expired"
+    if clean == "revoked":
+        return "revoked"
+    return "rejected"
+
+
+def _parse_candidate_ref(candidate_ref: str | None) -> tuple[str, str]:
+    raw = str(candidate_ref or "").strip()
+    tool_id, sep, ver = raw.partition("@")
+    return tool_id.strip(), (ver.strip() if sep else "")
+
+
+def _tombstone_pending_revision_for_request_or_decision(
+    profiles: PersistentToolProfileRevisionOwner,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    request_id: str | None,
+    decision_id: str | None,
+    actor_id: str,
+    reason: str,
+    governance_state: str,
+) -> bool:
+    cur_state = profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+    pending_rev_id = str(cur_state.get("pending_revision") or "").strip()
+    if not pending_rev_id:
+        return False
+    pending_rev = _find_revision(cur_state, pending_rev_id)
+    if pending_rev is None or pending_rev.get("state") != "applied":
+        return False
+    binding = pending_rev.get("grant_binding") if isinstance(pending_rev.get("grant_binding"), Mapping) else {}
+    pending_dec = str(binding.get("decision_id") or "").strip()
+    pending_req = str(binding.get("request_id") or "").strip()
+    clean_dec = str(decision_id or "").strip()
+    clean_req = str(request_id or "").strip()
+    matches = (clean_dec and pending_dec == clean_dec) or (clean_req and pending_req == clean_req)
+    if not matches:
+        return False
+    eff_dec = pending_dec or clean_dec
+    if not eff_dec:
+        return False
+    profiles._mark_decision_revoked_local(
+        persona_id=persona_id,
+        tenant_id=tenant_id,
+        decision_id=eff_dec,
+        request_id=pending_req or clean_req or None,
+        actor_id=actor_id,
+        reason=reason,
+        governance_state=governance_state,
+    )
+    return True
+
+
+_CANARY_PIN_KEYS = frozenset({
+    "tool_id",
+    "tool_version",
+    "schema_digest",
+    "server_id",
+    "data_classes",
+    "read_write_behavior",
+    "egress_endpoints",
+})
+_CANARY_REPLAY_KEYS = frozenset({
+    "current_consistent",
+    "candidate_consistent",
+    "current_digest",
+    "candidate_digest",
+})
+
+
+def _sanitize_canary_reason_list(raw: Any, *, label: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ToolLifecycleError("invalid_canary_payload", 422, f"{label} must be a list of strings")
+    if len(raw) > MAX_CANARY_REASON_ITEMS:
+        raise ToolLifecycleError(
+            "canary_payload_too_large",
+            422,
+            f"{label} exceeds maximum of {MAX_CANARY_REASON_ITEMS} items",
+        )
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ToolLifecycleError("invalid_canary_payload", 422, f"{label} entries must be strings")
+        if len(item) > MAX_CANARY_REASON_LENGTH:
+            raise ToolLifecycleError(
+                "canary_payload_too_large",
+                422,
+                f"{label} entry exceeds maximum length {MAX_CANARY_REASON_LENGTH}",
+            )
+        out.append(item)
+    return out
+
+
+def _sanitize_canary_pin(raw_pin: Any, *, label: str) -> dict[str, Any] | None:
+    if raw_pin is None:
+        return None
+    if not isinstance(raw_pin, Mapping):
+        raise ToolLifecycleError("invalid_canary_payload", 422, f"{label} must be a mapping")
+    extra_keys = set(raw_pin.keys()) - _CANARY_PIN_KEYS
+    if extra_keys:
+        raise ToolLifecycleError(
+            "invalid_canary_payload",
+            422,
+            f"{label} contains unsupported keys: {sorted(extra_keys)}",
+        )
+    clean: dict[str, Any] = {}
+    for key in ("tool_id", "tool_version", "schema_digest", "server_id", "read_write_behavior"):
+        if key in raw_pin:
+            val = raw_pin[key]
+            if not isinstance(val, str):
+                raise ToolLifecycleError("invalid_canary_payload", 422, f"{label}.{key} must be a string")
+            if len(val) > 200:
+                raise ToolLifecycleError("canary_payload_too_large", 422, f"{label}.{key} exceeds maximum length 200")
+            clean[key] = val
+    for key, max_item_len in (("data_classes", 120), ("egress_endpoints", 256)):
+        if key in raw_pin:
+            val = raw_pin[key]
+            if not isinstance(val, list):
+                raise ToolLifecycleError("invalid_canary_payload", 422, f"{label}.{key} must be a list of strings")
+            if len(val) > 16:
+                raise ToolLifecycleError("canary_payload_too_large", 422, f"{label}.{key} exceeds maximum of 16 items")
+            items: list[str] = []
+            for entry in val:
+                if not isinstance(entry, str):
+                    raise ToolLifecycleError("invalid_canary_payload", 422, f"{label}.{key} entries must be strings")
+                if len(entry) > max_item_len:
+                    raise ToolLifecycleError(
+                        "canary_payload_too_large",
+                        422,
+                        f"{label}.{key} entry exceeds maximum length {max_item_len}",
+                    )
+                items.append(entry)
+            clean[key] = items
+    return clean
+
+
+def _build_bounded_canary_summary(
+    canary_result: Mapping[str, Any],
+    *,
+    c_status: str,
+    actor_id: str,
+    now_iso: str,
+) -> dict[str, Any]:
+    for field in ("canary_digest", "input_digest"):
+        raw_val = canary_result.get(field)
+        if raw_val is not None and not isinstance(raw_val, str):
+            raise ToolLifecycleError("invalid_canary_payload", 422, f"{field} must be a string")
+        if isinstance(raw_val, str) and len(raw_val) > 128:
+            raise ToolLifecycleError("canary_payload_too_large", 422, f"{field} exceeds maximum length 128")
+
+    diff_raw = canary_result.get("diff")
+    if diff_raw is not None and not isinstance(diff_raw, Mapping):
+        raise ToolLifecycleError("invalid_canary_payload", 422, "diff must be a mapping")
+    diff_map = diff_raw if isinstance(diff_raw, Mapping) else {}
+    cur_pin = _sanitize_canary_pin(diff_map.get("current"), label="diff.current")
+    cand_pin = _sanitize_canary_pin(diff_map.get("candidate"), label="diff.candidate")
+
+    replay_raw = canary_result.get("replay_consistency")
+    replay_clean: dict[str, Any] | None = None
+    if replay_raw is not None:
+        if not isinstance(replay_raw, Mapping):
+            raise ToolLifecycleError("invalid_canary_payload", 422, "replay_consistency must be a mapping")
+        extra_replay = set(replay_raw.keys()) - _CANARY_REPLAY_KEYS
+        if extra_replay:
+            raise ToolLifecycleError(
+                "invalid_canary_payload",
+                422,
+                f"replay_consistency contains unsupported keys: {sorted(extra_replay)}",
+            )
+        replay_clean = {}
+        for bk in ("current_consistent", "candidate_consistent"):
+            if bk in replay_raw:
+                if not isinstance(replay_raw[bk], bool):
+                    raise ToolLifecycleError("invalid_canary_payload", 422, f"replay_consistency.{bk} must be boolean")
+                replay_clean[bk] = replay_raw[bk]
+        for dk in ("current_digest", "candidate_digest"):
+            if dk in replay_raw:
+                dval = replay_raw[dk]
+                if dval is not None and not isinstance(dval, str):
+                    raise ToolLifecycleError("invalid_canary_payload", 422, f"replay_consistency.{dk} must be string or null")
+                if isinstance(dval, str) and len(dval) > 128:
+                    raise ToolLifecycleError(
+                        "canary_payload_too_large",
+                        422,
+                        f"replay_consistency.{dk} exceeds maximum length 128",
+                    )
+                replay_clean[dk] = dval
+
+    summary = {
+        "canary_digest": str(canary_result.get("canary_digest") or ""),
+        "input_digest": str(canary_result.get("input_digest") or ""),
+        "status": c_status,
+        "eligible_for_cutover": bool(canary_result.get("eligible_for_cutover") is True and c_status == "canary_passed"),
+        "requires_p1_re_review": bool(canary_result.get("requires_p1_re_review") is True),
+        "re_review_reasons": _sanitize_canary_reason_list(canary_result.get("re_review_reasons"), label="re_review_reasons"),
+        "block_reasons": _sanitize_canary_reason_list(canary_result.get("block_reasons"), label="block_reasons"),
+        "current_tool": cur_pin,
+        "candidate_tool": cand_pin,
+        "candidate_failure_count": int((canary_result.get("candidate_arm") or {}).get("failure_count") or 0),
+        "replay_consistency": replay_clean,
+        "recorded_by": actor_id,
+        "recorded_at": now_iso,
+    }
+    encoded_size = len(json.dumps(summary, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    if encoded_size > MAX_CANARY_SUMMARY_BYTES:
+        raise ToolLifecycleError(
+            "canary_payload_too_large",
+            422,
+            f"Compact ASCII canary summary ({encoded_size} bytes) exceeds maximum of {MAX_CANARY_SUMMARY_BYTES} bytes",
+        )
+    return summary
+
+
+def _validate_canary_matches_recommendation(
+    rec: Mapping[str, Any],
+    canary_cur: Any,
+    canary_cand: Any,
+) -> None:
+    if not isinstance(canary_cur, Mapping) or not isinstance(canary_cand, Mapping):
+        raise ToolLifecycleError(
+            "canary_recommendation_mismatch",
+            422,
+            "Replacement canary must include current_tool and candidate_tool pin objects",
+        )
+    rec_cur_tool = str(rec.get("current_capability") or "").strip()
+    rec_cur_ver = str(rec.get("current_version") or "").strip()
+    rec_cand_tool, rec_cand_ver = _parse_candidate_ref(rec.get("candidate_ref"))
+
+    c_cur_tool = str(canary_cur.get("tool_id") or "").strip()
+    c_cur_ver = str(canary_cur.get("tool_version") or "").strip()
+    c_cand_tool = str(canary_cand.get("tool_id") or "").strip()
+    c_cand_ver = str(canary_cand.get("tool_version") or "").strip()
+
+    if c_cur_tool != rec_cur_tool:
+        raise ToolLifecycleError(
+            "canary_recommendation_mismatch",
+            422,
+            f"Canary current tool {c_cur_tool!r} does not match recommendation current_capability {rec_cur_tool!r}",
+        )
+    if not c_cur_ver or c_cur_ver.lower() == "unknown":
+        raise ToolLifecycleError(
+            "canary_recommendation_mismatch",
+            422,
+            "Canary current tool_version is required and cannot be unknown",
+        )
+    if rec_cur_ver and rec_cur_ver.lower() != "unknown" and c_cur_ver != rec_cur_ver:
+        raise ToolLifecycleError(
+            "canary_recommendation_mismatch",
+            422,
+            f"Canary current version {c_cur_ver!r} does not match recommendation current_version {rec_cur_ver!r}",
+        )
+    if c_cand_tool != rec_cand_tool:
+        raise ToolLifecycleError(
+            "canary_recommendation_mismatch",
+            422,
+            f"Canary candidate tool {c_cand_tool!r} does not match recommendation candidate_ref tool {rec_cand_tool!r}",
+        )
+    if not c_cand_ver or c_cand_ver.lower() == "unknown":
+        raise ToolLifecycleError(
+            "canary_recommendation_mismatch",
+            422,
+            "Canary candidate tool_version is required and cannot be unknown",
+        )
+    if rec_cand_ver and c_cand_ver != rec_cand_ver:
+        raise ToolLifecycleError(
+            "canary_recommendation_mismatch",
+            422,
+            f"Canary candidate version {c_cand_ver!r} does not match recommendation candidate_ref version {rec_cand_ver!r}",
+        )
+
+
+def _validate_replace_alignment(
+    *,
+    rec: Mapping[str, Any],
+    canary: Mapping[str, Any],
+    grant_scope: Mapping[str, Any],
+    decision_id: str,
+    expires_at: str,
+    active_grants: Mapping[str, Any],
+) -> None:
+    rec_cur_tool = str(rec.get("current_capability") or "").strip()
+    rec_cur_ver = str(rec.get("current_version") or "").strip()
+    rec_cand_tool, rec_cand_ver = _parse_candidate_ref(rec.get("candidate_ref"))
+
+    canary_cur = canary.get("current_tool")
+    canary_cand = canary.get("candidate_tool")
+    if not isinstance(canary_cur, Mapping) or not isinstance(canary_cand, Mapping):
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            "Replacement canary is missing current_tool or candidate_tool identity",
+        )
+    c_cur_tool = str(canary_cur.get("tool_id") or "").strip()
+    c_cur_ver = str(canary_cur.get("tool_version") or "").strip()
+    c_cand_tool = str(canary_cand.get("tool_id") or "").strip()
+    c_cand_ver = str(canary_cand.get("tool_version") or "").strip()
+
+    if c_cur_tool != rec_cur_tool or (rec_cur_ver and rec_cur_ver.lower() != "unknown" and c_cur_ver != rec_cur_ver):
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Canary current tool {c_cur_tool}@{c_cur_ver} does not match recommendation {rec_cur_tool}@{rec_cur_ver}",
+        )
+    if c_cand_tool != rec_cand_tool or (rec_cand_ver and c_cand_ver != rec_cand_ver):
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Canary candidate tool {c_cand_tool}@{c_cand_ver} does not match recommendation candidate_ref {rec.get('candidate_ref')!r}",
+        )
+
+    replaces_tool = str(grant_scope.get("replaces_tool") or "").strip()
+    replaces_version = str(grant_scope.get("replaces_version") or "").strip()
+    replaces_decision_id = str(grant_scope.get("replaces_decision_id") or "").strip()
+    if replaces_tool != rec_cur_tool or replaces_tool != c_cur_tool:
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Governance replaces_tool {replaces_tool!r} does not match recommendation/canary current tool {rec_cur_tool!r}",
+        )
+    if not replaces_version or replaces_version != c_cur_ver or (rec_cur_ver and rec_cur_ver.lower() != "unknown" and replaces_version != rec_cur_ver):
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Governance replaces_version {replaces_version!r} does not match recommendation/canary current version {c_cur_ver!r}",
+        )
+
+    approved_pins = _extract_tool_pins_from_grant_scope(
+        grant_scope,
+        decision_id=decision_id,
+        expires_at=expires_at,
+    )
+    if set(approved_pins.keys()) != {rec_cand_tool}:
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Governance approved granted_tools {sorted(approved_pins.keys())!r} does not match candidate tool {rec_cand_tool!r}",
+        )
+    cand_approved = approved_pins[rec_cand_tool]
+    approved_ver = str(cand_approved.get("tool_version") or "").strip()
+    if approved_ver != c_cand_ver or (rec_cand_ver and approved_ver != rec_cand_ver):
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Governance approved version {approved_ver!r} for {rec_cand_tool!r} does not match canary/recommendation version {c_cand_ver!r}",
+        )
+    for field in ("schema_digest", "server_id"):
+        c_val = str(canary_cand.get(field) or "").strip()
+        a_val = str(cand_approved.get(field) or "").strip()
+        if c_val and a_val and c_val != a_val:
+            raise ToolLifecycleError(
+                "replacement_identity_mismatch",
+                422,
+                f"Governance approved candidate {field} {a_val!r} does not match canary {field} {c_val!r}",
+            )
+
+    replaced_pin = active_grants.get(replaces_tool)
+    if not isinstance(replaced_pin, Mapping):
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Replaced tool {replaces_tool!r} is not present in active grants",
+        )
+    pin_ver = str(replaced_pin.get("tool_version") or "").strip()
+    pin_dec = str(replaced_pin.get("governance_decision_id") or "").strip()
+    if not pin_ver or pin_ver != c_cur_ver or (replaces_version and pin_ver != replaces_version):
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Active replaced pin version {pin_ver!r} does not match canary/grant version {c_cur_ver!r}",
+        )
+    if replaces_decision_id and pin_dec != replaces_decision_id:
+        raise ToolLifecycleError(
+            "replacement_identity_mismatch",
+            422,
+            f"Active replaced pin decision {pin_dec!r} does not match replaces_decision_id {replaces_decision_id!r}",
+        )
+    for field in ("schema_digest", "server_id"):
+        c_val = str(canary_cur.get(field) or "").strip()
+        p_val = str(replaced_pin.get(field) or "").strip()
+        if c_val and p_val and c_val != p_val:
+            raise ToolLifecycleError(
+                "replacement_identity_mismatch",
+                422,
+                f"Active replaced pin {field} {p_val!r} does not match canary {field} {c_val!r}",
+            )
+
+
 def _select_bounded_evidence_works(
     group_works: Sequence[Mapping[str, Any]],
     *,
@@ -791,7 +1193,20 @@ def evaluate_measurement_recommendations(
         severe_count = sum(1 for w in group_works if _is_severe_failure_work(w))
         pin = active_grants.get(tool_id) if isinstance(active_grants.get(tool_id), Mapping) else {}
         is_dynamic_grant = bool(pin)
-        linked_grant_decision_id = str(pin.get("governance_decision_id") or "").strip() or None
+        pin_version = str(pin.get("tool_version") or "").strip()
+        version_matches_pin = bool(
+            is_dynamic_grant
+            and (
+                not pin_version
+                or pin_version.lower() == "unknown"
+                or tool_version == pin_version
+            )
+        )
+        linked_grant_decision_id = (
+            (str(pin.get("governance_decision_id") or "").strip() or None)
+            if version_matches_pin
+            else None
+        )
 
         if work_count == 1 and failure_count == 1 and is_dynamic_grant:
             action = "disable"
@@ -1147,6 +1562,12 @@ class PersistentToolLifecycleOwner:
         }
         content_digest = _canonical_digest(canonical_payload)
         clean_idem = idempotency_key.strip()
+        if not clean_idem or len(clean_idem) > MAX_IDEMPOTENCY_KEY_LENGTH:
+            raise ToolLifecycleError(
+                "invalid_idempotency_key",
+                422,
+                f"Idempotency-Key must be 1..{MAX_IDEMPOTENCY_KEY_LENGTH} characters",
+            )
         now_iso = _utc_now(self.now)
         holder: dict[str, Any] = {}
 
@@ -1308,22 +1729,13 @@ class PersistentToolLifecycleOwner:
         if c_status not in {"canary_passed", "pending_p1_review", "blocked"}:
             raise ToolLifecycleError("invalid_canary_status", 422, f"Unsupported canary status: {c_status!r}")
 
-        summary = {
-            "canary_digest": str(canary_result.get("canary_digest") or ""),
-            "input_digest": str(canary_result.get("input_digest") or ""),
-            "status": c_status,
-            "eligible_for_cutover": bool(canary_result.get("eligible_for_cutover") is True and c_status == "canary_passed"),
-            "requires_p1_re_review": bool(canary_result.get("requires_p1_re_review") is True),
-            "re_review_reasons": list(canary_result.get("re_review_reasons") or []),
-            "block_reasons": list(canary_result.get("block_reasons") or []),
-            "current_tool": (canary_result.get("diff") or {}).get("current"),
-            "candidate_tool": (canary_result.get("diff") or {}).get("candidate"),
-            "candidate_failure_count": int((canary_result.get("candidate_arm") or {}).get("failure_count") or 0),
-            "replay_consistency": canary_result.get("replay_consistency"),
-            "recorded_by": actor_id,
-            "recorded_at": _utc_now(self.now),
-        }
         now_iso = _utc_now(self.now)
+        summary = _build_bounded_canary_summary(
+            canary_result,
+            c_status=c_status,
+            actor_id=actor_id,
+            now_iso=now_iso,
+        )
         holder: dict[str, Any] = {}
 
         for _ in range(5):
@@ -1345,6 +1757,11 @@ class PersistentToolLifecycleOwner:
                         409,
                         f"Recommendation {recommendation_id!r} is already {cur_status} and cannot accept canary updates",
                     )
+                _validate_canary_matches_recommendation(
+                    target,
+                    summary.get("current_tool"),
+                    summary.get("candidate_tool"),
+                )
                 return True
 
             def _updates(cur: Any) -> dict[str, Any]:
@@ -1725,11 +2142,83 @@ class PersistentToolLifecycleOwner:
                     "decision_state": "rejected",
                     "decided_at": str(rejected_ev.decided_at or now_iso),
                     "decider_id": str(rejected_ev.actor_id or ""),
-                    "rationale": str(rejected_ev.rationale or ""),
+                    "rationale": str(rejected_ev.rationale or "")[:MAX_DECISION_RATIONALE_LENGTH],
                 }
                 final_status = "rejected"
                 grant_mutated = False
             else:
+                if not body.emergency_revoke:
+                    from services.governance import approval_targets
+
+                    cur_tool = str(rec.get("current_capability") or "").strip()
+                    cur_ver = str(rec.get("current_version") or "").strip()
+                    ev_meta = getattr(ev, "metadata", None)
+                    ev_scope = approval_targets.grant_scope_of(ev_meta if isinstance(ev_meta, Mapping) else None)
+                    if isinstance(ev_scope, Mapping):
+                        dec_kind = str(ev_scope.get("decision_kind") or "").strip()
+                        if dec_kind in {"tool_use_grant", "tool_replace"}:
+                            scope_pins = _extract_tool_pins_from_grant_scope(
+                                ev_scope,
+                                decision_id=body.decision_id,
+                                expires_at=str(ev.expires_at or ""),
+                            )
+                            if cur_tool not in scope_pins:
+                                raise ToolLifecycleError(
+                                    "decision_version_mismatch",
+                                    422,
+                                    f"Decision {body.decision_id!r} covers tools {sorted(scope_pins.keys())!r}, not {cur_tool!r}",
+                                )
+                            pin_ver = str(scope_pins[cur_tool].get("tool_version") or "").strip()
+                            if (
+                                cur_ver
+                                and cur_ver.lower() != "unknown"
+                                and pin_ver
+                                and pin_ver.lower() != "unknown"
+                                and pin_ver != cur_ver
+                            ):
+                                raise ToolLifecycleError(
+                                    "decision_version_mismatch",
+                                    422,
+                                    f"Decision {body.decision_id!r} binds {cur_tool}@{pin_ver}, not {cur_tool}@{cur_ver}",
+                                )
+                        elif dec_kind == "tool_revoke":
+                            rev_tools = [str(t).strip() for t in (ev_scope.get("revoked_tools") or []) if str(t).strip()]
+                            if rev_tools and cur_tool not in rev_tools:
+                                raise ToolLifecycleError(
+                                    "decision_version_mismatch",
+                                    422,
+                                    f"tool_revoke decision {body.decision_id!r} targets {rev_tools!r}, not {cur_tool!r}",
+                                )
+                            tgt_dec_id = str(ev_scope.get("target_decision_id") or "").strip()
+                            if tgt_dec_id and cur_ver and cur_ver.lower() != "unknown":
+                                tgt_ver = ""
+                                try:
+                                    tgt_ev = self.profiles._read_governance_decision(tgt_dec_id)
+                                    tgt_meta = getattr(tgt_ev, "metadata", None)
+                                    tgt_scope = approval_targets.grant_scope_of(
+                                        tgt_meta if isinstance(tgt_meta, Mapping) else None
+                                    )
+                                    if isinstance(tgt_scope, Mapping):
+                                        tgt_pins = _extract_tool_pins_from_grant_scope(
+                                            tgt_scope,
+                                            decision_id=tgt_dec_id,
+                                            expires_at=str(tgt_ev.expires_at or ""),
+                                        )
+                                        if cur_tool in tgt_pins:
+                                            tgt_ver = str(tgt_pins[cur_tool].get("tool_version") or "").strip()
+                                except ToolProfileRevisionError:
+                                    tgt_ver = ""
+                                if not tgt_ver:
+                                    cur_active = _find_revision(st, st.get("active_revision"))
+                                    cur_pin = (cur_active or {}).get("active_grants", {}).get(cur_tool)
+                                    if isinstance(cur_pin, Mapping) and str(cur_pin.get("governance_decision_id") or "").strip() == tgt_dec_id:
+                                        tgt_ver = str(cur_pin.get("tool_version") or "").strip()
+                                if tgt_ver and tgt_ver.lower() != "unknown" and tgt_ver != cur_ver:
+                                    raise ToolLifecycleError(
+                                        "decision_version_mismatch",
+                                        422,
+                                        f"tool_revoke target decision {tgt_dec_id!r} binds {cur_tool}@{tgt_ver}, not {cur_tool}@{cur_ver}",
+                                    )
                 try:
                     rev_res = self.profiles.reconcile_revocation(
                         persona_id=persona_id,
@@ -1826,7 +2315,7 @@ class PersistentToolLifecycleOwner:
                     "decision_state": "rejected",
                     "decided_at": str(rejected_ev.decided_at or now_iso),
                     "decider_id": str(rejected_ev.actor_id or ""),
-                    "rationale": str(rejected_ev.rationale or ""),
+                    "rationale": str(rejected_ev.rationale or "")[:MAX_DECISION_RATIONALE_LENGTH],
                 }
                 final_status = "rejected"
                 grant_mutated = False
@@ -1852,6 +2341,74 @@ class PersistentToolLifecycleOwner:
                     )
                 if not req_id:
                     raise ToolLifecycleError("request_id_required", 422, "Linked P1 request_id is required for tool replacement")
+                try:
+                    req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
+                except Exception as exc:
+                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                req_status = str(req_record.get("status") or "").strip().lower()
+                if req_status in TERMINAL_REQUEST_STATES:
+                    _tombstone_pending_revision_for_request_or_decision(
+                        self.profiles,
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=req_id,
+                        decision_id=body.decision_id,
+                        actor_id=actor_id,
+                        reason=f"request_{req_status}",
+                        governance_state=req_status,
+                    )
+                    term_status = _recommendation_terminal_status_for_request(req_status)
+                    self._mark_recommendation_terminal_non_mutating(
+                        persona_id=persona_id,
+                        recommendation_id=recommendation_id,
+                        decision_id=body.decision_id,
+                        request_id=req_id,
+                        status=term_status,
+                        decision_fact={
+                            "recorded": True,
+                            "governance_decision_id": body.decision_id,
+                            "decision_state": req_status,
+                            "request_status": req_status,
+                            "decided_at": str(req_record.get("updated_at") or ev.decided_at or now_iso),
+                            "decider_id": str(ev.actor_id or ""),
+                            "rationale": str(req_record.get("governance_rationale") or ev.rationale or "")[:MAX_DECISION_RATIONALE_LENGTH],
+                        },
+                        actor_id=actor_id,
+                    )
+                    raise ToolLifecycleError(
+                        f"request_{req_status}",
+                        409,
+                        f"ToolCapabilityRequest {req_id!r} is in terminal status {req_status!r} and cannot be executed",
+                        extra={"request_status": req_status, "status": term_status, "grant_mutated": False},
+                    )
+                from services.governance import approval_targets
+
+                ev_meta = getattr(ev, "metadata", None)
+                grant_scope = approval_targets.grant_scope_of(ev_meta if isinstance(ev_meta, Mapping) else None)
+                if not isinstance(grant_scope, Mapping):
+                    raise ToolLifecycleError(
+                        "grant_scope_missing",
+                        422,
+                        "Governance approval is missing locked grant_scope binding",
+                    )
+                active_rev_obj = _find_revision(st, st.get("active_revision"))
+                active_grants_now = (
+                    _active_non_revoked_grants(
+                        active_rev_obj,
+                        revoked_decisions=set((st.get("revoked_decisions") or {}).keys()),
+                        now=self.now(),
+                    )
+                    if active_rev_obj is not None
+                    else {}
+                )
+                _validate_replace_alignment(
+                    rec=rec,
+                    canary=canary,
+                    grant_scope=grant_scope,
+                    decision_id=body.decision_id,
+                    expires_at=str(ev.expires_at or ""),
+                    active_grants=active_grants_now,
+                )
                 try:
                     applied_rev, _ = self.profiles.apply_replacement_decision(
                         persona_id=persona_id,
@@ -1948,13 +2505,76 @@ class PersistentToolLifecycleOwner:
                     "decision_state": "rejected",
                     "decided_at": str(ev.decided_at or now_iso),
                     "decider_id": str(ev.actor_id or ""),
-                    "rationale": str(ev.rationale or ""),
+                    "rationale": str(ev.rationale or "")[:MAX_DECISION_RATIONALE_LENGTH],
                 }
                 final_status = "rejected"
                 grant_mutated = False
             else:
                 if not req_id:
                     raise ToolLifecycleError("request_id_required", 422, "Linked P1 request_id is required for propose_new_tool")
+                try:
+                    req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
+                except Exception as exc:
+                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                req_status = str(req_record.get("status") or "").strip().lower()
+                if req_status in TERMINAL_REQUEST_STATES:
+                    _tombstone_pending_revision_for_request_or_decision(
+                        self.profiles,
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=req_id,
+                        decision_id=body.decision_id,
+                        actor_id=actor_id,
+                        reason=f"request_{req_status}",
+                        governance_state=req_status,
+                    )
+                    term_status = _recommendation_terminal_status_for_request(req_status)
+                    self._mark_recommendation_terminal_non_mutating(
+                        persona_id=persona_id,
+                        recommendation_id=recommendation_id,
+                        decision_id=body.decision_id,
+                        request_id=req_id,
+                        status=term_status,
+                        decision_fact={
+                            "recorded": True,
+                            "governance_decision_id": body.decision_id,
+                            "decision_state": req_status,
+                            "request_status": req_status,
+                            "decided_at": str(req_record.get("updated_at") or ev.decided_at or now_iso),
+                            "decider_id": str(ev.actor_id or ""),
+                            "rationale": str(req_record.get("governance_rationale") or ev.rationale or "")[:MAX_DECISION_RATIONALE_LENGTH],
+                        },
+                        actor_id=actor_id,
+                    )
+                    raise ToolLifecycleError(
+                        f"request_{req_status}",
+                        409,
+                        f"ToolCapabilityRequest {req_id!r} is in terminal status {req_status!r} and cannot be executed",
+                        extra={"request_status": req_status, "status": term_status, "grant_mutated": False},
+                    )
+                from services.governance import approval_targets
+
+                ev_meta = getattr(ev, "metadata", None)
+                grant_scope = approval_targets.grant_scope_of(ev_meta if isinstance(ev_meta, Mapping) else None)
+                if isinstance(grant_scope, Mapping):
+                    rec_cand_tool, rec_cand_ver = _parse_candidate_ref(rec.get("candidate_ref"))
+                    approved_pins = _extract_tool_pins_from_grant_scope(
+                        grant_scope,
+                        decision_id=body.decision_id,
+                        expires_at=str(ev.expires_at or ""),
+                    )
+                    if set(approved_pins.keys()) != {rec_cand_tool}:
+                        raise ToolLifecycleError(
+                            "candidate_grant_scope_mismatch",
+                            422,
+                            f"Governance approved granted_tools {sorted(approved_pins.keys())!r} does not match candidate tool {rec_cand_tool!r}",
+                        )
+                    if rec_cand_ver and str(approved_pins[rec_cand_tool].get("tool_version") or "").strip() != rec_cand_ver:
+                        raise ToolLifecycleError(
+                            "candidate_grant_scope_mismatch",
+                            422,
+                            f"Governance approved version {approved_pins[rec_cand_tool].get('tool_version')!r} does not match candidate_ref version {rec_cand_ver!r}",
+                        )
                 try:
                     applied_rev, _ = self.profiles.apply_approved_decision(
                         persona_id=persona_id,
@@ -2089,11 +2709,69 @@ class PersistentToolLifecycleOwner:
             if rec.get("risk_clue_only"):
                 results.append({"recommendation_id": rid, "outcome": "skipped_risk_clue_only", "status": status, "grant_mutated": False})
                 continue
-            if not dec_id:
-                results.append({"recommendation_id": rid, "outcome": "awaiting_governance_decision_id", "status": status, "grant_mutated": False})
-                continue
 
             try:
+                if action in {"propose_new_tool", "replace"} and req_id:
+                    try:
+                        req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
+                    except Exception:
+                        req_record = None
+                    if isinstance(req_record, Mapping):
+                        req_status = str(req_record.get("status") or "").strip().lower()
+                        if req_status in TERMINAL_REQUEST_STATES:
+                            eff_dec_id = dec_id or str(req_record.get("governance_decision_id") or "").strip()
+                            _tombstone_pending_revision_for_request_or_decision(
+                                self.profiles,
+                                persona_id=persona_id,
+                                tenant_id=tenant_id,
+                                request_id=req_id,
+                                decision_id=eff_dec_id,
+                                actor_id=actor_id,
+                                reason=f"request_{req_status}",
+                                governance_state=req_status,
+                            )
+                            rationale = str(req_record.get("governance_rationale") or "")
+                            decided_at = str(req_record.get("updated_at") or now_iso)
+                            decider_id = ""
+                            if not rationale and eff_dec_id:
+                                try:
+                                    ev_opt = self.profiles._read_governance_decision(eff_dec_id)
+                                    if ev_opt.tenant_id == tenant_id and ev_opt.persona_id == persona_id:
+                                        rationale = str(ev_opt.rationale or "")
+                                        decided_at = str(req_record.get("updated_at") or ev_opt.decided_at or now_iso)
+                                        decider_id = str(ev_opt.actor_id or "")
+                                except ToolProfileRevisionError:
+                                    pass
+                            term_status = _recommendation_terminal_status_for_request(req_status)
+                            self._mark_recommendation_terminal_non_mutating(
+                                persona_id=persona_id,
+                                recommendation_id=rid,
+                                decision_id=eff_dec_id,
+                                request_id=req_id,
+                                status=term_status,
+                                decision_fact={
+                                    "recorded": True,
+                                    "governance_decision_id": eff_dec_id,
+                                    "decision_state": req_status,
+                                    "request_status": req_status,
+                                    "decided_at": decided_at,
+                                    "decider_id": decider_id,
+                                    "rationale": rationale[:MAX_DECISION_RATIONALE_LENGTH],
+                                },
+                                actor_id=actor_id,
+                            )
+                            results.append({
+                                "recommendation_id": rid,
+                                "outcome": f"request_{req_status}",
+                                "status": term_status,
+                                "grant_mutated": False,
+                            })
+                            continue
+
+                if not dec_id:
+                    results.append({"recommendation_id": rid, "outcome": "awaiting_governance_decision_id", "status": status, "grant_mutated": False})
+                    continue
+
                 ev = self.profiles._read_governance_decision(dec_id)
                 if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
                     results.append({"recommendation_id": rid, "outcome": "decision_scope_mismatch", "status": status, "grant_mutated": False})
@@ -2530,7 +3208,10 @@ def _trigger_owner_reconcile(
             and str(rec.get("status") or "") not in _TERMINAL_RECOMMENDATION_STATUSES
             and str(rec.get("action") or "") not in {"retain", "deprioritise"}
             and not rec.get("risk_clue_only")
-            and bool(str(rec.get("governance_decision_id") or "").strip())
+            and (
+                bool(str(rec.get("governance_decision_id") or "").strip())
+                or bool(str(rec.get("request_id") or "").strip())
+            )
             for rec in (profile_state.get("lifecycle_recommendations") or [])
         )
         if not has_actionable:
@@ -2695,6 +3376,21 @@ def wire_capability_request_lifecycle_reconciler(
             governance_decision_state=governance_decision_state,
             governance_rationale=governance_rationale,
         )
+        term_st = str(res.get("status") or status or "").strip().lower()
+        if term_st in TERMINAL_REQUEST_STATES:
+            try:
+                _tombstone_pending_revision_for_request_or_decision(
+                    lifecycle_owner.profiles,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=request_id,
+                    decision_id=str(res.get("governance_decision_id") or "").strip() or None,
+                    actor_id=actor_id,
+                    reason=f"request_{term_st}",
+                    governance_state=term_st,
+                )
+            except (ToolLifecycleError, ToolProfileRevisionError):
+                pass
         _trigger_owner_reconcile(
             lifecycle_owner,
             persona_id=persona_id,

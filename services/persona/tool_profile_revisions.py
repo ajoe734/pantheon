@@ -63,6 +63,18 @@ MAX_REVOKED_DECISIONS_PER_PERSONA = 200
 MAX_APPLIED_DECISIONS_PER_PERSONA = 200
 MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50
 
+_REQUEST_TERMINAL_REASONS = frozenset({
+    "request_rejected",
+    "request_declined",
+    "request_expired",
+    "request_revoked",
+})
+_SYNC_ABORT_REASONS = frozenset({
+    "approval_revoked",
+    "approval_expired",
+    "approval_superseded",
+}) | _REQUEST_TERMINAL_REASONS
+
 
 def _utc_now(now_fn: Callable[[], datetime] | None = None) -> str:
     dt = (now_fn or (lambda: datetime.now(timezone.utc)))()
@@ -543,7 +555,10 @@ class PersistentToolProfileRevisionOwner:
         allowed_decision_kinds: frozenset[str] = frozenset({"tool_use_grant"}),
     ) -> tuple[Any, dict[str, Any], ApprovalEvidence, dict[str, Any]]:
         """Step 2: Canonical Governance readback + exact subject/version/digest/scope/expiry checks."""
-        from services.persona.tool_capability_requests import ToolCapabilityRequestError
+        from services.persona.tool_capability_requests import (
+            TERMINAL_REQUEST_STATES,
+            ToolCapabilityRequestError,
+        )
 
         persona = self._require_ordinary_active_persona(persona_id, tenant_id)
         try:
@@ -560,6 +575,15 @@ class PersistentToolProfileRevisionOwner:
                 "decision_request_binding_mismatch",
                 422,
                 "decision_id does not match the ToolCapabilityRequest's canonical governance_decision_id",
+            )
+
+        req_status = str(req_record.get("status") or "").strip().lower()
+        if req_status in TERMINAL_REQUEST_STATES:
+            raise ToolProfileRevisionError(
+                f"request_{req_status}",
+                409,
+                f"ToolCapabilityRequest {request_id!r} is in terminal status {req_status!r} and cannot be applied or activated",
+                extra={"request_status": req_status},
             )
 
         evidence = self._read_governance_decision(decision_id)
@@ -1068,6 +1092,30 @@ class PersistentToolProfileRevisionOwner:
                             "current_pending_revision": st.get("pending_revision"),
                         },
                     )
+                base_rev = _find_revision(st, current_head)
+                if base_rev is None:
+                    raise ToolProfileRevisionError("base_revision_not_found", 409)
+                revoked_set = set((st.get("revoked_decisions") or {}).keys())
+                inherited_grants = _active_non_revoked_grants(base_rev, revoked_decisions=revoked_set, now=now_dt)
+                replaced_pin = inherited_grants.get(replaces_tool)
+                if not isinstance(replaced_pin, Mapping):
+                    raise ToolProfileRevisionError(
+                        "replacement_target_pin_mismatch",
+                        422,
+                        f"Active grant pin for replaced tool {replaces_tool!r} not found on base revision",
+                    )
+                if replaces_version and str(replaced_pin.get("tool_version") or "").strip() != replaces_version:
+                    raise ToolProfileRevisionError(
+                        "replacement_target_pin_mismatch",
+                        422,
+                        f"Active grant version {replaced_pin.get('tool_version')!r} for {replaces_tool!r} does not match replaces_version {replaces_version!r}",
+                    )
+                if replaces_decision_id and str(replaced_pin.get("governance_decision_id") or "").strip() != replaces_decision_id:
+                    raise ToolProfileRevisionError(
+                        "replacement_target_pin_mismatch",
+                        422,
+                        f"Active grant decision {replaced_pin.get('governance_decision_id')!r} for {replaces_tool!r} does not match replaces_decision_id {replaces_decision_id!r}",
+                    )
                 return True
 
             def _updates(cur: Any) -> dict[str, Any]:
@@ -1344,7 +1392,7 @@ class PersistentToolProfileRevisionOwner:
                 allowed_decision_kinds=allowed_kinds,
             )
         except ToolProfileRevisionError as exc:
-            if exc.reason in {"approval_revoked", "approval_expired", "approval_superseded"}:
+            if exc.reason in _SYNC_ABORT_REASONS:
                 self._mark_decision_revoked_local(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
@@ -1499,7 +1547,7 @@ class PersistentToolProfileRevisionOwner:
                 fallback_persona=persona,
                 fallback_state=state,
             )
-            if exc.reason in {"approval_revoked", "approval_expired", "approval_superseded"}:
+            if exc.reason in _SYNC_ABORT_REASONS:
                 self._mark_decision_revoked_local(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
@@ -2260,14 +2308,28 @@ class PersistentToolProfileRevisionOwner:
 
         if request_id:
             try:
-                self.requests.record_apply_transition(
-                    request_id=request_id,
-                    status="revoked",
-                    actor_id=actor_id,
-                    profile_changed=False,
-                    governance_decision_state=governance_state,
-                    persona_summary="Capability grant revoked; removed from active Persona profile.",
-                )
+                from services.persona.tool_capability_requests import TERMINAL_REQUEST_STATES
+
+                skip_request_update = False
+                try:
+                    cur_req = self.requests.get(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=request_id,
+                    )
+                    if str(cur_req.get("status") or "").strip().lower() in TERMINAL_REQUEST_STATES:
+                        skip_request_update = True
+                except Exception:
+                    pass
+                if not skip_request_update:
+                    self.requests.record_apply_transition(
+                        request_id=request_id,
+                        status="revoked",
+                        actor_id=actor_id,
+                        profile_changed=False,
+                        governance_decision_state=governance_state,
+                        persona_summary="Capability grant revoked; removed from active Persona profile.",
+                    )
             except Exception:
                 pass
 

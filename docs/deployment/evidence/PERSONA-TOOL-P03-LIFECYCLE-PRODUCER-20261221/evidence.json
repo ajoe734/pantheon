@@ -12,7 +12,7 @@
   },
   "base_branch": "dev",
   "initial_branch_base_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
-  "base_dev_sha": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
+  "base_dev_sha": "97142088f362675b5280e6fe1c5b88a98467c242",
   "delivery_states": {
     "merged": false,
     "deployed": false,
@@ -41,10 +41,11 @@
       "_is_revision_gateway_verified, _attach_revision_sync_cas (never downgrades verified gateway_sync; supports require_active=True CAS guard returning bool so superseded revisions can never be marked verified=True; sync_and_activate_revision marks verified=True, pending_retry=False)",
       "PersistentToolProfileRevisionOwner._verify_surviving_grants_live (re-verifies surviving dynamic grants locally and against live Governance on revocation resync; excludes expired/revoked/superseded/rejected/invalid pins and reports unverifiable Governance outages without mislabeling expired grants as revoked)",
       "PersistentToolProfileRevisionOwner._mark_decision_revoked_local (preserves original revoked_map entry; revalidates surviving grants and active revision staleness before resync; converges to a new monotonic safe revision when surviving grants expired/changed without syncing stale tools; fails closed when surviving grants are unverifiable; verifies exact allowed_tools set and excluded tools on Gateway readback; uses require_active=True CAS guard)",
-      "PersistentToolProfileRevisionOwner.reconcile_revocation (closed fail-open bug where proposed/under_review/rejected decisions with expires_at=None fell through into 'expired' and revoked active grants; added validated support for Governance-approved decision_kind='tool_revoke' targeting grant_scope.target_decision_id and returning revoke_decision_id)"
+      "PersistentToolProfileRevisionOwner.reconcile_revocation (closed fail-open bug where proposed/under_review/rejected decisions with expires_at=None fell through into 'expired' and revoked active grants; added validated support for Governance-approved decision_kind='tool_revoke' targeting grant_scope.target_decision_id and returning revoke_decision_id)",
+      "_REQUEST_TERMINAL_REASONS, _SYNC_ABORT_REASONS; verify_decision_for_request (rejects TERMINAL_REQUEST_STATES with 409 request_<status> before Governance approval); sync_and_activate_revision (tombstones pending revision on _SYNC_ABORT_REASONS pre/post-sync); _mark_decision_revoked_local (skips record_apply_transition when P1 request is already terminal); apply_replacement_decision._guard (verifies active replaced pin matches replaces_tool/replaces_version/replaces_decision_id with 422 replacement_target_pin_mismatch)"
     ],
     "services/persona/tool_lifecycle_governance.py": [
-      "constants: MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION = 2, DISABLE_FAILURE_RATE_THRESHOLD = 0.75, DEPRIORITISE_FAILURE_RATE_THRESHOLD = 0.34, MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10, _TERMINAL_RECOMMENDATION_STATUSES, _PRODUCER_NONBLOCKING_REASONS",
+      "constants: MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION = 2, DISABLE_FAILURE_RATE_THRESHOLD = 0.75, DEPRIORITISE_FAILURE_RATE_THRESHOLD = 0.34, MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10, MAX_CANARY_REASON_ITEMS = 16, MAX_CANARY_REASON_LENGTH = 120, MAX_CANARY_SUMMARY_BYTES = 4096, MAX_IDEMPOTENCY_KEY_LENGTH = 200, MAX_DECISION_RATIONALE_LENGTH = 1000, _TERMINAL_RECOMMENDATION_STATUSES, _PRODUCER_NONBLOCKING_REASONS",
       "SubmitLifecycleRecommendationRequest (strict Pydantic model bounding evidence_refs item max_length=256 and alternatives/affected_workflows item max_length=120 without breaking invalid_evidence_ref on blank strings)",
       "ReconcileLifecycleDecisionsRequest (strict Pydantic model for recommendation reconciliation)",
       "_is_tool_failure_work, _is_severe_failure_work, _is_simulated_replay_receipt (tokenizes verifier on [-_:/.\\s]+), _sanitize_receipt_embedded_reproducibility (non-mutating strip of simulated replays backfilled into receipt.reproducibility), _select_deciding_attempt (matches tool_usage_measurements._recompute_work_summary precedence/tie-breaker), _derive_real_work_summary (sets effective_tool_version from deciding attempt and preserves real replays), _select_bounded_evidence_works, evaluate_measurement_recommendations",
@@ -57,7 +58,8 @@
       "register_tool_lifecycle_routes (mounted POST /api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile on the existing Persona owner FastAPI app)",
       "_trigger_owner_reconcile (thread-local reentrancy-safe fast-path helper catching ToolLifecycleError/ToolProfileRevisionError so background reconcile never leaks HTTP 500 into receipts/replays/retry-pending/status routes)",
       "wire_measurement_lifecycle_producer (idempotently wraps record_receipts and record_replay_receipt; runs producer on both added > 0 and deduplicated retries/replays to idempotently backfill after concurrent_lifecycle_update; triggers _trigger_owner_reconcile after commit; catches only _PRODUCER_NONBLOCKING_REASONS)",
-      "wire_capability_request_lifecycle_reconciler (idempotently wraps existing retry_pending_governance_deliveries called by persona_cycle_controller.py:2916 and transition_terminal_status to trigger _trigger_owner_reconcile without relying on manual POST /reconcile)"
+      "wire_capability_request_lifecycle_reconciler (idempotently wraps retry_pending_governance_deliveries called by persona_cycle_controller.py:2916 and transition_terminal_status to tombstone pending revisions for terminal P1 requests and trigger _trigger_owner_reconcile without relying on manual POST /reconcile)",
+      "PR #9114 re-review hardening: _recommendation_terminal_status_for_request, _parse_candidate_ref, _tombstone_pending_revision_for_request_or_decision, _sanitize_canary_reason_list, _sanitize_canary_pin, _build_bounded_canary_summary (4096 B compact ASCII cap), _validate_canary_matches_recommendation (422 canary_recommendation_mismatch), _validate_replace_alignment (requires non-empty replaces_version matching rec/canary/grant_scope/active_pin; 422 replacement_identity_mismatch); evaluate_measurement_recommendations (binds linked_grant_decision_id only when tool_version matches pin_version); execute_governance_decision (P1 terminal guard, decision_version_mismatch on disable/revoke, candidate_grant_scope_mismatch on propose_new_tool, rationale capped to 1000 chars); reconcile_governance_decisions (isolated per-item try/except wraps P1 terminal request check)"
     ],
     "services/persona/write_owner.py": [
       "create_app (calls wire_measurement_lifecycle_producer and wire_capability_request_lifecycle_reconciler after register_tool_lifecycle_routes)"
@@ -75,12 +77,16 @@
       "test_p03_owner_reconcile_triggers_without_manual_reconcile_route",
       "test_p03_reconcile_isolates_missing_request_id_and_handles_rejected_pending_p1_request",
       "test_p03_simulated_replay_backfill_excluded_while_real_replay_preserved",
-      "test_p03_work_version_matches_deciding_attempt_not_last_version"
+      "test_p03_work_version_matches_deciding_attempt_not_last_version (updated Case B: asserts governance_decision_id is None & 422 decision_version_mismatch on 1.0.0 execute)",
+      "test_p3c_replace_bounded_canary_blocked_candidate_approved_fallback_and_cross_tenant_isolation (aligned positive fixture to broker-pinned pricing_run_analytics@1.0.0)",
+      "test_p03_p1_terminal_request_status_blocks_apply_replace_sync_and_replays",
+      "test_p03_replace_alignment_guards_and_bounded_canary_payload"
     ],
     "services/persona/test_tool_profile_revisions.py": [
       "test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_approved_tool_revoke_and_prunes_expired_recs",
       "test_p03_reconcile_revocation_retries_unverified_gateway_without_new_revision",
-      "test_p03_revocation_resync_revalidates_expired_remaining_grants_and_converges_safely"
+      "test_p03_revocation_resync_revalidates_expired_remaining_grants_and_converges_safely",
+      "test_p03_verify_decision_and_sync_fail_closed_on_terminal_p1_request_and_replace_pin_mismatch"
     ]
   },
   "governance_boundary_and_replay_verification": {
@@ -117,7 +123,11 @@
       "Re-review fix #5 (owner-triggered reconciliation without manual /reconcile POST): existing POST /tool-capability-requests/retry-pending (called by persona_cycle_controller.py:2916), POST /tool-measurements/receipts, and POST /tool-capability-requests/{id}/status trigger reconcile_governance_decisions via _trigger_owner_reconcile for active (no-op), revoked (stripped + gateway_verified=True), approved (executed + gateway_verified=True), rejected (grant_mutated=False), and expired (grant_mutated=False) decisions.",
       "PR #9114 fix #1 (per-item reconcile isolation & missing request_id): rejected propose_new_tool (pending_p1_request) and rejected replace (no request_id/canary) cleanly transition to status='rejected' with grant_mutated=False; approved propose_new_tool missing request_id yields isolated retryable_error(request_id_required) without activating grants; receipts (initial + deduplicated retry) and retry-pending return 2xx (zero HTTP 500) and subsequent valid propose_new_tool executes normally.",
       "PR #9114 fix #2 (simulated replay backfill exclusion): two real ok works with sim-harness diverged replays backfilled into receipt.reproducibility emit only retain (zero deprioritise/revoke); subsequent real independent-replay-verifier diverged replays emit revoke (status='submitted', grant_mutated=False).",
-      "PR #9114 fix #3 (version aligned to deciding effective attempt): two works with v1.0.0 ok then v2.0.0 refused (403) emit retain for 1.0.0 only and reject manual 2.0.0 recommendation citing work_ref with HTTP 422 evidence_scope_mismatch; two works with v1.0.0 timeout then v2.0.0 refused (403) emit revoke for 2.0.0."
+      "PR #9114 fix #3 (version aligned to deciding effective attempt): two works with v1.0.0 ok then v2.0.0 refused (403) emit retain for 1.0.0 only and reject manual 2.0.0 recommendation citing work_ref with HTTP 422 evidence_scope_mismatch; two works with v1.0.0 timeout then v2.0.0 refused (403) emit revoke for 2.0.0.",
+      "PR #9114 re-review fix #1 (P1 terminal request statuses): rejected/declined/expired/revoked via POST /tool-capability-requests/{id}/status while Governance remains approved preserve exact P1 terminal status, mark recommendation terminal (grant_mutated=False), tombstone pending applied revisions for both propose_new_tool and replace, and fail closed across /status, retry-pending, receipts, reconcile, execute, /tool-profile/apply, and /tool-profile/sync (including wrapper-bypass race -> 409 request_rejected).",
+      "PR #9114 re-review fix #2 (replacement identity alignment): rec.candidate_ref/current_version, canary pins, Governance grant_scope (including non-empty replaces_version), and active replaced pin must align; mismatched version (1.0.0 vs 2.0.0) or replaced pin decision/version fails closed with 422 replacement_identity_mismatch / replacement_target_pin_mismatch / canary_recommendation_mismatch and never mutates profile. Positive fixture aligned to broker-pinned pricing_run_analytics@1.0.0.",
+      "PR #9114 re-review fix #3 (cross-version executable binding): Case B 2.0.0 revoke on active 1.0.0 grant emits governance_decision_id=None preserving evidence_refs; reconcile returns awaiting_governance_decision_id without mutating active grant; direct execute with 1.0.0 g_pr fails closed 422 decision_version_mismatch.",
+      "PR #9114 re-review fix #4 (bounded canary summary): POST /canary with block_reasons=['x'*130000] fails closed HTTP 422 canary_payload_too_large with zero persisted bytes; valid passing canary summary measures 1,157 B under 4,096 B compact ASCII cap."
     ]
   },
   "grep_proofs": {
@@ -129,31 +139,31 @@
     "production_callers_after_wiring": {
       "command": "git grep -n \"tool-lifecycle/recommendations\\|submit_recommendation\\|execute_governance_decision\\|wire_measurement_lifecycle_producer\\|wire_capability_request_lifecycle_reconciler\\|reconcile_governance_decisions\\|_trigger_owner_reconcile\" -- services/persona/ | grep -v \"test_\"",
       "matches": [
-        "services/persona/tool_lifecycle_governance.py:1064:    def submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:1415:            rec, created = self.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:1580:    def execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:2045:    def reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:2106:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:2180:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:2226:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:2329:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
-        "services/persona/tool_lifecycle_governance.py:2347:            rec, created = lifecycle_owner.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:2360:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
-        "services/persona/tool_lifecycle_governance.py:2389:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
-        "services/persona/tool_lifecycle_governance.py:2404:            return lifecycle_owner.reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:2417:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
-        "services/persona/tool_lifecycle_governance.py:2441:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
-        "services/persona/tool_lifecycle_governance.py:2469:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
-        "services/persona/tool_lifecycle_governance.py:2485:            return lifecycle_owner.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:2501:def _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:2539:            return lifecycle_owner.reconcile_governance_decisions(",
-        "services/persona/tool_lifecycle_governance.py:2553:def wire_measurement_lifecycle_producer(",
-        "services/persona/tool_lifecycle_governance.py:2599:            _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:2632:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:2645:def wire_capability_request_lifecycle_reconciler(",
-        "services/persona/tool_lifecycle_governance.py:2669:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:2698:        _trigger_owner_reconcile(",
-        "services/persona/tool_lifecycle_governance.py:2753:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
+        "services/persona/tool_lifecycle_governance.py:1479:    def submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:1832:            rec, created = self.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:1997:    def execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2665:    def reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:2784:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2858:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2904:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3007:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
+        "services/persona/tool_lifecycle_governance.py:3025:            rec, created = lifecycle_owner.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:3038:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
+        "services/persona/tool_lifecycle_governance.py:3067:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
+        "services/persona/tool_lifecycle_governance.py:3082:            return lifecycle_owner.reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:3095:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
+        "services/persona/tool_lifecycle_governance.py:3119:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
+        "services/persona/tool_lifecycle_governance.py:3147:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
+        "services/persona/tool_lifecycle_governance.py:3163:            return lifecycle_owner.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:3179:def _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:3220:            return lifecycle_owner.reconcile_governance_decisions(",
+        "services/persona/tool_lifecycle_governance.py:3234:def wire_measurement_lifecycle_producer(",
+        "services/persona/tool_lifecycle_governance.py:3280:            _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:3313:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:3326:def wire_capability_request_lifecycle_reconciler(",
+        "services/persona/tool_lifecycle_governance.py:3350:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:3394:        _trigger_owner_reconcile(",
+        "services/persona/tool_lifecycle_governance.py:3449:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
         "services/persona/write_owner.py:2280:        wire_capability_request_lifecycle_reconciler,",
         "services/persona/write_owner.py:2281:        wire_measurement_lifecycle_producer,",
         "services/persona/write_owner.py:2295:    wire_measurement_lifecycle_producer(",
@@ -174,33 +184,37 @@
   "runtime_budget": {
     "store_location": "persona.personas metadata.tool_profile_state.lifecycle_recommendations (in-place JSON key; zero new tables, files, queues, caches, or recurring jobs)",
     "cadence": "Event-driven on P3-A receipts (record_receipts with added > 0 or deduplicated > 0) and replay receipts (record_replay_receipt, including deduplicated retries), plus owner-triggered reconciliation via _trigger_owner_reconcile from record_receipts, record_replay_receipt, retry_pending_governance_deliveries (persona_cycle_controller.py:2916), and transition_terminal_status, plus explicit on-demand POST /tool-lifecycle/recommendations/reconcile. Zero recurring polling jobs or full-table scans.",
-    "measured_record_size_bytes": {
-      "typical_auto_retain_2_ascii_works": { "ensure_ascii_true": 1731, "ensure_ascii_false_utf8": 1731 },
+    "measured_sample_sizes_bytes": {
+      "typical_auto_retain_2_ascii_works": { "ensure_ascii_true": 1679, "ensure_ascii_false_utf8": 1679 },
+      "replace_with_passing_canary_ascii": { "ensure_ascii_true": 2578, "ensure_ascii_false_utf8": 2578, "canary_summary_only_ascii": 1157 },
       "codex_cjk_auto_retain_16x200_bmp": { "ensure_ascii_true": 20950, "ensure_ascii_false_utf8": 11446 },
       "nonbmp_auto_retain_16x200_surrogate": { "ensure_ascii_true": 39976, "ensure_ascii_false_utf8": 14632 },
-      "manual_schema_char_cap_ascii": { "ensure_ascii_true": 11765, "ensure_ascii_false_utf8": 11765 },
-      "manual_schema_char_cap_bmp_cjk": { "ensure_ascii_true": 63145, "ensure_ascii_false_utf8": 32317 },
-      "manual_schema_char_cap_nonbmp_surrogate": { "ensure_ascii_true": 124801, "ensure_ascii_false_utf8": 42593 },
-      "measurement_method": "Compact JSON (sort_keys=True, separators=(',', ':')) measured via _build_stack + TestClient; ensure_ascii=True matches AtomicJsonRecordStore (services/foundation/reliable_delivery.py:234) and ensure_ascii=False UTF-8 matches Postgres JSONB. Earlier 6,610 B claim replaced after reproducing Codex's 16x(198*'審'+NN) sample at 20,950 B (ensure_ascii=True) / 11,446 B (UTF-8). Optional canary/revocation_timing/work_reconciliation dicts add bounded extra bytes on replace/disable/revoke rows."
+      "manual_schema_char_cap_without_optional_objects": {
+        "ascii": { "ensure_ascii_true": 11765, "ensure_ascii_false_utf8": 11765 },
+        "bmp_cjk": { "ensure_ascii_true": 63145, "ensure_ascii_false_utf8": 32317 },
+        "nonbmp_surrogate": { "ensure_ascii_true": 124801, "ensure_ascii_false_utf8": 42593 },
+        "scope_note": "Submission fields only; excludes optional canary (now capped at 4096 B compact ASCII), revocation_timing, and caller-supplied work_reconciliation dicts."
+      },
+      "oversized_canary_block_reasons_130k_test": { "http_status": 422, "reason": "canary_payload_too_large", "persisted_bytes": 0 },
+      "measurement_method": "Scoped sample measurements in compact JSON (sort_keys=True, separators=(',', ':')) via _build_stack + TestClient; ensure_ascii=True matches AtomicJsonRecordStore and ensure_ascii=False UTF-8 matches Postgres JSONB. NOT universal hard per-record byte ceilings."
     },
-    "hard_cap_vs_sample_distinction": "Code enforces hard COUNT/CHAR caps only (MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50, MAX_EVIDENCE_REFS=16 with item max_length=256, MAX_ALTERNATIVES=10 with item max_length=120, MAX_AFFECTED_WORKFLOWS=10 with item max_length=120, expected_effect max_length=500). No code-enforced per-record byte cap exists; CJK/non-BMP escape expansion under ensure_ascii=True produces the theoretical ceilings above.",
-    "hosted_scale_count_and_size": {
+    "hard_cap_vs_sample_distinction": "Code enforces hard count/char caps plus a hard 4,096 B compact ASCII cap on canary summaries. No global per-record byte cap exists across combined Unicode expansion + optional fields; work_reconciliation from an external broker_reconciler remains unbounded in this module.",
+    "hosted_scale_sample_projections": {
+      "note": "Projections multiply scoped sample sizes by MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50 and 3 trading personas; they are NOT universal hard byte ceilings.",
       "enrolled_trading_personas": 3,
       "estimated_recommendations_per_persona_per_day": "1-6 (typical; bounded per evaluation by MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10)",
-      "steady_state_per_persona_typical_bytes": 86550,
-      "steady_state_per_persona_cjk_auto_retain_bytes": { "ensure_ascii_true": 1047500, "ensure_ascii_false_utf8": 572300 },
-      "steady_state_per_persona_nonbmp_auto_retain_bytes": { "ensure_ascii_true": 1998800, "ensure_ascii_false_utf8": 731600 },
-      "steady_state_per_persona_manual_schema_bmp_ceiling_bytes": { "ensure_ascii_true": 3157250, "ensure_ascii_false_utf8": 1615850 },
-      "steady_state_per_persona_manual_schema_nonbmp_ceiling_bytes": { "ensure_ascii_true": 6240050, "ensure_ascii_false_utf8": 2129650 },
-      "steady_state_3_personas_typical_bytes": 259650,
-      "steady_state_3_personas_cjk_auto_retain_bytes": { "ensure_ascii_true": 3142500, "ensure_ascii_false_utf8": 1716900 },
-      "steady_state_3_personas_nonbmp_auto_retain_bytes": { "ensure_ascii_true": 5996400, "ensure_ascii_false_utf8": 2194800 },
-      "steady_state_3_personas_manual_schema_bmp_ceiling_bytes": { "ensure_ascii_true": 9471750, "ensure_ascii_false_utf8": 4847550 },
-      "steady_state_3_personas_manual_schema_nonbmp_ceiling_bytes": { "ensure_ascii_true": 18720150, "ensure_ascii_false_utf8": 6388950 }
+      "steady_state_per_persona_typical_sample_bytes": 83950,
+      "steady_state_per_persona_replace_canary_sample_bytes": 128900,
+      "steady_state_per_persona_cjk_auto_retain_sample_bytes": { "ensure_ascii_true": 1047500, "ensure_ascii_false_utf8": 572300 },
+      "steady_state_per_persona_nonbmp_auto_retain_sample_bytes": { "ensure_ascii_true": 1998800, "ensure_ascii_false_utf8": 731600 },
+      "steady_state_3_personas_typical_sample_bytes": 251850,
+      "steady_state_3_personas_replace_canary_sample_bytes": 386700,
+      "steady_state_3_personas_cjk_auto_retain_sample_bytes": { "ensure_ascii_true": 3142500, "ensure_ascii_false_utf8": 1716900 },
+      "steady_state_3_personas_nonbmp_auto_retain_sample_bytes": { "ensure_ascii_true": 5996400, "ensure_ascii_false_utf8": 2194800 }
     },
     "growth_per_day": {
-      "before_cap_typical_bytes_per_day": "5,193 - 31,158 B/day across 3 trading personas (3 personas x 1-6 recs/day x 1,731 B/rec)",
-      "before_cap_cjk_auto_retain_bytes_per_day": "62,850 - 377,100 B/day ensure_ascii=True (34,338 - 206,028 B/day UTF-8)",
+      "before_cap_typical_sample_bytes_per_day": "5,037 - 30,222 B/day across 3 trading personas (3 personas x 1-6 recs/day x 1,679 B/rec)",
+      "before_cap_cjk_auto_retain_sample_bytes_per_day": "62,850 - 377,100 B/day ensure_ascii=True (34,338 - 206,028 B/day UTF-8)",
       "after_cap_steady_state_net_bytes_per_day": 0
     },
     "caps": {
@@ -213,10 +227,18 @@
       "AFFECTED_WORKFLOW_ITEM_MAX_LENGTH": 120,
       "MAX_AUTO_RECOMMENDATIONS_PER_EVAL": 10,
       "MAX_CANARY_REPEATS": 10,
-      "PER_RECORD_HARD_BYTE_CAP": "none (count and character caps only)"
+      "MAX_CANARY_REASON_ITEMS": 16,
+      "MAX_CANARY_REASON_LENGTH": 120,
+      "MAX_CANARY_SUMMARY_BYTES": 4096,
+      "MAX_IDEMPOTENCY_KEY_LENGTH": 200,
+      "MAX_DECISION_RATIONALE_LENGTH": 1000,
+      "PER_RECORD_GLOBAL_BYTE_CAP": "none",
+      "UNBOUNDED_OPTIONAL_FIELDS": [
+        "work_reconciliation (caller-supplied broker_reconciler payload on disable/revoke/replace when configured)"
+      ]
     },
     "cleanup": "Synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state (invoked by submit_recommendation and _persist_recommendation_update). Drops oldest terminal recommendations (retained, deprioritised, executed, revoked, replaced, rejected, expired, blocked, risk_clue_recorded) above 50, then keeps last 50 if non-terminal items alone exceed 50. Emergency rollback switch PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false stops new recommendation intake/production while preserving readback and emergency revokes.",
-    "storage_manifest_followup": "NOT edited in this PR per parallel task scope guardrail (to avoid merge conflict with P01/P02). After P01/P02/P03 merge to dev, update the existing 'Persona versioned tool_profile_state' entry in docs/operations/storage-manifest.json to register MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50, MAX_AUTO_RECOMMENDATIONS_PER_EVAL=10, item length caps (256/120/120), absence of hard per-record byte cap, and corrected measured/ceiling sizes (1,731 B typical; 20,950 B ensure_ascii=True / 11,446 B UTF-8 for 16x200 CJK auto-retain; <= 86.6 KB typical / 1.05 MB CJK ensure_ascii=True / 572.3 KB CJK UTF-8 / 6.24 MB non-BMP manual ceiling per persona; 3x across 3 hosted personas)."
+    "storage_manifest_followup": "NOT edited in this PR per parallel task scope guardrail (to avoid merge conflict with P01/P02). After P01/P02/P03 merge to dev, update the existing 'Persona versioned tool_profile_state' entry in docs/operations/storage-manifest.json to register MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50, MAX_AUTO_RECOMMENDATIONS_PER_EVAL=10, item length caps (256/120/120), MAX_CANARY_SUMMARY_BYTES=4096 (16x120 reasons), MAX_IDEMPOTENCY_KEY_LENGTH=200, MAX_DECISION_RATIONALE_LENGTH=1000, unbounded work_reconciliation caveat, and scoped sample sizes."
   },
   "residual_findings": [
     {
@@ -237,12 +259,12 @@
     "focused_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
-      "summary": "28 passed, 5 warnings in 32.03s"
+      "summary": "31 passed, 5 warnings in 37.67s"
     },
     "adjacent_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py",
       "exit_code": 1,
-      "summary": "1 failed (pre-existing read_only_violation in test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe, see RES-P03-001), 26 passed, 15 warnings in 21.83s"
+      "summary": "1 failed (pre-existing read_only_violation in test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe, see RES-P03-001), 26 passed, 15 warnings in 21.98s"
     },
     "cli_probe_standalone": {
       "command": "env -i PATH=/usr/bin:/bin \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe",

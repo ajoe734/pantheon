@@ -1299,7 +1299,7 @@ def test_p3c_replace_bounded_canary_blocked_candidate_approved_fallback_and_cros
     }
     clean_cand_pin = {
         "tool_id": "pricing_run_analytics",
-        "tool_version": "2.0.0",
+        "tool_version": "1.0.0",
         "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
         "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
         "data_classes": ["market_ohlcv"],
@@ -1310,7 +1310,7 @@ def test_p3c_replace_bounded_canary_blocked_candidate_approved_fallback_and_cros
         "effective_tools": ["market_data_get_snapshot", "pricing_run_analytics", "persona_memory_recall"],
         "tool_pins": {
             "market_data_get_snapshot": {"tool_version": "1.0.0"},
-            "pricing_run_analytics": {"tool_version": "2.0.0"},
+            "pricing_run_analytics": {"tool_version": "1.0.0"},
         },
         "profile_revision": g_ta_old["revision_id"],
     }
@@ -1365,7 +1365,7 @@ def test_p3c_replace_bounded_canary_blocked_candidate_approved_fallback_and_cros
             "action": "replace",
             "current_capability": "market_data_get_snapshot",
             "current_version": "1.0.0",
-            "candidate_ref": "pricing_run_analytics@2.0.0",
+            "candidate_ref": "pricing_run_analytics@1.0.0",
             "scope": {"tenant_id": "tenant-a", "persona_id": "persona-ta", "run_purpose": "daily_cycle"},
             "evidence_refs": ["work_ref:wk-rep-1", "work_ref:wk-rep-2"],
             "alternatives": ["pricing_run_analytics"],
@@ -4509,3 +4509,625 @@ def test_p03_work_version_matches_deciding_attempt_not_last_version(
     assert pr_recs[0]["action"] == "revoke"
     assert pr_recs[0]["current_version"] == "2.0.0"
     assert pr_recs[0]["scope"]["tool_version"] == "2.0.0"
+    assert pr_recs[0]["governance_decision_id"] is None
+    assert set(pr_recs[0]["evidence_refs"]) == {"work_ref:wk-f3b-pr-1", "work_ref:wk-f3b-pr-2"}
+
+    # Reconciling must NOT bind or execute g_pr (1.0.0) against the 2.0.0 revoke recommendation.
+    reconc_pr = stack["persona_client"].post(
+        "/api/personas/persona-p03-f3b/tool-lifecycle/recommendations/reconcile",
+        headers=mut_hdr,
+        json={"recommendation_id": pr_recs[0]["recommendation_id"]},
+    )
+    assert reconc_pr.status_code == 200, reconc_pr.text
+    assert reconc_pr.json()["results"][0]["outcome"] == "awaiting_governance_decision_id"
+    assert reconc_pr.json()["results"][0]["grant_mutated"] is False
+    prof_pr = stack["persona_client"].get("/api/personas/persona-p03-f3b/tool-profile", headers=read_hdr).json()
+    assert prof_pr["active_grants"]["pricing_run_analytics"]["tool_version"] == "1.0.0"
+
+    # Direct execute with g_pr (1.0.0) MUST fail closed with 422 decision_version_mismatch.
+    bad_exec = stack["persona_client"].post(
+        f"/api/personas/persona-p03-f3b/tool-lifecycle/recommendations/{pr_recs[0]['recommendation_id']}/execute",
+        headers=mut_hdr,
+        json={"decision_id": g_pr["decision_id"]},
+    )
+    assert bad_exec.status_code == 422, bad_exec.text
+    assert bad_exec.json()["detail"]["reason"] == "decision_version_mismatch"
+    prof_pr_after = stack["persona_client"].get("/api/personas/persona-p03-f3b/tool-profile", headers=read_hdr).json()
+    assert prof_pr_after["active_revision"] == rev_id
+    assert "pricing_run_analytics" in prof_pr_after["active_grants"]
+
+
+def test_p03_p1_terminal_request_status_blocks_apply_replace_sync_and_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 re-review #1: P1 terminal request status blocks apply/replace/sync even while Governance is approved."""
+    now_box = [_t0()]
+    stack = _build_stack(tmp_path, monkeypatch, clock=now_box)
+    stack["seed_persona"]("persona-p03-p1term", "tenant-alpha")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    approver_tok = _mint_jwt(sub="gov-approver-1", roles=["risk_owner", "governance_committee"], tenant_id="tenant-alpha")
+    reader_tok = _mint_jwt(sub="auditor-1", roles=["viewer"], tenant_id="tenant-alpha")
+    mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+    read_hdr = {"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"}
+
+    def _cur_prof() -> dict[str, Any]:
+        return stack["persona_client"].get(
+            "/api/personas/persona-p03-p1term/tool-profile", headers=read_hdr
+        ).json()
+
+    def _submit_and_approve(tool_name: str, tool_version: str, schema_digest: str, server_id: str, idem: str, *, decision_kind: str = "tool_use_grant", extra_grant_scope: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+        resp = stack["persona_client"].post(
+            "/api/personas/persona-p03-p1term/tool-capability-requests",
+            headers={**mut_hdr, "Idempotency-Key": idem},
+            json=stack["make_tcr_body"](
+                persona_id="persona-p03-p1term",
+                tenant_id="tenant-alpha",
+                tool_name=tool_name,
+                tool_version=tool_version,
+                dcs=["market_daily", "governed_research"],
+                idem_suffix=idem,
+            ),
+        )
+        assert resp.status_code in (200, 201), resp.text
+        req_data = resp.json()
+        dec_id = req_data["governance_decision_id"]
+        dec_obj = stack["gov_store"].get(dec_id)
+        gs: dict[str, Any] = {
+            "decision_kind": decision_kind,
+            "tenant_id": "tenant-alpha",
+            "persona_id": "persona-p03-p1term",
+            "request_id": req_data["request_id"],
+            "request_version": str(req_data["version"]),
+            "content_digest": req_data["content_digest"],
+            "run_purpose": "daily_cycle",
+            "granted_tools": [tool_name],
+            "tool_version": tool_version,
+            "schema_digest": schema_digest,
+            "server_id": server_id,
+            "data_classes": ["market_daily", "governed_research"],
+            "read_write_behavior": "read_only",
+            **(extra_grant_scope or {}),
+        }
+        dr = stack["gov_client"].post(
+            f"/api/governance/approvals/{dec_id}/decide",
+            headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": f"idem-dec-{idem}"},
+            json={
+                "expected_version": dec_obj.version,
+                "actor_id": "gov-approver-1",
+                "actor_role": "risk_owner",
+                "outcome": "approved",
+                "rationale": f"Approved {idem}",
+                "expires_at": (now_box[0] + timedelta(hours=24)).isoformat().replace("+00:00", "Z"),
+                "grant_scope": gs,
+            },
+        )
+        assert dr.status_code == 200, dr.text
+        return req_data, dec_id
+
+    baseline_rev = _cur_prof()["active_revision"]
+
+    # Part A: Before apply, all 4 terminal P1 statuses prevent activation while Governance remains approved.
+    expected_rec_status = {
+        "rejected": "rejected",
+        "declined": "rejected",
+        "expired": "expired",
+        "revoked": "revoked",
+    }
+    for idx, term_status in enumerate(("rejected", "declined", "expired", "revoked")):
+        ver = f"1.0.{idx}"
+        req_data, dec_id = _submit_and_approve(
+            "pricing_run_analytics",
+            ver,
+            PRICING_ANALYTICS_SCHEMA_DIGEST,
+            PRICING_ANALYTICS_MCP_SERVER_ID,
+            f"p1term-pre-{term_status}",
+        )
+        rec = stack["persona_client"].post(
+            "/api/personas/persona-p03-p1term/tool-lifecycle/recommendations",
+            headers={**mut_hdr, "Idempotency-Key": f"rec-p1term-pre-{term_status}"},
+            json={
+                "action": "propose_new_tool",
+                "current_capability": "persona_memory_recall",
+                "current_version": "1.0.0",
+                "candidate_ref": f"pricing_run_analytics@{ver}",
+                "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p03-p1term", "run_purpose": "daily_cycle"},
+                "evidence_refs": [f"hyp:p1term-{term_status}"],
+                "expected_effect": f"Pre-apply terminal {term_status} test",
+                "expected_profile_revision": baseline_rev,
+                "request_id": req_data["request_id"],
+                "governance_decision_id": dec_id,
+            },
+        ).json()
+        st_resp = stack["persona_client"].post(
+            f"/api/personas/persona-p03-p1term/tool-capability-requests/{req_data['request_id']}/status",
+            headers=mut_hdr,
+            json={"status": term_status, "reason": f"p1_{term_status}"},
+        )
+        assert st_resp.status_code == 200, st_resp.text
+        assert st_resp.json()["status"] == term_status
+
+        req_get = stack["persona_client"].get(
+            f"/api/personas/persona-p03-p1term/tool-capability-requests/{req_data['request_id']}",
+            headers=read_hdr,
+        ).json()
+        assert req_get["status"] == term_status
+        rec_get = stack["persona_client"].get(
+            f"/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/{rec['recommendation_id']}",
+            headers=read_hdr,
+        ).json()
+        assert rec_get["status"] == expected_rec_status[term_status]
+        assert rec_get["grant_mutated"] is False
+        assert _cur_prof()["active_revision"] == baseline_rev
+        assert "pricing_run_analytics" not in _cur_prof()["active_grants"]
+
+        # Replaying /status, retry-pending, receipts, reconcile, execute, and /tool-profile/apply must NEVER activate.
+        stack["persona_client"].post(
+            f"/api/personas/persona-p03-p1term/tool-capability-requests/{req_data['request_id']}/status",
+            headers=mut_hdr,
+            json={"status": term_status, "reason": f"replay_{term_status}"},
+        )
+        stack["persona_client"].post(
+            "/api/personas/persona-p03-p1term/tool-capability-requests/retry-pending",
+            headers=mut_hdr,
+        )
+        stack["persona_client"].post(
+            "/api/personas/persona-p03-p1term/tool-measurements/receipts",
+            headers={**mut_hdr, "Idempotency-Key": f"meas-p1term-{term_status}"},
+            json={
+                "receipts": [
+                    _make_p3a_receipt(
+                        persona_id="persona-p03-p1term",
+                        tenant_id="tenant-alpha",
+                        source_event_id=f"ev-p1term-{term_status}",
+                        attempt_id=f"att-p1term-{term_status}",
+                        work_ref=f"wk-p1term-{term_status}",
+                        tool_id="persona_memory_recall",
+                        outcome="ok",
+                        profile_revision=baseline_rev,
+                    )
+                ]
+            },
+        )
+        stack["persona_client"].post(
+            "/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/reconcile",
+            headers=mut_hdr,
+            json={"recommendation_id": rec["recommendation_id"]},
+        )
+        exec_replay = stack["persona_client"].post(
+            f"/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/{rec['recommendation_id']}/execute",
+            headers=mut_hdr,
+            json={"decision_id": dec_id, "request_id": req_data["request_id"]},
+        )
+        if term_status == "expired":
+            assert exec_replay.status_code == 409
+            assert exec_replay.json()["detail"]["reason"] == "approval_expired"
+        else:
+            assert exec_replay.status_code == 200
+            assert exec_replay.json()["idempotent_replay"] is True
+            assert exec_replay.json()["grant_mutated"] is False
+        apply_direct = stack["persona_client"].post(
+            "/api/personas/persona-p03-p1term/tool-profile/apply",
+            headers={**mut_hdr, "Idempotency-Key": f"ap-p1term-{term_status}"},
+            json={"request_id": req_data["request_id"], "decision_id": dec_id, "expected_base_revision": baseline_rev},
+        )
+        assert apply_direct.status_code == 409
+        assert apply_direct.json()["detail"]["reason"] == f"request_{term_status}"
+        assert _cur_prof()["active_revision"] == baseline_rev
+        assert "pricing_run_analytics" not in _cur_prof()["active_grants"]
+        assert stack["persona_client"].get(
+            f"/api/personas/persona-p03-p1term/tool-capability-requests/{req_data['request_id']}",
+            headers=read_hdr,
+        ).json()["status"] == term_status
+
+    # Part B: applied_pending_sync via reconcile(sync_now=False) -> /status rejected tombstones pending revision!
+    req_pend, dec_pend = _submit_and_approve(
+        "pricing_run_analytics",
+        "1.1.0",
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        "p1term-post-apply",
+    )
+    rec_pend = stack["persona_client"].post(
+        "/api/personas/persona-p03-p1term/tool-lifecycle/recommendations",
+        headers={**mut_hdr, "Idempotency-Key": "rec-p1term-post-apply"},
+        json={
+            "action": "propose_new_tool",
+            "current_capability": "persona_memory_recall",
+            "current_version": "1.0.0",
+            "candidate_ref": "pricing_run_analytics@1.1.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p03-p1term", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["hyp:p1term-post"],
+            "expected_effect": "Applied pending sync then rejected test",
+            "expected_profile_revision": baseline_rev,
+            "request_id": req_pend["request_id"],
+            "governance_decision_id": dec_pend,
+        },
+    ).json()
+    reconc_apply = stack["persona_client"].post(
+        "/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/reconcile",
+        headers=mut_hdr,
+        json={"recommendation_id": rec_pend["recommendation_id"], "sync_now": False},
+    )
+    assert reconc_apply.status_code == 200
+    assert reconc_apply.json()["results"][0]["status"] == "applied_pending_sync"
+    pending_rev_id = _cur_prof()["pending_revision"]
+    assert pending_rev_id is not None
+
+    st_rej = stack["persona_client"].post(
+        f"/api/personas/persona-p03-p1term/tool-capability-requests/{req_pend['request_id']}/status",
+        headers=mut_hdr,
+        json={"status": "rejected", "reason": "rejected_after_apply"},
+    )
+    assert st_rej.status_code == 200
+    assert st_rej.json()["status"] == "rejected"
+
+    prof_after = _cur_prof()
+    assert prof_after["active_revision"] == baseline_rev
+    assert prof_after["pending_revision"] is None
+    assert dec_pend in prof_after["revoked_decisions"]
+    assert "pricing_run_analytics" not in prof_after["active_grants"]
+    assert stack["persona_client"].get(
+        f"/api/personas/persona-p03-p1term/tool-capability-requests/{req_pend['request_id']}",
+        headers=read_hdr,
+    ).json()["status"] == "rejected"
+    rec_pend_after = stack["persona_client"].get(
+        f"/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/{rec_pend['recommendation_id']}",
+        headers=read_hdr,
+    ).json()
+    assert rec_pend_after["status"] == "rejected"
+    assert rec_pend_after["grant_mutated"] is False
+
+    # Replaying retry-pending, receipts, reconcile, execute, and /tool-profile/sync must NEVER activate.
+    stack["persona_client"].post(
+        "/api/personas/persona-p03-p1term/tool-capability-requests/retry-pending",
+        headers=mut_hdr,
+    )
+    stack["persona_client"].post(
+        "/api/personas/persona-p03-p1term/tool-measurements/receipts",
+        headers={**mut_hdr, "Idempotency-Key": "meas-p1term-post-replay"},
+        json={
+            "receipts": [
+                _make_p3a_receipt(
+                    persona_id="persona-p03-p1term",
+                    tenant_id="tenant-alpha",
+                    source_event_id="ev-p1term-post-replay",
+                    attempt_id="att-p1term-post-replay",
+                    work_ref="wk-p1term-post-replay",
+                    tool_id="persona_memory_recall",
+                    outcome="ok",
+                    profile_revision=baseline_rev,
+                )
+            ]
+        },
+    )
+    sync_direct = stack["persona_client"].post(
+        "/api/personas/persona-p03-p1term/tool-profile/sync",
+        headers=mut_hdr,
+        json={"revision_id": pending_rev_id, "decision_id": dec_pend},
+    )
+    assert sync_direct.status_code == 409
+    assert _cur_prof()["active_revision"] == baseline_rev
+    assert "pricing_run_analytics" not in _cur_prof()["active_grants"]
+
+    # Part C: replace recommendation in applied_pending_sync -> /status rejected tombstones pending revision!
+    g_md = stack["grant_tool_e2e"](
+        persona_id="persona-p03-p1term",
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        data_classes=["market_daily", "governed_research"],
+        idem_suffix="p1term-md-old",
+    )
+    rev_r2 = g_md["revision_id"]
+    req_rep, dec_rep = _submit_and_approve(
+        "pricing_run_analytics",
+        "2.0.0",
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        "p1term-rep-post",
+        decision_kind="tool_replace",
+        extra_grant_scope={
+            "replaces_tool": "market_data_get_snapshot",
+            "replaces_version": "1.0.0",
+            "replaces_decision_id": g_md["decision_id"],
+        },
+    )
+    rec_rep = stack["persona_client"].post(
+        "/api/personas/persona-p03-p1term/tool-lifecycle/recommendations",
+        headers={**mut_hdr, "Idempotency-Key": "rec-p1term-rep-post"},
+        json={
+            "action": "replace",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "candidate_ref": "pricing_run_analytics@2.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p03-p1term", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:wk-rep-p1-1", "work_ref:wk-rep-p1-2"],
+            "expected_effect": "Replace applied_pending_sync then rejected test",
+            "expected_profile_revision": rev_r2,
+            "request_id": req_rep["request_id"],
+            "governance_decision_id": dec_rep,
+            "observed_work_count": 2,
+        },
+    ).json()
+    good_canary = run_replacement_canary_comparison(
+        persona_id="persona-p03-p1term",
+        tenant_id="tenant-alpha",
+        capability_snapshot={
+            "effective_tools": ["market_data_get_snapshot", "pricing_run_analytics", "persona_memory_recall"],
+            "tool_pins": {
+                "market_data_get_snapshot": {"tool_version": "1.0.0"},
+                "pricing_run_analytics": {"tool_version": "2.0.0"},
+            },
+            "profile_revision": rev_r2,
+        },
+        current_pin={
+            "tool_id": "market_data_get_snapshot",
+            "tool_version": "1.0.0",
+            "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
+            "server_id": MARKET_DATA_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "governed_research"],
+            "read_write_behavior": "read_only",
+            "egress_endpoints": ["internal://source-api"],
+        },
+        candidate_pin={
+            "tool_id": "pricing_run_analytics",
+            "tool_version": "2.0.0",
+            "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+            "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "governed_research"],
+            "read_write_behavior": "read_only",
+            "egress_endpoints": ["internal://source-api"],
+        },
+        frozen_input={"symbols": ["2330.TW"], "as_of": "2026-12-01T08:00:00Z"},
+        invoke_current=lambda _t, _i: {"outcome_category": "success", "receipt_ref": "r-c", "replay_digest": "d-c"},
+        invoke_candidate=lambda _t, _i: {"outcome_category": "success", "receipt_ref": "r-n", "replay_digest": "d-n"},
+        repeats=2,
+    )
+    assert stack["persona_client"].post(
+        f"/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/{rec_rep['recommendation_id']}/canary",
+        headers=mut_hdr,
+        json={"canary_result": good_canary},
+    ).status_code == 200
+    reconc_rep = stack["persona_client"].post(
+        "/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/reconcile",
+        headers=mut_hdr,
+        json={"recommendation_id": rec_rep["recommendation_id"], "sync_now": False},
+    )
+    assert reconc_rep.status_code == 200
+    assert reconc_rep.json()["results"][0]["status"] == "applied_pending_sync"
+    assert _cur_prof()["pending_revision"] is not None
+
+    st_rep_rej = stack["persona_client"].post(
+        f"/api/personas/persona-p03-p1term/tool-capability-requests/{req_rep['request_id']}/status",
+        headers=mut_hdr,
+        json={"status": "rejected", "reason": "replace_rejected_after_apply"},
+    )
+    assert st_rep_rej.status_code == 200
+    prof_rep_after = _cur_prof()
+    assert prof_rep_after["active_revision"] == rev_r2
+    assert prof_rep_after["pending_revision"] is None
+    assert "market_data_get_snapshot" in prof_rep_after["active_grants"]
+    assert "pricing_run_analytics" not in prof_rep_after["active_grants"]
+    assert stack["persona_client"].get(
+        f"/api/personas/persona-p03-p1term/tool-lifecycle/recommendations/{rec_rep['recommendation_id']}",
+        headers=read_hdr,
+    ).json()["status"] == "rejected"
+
+
+def test_p03_replace_alignment_guards_and_bounded_canary_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 re-review #2 & #4: enforce rec/canary/grant/pin alignment and bound canary summary payload."""
+    stack = _build_stack(tmp_path, monkeypatch)
+    stack["seed_persona"]("persona-p03-align", "tenant-alpha")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    reader_tok = _mint_jwt(sub="auditor-1", roles=["viewer"], tenant_id="tenant-alpha")
+    mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+    read_hdr = {"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"}
+
+    g_old = stack["grant_tool_e2e"](
+        persona_id="persona-p03-align",
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        data_classes=["market_ohlcv"],
+        idem_suffix="align-old",
+    )
+    rev_r2 = g_old["revision_id"]
+
+    # Governance approves pricing_run_analytics@1.0.0 while rec & canary are for 2.0.0.
+    g_replace_v1 = stack["grant_tool_e2e"](
+        persona_id="persona-p03-align",
+        tenant_id="tenant-alpha",
+        tool_name="pricing_run_analytics",
+        tool_version="1.0.0",
+        schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+        server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+        data_classes=["market_ohlcv"],
+        decision_kind="tool_replace",
+        extra_grant_scope={
+            "replaces_tool": "market_data_get_snapshot",
+            "replaces_version": "1.0.0",
+            "replaces_decision_id": g_old["decision_id"],
+        },
+        idem_suffix="align-rep-v1",
+    )
+    rec = stack["persona_client"].post(
+        "/api/personas/persona-p03-align/tool-lifecycle/recommendations",
+        headers={**mut_hdr, "Idempotency-Key": "rec-align-v2"},
+        json={
+            "action": "replace",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "candidate_ref": "pricing_run_analytics@2.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p03-align", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:wk-align-1", "work_ref:wk-align-2"],
+            "expected_effect": "Mismatch version must fail closed",
+            "expected_profile_revision": rev_r2,
+            "request_id": g_replace_v1["request_id"],
+            "governance_decision_id": g_replace_v1["decision_id"],
+            "observed_work_count": 2,
+        },
+    ).json()
+    rec_id = rec["recommendation_id"]
+
+    def _make_canary(cur_ver: str, cand_ver: str, *, extra_block_reasons: list[str] | None = None) -> dict[str, Any]:
+        c = run_replacement_canary_comparison(
+            persona_id="persona-p03-align",
+            tenant_id="tenant-alpha",
+            capability_snapshot={
+                "effective_tools": ["market_data_get_snapshot", "pricing_run_analytics", "persona_memory_recall"],
+                "tool_pins": {
+                    "market_data_get_snapshot": {"tool_version": cur_ver},
+                    "pricing_run_analytics": {"tool_version": cand_ver},
+                },
+                "profile_revision": rev_r2,
+            },
+            current_pin={
+                "tool_id": "market_data_get_snapshot",
+                "tool_version": cur_ver,
+                "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
+                "server_id": MARKET_DATA_MCP_SERVER_ID,
+                "data_classes": ["market_ohlcv"],
+                "read_write_behavior": "read_only",
+                "egress_endpoints": ["internal://source-api"],
+            },
+            candidate_pin={
+                "tool_id": "pricing_run_analytics",
+                "tool_version": cand_ver,
+                "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+                "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                "data_classes": ["market_ohlcv"],
+                "read_write_behavior": "read_only",
+                "egress_endpoints": ["internal://source-api"],
+            },
+            frozen_input={"symbols": ["2330.TW"], "as_of": "2026-12-01T08:00:00Z"},
+            invoke_current=lambda _t, _i: {"outcome_category": "success", "receipt_ref": "r-c", "replay_digest": "d-c"},
+            invoke_candidate=lambda _t, _i: {"outcome_category": "success", "receipt_ref": "r-n", "replay_digest": "d-n"},
+            repeats=2,
+        )
+        if extra_block_reasons is not None:
+            c["status"] = "blocked"
+            c["eligible_for_cutover"] = False
+            c["block_reasons"] = extra_block_reasons
+        return c
+
+    # Repro finding #4: oversized block_reasons=["x"*130000] rejected HTTP 422.
+    oversized_canary = _make_canary("1.0.0", "2.0.0", extra_block_reasons=["x" * 130_000])
+    r_big = stack["persona_client"].post(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec_id}/canary",
+        headers=mut_hdr,
+        json={"canary_result": oversized_canary},
+    )
+    assert r_big.status_code == 422, r_big.text
+    assert r_big.json()["detail"]["reason"] == "canary_payload_too_large"
+    assert stack["persona_client"].get(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec_id}",
+        headers=read_hdr,
+    ).json()["canary"] is None
+
+    # Mismatched canary version rejected HTTP 422 canary_recommendation_mismatch.
+    bad_ver_canary = _make_canary("1.0.0", "1.0.0")
+    r_bad_can = stack["persona_client"].post(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec_id}/canary",
+        headers=mut_hdr,
+        json={"canary_result": bad_ver_canary},
+    )
+    assert r_bad_can.status_code == 422, r_bad_can.text
+    assert r_bad_can.json()["detail"]["reason"] == "canary_recommendation_mismatch"
+
+    # Matching 2.0.0 canary attaches cleanly.
+    good_canary_v2 = _make_canary("1.0.0", "2.0.0")
+    r_good_can = stack["persona_client"].post(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec_id}/canary",
+        headers=mut_hdr,
+        json={"canary_result": good_canary_v2},
+    )
+    assert r_good_can.status_code == 200, r_good_can.text
+    assert r_good_can.json()["status"] == "canary_passed"
+
+    # retry-pending, reconcile, and execute MUST all refuse activating un-canaried 1.0.0!
+    assert stack["persona_client"].post(
+        "/api/personas/persona-p03-align/tool-capability-requests/retry-pending",
+        headers=mut_hdr,
+    ).status_code == 200
+    reconc_mismatch = stack["persona_client"].post(
+        "/api/personas/persona-p03-align/tool-lifecycle/recommendations/reconcile",
+        headers=mut_hdr,
+        json={"recommendation_id": rec_id},
+    )
+    assert reconc_mismatch.status_code == 200
+    assert reconc_mismatch.json()["results"][0]["outcome"] == "retryable_error"
+    assert reconc_mismatch.json()["results"][0]["reason"] == "replacement_identity_mismatch"
+    assert reconc_mismatch.json()["results"][0]["grant_mutated"] is False
+
+    exec_mismatch = stack["persona_client"].post(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec_id}/execute",
+        headers=mut_hdr,
+        json={"decision_id": g_replace_v1["decision_id"], "request_id": g_replace_v1["request_id"], "sync_now": True},
+    )
+    assert exec_mismatch.status_code == 422, exec_mismatch.text
+    assert exec_mismatch.json()["detail"]["reason"] == "replacement_identity_mismatch"
+
+    prof_after = stack["persona_client"].get("/api/personas/persona-p03-align/tool-profile", headers=read_hdr).json()
+    assert prof_after["active_revision"] == rev_r2
+    assert "market_data_get_snapshot" in prof_after["active_grants"]
+    assert "pricing_run_analytics" not in prof_after["active_grants"]
+    assert stack["persona_client"].get(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec_id}",
+        headers=read_hdr,
+    ).json()["status"] == "canary_passed"
+
+    # Mismatched replaced pin version/decision MUST also fail closed.
+    g_replace_bad_pin = stack["grant_tool_e2e"](
+        persona_id="persona-p03-align",
+        tenant_id="tenant-alpha",
+        tool_name="pricing_run_analytics",
+        tool_version="2.0.0",
+        schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+        server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+        data_classes=["market_ohlcv"],
+        decision_kind="tool_replace",
+        extra_grant_scope={
+            "replaces_tool": "market_data_get_snapshot",
+            "replaces_version": "1.0.0",
+            "replaces_decision_id": "dec-wrong-id",
+        },
+        idem_suffix="align-rep-badpin",
+    )
+    rec2 = stack["persona_client"].post(
+        "/api/personas/persona-p03-align/tool-lifecycle/recommendations",
+        headers={**mut_hdr, "Idempotency-Key": "rec-align-badpin"},
+        json={
+            "action": "replace",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "candidate_ref": "pricing_run_analytics@2.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p03-align", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:wk-align-3", "work_ref:wk-align-4"],
+            "expected_effect": "Mismatch replaced pin decision must fail closed",
+            "expected_profile_revision": rev_r2,
+            "request_id": g_replace_bad_pin["request_id"],
+            "governance_decision_id": g_replace_bad_pin["decision_id"],
+            "observed_work_count": 2,
+        },
+    ).json()
+    assert stack["persona_client"].post(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec2['recommendation_id']}/canary",
+        headers=mut_hdr,
+        json={"canary_result": good_canary_v2},
+    ).status_code == 200
+    exec_badpin = stack["persona_client"].post(
+        f"/api/personas/persona-p03-align/tool-lifecycle/recommendations/{rec2['recommendation_id']}/execute",
+        headers=mut_hdr,
+        json={"decision_id": g_replace_bad_pin["decision_id"], "request_id": g_replace_bad_pin["request_id"], "sync_now": True},
+    )
+    assert exec_badpin.status_code == 422, exec_badpin.text
+    assert exec_badpin.json()["detail"]["reason"] == "replacement_identity_mismatch"
+    assert stack["persona_client"].get(
+        "/api/personas/persona-p03-align/tool-profile", headers=read_hdr
+    ).json()["active_revision"] == rev_r2

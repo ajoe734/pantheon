@@ -2354,3 +2354,219 @@ def test_p03_revocation_resync_revalidates_expired_remaining_grants_and_converge
     assert "market_data_get_snapshot" not in gw_alpha_after["tools"]["allow"]
     assert "pricing_run_analytics" not in gw_alpha_after["tools"]["allow"]
     assert gw_alpha_after.get("pantheon_tool_grants", {}) == {}
+
+
+def test_p03_verify_decision_and_sync_fail_closed_on_terminal_p1_request_and_replace_pin_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 re-review #1 & #2: direct profile owner rejects terminal P1 requests and mismatched replace pins."""
+    from services.persona.tool_profile_revisions import ToolProfileRevisionError
+
+    env = _build_stack(tmp_path, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    # 1. All 4 terminal P1 request statuses fail closed in apply_approved_decision & sync_and_activate_revision
+    #    while Governance remains approved, without overwriting the P1 request's terminal status.
+    for idx, term_status in enumerate(("rejected", "declined", "expired", "revoked")):
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="market_data_get_snapshot",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-run-term-{term_status}"
+        tcr_resp = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": f"p03-term-{term_status}"},
+            json=body,
+        )
+        assert tcr_resp.status_code == 201, tcr_resp.text
+        tcr = tcr_resp.json()
+        dec_id = tcr["governance_decision_id"]
+        gs = _make_grant_scope(tcr, tools=["market_data_get_snapshot"], tool_version=f"1.0.{idx}")
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr, grant_scope=gs).status_code == 200
+
+        if term_status == "rejected":
+            # Apply first, then transition request to rejected via owner wrapper -> auto-tombstones pending revision.
+            applied_rev, created = env["profile_owner"].apply_approved_decision(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                request_id=tcr["request_id"],
+                decision_id=dec_id,
+                expected_base_revision=env["base_rev"],
+                actor_id="admin-1",
+            )
+            assert created is True
+            env["profile_owner"].requests.transition_terminal_status(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                request_id=tcr["request_id"],
+                status=term_status,
+                actor_id="admin-1",
+                reason="rejected_before_sync",
+            )
+            with pytest.raises(ToolProfileRevisionError) as exc_sync:
+                env["profile_owner"].sync_and_activate_revision(
+                    persona_id="persona-alpha",
+                    tenant_id="tenant-alpha",
+                    revision_id=applied_rev["revision_id"],
+                    decision_id=dec_id,
+                    actor_id="admin-1",
+                )
+            assert exc_sync.value.status_code == 409
+            assert exc_sync.value.reason == "approval_revoked"
+            st_after = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+            assert st_after["active_revision"] == env["base_rev"]
+            assert st_after["pending_revision"] is None
+            assert dec_id in st_after["revoked_decisions"]
+        else:
+            env["profile_owner"].requests.transition_terminal_status(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                request_id=tcr["request_id"],
+                status=term_status,
+                actor_id="admin-1",
+                reason=f"pre_apply_{term_status}",
+            )
+            with pytest.raises(ToolProfileRevisionError) as exc_apply:
+                env["profile_owner"].apply_approved_decision(
+                    persona_id="persona-alpha",
+                    tenant_id="tenant-alpha",
+                    request_id=tcr["request_id"],
+                    decision_id=dec_id,
+                    expected_base_revision=env["base_rev"],
+                    actor_id="admin-1",
+                )
+            assert exc_apply.value.status_code == 409
+            assert exc_apply.value.reason == f"request_{term_status}"
+
+        assert env["profile_owner"].requests.get(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            request_id=tcr["request_id"],
+        )["status"] == term_status
+
+    # 1b. Bypass wrapper (simulating direct store write / race) -> sync_and_activate_revision raises 409 request_rejected
+    #     and tombstones the pending revision while preserving req.status == "rejected".
+    body_race = _valid_tcr_body(
+        gap_type="existing_tool_permission",
+        requested_op="market_data_get_snapshot",
+        snapshot_id="snap-base-1",
+        data_classes=["market_daily"],
+    )
+    body_race["run_ref"] = "ptr-run-term-race"
+    tcr_race = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        headers={**admin_hdr, "Idempotency-Key": "p03-term-race"},
+        json=body_race,
+    ).json()
+    dec_race = tcr_race["governance_decision_id"]
+    gs_race = _make_grant_scope(tcr_race, tools=["market_data_get_snapshot"], tool_version="1.0.9")
+    gs_race["data_classes"] = ["market_daily"]
+    assert _approve_in_governance(env, tcr_race, grant_scope=gs_race).status_code == 200
+    applied_race, _ = env["profile_owner"].apply_approved_decision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=tcr_race["request_id"],
+        decision_id=dec_race,
+        expected_base_revision=env["base_rev"],
+        actor_id="admin-1",
+    )
+    env["profile_owner"].requests.record_apply_transition(
+        request_id=tcr_race["request_id"],
+        status="rejected",
+        actor_id="admin-1",
+        profile_changed=False,
+        governance_decision_state="rejected",
+    )
+    with pytest.raises(ToolProfileRevisionError) as exc_race:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=applied_race["revision_id"],
+            decision_id=dec_race,
+            actor_id="admin-1",
+        )
+    assert exc_race.value.status_code == 409
+    assert exc_race.value.reason == "request_rejected"
+    st_race = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_race["active_revision"] == env["base_rev"]
+    assert st_race["pending_revision"] is None
+    assert dec_race in st_race["revoked_decisions"]
+    assert env["profile_owner"].requests.get(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=tcr_race["request_id"],
+    )["status"] == "rejected"
+
+    # 2. apply_replacement_decision rejects missing tool, wrong replaces_version, and wrong replaces_decision_id.
+    tcr_g = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        headers={**admin_hdr, "Idempotency-Key": "p03-rep-pin-base"},
+        json=_valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="market_data_get_snapshot",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        ),
+    ).json()
+    dec_g = tcr_g["governance_decision_id"]
+    gs_g = _make_grant_scope(tcr_g, tools=["market_data_get_snapshot"], tool_version="1.0.0")
+    gs_g["data_classes"] = ["market_daily"]
+    assert _approve_in_governance(env, tcr_g, grant_scope=gs_g).status_code == 200
+    ap_g, _ = env["profile_owner"].apply_approved_decision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=tcr_g["request_id"],
+        decision_id=dec_g,
+        expected_base_revision=env["base_rev"],
+        actor_id="admin-1",
+    )
+    sy_g = env["profile_owner"].sync_and_activate_revision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        revision_id=ap_g["revision_id"],
+        decision_id=dec_g,
+        actor_id="admin-1",
+    )
+    active_r2 = sy_g["active_revision"]
+
+    for label, rep_tool, rep_ver, rep_dec in (
+        ("missing_tool", "pricing_run_analytics", "1.0.0", dec_g),
+        ("wrong_version", "market_data_get_snapshot", "9.9.9", dec_g),
+        ("wrong_decision", "market_data_get_snapshot", "1.0.0", "dec-not-active"),
+    ):
+        b = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="pricing_run_analytics",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        b["run_ref"] = f"ptr-run-pin-{label}"
+        tcr_r = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": f"p03-rep-pin-{label}"},
+            json=b,
+        ).json()
+        gs_r = _make_grant_scope(tcr_r, tools=["pricing_run_analytics"], tool_version="2.0.0")
+        gs_r.update({
+            "decision_kind": "tool_replace",
+            "data_classes": ["market_daily"],
+            "replaces_tool": rep_tool,
+            "replaces_version": rep_ver,
+            "replaces_decision_id": rep_dec,
+        })
+        assert _approve_in_governance(env, tcr_r, grant_scope=gs_r).status_code == 200
+        with pytest.raises(ToolProfileRevisionError) as exc_pin:
+            env["profile_owner"].apply_replacement_decision(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                request_id=tcr_r["request_id"],
+                decision_id=tcr_r["governance_decision_id"],
+                expected_base_revision=active_r2,
+                actor_id="admin-1",
+            )
+        assert exc_pin.value.status_code == 422
+        assert exc_pin.value.reason == "replacement_target_pin_mismatch"
+    assert env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")["active_revision"] == active_r2
