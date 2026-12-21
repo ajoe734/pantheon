@@ -1,0 +1,141 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TW-MARKET-REFRESH-LEASE-HARDENING-L09-20261221",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC1: A Taiwan refresh can take the shared lease between a Root's Deploy and Admit jobs (docs/operations/problem-register.md line 1145, L09)",
+  "base_dev_sha": "aa7d1b791e643c79be833e35c9f19b7b25573aeb",
+  "delivery_state": "source_and_tests_ready_for_exact_head_review",
+  "independent_review": {
+    "status": "pending",
+    "reviewer": "Codex",
+    "authority": "Owner evidence manifest only; canonical exact-head handoff, independent Codex approval, and supervisor merge are required. Not merged or hosted-accepted."
+  },
+  "observed_runs": {
+    "note": "Read-only GitHub Actions audit performed 2026-12-21T02:18Z; no workflows dispatched and no hosted VM mutations performed.",
+    "contention_failures": [
+      {
+        "run_id": 50307769605,
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/50307769605",
+        "event": "schedule (0 7 * * 1-5)",
+        "created_at": "2026-12-18T13:44:14Z",
+        "head_sha": "d54ccbb5443b2615d1b0f3126240d8366f3b2da0",
+        "conclusion": "failure",
+        "failed_step": "Acquire shared dev environment lease",
+        "detail": "wait_seconds=0; exit 75 immediately because lease held by Root deployment pantheon:ajoe734/pantheon:50303849844:1 until 2026-12-18T13:48:52Z"
+      },
+      {
+        "run_id": 50315706379,
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/50315706379",
+        "event": "schedule (0 8 * * 1-5)",
+        "created_at": "2026-12-18T14:29:00Z",
+        "head_sha": "e068252129799489dcc575f655af6c38fd89a32d",
+        "conclusion": "failure",
+        "failed_step": "Acquire shared dev environment lease",
+        "detail": "wait_seconds=0; exit 75 immediately because lease held by broker window pantheon:ajoe734/pantheon:50305375311:1 until 2026-12-18T14:34:23Z"
+      }
+    ],
+    "latest_completed_refresh_runs": [
+      {
+        "run_id": 50700688297,
+        "event": "workflow_dispatch",
+        "created_at": "2026-12-21T00:25:01Z",
+        "head_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
+        "conclusion": "success"
+      },
+      {
+        "run_id": 50694981793,
+        "event": "workflow_dispatch",
+        "created_at": "2026-12-20T23:30:10Z",
+        "head_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
+        "conclusion": "success"
+      }
+    ],
+    "latest_deploy_candidate": {
+      "run_id": 50705207997,
+      "event": "workflow_dispatch",
+      "created_at": "2026-12-21T01:06:21Z",
+      "head_sha": "2863ee7968daeceb76d8fc4ff9af13f569810c6f",
+      "status": "in_progress (queued at 02:18Z, in_progress at 02:22:15Z)",
+      "display_title": "Dev release 9dc10d434080966a4714e828a3810659685c4a7a + 7f026ba82688f979f13ee1602fe02a24e888c009"
+    }
+  },
+  "changes": {
+    "modified_files": [
+      ".github/workflows/dev-tw-market-refresh.yml",
+      "scripts/tw_refresh_outcome_summary.py",
+      "scripts/test_dev_tw_market_refresh.py",
+      "scripts/test_dev_tw_market_refresh_workflow.py"
+    ],
+    "summary": [
+      "Added unified non-broker lease wait constants in scripts/tw_refresh_outcome_summary.py (NON_BROKER_LEASE_MAX_WAIT_SECONDS=1800, NON_BROKER_LEASE_MIN_POLL_SECONDS=60, NON_BROKER_LEASE_POLL_SECONDS=60) and updated broker_lease_wait_seconds() so non-broker slots return (1800, 60) while dedicated broker_window keeps its exact 3600s wait and 22:20:00Z quiet-cutoff clamp.",
+      "Added unified acquire_refresh_lease() and --acquire-refresh-lease CLI flag checking active nonprod-deploy.yml runs (queued/waiting/in_progress) and delegating zero-wait acquire (--wait-seconds 0 --poll-seconds 5) to the pinned lease CLI with GITHUB_TOKEN stripped from the subprocess environment; retained acquire_dedicated_broker_lease() and --acquire-broker-lease compatibility wrappers.",
+      "Updated non-broker exit-75 formatters (format_deploy_blocked_summary, format_deploy_read_failure_summary, format_lease_busy_summary) to report 'no data written, source freshness unverified, next scheduled/dispatched slot will retry' while keeping dedicated broker_window summary strings unchanged.",
+      "Added optional controllable-clock now= parameter to _whole_market_row() and evaluate(), added lease step validation, and added an all-skipped zero-execution guard (allowing verified preflight skips where lease=skipped with an explicit reason).",
+      "Updated .github/workflows/dev-tw-market-refresh.yml lease step to default wait_seconds=1800, poll_seconds=60 and call --acquire-refresh-lease for both broker_window and non-broker slots.",
+      "Updated obsolete wait_seconds=0 assertions and added deterministic controllable-clock unit and workflow tests covering Root Deploy->Admit gap waiting, busy-holder release, 1800s timeout safety with zero writes and unverified freshness, continuation recovery, fail-closed deploy run-state read errors, and broker cutoff clamping after waiting."
+    ],
+    "explicitly_unchanged": [
+      "Pinned lease controller commit 40b2926c4ef34a780e0cd4ff761de9966fdc1829 and SHA-256 verification",
+      "scripts/dev_environment_lease.py (sha256 dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43)",
+      "scripts/run_with_dev_environment_lease.sh (sha256 cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9)",
+      "scripts/deploy_nonprod_vm.sh (refresh entrypoint consolidation belongs to L12 RC1 WP1.6)",
+      ".github/workflows/nonprod-deploy.yml"
+    ]
+  },
+  "runtime_budget": {
+    "github_token_reads": "<= 31 deploy run-state reads per non-broker run (1 initial + up to 30 at 60s poll over 1800s); broker_window unchanged at <= 61 reads/window",
+    "coordination_repo_token_reads": "0 while any nonprod-deploy.yml run is active; <= 31 zero-wait acquire attempts (<= 62 REST reads) if a non-deploy holder blocks the full 1800s non-broker wait",
+    "persistent_writers_and_jobs": "0 new persistent writers, tables, queues, caches, images, timers, or recurring jobs. Temp summary/state files live strictly inside job-scoped RUNNER_TEMP.",
+    "storage_manifest_check": "scripts/check_storage_manifest.py passed=true (398 entries, 0 failures on merged origin/dev aa7d1b791e)"
+  },
+  "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or calendar_coverage' --disable-warnings",
+      "result": "98 passed, 158 deselected in 16.96s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+      "result": "107 passed in 175.94s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_industry_classification_storage_guard.py",
+      "result": "53 passed in 109.74s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'tw_refresh_outcome_summary or broker or outcome_summary' --disable-warnings",
+      "result": "7 passed, 348 deselected in 17.53s",
+      "exit_code": 0
+    },
+    {
+      "command": "bash -n on all workflow shell steps; .venv-pantheon/bin/python3 scripts/check_storage_manifest.py; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh",
+      "result": "15/15 workflow shell steps passed bash -n; storage manifest passed=true (398 entries, 0 failures on merged origin/dev aa7d1b791e); pinned controller SHA-256 unchanged",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings <84 tests: shard_00 of remaining 158 tests in scripts/test_dev_tw_market_refresh.py>",
+      "result": "84 passed in 222.26s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings <74 tests: shard_01 of remaining 158 tests in scripts/test_dev_tw_market_refresh.py>",
+      "result": "74 passed, 1 warning in 274.37s (full scripts/test_dev_tw_market_refresh.py coverage: 98 + 84 + 74 = 256/256 passed)",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    {
+      "class": "RC1 WP1.6 dev delivery pipeline: one path per responsibility (docs/operations/problem-register.md line 1068, L12)",
+      "finding": "Refresh entrypoints inside scripts/deploy_nonprod_vm.sh were intentionally not moved; entrypoint convergence remains owned by L12 RC1 WP1.6.",
+      "disposition": "Already tracked in docs/operations/problem-register.md line 1068."
+    },
+    {
+      "class": "RC1: A Taiwan refresh can take the shared lease between a Root's Deploy and Admit jobs (docs/operations/problem-register.md line 1145, L09)",
+      "finding": "docs/operations/problem-register.md is outside this task's declared artifacts list and was not modified; status update awaits PR merge and deployment.",
+      "disposition": "Tracked in docs/operations/problem-register.md line 1145."
+    }
+  ]
+}
