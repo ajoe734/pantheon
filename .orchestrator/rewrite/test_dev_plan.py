@@ -2518,3 +2518,144 @@ def test_explicit_fe_catalog_guard_veto_with_underscore_alias(sandbox, tmp_path)
             revise(state, changes, resolve_scope=True)
         assert state == before and events == []
     assert [p.read_bytes() if p.exists() else None for p in files] == initial
+
+
+@pytest.mark.parametrize("path, kwargs", [
+    ("src/agora/plugins/broker/policy.ts", {}),
+    ("src/agora/plugins/capital/policy.ts", {}),
+    ("src/agora/plugins/execution/policy.ts", {}),
+    ("src/agora/plugins/governance/policy.ts", {}),
+    ("src/agora/plugins/live_order/policy.ts", {}),
+    ("src/agora/plugins/live-order/policy.ts", {}),
+    ("src/agora/plugins/BrokerClient.ts", {}),
+    ("src/agora/plugins/GovernancePanel.tsx", {}),
+    ("e2e/broker.spec.ts", {"brief": "Run execute-plans:e2e/broker.spec.ts"}),
+    ("e2e/governance.spec.ts", {"acceptance": ["Verify e2e/governance.spec.ts"]}),
+], ids=[
+    "broker-policy",
+    "capital-policy",
+    "execution-policy",
+    "governance-policy",
+    "live-order-underscore",
+    "live-order-hyphen",
+    "broker-client",
+    "governance-panel",
+    "e2e-broker-named-in-brief",
+    "e2e-governance-named-in-acceptance",
+])
+def test_execute_plans_control_plane_paths_refused(sandbox, tmp_path, path, kwargs):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/PluginRuntime.ts"],
+        [f"execute-plans:{path}"],
+        **kwargs,
+    )
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+    refused(journal, changes, resolve_scope=False)
+
+
+@pytest.mark.parametrize("peer_target, peer_artifacts", [
+    ("frontend-checkout", ["src/agora/plugins/catalog.ts"]),
+    ("FRONTEND-CHECKOUT", ["src/agora/plugins/catalog.ts"]),
+    ("frontend-checkout/", ["src/agora/plugins/catalog.ts"]),
+    ("ajoe734/execute-plans", ["src/agora/plugins/catalog.ts"]),
+    ("pantheon+frontend-checkout", ["src/agora/plugins/catalog.ts"]),
+    ("unknown-legacy-fe", ["src/agora/plugins/catalog.ts"]),
+    ("pantheon+unknown-legacy-fe", ["src/agora/plugins/catalog.ts"]),
+    (None, [
+        "execute-plans:src/agora/plugins/other.ts",
+        "lean_engine:Algorithm.cs",
+        "src/agora/plugins/catalog.ts",
+    ]),
+], ids=[
+    "frontend-checkout-bare",
+    "frontend-checkout-upper",
+    "frontend-checkout-slash",
+    "slug-execute-plans",
+    "pantheon-plus-frontend-checkout",
+    "unknown-target-repo",
+    "pantheon-plus-unknown-target",
+    "ambiguous-multi-non-pantheon",
+])
+def test_fe_writer_conflict_legacy_and_ambiguous_target_repo_refused(
+    sandbox, tmp_path, peer_target, peer_artifacts
+):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/catalog.ts"],
+    )
+    peer_kwargs = {"artifacts": list(peer_artifacts)}
+    if peer_target is not None:
+        peer_kwargs["target_repo"] = peer_target
+    peer = row("FE-PEER", status="in_progress", **peer_kwargs)
+    journal = sandbox(task, peer, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+    if peer_target == "frontend-checkout":
+        saved = store.load_snapshot(journal)["state"]
+        assert saved["tasks"][0]["status"] == "blocked"
+        assert saved["tasks"][0].get("generation", 1) == 1
+        assert saved["blockers"][0]["status"] == "open"
+
+
+def test_fe_catalog_guard_veto_with_frontend_checkout_target(sandbox, tmp_path):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/catalog.ts"],
+    )
+    peer = row(
+        "FE-GUARDED",
+        status="todo",
+        target_repo="frontend-checkout",
+        artifacts=["src/agora/plugins/catalog.ts"],
+    )
+    peer["artifact_conflict_guard"] = {
+        "schema_version": 1,
+        "program_id": "wp-u3-test",
+        "catalog_sha256": "0" * 64,
+        "task_id": peer["id"],
+        "artifact_scope": [
+            {"repo": repo, "path": path}
+            for repo, path in sorted(api._normalized_task_artifact_scope(peer))
+        ],
+        "allowed_overlap_task_ids": [],
+    }
+    journal = sandbox(task, peer, blockers=[issue])
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
+    initial = [p.read_bytes() if p.exists() else None for p in files]
+    with transaction() as (state, events):
+        before = deepcopy(state)
+        with pytest.raises(SystemExit, match="artifact conflict guard rejected overlap: FE-PLUGIN-120 <-> FE-GUARDED"):
+            revise(state, changes, resolve_scope=True)
+        assert state == before and events == []
+    assert [p.read_bytes() if p.exists() else None for p in files] == initial
+
+
+def test_pantheon_peer_same_relpath_does_not_conflict_with_execute_plans(sandbox, tmp_path):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/catalog.ts"],
+    )
+    peer = row(
+        "BE-PEER",
+        status="in_progress",
+        target_repo="pantheon",
+        artifacts=["src/agora/plugins/catalog.ts"],
+    )
+    journal = sandbox(task, peer, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["artifacts"] == changes["artifacts"]
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["blockers"][0]["status"] == "resolved"

@@ -9,11 +9,11 @@
     "commit": "2ec759b77ff3a984dba75b64249c9b3827580754",
     "path": "docs/operations/supervisor-autoworker-unblock-collaboration-20261221.md"
   },
-  "base": "80d18df9c6f85fe5f36cf0d60235cf3fdf71bc9a",
+  "base": "c84978b9749816c095c54c4d02f724ef2cc13543",
   "tested_source_blobs": {
-    ".orchestrator/rewrite/dev_plan.py": "f29f4ef6517aff2a58fed29b802c9e62eb260117",
-    ".orchestrator/rewrite/test_dev_plan.py": "1ff1a1b32dcd88c006e5023f700287c704fb4355",
-    "docs/operations/supervisor-dev-plan.md": "8f7f59bbb07f7735ab3cd46077cbda838e510b7d"
+    ".orchestrator/rewrite/dev_plan.py": "c6e5249bfd92a1b83303db6dc538bf1f5ea3ec85",
+    ".orchestrator/rewrite/test_dev_plan.py": "5b618a957ec294c56151a2d7233d2b7b76ed09e1",
+    "docs/operations/supervisor-dev-plan.md": "581b5d892d3dac642d48be29945b05fa5aa5acb9"
   },
   "isolation": {
     "setup": "export PYTHONDONTWRITEBYTECODE=1 AI_NAME=Orchestrator; work=$(mktemp -d); py=$(timeout 80 python3 scripts/dev/provision_python_distribution.py --venv-dir \"$work/venv\" --print-python); cp \"$HOME/.local/share/development-supervisor/active/\"*.py \"$work/adapter/\"; cp \"$HOME/.local/share/development-supervisor/a2841d8cb1ce/\"*.py \"$work/legacy/\"; git archive HEAD scripts .orchestrator | tar -C \"$work/tree_final\" -xf -; cp .orchestrator/rewrite/{dev_plan,test_dev_plan}.py \"$work/tree_final/.orchestrator/rewrite/\"; git show efb6269901^:.orchestrator/rewrite/dev_plan.py > \"$work/tree_final/.orchestrator/rewrite/pre_9057.py\"",
@@ -30,25 +30,25 @@
     ],
     "exit": 0,
     "current_and_historical_editor": {
-      "passed": 527,
+      "passed": 547,
       "deselected": 3,
-      "duration_seconds": 61.61
+      "duration_seconds": 93.77
     },
     "legacy_board": {
       "passed": 3,
-      "deselected": 527,
-      "duration_seconds": 3.57
+      "deselected": 547,
+      "duration_seconds": 5.52
     },
-    "total_passed": 530,
+    "total_passed": 550,
     "failed": 0,
     "skipped": 0,
     "git_diff_check": "passed",
-    "review_fix_notes": "Addressed Codex WP-U3 reopen on PR #9132 head 3da6f3615d13025a1e716f8261d003510f38bdec: (1) replaced all 7 direct validate_task_repository_scope calls with _strict_task_repo_id validating every existing, proposed, and new dependency artifact against one registered Dev repo (rejecting mixed execute-plans:+pantheon:/bare tasks without target_repo and bare FE additions without top-level target_repo); (2) replaced legacy _normalized_task_artifact_scope in _validate_writers with registry-based _normalized_writer_scope handling colon, slash, execute_plans:, frontend-checkout:, and bare aliases. Initial re-run passed 522/523 (fixture re-seed dropped FE-PEER); split inferred FE refusal/positive tests into fresh sandboxes and tightened catalog veto test to exact artifact_conflict_guard schema with match='catalog veto' and on-disk byte checks before full 527+3 passing run."
+    "review_fix_notes": "Addressed Codex WP-U3 reopen on PR #9132 head 3f16db84c8909e81fa5752d6b6bec7992639e79e (in addition to prior fixes from 3da6f3615d13025a1e716f8261d003510f38bdec): (1) expanded _FE_SENSITIVE_NAMES to _SENSITIVE_NAMES + _CONTROL_NAMES + ('live-order',) so _check_new_file_execute_plans rejects broker, capital, execution, governance, live_order, and live-order control-plane paths (including e2e paths even when named in brief/acceptance) for both resolve_scope=True and False; (2) added _LEGACY_WRITER_REPO_ALIASES, _writer_repo_id, and _repo_matches in _normalized_writer_scope/_overlaps/_validate_writers to canonicalize legacy target_repo aliases (including frontend-checkout, execute_plans, ajoe734/execute-plans, and multi-repo +/, splits) and fail closed (None repo marker) on ambiguous or unrecognized peer repository ownership (never retiring an ambiguous peer via directory handoff). Initial re-run passed 546/547; the single failure was in the new frontend-checkout catalog guard test expecting ValueError('catalog veto'), whereas api.enforce_artifact_conflict_admission caught the overlap first with SystemExit('artifact conflict guard rejected overlap: FE-PLUGIN-120 <-> FE-GUARDED'). Updated that assertion and re-ran clean 547+3 passing batches."
   },
   "coverage": [
     "WP-U3: dev_plan.py reads registered {pantheon, execute_plans} Dev repositories from coordination.repositories (defaulting to pantheon when absent) and enforces default_branch='dev', environment='dev', target_branch='dev', and strict single-repo scope via _strict_task_repo_id across all existing/proposed/dependency artifacts (rejecting mixed execute-plans:+pantheon:/bare tasks without target_repo, bare additions on inferred FE tasks without top-level target_repo, and slash/legacy aliases such as frontend-checkout: or execute-plans/).",
-    "WP-U3: _check_new_file_execute_plans permanently blocks hidden/workflow paths (.github/**, .env*, .git/**), operational directories, package*.json, lockfiles, vite.config.*, tsconfig*.json, test/lint configs, Dockerfile*/docker-compose*, AGENTS.md, CODEOWNERS, cloudbuild.yaml, and auth/token/credential/secret/permission/rbac/signing/deploy names. Only structured scope_request=True allows existing same-feature-subtree src/**/*.ts(x) (with __tests__ mapped to its parent) and e2e/*.spec.ts (when e2e/ exists in original artifacts or original brief/acceptance names the exact path).",
-    "WP-U3: cross-repo dependency validation permits registered single-repo Dev tasks only; background non-file edits and admitted execute-plans dev_bridge tasks work while background execute-plans file additions are refused; _validate_writers uses registry-based _normalized_writer_scope across colon, slash, execute_plans:, frontend-checkout:, and bare forms (with negative transaction tests verifying no state/audit/disk mutation and catalog veto).",
+    "WP-U3: _check_new_file_execute_plans permanently blocks hidden/workflow paths (.github/**, .env*, .git/**), operational directories, package*.json, lockfiles, vite.config.*, tsconfig*.json, test/lint configs, Dockerfile*/docker-compose*, AGENTS.md, CODEOWNERS, cloudbuild.yaml, and auth/token/credential/secret/permission/rbac/signing/broker/capital/execution/governance/deploy/live_order/live-order names. Only structured scope_request=True allows existing same-feature-subtree src/**/*.ts(x) (with __tests__ mapped to its parent) and e2e/*.spec.ts (when e2e/ exists in original artifacts or original brief/acceptance names the exact path).",
+    "WP-U3: cross-repo dependency validation permits registered single-repo Dev tasks only; background non-file edits and admitted execute-plans dev_bridge tasks work while background execute-plans file additions are refused; _validate_writers uses registry-based _normalized_writer_scope and _repo_matches across colon, slash, execute_plans:, frontend-checkout:, bare, and legacy target_repo aliases (including frontend-checkout, ajoe734/execute-plans, and multi-repo +/, splits), failing closed on ambiguous/unrecognized peer ownership while preserving cross-repo isolation for explicit pantheon peers (with negative transaction tests verifying zero state/audit/disk mutation and catalog veto).",
     "WP-U4: resolve_scope=True allows scope expansion on blocked Human/Ops tasks carrying an unreviewed anchor/WIP github_review_bridge (mode != pull_request_review, decision in {None, '', 'anchor', 'wip'}, no github_review_id/review_proof_ref/intent_nonce, matching repo/base/head_branch, optional 40-hex head_sha, positive int pr or pr_number) with no review_decision_intent, integration_receipt, or reserved bindings. Atomically increments generation, resolves the blocker, resumes in_progress, and enforces github_review_bridge immutability (excluded from dev_plan_revised diff). Includes external board.py integration test for Pantheon anchor PR scope requests."
   ],
   "runtime_budget": "No new recurring jobs, no product-host writes, no new persistent writers, and no new file types. Each successful revision continues to emit one existing dev_plan_revised audit event (capped at 1 MiB) plus existing V2 TaskStore records; N edits/day produce N events up to N MiB payload. Existing 5 MiB activity-log rotation keeps the latest 1000 lines, and existing archive/journal retention applies. Isolated test artifacts live under worker TMPDIR.",

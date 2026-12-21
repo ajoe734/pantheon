@@ -18,6 +18,8 @@ from multi_repo_registry import (
     artifact_explicit_repository_id,
     matching_repo_id,
     repositories as registry_repositories,
+    repository_artifact_colon_prefixes,
+    repository_artifact_prefixes,
     repository_relative_artifact_path,
     task_declared_target_repository,
     task_target_repository_id,
@@ -65,7 +67,7 @@ _FE_BLOCKED_NAMES = {
     "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "npm-shrinkwrap.json",
     "agents.md", "ai_collaboration_guide.md", "codeowners", "cloudbuild.yaml",
 }
-_FE_SENSITIVE_NAMES = _SENSITIVE_NAMES + ("deploy",)
+_FE_SENSITIVE_NAMES = _SENSITIVE_NAMES + _CONTROL_NAMES + ("live-order",)
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 
 
@@ -375,7 +377,7 @@ def _check_new_file_execute_plans(path, *, task, scope_request=False, live=None,
              "cannot expand execute-plans package, build, or repository controls")
     name = path.as_posix().casefold()
     _require(not any(word in name for word in _FE_SENSITIVE_NAMES),
-             "cannot expand execute-plans sensitive or deployment files")
+             "cannot expand execute-plans sensitive or control-plane files")
     _require(scope_request is True, "execute-plans file expansion requires scope_request")
     is_src = parts[0] == "src" and len(parts) >= 2 and path.suffix in {".ts", ".tsx"}
     is_e2e = parts[0] == "e2e" and len(parts) == 2 and path.name.endswith(".spec.ts")
@@ -494,8 +496,12 @@ def _dependencies(api, live, state, task, candidate, value):
         candidate["dependency_tracks"] = {k: v for k, v in tracks.items() if k in deps}
 
 
+def _repo_matches(left_repo, right_repo):
+    return left_repo == right_repo or left_repo is None or right_repo is None
+
+
 def _overlaps(api, left, right):
-    return any(repo == r and api._artifact_paths_overlap(path, p)
+    return any(_repo_matches(repo, r) and api._artifact_paths_overlap(path, p)
                for repo, path in left for r, p in right)
 
 
@@ -592,39 +598,93 @@ def _validate_handoff_runtime(api, runtime, key):
                  "unbound worktree lease")
 
 
+_LEGACY_WRITER_REPO_ALIASES = {
+    "frontend-checkout": "execute_plans",
+    "execute-plans": "execute_plans",
+    "execute_plans": "execute_plans",
+    "ajoe734/execute-plans": "execute_plans",
+    "pantheon": "pantheon",
+    "ajoe734/pantheon": "pantheon",
+}
+
+
+def _writer_repo_id(live, all_repos, value):
+    candidate = str(value or "").strip()
+    if not candidate:
+        return None
+    matched = matching_repo_id(live, candidate)
+    if matched is not None:
+        return matched
+    cleaned = candidate.strip("/:").casefold()
+    if not cleaned:
+        return None
+    for repo_id in all_repos:
+        aliases = {
+            p.rstrip(":").casefold()
+            for p in repository_artifact_colon_prefixes(live, repo_id)
+        } | {
+            p.rstrip("/").casefold()
+            for p in repository_artifact_prefixes(live, repo_id)
+        }
+        if cleaned in aliases:
+            return repo_id
+    legacy = _LEGACY_WRITER_REPO_ALIASES.get(cleaned)
+    return legacy if legacy in all_repos else None
+
+
 def _normalized_writer_scope(api, live, all_repos, row):
     raw_artifacts = row.get("artifacts")
     if not isinstance(raw_artifacts, list):
         return set()
     raw_target = task_declared_target_repository(row)
-    declared_repo = task_target_repository_id(live, row)
+    declared_repo = _writer_repo_id(live, all_repos, raw_target) if raw_target else None
     if declared_repo is not None:
         default_repos = {declared_repo}
     elif raw_target:
         parts = [p.strip() for p in re.split(r"[+,]", raw_target) if p.strip()]
-        matched = {m for p in parts if (m := matching_repo_id(live, p)) is not None}
-        default_repos = matched if matched else {raw_target}
+        default_repos = set()
+        for part in parts:
+            matched = _writer_repo_id(live, all_repos, part)
+            default_repos.add(matched)
+        if not parts:
+            default_repos.add(None)
     else:
         default_repos = {"pantheon"}
         try:
             inferred = api.validate_task_repository_scope(live, row)
         except ValueError:
-            inferred = None
-        if inferred:
-            default_repos.add(inferred)
+            default_repos.add(None)
+        else:
+            if inferred:
+                default_repos.add(inferred)
 
     def _rel_posix(raw_value, target_repo):
         cleaned = str(raw_value).strip().replace("\\", "/")
         was_abs = Path(cleaned).is_absolute()
         if target_repo in all_repos:
             rel = api.repository_relative_artifact_path(live, cleaned, target_repo).as_posix()
+            if target_repo == "execute_plans":
+                low = rel.casefold()
+                for legacy_prefix in ("frontend-checkout:", "frontend-checkout/"):
+                    if low.startswith(legacy_prefix):
+                        rel = rel[len(legacy_prefix):]
+                        break
         else:
             rel = cleaned
             while rel.startswith("./"):
                 rel = rel[2:]
-            prefix = f"{target_repo}:"
-            if rel.casefold().startswith(prefix.casefold()):
-                rel = rel[len(prefix):]
+            tokens = []
+            if target_repo:
+                tokens.append(str(target_repo))
+            if raw_target:
+                tokens.extend(p.strip() for p in re.split(r"[+,]", raw_target) if p.strip())
+            for token in tokens:
+                low = rel.casefold()
+                for sep in (":", "/"):
+                    prefix = f"{token}{sep}".casefold()
+                    if low.startswith(prefix):
+                        rel = rel[len(prefix):]
+                        break
             rel = rel.rstrip("/") or "."
         if not was_abs:
             rel = rel.lstrip("/") or "."
@@ -635,6 +695,15 @@ def _normalized_writer_scope(api, live, all_repos, row):
         if not isinstance(raw, str) or not raw.strip():
             continue
         explicit = artifact_explicit_repository_id(live, raw)
+        if explicit is None:
+            cleaned = str(raw).strip().replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            head, sep, _ = cleaned.partition(":")
+            if sep:
+                explicit = _writer_repo_id(live, all_repos, head)
+            elif cleaned.casefold().startswith("frontend-checkout/") and "execute_plans" in all_repos:
+                explicit = "execute_plans"
         if explicit is not None:
             result.add((explicit, _rel_posix(raw, explicit)))
         else:
@@ -674,14 +743,14 @@ def _validate_writers(api, live, state, tasks, candidate, runtime):
         _require(peer["status"] in {"todo", "blocked"}, f"conflicting writer: {other}")
         if not ordered:
             # Only the exact path or a covering directory can be retired.
-            _require(all(Path(parent) == Path(path) or Path(parent) in Path(path).parents
+            _require(all(r is not None and (Path(parent) == Path(path) or Path(parent) in Path(path).parents)
                          for repo, path in added for r, parent in scope
-                         if repo == r and api._artifact_paths_overlap(path, parent)),
+                         if _repo_matches(repo, r) and api._artifact_paths_overlap(path, parent)),
                      f"conflicting writer: {other}")
             _require(not any(peer.get(k) for k in ("manual_hold", "operator_hold", "operator_pause", "paused"))
                      and peer.get("work_class") not in _SENSITIVE_WORK, "reserved writer")
             _validate_hosted_wait(api, state, peer)
-            if added & scope:
+            if any(_repo_matches(repo, r) and path == p for repo, path in added for r, p in scope):
                 owner, reviewer = api.agent_family(peer["owner"]), api.agent_family(peer["reviewer"])
                 _require(owner and reviewer and owner != reviewer
                          and peer.get("github_review_bridge", {}).get("decision") == "approve"
