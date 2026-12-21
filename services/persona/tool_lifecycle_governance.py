@@ -53,6 +53,7 @@ from services.persona.tool_profile_revisions import (
     _active_non_revoked_grants,
     _extract_tool_pins_from_grant_scope,
     _find_revision,
+    _is_evictable_recommendation,
     _is_revision_gateway_verified,
     _parse_iso_aware,
     _prune_bounded_state,
@@ -116,6 +117,7 @@ _PRODUCER_NONBLOCKING_REASONS = frozenset({
     "measurement_owner_unconfigured",
     "stale_profile_revision",
     "concurrent_lifecycle_update",
+    "lifecycle_recommendation_capacity_exhausted",
 })
 
 
@@ -1879,6 +1881,12 @@ class PersistentToolLifecycleOwner:
                 )
             except Exception as exc:
                 raise ToolLifecycleError("linked_request_not_found", 404, f"Linked request {body.request_id!r} not found") from exc
+            if (
+                not isinstance(linked_req, Mapping)
+                or str(linked_req.get("tenant_id") or "") != tenant_id
+                or str(linked_req.get("persona_id") or "") != persona_id
+            ):
+                raise ToolLifecycleError("linked_request_not_found", 404, f"Linked request {body.request_id!r} not found")
             if body.governance_decision_id:
                 canonical_req_dec = str(linked_req.get("governance_decision_id") or "").strip()
                 clean_body_dec = str(body.governance_decision_id).strip()
@@ -1982,6 +1990,27 @@ class PersistentToolLifecycleOwner:
                         preferred_tools=canonical_payload["alternatives"],
                         deprioritised_tools=[cur_tool],
                     )
+                if len(recs) >= MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
+                    non_evictable_count = sum(
+                        1 for item in recs if not _is_evictable_recommendation(item, st)
+                    )
+                    if non_evictable_count >= MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
+                        raise ToolLifecycleError(
+                            "lifecycle_recommendation_capacity_exhausted",
+                            409,
+                            (
+                                f"Lifecycle recommendation queue is at capacity "
+                                f"({MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA}) with no evictable "
+                                "terminal recommendations; resolve or complete existing pending "
+                                "recommendations before submitting new ones"
+                            ),
+                            extra={
+                                "capacity_limit": MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA,
+                                "current_count": len(recs),
+                                "non_terminal_count": non_evictable_count,
+                                "grant_mutated": False,
+                            },
+                        )
                 return True
 
             def _updates(cur: Any) -> dict[str, Any]:
@@ -2050,7 +2079,17 @@ class PersistentToolLifecycleOwner:
                     "created_at": now_iso,
                     "updated_at": now_iso,
                 }
-                recs = [*list(st.get("lifecycle_recommendations") or []), rec]
+                existing_recs = list(st.get("lifecycle_recommendations") or [])
+                if len(existing_recs) >= MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
+                    to_evict = len(existing_recs) - (MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA - 1)
+                    compacted: list[Any] = []
+                    for item in existing_recs:
+                        if to_evict > 0 and _is_evictable_recommendation(item, st):
+                            to_evict -= 1
+                            continue
+                        compacted.append(item)
+                    existing_recs = compacted
+                recs = [*existing_recs, rec]
                 st["lifecycle_recommendations"] = recs
                 _prune_bounded_state(st)
                 holder["created"] = {**rec, "idempotent_replay": False}
@@ -2171,8 +2210,10 @@ class PersistentToolLifecycleOwner:
                 "self_approved": False,
                 "produced_count": 0,
                 "replayed_count": 0,
+                "skipped_capacity_count": 0,
                 "produced": [],
                 "replayed": [],
+                "skipped_capacity": [],
             }
         if self.measurements is None:
             raise ToolLifecycleError(
@@ -2192,20 +2233,35 @@ class PersistentToolLifecycleOwner:
         )
         produced: list[dict[str, Any]] = []
         replayed: list[dict[str, Any]] = []
+        skipped_capacity: list[dict[str, Any]] = []
         for cand in candidates:
-            rec, created = self.submit_recommendation(
-                persona_id=persona_id,
-                tenant_id=tenant_id,
-                body=cand["request"],
-                actor_id=actor_id,
-                idempotency_key=cand["idempotency_key"],
-            )
+            try:
+                rec, created = self.submit_recommendation(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    body=cand["request"],
+                    actor_id=actor_id,
+                    idempotency_key=cand["idempotency_key"],
+                )
+            except ToolLifecycleError as exc:
+                if exc.reason == "lifecycle_recommendation_capacity_exhausted":
+                    req_body = cand["request"]
+                    skipped_capacity.append({
+                        "action": req_body.action,
+                        "current_capability": req_body.current_capability,
+                        "current_version": req_body.current_version,
+                        "idempotency_key": cand["idempotency_key"],
+                        "reason": exc.reason,
+                        "capacity_limit": MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA,
+                    })
+                    continue
+                raise
             if created:
                 produced.append(rec)
             else:
                 replayed.append(rec)
-        return {
-            "status": "ok",
+        result: dict[str, Any] = {
+            "status": "capacity_exhausted" if skipped_capacity else "ok",
             "persona_id": persona_id,
             "tenant_id": tenant_id,
             "active_profile_revision": str(profile_state.get("active_revision") or ""),
@@ -2213,9 +2269,15 @@ class PersistentToolLifecycleOwner:
             "self_approved": False,
             "produced_count": len(produced),
             "replayed_count": len(replayed),
+            "skipped_capacity_count": len(skipped_capacity),
             "produced": produced,
             "replayed": replayed,
+            "skipped_capacity": skipped_capacity,
         }
+        if skipped_capacity:
+            result["reason"] = "lifecycle_recommendation_capacity_exhausted"
+            result["capacity_limit"] = MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
+        return result
 
     def _persist_recommendation_update(
         self,
@@ -2977,6 +3039,12 @@ class PersistentToolLifecycleOwner:
                     req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
                 except Exception as exc:
                     raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                if (
+                    not isinstance(req_record, Mapping)
+                    or str(req_record.get("tenant_id") or "") != tenant_id
+                    or str(req_record.get("persona_id") or "") != persona_id
+                ):
+                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found")
                 canonical_req_dec = str(req_record.get("governance_decision_id") or "").strip()
                 if canonical_req_dec != body.decision_id:
                     raise ToolLifecycleError(
@@ -3352,6 +3420,12 @@ class PersistentToolLifecycleOwner:
                     req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
                 except Exception as exc:
                     raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                if (
+                    not isinstance(req_record, Mapping)
+                    or str(req_record.get("tenant_id") or "") != tenant_id
+                    or str(req_record.get("persona_id") or "") != persona_id
+                ):
+                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found")
                 canonical_req_dec = str(req_record.get("governance_decision_id") or "").strip()
                 if canonical_req_dec != body.decision_id:
                     raise ToolLifecycleError(
@@ -3770,7 +3844,11 @@ class PersistentToolLifecycleOwner:
                         req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
                     except Exception:
                         req_record = None
-                    if isinstance(req_record, Mapping):
+                    if (
+                        isinstance(req_record, Mapping)
+                        and str(req_record.get("tenant_id") or "") == tenant_id
+                        and str(req_record.get("persona_id") or "") == persona_id
+                    ):
                         canonical_req_dec = str(req_record.get("governance_decision_id") or "").strip()
                         if dec_id and canonical_req_dec != dec_id:
                             results.append({
@@ -3781,6 +3859,8 @@ class PersistentToolLifecycleOwner:
                                 "grant_mutated": False,
                             })
                             continue
+                        if not dec_id and canonical_req_dec:
+                            dec_id = canonical_req_dec
                         req_status = str(req_record.get("status") or "").strip().lower()
                         if req_status in TERMINAL_REQUEST_STATES:
                             eff_dec_id = canonical_req_dec

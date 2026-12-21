@@ -302,6 +302,59 @@ def _is_revision_gateway_verified(rev: Mapping[str, Any] | None) -> bool:
     )
 
 
+_EVICTABLE_RECOMMENDATION_STATUSES = frozenset({
+    "retained",
+    "deprioritised",
+    "executed",
+    "revoked",
+    "replaced",
+    "rejected",
+    "expired",
+    "blocked",
+    "risk_clue_recorded",
+})
+_PROTECTED_PENDING_SYNC_RECOMMENDATION_STATUSES = frozenset({
+    "applied_pending_sync",
+    "revoked_pending_sync",
+})
+
+
+def _is_protected_pending_sync_recommendation(item: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+    status = str(item.get("status") or "").strip()
+    if status in _PROTECTED_PENDING_SYNC_RECOMMENDATION_STATUSES:
+        return True
+    facts = item.get("facts") if isinstance(item.get("facts"), Mapping) else {}
+    rev_fact = (
+        facts.get("profile_revision_submitted")
+        if isinstance(facts.get("profile_revision_submitted"), Mapping)
+        else {}
+    )
+    rt_fact = (
+        facts.get("runtime_readback_verified")
+        if isinstance(facts.get("runtime_readback_verified"), Mapping)
+        else {}
+    )
+    applied_rev_id = str(rev_fact.get("applied_revision_id") or "").strip()
+    pending_rev_id = str(state.get("pending_revision") or "").strip()
+    if pending_rev_id and applied_rev_id and applied_rev_id == pending_rev_id:
+        return True
+    if (
+        rev_fact.get("submitted") is True
+        and rt_fact.get("verified") is not True
+        and status not in _EVICTABLE_RECOMMENDATION_STATUSES
+    ):
+        return True
+    return False
+
+
+def _is_evictable_recommendation(item: Any, state: Mapping[str, Any]) -> bool:
+    return (
+        isinstance(item, Mapping)
+        and str(item.get("status") or "").strip() in _EVICTABLE_RECOMMENDATION_STATUSES
+        and not _is_protected_pending_sync_recommendation(item, state)
+    )
+
+
 def _prune_bounded_state(state: dict[str, Any]) -> None:
     """Enforce hard in-record caps without ever dropping active, pending, or baseline r1 revisions."""
     revs = list(state.get("revisions") or [])
@@ -391,17 +444,25 @@ def _prune_bounded_state(state: dict[str, Any]) -> None:
 
     recs = state.get("lifecycle_recommendations")
     if isinstance(recs, list) and len(recs) > MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
-        terminal_states = {
-            "retained", "deprioritised", "executed", "revoked",
-            "replaced", "rejected", "expired", "blocked", "risk_clue_recorded",
-        }
         to_drop = len(recs) - MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
         kept: list[dict[str, Any]] = []
         for item in recs:
-            if to_drop > 0 and isinstance(item, Mapping) and str(item.get("status") or "") in terminal_states:
+            if to_drop > 0 and _is_evictable_recommendation(item, state):
                 to_drop -= 1
                 continue
             kept.append(item)
+        if len(kept) > MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
+            to_drop = len(kept) - MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
+            protected_kept: list[dict[str, Any]] = []
+            for item in kept:
+                if (
+                    to_drop > 0
+                    and not (isinstance(item, Mapping) and _is_protected_pending_sync_recommendation(item, state))
+                ):
+                    to_drop -= 1
+                    continue
+                protected_kept.append(item)
+            kept = protected_kept
         if len(kept) > MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
             kept = kept[-MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:]
         state["lifecycle_recommendations"] = kept

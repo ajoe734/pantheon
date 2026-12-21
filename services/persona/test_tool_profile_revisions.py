@@ -2088,6 +2088,87 @@ def test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_app
     assert all(rid.startswith("sub-") for rid in kept_ids)
 
 
+def test_p03_round16_prune_protects_pending_sync_recommendations() -> None:
+    """PR #9114 round-16 AC1: _prune_bounded_state strictly enforces <= 50 while protecting pending-sync recs."""
+    from services.persona.tool_profile_revisions import (
+        MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA,
+        _is_evictable_recommendation,
+        _is_protected_pending_sync_recommendation,
+        _prune_bounded_state,
+    )
+
+    # Case 1: oldest applied_pending_sync + revoked_pending_sync + pending_revision-bound rec
+    # must survive even when 49 newer pending_p1_request recs and terminal recs push total > 50.
+    state = {
+        "revisions": [],
+        "active_revision": "r2",
+        "pending_revision": "r3",
+        "revoked_decisions": {},
+        "applied_decisions": {},
+        "lifecycle_recommendations": [
+            {"recommendation_id": "aps-oldest", "status": "applied_pending_sync"},
+            {"recommendation_id": "rps-old", "status": "revoked_pending_sync"},
+            {
+                "recommendation_id": "bound-r3",
+                "status": "pending_governance_decision",
+                "facts": {
+                    "profile_revision_submitted": {"submitted": True, "applied_revision_id": "r3"},
+                    "runtime_readback_verified": {"verified": False},
+                },
+            },
+            {"recommendation_id": "term-old-1", "status": "retained"},
+            {"recommendation_id": "term-old-2", "status": "expired"},
+        ] + [
+            {"recommendation_id": f"p1-{i}", "status": "pending_p1_request"}
+            for i in range(MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA)
+        ],
+    }
+    assert _is_protected_pending_sync_recommendation(state["lifecycle_recommendations"][0], state) is True
+    assert _is_protected_pending_sync_recommendation(state["lifecycle_recommendations"][1], state) is True
+    assert _is_protected_pending_sync_recommendation(state["lifecycle_recommendations"][2], state) is True
+    assert _is_evictable_recommendation(state["lifecycle_recommendations"][0], state) is False
+    assert _is_evictable_recommendation(state["lifecycle_recommendations"][3], state) is True
+    assert _is_evictable_recommendation(state["lifecycle_recommendations"][5], state) is False
+
+    _prune_bounded_state(state)
+    kept_ids = [r["recommendation_id"] for r in state["lifecycle_recommendations"]]
+    assert len(kept_ids) == MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
+    assert {"aps-oldest", "rps-old", "bound-r3"} <= set(kept_ids)
+    assert "term-old-1" not in kept_ids
+    assert "term-old-2" not in kept_ids
+    # Oldest non-protected pending_p1_request items were dropped to preserve the 3 protected pending-sync entries.
+    assert kept_ids.count("p1-0") == 0
+    assert kept_ids[-1] == f"p1-{MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA - 1}"
+
+    # Case 2: even when a protected rec is linked to pending_revision with submitted=True and an otherwise
+    # evictable status label, it remains protected until the pending revision clears.
+    state_edge = {
+        "revisions": [],
+        "active_revision": "r2",
+        "pending_revision": "r9",
+        "revoked_decisions": {},
+        "applied_decisions": {},
+        "lifecycle_recommendations": [
+            {
+                "recommendation_id": "edge-pending-rev",
+                "status": "blocked",
+                "facts": {
+                    "profile_revision_submitted": {"submitted": True, "applied_revision_id": "r9"},
+                    "runtime_readback_verified": {"verified": False},
+                },
+            }
+        ] + [
+            {"recommendation_id": f"p1-e-{i}", "status": "pending_p1_request"}
+            for i in range(MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA)
+        ],
+    }
+    assert _is_evictable_recommendation(state_edge["lifecycle_recommendations"][0], state_edge) is False
+    _prune_bounded_state(state_edge)
+    edge_ids = [r["recommendation_id"] for r in state_edge["lifecycle_recommendations"]]
+    assert len(edge_ids) == MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
+    assert "edge-pending-rev" in edge_ids
+
+
 def test_p03_reconcile_revocation_retries_unverified_gateway_without_new_revision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

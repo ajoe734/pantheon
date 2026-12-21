@@ -12,7 +12,7 @@
   },
   "base_branch": "dev",
   "initial_branch_base_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
-  "base_dev_sha": "1dc6a7578073894362b68be3942e46199e4a8f72",
+  "base_dev_sha": "aee40dde1deef57e1ba1149c6e133d8446f182b2",
   "manifest_sync_required": true,
   "delivery_states": {
     "merged": false,
@@ -38,24 +38,24 @@
   },
   "changed_files_and_symbols": {
     "services/persona/tool_profile_revisions.py": [
-      "Bounded compaction & CAS sync guards: _prune_bounded_state (evicts terminal/expired recs under MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50), _is_revision_gateway_verified (rejects snapshot_pending=True), _attach_revision_sync_cas (require_active + allow_downgrade_verified).",
+      "Bounded compaction & pending-sync protection (rounds 1-16): _EVICTABLE_RECOMMENDATION_STATUSES, _PROTECTED_PENDING_SYNC_RECOMMENDATION_STATUSES, _is_protected_pending_sync_recommendation, _is_evictable_recommendation, and 3-pass _prune_bounded_state (strictly <= 50, evicting terminal entries before non-protected pending_p1_request while protecting applied_pending_sync, revoked_pending_sync, and pending_revision-bound entries); _is_revision_gateway_verified (rejects snapshot_pending=True), _attach_revision_sync_cas (require_active + allow_downgrade_verified).",
       "Live verification & quarantine fallback (round 15 AC2): _verify_surviving_grants_live returns strictly live-verified grants (omitting unverifiable pins); _sync_quarantined_verified_subset_to_gateway pushes only live-verified grants under :quarantine: revision while stripping pending/removed/unverifiable tools; _reconcile_gateway_to_owner_active and _mark_decision_revoked_local handle unverifiable_decisions without resending unverified grants, without marking verified=True/pending_retry=False, and without permanently revoking transiently unreachable grants.",
       "Revocation, rollback & expiry convergence (rounds 1-14): reconcile_revocation (fail-closed pending/rejected + tool_revoke), _find_invalid_inherited_grant, _abort_for_invalid_inherited_grant, _is_own_revision_expired, _find_locally_expired_pending_revision, has_locally_expired_pending_revisions, reconcile_expired_pending_revisions_local, reconcile_pending_active_gateway_sync, _reconcile_revoked_p1_requests, _active_revision_needs_sync_repair, _reconcile_capability_snapshot_to_owner_active, _StaleActiveRevisionSnapshotError, _check_applied_decision_for_reapply, rollback_to_safe_revision sealing, and atomic P1 CAS transitions (_record_request_apply_transition_guarded)."
     ],
     "services/persona/tool_lifecycle_governance.py": [
-      "Producer & owner routes: evaluate_measurement_recommendations (simulation-filtered deciding-attempt work evaluation, over-cap priority ranking, content_digest dedup, bounded auto-idempotency key <=134 chars), produce_recommendations_from_measurements, SubmitLifecycleRecommendationRequest, ReconcileLifecycleDecisionsRequest, register_tool_lifecycle_routes (POST /recommendations/reconcile).",
+      "Producer & capacity handling (rounds 1-16 AC1): evaluate_measurement_recommendations, produce_recommendations_from_measurements (catches lifecycle_recommendation_capacity_exhausted and reports status=capacity_exhausted, produced_count=0, replayed_count=0, skipped_capacity_count, skipped_capacity without aborting remaining candidates), submit_recommendation (409 lifecycle_recommendation_capacity_exhausted after idempotency checks when 50 non-evictable entries exist; evicts oldest evictable item before append; defense-in-depth tenant+persona check on linked_req), _PRODUCER_NONBLOCKING_REASONS includes lifecycle_recommendation_capacity_exhausted; SubmitLifecycleRecommendationRequest, ReconcileLifecycleDecisionsRequest, register_tool_lifecycle_routes (POST /recommendations/reconcile).",
       "Wiring & hooks: wire_measurement_lifecycle_producer, _ensure_measurement_owner_class_wired (class-level hook with thread-local delivery frame merging added+dedup tools into single producer eval), wire_capability_request_lifecycle_reconciler, _trigger_owner_reconcile (reentrancy-safe fast path invoked from receipts, replays, retry_pending_governance_deliveries, and transition_terminal_status).",
-      "Governance guards (rounds 1-14): _verify_evidence_refs_belong_to_scope (get_measurements + unknown version sentinel normalization), record_canary_result (4096 B compact ASCII cap + identity validation), _validate_replace_alignment, execute_governance_decision & reconcile_governance_decisions (zero self-approval, P1 terminal guard, per-item error isolation, _should_enforce_rec_expected_revision stale revision guard, _inspect_local_decision_consumption rollback guard, _try_reconcile_locally_expired_pending_recommendation offline expiry cleanup)."
+      "Governance guards & P1 binding resolution (rounds 1-16 AC2): _verify_evidence_refs_belong_to_scope, record_canary_result (4096 B compact ASCII cap + identity validation), _validate_replace_alignment, execute_governance_decision (defense-in-depth tenant+persona check on req_record), reconcile_governance_decisions (resolves omitted governance_decision_id from same-tenant same-persona P1 canonical_req_dec for propose_new_tool/replace while preserving mismatch refusal, scope validation, and Governance decision checks; zero self-approval, P1 terminal guard, per-item error isolation, _should_enforce_rec_expected_revision, _inspect_local_decision_consumption, _try_reconcile_locally_expired_pending_recommendation)."
     ],
     "services/persona/write_owner.py": [
       "PersistentPersonaOwner.__init__, register_metadata_commit_hook, register_measurement_delivery_hook, try_metadata_cas (invokes registered post-commit hooks).",
       "create_app (calls wire_measurement_lifecycle_producer and wire_capability_request_lifecycle_reconciler after register_tool_lifecycle_routes)."
     ],
     "services/persona/test_tool_lifecycle_governance.py": [
-      "Deterministic replay & producer/consumer suites through round 15 including test_p03_round14_lost_response_recovery_and_offline_gov_pending_expiry_cleanup and test_p03_round15_multi_grant_unverifiable_rollback_and_offline_expiry_quarantine."
+      "Deterministic replay & producer/consumer suites through round 16 including test_p03_round16_capacity_protects_pending_sync_and_reports_truthfully and test_p03_round16_propose_and_replace_resolve_p1_decision_id_safely."
     ],
     "services/persona/test_tool_profile_revisions.py": [
-      "Direct profile owner suites through round 15 including test_p03_round14_sync_lost_response_recovery_and_offline_pending_expiry and test_p03_round15_multi_grant_quarantine_preserves_verified_and_recovers."
+      "Direct profile owner suites through round 16 including test_p03_round16_prune_protects_pending_sync_recommendations."
     ]
   },
   "governance_boundary_and_replay_verification": {
@@ -67,7 +67,8 @@
       "CycleOwners & batching (rounds 8, 11-13): post-commit metadata & measurement delivery hooks run producer automatically on new, pure-dedup, and mixed batches with single eval under MAX_AUTO_RECOMMENDATIONS_PER_EVAL=10, risk-prioritized ranking, and content_digest dedup; bounded auto idempotency_key <= 134 chars.",
       "Decision lifecycle & replay: pending/rejected/expired propose_new_tool, replace, and tool_revoke fail closed with grant_mutated=False; stale expected_profile_revision blocked (409 stale_profile_revision) while safe retries & revocations succeed; canary summaries capped at 4096 B compact ASCII (130 KB payload -> 422 canary_payload_too_large); bounded 50-rec compaction evicts oldest terminal records including expired.",
       "Concurrency, rollback & snapshot safety (rounds 2-10, 14): atomic P1 CAS protects terminal request statuses across Gateway exceptions/timeouts; rollback seals effective/superseded/inherited grants and blocks reactivation (409 decision_already_consumed / approval_revoked); snapshot drift & timeout repaired atomically via pending_retry/snapshot_pending; lost-response recovery & offline-Governance pending expiry cleanup verified.",
-      "Round 15 AC2 multi-grant quarantine replay: (1) r2(A 24h) + pending r3(B 1h) lost response where Governance /revoke A returns 200 then raises ApprovalUnavailable+TimeoutError -> Gateway quarantined (neither A nor B allowed, :quarantine: revision, pantheon_tool_grants={}), r2 stays active with verified=False/pending_retry=True/quarantine_synced=True and dec_A unrevoked; recovery converges to r4 with empty grants and req_a revoked (readable control also converges to r4; non-revoked transient outage recovers to r3 with A+B). (2) r3 rollback failure -> Gateway recovers -> +2h B expired -> Governance still offline -> 2x reconcile {} keep Gateway quarantined (neither B nor A, not r3), expire B/r3/req_B, preserve A unrevoked on r2 with pending_retry=True; recovery converges to r2 (A valid) or r4 empty (A revoked). (3) Direct /sync with {A unverifiable, C live-verified} + pending B keeps C on Gateway while stripping A and B, then restores {A,C} or converges to {C}."
+      "Round 15 AC2 multi-grant quarantine replay: (1) r2(A 24h) + pending r3(B 1h) lost response where Governance /revoke A returns 200 then raises ApprovalUnavailable+TimeoutError -> Gateway quarantined (neither A nor B allowed, :quarantine: revision, pantheon_tool_grants={}), r2 stays active with verified=False/pending_retry=True/quarantine_synced=True and dec_A unrevoked; recovery converges to r4 with empty grants and req_a revoked (readable control also converges to r4; non-revoked transient outage recovers to r3 with A+B). (2) r3 rollback failure -> Gateway recovers -> +2h B expired -> Governance still offline -> 2x reconcile {} keep Gateway quarantined (neither B nor A, not r3), expire B/r3/req_B, preserve A unrevoked on r2 with pending_retry=True; recovery converges to r2 (A valid) or r4 empty (A revoked). (3) Direct /sync with {A unverifiable, C live-verified} + pending B keeps C on Gateway while stripping A and B, then restores {A,C} or converges to {C}.",
+      "Round 16 AC1 & AC2 replay: (1) _prune_bounded_state enforces <= 50 via 3-pass eviction protecting applied_pending_sync/revoked_pending_sync/pending_revision-bound entries ahead of pending_p1_request; with r2(market_data) + oldest applied_pending_sync r3(pricing) + 49 pending_p1_request (50 total), refused market_data receipts never evict r3 while pending and both recover-first and down-first sequences plus 48-rec control converge to active=r3, pending=None. (2) With 50 non-terminal recs + 2 ok persona_memory_recall receipts (original + dedup retry), producer reports status=capacity_exhausted/produced=0/replayed=0/skipped_capacity=1, auto=0 persisted, 51st POST returns 409 lifecycle_recommendation_capacity_exhausted, existing replay returns 200. (3) propose_new_tool/replace with valid request_id only (governance_decision_id omitted) resolves same-tenant same-persona P1 canonical_req_dec during reconcile: approved -> executed/r2, rejected -> rejected/r1, identical to both-IDs controls; re-POST replays 200; late P1 binding converges after retry-pending; cross-persona 404, spoofed tenant ignored, mismatched explicit/stored dec_id rejected (422 / decision_request_binding_mismatch), and replace respects blocked_canary before cutover."
     ]
   },
   "grep_proofs": {
@@ -79,12 +80,12 @@
     "production_callers_after_wiring": {
       "command": "git grep -n \"wire_measurement_lifecycle_producer\\|wire_capability_request_lifecycle_reconciler\\|_sync_quarantined_verified_subset_to_gateway\\|reconcile_expired_pending_revisions_local\\|POST.*tool-lifecycle/recommendations\" -- services/persona/ | grep -v \"test_\"",
       "matches": [
-        "services/persona/tool_lifecycle_governance.py:4363:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
-        "services/persona/tool_lifecycle_governance.py:4423:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
-        "services/persona/tool_lifecycle_governance.py:4908:def wire_measurement_lifecycle_producer(",
-        "services/persona/tool_lifecycle_governance.py:5105:def wire_capability_request_lifecycle_reconciler(",
-        "services/persona/tool_profile_revisions.py:1932:    def _sync_quarantined_verified_subset_to_gateway(",
-        "services/persona/tool_profile_revisions.py:2735:    def reconcile_expired_pending_revisions_local(",
+        "services/persona/tool_lifecycle_governance.py:4443:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
+        "services/persona/tool_lifecycle_governance.py:4503:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
+        "services/persona/tool_lifecycle_governance.py:4988:def wire_measurement_lifecycle_producer(",
+        "services/persona/tool_lifecycle_governance.py:5185:def wire_capability_request_lifecycle_reconciler(",
+        "services/persona/tool_profile_revisions.py:1993:    def _sync_quarantined_verified_subset_to_gateway(",
+        "services/persona/tool_profile_revisions.py:2796:    def reconcile_expired_pending_revisions_local(",
         "services/persona/write_owner.py:2337:wire_measurement_lifecycle_producer(",
         "services/persona/write_owner.py:2341:wire_capability_request_lifecycle_reconciler("
       ]
@@ -157,7 +158,7 @@
         "work_reconciliation (caller-supplied broker_reconciler payload on disable/revoke/replace when configured)"
       ]
     },
-    "cleanup": "Synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state (invoked by submit_recommendation and _persist_recommendation_update). Drops oldest terminal recommendations (retained, deprioritised, executed, revoked, replaced, rejected, expired, blocked, risk_clue_recorded) above 50, then keeps last 50 if non-terminal items alone exceed 50. Emergency rollback switch PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false stops new recommendation intake/production while preserving readback and emergency revokes.",
+    "cleanup": "Synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state (invoked by submit_recommendation and _persist_recommendation_update) enforces <= 50 using 3-pass priority eviction: evicts oldest evictable terminal recommendations (retained, deprioritised, executed, revoked, replaced, rejected, expired, blocked, risk_clue_recorded) first, then oldest non-protected entries while protecting applied_pending_sync, revoked_pending_sync, and pending_revision-bound recommendations. When 50 non-evictable entries occupy the queue, submit_recommendation fails closed with HTTP 409 lifecycle_recommendation_capacity_exhausted (after idempotency replay checks) and produce_recommendations_from_measurements reports status=capacity_exhausted without blocking receipts or reconciles. Emergency rollback switch PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false stops new recommendation intake/production while preserving readback and emergency revokes.",
     "storage_manifest_followup": "NOT edited in this PR per parallel task scope guardrail (to avoid merge conflict with P01/P02). After P01/P02/P03 merge to dev, update the existing 'Persona versioned tool_profile_state' entry in docs/operations/storage-manifest.json (or append the proposed entry below) to register MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50, MAX_AUTO_RECOMMENDATIONS_PER_EVAL=10, item length caps (256/120/120), MAX_CANARY_SUMMARY_BYTES=4096 (16x120 reasons), MAX_IDEMPOTENCY_KEY_LENGTH=200, MAX_DECISION_RATIONALE_LENGTH=1000, unbounded work_reconciliation caveat, and scoped sample sizes.",
     "proposed_storage_manifest_entries": [
       {
@@ -185,7 +186,7 @@
         "growth_per_day": "5,037 - 30,222 B/day typical (62,850 - 377,100 B/day CJK ensure_ascii=True; 34,338 - 206,028 B/day UTF-8) before 50-record cap; 0 B/day net once steady-state cap is reached.",
         "cap": "MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50, MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10, MAX_EVIDENCE_REFS = 16 (item <= 256 chars), MAX_ALTERNATIVES = 10 (<= 120 chars), MAX_AFFECTED_WORKFLOWS = 10 (<= 120 chars), MAX_CANARY_REPEATS = 10, MAX_CANARY_REASON_ITEMS = 16 (<= 120 chars), MAX_CANARY_SUMMARY_BYTES = 4096 compact ASCII, MAX_IDEMPOTENCY_KEY_LENGTH = 200 (auto-producer <= 134), MAX_DECISION_RATIONALE_LENGTH = 1000. Caveat: no global per-record byte cap; caller-supplied work_reconciliation remains unbounded in this module.",
         "retention": "In-place rolling window of 50 most recent/non-terminal recommendation entries per persona.",
-        "cleanup": "Synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state drops oldest terminal recommendations (retained, deprioritised, executed, revoked, replaced, rejected, expired, blocked, risk_clue_recorded) above 50, then keeps last 50 if non-terminal entries alone exceed 50.",
+        "cleanup": "3-pass synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state drops oldest evictable terminal recommendations first, then oldest non-protected entries while protecting applied_pending_sync, revoked_pending_sync, and pending_revision-bound entries. At 50 non-evictable entries, submit_recommendation rejects new entries with HTTP 409 lifecycle_recommendation_capacity_exhausted (preserving idempotent replays) and producer reports status=capacity_exhausted without blocking receipts or reconciles.",
         "task": "PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221"
       }
     ]
@@ -210,17 +211,17 @@
     "focused_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
-      "summary": "62 passed, 5 warnings in 118.77s (0:01:58)"
+      "summary": "65 passed, 5 warnings in 128.70s (0:02:08)"
     },
     "adjacent_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py",
       "exit_code": 0,
-      "summary": "43 passed, 15 warnings in 63.73s (0:01:03)"
+      "summary": "43 passed, 15 warnings in 64.31s (0:01:04)"
     },
     "cycle_controller_tool_tests": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"cycle_tool_use or tool_dev_a or capability_requests\"",
       "exit_code": 0,
-      "summary": "3 passed, 163 deselected in 5.70s"
+      "summary": "3 passed, 163 deselected in 5.82s"
     },
     "cli_probe_standalone": {
       "command": "env -i PATH=/usr/bin:/bin \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe",
