@@ -415,8 +415,8 @@ def test_v2_http_cancel_kills_active_child_frees_permits_and_unversioned_unaffec
 
 @pytest.mark.parametrize("mode", ["task_cancel", "client_disconnect"])
 @pytest.mark.parametrize("window", ["inspect_ast_and_cost", "try_acquire_queue"])
-def test_v2_http_cancel_before_executor_registration_does_not_wedge(window, mode, monkeypatch):
-    """A token cancelled before ``execute`` registers its callback must not self-deadlock."""
+def test_v2_http_cancel_during_admission_does_not_wedge(window, mode, monkeypatch):
+    """Cancellation during validation or fairness acquisition must release all reservations."""
     from . import factor_executor
     from .test_factor_series import Data, Rules
     case = _case()
@@ -473,7 +473,7 @@ def test_v2_http_cancel_before_executor_registration_does_not_wedge(window, mode
 @pytest.mark.parametrize("mode", ["none", "task_cancel", "client_disconnect"])
 def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatch):
     """Cancel after ``_cache_put`` sized the response, while it is entering the cache lock."""
-    from . import router
+    from .factor_executor import CancellationToken
     from .models import WidgetDataQueryResponse
     from .test_factor_series import Data, Rules
     case = _case()
@@ -494,10 +494,11 @@ def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatc
         def __exit__(self, *exc):
             return lock.__exit__(*exc)
 
-    class Token(router._RequestCancellationToken):
-        def __init__(self):
-            super().__init__()
-            tokens.append(self)
+    cache_put = adapter._cache_put
+
+    def observe_publication(*args, **kwargs):
+        tokens.append(kwargs["cancel_token"])
+        return cache_put(*args, **kwargs)
 
     dump = WidgetDataQueryResponse.model_dump_json
 
@@ -506,7 +507,7 @@ def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatc
         return dump(self, *a, **kw)
 
     monkeypatch.setattr(adapter, "_lock", Gate())
-    monkeypatch.setattr(router, "_RequestCancellationToken", Token)
+    monkeypatch.setattr(adapter, "_cache_put", observe_publication)
     monkeypatch.setattr(WidgetDataQueryResponse, "model_dump_json", signalling_dump)
 
     async def run():
@@ -514,6 +515,7 @@ def test_v2_http_cancel_during_cache_publication_writes_nothing(mode, monkeypatc
         try:
             task = asyncio.ensure_future(_asgi_post(app, body, disconnect=disc))
             await _wait_for(waiting.is_set)
+            assert type(tokens[0]) is CancellationToken
             if mode == "task_cancel":
                 task.cancel()
             elif mode == "client_disconnect":
