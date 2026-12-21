@@ -1299,6 +1299,53 @@ def _build_bounded_auto_idempotency_key(
     return key
 
 
+def _build_canonical_recommendation_payload(
+    body: SubmitLifecycleRecommendationRequest,
+    *,
+    evidence_refs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    action = normalize_lifecycle_action(body.action)
+    cur_tool = body.current_capability.strip()
+    cur_ver = _normalize_tool_version_sentinel(body.current_version)
+    cand_ref = str(body.candidate_ref or "").strip() or None
+    scope_dict = body.scope.model_dump(mode="json")
+    if scope_dict.get("tool_version") is not None:
+        scope_dict["tool_version"] = _normalize_tool_version_sentinel(scope_dict.get("tool_version"))
+    if evidence_refs is not None:
+        clean_refs = list(evidence_refs)
+    else:
+        clean_refs = []
+        for raw in body.evidence_refs:
+            ref = str(raw or "").strip()
+            if ref and ref not in clean_refs:
+                clean_refs.append(ref)
+    return {
+        "action": action,
+        "current_capability": cur_tool,
+        "current_version": cur_ver,
+        "candidate_ref": cand_ref,
+        "scope": scope_dict,
+        "evidence_refs": clean_refs,
+        "alternatives": [str(a).strip() for a in body.alternatives if str(a).strip()],
+        "affected_workflows": [str(w).strip() for w in body.affected_workflows if str(w).strip()],
+        "expected_effect": body.expected_effect.strip(),
+        "expected_profile_revision": body.expected_profile_revision.strip(),
+        "request_id": body.request_id,
+        "governance_decision_id": body.governance_decision_id,
+        "emergency": bool(body.emergency),
+    }
+
+
+def _recommendation_content_digest(
+    body: SubmitLifecycleRecommendationRequest,
+    *,
+    evidence_refs: Sequence[str] | None = None,
+) -> str:
+    return _canonical_digest(
+        _build_canonical_recommendation_payload(body, evidence_refs=evidence_refs)
+    )
+
+
 def evaluate_measurement_recommendations(
     *,
     persona_id: str,
@@ -1378,6 +1425,11 @@ def evaluate_measurement_recommendations(
         str(rec.get("idempotency_key") or "").strip()
         for rec in (profile_state.get("lifecycle_recommendations") or [])
         if isinstance(rec, Mapping) and str(rec.get("idempotency_key") or "").strip()
+    }
+    existing_content_digests = {
+        str(rec.get("content_digest") or "").strip()
+        for rec in (profile_state.get("lifecycle_recommendations") or [])
+        if isinstance(rec, Mapping) and str(rec.get("content_digest") or "").strip()
     }
     ranked_candidates: list[tuple[tuple[int, int, int, str, str], dict[str, Any]]] = []
     for tool_id, tool_version in sorted(grouped.keys()):
@@ -1485,7 +1537,12 @@ def evaluate_measurement_recommendations(
             action=action,
             eval_digest=eval_digest,
         )
-        is_processed = 1 if idempotency_key in existing_idem_keys else 0
+        content_digest = _recommendation_content_digest(req_body)
+        is_processed = (
+            1
+            if (idempotency_key in existing_idem_keys or content_digest in existing_content_digests)
+            else 0
+        )
         is_risk = action in {"revoke", "disable", "deprioritise"}
         if action == "revoke":
             action_rank = 0
@@ -1808,24 +1865,10 @@ class PersistentToolLifecycleOwner:
             and effective_work_count < 2
         )
 
-        scope_dict = body.scope.model_dump(mode="json")
-        if scope_dict.get("tool_version") is not None:
-            scope_dict["tool_version"] = _normalize_tool_version_sentinel(scope_dict.get("tool_version"))
-        canonical_payload = {
-            "action": action,
-            "current_capability": cur_tool,
-            "current_version": cur_ver,
-            "candidate_ref": cand_ref,
-            "scope": scope_dict,
-            "evidence_refs": ev_check["evidence_refs"],
-            "alternatives": [str(a).strip() for a in body.alternatives if str(a).strip()],
-            "affected_workflows": [str(w).strip() for w in body.affected_workflows if str(w).strip()],
-            "expected_effect": body.expected_effect.strip(),
-            "expected_profile_revision": body.expected_profile_revision.strip(),
-            "request_id": body.request_id,
-            "governance_decision_id": body.governance_decision_id,
-            "emergency": bool(body.emergency),
-        }
+        canonical_payload = _build_canonical_recommendation_payload(
+            body,
+            evidence_refs=ev_check["evidence_refs"],
+        )
         content_digest = _canonical_digest(canonical_payload)
         clean_idem = idempotency_key.strip()
         if not clean_idem or len(clean_idem) > MAX_IDEMPOTENCY_KEY_LENGTH:
@@ -4295,18 +4338,67 @@ def _trigger_owner_reconcile(
 def _extract_affected_tools_from_receipts_result(
     res: Mapping[str, Any],
     receipts: Sequence[Mapping[str, Any]],
+    *,
+    work_summaries: Mapping[str, Any] | None = None,
 ) -> list[str]:
     affected_tools = {
         str(w.get("effective_tool") or "").strip()
         for w in (res.get("affected_works") or {}).values()
         if isinstance(w, Mapping) and str(w.get("effective_tool") or "").strip()
     }
+    ws_map = work_summaries if isinstance(work_summaries, Mapping) else {}
     for r in receipts:
         if isinstance(r, Mapping) and not _is_simulated_receipt(r):
-            tool_name = str(r.get("effective_tool") or r.get("tool") or "").strip()
+            tool_name = str(r.get("effective_tool") or r.get("tool") or r.get("tool_id") or "").strip()
             if tool_name:
                 affected_tools.add(tool_name)
+            wref = str(r.get("work_ref") or "").strip()
+            if wref and wref in ws_map and isinstance(ws_map[wref], Mapping):
+                ws_tool = str(ws_map[wref].get("effective_tool") or "").strip()
+                if ws_tool:
+                    affected_tools.add(ws_tool)
     return sorted(affected_tools)
+
+
+def _push_measurement_delivery_frame(
+    owner_ids: Sequence[int],
+    persona_id: str,
+) -> dict[str, Any]:
+    frame: dict[str, Any] = {"deferred_by_hook": {}}
+    frames_map: dict[tuple[int, str], list[dict[str, Any]]] = dict(
+        getattr(_MEASUREMENT_PRODUCER_GUARD, "active_delivery_frames", {})
+    )
+    pid = str(persona_id)
+    for oid in owner_ids:
+        key = (oid, pid)
+        stack = list(frames_map.get(key) or ())
+        stack.append(frame)
+        frames_map[key] = stack
+    _MEASUREMENT_PRODUCER_GUARD.active_delivery_frames = frames_map
+    return frame
+
+
+def _pop_measurement_delivery_frame(
+    owner_ids: Sequence[int],
+    persona_id: str,
+    frame: Mapping[str, Any],
+) -> None:
+    frames_map: dict[tuple[int, str], list[dict[str, Any]]] = dict(
+        getattr(_MEASUREMENT_PRODUCER_GUARD, "active_delivery_frames", {})
+    )
+    pid = str(persona_id)
+    for oid in owner_ids:
+        key = (oid, pid)
+        stack = list(frames_map.get(key) or ())
+        if stack and stack[-1] is frame:
+            stack.pop()
+        elif frame in stack:
+            stack.remove(frame)  # type: ignore[arg-type]
+        if stack:
+            frames_map[key] = stack
+        else:
+            frames_map.pop(key, None)
+    _MEASUREMENT_PRODUCER_GUARD.active_delivery_frames = frames_map
 
 
 def _ensure_measurement_owner_class_wired() -> Any:
@@ -4328,20 +4420,27 @@ def _ensure_measurement_owner_class_wired() -> Any:
         receipts: Sequence[Mapping[str, Any]],
         actor_id: str,
     ) -> dict[str, Any]:
-        commit_seq_before = dict(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}))
-        res = orig_cls_record_receipts(
-            self,
-            persona_id=persona_id,
-            tenant_id=tenant_id,
-            receipts=receipts,
-            actor_id=actor_id,
-        )
         persona_owner = getattr(self, "_persona_owner", None)
         hooks = (
             list(getattr(persona_owner, "_measurement_delivery_hooks", ()))
             if persona_owner is not None
             else []
         )
+        owner_ids = [id(persona_owner)] if (hooks and persona_owner is not None) else []
+        delivery_frame = (
+            _push_measurement_delivery_frame(owner_ids, persona_id) if owner_ids else None
+        )
+        try:
+            res = orig_cls_record_receipts(
+                self,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                receipts=receipts,
+                actor_id=actor_id,
+            )
+        finally:
+            if delivery_frame is not None:
+                _pop_measurement_delivery_frame(owner_ids, persona_id, delivery_frame)
         for _hid, hook_cb in hooks:
             hook_cb(
                 kind="receipts",
@@ -4350,7 +4449,7 @@ def _ensure_measurement_owner_class_wired() -> Any:
                 actor_id=actor_id,
                 result=res,
                 payload=receipts,
-                commit_seq_before=commit_seq_before,
+                delivery_frame=delivery_frame,
             )
         return res
 
@@ -4363,20 +4462,27 @@ def _ensure_measurement_owner_class_wired() -> Any:
         replay_receipt: Mapping[str, Any],
         actor_id: str,
     ) -> dict[str, Any]:
-        commit_seq_before = dict(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}))
-        res = orig_cls_record_replay(
-            self,
-            persona_id=persona_id,
-            tenant_id=tenant_id,
-            replay_receipt=replay_receipt,
-            actor_id=actor_id,
-        )
         persona_owner = getattr(self, "_persona_owner", None)
         hooks = (
             list(getattr(persona_owner, "_measurement_delivery_hooks", ()))
             if persona_owner is not None
             else []
         )
+        owner_ids = [id(persona_owner)] if (hooks and persona_owner is not None) else []
+        delivery_frame = (
+            _push_measurement_delivery_frame(owner_ids, persona_id) if owner_ids else None
+        )
+        try:
+            res = orig_cls_record_replay(
+                self,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                replay_receipt=replay_receipt,
+                actor_id=actor_id,
+            )
+        finally:
+            if delivery_frame is not None:
+                _pop_measurement_delivery_frame(owner_ids, persona_id, delivery_frame)
         for _hid, hook_cb in hooks:
             hook_cb(
                 kind="replay",
@@ -4385,7 +4491,7 @@ def _ensure_measurement_owner_class_wired() -> Any:
                 actor_id=actor_id,
                 result=res,
                 payload=replay_receipt,
-                commit_seq_before=commit_seq_before,
+                delivery_frame=delivery_frame,
             )
         return res
 
@@ -4403,34 +4509,45 @@ def wire_measurement_lifecycle_producer(
 
     Registers both post-commit and post-record delivery hooks on the sole ``PersistentPersonaOwner`` and
     wraps ``PersistentToolMeasurementOwner`` once at class level so separate instances (e.g. ``CycleOwners``
-    in ``persona_cycle_controller``) produce recommendations and reconcile even on pure-deduplication replays
-    without double-invoking the producer when a commit hook already ran.
+    in ``persona_cycle_controller``) defer commit-hook tool lists into the delivery hook and invoke the
+    producer once over the union of newly-added and deduplicated tools (preserving MAX_AUTO_RECOMMENDATIONS_PER_EVAL).
     """
     hook_id = f"tool_lifecycle_producer:{id(lifecycle_owner)}"
 
-    def _on_measurement_metadata_committed(
-        persona_body: Any,
-        metadata_updates: Mapping[str, Any],
-        prev_metadata: Mapping[str, Any],
-        actor_id: str,
-    ) -> None:
-        pid = str(getattr(persona_body, "persona_id", "") or "")
-        tid = str(getattr(persona_body, "tenant_id", "") or "")
-        if not pid or not tid:
-            return
-        seq_map: dict[tuple[int, str], int] = getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {})
-        seq_key = (id(lifecycle_owner), pid)
-        new_seq_map = dict(seq_map)
-        new_seq_map[seq_key] = int(new_seq_map.get(seq_key) or 0) + 1
-        _MEASUREMENT_PRODUCER_GUARD.commit_hook_seq = new_seq_map
-        affected = _extract_affected_tools_from_measurement_commit(prev_metadata, metadata_updates)
-        _run_measurement_producer_and_reconcile(
-            lifecycle_owner,
-            persona_id=pid,
-            tenant_id=tid,
-            actor_id=actor_id,
-            target_tools=affected or None,
-        )
+    def _make_commit_hook(owner_id: int) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any], str], None]:
+        def _on_measurement_metadata_committed(
+            persona_body: Any,
+            metadata_updates: Mapping[str, Any],
+            prev_metadata: Mapping[str, Any],
+            actor_id: str,
+        ) -> None:
+            pid = str(getattr(persona_body, "persona_id", "") or "")
+            tid = str(getattr(persona_body, "tenant_id", "") or "")
+            if not pid or not tid:
+                return
+            affected = _extract_affected_tools_from_measurement_commit(prev_metadata, metadata_updates)
+            frames_map: dict[tuple[int, str], list[dict[str, Any]]] = getattr(
+                _MEASUREMENT_PRODUCER_GUARD, "active_delivery_frames", {}
+            )
+            stack = frames_map.get((owner_id, pid))
+            if stack:
+                active_frame = stack[-1]
+                deferred_map = active_frame.setdefault("deferred_by_hook", {})
+                entry = deferred_map.setdefault(hook_id, {"tools": set(), "work_summaries": {}})
+                entry["tools"].update(affected)
+                new_m = metadata_updates.get(TOOL_MEASUREMENTS_METADATA_KEY)
+                if isinstance(new_m, Mapping) and isinstance(new_m.get("work_summaries"), Mapping):
+                    entry["work_summaries"].update(new_m["work_summaries"])
+                return
+            _run_measurement_producer_and_reconcile(
+                lifecycle_owner,
+                persona_id=pid,
+                tenant_id=tid,
+                actor_id=actor_id,
+                target_tools=affected or None,
+            )
+
+        return _on_measurement_metadata_committed
 
     def _on_measurement_delivery(
         *,
@@ -4440,42 +4557,55 @@ def wire_measurement_lifecycle_producer(
         actor_id: str,
         result: Mapping[str, Any],
         payload: Any,
-        commit_seq_before: Mapping[tuple[int, str], int],
+        delivery_frame: Mapping[str, Any] | None = None,
     ) -> None:
-        seq_key = (id(lifecycle_owner), str(persona_id))
-        seq_before = int(commit_seq_before.get(seq_key) or 0)
-        seq_after = int(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}).get(seq_key) or 0)
-        if seq_after != seq_before:
-            return
+        deferred = (
+            delivery_frame.get("deferred_by_hook", {}).get(hook_id)
+            if isinstance(delivery_frame, Mapping)
+            else None
+        )
+        deferred_tools = set(deferred.get("tools") or ()) if isinstance(deferred, Mapping) else set()
+        commit_ws = deferred.get("work_summaries") if isinstance(deferred, Mapping) else None
         if kind == "receipts":
-            if int(result.get("added") or 0) > 0 or int(result.get("deduplicated") or 0) > 0:
-                target_tools = _extract_affected_tools_from_receipts_result(result, payload)
+            if (
+                int(result.get("added") or 0) > 0
+                or int(result.get("deduplicated") or 0) > 0
+                or deferred is not None
+            ):
+                delivery_tools = _extract_affected_tools_from_receipts_result(
+                    result,
+                    payload,
+                    work_summaries=commit_ws,
+                )
+                combined_tools = sorted(deferred_tools | set(delivery_tools))
                 _run_measurement_producer_and_reconcile(
                     lifecycle_owner,
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     actor_id=actor_id,
-                    target_tools=target_tools or None,
+                    target_tools=combined_tools or None,
                 )
         elif kind == "replay":
             ws = result.get("work_summary") if isinstance(result.get("work_summary"), Mapping) else {}
             eff_tool = str(ws.get("effective_tool") or "").strip()
+            combined_tools = sorted(deferred_tools | ({eff_tool} if eff_tool else set()))
             _run_measurement_producer_and_reconcile(
                 lifecycle_owner,
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 actor_id=actor_id,
-                target_tools=[eff_tool] if eff_tool else None,
+                target_tools=combined_tools or None,
             )
 
     seen_owners: set[int] = set()
     for candidate_owner in (lifecycle_owner.personas, getattr(measurement_owner, "_persona_owner", None)):
         if candidate_owner is None or id(candidate_owner) in seen_owners:
             continue
-        seen_owners.add(id(candidate_owner))
+        owner_id = id(candidate_owner)
+        seen_owners.add(owner_id)
         reg_fn = getattr(candidate_owner, "register_metadata_commit_hook", None)
         if callable(reg_fn):
-            reg_fn(TOOL_MEASUREMENTS_METADATA_KEY, hook_id, _on_measurement_metadata_committed)
+            reg_fn(TOOL_MEASUREMENTS_METADATA_KEY, hook_id, _make_commit_hook(owner_id))
         deliv_fn = getattr(candidate_owner, "register_measurement_delivery_hook", None)
         if callable(deliv_fn):
             deliv_fn(hook_id, _on_measurement_delivery)
@@ -4495,6 +4625,7 @@ def wire_measurement_lifecycle_producer(
 
     orig_record_receipts = measurement_owner.record_receipts
     orig_record_replay = measurement_owner.record_replay_receipt
+    fallback_owner_ids = sorted(seen_owners)
 
     def _record_receipts_with_producer(
         *,
@@ -4503,13 +4634,21 @@ def wire_measurement_lifecycle_producer(
         receipts: Sequence[Mapping[str, Any]],
         actor_id: str,
     ) -> dict[str, Any]:
-        commit_seq_before = dict(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}))
-        res = orig_record_receipts(
-            persona_id=persona_id,
-            tenant_id=tenant_id,
-            receipts=receipts,
-            actor_id=actor_id,
+        delivery_frame = (
+            _push_measurement_delivery_frame(fallback_owner_ids, persona_id)
+            if fallback_owner_ids
+            else None
         )
+        try:
+            res = orig_record_receipts(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                receipts=receipts,
+                actor_id=actor_id,
+            )
+        finally:
+            if delivery_frame is not None:
+                _pop_measurement_delivery_frame(fallback_owner_ids, persona_id, delivery_frame)
         _on_measurement_delivery(
             kind="receipts",
             persona_id=persona_id,
@@ -4517,7 +4656,7 @@ def wire_measurement_lifecycle_producer(
             actor_id=actor_id,
             result=res,
             payload=receipts,
-            commit_seq_before=commit_seq_before,
+            delivery_frame=delivery_frame,
         )
         return res
 
@@ -4528,13 +4667,21 @@ def wire_measurement_lifecycle_producer(
         replay_receipt: Mapping[str, Any],
         actor_id: str,
     ) -> dict[str, Any]:
-        commit_seq_before = dict(getattr(_MEASUREMENT_PRODUCER_GUARD, "commit_hook_seq", {}))
-        res = orig_record_replay(
-            persona_id=persona_id,
-            tenant_id=tenant_id,
-            replay_receipt=replay_receipt,
-            actor_id=actor_id,
+        delivery_frame = (
+            _push_measurement_delivery_frame(fallback_owner_ids, persona_id)
+            if fallback_owner_ids
+            else None
         )
+        try:
+            res = orig_record_replay(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                replay_receipt=replay_receipt,
+                actor_id=actor_id,
+            )
+        finally:
+            if delivery_frame is not None:
+                _pop_measurement_delivery_frame(fallback_owner_ids, persona_id, delivery_frame)
         _on_measurement_delivery(
             kind="replay",
             persona_id=persona_id,
@@ -4542,7 +4689,7 @@ def wire_measurement_lifecycle_producer(
             actor_id=actor_id,
             result=res,
             payload=replay_receipt,
-            commit_seq_before=commit_seq_before,
+            delivery_frame=delivery_frame,
         )
         return res
 

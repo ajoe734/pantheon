@@ -8923,3 +8923,523 @@ def test_p03_round11_over_cap_evaluation_prioritizes_active_pin_risk_and_drains_
     assert "market_data_get_snapshot" in stack_b["profile_owner"].get_profile_state(
         persona_id=pid_b, tenant_id="tenant-alpha"
     )["active_grants"]
+
+
+def test_p03_round12_mixed_batch_covers_added_and_dedup_tools_within_single_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-12 Finding ①: Mixed batch evaluates added + dedup tools once within single cap."""
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+    from services.persona.persona_cycle_controller import CycleOwners, _project_tool_measurements
+    from services.persona.tool_lifecycle_governance import (
+        MAX_AUTO_RECOMMENDATIONS_PER_EVAL,
+        ToolLifecycleError,
+    )
+
+    def _mk_call(
+        *,
+        pid: str,
+        rev: str,
+        run_ref: str,
+        run_id: str,
+        ev_id: str,
+        att_id: str,
+        work_ref: str,
+        tool_id: str,
+        tool_version: str,
+        outcome: str,
+        reason: str | None = None,
+        status_code: int | None = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = dict(
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            source_event_id=ev_id,
+            attempt_id=att_id,
+            work_ref=work_ref,
+            tool_id=tool_id,
+            tool_version=tool_version,
+            outcome=outcome,
+            profile_revision=rev,
+        )
+        if reason is not None:
+            kwargs["reason"] = reason
+        if status_code is not None:
+            kwargs["status_code"] = status_code
+        rec = _make_p3a_receipt(**kwargs)
+        rec["run_ref"] = run_ref
+        rec["run_id"] = run_id
+        rec["outcome_category"] = "refused" if outcome == "refused" else "success"
+        return {"tool": tool_id, "outcome": outcome, "measurement": rec}
+
+    def _assert_md_active_all_three(stack: dict[str, Any], pid: str) -> None:
+        assert "market_data_get_snapshot" in stack["profile_owner"].get_profile_state(
+            persona_id=pid, tenant_id="tenant-alpha"
+        )["active_grants"]
+        gw = readback_agent_tool_profile(_make_gateway_cli_runner(stack["agents_state"]), pid)
+        assert "market_data_get_snapshot" in set((gw.get("tools") or {}).get("allow") or [])
+        snap = stack["cap_owner"].get_for_persona(pid, "daily_cycle").model_dump(mode="json")
+        assert "market_data_get_snapshot" in set(snap.get("effective_tools") or [])
+
+    # Subcase A (concurrent_lifecycle_update) & Subcase B (apply switch off -> on).
+    for mode in ("concurrent_update", "apply_switch"):
+        sub_dir = tmp_path / f"r12_mixed_{mode}"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        stack = _build_stack(sub_dir, monkeypatch, clock=[_t0()])
+        pid = f"persona-p03-r12-mix-{mode.replace('_', '-')}"
+        stack["seed_persona"](pid, "tenant-alpha")
+        admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+        read_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+        g_md = stack["grant_tool_e2e"](
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            tool_name="market_data_get_snapshot",
+            tool_version="1.0.0",
+            schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+            server_id=MARKET_DATA_MCP_SERVER_ID,
+            idem_suffix=f"r12-mix-{mode}",
+        )
+        rev = g_md["revision_id"]
+        snap_id = stack["cap_owner"].get_for_persona(pid, "daily_cycle").snapshot_id
+        owners = CycleOwners(stack["persona_owner"], pool_store=None)
+        assert owners.tool_measurement_owner is not stack["measurement_owner"]
+        p_dict = stack["persona_owner"].get(pid).model_dump(mode="json")
+        bind = {"tenant_id": "tenant-alpha", "persona_id": pid, "snapshot_id": snap_id, "profile_revision": rev}
+        run_ref = f"run-r12-mix-{mode}"
+        run_id = f"rid-r12-mix-{mode}"
+        run = {
+            "run_ref": run_ref,
+            "tenant_id": "tenant-alpha",
+            "persona_id": pid,
+            "purpose": "daily_cycle",
+            "snapshot_id": snap_id,
+            "profile_revision": rev,
+        }
+        refused_2 = [
+            _mk_call(
+                pid=pid,
+                rev=rev,
+                run_ref=run_ref,
+                run_id=run_id,
+                ev_id=f"ev-r12-{mode}-ref-{idx}",
+                att_id=f"att-r12-{mode}-ref-{idx}",
+                work_ref=f"wk-r12-{mode}-ref-{idx}",
+                tool_id="market_data_get_snapshot",
+                tool_version="1.0.0",
+                outcome="refused",
+                reason="denied",
+                status_code=403,
+            )
+            for idx in (1, 2)
+        ]
+        ok_2 = [
+            _mk_call(
+                pid=pid,
+                rev=rev,
+                run_ref=run_ref,
+                run_id=run_id,
+                ev_id=f"ev-r12-{mode}-ok-{idx}",
+                att_id=f"att-r12-{mode}-ok-{idx}",
+                work_ref=f"wk-r12-{mode}-ok-{idx}",
+                tool_id="persona_memory_recall",
+                tool_version="1.0.0",
+                outcome="ok",
+            )
+            for idx in (1, 2)
+        ]
+
+        orig_produce = stack["lifecycle_owner"].produce_recommendations_from_measurements
+        produce_calls: list[list[str] | None] = []
+        inject = {"remaining": 1 if mode == "concurrent_update" else 0}
+
+        def _counting_produce(**kwargs: Any) -> dict[str, Any]:
+            produce_calls.append(kwargs.get("target_tools"))
+            if inject["remaining"] > 0:
+                inject["remaining"] -= 1
+                raise ToolLifecycleError("concurrent_lifecycle_update", 409)
+            return orig_produce(**kwargs)
+
+        stack["lifecycle_owner"].produce_recommendations_from_measurements = _counting_produce
+
+        if mode == "apply_switch":
+            monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "false")
+        tu1: dict[str, Any] = {}
+        _project_tool_measurements(
+            owners.tool_measurement_owner,
+            p_dict,
+            bind,
+            run,
+            {**run, "run_id": run_id, "calls": refused_2},
+            tu1,
+            revision=False,
+        )
+        assert tu1["measurement_delivery"]["added"] == 2
+        assert tu1["measurement_delivery"]["replayed"] == 0
+        assert tu1["measurement_delivery"]["pending"] == 0
+        assert stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"] == []
+
+        if mode == "apply_switch":
+            monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "true")
+        produce_calls.clear()
+        tu2: dict[str, Any] = {}
+        _project_tool_measurements(
+            owners.tool_measurement_owner,
+            p_dict,
+            bind,
+            run,
+            {**run, "run_id": run_id, "calls": [*refused_2, *ok_2]},
+            tu2,
+            revision=False,
+        )
+        assert tu2["measurement_delivery"]["added"] == 2
+        assert tu2["measurement_delivery"]["replayed"] == 2
+        assert tu2["measurement_delivery"]["pending"] == 0
+        # Producer ran strictly once covering both added and deduplicated tools.
+        assert len(produce_calls) == 1
+        assert set(produce_calls[0] or ()) == {"market_data_get_snapshot", "persona_memory_recall"}
+
+        recs_mix = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        rev_recs = [r for r in recs_mix if r["action"] == "revoke" and r["current_capability"] == "market_data_get_snapshot"]
+        ret_recs = [r for r in recs_mix if r["action"] == "retain" and r["current_capability"] == "persona_memory_recall"]
+        assert len(rev_recs) == 1
+        assert rev_recs[0]["status"] == "submitted"
+        assert rev_recs[0]["grant_mutated"] is False
+        assert rev_recs[0]["governance_decision_id"] == g_md["decision_id"]
+        assert len(ret_recs) == 1
+        assert ret_recs[0]["grant_mutated"] is False
+        assert len(recs_mix) == 2
+        _assert_md_active_all_three(stack, pid)
+
+        # Follow-up pure resend of all 4 stays at exact 2 recommendations with zero grant mutation.
+        tu3: dict[str, Any] = {}
+        _project_tool_measurements(
+            owners.tool_measurement_owner,
+            p_dict,
+            bind,
+            run,
+            {**run, "run_id": run_id, "calls": [*refused_2, *ok_2]},
+            tu3,
+            revision=False,
+        )
+        assert tu3["measurement_delivery"]["added"] == 0
+        assert tu3["measurement_delivery"]["replayed"] == 4
+        recs_after = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        assert len(recs_after) == 2
+        assert {r["recommendation_id"] for r in recs_after} == {r["recommendation_id"] for r in recs_mix}
+        _assert_md_active_all_three(stack, pid)
+
+    # Subcase C: Single-eval cap (MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10) is preserved on mixed batch.
+    dir_c = tmp_path / "r12_mixed_single_cap"
+    dir_c.mkdir(parents=True, exist_ok=True)
+    stack_c = _build_stack(dir_c, monkeypatch, clock=[_t0()])
+    pid_c = "persona-p03-r12-mix-cap"
+    stack_c["seed_persona"](pid_c, "tenant-alpha")
+    read_hdr_c = {
+        "Authorization": f"Bearer {_mint_jwt(sub='persona-admin-1', roles=['persona.admin'], tenant_id='tenant-alpha')}",
+        "X-Tenant-Id": "tenant-alpha",
+    }
+    g_md_c = stack_c["grant_tool_e2e"](
+        persona_id=pid_c,
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="r12-mix-cap",
+    )
+    rev_c = g_md_c["revision_id"]
+    snap_c = stack_c["cap_owner"].get_for_persona(pid_c, "daily_cycle").snapshot_id
+    owners_c = CycleOwners(stack_c["persona_owner"], pool_store=None)
+    p_dict_c = stack_c["persona_owner"].get(pid_c).model_dump(mode="json")
+    bind_c = {"tenant_id": "tenant-alpha", "persona_id": pid_c, "snapshot_id": snap_c, "profile_revision": rev_c}
+    run_c = {
+        "run_ref": "run-r12-mix-cap",
+        "tenant_id": "tenant-alpha",
+        "persona_id": pid_c,
+        "purpose": "daily_cycle",
+        "snapshot_id": snap_c,
+        "profile_revision": rev_c,
+    }
+    ref_c = [
+        _mk_call(
+            pid=pid_c,
+            rev=rev_c,
+            run_ref="run-r12-mix-cap",
+            run_id="rid-r12-mix-cap",
+            ev_id=f"ev-r12c-ref-{idx}",
+            att_id=f"att-r12c-ref-{idx}",
+            work_ref=f"wk-r12c-ref-{idx}",
+            tool_id="market_data_get_snapshot",
+            tool_version="1.0.0",
+            outcome="refused",
+            reason="denied",
+            status_code=403,
+        )
+        for idx in (1, 2)
+    ]
+    new_20_c = [
+        _mk_call(
+            pid=pid_c,
+            rev=rev_c,
+            run_ref="run-r12-mix-cap",
+            run_id="rid-r12-mix-cap",
+            ev_id=f"ev-r12c-ok-{minor}-{idx}",
+            att_id=f"att-r12c-ok-{minor}-{idx}",
+            work_ref=f"wk-r12c-ok-{minor}-{idx}",
+            tool_id="persona_memory_recall",
+            tool_version=f"0.{minor}.0",
+            outcome="ok",
+        )
+        for minor in range(10)
+        for idx in (1, 2)
+    ]
+    monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "false")
+    _project_tool_measurements(
+        owners_c.tool_measurement_owner,
+        p_dict_c,
+        bind_c,
+        run_c,
+        {**run_c, "run_id": "rid-r12-mix-cap", "calls": ref_c},
+        {},
+        revision=False,
+    )
+    assert stack_c["persona_client"].get(
+        f"/api/personas/{pid_c}/tool-lifecycle/recommendations", headers=read_hdr_c
+    ).json()["items"] == []
+
+    monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "true")
+    tu_cap: dict[str, Any] = {}
+    _project_tool_measurements(
+        owners_c.tool_measurement_owner,
+        p_dict_c,
+        bind_c,
+        run_c,
+        {**run_c, "run_id": "rid-r12-mix-cap", "calls": [*ref_c, *new_20_c]},
+        tu_cap,
+        revision=False,
+    )
+    assert tu_cap["measurement_delivery"]["added"] == 20
+    assert tu_cap["measurement_delivery"]["replayed"] == 2
+    recs_cap_1 = stack_c["persona_client"].get(
+        f"/api/personas/{pid_c}/tool-lifecycle/recommendations", headers=read_hdr_c
+    ).json()["items"]
+    assert len(recs_cap_1) == MAX_AUTO_RECOMMENDATIONS_PER_EVAL == 10
+    rev_cap_1 = [r for r in recs_cap_1 if r["action"] == "revoke" and r["current_capability"] == "market_data_get_snapshot"]
+    assert len(rev_cap_1) == 1
+    assert rev_cap_1[0]["status"] == "submitted"
+    assert rev_cap_1[0]["grant_mutated"] is False
+    assert rev_cap_1[0]["governance_decision_id"] == g_md_c["decision_id"]
+    assert sum(1 for r in recs_cap_1 if r["action"] == "retain") == 9
+    _assert_md_active_all_three(stack_c, pid_c)
+
+    # Pure resend drains the 11th retain with zero duplicates and zero grant mutation.
+    tu_cap_2: dict[str, Any] = {}
+    _project_tool_measurements(
+        owners_c.tool_measurement_owner,
+        p_dict_c,
+        bind_c,
+        run_c,
+        {**run_c, "run_id": "rid-r12-mix-cap", "calls": [*ref_c, *new_20_c]},
+        tu_cap_2,
+        revision=False,
+    )
+    assert tu_cap_2["measurement_delivery"]["added"] == 0
+    assert tu_cap_2["measurement_delivery"]["replayed"] == 22
+    recs_cap_2 = stack_c["persona_client"].get(
+        f"/api/personas/{pid_c}/tool-lifecycle/recommendations", headers=read_hdr_c
+    ).json()["items"]
+    assert len(recs_cap_2) == 11
+    assert sum(1 for r in recs_cap_2 if r["action"] == "revoke") == 1
+    assert sum(1 for r in recs_cap_2 if r["action"] == "retain") == 10
+    _assert_md_active_all_three(stack_c, pid_c)
+
+
+def test_p03_round12_ranking_and_submit_share_content_digest_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-12 Finding ②: Verified replays changing eval_digest must not starve version 0.10.0."""
+    sub_dir = tmp_path / "r12_content_digest_dedup"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    stack = _build_stack(sub_dir, monkeypatch, clock=[_t0()])
+    pid = "persona-p03-r12-digest"
+    stack["seed_persona"](pid, "tenant-alpha")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+    base_rev = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")[
+        "active_revision"
+    ]
+
+    # Step 1: 10 versions (0.00.0..0.09.0), 2 ok works each -> 10 retain recommendations.
+    for minor in range(10):
+        ver = f"0.{minor:02d}.0"
+        receipts = [
+            _make_p3a_receipt(
+                persona_id=pid,
+                tenant_id="tenant-alpha",
+                source_event_id=f"ev-r12d-{minor:02d}-{idx}",
+                attempt_id=f"att-r12d-{minor:02d}-{idx}",
+                work_ref=f"wk-r12d-{minor:02d}-{idx}",
+                tool_id="persona_memory_recall",
+                tool_version=ver,
+                outcome="ok",
+                profile_revision=base_rev,
+            )
+            for idx in (1, 2)
+        ]
+        r_ing = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/receipts",
+            headers={**mut_hdr, "Idempotency-Key": f"r12d-ing-{minor:02d}"},
+            json={"receipts": receipts},
+        )
+        assert r_ing.status_code == 201, r_ing.text
+
+    recs_10 = stack["persona_client"].get(
+        f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=mut_hdr
+    ).json()["items"]
+    assert len(recs_10) == 10
+
+    # Step 2: Record a verified replay receipt on the first work of each version 0.00.0..0.09.0.
+    # This changes eval_digest/idempotency_key while keeping content_digest unchanged.
+    for minor in range(10):
+        rep_resp = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/replays",
+            headers={**mut_hdr, "Idempotency-Key": f"r12d-rep-{minor:02d}"},
+            json={
+                "replay_receipt": {
+                    "replay_receipt_id": f"rp-r12d-{minor:02d}",
+                    "original_attempt_id": f"att-r12d-{minor:02d}-1",
+                    "work_ref": f"wk-r12d-{minor:02d}-1",
+                    "tenant_id": "tenant-alpha",
+                    "persona_id": pid,
+                    "verifier": "independent-replay-verifier",
+                    "status": "verified",
+                }
+            },
+        )
+        assert rep_resp.status_code == 201, rep_resp.text
+
+    recs_after_rep = stack["persona_client"].get(
+        f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=mut_hdr
+    ).json()["items"]
+    assert len(recs_after_rep) == 10
+
+    # Step 3: Ingest 11th version 0.10.0 while apply switch is disabled, then explicitly call producer.
+    rec_010 = [
+        _make_p3a_receipt(
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            source_event_id=f"ev-r12d-10-{idx}",
+            attempt_id=f"att-r12d-10-{idx}",
+            work_ref=f"wk-r12d-10-{idx}",
+            tool_id="persona_memory_recall",
+            tool_version="0.10.0",
+            outcome="ok",
+            profile_revision=base_rev,
+        )
+        for idx in (1, 2)
+    ]
+    monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "false")
+    r_010 = stack["persona_client"].post(
+        f"/api/personas/{pid}/tool-measurements/receipts",
+        headers={**mut_hdr, "Idempotency-Key": "r12d-ing-10"},
+        json={"receipts": rec_010},
+    )
+    assert r_010.status_code == 201, r_010.text
+    assert len(
+        stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=mut_hdr
+        ).json()["items"]
+    ) == 10
+
+    monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "true")
+    prod_1 = stack["lifecycle_owner"].produce_recommendations_from_measurements(
+        persona_id=pid,
+        tenant_id="tenant-alpha",
+        actor_id="persona-admin-1",
+    )
+    assert prod_1["produced_count"] == 1
+    assert prod_1["replayed_count"] == 9
+    assert prod_1["grant_mutated"] is False
+    assert prod_1["self_approved"] is False
+
+    recs_11 = stack["persona_client"].get(
+        f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=mut_hdr
+    ).json()["items"]
+    assert len(recs_11) == 11
+    rec_010_items = [r for r in recs_11 if r["current_version"] == "0.10.0"]
+    assert len(rec_010_items) == 1
+    assert rec_010_items[0]["action"] == "retain"
+    assert rec_010_items[0]["grant_mutated"] is False
+    assert set(rec_010_items[0]["evidence_refs"]) == {"work_ref:wk-r12d-10-1", "work_ref:wk-r12d-10-2"}
+
+    # Step 4: Pure resend of 0.10.0 receipts + second produce stay at 11 with zero duplicates.
+    r_010_resend = stack["persona_client"].post(
+        f"/api/personas/{pid}/tool-measurements/receipts",
+        headers={**mut_hdr, "Idempotency-Key": "r12d-ing-10-resend"},
+        json={"receipts": rec_010},
+    )
+    assert r_010_resend.status_code == 200, r_010_resend.text
+    assert r_010_resend.json()["deduplicated"] == 2
+
+    prod_2 = stack["lifecycle_owner"].produce_recommendations_from_measurements(
+        persona_id=pid,
+        tenant_id="tenant-alpha",
+        actor_id="persona-admin-1",
+    )
+    assert prod_2["produced_count"] == 0
+    assert prod_2["replayed_count"] == 10
+    assert len(
+        stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=mut_hdr
+        ).json()["items"]
+    ) == 11
+
+    # Step 5: Automatic ingestion of 12th version 0.11.0 after 0.10.0 also gets verified replay succeeds cleanly.
+    rep_010 = stack["persona_client"].post(
+        f"/api/personas/{pid}/tool-measurements/replays",
+        headers={**mut_hdr, "Idempotency-Key": "r12d-rep-10"},
+        json={
+            "replay_receipt": {
+                "replay_receipt_id": "rp-r12d-10",
+                "original_attempt_id": "att-r12d-10-1",
+                "work_ref": "wk-r12d-10-1",
+                "tenant_id": "tenant-alpha",
+                "persona_id": pid,
+                "verifier": "independent-replay-verifier",
+                "status": "verified",
+            }
+        },
+    )
+    assert rep_010.status_code == 201, rep_010.text
+
+    rec_011 = [
+        _make_p3a_receipt(
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            source_event_id=f"ev-r12d-11-{idx}",
+            attempt_id=f"att-r12d-11-{idx}",
+            work_ref=f"wk-r12d-11-{idx}",
+            tool_id="persona_memory_recall",
+            tool_version="0.11.0",
+            outcome="ok",
+            profile_revision=base_rev,
+        )
+        for idx in (1, 2)
+    ]
+    r_011 = stack["persona_client"].post(
+        f"/api/personas/{pid}/tool-measurements/receipts",
+        headers={**mut_hdr, "Idempotency-Key": "r12d-ing-11"},
+        json={"receipts": rec_011},
+    )
+    assert r_011.status_code == 201, r_011.text
+    recs_12 = stack["persona_client"].get(
+        f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=mut_hdr
+    ).json()["items"]
+    assert len(recs_12) == 12
+    assert sum(1 for r in recs_12 if r["current_version"] == "0.11.0") == 1
