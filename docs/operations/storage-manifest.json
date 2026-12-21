@@ -6120,15 +6120,15 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unbounded",
-   "cap": "none",
-   "cleanup": "none",
-   "growth_driver": "owner-store or SQL table rows written by the owner service",
-   "growth_per_day": "unmeasured",
+   "bound_status": "bounded",
+   "cap": "50000000 bytes including PostgreSQL indexes and TOAST. Start space recovery at 45000000. If live receipts, backlog or leases prevent reclaim, retain them and keep the size alarm red.",
+   "cleanup": "Default 10 batches of 500 snapshot-checked deletes per pass, after 24 h scheduled or 7 d consume from completion, failure or abandoned lease expiry. Preserve protected events. Compact up to 5000 legacy receipts per pass. Under pressure use table-only VACUUM FULL with 100 ms lock and 5 s statement limits, at most hourly per store instance. Rewrite scratch and WAL are transient. JSON fallback uses locked atomic replacement.",
+   "growth_driver": "One tenant/work/window identity. Hosted-shape model of 288 scheduled and 5712 consumed events/day retains 40272 receipts plus live and protected backlog. Compact successful receipts retain the full replay result.",
+   "growth_per_day": "6000 arrivals/day in the model, offset by expiry at steady state. Observed +1065885 bytes/day before repair. Daily alert at +5000000 bytes.",
    "kind": "schema_table",
    "measured": {
-    "size": "198 MB, never deleted",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2)"
+    "size": "198 MB at audit. 68542464 bytes across 37496 estimated rows before repair. Offline PostgreSQL 16 test with 40002 survivors measured 28008448 bytes.",
+    "source": "2026-11-17 audit and 2026-12-20 run 50606980900 artifact 17358581925, separate disposable PostgreSQL replay in task evidence"
    },
    "name": "reconciliation_drift.work_claims",
    "owner": "schema:reconciliation_drift",
@@ -6136,7 +6136,12 @@
     "services/reconciliation-drift/store.py"
    ],
    "register_class": "RC3",
-   "task": "RECON-DRIFT-WORK-CLAIMS-RETENTION-20261117"
+   "task": "RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221",
+   "bound_proof": {
+    "file": "services/reconciliation-drift/store.py",
+    "contains": "WORK_CLAIM_MAX_BYTES = 50_000_000"
+   },
+   "cadence": "Event-driven claims plus scheduled reconciliation every 300 s by default. Prune after each executed window, up to 288 passes/day at this cadence."
   },
   {
    "bound_status": "unreviewed",
@@ -7643,6 +7648,68 @@
    "bound_proof": {
     "file": "services/control-plane/bff/management_read_models/cockpit_read_model.py",
     "contains": "MAX_KEYS = 32"
+   }
+  },
+  {
+   "kind": "runtime_budget",
+   "task": "RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221",
+   "register_class": "RC3",
+   "name": "Legacy paper binding ledgers",
+   "owner": "paper execution and paper fleet",
+   "bound_status": "unbounded",
+   "writer": "Historical per-binding PaperExecutionAlgorithm state. Fleet slug rb-<32 hex>-<12 hex>.json with the SHA-256 suffix verified from the binding ID.",
+   "cadence": "Historical per-fill and publication checkpoints. Current hosted writes use the separate paper-account ledger.",
+   "count_at_hosted_scale": "61 old unclassified files in paper-performance, one verified binding ledger example. Count exact matches individually on subsequent scans.",
+   "size": "529149579 bytes for the whole unknown group in artifact 17358581925. The group has no per-file breakdown.",
+   "growth_per_day": "0 new legacy ledgers/day expected in account mode. No measured daily delta for the legacy subset.",
+   "cap": "One per legacy binding, no verified historical aggregate byte bound.",
+   "cleanup": "Preserve until fleet reconciliation confirms retired, inactive, undesired, no pending publications and adoption by the account ledger. Unrecognized files stay visible for inspection.",
+   "readers": [
+    "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
+    "services/execution/lean_runtime/paper_runtime.py",
+    "scripts/measure_hosted_storage.py"
+   ]
+  },
+  {
+   "kind": "runtime_budget",
+   "task": "RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221",
+   "register_class": "RC3",
+   "name": "Interrupted JSON store replacements",
+   "owner": "paper fleet, incidents, reconciliation-drift, evolution and governance",
+   "bound_status": "unbounded",
+   "writer": "Existing atomic JSON stores in the five directories. No new scheduled writer or hosted deletion.",
+   "cadence": "One temporary sibling per in-flight atomic write. Daily read-only metadata check. Local maintenance checks one named sibling per invocation.",
+   "count_at_hosted_scale": "16 candidates older than 24 h in run 50606980900. Paper performance 1, incidents 5, reconciliation 2, evolution 1, governance 7.",
+   "size": "52164616 bytes total, respectively 17416364, 15958149, 15901262, 2561161 and 327680 bytes.",
+   "growth_per_day": "0 retained bytes for successful replacements. Each interrupted write can leave up to one document. Daily interruption rate unknown.",
+   "cap": "One in-flight document per locked target. Drift reserves a second fixed name when recovery data occupies the first. No aggregate bound on legacy or random-name leftovers.",
+   "cleanup": "Owner sweeps on restart/write or retirement. Local sweep-local --apply requires an existing exclusive writer lock, a strictly older regular sibling over 86400 s old, stable ownership and a newer nonempty target. Leave unverified names and unfenced paper state to their owners.",
+   "readers": [
+    "scripts/measure_hosted_storage.py",
+    "services/foundation/reliable_delivery.py"
+   ]
+  },
+  {
+   "kind": "runtime_budget",
+   "task": "RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221",
+   "register_class": "RC3",
+   "name": "Hosted mount metadata scan",
+   "owner": "RC3 storage measurement",
+   "bound_status": "bounded",
+   "writer": "dev-storage-budget.yml uploads the existing metadata report only, with no hosted writes.",
+   "cadence": "Daily 03:17 UTC plus manual workflow dispatch.",
+   "count_at_hosted_scale": "Run 50606980900 discovered 27 mounts via 70 views. 4 unreadable, including 11 views of source-ingest.",
+   "size": "155452 uncompressed report bytes in artifact 17358581925. Raw listings are transient runner data.",
+   "growth_per_day": "One report/day plus manual runs, about 155 KB/day at the observed size, zero hosted storage growth.",
+   "cap": "360 s shared scan allocation, 60 s per ordinary view and 240 s for source, no retry of a timed-out volume. 600 s transport timeout. 30 days of reports, about 4.7 MB uncompressed at daily cadence.",
+   "cleanup": "Drop failed partial listings, flag unreadable mounts, remove runner raw data after reporting and expire GitHub artifacts after 30 days.",
+   "readers": [
+    "scripts/measure_hosted_storage.py",
+    ".github/workflows/dev-storage-budget.yml"
+   ],
+   "bound_proof": {
+    "file": ".github/workflows/dev-storage-budget.yml",
+    "contains": "retention-days: 30"
    }
   },
   {
