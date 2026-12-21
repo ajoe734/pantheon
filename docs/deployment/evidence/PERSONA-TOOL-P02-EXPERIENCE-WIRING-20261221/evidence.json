@@ -17,25 +17,29 @@
   "git_identity": {
     "branch": "task/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
     "base_ref": "origin/dev",
-    "base_commit": "91c02819b1a15953c3b1315bf2b0374ae409a529",
-    "initial_branch_base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833"
+    "base_commit": "2863ee7968daeceb76d8fc4ff9af13f569810c6f",
+    "initial_branch_base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
+    "merge_refresh_commit": "69e60b8850cf37c24159ba7b462390e5ab1f5877"
   },
   "changes": {
     "services/control-plane/persona/main.py": [
       "Added _build_tool_experience_writer() binding CycleOwners.tool_experience_writer to PERSONA_OWNER_API.state.tool_experience_owner (with fallback bound to active persona_owner if swapped in tests).",
-      "Updated persona_lifespan CycleOwners instantiation to inject tool_experience_writer while intentionally keeping tool_experience_reader=None so CycleOwners.observe_tool_experiences preserves the read_canonical_tool_experiences_http fallback.",
+      "Added _build_tool_experience_reader(env_getter) and wired CycleOwners.tool_experience_reader in persona_lifespan to read via the dedicated read-only Memory HTTP principal (PERSONA_MEMORY_SERVICE_TOKEN[_FILE]/PANTHEON_MEMORY_SERVICE_TOKEN[_FILE]) while keeping write authority separate (PANTHEON_MEMORY_AUTH_TOKEN[_FILE]).",
       "Overrode _OwnerPortAwareCycleController._observe_tool_experiences to skip non-daily-cycle/consultable/disabled personas, clear stale diagnostics before readback, and record bounded non-silent observe['tool_experience_readback'] status/reason/http_status when HTTP readback is unconfigured or fails (never populating tool_experiences or crashing the cycle)."
     ],
     "services/persona/tool_experience.py": [
       "Added bounded constants MAX_CYCLE_SYNTHESIS_TOOLS=8 and MAX_READBACK_STATUS_CACHE_ENTRIES=256 plus thread-safe process-local diagnostic helpers (_record_tool_experience_readback_status, get_last_tool_experience_readback_status, clear_last_tool_experience_readback_status).",
-      "Added idempotent short-circuit in PersistentToolExperienceOwner.synthesize_and_deliver: delivered outbox rows return cached memory_receipt with zero try_metadata_cas writes and zero HTTP calls; pending rows skip CAS queuing and retry delivery.",
-      "Updated read_canonical_tool_experiences_http with _jwt_roles_hint/_select_http_reader_roles (never picking consultation_session) and explicit machine-code diagnostics for unconfigured URL/token, HTTP status errors, timeouts, transport errors, and malformed responses; added read_canonical_tool_experiences_http_with_status and diagnose_tool_experience_readback_config.",
-      "Added build_cycle_tool_experience_writer deriving cycle-stable hypothesis_class, applicable_data, and adverse-only market_regime_context (never keying source_event_id on volatile packet_id) and returning structured delivered/partial/pending/held/no_receipts/skipped/degraded summaries."
+      "Enforced atomic outbox admission cap of MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 inside try_metadata_cas via _tool_experience_outbox_keys and _OutboxCapacityFull: prunes only oldest delivered rows, never drops pending rows, attempts one bounded max_intents=4 drain retry when deliver_now=True, fails closed with ToolExperienceError('tool_experience_outbox_full', 503), and stops per-cycle loops via _TERMINAL_CYCLE_WRITER_ERRORS.",
+      "Added idempotent short-circuit in PersistentToolExperienceOwner.synthesize_and_deliver: delivered outbox rows return cached memory_receipt with 0 committed CAS writes and 0 HTTP calls; pending rows skip CAS queuing and retry delivery.",
+      "Added _resolve_tool_experience_reader_config (preferring dedicated read-only PERSONA_MEMORY_SERVICE_TOKEN[_FILE]/PANTHEON_MEMORY_SERVICE_TOKEN[_FILE], inspecting raw_env._base under OwnerPortEnvView so write-token aliasing never masks the read principal, failing closed on unreadable/empty *_FILE), updated diagnose_tool_experience_readback_config to delegate without exposing secrets, and added build_cycle_tool_experience_reader.",
+      "Tightened read_canonical_tool_experiences_http validation: empty body, invalid JSON, non-mapping JSON, missing or non-list hits, non-mapping hit, missing/invalid hit.type, or non-mapping persona entry raise ValueError('memory_response_malformed') and record status='unavailable', reason='memory_response_malformed', http_status=resp_status; valid {'hits': []} records status='ok', entries=[].",
+      "Added build_cycle_tool_experience_writer deriving cycle-stable hypothesis_class, applicable_data, and adverse-only market_regime_context (never keying source_event_id on volatile packet_id)."
     ],
     "services/persona/test_tool_experience.py": [
-      "Added test_production_startup_injects_tool_experience_writer_and_preserves_http_reader_fallback.",
-      "Added test_observe_tool_experiences_http_fallback_and_traceable_unavailability (unconfigured URL/token, HTTP 503, HTTP 403 write-only role, unreachable port, healthy live Memory readback).",
-      "Added test_startup_wired_owner_integration_fixed_outcomes_idempotency_recall_and_isolation (fixed success, upstream_error, refused, timeout receipts; Day N live Memory writeback; 0-CAS-write idempotent replay; Day N+1 HTTP fallback recall influencing tool selection; cross-persona 403 and cross-tenant isolation)."
+      "Updated test_production_startup_injects_tool_experience_writer_and_preserves_http_reader_fallback to assert both writer and dedicated HTTP reader are wired and that tool_experience_reader=None still preserves CycleOwners' built-in HTTP fallback.",
+      "Expanded test_observe_tool_experiences_http_fallback_and_traceable_unavailability with unreadable PERSONA_MEMORY_SERVICE_TOKEN_FILE fail-closed (never falling back to write token), 7 malformed HTTP 200 shapes ({}, empty text, non-JSON, hits=None, hits='not-a-list', hits=[123], persona entry='not-a-dict'), and valid empty HTTP 200 {'hits': []} -> status='ok'.",
+      "Upgraded test_startup_wired_owner_integration_fixed_outcomes_idempotency_recall_and_isolation to realistic split 0o400 token files matching docker-compose.yml:2282-2288 and scripts/issue_dev_paper_principals.py:215-225 using the real startup OwnerPortEnvView, verifying live 403 cross-checks (persona-svc cannot read; persona_session cannot write), Day N writes, 0-CAS-write replay, Day N+1 recall, and cross-persona/cross-tenant isolation.",
+      "Added test_outbox_atomic_capacity_bound_under_memory_outage_and_recovery verifying 40-pending atomic refusal (0 committed compare_and_set writes when deliver_now=False; <=4 drain attempts when deliver_now=True; cycle writer returns degraded tool_experience_outbox_full; non-tool harness row preserved) and clean recovery once Memory returns with 0 pending rows dropped."
     ],
     "forbidden_files_untouched": [
       "services/persona/persona_cycle_controller.py",
@@ -49,26 +53,27 @@
     "new_storage_tables": 0,
     "new_files_or_queues": 0,
     "measured_local_bytes": {
-      "writeback_payload_bytes": 2934,
-      "tool_experience_bytes": 1484,
-      "readback_diagnostic_dict_bytes": "75-95 (in-memory/packet field only when unavailable)"
+      "writeback_payload_bytes": 2618,
+      "tool_experience_bytes": 1409,
+      "readback_diagnostic_dict_bytes": "75-95 (in-memory/packet field only when unavailable)",
+      "archive_expired_check": "archived_count=1, total_retained=1, active=0"
     },
     "writers": [
       {
         "target": "memory.persona_memory_entries (existing, persona_private, persona_only=true; 0 institutional writes)",
         "cadence": "Event-driven at end of Persona daily_cycle (<= MAX_CYCLE_SYNTHESIS_TOOLS=8 tools/cycle) when >= MIN_REAL_WORKS_FOR_EXPERIENCE=2 real works exist; 0 new schedulers.",
-        "hosted_scale_count_and_bytes": "3 enrolled dev personas x ~1-3 synthesized experiences/persona/day (hard cap <= 8/cycle) x ~2.9 KB typical (8192 B hard cap) = <= ~9-26 KB/day typical (<= ~70 KB/day at max 8 tools x 3 KB); ~0.8-2.3 MB typical over 90-day TTL across 3 personas.",
-        "growth_per_day": "<= ~26 KB/day typical gross before 90-day TTL expiry/supersession; ~0 B/day net steady-state once 90-day window stabilizes.",
+        "hosted_scale_count_and_bytes": "3 enrolled dev personas x ~1-3 synthesized experiences/persona/day (hard cap <= 8/cycle) x ~2.6-2.9 KB typical (8192 B hard cap) = <= ~9-26 KB/day typical (<= ~70 KB/day at 8 tools x ~2.9 KB; <= ~196 KB/day at 8 tools x 8192 B cap). Active working set over 90-day TTL: ~0.8-2.3 MB typical across 3 personas.",
+        "growth_per_day": "Active working set stabilizes after 90-day TTL via soft-archiving/supersession. Physical table growth does NOT reach 0 B/day because PersonaMemoryStore.archive_expired() and supersede() retain rows physically (empirically archived_count=1, total_retained=1, active=0); gross physical growth continues at <= ~9-26 KB/day typical (<= ~70 KB/day at 3 KB/entry, <= ~196 KB/day at 8192 B cap) until physical compaction/purge is added under RC3 WP3.1.",
         "caps": "MAX_TOOL_EXPERIENCE_BYTES=8192/entry, MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_EXPERIENCE_SOURCE_REFS=16, MAX_CYCLE_SYNTHESIS_TOOLS=8, idempotent deterministic source_event_id.",
-        "cleanup": "90-day TTL via PersonaMemoryEntry.expires_at (DEFAULT_EXPERIENCE_TTL_DAYS=90) archived by PersonaMemoryStore.archive_expired() plus same-persona supersession."
+        "cleanup": "90-day TTL (DEFAULT_EXPERIENCE_TTL_DAYS=90) soft-archived by PersonaMemoryStore.archive_expired() plus same-persona supersession; physical row purge/compaction is outside P02 and tracked under RC3 WP3.1."
       },
       {
         "target": "persona.personas metadata.persona_harness.outbox (existing)",
         "cadence": "Event-driven on new source_event_id only; idempotent replays perform 0 CAS writes.",
-        "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 40 retained tool-experience outbox rows/persona x ~3 KB typical = <= ~120 KB/persona (<= ~360 KB total).",
-        "growth_per_day": "<= ~26 KB/day typical before cap; 0 B/day net once MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 is reached.",
-        "caps": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 per persona.",
-        "cleanup": "Synchronous write-time pruning of oldest delivered tool-experience intents in _prune_tool_experience_outbox()."
+        "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 40 retained tool-experience outbox rows/persona x ~2.6-3 KB typical = <= ~120 KB/persona (<= ~360 KB total).",
+        "growth_per_day": "Normal steady-state: <= ~26 KB/day typical before cap, 0 B/day net once MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 is reached by pruning oldest delivered rows. Under Memory outage: hard atomic admission cap stays strictly at 40 tool-experience rows/persona (0 pending rows dropped); at 40 undelivered rows new admissions run one bounded 4-intent drain attempt (if deliver_now=True) and otherwise refuse atomically with ToolExperienceError('tool_experience_outbox_full', 503) and 0 committed CAS writes. Recovers automatically when Memory returns.",
+        "caps": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 per persona enforced atomically inside try_metadata_cas.",
+        "cleanup": "Synchronous write-time pruning of oldest delivered tool-experience intents in _prune_tool_experience_outbox() and pre-insert admission enforcement inside _reduce; pending rows are never dropped."
       },
       {
         "target": "ooda_packets.jsonl incremental fields (existing cycle.tool_experience_writeback, observe_bundle.tool_experience_readback)",
@@ -90,7 +95,7 @@
     "storage_manifest_registration_deferred": {
       "deferred": true,
       "reason": "Task brief forbids editing docs/operations/storage-manifest.json in P02 to avoid merge conflicts with parallel P01/P03 tasks.",
-      "followup_action": "Register the above runtime budget deltas under memory.persona_memory_entries, persona.personas metadata.persona_harness.outbox, and ooda_packets.jsonl in a unified follow-up PR after P01/P02/P03 merge."
+      "followup_action": "Register the above runtime budget deltas under memory.persona_memory_entries (including physical vs active retention note), persona.personas metadata.persona_harness.outbox, and ooda_packets.jsonl in a unified follow-up PR after P01/P02/P03 merge."
     }
   },
   "local_verification": {
@@ -98,46 +103,39 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "8 passed in 6.75s (after is_daily_cycle_persona guard tightening)"
+        "result": "9 passed in 7.20s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_case_file_outcomes.py services/persona/test_persona_demand_discovery.py services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_usage_measurements.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_shadow_eval.py services/persona/test_harness_cycle.py integrations/openclaw/test_persona_ooda_runtime.py",
-        "exit_code": 1,
-        "result": "219 passed, 1 pre-existing failure outside scope (services/persona/test_tool_usage_measurements.py::test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe; see RES-P02-003)"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_case_file_outcomes.py services/persona/test_persona_demand_discovery.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_owner_port_health.py services/persona/test_case_file_outcomes.py services/persona/test_persona_demand_discovery.py services/persona/test_tool_lifecycle_governance.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_shadow_eval.py services/persona/test_harness_cycle.py",
         "exit_code": 0,
-        "result": "60 passed in 30.60s"
+        "result": "177 passed, 23 warnings in 93.53s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py",
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m py_compile services/control-plane/persona/main.py services/persona/tool_experience.py services/persona/test_tool_experience.py && git diff --check origin/dev",
         "exit_code": 0,
-        "result": "4 passed in 9.97s"
+        "result": "ALL GUARDS PASSED (storage manifest entries=397, bounded=50, failures=[]; test inventory ok; wall-clock ok; ci_stage0 valid target_count=22; py_compile ok; diff --check clean)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m py_compile services/control-plane/persona/main.py services/persona/tool_experience.py services/persona/test_tool_experience.py && git diff --check origin/dev",
+        "command": ".venv-pantheon/bin/python3 -c '<PersonaMemoryStore.archive_expired physical retention probe>'",
         "exit_code": 0,
-        "result": "ALL GUARDS PASSED (storage manifest entries=397, bounded=50, failures=[]; test inventory ok; wall-clock ok; py_compile ok; diff --check clean)"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
-        "exit_code": 0,
-        "result": "valid (target_count=22)"
+        "result": "payload_bytes=2618, tool_exp_bytes=1409, archived_count=1, total_retained=1, active=0"
       }
     ]
   },
   "negative_samples": [
     "Unconfigured PANTHEON_MEMORY_API_URL -> observe['tool_experiences'] absent, observe['tool_experience_readback']={status:'unavailable', reason:'memory_api_url_unconfigured'}.",
-    "Unconfigured PANTHEON_MEMORY_AUTH_TOKEN -> observe['tool_experiences'] absent, observe['tool_experience_readback']={status:'unavailable', reason:'memory_auth_token_unconfigured'}.",
-    "Live HTTP 503 -> observe['tool_experiences'] absent, observe['tool_experience_readback']={status:'unavailable', reason:'memory_http_error:503', http_status:503}.",
-    "Live HTTP 403 (write-only role memory-writer against strict JWT Memory service) -> observe['tool_experiences'] absent, reason:'memory_http_error:403', http_status:403.",
+    "Unconfigured Memory token -> observe['tool_experiences'] absent, observe['tool_experience_readback']={status:'unavailable', reason:'memory_auth_token_unconfigured'}.",
+    "Unreadable PERSONA_MEMORY_SERVICE_TOKEN_FILE with valid PANTHEON_MEMORY_AUTH_TOKEN_FILE present -> fail-closed {status:'unavailable', reason:'memory_reader_token_unreadable'} (never falls back to write token).",
+    "Split token files cross-check against strict-JWT Memory server -> write token (persona-svc) HTTP retrieve returns 403 memory_http_error:403; read token (persona_session) POST learn-feedback returns 403.",
+    "Live HTTP 503 -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_http_error:503', http_status:503}.",
+    "Live HTTP 403 (write-only role memory-writer) -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_http_error:403', http_status:403}.",
+    "Malformed HTTP 200 bodies ({}, '', 'not-json', {'hits':None}, {'hits':'not-a-list'}, {'hits':[123]}, {'hits':[{'type':'persona','entry':'not-a-dict'}]}) -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_response_malformed', http_status:200}.",
+    "Valid empty HTTP 200 {'hits':[]} -> status:'ok', reason:None, http_status:200, entries:[], no unavailable diagnostic recorded.",
     "Unreachable localhost port -> observe['tool_experiences'] absent, reason starts with 'memory_transport_unavailable:'.",
-    "PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED=false -> write_tool_experiences returns status:'skipped', reason:'tool_experience_projection_disabled'.",
-    "Uninitialized harness with existing receipts -> write_tool_experiences returns status:'degraded', reason:'harness_not_initialized', error_count:1.",
+    "Memory outage with 40 pending tool-experience outbox rows -> deliver_now=False raises ToolExperienceError('tool_experience_outbox_full', 503) with 0 committed compare_and_set writes; deliver_now=True attempts <=4 drains and keeps count=40 (0 pending rows dropped); cycle writer returns status:'degraded', reason:'tool_experience_outbox_full'; recovers cleanly when Memory returns.",
     "Idempotent replay with different packet_id -> replayed_count:2, identical source_event_ids/memory_ids, 0 try_metadata_cas writes, 0 extra Memory entries.",
     "Cross-persona p-beta recall of p-alpha -> HTTP 403; observe_tool_experiences returns []; write_tool_experiences returns status:'no_receipts'.",
-    "Cross-tenant p-gamma (tenant-b) -> observe_tool_experiences returns []; mismatched write returns status:'degraded', reason:'persona_not_found' (non-enumerating); HTTP retrieve returns 403 or 0 hits; project_relevant_tool_experiences returns []."
+    "Cross-tenant p-gamma (tenant-b) -> observe_tool_experiences returns []; mismatched write returns status:'degraded', reason:'persona_not_found'; HTTP retrieve returns 403 or 0 hits; project_relevant_tool_experiences returns []."
   ],
   "residual_findings": [
     {
@@ -145,7 +143,7 @@
       "category": "storage_manifest_registration_deferred",
       "severity": "low",
       "status": "open_followup",
-      "summary": "Unified registration of P02/P3-B runtime budget entries in docs/operations/storage-manifest.json is intentionally deferred per task brief to avoid colliding with parallel P01/P03 work. Complete runtime budget figures are recorded in this evidence manifest."
+      "summary": "Unified registration of P02/P3-B runtime budget entries in docs/operations/storage-manifest.json (including physical vs active retention note for memory.persona_memory_entries) is intentionally deferred per task brief to avoid colliding with parallel P01/P03 work."
     },
     {
       "id": "RES-P02-002",

@@ -245,6 +245,13 @@ class _OwnerPortAwareCycleController(OutcomeTrackingController):
                     }
 
 
+def _build_tool_experience_reader(env_getter):
+    """Bind CycleOwners.tool_experience_reader to the HTTP fallback using the dedicated read-only Memory principal."""
+    from services.persona.tool_experience import build_cycle_tool_experience_reader
+
+    return build_cycle_tool_experience_reader(env_getter)
+
+
 def _build_tool_experience_writer():
     """Bind CycleOwners.tool_experience_writer to the active Persona tool experience owner."""
     from services.persona.harness import PersistentHarnessOwner
@@ -405,14 +412,20 @@ async def persona_lifespan(app):
         dataset_loader = _sync_canonical_dataset_pointer(governed_dataset_loader(env_view))
         discovery_loader = governed_discovery_loader(
             seeds=_seed_store_reads, route_policy=_route_policy, capability_snapshot=_capability_snapshot)
+        owners_ref: list[Any] = []
+        owners = CycleOwners(
+            PERSONA_OWNER_API.state.persona_owner,
+            _pool_store(),
+            env=env_view,
+            tool_experience_reader=_build_tool_experience_reader(
+                lambda: owners_ref[0].env if owners_ref else env_view
+            ),
+            tool_experience_writer=_build_tool_experience_writer(),
+        )
+        owners_ref.append(owners)
         controller = _OwnerPortAwareCycleController(
             PersonaCronRegistrar(),
-            CycleOwners(
-                PERSONA_OWNER_API.state.persona_owner,
-                _pool_store(),
-                env=env_view,
-                tool_experience_writer=_build_tool_experience_writer(),
-            ),
+            owners,
             pool_cycle=PoolAutonomyCycle(
                 HttpPoolCyclePorts(
                     pool_store=_pool_store(),

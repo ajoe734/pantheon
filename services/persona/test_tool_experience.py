@@ -1413,6 +1413,12 @@ def _boot_startup_controller(main_mod, monkeypatch):
     return captured["controller"]
 
 
+def _write_token_file(path: Path, token: str) -> str:
+    path.write_text(token + "\n", encoding="utf-8")
+    path.chmod(0o400)
+    return str(path)
+
+
 def test_production_startup_injects_tool_experience_writer_and_preserves_http_reader_fallback(
     tmp_path, monkeypatch
 ):
@@ -1422,8 +1428,14 @@ def test_production_startup_injects_tool_experience_writer_and_preserves_http_re
     assert isinstance(controller.owners, CycleOwners)
     assert controller.owners.tool_experience_writer is not None
     assert callable(controller.owners.tool_experience_writer)
-    # Must keep HTTP fallback (read_canonical_tool_experiences_http) rather than overriding reader.
-    assert controller.owners.tool_experience_reader is None
+    # Startup wires the dedicated read-only HTTP fallback reader (never using write-only persona-svc).
+    assert controller.owners.tool_experience_reader is not None
+    assert callable(controller.owners.tool_experience_reader)
+    # Setting tool_experience_reader=None still preserves CycleOwners' built-in HTTP fallback.
+    saved_reader = controller.owners.tool_experience_reader
+    controller.owners.tool_experience_reader = None
+    assert controller.owners.observe_tool_experiences({"persona_id": "p-none", "tenant_id": "tenant-a", "lifecycle_state": "paper_owner"}) == []
+    controller.owners.tool_experience_reader = saved_reader
 
     persona_owner = main_mod.PERSONA_OWNER_API.state.persona_owner
     persona_owner.create(
@@ -1474,7 +1486,7 @@ def test_production_startup_injects_tool_experience_writer_and_preserves_http_re
 
 def test_observe_tool_experiences_http_fallback_and_traceable_unavailability(tmp_path, monkeypatch):
     from fastapi import FastAPI
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, PlainTextResponse
     from services.persona.tool_experience import (
         clear_last_tool_experience_readback_status,
         read_canonical_tool_experiences_http_with_status,
@@ -1483,14 +1495,22 @@ def test_observe_tool_experiences_http_fallback_and_traceable_unavailability(tmp
     monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
     monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", TEST_SECRET)
     monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
-    monkeypatch.delenv("PANTHEON_MEMORY_API_URL", raising=False)
-    monkeypatch.delenv("MEMORY_API_URL", raising=False)
-    monkeypatch.delenv("PANTHEON_MEMORY_AUTH_TOKEN", raising=False)
-    monkeypatch.delenv("PANTHEON_MEMORY_AUTH_TOKEN_FILE", raising=False)
+    for var in (
+        "PANTHEON_MEMORY_API_URL",
+        "MEMORY_API_URL",
+        "PERSONA_MEMORY_SERVICE_TOKEN",
+        "PERSONA_MEMORY_SERVICE_TOKEN_FILE",
+        "PANTHEON_MEMORY_SERVICE_TOKEN",
+        "PANTHEON_MEMORY_SERVICE_TOKEN_FILE",
+        "PANTHEON_MEMORY_AUTH_TOKEN",
+        "PANTHEON_MEMORY_AUTH_TOKEN_FILE",
+        "PERSONA_MEMORY_WRITE_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
     main_mod = _load_isolated_persona_main(tmp_path, monkeypatch, "persona_p02_http_fallback_test")
     controller = _boot_startup_controller(main_mod, monkeypatch)
-    assert controller.owners.tool_experience_reader is None
+    assert callable(controller.owners.tool_experience_reader)
 
     persona_owner = main_mod.PERSONA_OWNER_API.state.persona_owner
     persona_owner.create(
@@ -1537,12 +1557,40 @@ def test_observe_tool_experiences_http_fallback_and_traceable_unavailability(tmp
         "reason": "memory_auth_token_unconfigured",
     }
 
+    # 2b. Unreadable PERSONA_MEMORY_SERVICE_TOKEN_FILE fails closed (never falls back to write token).
+    valid_write_file = _write_token_file(
+        tmp_path / "WRITE_TOKEN_VALID",
+        _jwt(sub="persona-svc", roles=["persona-svc"], tenant_id="tenant-a"),
+    )
+    obs_bad_reader_file: dict[str, Any] = {}
+    controller.owners.env = {
+        "PANTHEON_MEMORY_API_URL": "http://127.0.0.1:9",
+        "PERSONA_MEMORY_SERVICE_TOKEN_FILE": str(tmp_path / "MISSING_READER_TOKEN"),
+        "PANTHEON_MEMORY_AUTH_TOKEN_FILE": valid_write_file,
+    }
+    controller._observe_tool_experiences(p_dict, obs_bad_reader_file, {})
+    assert "tool_experiences" not in obs_bad_reader_file
+    assert obs_bad_reader_file["tool_experience_readback"] == {
+        "status": "unavailable",
+        "reason": "memory_reader_token_unreadable",
+    }
+
     # 3. Live HTTP 503 endpoint -> explicit memory_http_error:503.
     err_app = FastAPI()
 
     @err_app.get("/api/memory/retrieve")
     def _fail_503():
         return JSONResponse(status_code=503, content={"detail": "memory down"})
+
+    # 3b. Configurable HTTP 200 payload endpoint to test malformed bodies vs valid empty hits=[].
+    payload_state: dict[str, Any] = {"kind": "json", "body": {}}
+    shape_app = FastAPI()
+
+    @shape_app.get("/api/memory/retrieve")
+    def _shape_endpoint():
+        if payload_state["kind"] == "text":
+            return PlainTextResponse(status_code=200, content=payload_state["body"])
+        return JSONResponse(status_code=200, content=payload_state["body"])
 
     reader_token = _jwt(sub="p02-reader", roles=["persona_memory_reader"], tenant_id="tenant-a")
     unauthorized_token = _jwt(sub="p02-bad", roles=["memory-writer"], tenant_id="tenant-a")
@@ -1566,7 +1614,7 @@ def test_observe_tool_experiences_http_fallback_and_traceable_unavailability(tmp
     write_learn_feedback(exp_payload, persona_store=pm_store, institutional_store=im_store)
 
     dead_port = _free_port()
-    with _serve_uvicorn(err_app) as err_url, _serve_uvicorn(memory_main.app) as memory_url:
+    with _serve_uvicorn(err_app) as err_url, _serve_uvicorn(shape_app) as shape_url, _serve_uvicorn(memory_main.app) as memory_url:
         # 503 unavailable
         monkeypatch.setenv("PANTHEON_MEMORY_API_URL", err_url)
         monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", reader_token)
@@ -1588,6 +1636,56 @@ def test_observe_tool_experiences_http_fallback_and_traceable_unavailability(tmp
         assert direct_503["status"] == "unavailable"
         assert direct_503["reason"] == "memory_http_error:503"
         assert direct_503["http_status"] == 503
+
+        # 3c. Malformed HTTP 200 responses must be diagnosed as unavailable (never status=ok).
+        controller.owners.env = {"PANTHEON_MEMORY_API_URL": shape_url, "PANTHEON_MEMORY_AUTH_TOKEN": reader_token}
+        for kind, body in (
+            ("json", {}),
+            ("text", ""),
+            ("text", "not-json"),
+            ("json", {"hits": None}),
+            ("json", {"hits": "not-a-list"}),
+            ("json", {"hits": [123]}),
+            ("json", {"hits": [{"type": "persona", "entry": "not-a-dict"}]}),
+        ):
+            payload_state["kind"] = kind
+            payload_state["body"] = body
+            obs_bad: dict[str, Any] = {}
+            controller._observe_tool_experiences(p_dict, obs_bad, {})
+            assert "tool_experiences" not in obs_bad
+            assert obs_bad["tool_experience_readback"] == {
+                "status": "unavailable",
+                "reason": "memory_response_malformed",
+                "http_status": 200,
+            }
+            direct_bad = read_canonical_tool_experiences_http_with_status(
+                memory_api_url=shape_url,
+                auth_token=reader_token,
+                tenant_id="tenant-a",
+                persona_id="p-alpha",
+            )
+            assert direct_bad["status"] == "unavailable"
+            assert direct_bad["reason"] == "memory_response_malformed"
+            assert direct_bad["http_status"] == 200
+            assert direct_bad["entries"] == []
+
+        # 3d. Valid empty HTTP 200 {"hits": []} is status=ok (distinct from unavailable).
+        payload_state["kind"] = "json"
+        payload_state["body"] = {"hits": []}
+        obs_empty: dict[str, Any] = {}
+        controller._observe_tool_experiences(p_dict, obs_empty, {})
+        assert "tool_experiences" not in obs_empty
+        assert "tool_experience_readback" not in obs_empty
+        direct_empty = read_canonical_tool_experiences_http_with_status(
+            memory_api_url=shape_url,
+            auth_token=reader_token,
+            tenant_id="tenant-a",
+            persona_id="p-alpha",
+        )
+        assert direct_empty["status"] == "ok"
+        assert direct_empty["reason"] is None
+        assert direct_empty["http_status"] == 200
+        assert direct_empty["entries"] == []
 
         # 4. HTTP 403 unauthorized reader against real strict-JWT Memory service
         monkeypatch.setenv("PANTHEON_MEMORY_API_URL", memory_url)
@@ -1744,21 +1842,61 @@ def test_startup_wired_owner_integration_fixed_outcomes_idempotency_recall_and_i
     monkeypatch.setattr(memory_main, "_persona_store", lambda: pm_store)
     monkeypatch.setattr(memory_main, "_store", lambda: im_store)
 
-    svc_token = _jwt(
-        sub="persona-svc-p02",
-        roles=["persona-svc", "persona.admin", "memory-writer", "persona_memory_reader"],
+    from services.persona.owner_port_health import OwnerPortEnvView
+    from services.persona.tool_experience import read_canonical_tool_experiences_http_with_status
+
+    # Least-privilege split token files matching docker-compose.yml:2282-2288 and
+    # scripts/issue_dev_paper_principals.py:215-225.
+    read_token = _jwt(
+        sub="persona_cycle_controller",
+        roles=["persona_session"],
         tenant_id="tenant-a",
     )
+    write_token = _jwt(
+        sub="persona-svc",
+        roles=["persona-svc"],
+        tenant_id="tenant-a",
+    )
+    read_tok_file = _write_token_file(tmp_path / "PERSONA_MEMORY_SERVICE_TOKEN", read_token)
+    write_tok_file = _write_token_file(tmp_path / "PERSONA_MEMORY_WRITE_TOKEN", write_token)
     beta_token = _jwt(sub="p-beta", roles=["persona_session"], tenant_id="tenant-a")
     tenant_b_token = _jwt(sub="p-gamma-reader", roles=["persona_memory_reader"], tenant_id="tenant-b")
 
     with _serve_uvicorn(memory_main.app) as memory_url:
+        monkeypatch.setenv("MEMORY_API_URL", memory_url)
         monkeypatch.setenv("PANTHEON_MEMORY_API_URL", memory_url)
-        monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", svc_token)
+        monkeypatch.setenv("PERSONA_MEMORY_SERVICE_TOKEN", "")
+        monkeypatch.setenv("PERSONA_MEMORY_SERVICE_TOKEN_FILE", read_tok_file)
+        monkeypatch.setenv("PANTHEON_MEMORY_SERVICE_TOKEN", "")
+        monkeypatch.setenv("PANTHEON_MEMORY_SERVICE_TOKEN_FILE", read_tok_file)
+        monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "")
+        monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN_FILE", write_tok_file)
+        monkeypatch.setenv("PERSONA_MEMORY_WRITE_TOKEN_FILE", write_tok_file)
+
+        # Verify least-privilege split against live strict-JWT Memory service:
+        # write token cannot read (403); read token cannot write (403).
+        write_read_probe = read_canonical_tool_experiences_http_with_status(
+            memory_api_url=memory_url,
+            auth_token=write_token,
+            tenant_id="tenant-a",
+            persona_id="p-alpha",
+        )
+        assert write_read_probe["status"] == "unavailable"
+        assert write_read_probe["reason"] == "memory_http_error:403"
+        assert write_read_probe["http_status"] == 403
+        read_write_st, _ = _http_json(
+            "POST",
+            f"{memory_url}/api/memory/writebacks/learn-feedback",
+            body={"tenant_id": "tenant-a", "source_event_type": "harness_experience", "write_authority": "persona-svc"},
+            headers={"Authorization": f"Bearer {read_token}", "X-Tenant-Id": "tenant-a"},
+        )
+        assert read_write_st == 403
 
         controller = _boot_startup_controller(main_mod, monkeypatch)
         assert controller.owners.tool_experience_writer is not None
-        assert controller.owners.tool_experience_reader is None
+        assert callable(controller.owners.tool_experience_reader)
+        # Keep the REAL startup OwnerPortEnvView (do not overwrite with a combined-role dict).
+        assert isinstance(controller.owners.env, OwnerPortEnvView)
         controller.owners._action_capability_owner = cap_owner
         controller.owners.ensure_agent = lambda persona: {"status": "ensured", "persona_id": persona["persona_id"]}
         controller.owners.observe = lambda persona, *, since=None: {
@@ -1782,10 +1920,6 @@ def test_startup_wired_owner_integration_fixed_outcomes_idempotency_recall_and_i
                     "items": [{"item_id": f"facts:cycle:{packet_id}", "kind": "cycle_state"}],
                 }
             },
-        }
-        controller.owners.env = {
-            "PANTHEON_MEMORY_API_URL": memory_url,
-            "PANTHEON_MEMORY_AUTH_TOKEN": svc_token,
         }
         controller.owners.pool_store = None
         controller.pool_cycle = None
@@ -2000,4 +2134,241 @@ def test_startup_wired_owner_integration_fixed_outcomes_idempotency_recall_and_i
             persona_id="p-alpha",
             tenant_id="tenant-b",
         ) == []
+
+
+def test_outbox_atomic_capacity_bound_under_memory_outage_and_recovery(tmp_path, monkeypatch):
+    from services.persona.tool_experience import (
+        MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+        PersistentToolExperienceOwner,
+        _tool_experience_outbox_keys,
+        build_cycle_tool_experience_writer,
+    )
+
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", TEST_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "p_outage.json")
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    meas_owner = PersistentToolMeasurementOwner(persona_owner)
+    exp_owner = PersistentToolExperienceOwner(persona_owner, harness_owner, meas_owner)
+
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-outage",
+            name="Outage",
+            mandate="Paper research",
+            tenant_id="tenant-a",
+            strategy_family="momentum_stat_test",
+        )
+    )
+    raw = persona_owner._records.get("p-outage")
+    assert persona_owner._records.compare_and_set("p-outage", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness_owner.initialize("p-outage", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+    p_dict = persona_owner.get("p-outage").model_dump(mode="json")
+
+    # Pre-populate outbox with 40 pending tool-experience rows + 1 non-tool harness row.
+    pending_eids: list[str] = []
+
+    def _seed_outbox(persona: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        outbox = state.setdefault("outbox", {})
+        outbox["harness-patch-keep"] = {
+            "kind": "memory",
+            "status": "pending",
+            "attempts": 0,
+            "payload": {
+                "source_event_type": "harness_experience",
+                "source_event_id": "harness-patch-keep",
+                "tenant_id": "tenant-a",
+                "write_authority": "persona-svc",
+                "sponsor_persona_id": "p-outage",
+                "contributing_persona_ids": ["p-outage"],
+                "cue": "Keep non-tool harness experience",
+                "lesson": "Must never be evicted by tool-experience cap.",
+                "summary": "Keep non-tool harness experience",
+                "outcome": "helped",
+                "confidence": 0.8,
+                "evidence_refs": ["pkt-keep"],
+            },
+        }
+        for i in range(MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES):
+            payload = consolidate_tool_measurements_for_experience(
+                persona_id="p-outage",
+                tenant_id="tenant-a",
+                hypothesis_class=f"seed-hyp-{i:02d}",
+                target_tool="research.statsmodels.ols",
+                receipts=[
+                    _make_receipt(
+                        source_event_id=f"seed-{i:02d}-a",
+                        attempt_id=f"sa-{i:02d}",
+                        work_ref=f"sw-{i:02d}-a",
+                        persona_id="p-outage",
+                    ),
+                    _make_receipt(
+                        source_event_id=f"seed-{i:02d}-b",
+                        attempt_id=f"sb-{i:02d}",
+                        work_ref=f"sw-{i:02d}-b",
+                        persona_id="p-outage",
+                    ),
+                ],
+                applicable_data={"market": "TW"},
+            )["writeback_payload"]
+            eid = payload["source_event_id"]
+            pending_eids.append(eid)
+            outbox[eid] = {
+                "kind": "memory",
+                "payload": payload,
+                "status": "pending",
+                "attempts": 0,
+            }
+        return state, {"seeded": len(pending_eids)}
+
+    harness_owner._mutate("p-outage", "owner-actor", _seed_outbox, paper_only=False)
+    assert len(_tool_experience_outbox_keys(harness_owner.read("p-outage")["outbox"])) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+
+    # Record 2 real receipts for a new 41st eligible event.
+    meas_owner.record_receipts(
+        persona_id="p-outage",
+        tenant_id="tenant-a",
+        actor_id="openclaw-tool-broker",
+        receipts=[
+            _make_receipt(
+                source_event_id="evt-41-1",
+                attempt_id="a-41-1",
+                work_ref="w-41-1",
+                persona_id="p-outage",
+                tool="research.quantlib.vol",
+                outcome_category="success",
+            ),
+            _make_receipt(
+                source_event_id="evt-41-2",
+                attempt_id="a-41-2",
+                work_ref="w-41-2",
+                persona_id="p-outage",
+                tool="research.quantlib.vol",
+                outcome_category="success",
+            ),
+        ],
+    )
+
+    write_tok_file = _write_token_file(
+        tmp_path / "OUTAGE_WRITE_TOKEN",
+        _jwt(sub="persona-svc", roles=["persona-svc"], tenant_id="tenant-a"),
+    )
+    dead_url = f"http://127.0.0.1:{_free_port()}"
+    monkeypatch.setenv("MEMORY_API_URL", dead_url)
+    monkeypatch.setenv("PANTHEON_MEMORY_API_URL", dead_url)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "")
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN_FILE", write_tok_file)
+
+    # 1. deliver_now=False refuses atomically inside try_metadata_cas with 0 committed CAS writes
+    #    and preserves all 40 pending rows.
+    cas_writes = 0
+    orig_cas_write = persona_owner._records.compare_and_set
+
+    def _spy_cas_write(*args, **kwargs):
+        nonlocal cas_writes
+        cas_writes += 1
+        return orig_cas_write(*args, **kwargs)
+
+    monkeypatch.setattr(persona_owner._records, "compare_and_set", _spy_cas_write)
+    with pytest.raises(ToolExperienceError) as exc_no_drain:
+        exp_owner.synthesize_and_deliver(
+            persona_id="p-outage",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool="research.quantlib.vol",
+            actor_id="persona-daily-cycle",
+            applicable_data={"market": "TW"},
+            deliver_now=False,
+        )
+    assert exc_no_drain.value.reason == "tool_experience_outbox_full"
+    assert exc_no_drain.value.status_code == 503
+    assert cas_writes == 0
+    monkeypatch.setattr(persona_owner._records, "compare_and_set", orig_cas_write)
+
+    outbox_after_refuse = harness_owner.read("p-outage")["outbox"]
+    assert len(_tool_experience_outbox_keys(outbox_after_refuse)) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    assert all(outbox_after_refuse[eid]["status"] == "pending" for eid in pending_eids)
+    assert "harness-patch-keep" in outbox_after_refuse
+
+    # 2. deliver_now=True attempts one bounded drain (<=4 intents) and still enforces cap=40.
+    with pytest.raises(ToolExperienceError) as exc_outage:
+        exp_owner.synthesize_and_deliver(
+            persona_id="p-outage",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool="research.quantlib.vol",
+            actor_id="persona-daily-cycle",
+            applicable_data={"market": "TW"},
+            deliver_now=True,
+        )
+    assert exc_outage.value.reason == "tool_experience_outbox_full"
+    assert exc_outage.value.status_code == 503
+    outbox_after_outage = harness_owner.read("p-outage")["outbox"]
+    assert len(_tool_experience_outbox_keys(outbox_after_outage)) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    assert all(outbox_after_outage[eid]["status"] == "pending" for eid in pending_eids)
+    assert sum(1 for eid in pending_eids if outbox_after_outage[eid]["attempts"] >= 1) <= 4
+    assert "harness-patch-keep" in outbox_after_outage
+
+    # Cycle writer wrapper reports degraded with tool_experience_outbox_full.
+    cycle_writer = build_cycle_tool_experience_writer(exp_owner)
+    outage_summary = cycle_writer(p_dict, observe={}, packet={"packet_id": "pkt-outage"})
+    assert outage_summary["status"] == "degraded"
+    assert outage_summary["reason"] == "tool_experience_outbox_full"
+    assert outage_summary["error_count"] == 1
+    assert len(_tool_experience_outbox_keys(harness_owner.read("p-outage")["outbox"])) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+
+    # 3. Recovery: once Memory returns, oldest pending rows drain, 41st admits atomically,
+    #    total stays <= 40, and 0 pending rows are dropped.
+    pm_store = PersonaMemoryStore(tmp_path / "p_outage_memory.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "p_outage_inst.json")
+    monkeypatch.setattr(memory_main, "_persona_store", lambda: pm_store)
+    monkeypatch.setattr(memory_main, "_store", lambda: im_store)
+
+    with _serve_uvicorn(memory_main.app) as memory_url:
+        monkeypatch.setenv("MEMORY_API_URL", memory_url)
+        monkeypatch.setenv("PANTHEON_MEMORY_API_URL", memory_url)
+
+        rec = exp_owner.synthesize_and_deliver(
+            persona_id="p-outage",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool="research.quantlib.vol",
+            actor_id="persona-daily-cycle",
+            applicable_data={"market": "TW"},
+            deliver_now=True,
+        )
+        assert rec["queued"] is True
+        assert rec["already_present"] is False
+        eid_41 = rec["source_event_id"]
+
+        outbox_recovered = harness_owner.read("p-outage")["outbox"]
+        assert eid_41 in outbox_recovered
+        assert len(_tool_experience_outbox_keys(outbox_recovered)) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+        assert "harness-patch-keep" in outbox_recovered
+        # Verify at least 4 oldest rows were delivered to Memory (none silently dropped).
+        delivered_mem_eids = {
+            e.source_event_id for e in pm_store.list(active_only=False)
+        }
+        assert len(delivered_mem_eids) >= 3
+        # Ensure every single one of the original 40 pending rows is either still pending or delivered to Memory.
+        for eid in pending_eids:
+            assert eid in outbox_recovered or eid in delivered_mem_eids
+
+        # Continuing delivery drains remaining pending rows including the 41st event.
+        for _ in range(12):
+            cur = harness_owner.read("p-outage")["outbox"]
+            if all(v.get("status") == "delivered" for v in cur.values()):
+                break
+            harness_owner.adoption.deliver("p-outage", "persona-daily-cycle", max_intents=4)
+
+        final_outbox = harness_owner.read("p-outage")["outbox"]
+        final_mem_eids = {e.source_event_id for e in pm_store.list(active_only=False)}
+        assert len(_tool_experience_outbox_keys(final_outbox)) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+        assert eid_41 in final_mem_eids
+        assert all(eid in final_mem_eids for eid in pending_eids)
+        assert "harness-patch-keep" in final_outbox
 

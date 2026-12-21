@@ -96,7 +96,16 @@ _TERMINAL_CYCLE_WRITER_ERRORS = frozenset({
     "harness_not_initialized",
     "consultable_persona_forbidden",
     "tenant_mismatch",
+    "tool_experience_outbox_full",
 })
+
+
+class _OutboxCapacityFull(Exception):
+    """Internal CAS-abort sentinel when the tool-experience outbox has no delivered slots to prune."""
+
+    def __init__(self, pending_count: int) -> None:
+        super().__init__("tool_experience_outbox_full")
+        self.pending_count = int(pending_count)
 
 
 def _record_tool_experience_readback_status(
@@ -838,19 +847,27 @@ def consolidate_tool_measurements_for_experience(
     }
 
 
-def _prune_tool_experience_outbox(outbox: dict[str, Any]) -> dict[str, Any]:
-    """Synchronously bound tool-experience outbox rows inside metadata.persona_harness.outbox."""
-    tool_keys = [
+def _tool_experience_outbox_keys(outbox: Mapping[str, Any]) -> list[str]:
+    return [
         k for k, v in outbox.items()
         if isinstance(v, Mapping)
         and v.get("kind") == "memory"
         and isinstance(v.get("payload"), Mapping)
         and v["payload"].get("experience_kind") == TOOL_EXPERIENCE_KIND
     ]
-    if len(tool_keys) <= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+
+
+def _prune_tool_experience_outbox(
+    outbox: dict[str, Any],
+    *,
+    max_entries: int = MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+) -> dict[str, Any]:
+    """Synchronously bound tool-experience outbox rows without dropping pending rows."""
+    tool_keys = _tool_experience_outbox_keys(outbox)
+    if len(tool_keys) <= max_entries:
         return outbox
     delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
-    excess = len(tool_keys) - MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    excess = len(tool_keys) - max_entries
     for key in delivered[:excess]:
         outbox.pop(key, None)
     return outbox
@@ -962,6 +979,17 @@ class PersistentToolExperienceOwner:
                 outbox = state.setdefault("outbox", {})
                 existing = outbox.get(eid)
                 if existing is None:
+                    tool_keys = _tool_experience_outbox_keys(outbox)
+                    if len(tool_keys) >= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+                        need_to_free = len(tool_keys) - (MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES - 1)
+                        delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
+                        if len(delivered) < need_to_free:
+                            pending_count = sum(
+                                1 for k in tool_keys if outbox[k].get("status") != "delivered"
+                            )
+                            raise _OutboxCapacityFull(pending_count)
+                        for key in delivered[:need_to_free]:
+                            outbox.pop(key, None)
                     outbox[eid] = {
                         "kind": "memory",
                         "payload": copy.deepcopy(payload),
@@ -980,7 +1008,32 @@ class PersistentToolExperienceOwner:
                     return state, {"queued": True, "already_present": False}
                 return state, {"queued": True, "already_present": True}
 
-            queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
+            try:
+                queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
+            except _OutboxCapacityFull as full_exc:
+                if not deliver_now:
+                    raise ToolExperienceError(
+                        "tool_experience_outbox_full",
+                        503,
+                        f"Tool experience outbox is at capacity ({MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES} undelivered entries); pending rows preserved until Memory delivery recovers",
+                        extra={
+                            "max_entries": MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+                            "pending_count": full_exc.pending_count,
+                        },
+                    ) from None
+                self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
+                try:
+                    queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
+                except _OutboxCapacityFull as retry_exc:
+                    raise ToolExperienceError(
+                        "tool_experience_outbox_full",
+                        503,
+                        f"Tool experience outbox is at capacity ({MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES} undelivered entries); pending rows preserved until Memory delivery recovers",
+                        extra={
+                            "max_entries": MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+                            "pending_count": retry_exc.pending_count,
+                        },
+                    ) from None
         delivery_status = "pending"
         memory_receipt = None
         delivery_error = None
@@ -1117,9 +1170,14 @@ def read_canonical_tool_experiences_http(
         "X-Tenant-Id": tenant_id,
     }
     req = urllib.request.Request(url, headers=headers, method="GET")
+    resp_status = 200
     try:
         with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
-            data = json.loads(resp.read().decode("utf-8") or "{}")
+            resp_status = int(getattr(resp, "status", 200) or 200)
+            raw_text = resp.read().decode("utf-8")
+        if not raw_text.strip():
+            raise ValueError("memory_response_malformed")
+        data = json.loads(raw_text)
     except urllib.error.HTTPError as exc:
         reason = f"memory_http_error:{int(exc.code)}"
         _record_tool_experience_readback_status(
@@ -1174,6 +1232,7 @@ def read_canonical_tool_experiences_http(
             tenant_id=tenant_id,
             status="unavailable",
             reason="memory_response_malformed",
+            http_status=resp_status,
         )
         _LOGGER.warning(
             "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
@@ -1181,12 +1240,13 @@ def read_canonical_tool_experiences_http(
             tenant_id,
         )
         raise
-    if not isinstance(data, Mapping):
+    if not isinstance(data, Mapping) or "hits" not in data or not isinstance(data.get("hits"), list):
         _record_tool_experience_readback_status(
             persona_id=persona_id,
             tenant_id=tenant_id,
             status="unavailable",
             reason="memory_response_malformed",
+            http_status=resp_status,
         )
         _LOGGER.warning(
             "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
@@ -1194,22 +1254,61 @@ def read_canonical_tool_experiences_http(
             tenant_id,
         )
         raise ValueError("memory_response_malformed")
-    hits = data.get("hits")
+    hits = data["hits"]
     entries: list[dict[str, Any]] = []
-    for hit in hits or []:
+    for hit in hits:
         if not isinstance(hit, Mapping):
-            continue
-        if hit.get("type") != "persona":
-            continue
-        entry = hit.get("entry")
-        if isinstance(entry, Mapping):
+            _record_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                status="unavailable",
+                reason="memory_response_malformed",
+                http_status=resp_status,
+            )
+            _LOGGER.warning(
+                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+                persona_id,
+                tenant_id,
+            )
+            raise ValueError("memory_response_malformed")
+        hit_type = hit.get("type")
+        if not isinstance(hit_type, str) or not hit_type.strip():
+            _record_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                status="unavailable",
+                reason="memory_response_malformed",
+                http_status=resp_status,
+            )
+            _LOGGER.warning(
+                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+                persona_id,
+                tenant_id,
+            )
+            raise ValueError("memory_response_malformed")
+        if hit_type == "persona":
+            entry = hit.get("entry")
+            if not isinstance(entry, Mapping):
+                _record_tool_experience_readback_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    status="unavailable",
+                    reason="memory_response_malformed",
+                    http_status=resp_status,
+                )
+                _LOGGER.warning(
+                    "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
+                    persona_id,
+                    tenant_id,
+                )
+                raise ValueError("memory_response_malformed")
             entries.append(dict(entry))
     _record_tool_experience_readback_status(
         persona_id=persona_id,
         tenant_id=tenant_id,
         status="ok",
         reason=None,
-        http_status=200,
+        http_status=resp_status,
         entry_count=len(entries),
     )
     return entries
@@ -1265,31 +1364,142 @@ def read_canonical_tool_experiences_http_with_status(
     }
 
 
-def diagnose_tool_experience_readback_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Inspect Memory HTTP readback configuration without exposing secrets."""
+def _resolve_tool_experience_reader_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Resolve Memory HTTP readback URL and dedicated read-only credential without exposing secrets.
+
+    Prefers dedicated read-only service tokens (PERSONA_MEMORY_SERVICE_TOKEN[_FILE] /
+    PANTHEON_MEMORY_SERVICE_TOKEN[_FILE]) over PANTHEON_MEMORY_AUTH_TOKEN[_FILE] so write-only
+    persona-svc credentials never mask the read-only persona_session principal. Unreadable or
+    empty configured *_FILE credentials fail closed rather than falling back to another token.
+    """
+    from services.service_token_file import configured_service_token
+
     source_env = os.environ if env is None else env
     mem_url = (
-        source_env.get("PANTHEON_MEMORY_API_URL")
-        or source_env.get("MEMORY_API_URL")
-        or ""
-    ).strip().rstrip("/")
+        str(source_env.get("PANTHEON_MEMORY_API_URL") or "").strip()
+        or str(source_env.get("MEMORY_API_URL") or "").strip()
+    ).rstrip("/")
     if not mem_url:
-        return {"configured": False, "reason": "memory_api_url_unconfigured"}
-    token = ""
-    try:
-        from services.runtime_auth import resolve_runtime_manager_auth
-        auth_hdr = resolve_runtime_manager_auth(
-            token_env_key="PANTHEON_MEMORY_AUTH_TOKEN",
-            token_file_env_key="PANTHEON_MEMORY_AUTH_TOKEN_FILE",
-            default_token="",
-        ).headers().get("Authorization", "")
-        if auth_hdr.lower().startswith("bearer "):
-            token = auth_hdr[7:].strip()
-    except Exception:
-        token = str(source_env.get("PANTHEON_MEMORY_AUTH_TOKEN") or "").strip()
-    if not token:
-        return {"configured": False, "reason": "memory_auth_token_unconfigured"}
-    return {"configured": True, "reason": None}
+        return {
+            "configured": False,
+            "reason": "memory_api_url_unconfigured",
+            "memory_api_url": "",
+            "auth_token": "",
+        }
+    for var in ("PERSONA_MEMORY_SERVICE_TOKEN", "PANTHEON_MEMORY_SERVICE_TOKEN"):
+        if str(source_env.get(f"{var}_FILE") or "").strip():
+            try:
+                token = configured_service_token(var, source_env)
+            except RuntimeError:
+                return {
+                    "configured": False,
+                    "reason": "memory_reader_token_unreadable",
+                    "memory_api_url": mem_url,
+                    "auth_token": "",
+                }
+            if not token:
+                return {
+                    "configured": False,
+                    "reason": "memory_reader_token_unreadable",
+                    "memory_api_url": mem_url,
+                    "auth_token": "",
+                }
+            return {
+                "configured": True,
+                "reason": None,
+                "memory_api_url": mem_url,
+                "auth_token": token,
+            }
+    # Inspect the underlying mapping when wrapped in OwnerPortEnvView so write-token aliasing
+    # does not masquerade as a dedicated read-only token.
+    raw_env = getattr(source_env, "_base", source_env)
+    for var in ("PERSONA_MEMORY_SERVICE_TOKEN", "PANTHEON_MEMORY_SERVICE_TOKEN"):
+        token = str(raw_env.get(var) or "").strip()
+        if token:
+            return {
+                "configured": True,
+                "reason": None,
+                "memory_api_url": mem_url,
+                "auth_token": token,
+            }
+    if str(source_env.get("PANTHEON_MEMORY_AUTH_TOKEN_FILE") or "").strip():
+        try:
+            token = configured_service_token("PANTHEON_MEMORY_AUTH_TOKEN", source_env)
+        except RuntimeError:
+            return {
+                "configured": False,
+                "reason": "memory_auth_token_unreadable",
+                "memory_api_url": mem_url,
+                "auth_token": "",
+            }
+        if not token:
+            return {
+                "configured": False,
+                "reason": "memory_auth_token_unreadable",
+                "memory_api_url": mem_url,
+                "auth_token": "",
+            }
+        return {
+            "configured": True,
+            "reason": None,
+            "memory_api_url": mem_url,
+            "auth_token": token,
+        }
+    raw_auth = str(source_env.get("PANTHEON_MEMORY_AUTH_TOKEN") or "").strip()
+    if raw_auth:
+        return {
+            "configured": True,
+            "reason": None,
+            "memory_api_url": mem_url,
+            "auth_token": raw_auth,
+        }
+    return {
+        "configured": False,
+        "reason": "memory_auth_token_unconfigured",
+        "memory_api_url": mem_url,
+        "auth_token": "",
+    }
+
+
+def diagnose_tool_experience_readback_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Inspect Memory HTTP readback configuration without exposing secrets."""
+    cfg = _resolve_tool_experience_reader_config(env)
+    return {"configured": bool(cfg["configured"]), "reason": cfg["reason"]}
+
+
+def build_cycle_tool_experience_reader(
+    env_or_getter: Mapping[str, str] | Callable[[], Mapping[str, str]] | None = None,
+    *,
+    timeout_seconds: float = 10.0,
+) -> Callable[..., list[dict[str, Any]]]:
+    """Build the CycleOwners tool_experience_reader HTTP fallback using the dedicated read-only Memory principal."""
+
+    def read_tool_experiences(*, persona_id: str, tenant_id: str) -> list[dict[str, Any]]:
+        env = env_or_getter() if callable(env_or_getter) else env_or_getter
+        cfg = _resolve_tool_experience_reader_config(env)
+        if not cfg["configured"]:
+            _record_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                status="unavailable",
+                reason=cfg["reason"],
+            )
+            _LOGGER.warning(
+                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=%s",
+                persona_id,
+                tenant_id,
+                cfg["reason"],
+            )
+            return []
+        return read_canonical_tool_experiences_http(
+            memory_api_url=cfg["memory_api_url"],
+            auth_token=cfg["auth_token"],
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    return read_tool_experiences
 
 
 def _derive_cycle_hypothesis_class(
