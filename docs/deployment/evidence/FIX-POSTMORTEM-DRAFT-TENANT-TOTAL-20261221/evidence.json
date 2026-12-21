@@ -1,0 +1,114 @@
+{
+  "task_id": "FIX-POSTMORTEM-DRAFT-TENANT-TOTAL-20261221",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register": "RC2 Evolution / Research",
+  "parent": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "follows": "FIX-EVOLUTION-OWNER-SOURCES-20261221 (#9099, 8f9b0a5aab)",
+  "base_sha": "2863ee7968daeceb76d8fc4ff9af13f569810c6f",
+  "tested_source_sha": "74155f2b0824b5053d71277d965dd70e6b6c3af8",
+  "source_blobs": {
+    "services/postmortems/test_main_routes.py": "b72d34681dff262c6ce6b895e155dea0b2a0832f"
+  },
+  "decision": "Tests and evidence only. The draft page and total cover the same filtered store population. Whether that population belongs to the acceptance tenant remains unverified. No change to product reads, authorization, credentials, historical records, deployments, sampling, thresholds or probes. No hosted acceptance claim.",
+  "reproduction": {
+    "before_edits": "Fetched origin/dev including #9099. FastAPI TestClient, IncidentStore and PostgresIncidentStore with the suite's _FakePmOwner. Four offline trading drafts across three binding IDs and one summary-only infrastructure draft. GET /api/postmortems?status=draft&page_size=2 with offsets 0, 2 and 4, under no tenant header and X-Tenant-Id alpha or beta. All 18 responses were HTTP 200. Exit 0. Five baseline pagination and infrastructure tests also passed.",
+    "repeat": "services/postmortems/test_main_routes.py::test_draft_pages_do_not_attest_tenant_from_header_or_default. The test supplies binding records to CanonicalReferenceValidator, validates the parents, uses the store's evidence checks and reloads the temporary JSON file. Tenant labels below come from the offline binding metadata. The route supplies none.",
+    "known_owners": {
+      "k1": "alpha",
+      "k2": "beta",
+      "k3": null
+    },
+    "pages": [
+      {
+        "offset": 0,
+        "bindings": [
+          "k1",
+          "k3"
+        ],
+        "next": "2"
+      },
+      {
+        "offset": 2,
+        "bindings": [
+          "k2",
+          "k1"
+        ],
+        "next": null
+      },
+      {
+        "offset": 4,
+        "bindings": [],
+        "next": null
+      }
+    ],
+    "counts": "All pages under all three selections report total 4 and hidden 1. Only two drafts have known owner alpha and one has known owner beta. The remaining draft has no proven owner. Selecting binding_id=k1 yields both drafts together, total 2 and no next page. A binding filter alone cannot enumerate a tenant.",
+    "coverage": "JSON file round trip and the actual PostgreSQL pagination method backed by a row fixture. No PostgreSQL server or live SQL execution. The existing 6,000-row tests still verify uncapped counts and bounded projection payload reads.",
+    "bff_transport": "DomainIncidentPort with a local capturing opener and fixture authorization context. Selecting alpha then beta produced identical GET /api/postmortems?status=draft&page_size=200 requests with only Accept, exit 0. No network call."
+  },
+  "source_trace": [
+    "services/postmortems/consumer.py build_postmortem_draft_from_incident and services/incident/incident.py _validate_postmortem_against_incident carry the incident binding and deployment evidence. IncidentCase, Postmortem and services/postmortems/models.py PostmortemResponse carry no authoritative tenant. services/incident/reference_validation.py validate_incident checks binding evidence and time without requiring tenant metadata.",
+    "services/runtime-manager/main.py _canonicalize_deploy_body stamps metadata.tenant_id from the DeploymentPlan when available. _stamp_parent_tenant propagates an existing parent tenant. _resolve_binding_read_tenant scopes verified viewer reads at Runtime Manager. services/runtime_manager/runtime_binding.py list_all covers hot records only. Detail, pool and plan reads can reach retained archives. Missing or tenantless history cannot be assigned from defaults or omitted silently.",
+    "services/control-plane/bff/postmortems/router.py checks the read role. In ports/lifecycle_telemetry_governance.py list_postmortems_page includes selected_tenant in its cache key, but _postmortems_http_json sends only Accept on GET. The owner receives no verified caller scope. scripts/verify_evolution_owner_recount.py verify_http can send a tenant header and optional owner token. services/postmortems/main.py list_postmortems has no authenticated tenant dependency. Runtime Manager's service lookup does not establish which tenant requested a draft page.",
+    "services/incident/incident.py and services/incident/pg_store.py list_postmortem_page share page_postmortem_index. After optional text matching, incident, binding, status and infrastructure predicates precede total and offset slicing. No tenant predicate is supplied. docker-compose.yml shares incident-data and supports the incident owner schema. Neither that wiring nor a configured tenant establishes exclusive storage for all historical rows."
+  ],
+  "minimum_conditions": [
+    "For a shared store, both reads need an authorized, verified selection of the same tenant and complete authoritative incident-to-binding ownership for the candidate population, including retained history. Unresolved ownership must leave the recount unverified. Apply one scope before hidden and visible counts, ordering and slicing in both stores.",
+    "Alternatively, supply release-bound proof that the exact store used by both reads, its historical population and all writers are exclusive to the acceptance tenant. No such guarantee was established in the reviewed deployment configuration."
+  ],
+  "residual_findings": [
+    {
+      "owner_chain": "RC2 Evolution / Research AC3/4/6",
+      "finding": "Same-tenant draft totals remain unproven. The BFF does not forward verified scope. Owner and BFF count agreement alone can reproduce an unscoped population."
+    },
+    {
+      "owner_chain": "RC2 Evolution / Research owner recount",
+      "finding": "Offline scripts.test_verify_evolution_owner_recount._positive_snapshot with tenant_id removed from all BFF data and owner items in both draft page arrays passed verify_snapshot(require_owner_postmortems=True). Setting the second owner page's draft to another tenant failed with tenant_mismatch:owner_postmortem_drafts. Exit 0 for both assertions. Preserve the independent scope requirement."
+    },
+    {
+      "owner_chain": "Runtime Manager / binding lineage",
+      "finding": "Review historical immutability before relying on current metadata alone. The authorized transition_binding path forwards metadata_patch through services/runtime_manager/service.py transition to runtime_binding.py transition_status, which merges keys without reserving tenant_id. Source observation only. No runtime mutation or historical change inferred."
+    }
+  ],
+  "runtime_budget": "No added hosted job, request, writer or retention. Zero added bytes per day. Test fixtures use temporary worker storage.",
+  "validation_context": "Isolated mktemp -d under TMPDIR. scripts/dev/provision_python_distribution.py --venv-dir supplied py. Separate temporary service directories, JSON backends, no TEST_DATABASE_URL. PYTHONDONTWRITEBYTECODE=1. flags=(-m pytest -q --disable-warnings -p no:cacheprovider --tb=short). Baseline and focused repeats excluded.",
+  "validations": [
+    {
+      "command": "timeout -k 10 150 \"$py\" \"${flags[@]}\" services/postmortems/test_main_routes.py services/incident/test_incident.py services/incident/test_reference_validation.py services/incident/test_incident_store_concurrency.py",
+      "passed": 150,
+      "exit": 0
+    },
+    {
+      "command": "timeout -k 10 120 \"$py\" \"${flags[@]}\" services/runtime-manager/test_runtime_hardening.py::RuntimeBindingsViewerReadAndTenancyTests",
+      "passed": 11,
+      "exit": 0
+    },
+    {
+      "command": "timeout -k 10 90 \"$py\" \"${flags[@]}\" services/control-plane/bff/tests/test_postmortem_router.py",
+      "passed": 15,
+      "exit": 0
+    },
+    {
+      "command": "timeout -k 5 90 \"$py\" \"${flags[@]}\" services/runtime_manager/test_runtime_binding_store_bound.py -k \"old_terminal_rotates or pool_and_plan_reads or archive_cap_evicts\"",
+      "passed": 3,
+      "deselected": 14,
+      "exit": 0
+    },
+    {
+      "command": "timeout -k 10 240 \"$py\" \"${flags[@]}\" scripts/test_verify_evolution_owner_recount.py scripts/test_evolution_research_owner_readback.py",
+      "passed": 173,
+      "exit": 0
+    },
+    {
+      "command": "timeout -k 10 120 \"$py\" \"${flags[@]}\" scripts/test_build_research_alpha_owner_export.py -k pinned_state",
+      "passed": 13,
+      "deselected": 88,
+      "exit": 0
+    }
+  ],
+  "validation_summary": {
+    "distinct_passed": 365,
+    "failed": 0,
+    "skipped": 0
+  }
+}
