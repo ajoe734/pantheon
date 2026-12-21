@@ -923,9 +923,12 @@ class DistillationJobQueue:
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     pruned_bytes INTEGER NOT NULL,
                     batches INTEGER NOT NULL,
-                    packed_bytes INTEGER NOT NULL
+                    packed_bytes INTEGER NOT NULL,
+                    dl_time REAL,
+                    dl_rowid INTEGER
                 );
-                INSERT OR IGNORE INTO distillation_compaction VALUES (1, 0, 0, 0);
+                INSERT OR IGNORE INTO distillation_compaction
+                    (singleton, pruned_bytes, batches, packed_bytes) VALUES (1, 0, 0, 0);
                 """
             )
             # Constructors can race across ingest/controller processes. Hold
@@ -3651,6 +3654,8 @@ class DistillationJobQueue:
         terminal_retention_seconds: float = DEFAULT_TERMINAL_RETENTION_SECONDS,
         dead_letter_retention_seconds: float = DEFAULT_DEAD_LETTER_RETENTION_SECONDS,
         batch: int = PRUNE_BATCH,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> dict[str, int]:
         """Bound queue growth. Idempotency survives; payload bulk does not.
 
@@ -3670,6 +3675,9 @@ class DistillationJobQueue:
         limit = max(1, int(batch))
         counts = {"payloads": 0, "inbox": 0, "dead_letters": 0, "bytes": 0}
         with self._connect() as connection:
+            if deadline is not None:
+                connection.execute("PRAGMA busy_timeout = 250")
+                connection.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
             connection.execute("BEGIN IMMEDIATE")
             try:
                 rows = connection.execute(
@@ -3704,22 +3712,37 @@ class DistillationJobQueue:
                         "UPDATE distillation_outbox SET pruned_at = ? WHERE job_id = ?",
                         (effective_now, str(row["job_id"])),
                     )
-                expired = connection.execute(
-                    """SELECT d.job_id, length(CAST(d.payload_json AS BLOB))
+                # Bound candidates *before* checking redrives. A long run of
+                # protected rows must neither force a scan nor starve later
+                # expirations. Wrap after the final window to revisit them.
+                cursor = connection.execute(
+                    "SELECT dl_time, dl_rowid FROM distillation_compaction"
+                ).fetchone()
+                candidates = connection.execute(
+                    """SELECT d.resolved_at, d.rowid, d.job_id,
+                              CASE WHEN NOT EXISTS (
+                                  SELECT 1 FROM distillation_outbox o WHERE o.job_id = d.job_id
+                                    AND o.status IN ('pending','leased','retry_wait','dead_letter'))
+                              THEN length(CAST(d.payload_json AS BLOB)) END AS expired_bytes
                          FROM distillation_dead_letters d
                         WHERE d.resolved_at IS NOT NULL AND d.resolved_at < ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM distillation_outbox o WHERE o.job_id = d.job_id
-                                AND o.status IN ('pending','leased','retry_wait','dead_letter'))
-                        LIMIT ?""",
-                    (dl_cutoff, limit),
+                          AND (d.resolved_at, d.rowid) > (?, ?)
+                        ORDER BY d.resolved_at, d.rowid LIMIT ?""",
+                    (dl_cutoff, cursor[0] if cursor[0] is not None else float("-inf"),
+                     cursor[1] or 0, limit),
                 ).fetchall()
+                if len(candidates) == limit or cursor[0] is not None:
+                    connection.execute(
+                        "UPDATE distillation_compaction SET dl_time = ?, dl_rowid = ?",
+                        tuple(candidates[-1][:2]) if len(candidates) == limit else (None, None),
+                    )
+                expired = [row for row in candidates if row["expired_bytes"] is not None]
                 connection.executemany(
                     "DELETE FROM distillation_dead_letters WHERE job_id = ?",
-                    ((row[0],) for row in expired),
+                    ((row["job_id"],) for row in expired),
                 )
                 counts["dead_letters"] = len(expired)
-                counts["bytes"] += sum(row[1] for row in expired)
+                counts["bytes"] += sum(row["expired_bytes"] for row in expired)
                 if rows or expired:
                     # Commit the trigger with the prune, including when the tick
                     # runs out of time or the process dies before VACUUM.
@@ -3730,7 +3753,9 @@ class DistillationJobQueue:
                     )
                 connection.execute("COMMIT")
             except Exception:
-                connection.execute("ROLLBACK")
+                # SQLITE_INTERRUPT may already have rolled the transaction back.
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
         return counts
 

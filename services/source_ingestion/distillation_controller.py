@@ -771,6 +771,7 @@ def _maintain_queue(
         pruned = queue.prune(
             terminal_retention_seconds=config.terminal_retention_seconds,
             dead_letter_retention_seconds=config.dead_letter_retention_seconds,
+            deadline=deadline, monotonic=clock,
         )
         reconcile["pruned"] = pruned
         stats = queue.compaction_status()

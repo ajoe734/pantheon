@@ -973,3 +973,20 @@ def test_queue_cap_mixed_backlog_bounded_batches_and_failed_vacuum(tmp_path, mon
     assert _maintenance(queue)["compacted"]
     assert protected() == expected
     assert queue.dead_letter_count() == 1000
+
+
+def test_queue_cap_resolved_window_advances_past_active_redrive(tmp_path):
+    clock = [1_000_000.]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+    _insert_conflict_dead_letter(queue, "redrive", "transport")
+    queue.reset_to_pending("redrive")
+    with queue._connect() as conn:
+        conn.execute("""INSERT INTO distillation_dead_letters
+                            (job_id,event_id,source_id,source_digest,payload_json,attempts,
+                             reason,created_at,resolved_at)
+                        VALUES ('old','old','s','d','{}',1,'test',1,?)""", (clock[0],))
+    clock[0] += 31 * 86400
+    assert queue.prune(batch=1)["dead_letters"] == 0
+    queue = storage.DistillationJobQueue(queue.path, now=lambda: clock[0])
+    assert queue.prune(batch=1)["dead_letters"] == 1
+    assert queue.list_dead_letters(include_resolved=True)[0]["redrive_count"] == 1
