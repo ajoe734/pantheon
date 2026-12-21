@@ -5,6 +5,7 @@ Synthetic local storage tests, not Registry or hosted business acceptance.
 from contextlib import closing
 import gc
 import multiprocessing
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -722,3 +723,253 @@ def test_retired_tenant_pending_rows_close_out_of_scope_only_with_proof(tmp_path
     )
     assert again["closed"] == [] and again["refused"] == {"retired": "tenant_enqueued_after_window"}
     assert queue.get("late").status == "pending"
+
+
+# RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221
+def _seed_queue_pages(queue, count, body_bytes, status="done"):
+    payload = json.dumps({"body": "x" * body_bytes})
+    with queue._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
+            "INSERT INTO distillation_source_versions VALUES (?, ?, 'v', ?, 1)",
+            ((f"s{i}", f"d{i}", payload) for i in range(count)),
+        )
+        conn.executemany(
+            """INSERT INTO distillation_outbox
+                (job_id,event_id,source_id,source_digest,event_version,idempotency_key,
+                 status,enqueued_at,processed_at,available_at,max_attempts,updated_at,
+                 tenant_id,source_type)
+               VALUES (?,?,?,?,'v',?,?,1,?,1,3,1,'archive','internal_note')""",
+            ((f"j{i}", f"e{i}", f"s{i}", f"d{i}", f"k{i}", status,
+              None if status == "pending" else 2) for i in range(count)),
+        )
+
+
+def _queue_footprint(queue):
+    stats = queue.compaction_status()
+    with queue._connect() as conn:
+        for key in ("page_count", "freelist_count", "page_size"):
+            stats[key] = conn.execute(f"PRAGMA {key}").fetchone()[0]
+        if conn.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]:
+            for kind, size, payload in conn.execute(
+                "SELECT type, sum(pgsize), sum(payload) FROM dbstat JOIN sqlite_master USING(name)"
+                " GROUP BY type"
+            ):
+                stats[kind + "_bytes"] = size
+                stats[kind + "_payload_bytes"] = payload
+    print(json.dumps(stats, sort_keys=True))
+    return stats
+
+
+def _maintenance(queue, remaining=30):
+    result = {}
+    controller._maintain_queue(
+        queue, SimpleNamespace(terminal_retention_seconds=7*86400,
+                               dead_letter_retention_seconds=30*86400),
+        result, remaining, lambda: 0,
+    )
+    return result
+
+
+def test_queue_cap_partial_ticks_restart_and_live_fences(tmp_path, monkeypatch):
+    from services.source_ingestion.tests.test_distillation_controller import DummyLoopWriter
+
+    clock = [10_000_000.]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+    # The normal CI case also crosses the real decimal cap. Opt into the
+    # measured hosted scale for the full disk replay.
+    full = os.environ.get("PANTHEON_RUN_COMPACTION_BENCHMARK") == "1"
+    count, body = (5000, 184320) if full else (1000, 106496)
+    _seed_queue_pages(queue, count, body)
+    for name in ("retry", "leased", "dead", "pending"):
+        queue.enqueue_source_record(_tenant_src(name, "live"))
+        if name != "pending":
+            job = queue.claim_due(worker_id="owner", lease_seconds=600, limit=1)[0]
+            job = queue.begin_job(job, lease_seconds=600)
+            if name != "leased":
+                queue.mark_retry_or_dead_letter(
+                    job, error=storage.DEFERRAL_ATTEMPTS_DEFERRED,
+                    base_delay_seconds=3600, permanent=name == "dead",
+                )
+    live = {name: queue.get(name) for name in ("pending", "leased", "retry", "dead")}
+    assert [job.status for job in live.values()] == ["pending", "leased", "retry_wait", "dead_letter"]
+    before = _queue_footprint(queue)
+    assert before["file_bytes"] > (923766784 if full else 100000000)
+
+    config = controller.DistillationControllerConfig(
+        database_url="unused", registry_url="unused", interval_seconds=60,
+        max_ticks=1, state_path=tmp_path / "state", alive_path=None,
+        job_queue_path=queue.path, seed_store_path=tmp_path / "seeds",
+        evidence_store_path=tmp_path / "unused", source_dirs=[],
+    )
+    state = controller.ControllerState(
+        controller_id="rc3", controller_name="distillation", environment="dev",
+        tenant_id="idle", deployment={"git_sha": "sha"},
+    )
+    elapsed = [0.]
+
+    def partial(**kwargs):
+        kwargs["summary"]["source_read_partial"] = True
+        elapsed[0] += 200 if slow else 60
+        return []
+
+    monkeypatch.setattr(controller, "read_source_records_for_tenant", partial)
+    monkeypatch.setattr(controller, "_get_registry_entry", lambda *_: None)
+    monkeypatch.setenv(controller.ENABLED_ENV, "0")
+    slow = True
+
+    def tick():
+        result = controller.run_controller_tick(
+            config=config, state=state, store=controller.ControllerStateStore(config.state_path),
+            writer=DummyLoopWriter(), queue=queue, monotonic=lambda: elapsed[0],
+        )
+        assert result["desired"]["source_read_partial"]
+        return result["reconcile"]
+
+    for _ in range(count // 500):
+        result = tick()
+        assert result["pruned"]["payloads"] == 500 and not result.get("compacted")
+    assert result["maintenance_deferred"]
+    sparse = _queue_footprint(queue)
+    assert sparse["freelist_count"] > 0 and sparse["pruned_bytes"] >= count * body
+    queue = storage.DistillationJobQueue(queue.path, now=lambda: clock[0])
+    slow = False
+    assert tick()["compacted"]
+    packed = _queue_footprint(queue)
+    assert packed["file_bytes"] <= 100000000 and packed["wal_bytes"] == 0
+    assert packed["pruned_bytes"] == packed["freelist_count"] == 0
+    assert not tick().get("compacted")
+    assert queue.count() == count + len(live)
+    assert queue.get("s0", "d0").idempotency_key == "k0"
+    for name, job in live.items():
+        assert queue.get(name) == job
+        assert queue.source_for_job(job).source_id == name
+    assert [d["job_id"] for d in queue.list_dead_letters()] == [live["dead"].job_id]
+    lease = live["leased"]
+    queue.mark_done(lease.job_id, seed_id="saved", claim_token=lease.lease_token)
+    assert queue.get("leased").status == "done"
+
+
+def test_queue_cap_protected_floor_and_no_vacuum_loop(tmp_path):
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl")
+    _seed_queue_pages(queue, 1000, 102400, status="pending")
+    assert _maintenance(queue)["compacted"]
+    packed = _queue_footprint(queue)
+    with queue._connect() as conn:
+        live = conn.execute(
+            "SELECT SUM(length(CAST(payload_json AS BLOB))) FROM distillation_source_versions"
+        ).fetchone()[0]
+    assert packed["file_bytes"] == packed["last_packed_bytes"] >= live > 100000000
+    assert live == 102412000 and queue.metrics()["pending"] == 1000
+    assert not _maintenance(storage.DistillationJobQueue(queue.path)).get("compacted")
+
+
+def test_queue_cap_crash_inside_vacuum_and_busy_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "QUEUE_CAP_BYTES", 1_000_000)
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl")
+    _seed_queue_pages(queue, 500, 8192)
+    queue.enqueue_source_record(_src("fenced"))
+    lease = queue.claim_due(worker_id="owner", lease_seconds=3600, limit=1)[0]
+    # Emulate an upgrade after the former process lost the prune counter.
+    assert queue.prune()["payloads"] == 500
+    with queue._connect() as conn:
+        conn.execute("DROP TABLE distillation_compaction")
+    child = """
+import os, sys
+from services.source_ingestion.distillation_worker import DistillationJobQueue
+queue = DistillationJobQueue(sys.argv[1])
+queue.compact(deadline=1, monotonic=lambda: os._exit(73))
+"""
+    crashed = subprocess.run([sys.executable, "-c", child, str(queue.path)], timeout=30)
+    assert crashed.returncode == 73
+    queue = storage.DistillationJobQueue(queue.path)
+    assert queue.get("fenced") == lease
+    with queue._connect() as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM distillation_outbox").fetchone()[0] == 501
+        result = _maintenance(queue)
+        assert result["maintenance_deferred"] and "checkpoint busy" in result["prune_error"]
+        assert queue.get("fenced") == lease
+        assert queue.compaction_status()["wal_bytes"] > 0
+        reader.execute("COMMIT")
+        assert _maintenance(queue)["compacted"] is False  # only the WAL needs a retry
+    assert queue.path.stat().st_size < storage.QUEUE_CAP_BYTES
+    with queue._connect() as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+    queue.mark_done(lease.job_id, seed_id="saved", claim_token=lease.lease_token)
+
+
+def test_queue_cap_active_redrive_retains_budget_and_prune_rolls_back(tmp_path, monkeypatch):
+    clock = [1_000_000.]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+    _insert_conflict_dead_letter(queue, "redrive", "transport")
+    queue.reset_to_pending("redrive")
+    clock[0] += 31 * 86400
+    _seed_queue_pages(queue, 1, 4096)
+    with queue._connect() as conn:
+        conn.execute("""CREATE TRIGGER fail_update BEFORE UPDATE ON distillation_compaction
+                        BEGIN SELECT RAISE(ABORT, 'injected'); END""")
+    assert "injected" in _maintenance(queue)["prune_error"]
+    with queue._connect() as conn:
+        assert conn.execute("SELECT pruned_at FROM distillation_outbox WHERE job_id='j0'").fetchone()[0] is None
+        conn.execute("DROP TRIGGER fail_update")
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1000)
+    assert _maintenance(queue, remaining=0) == {"maintenance_deferred": True}
+    assert _maintenance(queue, remaining=14)["maintenance_deferred"]
+    assert queue.compaction_status()["pruned_bytes"] == 4108
+    queue = storage.DistillationJobQueue(queue.path, now=lambda: clock[0])
+    assert _maintenance(queue)["compacted"]
+    assert queue.list_dead_letters(include_resolved=True)[0]["redrive_count"] == 1
+    assert queue.get("redrive").status == "pending"
+
+
+def test_queue_cap_mixed_backlog_bounded_batches_and_failed_vacuum(tmp_path, monkeypatch):
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl")
+    _seed_queue_pages(queue, 6000, 1024)
+    with queue._connect() as conn:
+        conn.execute("BEGIN")
+        conn.execute("""UPDATE distillation_outbox
+                           SET status = CASE rowid % 6
+                             WHEN 0 THEN 'pending' WHEN 1 THEN 'leased'
+                             WHEN 2 THEN 'retry_wait' WHEN 3 THEN 'dead_letter'
+                             WHEN 4 THEN 'skipped' ELSE 'done' END,
+                               attempts = 1, lease_epoch = 2,
+                               lease_token = CASE WHEN rowid % 6 = 1 THEN job_id END,
+                               lease_expires_at = CASE WHEN rowid % 6 = 1 THEN 4e9 END""")
+        conn.execute("""INSERT INTO distillation_dead_letters
+                            (job_id,event_id,source_id,source_digest,payload_json,attempts,
+                             reason,created_at,redrive_count,resolved_at)
+                        SELECT job_id,event_id,source_id,source_digest,'{"reason":"舊"}',1,
+                               'test',1,2,CASE WHEN status = 'done' THEN 2 END
+                          FROM distillation_outbox WHERE status IN ('dead_letter','done')""")
+
+    def protected():
+        with queue._connect() as conn:
+            return [tuple(row) for row in conn.execute(
+                """SELECT o.job_id,o.status,o.lease_epoch,o.lease_token,o.lease_expires_at,
+                          o.attempts,o.idempotency_key,s.payload_json,d.redrive_count,d.payload_json
+                     FROM distillation_outbox o JOIN distillation_source_versions s
+                       USING(source_id,source_digest)
+                     LEFT JOIN distillation_dead_letters d USING(job_id)
+                    WHERE o.status NOT IN ('done','skipped') ORDER BY o.job_id"""
+            )]
+
+    expected = protected()
+    assert len(expected) == 4000
+    for i in range(4):
+        result = queue.prune()
+        assert result["payloads"] == 500
+        assert result["dead_letters"] == (500 if i < 2 else 0)
+    assert queue.prune()["payloads"] == 0
+    # Abort actual SQLite execution through the same deadline callback as a tick.
+    with pytest.raises(sqlite3.OperationalError, match="interrupt"):
+        queue.compact(deadline=1, monotonic=lambda: 2)
+    queue = storage.DistillationJobQueue(queue.path)
+    assert protected() == expected
+    stats = queue.compaction_status()
+    assert stats["pruned_bytes"] == 2000 * 1036 + 1000 * len('{"reason":"舊"}'.encode())
+    monkeypatch.setattr(storage, "QUEUE_CAP_BYTES", stats["file_bytes"] - 1)
+    assert _maintenance(queue)["compacted"]
+    assert protected() == expected
+    assert queue.dead_letter_count() == 1000
