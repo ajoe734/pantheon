@@ -4783,3 +4783,188 @@ def test_p03_round10_rollback_seals_superseded_and_blocks_previously_effective_r
     )
     assert reapply_fresh.status_code == 201, reapply_fresh.text
     assert reapply_fresh.json()["idempotent_replay"] is False
+
+
+def test_p03_round14_sync_lost_response_recovery_and_offline_pending_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-14: direct /sync lost-response rollback, offline expiry cleanup, and orphan pending sweep."""
+    from services.governance.approval_authority import ApprovalUnavailable
+
+    def _apply_pending(env_i: dict[str, Any], hdr_i: dict[str, str], tag: str) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="pricing_run_analytics",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-r14p-{tag}"
+        tcr = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**hdr_i, "Idempotency-Key": f"tcr-r14p-{tag}"},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=["pricing_run_analytics"], tool_version="1.0.0")
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env_i, tcr_doc, grant_scope=gs, expires_delta_hours=24).status_code == 200
+        ap = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**hdr_i, "Idempotency-Key": f"ap-r14p-{tag}"},
+            json={
+                "request_id": tcr_doc["request_id"],
+                "decision_id": tcr_doc["governance_decision_id"],
+                "expected_base_revision": env_i["base_rev"],
+            },
+        )
+        assert ap.status_code == 201, ap.text
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"], ap.json()["revision_id"]
+
+    # Case 1: Direct /sync writes r2 then raises TimeoutError -> immediate rollback to r1, retry activates same r2.
+    env1 = _build_stack(tmp_path / "r14_sync_lost", monkeypatch)
+    hdr1 = {"Authorization": f"Bearer {env1['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_1, dec_1, rev_1 = _apply_pending(env1, hdr1, "c1")
+    orig_sync_1 = env1["profile_owner"]._gateway_syncer
+    calls_1 = {"n": 0}
+
+    def _write_then_timeout_1(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_1["n"] += 1
+        if calls_1["n"] == 1:
+            orig_sync_1(persona_dict, **kw)
+            dirty = env1["gw"].lookup("persona-alpha")
+            assert dirty is not None and dirty["profile_revision"] == rev_1
+            assert "pricing_run_analytics" in dirty["tools"]["allow"]
+            raise TimeoutError("lost_response_after_r2_write")
+        return orig_sync_1(persona_dict, **kw)
+
+    env1["profile_owner"]._gateway_syncer = _write_then_timeout_1
+    s1_fail = env1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr1,
+        json={"revision_id": rev_1, "decision_id": dec_1},
+    )
+    assert s1_fail.status_code == 503
+    assert s1_fail.json()["detail"]["reason"] == "gateway_sync_unavailable"
+    assert s1_fail.json()["detail"]["gateway_rollback_status"] == "synced"
+    gw_1_mid = env1["gw"].lookup("persona-alpha")
+    assert gw_1_mid is not None and gw_1_mid["profile_revision"] == env1["base_rev"]
+    assert "pricing_run_analytics" not in gw_1_mid["tools"]["allow"]
+    assert "pricing_run_analytics" not in gw_1_mid.get("pantheon_tool_grants", {})
+    st_1_mid = env1["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_1_mid["active_revision"] == env1["base_rev"]
+    assert st_1_mid["pending_revision"] == rev_1
+
+    env1["profile_owner"]._gateway_syncer = orig_sync_1
+    s1_ok = env1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr1,
+        json={"revision_id": rev_1, "decision_id": dec_1},
+    )
+    assert s1_ok.status_code == 200 and s1_ok.json()["effective"] is True
+    assert s1_ok.json()["active_revision"] == rev_1
+    assert req_1
+
+    # Case 2: Direct /sync at +25h with Governance offline -> 409 approval_expired, cleanup failure retryable.
+    env2 = _build_stack(tmp_path / "r14_sync_offline_exp", monkeypatch)
+    hdr2 = {"Authorization": f"Bearer {env2['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_2, dec_2, rev_2 = _apply_pending(env2, hdr2, "c2")
+    orig_sync_2 = env2["profile_owner"]._gateway_syncer
+    calls_2 = {"n": 0}
+
+    def _write_then_down_2(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_2["n"] += 1
+        if calls_2["n"] == 1:
+            orig_sync_2(persona_dict, **kw)
+            raise TimeoutError("lost_response_r2")
+        raise TimeoutError("gateway_down_during_rollback")
+
+    env2["profile_owner"]._gateway_syncer = _write_then_down_2
+    assert env2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr2,
+        json={"revision_id": rev_2, "decision_id": dec_2},
+    ).status_code == 503
+
+    def _gov_offline(_dec_id: str) -> Any:
+        raise ApprovalUnavailable("gov_offline_r14")
+
+    env2["clock"]["now"] = env2["t0"] + timedelta(hours=25)
+    env2["profile_owner"]._governance_reader = _gov_offline
+    s2_exp = env2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr2,
+        json={"revision_id": rev_2, "decision_id": dec_2},
+    )
+    assert s2_exp.status_code == 409, s2_exp.text
+    assert s2_exp.json()["detail"]["reason"] == "approval_expired"
+    assert s2_exp.json()["detail"]["gateway_verified"] is False
+    st_2_dirty = env2["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_2_dirty["pending_revision"] is None
+    assert next(r for r in st_2_dirty["revisions"] if r["revision_id"] == rev_2)["state"] == "revoked"
+    r1_2_dirty = next(r for r in st_2_dirty["revisions"] if r["revision_id"] == env2["base_rev"])
+    assert r1_2_dirty["gateway_sync"]["pending_retry"] is True
+    assert "pricing_run_analytics" in r1_2_dirty["gateway_sync"]["must_exclude_tools"]
+    assert env2["persona_client"].get(
+        f"/api/personas/persona-alpha/tool-capability-requests/{req_2}",
+        headers=hdr2,
+    ).json()["status"] == "expired"
+
+    env2["profile_owner"]._gateway_syncer = orig_sync_2
+    rec_res = env2["profile_owner"].reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        actor_id="admin-1",
+    )
+    assert rec_res["gateway_sync_status"] == "synced"
+    gw_2_fin = env2["gw"].lookup("persona-alpha")
+    assert gw_2_fin is not None and gw_2_fin["profile_revision"] == env2["base_rev"]
+    assert "pricing_run_analytics" not in gw_2_fin["tools"]["allow"]
+    assert "pricing_run_analytics" not in gw_2_fin.get("pantheon_tool_grants", {})
+
+    # Case 3: Orphaned expired pending revision (no recommendation) cleaned locally while Governance is offline.
+    env3 = _build_stack(tmp_path / "r14_orphan_exp", monkeypatch)
+    hdr3 = {"Authorization": f"Bearer {env3['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_3, dec_3, rev_3 = _apply_pending(env3, hdr3, "c3")
+    orig_sync_3 = env3["profile_owner"]._gateway_syncer
+    calls_3 = {"n": 0}
+
+    def _write_then_down_3(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_3["n"] += 1
+        if calls_3["n"] == 1:
+            orig_sync_3(persona_dict, **kw)
+            raise TimeoutError("lost_response_r3")
+        if calls_3["n"] == 2:
+            raise TimeoutError("rollback_outage_r3")
+        return orig_sync_3(persona_dict, **kw)
+
+    env3["profile_owner"]._gateway_syncer = _write_then_down_3
+    assert env3["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr3,
+        json={"revision_id": rev_3, "decision_id": dec_3},
+    ).status_code == 503
+
+    env3["clock"]["now"] = env3["t0"] + timedelta(hours=25)
+    env3["profile_owner"]._governance_reader = _gov_offline
+    env3["profile_owner"]._gateway_syncer = orig_sync_3
+    cleaned = env3["profile_owner"].reconcile_expired_pending_revisions_local(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        actor_id="admin-1",
+    )
+    assert len(cleaned) == 1
+    assert cleaned[0]["revision_id"] == rev_3
+    assert cleaned[0]["gateway_sync_status"] == "synced"
+    st_3 = env3["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_3["active_revision"] == env3["base_rev"]
+    assert st_3["pending_revision"] is None
+    assert next(r for r in st_3["revisions"] if r["revision_id"] == rev_3)["state"] == "revoked"
+    assert env3["persona_client"].get(
+        f"/api/personas/persona-alpha/tool-capability-requests/{req_3}",
+        headers=hdr3,
+    ).json()["status"] == "expired"
+    gw_3 = env3["gw"].lookup("persona-alpha")
+    assert gw_3 is not None and gw_3["profile_revision"] == env3["base_rev"]
+    assert "pricing_run_analytics" not in gw_3["tools"]["allow"]
+    assert "pricing_run_analytics" not in gw_3.get("pantheon_tool_grants", {})

@@ -810,6 +810,7 @@ def _tombstone_pending_revision_for_request_or_decision(
     actor_id: str,
     reason: str,
     governance_state: str,
+    result_out: dict[str, Any] | None = None,
 ) -> bool:
     clean_dec = str(decision_id or "").strip()
     clean_req = str(request_id or "").strip()
@@ -834,7 +835,19 @@ def _tombstone_pending_revision_for_request_or_decision(
         else:
             matches = bool(row_dec) and (row_dec == clean_dec)
         if matches and row_dec:
-            profiles._mark_decision_revoked_local(
+            added_tools = [
+                str(t).strip()
+                for t in ((row.get("approved_delta") or {}).get("added_tools") or [])
+                if str(t).strip()
+            ]
+            active_grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+            row_exclude = sorted(
+                {
+                    *added_tools,
+                    *(str(t).strip() for t in active_grants.keys() if str(t).strip()),
+                }
+            )
+            rev_res = profiles._mark_decision_revoked_local(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 decision_id=row_dec,
@@ -842,7 +855,11 @@ def _tombstone_pending_revision_for_request_or_decision(
                 actor_id=actor_id,
                 reason=reason,
                 governance_state=governance_state,
+                force_gateway_reconcile=bool(row.get("gateway_sync") is not None),
+                extra_exclude_tools=row_exclude or None,
             )
+            if result_out is not None and isinstance(rev_res, Mapping):
+                result_out.update(rev_res)
             return True
 
     # Fallback pass: covers pruned ancestors or an already-effective ancestor
@@ -878,7 +895,18 @@ def _tombstone_pending_revision_for_request_or_decision(
                 isinstance(pin, Mapping) and str(pin.get("governance_decision_id") or "").strip() == target_dec
                 for pin in grants.values()
             ):
-                profiles._mark_decision_revoked_local(
+                added_tools = [
+                    str(t).strip()
+                    for t in ((row.get("approved_delta") or {}).get("added_tools") or [])
+                    if str(t).strip()
+                ]
+                row_exclude = sorted(
+                    {
+                        *added_tools,
+                        *(str(t).strip() for t in grants.keys() if str(t).strip()),
+                    }
+                )
+                rev_res = profiles._mark_decision_revoked_local(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     decision_id=target_dec,
@@ -886,7 +914,11 @@ def _tombstone_pending_revision_for_request_or_decision(
                     actor_id=actor_id,
                     reason=reason,
                     governance_state=governance_state,
+                    force_gateway_reconcile=bool(row.get("gateway_sync") is not None),
+                    extra_exclude_tools=row_exclude or None,
                 )
+                if result_out is not None and isinstance(rev_res, Mapping):
+                    result_out.update(rev_res)
                 return True
         elif rstate == "effective":
             binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
@@ -906,7 +938,7 @@ def _tombstone_pending_revision_for_request_or_decision(
             )
             if eff_matches or inherits_target:
                 req_for_revoke = (row_req if eff_matches else None) or clean_req or None
-                profiles._mark_decision_revoked_local(
+                rev_res = profiles._mark_decision_revoked_local(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     decision_id=target_dec,
@@ -916,6 +948,8 @@ def _tombstone_pending_revision_for_request_or_decision(
                     governance_state=governance_state,
                     force_gateway_reconcile=True,
                 )
+                if result_out is not None and isinstance(rev_res, Mapping):
+                    result_out.update(rev_res)
                 return True
 
     return False
@@ -2324,6 +2358,94 @@ class PersistentToolLifecycleOwner:
             actor_id=actor_id,
         )
 
+    def _try_reconcile_locally_expired_pending_recommendation(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        rec: Mapping[str, Any],
+        decision_id: str,
+        request_id: str | None,
+        actor_id: str,
+        now_dt: datetime,
+        now_iso: str,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Handle locally determinable expired/consumed pending state when live Governance is unavailable."""
+        rid = str(rec.get("recommendation_id") or "")
+        cur_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+        submitted_rev_id = str(
+            ((rec.get("facts") or {}).get("profile_revision_submitted") or {}).get("applied_revision_id")
+            or ""
+        ).strip()
+        exp_pending = self.profiles._find_locally_expired_pending_revision(
+            cur_state,
+            decision_id=decision_id,
+            request_id=request_id,
+            submitted_rev_id=submitted_rev_id or None,
+            now_dt=now_dt,
+        )
+        if exp_pending is not None:
+            exp_binding = (
+                exp_pending.get("grant_binding")
+                if isinstance(exp_pending.get("grant_binding"), Mapping)
+                else {}
+            )
+            exp_req_id = str(exp_binding.get("request_id") or "").strip() or request_id
+            added_tools = [
+                str(t).strip()
+                for t in ((exp_pending.get("approved_delta") or {}).get("added_tools") or [])
+                if str(t).strip()
+            ]
+            active_grants = (
+                exp_pending.get("active_grants")
+                if isinstance(exp_pending.get("active_grants"), Mapping)
+                else {}
+            )
+            exp_exclude = sorted(
+                {
+                    *added_tools,
+                    *(str(t).strip() for t in active_grants.keys() if str(t).strip()),
+                }
+            )
+            rev_res = self.profiles._mark_decision_revoked_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                decision_id=decision_id,
+                request_id=exp_req_id,
+                actor_id=actor_id,
+                reason="approval_expired",
+                governance_state="approval_expired",
+                force_gateway_reconcile=bool(exp_pending.get("gateway_sync") is not None),
+                extra_exclude_tools=exp_exclude or None,
+            )
+            self._mark_recommendation_terminal_non_mutating(
+                persona_id=persona_id,
+                recommendation_id=rid,
+                decision_id=decision_id,
+                request_id=exp_req_id,
+                status="expired",
+                decision_fact={
+                    "recorded": True,
+                    "governance_decision_id": decision_id,
+                    "decision_state": "expired",
+                    "decided_at": str(exp_binding.get("decided_at") or now_iso),
+                    "decider_id": str(exp_binding.get("actor_id") or actor_id),
+                    "rationale": "approval_expired",
+                },
+                actor_id=actor_id,
+            )
+            return ("expired", dict(rev_res) if isinstance(rev_res, Mapping) else {})
+
+        cons_kind, cons_info = _inspect_local_decision_consumption(
+            cur_state,
+            decision_id=decision_id,
+            submitted_rev_id=submitted_rev_id,
+            now_dt=now_dt,
+        )
+        if cons_kind in {"revoked_local", "revoked_revision", "consumed_not_active"}:
+            return ("consumed", {"cons_kind": cons_kind, "cons_info": cons_info})
+        return (None, None)
+
     def _reject_locally_consumed_decision(
         self,
         *,
@@ -2867,6 +2989,41 @@ class PersistentToolLifecycleOwner:
             try:
                 ev = self.profiles._read_governance_decision(body.decision_id)
             except ToolProfileRevisionError as exc:
+                if exc.reason in {"approval_unavailable", "governance_unavailable"}:
+                    local_kind, local_data = self._try_reconcile_locally_expired_pending_recommendation(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        rec=rec,
+                        decision_id=body.decision_id,
+                        request_id=req_id or None,
+                        actor_id=actor_id,
+                        now_dt=self.now(),
+                        now_iso=now_iso,
+                    )
+                    if local_kind == "expired":
+                        exp_extra: dict[str, Any] = {"status": "expired", "grant_mutated": False}
+                        gw_st = str((local_data or {}).get("gateway_sync_status") or "")
+                        if gw_st and gw_st != "not_needed":
+                            exp_extra["gateway_sync_status"] = gw_st
+                            exp_extra["gateway_verified"] = gw_st == "synced"
+                        raise ToolLifecycleError(
+                            "approval_expired",
+                            409,
+                            "Governance approval expired; pending revision revoked",
+                            exp_extra,
+                        ) from exc
+                    if local_kind == "consumed" and isinstance(local_data, Mapping):
+                        self._reject_locally_consumed_decision(
+                            persona_id=persona_id,
+                            recommendation_id=recommendation_id,
+                            decision_id=body.decision_id,
+                            request_id=req_id or None,
+                            cons_kind=str(local_data.get("cons_kind") or "revoked_local"),
+                            cons_info=local_data.get("cons_info") if isinstance(local_data.get("cons_info"), Mapping) else None,
+                            ev=None,
+                            now_iso=now_iso,
+                            actor_id=actor_id,
+                        )
                 raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
             if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
                 raise ToolLifecycleError("decision_scope_mismatch", 404)
@@ -3207,6 +3364,41 @@ class PersistentToolLifecycleOwner:
             try:
                 ev = self.profiles._read_governance_decision(body.decision_id)
             except ToolProfileRevisionError as exc:
+                if exc.reason in {"approval_unavailable", "governance_unavailable"}:
+                    local_kind, local_data = self._try_reconcile_locally_expired_pending_recommendation(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        rec=rec,
+                        decision_id=body.decision_id,
+                        request_id=req_id or None,
+                        actor_id=actor_id,
+                        now_dt=self.now(),
+                        now_iso=now_iso,
+                    )
+                    if local_kind == "expired":
+                        exp_extra: dict[str, Any] = {"status": "expired", "grant_mutated": False}
+                        gw_st = str((local_data or {}).get("gateway_sync_status") or "")
+                        if gw_st and gw_st != "not_needed":
+                            exp_extra["gateway_sync_status"] = gw_st
+                            exp_extra["gateway_verified"] = gw_st == "synced"
+                        raise ToolLifecycleError(
+                            "approval_expired",
+                            409,
+                            "Governance approval expired; pending revision revoked",
+                            exp_extra,
+                        ) from exc
+                    if local_kind == "consumed" and isinstance(local_data, Mapping):
+                        self._reject_locally_consumed_decision(
+                            persona_id=persona_id,
+                            recommendation_id=recommendation_id,
+                            decision_id=body.decision_id,
+                            request_id=req_id or None,
+                            cons_kind=str(local_data.get("cons_kind") or "revoked_local"),
+                            cons_info=local_data.get("cons_info") if isinstance(local_data.get("cons_info"), Mapping) else None,
+                            ev=None,
+                            now_iso=now_iso,
+                            actor_id=actor_id,
+                        )
                 raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
             if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
                 raise ToolLifecycleError("decision_scope_mismatch", 404)
@@ -3644,7 +3836,85 @@ class PersistentToolLifecycleOwner:
                     results.append({"recommendation_id": rid, "outcome": "awaiting_governance_decision_id", "status": status, "grant_mutated": False})
                     continue
 
-                ev = self.profiles._read_governance_decision(dec_id)
+                try:
+                    ev = self.profiles._read_governance_decision(dec_id)
+                except ToolProfileRevisionError as read_exc:
+                    if read_exc.reason in {"approval_unavailable", "governance_unavailable"} and action in {"propose_new_tool", "replace"}:
+                        local_kind, local_data = self._try_reconcile_locally_expired_pending_recommendation(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            rec=rec,
+                            decision_id=dec_id,
+                            request_id=req_id,
+                            actor_id=actor_id,
+                            now_dt=now_dt,
+                            now_iso=now_iso,
+                        )
+                        if local_kind == "expired":
+                            gw_st = str((local_data or {}).get("gateway_sync_status") or "")
+                            exp_row: dict[str, Any] = {
+                                "recommendation_id": rid,
+                                "outcome": "expired",
+                                "reason": "approval_expired",
+                                "status": "expired",
+                                "grant_mutated": False,
+                            }
+                            if gw_st and gw_st != "not_needed":
+                                exp_row["gateway_sync_status"] = gw_st
+                                exp_row["gateway_verified"] = gw_st == "synced"
+                            results.append(exp_row)
+                            continue
+                        if local_kind == "consumed" and isinstance(local_data, Mapping):
+                            cons_kind = str(local_data.get("cons_kind") or "revoked_local")
+                            info = (
+                                local_data.get("cons_info")
+                                if isinstance(local_data.get("cons_info"), Mapping)
+                                else {}
+                            )
+                            if cons_kind == "revoked_local":
+                                local_gov_st = str(info.get("governance_state") or "revoked").strip().lower()
+                            elif cons_kind == "revoked_revision":
+                                local_gov_st = str(info.get("state") or "revoked").strip().lower()
+                            else:
+                                local_gov_st = "superseded"
+                            term_status = "expired" if local_gov_st in {"expired", "approval_expired"} else "revoked"
+                            term_reason = (
+                                "approval_expired"
+                                if term_status == "expired"
+                                else ("decision_already_consumed" if cons_kind == "consumed_not_active" else "approval_revoked")
+                            )
+                            term_outcome = (
+                                "expired"
+                                if term_status == "expired"
+                                else ("rolled_back" if local_gov_st == "rolled_back" else "decision_revoked")
+                            )
+                            self._mark_recommendation_terminal_non_mutating(
+                                persona_id=persona_id,
+                                recommendation_id=rid,
+                                decision_id=dec_id,
+                                request_id=req_id,
+                                status=term_status,
+                                decision_fact={
+                                    "recorded": True,
+                                    "governance_decision_id": dec_id,
+                                    "decision_state": local_gov_st or term_status,
+                                    "decided_at": str(info.get("revoked_at") or now_iso),
+                                    "decider_id": str(info.get("revoked_by") or actor_id),
+                                    "rationale": str(info.get("reason") or info.get("revocation_reason") or "")[
+                                        :MAX_DECISION_RATIONALE_LENGTH
+                                    ],
+                                },
+                                actor_id=actor_id,
+                            )
+                            results.append({
+                                "recommendation_id": rid,
+                                "outcome": term_outcome,
+                                "reason": term_reason,
+                                "status": term_status,
+                                "grant_mutated": False,
+                            })
+                            continue
+                    raise
                 if ev.tenant_id != tenant_id or ev.persona_id != persona_id:
                     results.append({"recommendation_id": rid, "outcome": "decision_scope_mismatch", "status": status, "grant_mutated": False})
                     continue
@@ -3678,6 +3948,7 @@ class PersistentToolLifecycleOwner:
                     is_revoked_or_sup = ev.decision_state in {"revoked", "superseded"} or bool(ev.revoked_at) or bool(ev.superseded_by)
                     is_expired = exp_dt is None or exp_dt <= now_dt
                     if is_revoked_or_sup or is_expired:
+                        tomb_res: dict[str, Any] = {}
                         _tombstone_pending_revision_for_request_or_decision(
                             self.profiles,
                             persona_id=persona_id,
@@ -3686,7 +3957,8 @@ class PersistentToolLifecycleOwner:
                             decision_id=dec_id,
                             actor_id=actor_id,
                             reason="approval_revoked" if is_revoked_or_sup else "approval_expired",
-                            governance_state="revoked" if is_revoked_or_sup else "expired",
+                            governance_state="revoked" if is_revoked_or_sup else "approval_expired",
+                            result_out=tomb_res,
                         )
                         term_status = "revoked" if is_revoked_or_sup else "expired"
                         self._mark_recommendation_terminal_non_mutating(
@@ -3704,12 +3976,17 @@ class PersistentToolLifecycleOwner:
                             },
                             actor_id=actor_id,
                         )
-                        results.append({
+                        term_row_online: dict[str, Any] = {
                             "recommendation_id": rid,
                             "outcome": "decision_revoked" if is_revoked_or_sup else "expired",
                             "status": term_status,
                             "grant_mutated": False,
-                        })
+                        }
+                        tomb_gw_st = str(tomb_res.get("gateway_sync_status") or "")
+                        if tomb_gw_st and tomb_gw_st != "not_needed":
+                            term_row_online["gateway_sync_status"] = tomb_gw_st
+                            term_row_online["gateway_verified"] = tomb_gw_st == "synced"
+                        results.append(term_row_online)
                         continue
 
                     cur_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
@@ -3927,9 +4204,26 @@ class PersistentToolLifecycleOwner:
                 results.append(err_row)
 
         latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+        exp_pending_reconciled: list[dict[str, Any]] = []
+        attempted_failed_sync = any(r.get("gateway_verified") is False for r in results)
+        if recommendation_id is None and self.profiles.has_locally_expired_pending_revisions(
+            state=latest_state,
+            now_dt=self.profiles.now(),
+        ):
+            exp_pending_reconciled = self.profiles.reconcile_expired_pending_revisions_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+                now_dt=self.profiles.now(),
+            )
+            if any(
+                item.get("gateway_sync_status") == "deferred_owner_already_revoked"
+                for item in exp_pending_reconciled
+            ):
+                attempted_failed_sync = True
+            latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
         active_rev_id = str(latest_state.get("active_revision") or "")
         active_rev_obj = _find_revision(latest_state, active_rev_id)
-        attempted_failed_sync = any(r.get("gateway_verified") is False for r in results)
         active_needs_repair = self.profiles._active_revision_needs_sync_repair(
             persona_id=persona_id,
             tenant_id=tenant_id,
@@ -3998,6 +4292,8 @@ class PersistentToolLifecycleOwner:
         }
         if active_revision_reconcile is not None:
             payload["active_revision_reconcile"] = active_revision_reconcile
+        if exp_pending_reconciled:
+            payload["expired_pending_reconciled"] = exp_pending_reconciled
         return payload
 
     def list_recommendations(
@@ -4407,7 +4703,11 @@ def _trigger_owner_reconcile(
                 check_governance=True,
             )
         )
-        if not has_actionable:
+        pending_has_expired = lifecycle_owner.profiles.has_locally_expired_pending_revisions(
+            state=profile_state,
+            now_dt=lifecycle_owner.profiles.now(),
+        )
+        if not has_actionable and not pending_has_expired:
             if active_needs_repair or active_needs_converge:
                 try:
                     return lifecycle_owner.profiles.reconcile_pending_active_gateway_sync(

@@ -10300,3 +10300,435 @@ def test_p03_round13_retry_pending_single_producer_evaluation_matches_cap_and_co
             f"/api/personas/{ctx_c['pid']}/tool-lifecycle/recommendations", headers=ctx_c["read_hdr"]
         ).json()["items"]
     ) == 10
+
+
+def test_p03_round14_lost_response_recovery_and_offline_gov_pending_expiry_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-14: lost-response Gateway recovery and offline-Governance pending expiry cleanup."""
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+    from services.governance.approval_authority import ApprovalUnavailable
+
+    def _new_ctx(sub_name: str) -> dict[str, Any]:
+        sub_dir = tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        now_box = [_t0()]
+        stack = _build_stack(sub_dir, monkeypatch, clock=now_box)
+        pid = f"persona-p03-r14-{sub_name.replace('_', '-')}"
+        stack["seed_persona"](pid, "tenant-alpha")
+        admin_tok = _mint_jwt(sub="persona-admin-r14", roles=["persona.admin"], tenant_id="tenant-alpha")
+        approver_tok = _mint_jwt(
+            sub="gov-approver-r14",
+            roles=["risk_owner", "governance_committee"],
+            tenant_id="tenant-alpha",
+        )
+        reader_tok = _mint_jwt(sub="auditor-r14", roles=["viewer"], tenant_id="tenant-alpha")
+        mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+        read_hdr = {"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"}
+
+        r1 = str(
+            stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")["active_revision"]
+        )
+        req_resp = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-capability-requests",
+            headers={**mut_hdr, "Idempotency-Key": f"r14-tcr-{sub_name}"},
+            json=stack["make_tcr_body"](
+                persona_id=pid,
+                tenant_id="tenant-alpha",
+                tool_name="pricing_run_analytics",
+                tool_version="1.0.0",
+                dcs=["market_daily", "governed_research"],
+                idem_suffix=f"r14-{sub_name}",
+            ),
+        )
+        assert req_resp.status_code in (200, 201), req_resp.text
+        req_obj = req_resp.json()
+        dec_id = str(req_obj["governance_decision_id"])
+        dec_ver = stack["gov_store"].get(dec_id).version
+        dec_r = stack["gov_client"].post(
+            f"/api/governance/approvals/{dec_id}/decide",
+            headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": f"r14-dec-{sub_name}"},
+            json={
+                "expected_version": dec_ver,
+                "actor_id": "gov-approver-r14",
+                "actor_role": "risk_owner",
+                "outcome": "approved",
+                "rationale": f"round-14 {sub_name}",
+                "expires_at": (now_box[0] + timedelta(hours=24)).isoformat().replace("+00:00", "Z"),
+                "grant_scope": {
+                    "decision_kind": "tool_use_grant",
+                    "tenant_id": "tenant-alpha",
+                    "persona_id": pid,
+                    "request_id": req_obj["request_id"],
+                    "request_version": str(req_obj["version"]),
+                    "content_digest": req_obj["content_digest"],
+                    "run_purpose": "daily_cycle",
+                    "granted_tools": ["pricing_run_analytics"],
+                    "tool_version": "1.0.0",
+                    "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+                    "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                    "data_classes": ["market_daily", "governed_research"],
+                    "read_write_behavior": "read_only",
+                },
+            },
+        )
+        assert dec_r.status_code == 200, dec_r.text
+
+        receipt_payload = {
+            "receipts": [
+                _make_p3a_receipt(
+                    persona_id=pid,
+                    tenant_id="tenant-alpha",
+                    source_event_id=f"ev-r14-{sub_name}-1",
+                    attempt_id=f"att-r14-{sub_name}-1",
+                    work_ref=f"wk-r14-{sub_name}-1",
+                    tool_id="persona_memory_recall",
+                    tool_version="1.0.0",
+                    outcome="ok",
+                    profile_revision=r1,
+                )
+            ]
+        }
+        # Seed receipt with lifecycle apply temporarily disabled so recommendation cites valid evidence.
+        monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "false")
+        ing_seed = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/receipts",
+            headers={**mut_hdr, "Idempotency-Key": f"r14-seed-{sub_name}"},
+            json=receipt_payload,
+        )
+        assert ing_seed.status_code == 201, ing_seed.text
+        monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "true")
+        rec_resp = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations",
+            headers={**mut_hdr, "Idempotency-Key": f"r14-rec-{sub_name}-ok"},
+            json={
+                "action": "propose_new_tool",
+                "current_capability": "persona_memory_recall",
+                "current_version": "1.0.0",
+                "candidate_ref": "pricing_run_analytics@1.0.0",
+                "scope": {"tenant_id": "tenant-alpha", "persona_id": pid, "run_purpose": "daily_cycle"},
+                "evidence_refs": [f"work_ref:wk-r14-{sub_name}-1"],
+                "expected_effect": "Round 14 lost response & offline expiry",
+                "expected_profile_revision": r1,
+                "request_id": req_obj["request_id"],
+                "governance_decision_id": dec_id,
+            },
+        )
+        assert rec_resp.status_code == 201, rec_resp.text
+        rec_id = rec_resp.json()["recommendation_id"]
+
+        orig_syncer = stack["profile_owner"]._gateway_syncer
+        orig_gov_reader = stack["profile_owner"]._governance_reader
+
+        def _gov_offline(_dec_id: str) -> Any:
+            raise ApprovalUnavailable("governance_offline_simulated")
+
+        def _gw_read() -> dict[str, Any]:
+            return readback_agent_tool_profile(_make_gateway_cli_runner(stack["agents_state"]), pid)
+
+        def _assert_clean_r1(label: str) -> None:
+            st = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
+            assert st["active_revision"] == r1, f"{label}: active={st['active_revision']} != {r1}"
+            assert st["pending_revision"] is None, f"{label}: pending={st['pending_revision']}"
+            assert "pricing_run_analytics" not in (st.get("active_grants") or {}), label
+            r1_row = next(r for r in st["revisions"] if r["revision_id"] == r1)
+            assert r1_row["gateway_sync"]["verified"] is True, f"{label}: r1_gs={r1_row['gateway_sync']}"
+            assert r1_row["gateway_sync"]["pending_retry"] is False, f"{label}: r1_gs={r1_row['gateway_sync']}"
+            gw = _gw_read()
+            assert gw.get("profile_revision") == r1, f"{label}: gw={gw.get('profile_revision')}"
+            assert "pricing_run_analytics" not in set((gw.get("tools") or {}).get("allow") or []), label
+            assert "pricing_run_analytics" not in set((gw.get("pantheon_tool_grants") or {}).keys()), label
+            snap = stack["cap_owner"].get_for_persona(pid, "daily_cycle").model_dump(mode="json")
+            assert "pricing_run_analytics" not in set(snap.get("effective_tools") or []), label
+            assert "pricing_run_analytics" not in set(((snap.get("metadata") or {}).get("granted_tools") or {}).keys()), label
+
+        def _setup_lost_response(*, fail_rollback: bool) -> str:
+            # First receipt triggers apply -> r2, Gateway fails before write.
+            def _fail_before_write(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                raise TimeoutError("timeout_before_gateway_write")
+
+            stack["profile_owner"]._gateway_syncer = _fail_before_write
+            r_pre = stack["persona_client"].post(
+                f"/api/personas/{pid}/tool-measurements/receipts",
+                headers={**mut_hdr, "Idempotency-Key": f"r14-pre-{sub_name}"},
+                json=receipt_payload,
+            )
+            assert r_pre.status_code == 200 and r_pre.json()["deduplicated"] == 1
+            st_pre = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
+            r2 = str(st_pre["pending_revision"] or "")
+            assert r2 and r2 != r1
+
+            # Pure dedup resend writes r2 to Gateway then raises TimeoutError; optionally fails rollback too.
+            calls = {"n": 0}
+
+            def _write_r2_then_timeout(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    orig_syncer(persona_dict, **kw)
+                    raise TimeoutError("lost_response_after_r2_write")
+                if fail_rollback and calls["n"] == 2:
+                    raise TimeoutError("gateway_down_during_r1_rollback")
+                return orig_syncer(persona_dict, **kw)
+
+            stack["profile_owner"]._gateway_syncer = _write_r2_then_timeout
+            r_lost = stack["persona_client"].post(
+                f"/api/personas/{pid}/tool-measurements/receipts",
+                headers={**mut_hdr, "Idempotency-Key": f"r14-lost-{sub_name}"},
+                json=receipt_payload,
+            )
+            assert r_lost.status_code == 200 and r_lost.json()["added"] == 0 and r_lost.json()["deduplicated"] == 1
+            return r2
+
+        return {
+            "stack": stack,
+            "pid": pid,
+            "r1": r1,
+            "req_id": req_obj["request_id"],
+            "dec_id": dec_id,
+            "rec_id": rec_id,
+            "mut_hdr": mut_hdr,
+            "read_hdr": read_hdr,
+            "now_box": now_box,
+            "receipt_payload": receipt_payload,
+            "orig_syncer": orig_syncer,
+            "orig_gov_reader": orig_gov_reader,
+            "gov_offline": _gov_offline,
+            "gw_read": _gw_read,
+            "assert_clean_r1": _assert_clean_r1,
+            "setup_lost_response": _setup_lost_response,
+        }
+
+    # Subcase A: Exact Codex repro across resend, retry-pending, and reconcile {} with Governance offline at +25h.
+    for trigger in ("resend", "retry_pending", "reconcile"):
+        ctx = _new_ctx(f"offline_exp_{trigger}")
+        r2 = ctx["setup_lost_response"](fail_rollback=True)
+        # Pre-recovery state: Gateway holds unactivated r2; owner keeps active r1 (dirty) and pending r2.
+        gw_dirty = ctx["gw_read"]()
+        assert gw_dirty.get("profile_revision") == r2
+        assert "pricing_run_analytics" in set((gw_dirty.get("tools") or {}).get("allow") or [])
+        assert "pricing_run_analytics" in set((gw_dirty.get("pantheon_tool_grants") or {}).keys())
+        st_dirty = ctx["stack"]["profile_owner"].get_profile_state(
+            persona_id=ctx["pid"], tenant_id="tenant-alpha"
+        )
+        r1_dirty = next(r for r in st_dirty["revisions"] if r["revision_id"] == ctx["r1"])
+        assert r1_dirty["gateway_sync"]["pending_retry"] is True
+        assert "pricing_run_analytics" in r1_dirty["gateway_sync"]["must_exclude_tools"]
+        r2_dirty = next(r for r in st_dirty["revisions"] if r["revision_id"] == r2)
+
+        # Recover Gateway, advance clock +25h, take Governance offline.
+        ctx["stack"]["profile_owner"]._gateway_syncer = ctx["orig_syncer"]
+        ctx["now_box"][0] = ctx["now_box"][0] + timedelta(hours=25)
+        ctx["stack"]["profile_owner"]._governance_reader = ctx["gov_offline"]
+        assert ctx["stack"]["profile_owner"]._is_own_revision_expired(
+            r2_dirty, own_decision_id=ctx["dec_id"], now_dt=ctx["now_box"][0]
+        ) is True
+
+        if trigger == "resend":
+            resp = ctx["stack"]["persona_client"].post(
+                f"/api/personas/{ctx['pid']}/tool-measurements/receipts",
+                headers={**ctx["mut_hdr"], "Idempotency-Key": f"r14-trig-{trigger}"},
+                json=ctx["receipt_payload"],
+            )
+            assert resp.status_code == 200 and resp.json()["deduplicated"] == 1
+        elif trigger == "retry_pending":
+            resp = ctx["stack"]["persona_client"].post(
+                f"/api/personas/{ctx['pid']}/tool-capability-requests/retry-pending",
+                headers=ctx["mut_hdr"],
+            )
+            assert resp.status_code == 200, resp.text
+        else:
+            resp = ctx["stack"]["persona_client"].post(
+                f"/api/personas/{ctx['pid']}/tool-lifecycle/recommendations/reconcile",
+                headers=ctx["mut_hdr"],
+                json={},
+            )
+            assert resp.status_code == 200, resp.text
+            row = next(r for r in resp.json()["results"] if r["recommendation_id"] == ctx["rec_id"])
+            assert row["outcome"] == "expired"
+            assert row["status"] == "expired"
+            assert row["grant_mutated"] is False
+            assert row["gateway_verified"] is True
+
+        ctx["assert_clean_r1"](f"subcase_a:{trigger}")
+        st_fin = ctx["stack"]["profile_owner"].get_profile_state(
+            persona_id=ctx["pid"], tenant_id="tenant-alpha"
+        )
+        r2_fin = next(r for r in st_fin["revisions"] if r["revision_id"] == r2)
+        assert r2_fin["state"] == "revoked"
+        assert ctx["dec_id"] in st_fin["revoked_decisions"]
+        req_fin = ctx["stack"]["persona_client"].get(
+            f"/api/personas/{ctx['pid']}/tool-capability-requests/{ctx['req_id']}",
+            headers=ctx["read_hdr"],
+        ).json()
+        assert req_fin["status"] == "expired"
+        rec_fin = ctx["stack"]["persona_client"].get(
+            f"/api/personas/{ctx['pid']}/tool-lifecycle/recommendations/{ctx['rec_id']}",
+            headers=ctx["read_hdr"],
+        ).json()
+        assert rec_fin["status"] == "expired"
+        assert rec_fin["grant_mutated"] is False
+
+    # Subcase B: Immediate lost-response rollback when Gateway accepts rollback on resend.
+    ctx_b = _new_ctx("immediate_rollback")
+    r2_b = ctx_b["setup_lost_response"](fail_rollback=False)
+    ctx_b["stack"]["profile_owner"]._gateway_syncer = ctx_b["orig_syncer"]
+    gw_b_imm = ctx_b["gw_read"]()
+    assert gw_b_imm.get("profile_revision") == ctx_b["r1"]
+    assert "pricing_run_analytics" not in set((gw_b_imm.get("tools") or {}).get("allow") or [])
+    assert "pricing_run_analytics" not in set((gw_b_imm.get("pantheon_tool_grants") or {}).keys())
+    st_b_imm = ctx_b["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_b["pid"], tenant_id="tenant-alpha"
+    )
+    assert st_b_imm["active_revision"] == ctx_b["r1"]
+    assert st_b_imm["pending_revision"] == r2_b
+    rec_b_imm = ctx_b["stack"]["persona_client"].get(
+        f"/api/personas/{ctx_b['pid']}/tool-lifecycle/recommendations/{ctx_b['rec_id']}",
+        headers=ctx_b["read_hdr"],
+    ).json()
+    assert rec_b_imm["status"] == "applied_pending_sync"
+
+    ctx_b["now_box"][0] = ctx_b["now_box"][0] + timedelta(hours=25)
+    ctx_b["stack"]["profile_owner"]._governance_reader = ctx_b["gov_offline"]
+    re_b = ctx_b["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_b['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx_b["mut_hdr"],
+        json={},
+    )
+    assert re_b.status_code == 200, re_b.text
+    ctx_b["assert_clean_r1"]("subcase_b:after_expiry")
+    st_b_fin = ctx_b["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_b["pid"], tenant_id="tenant-alpha"
+    )
+    assert next(r for r in st_b_fin["revisions"] if r["revision_id"] == r2_b)["state"] == "revoked"
+    assert ctx_b["stack"]["persona_client"].get(
+        f"/api/personas/{ctx_b['pid']}/tool-lifecycle/recommendations/{ctx_b['rec_id']}",
+        headers=ctx_b["read_hdr"],
+    ).json()["status"] == "expired"
+
+    # Subcase C: Cleanup failure while Governance stays offline remains retryable and heals once Gateway returns.
+    ctx_c = _new_ctx("cleanup_retry_offline")
+    r2_c = ctx_c["setup_lost_response"](fail_rollback=True)
+    ctx_c["now_box"][0] = ctx_c["now_box"][0] + timedelta(hours=25)
+    ctx_c["stack"]["profile_owner"]._governance_reader = ctx_c["gov_offline"]
+
+    def _gw_still_down(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise TimeoutError("gateway_still_down_during_expiry_cleanup")
+
+    ctx_c["stack"]["profile_owner"]._gateway_syncer = _gw_still_down
+    re_c1 = ctx_c["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_c['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx_c["mut_hdr"],
+        json={},
+    )
+    assert re_c1.status_code == 200, re_c1.text
+    row_c1 = next(r for r in re_c1.json()["results"] if r["recommendation_id"] == ctx_c["rec_id"])
+    assert row_c1["outcome"] == "expired"
+    assert row_c1["gateway_verified"] is False
+    st_c1 = ctx_c["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_c["pid"], tenant_id="tenant-alpha"
+    )
+    assert st_c1["pending_revision"] is None
+    assert next(r for r in st_c1["revisions"] if r["revision_id"] == r2_c)["state"] == "revoked"
+    r1_c1 = next(r for r in st_c1["revisions"] if r["revision_id"] == ctx_c["r1"])
+    assert r1_c1["gateway_sync"]["verified"] is False
+    assert r1_c1["gateway_sync"]["pending_retry"] is True
+    assert "pricing_run_analytics" in r1_c1["gateway_sync"]["must_exclude_tools"]
+    assert ctx_c["stack"]["persona_client"].get(
+        f"/api/personas/{ctx_c['pid']}/tool-capability-requests/{ctx_c['req_id']}",
+        headers=ctx_c["read_hdr"],
+    ).json()["status"] == "expired"
+
+    # Gateway recovers while Governance is STILL offline -> retry cleans Gateway to r1.
+    ctx_c["stack"]["profile_owner"]._gateway_syncer = ctx_c["orig_syncer"]
+    rp_c2 = ctx_c["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_c['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx_c["mut_hdr"],
+    )
+    assert rp_c2.status_code == 200, rp_c2.text
+    ctx_c["assert_clean_r1"]("subcase_c:healed_still_offline")
+
+    # Subcase D: Control group — Governance online at +25h cleans r2, P1 request, recommendation, and Gateway.
+    ctx_d = _new_ctx("online_control")
+    r2_d = ctx_d["setup_lost_response"](fail_rollback=True)
+    ctx_d["stack"]["profile_owner"]._gateway_syncer = ctx_d["orig_syncer"]
+    ctx_d["now_box"][0] = ctx_d["now_box"][0] + timedelta(hours=25)
+    ctx_d["stack"]["profile_owner"]._governance_reader = ctx_d["orig_gov_reader"]
+    re_d = ctx_d["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_d['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx_d["mut_hdr"],
+        json={},
+    )
+    assert re_d.status_code == 200, re_d.text
+    row_d = next(r for r in re_d.json()["results"] if r["recommendation_id"] == ctx_d["rec_id"])
+    assert row_d["outcome"] == "expired"
+    assert row_d["status"] == "expired"
+    assert row_d["gateway_verified"] is True
+    ctx_d["assert_clean_r1"]("subcase_d:online_control")
+    st_d_fin = ctx_d["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_d["pid"], tenant_id="tenant-alpha"
+    )
+    assert next(r for r in st_d_fin["revisions"] if r["revision_id"] == r2_d)["state"] == "revoked"
+    assert ctx_d["stack"]["persona_client"].get(
+        f"/api/personas/{ctx_d['pid']}/tool-capability-requests/{ctx_d['req_id']}",
+        headers=ctx_d["read_hdr"],
+    ).json()["status"] == "expired"
+
+    # Subcase E: Still-valid grant survives lost response + temporary Governance outage and activates same r2 safely.
+    ctx_e = _new_ctx("valid_grant_safe_retry")
+    r2_e = ctx_e["setup_lost_response"](fail_rollback=True)
+    revs_count_e = len(
+        ctx_e["stack"]["profile_owner"].get_profile_state(
+            persona_id=ctx_e["pid"], tenant_id="tenant-alpha"
+        )["revisions"]
+    )
+    # At +1h (not expired), Gateway recovers while Governance is temporarily offline.
+    ctx_e["now_box"][0] = ctx_e["now_box"][0] + timedelta(hours=1)
+    ctx_e["stack"]["profile_owner"]._gateway_syncer = ctx_e["orig_syncer"]
+    ctx_e["stack"]["profile_owner"]._governance_reader = ctx_e["gov_offline"]
+    re_e_mid = ctx_e["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_e['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx_e["mut_hdr"],
+        json={},
+    )
+    assert re_e_mid.status_code == 200, re_e_mid.text
+    gw_e_mid = ctx_e["gw_read"]()
+    assert gw_e_mid.get("profile_revision") == ctx_e["r1"]
+    assert "pricing_run_analytics" not in set((gw_e_mid.get("tools") or {}).get("allow") or [])
+    assert "pricing_run_analytics" not in set((gw_e_mid.get("pantheon_tool_grants") or {}).keys())
+    st_e_mid = ctx_e["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_e["pid"], tenant_id="tenant-alpha"
+    )
+    assert st_e_mid["active_revision"] == ctx_e["r1"]
+    assert st_e_mid["pending_revision"] == r2_e
+    assert ctx_e["dec_id"] not in st_e_mid["revoked_decisions"]
+    assert ctx_e["stack"]["persona_client"].get(
+        f"/api/personas/{ctx_e['pid']}/tool-lifecycle/recommendations/{ctx_e['rec_id']}",
+        headers=ctx_e["read_hdr"],
+    ).json()["status"] == "applied_pending_sync"
+
+    # At +2h (still valid), Governance recovers -> pure dedup resend activates the exact same r2!
+    ctx_e["now_box"][0] = ctx_e["now_box"][0] + timedelta(hours=1)
+    ctx_e["stack"]["profile_owner"]._governance_reader = ctx_e["orig_gov_reader"]
+    r_e_ok = ctx_e["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_e['pid']}/tool-measurements/receipts",
+        headers={**ctx_e["mut_hdr"], "Idempotency-Key": "r14-e-recover"},
+        json=ctx_e["receipt_payload"],
+    )
+    assert r_e_ok.status_code == 200 and r_e_ok.json()["deduplicated"] == 1
+    st_e_fin = ctx_e["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_e["pid"], tenant_id="tenant-alpha"
+    )
+    assert st_e_fin["active_revision"] == r2_e
+    assert st_e_fin["pending_revision"] is None
+    assert len(st_e_fin["revisions"]) == revs_count_e
+    assert "pricing_run_analytics" in (st_e_fin.get("active_grants") or {})
+    gw_e_fin = ctx_e["gw_read"]()
+    assert gw_e_fin.get("profile_revision") == r2_e
+    assert "pricing_run_analytics" in set((gw_e_fin.get("tools") or {}).get("allow") or [])
+    assert "pricing_run_analytics" in set((gw_e_fin.get("pantheon_tool_grants") or {}).keys())
+    snap_e_fin = ctx_e["stack"]["cap_owner"].get_for_persona(ctx_e["pid"], "daily_cycle").model_dump(mode="json")
+    assert "pricing_run_analytics" in set(snap_e_fin.get("effective_tools") or [])
+    assert ctx_e["stack"]["persona_client"].get(
+        f"/api/personas/{ctx_e['pid']}/tool-lifecycle/recommendations/{ctx_e['rec_id']}",
+        headers=ctx_e["read_hdr"],
+    ).json()["status"] == "executed"
