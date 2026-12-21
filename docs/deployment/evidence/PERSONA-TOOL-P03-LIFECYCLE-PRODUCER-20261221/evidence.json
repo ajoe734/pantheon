@@ -229,9 +229,9 @@
       "output": "{\"schema_version\": \"p3c_tool_lifecycle_probe.v1\", \"status\": \"skipped\", \"missing_env\": [\"PANTHEON_PERSONA_API_URL\", \"PANTHEON_PROBE_PERSONA_ID\", \"PANTHEON_PROBE_TENANT_ID\", \"PANTHEON_PROBE_PERSONA_TOKEN\"]}"
     },
     "diff_budget": {
-      "command": "python3 scripts/git/diff_budget.py --base 1dc6a7578073894362b68be3942e46199e4a8f72 --head HEAD",
+      "command": "python3 scripts/git/diff_budget.py --base aee40dde1deef57e1ba1149c6e133d8446f182b2 --head HEAD",
       "exit_code": 0,
-      "summary": "production +9430/-913 (net +8517); test +12671/-4 (net +12667); docs/evidence +236/-0 (cap 400)"
+      "summary": "production +9564/-906 (net +8658); test +13739/-4 (net +13735); docs/evidence +237/-0 (cap 400)"
     }
   }
 }
