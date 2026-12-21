@@ -4,7 +4,8 @@
   "reviewer": "Antigravity",
   "issue": "trading-pulse-ledger-valuation-consistency",
   "work_package": "RC4 WP4.4",
-  "base": "9b042dd39ebf904ac3209369e4c0eed49b66734f",
+  "base": "c84978b9749816c095c54c4d02f724ef2cc13543",
+  "original_base": "9b042dd39ebf904ac3209369e4c0eed49b66734f",
   "source_commit": "d9184374d9d9618eca29138107ed94bb424600b0",
   "scope": "BFF read projection and tests only. No changes to ledger extraction, telemetry, Agora #9103 or hosted services.",
   "integration": {
@@ -12,7 +13,11 @@
     "pr": 9129,
     "candidate_head": "e8c300bca64d50994df257a2b1ee311f60808b8b",
     "join": "management_read_models/service.py _pulse_performance consumes extract_binding_ledger_performance after _project_runtime_state_telemetry_summary. Both read_strategy_runtime_truth and ManagementService.get_trading_pulse consume the corrected metrics.",
-    "responsibility": "Original task retains extractor delivery and external acceptance. After #9129 merges, sync dev, repeat the replay with the merged extractor, record results here and hand off this PR to Antigravity."
+    "responsibility": "Original task retains extractor delivery and external acceptance. PR #9131 covers the read projection and its regression tests.",
+    "extractor_merge": "cf878dab1ad276e23bd55fea2028edf6df2704e7",
+    "extractor_blob": "5d347e32116e66f2fd0739ed85564f9736595f51",
+    "branch_sync": "661c424b99236cf7abf1cc0b6cb68f8e6bb9cca8",
+    "test_commit": "bbf370d44a2e995d20f3ba8af9c82387318bbbd5"
   },
   "pre_fix": {
     "fixture": "_OperatorStore with pnl=95 and ledger_fill_count=4. Inject has_valued_sample=false, pnl=null, realized_pnl=195 and unavailable_reasons.pnl=ledger_valuation_fill_count_mismatch.",
@@ -60,21 +65,77 @@
       "pnl_ranked": true
     }
   },
+  "merged_extractor_replay": {
+    "test": "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py::test_pulse_and_strategy_replay_flat_book",
+    "fixture": "The committed test uses #9129's _replay_flat_book, SNAP and the production extractor for all three read paths, with both event orders for each case.",
+    "baseline": {
+      "method": "Run the new test with only management_read_models.service loaded from the dev base (blob fa339dadd1c30238a0efb4420d9ab5740b0af704) through importlib. Keep the merged extractor and fixture unchanged.",
+      "exit": 1,
+      "failed": 6,
+      "observed": "In both orders the 2-fill valuation leaked 95 to runtime metrics, strategy, card, group, total and ranking with no strategy reason. The four valid controls had correct totals but lacked runtime realized_pnl."
+    },
+    "passed": 6,
+    "exit": 0,
+    "mismatched": {
+      "book_fills": 4,
+      "valuation_fills": 2,
+      "raw_pnl": 95,
+      "realized_pnl": 195,
+      "runtime_pnl": null,
+      "strategy_pnl": null,
+      "strategy_metrics_as_of": null,
+      "group_coverage": 0,
+      "group_pnl": null,
+      "card_pnl": null,
+      "total_pnl": null,
+      "pnl_ranking_values": [],
+      "pulse_and_strategy_reason": "ledger_valuation_fill_count_mismatch"
+    },
+    "matched": {
+      "book_fills": 4,
+      "valuation_fills": 4,
+      "valuation_statuses": ["current", "last_valued_sample"],
+      "last_valued_sample_trigger": "marks_unavailable",
+      "realized_pnl": 195,
+      "runtime_pnl": 195,
+      "strategy_pnl": 195,
+      "strategy_metrics_as_of": "2026-12-12T02:03:00Z",
+      "group_coverage": 1,
+      "group_pnl": 195,
+      "card_pnl": 195,
+      "total_pnl": 195,
+      "pnl_ranking_values": [0.000195],
+      "ranking_basis": "return on 1000000 initial capital"
+    }
+  },
   "validation": {
     "environment": "scripts/dev/provision_python_distribution.py --venv-dir in a disposable mktemp directory",
     "controls": "Legacy scalar with unavailable valuation, last_valued_sample, no fills, missing telemetry, foreign tenants and conflicting binding claims.",
     "focused": {
-      "command": "python -m pytest -q services/control-plane/bff/tests/test_bff_b3_trading_pulse.py -k 'rejected_ledger_pnl or keeps_legacy_scalar' --tb=short --disable-warnings",
-      "passed": 5,
+      "command": "timeout 90 python -m pytest -q services/control-plane/bff/tests/test_bff_b3_trading_pulse.py -k 'replay_flat_book or rejected_ledger_pnl or keeps_legacy_scalar or operator_binding_tenant' --tb=short --disable-warnings",
+      "passed": 17,
+      "deselected": 79,
+      "warnings": 3,
       "exit": 0
     },
     "regression": {
       "command": "timeout 300 python -m pytest -q services/control-plane/bff/tests/test_{bff_b3_trading_pulse,strategy_metrics_truth,strategy_paper_results,trading_performance_ledger_book,trading_performance_account_lineage,cockpit_pnl_today_reasons,cockpit_trading_overview,cockpit_tenant_read_model}.py services/telemetry/test_runtime_summary_ledger_book.py -k 'not test_cockpit_tenant_read_model or keys_never_mix or x_tenant or last_fill_at' --tb=short --disable-warnings --durations=5",
-      "passed": 279,
+      "passed": 307,
       "subtests_passed": 4,
       "deselected": 40,
       "warnings": 3,
       "exit": 0
+    },
+    "additional_cockpit_coverage": {
+      "combined_run": "Running all nine files without the -k filter reached timeout 300 (exit 124). No results from that run count toward the totals.",
+      "selection": "Collect test_cockpit_tenant_read_model.py with pytest --collect-only -q. Exclude node IDs matching keys_never_mix|x_tenant|last_fill_at, already in regression. Run the remaining 40 in collection order, grouped 1-9, 10-25 and 26-40.",
+      "command_per_batch": "timeout 240 python -m pytest -q --tb=short --disable-warnings --durations=2 <batch node IDs>",
+      "batches": [
+        {"passed": 9, "exit": 0},
+        {"passed": 16, "exit": 0},
+        {"passed": 15, "exit": 0}
+      ],
+      "total_with_regression": {"passed": 347, "subtests_passed": 4}
     }
   },
   "runtime_impact": "Request-scoped projection only. No new reads, recurring jobs, emitters or persistent writers.",
