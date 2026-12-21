@@ -28,8 +28,8 @@ jobs:
   refresh:
     name: Taiwan Market Daily Refresh
     runs-on: ubuntu-latest
-    # 6 chip profiles x 15 min + fundamentals 15 + steady check 10 + ~9 min of earlier steps.
-    timeout-minutes: 150
+    # Worst-case ordinary dispatch: 30m lease wait + 20m KBar + 15m broker + 90m chip + 15m fundamentals + 10m steady restore = 180m, plus 30m headroom for earlier/teardown steps.
+    timeout-minutes: 210
     environment: dev
     env:
       CONTROLLER: ${{ github.workspace }}/.lease-controller

@@ -377,7 +377,7 @@ def test_refresh_fails_closed_without_steady_deploy_values(tmp_path: Path) -> No
 def test_chip_workflow_executes_every_profile_under_lease_and_preserves_failures(tmp_path):
     from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
     wf = _load_workflow()
-    assert wf['jobs']['refresh']['timeout-minutes'] == 150
+    assert wf['jobs']['refresh']['timeout-minutes'] == 210
     step = next(s for s in wf['jobs']['refresh']['steps'] if s.get('id') == 'chip_refresh')
     assert step['timeout-minutes'] == 90
     assert step['env']['SOURCE_INGEST_MAX_RECORDS'] == 500
@@ -2650,3 +2650,45 @@ def test_ordinary_dispatch_waiting_across_broker_cutoff_suppresses_broker_in_pla
     hosts = set(plan["hosts"].split(","))
     assert "storage.googleapis.com" not in hosts
     assert {"openapi.twse.com.tw", "www.tpex.org.tw", "openapi.taifex.com.tw", "www.taifex.com.tw"} <= hosts
+
+
+def test_workflow_job_timeout_preserves_steady_restore_headroom_after_contention() -> None:
+    from scripts import tw_refresh_outcome_summary as summary
+    from scripts.test_dev_tw_market_refresh import _eval_gha_expr
+
+    wf = _load_workflow()
+    job_timeout = wf["jobs"]["refresh"]["timeout-minutes"]
+    steps = {s.get("id"): s for s in wf["jobs"]["refresh"]["steps"] if s.get("id")}
+    fm = steps["finmind_refresh"]
+    non_broker_wait_min = summary.NON_BROKER_LEASE_MAX_WAIT_SECONDS // 60
+    dedicated_wait_min = summary.DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS // 60
+    preflight_min = steps["broker_preflight"]["timeout-minutes"]
+    kbar_min = steps["finmind_kbar_1m_refresh"]["timeout-minutes"]
+    ordinary_broker_min = _eval_gha_expr(
+        fm["timeout-minutes"], event_name="workflow_dispatch", schedule=None, broker_window=False, refresh_slot=""
+    )
+    dedicated_broker_min = _eval_gha_expr(
+        fm["timeout-minutes"], event_name="workflow_dispatch", schedule=None, broker_window=True, refresh_slot="broker_window"
+    )
+    chip_min = steps["chip_refresh"]["timeout-minutes"]
+    fundamentals_min = steps["finmind_fundamentals_refresh"]["timeout-minutes"]
+    steady_min = steps["steady_check"]["timeout-minutes"]
+
+    assert (non_broker_wait_min, kbar_min, ordinary_broker_min, dedicated_broker_min, chip_min, fundamentals_min, steady_min, preflight_min) == (
+        30, 20, 15, 48, 90, 15, 10, 2
+    )
+    ordinary_combined = non_broker_wait_min + kbar_min + ordinary_broker_min + chip_min + fundamentals_min + steady_min
+    assert ordinary_combined == 180
+    assert job_timeout >= ordinary_combined + 15
+    assert job_timeout - ordinary_combined == 30
+
+    morning_combined = non_broker_wait_min + chip_min + steady_min
+    afternoon_combined = non_broker_wait_min + kbar_min + fundamentals_min + steady_min
+    dedicated_combined = preflight_min + dedicated_wait_min + dedicated_broker_min + steady_min
+    dedicated_admission_combined = preflight_min + (
+        summary.DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS + summary.DEDICATED_BROKER_LEASE_BUDGET_SECONDS
+    ) / 60
+    assert morning_combined == 130 < job_timeout
+    assert afternoon_combined == 75 < job_timeout
+    assert dedicated_combined == 120 < job_timeout
+    assert dedicated_admission_combined == 127 < job_timeout

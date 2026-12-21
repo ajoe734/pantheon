@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "register_class": "RC1: A Taiwan refresh can take the shared lease between a Root's Deploy and Admit jobs (docs/operations/problem-register.md line 1145, L09)",
-  "base_dev_sha": "aa7d1b791e643c79be833e35c9f19b7b25573aeb",
+  "base_dev_sha": "302d4fc3029a12cc7fbd28f6492f5cf6a5f1bb96",
   "delivery_state": "source_and_tests_ready_for_exact_head_review",
   "independent_review": {
     "status": "pending",
@@ -73,7 +73,10 @@
       "Updated non-broker exit-75 formatters (format_deploy_blocked_summary, format_deploy_read_failure_summary, format_lease_busy_summary) to report 'no data written, source freshness unverified, next scheduled/dispatched slot will retry' while keeping dedicated broker_window summary strings unchanged.",
       "Added optional controllable-clock now= parameter to _whole_market_row() and evaluate(), added lease step validation, and added an all-skipped zero-execution guard (allowing verified preflight skips where lease=skipped with an explicit reason).",
       "Updated .github/workflows/dev-tw-market-refresh.yml lease step to default wait_seconds=1800, poll_seconds=60 and call --acquire-refresh-lease for both broker_window and non-broker slots.",
-      "Updated obsolete wait_seconds=0 assertions and added deterministic controllable-clock unit and workflow tests covering Root Deploy->Admit gap waiting, busy-holder release, 1800s timeout safety with zero writes and unverified freshness, continuation recovery, fail-closed deploy run-state read errors, and broker cutoff clamping after waiting."
+      "Updated obsolete wait_seconds=0 assertions and added deterministic controllable-clock unit and workflow tests covering Root Deploy->Admit gap waiting, busy-holder release, 1800s timeout safety with zero writes and unverified freshness, continuation recovery, fail-closed deploy run-state read errors, and broker cutoff clamping after waiting.",
+      "Review fix (AC1/3 #1): Capped broker_lease_wait_seconds() requested waits to NON_BROKER_LEASE_MAX_WAIT_SECONDS (1800s) / DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS (3600s) and added post-I/O elapsed deadline and unconditional dedicated broker cutoff rechecks at loop top and immediately before run_acquire() in acquire_refresh_lease(), preserving intentional wait_seconds=0 attempts and exact t==deadline_mono; added latency overshoot and broker cutoff tests.",
+      "Review fix (AC1/3 #2): Required broker_preflight=success plus an explicit verified read-only verify_whole_market_session() proof (--broker-preflight-proof / broker-preflight-proof.json) for skipped lease in evaluate() and the summary CLI; rejected arbitrary --step-reason 'lease=...' text and invalid/missing proofs with parametrized CLI tests.",
+      "Review fix (AC1/3 #3): Raised .github/workflows/dev-tw-market-refresh.yml jobs.refresh.timeout-minutes from 150 to 210 (30m contention wait + 20m KBar + 15m ordinary broker + 90m chip + 15m fundamentals + 10m steady restore = 180m, preserving 30m restore/overhead headroom) and added combined-budget workflow test."
     ],
     "explicitly_unchanged": [
       "Pinned lease controller commit 40b2926c4ef34a780e0cd4ff761de9966fdc1829 and SHA-256 verification",
@@ -91,38 +94,33 @@
   },
   "validation": [
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or calendar_coverage' --disable-warnings",
-      "result": "98 passed, 158 deselected in 16.96s",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or summary_cli_requires_explicit_broker_completion_proof or calendar_coverage' --disable-warnings",
+      "result": "111 passed, 158 deselected in 12.38s",
       "exit_code": 0
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "107 passed in 175.94s",
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings && timeout 60 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py::test_workflow_job_timeout_preserves_steady_restore_headroom_after_contention -q --disable-warnings",
+      "result": "107/107 existing tests passed in 180.49s (new test hit missing local import _eval_gha_expr); after adding the import, fixed test passed 1/1 in 1.42s (108/108 total)",
       "exit_code": 0
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py services/source_ingestion/tests/test_industry_classification_storage_guard.py",
-      "result": "53 passed in 109.74s",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py",
+      "result": "45 passed in 12.70s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_industry_classification_storage_guard.py",
+      "result": "8 passed in 106.07s",
       "exit_code": 0
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'tw_refresh_outcome_summary or broker or outcome_summary' --disable-warnings",
-      "result": "7 passed, 348 deselected in 17.53s",
+      "result": "7 passed, 348 deselected in 19.11s",
       "exit_code": 0
     },
     {
-      "command": "bash -n on all workflow shell steps; .venv-pantheon/bin/python3 scripts/check_storage_manifest.py; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh",
-      "result": "15/15 workflow shell steps passed bash -n; storage manifest passed=true (398 entries, 0 failures on merged origin/dev aa7d1b791e); pinned controller SHA-256 unchanged",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings <84 tests: shard_00 of remaining 158 tests in scripts/test_dev_tw_market_refresh.py>",
-      "result": "84 passed in 222.26s",
-      "exit_code": 0
-    },
-    {
-      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings <74 tests: shard_01 of remaining 158 tests in scripts/test_dev_tw_market_refresh.py>",
-      "result": "74 passed, 1 warning in 274.37s (full scripts/test_dev_tw_market_refresh.py coverage: 98 + 84 + 74 = 256/256 passed)",
+      "command": "bash -n on all 15 workflow shell steps; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh; .venv-pantheon/bin/python3 scripts/check_storage_manifest.py; git diff --check",
+      "result": "15/15 workflow shell steps passed bash -n; pinned SHA-256 unchanged (dacba81b... / cd7a574a...); storage manifest passed=true (398 entries, 0 failures); git diff --check exit 0",
       "exit_code": 0
     }
   ],

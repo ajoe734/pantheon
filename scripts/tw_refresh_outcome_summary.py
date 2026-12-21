@@ -100,14 +100,14 @@ DEFAULT_RUN_MAX_RECORDS = 500
 # Dedicated broker pre-lease admission reserves profile + restore + orchestration + lease TTL headroom.
 DEDICATED_BROKER_LEASE_BUDGET_SECONDS = 3900
 # Dedicated broker wait ceiling when a dev deploy or another holder blocks admission:
-# 3600s wait + 3900s admission + 120s preflight = 7620s (< 9000s / 150m job timeout) and keeps the
+# 3600s wait + 3900s admission + 120s preflight = 7620s (< 12600s / 210m job timeout) and keeps the
 # 11:30Z slot clear of the 13:30Z slot while still clamping strictly inside the 23:25Z quiet cutoff.
 DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS = 3600
 DEDICATED_BROKER_LEASE_MIN_POLL_SECONDS = 60
 DEDICATED_BROKER_LEASE_POLL_SECONDS = 60
 # Non-broker slots (ordinary workflow_dispatch and morning/afternoon crons) share one bounded
-# contention wait budget: 1800s wait fits inside the 150m job timeout and matches nonprod-deploy
-# acceptance wait, while polling at >= 60s bounds GITHUB_TOKEN (<= 31 reads/run) and lease CLI calls.
+# contention wait budget: 1800s wait fits inside the 210m job timeout with 30m restore/overhead headroom
+# and matches nonprod-deploy acceptance wait, while polling at >= 60s bounds GITHUB_TOKEN (<= 31 reads/run) and lease CLI calls.
 NON_BROKER_LEASE_MAX_WAIT_SECONDS = 1800
 NON_BROKER_LEASE_MIN_POLL_SECONDS = 60
 NON_BROKER_LEASE_POLL_SECONDS = 60
@@ -196,7 +196,7 @@ def broker_lease_wait_seconds(
         requested_wait = NON_BROKER_LEASE_MAX_WAIT_SECONDS if max_wait_seconds is None else int(max_wait_seconds)
         requested_poll = NON_BROKER_LEASE_POLL_SECONDS if poll_seconds is None else int(poll_seconds)
         safe_poll = max(NON_BROKER_LEASE_MIN_POLL_SECONDS, requested_poll)
-        safe_wait = max(0, requested_wait)
+        safe_wait = max(0, min(NON_BROKER_LEASE_MAX_WAIT_SECONDS, requested_wait))
         return safe_wait, safe_poll
     requested_wait = DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS if max_wait_seconds is None else int(max_wait_seconds)
     requested_poll = DEDICATED_BROKER_LEASE_POLL_SECONDS if poll_seconds is None else int(poll_seconds)
@@ -213,7 +213,8 @@ def broker_lease_wait_seconds(
     # Subtract 1s so stamp + remaining stays strictly before 22:20:00Z (<= 22:19:59Z).
     remaining = math.floor((cutoff_exclusive - stamp).total_seconds()) - 1
     safe_poll = max(DEDICATED_BROKER_LEASE_MIN_POLL_SECONDS, requested_poll)
-    safe_wait = max(0, min(requested_wait, remaining - safe_poll))
+    capped_requested = min(DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS, requested_wait)
+    safe_wait = max(0, min(capped_requested, remaining - safe_poll))
     while safe_wait > 0 and not _broker_collection_window_open(
         stamp + timedelta(seconds=safe_wait + safe_poll),
         DEDICATED_BROKER_LEASE_BUDGET_SECONDS,
@@ -469,9 +470,13 @@ def acquire_refresh_lease(
     last_blocker_kind = ""
     last_deploy_run: dict[str, str] | None = None
     last_lease_stderr = ""
+    wait_budget_exceeded = False
 
     while True:
         if dedicated and not _broker_collection_window_open(get_now(), DEDICATED_BROKER_LEASE_BUDGET_SECONDS):
+            break
+        if wait_seconds > 0 and float(get_mono()) > deadline_mono:
+            wait_budget_exceeded = True
             break
         try:
             active_deploy = check_deploy()
@@ -488,6 +493,11 @@ def acquire_refresh_lease(
                 file=sys.stderr,
             )
         else:
+            if dedicated and not _broker_collection_window_open(get_now(), DEDICATED_BROKER_LEASE_BUDGET_SECONDS):
+                break
+            if wait_seconds > 0 and float(get_mono()) > deadline_mono:
+                wait_budget_exceeded = True
+                break
             rc, stderr_text = run_acquire(cli_cmd)
             if rc == 0:
                 return 0, ""
@@ -510,6 +520,12 @@ def acquire_refresh_lease(
     if last_blocker_kind == "lease_busy":
         return 75, format_lease_busy_summary(
             last_lease_stderr,
+            schedule=slot,
+            wait_seconds=wait_seconds,
+        )
+    if wait_budget_exceeded:
+        return 75, format_lease_busy_summary(
+            "wait budget exceeded before lease acquire",
             schedule=slot,
             wait_seconds=wait_seconds,
         )
@@ -704,11 +720,50 @@ def _whole_market_row(wm: dict, *, now: datetime | None = None) -> tuple[str, st
     return status, "; ".join(parts), ok
 
 
+BROKER_PREFLIGHT_PROOF_FILENAME = "broker-preflight-proof.json"
+
+
+def _verified_broker_preflight_proof(proof: object) -> tuple[bool, str]:
+    """Validate an explicit read-only ``verify_whole_market_session()`` completion proof."""
+    if not isinstance(proof, dict):
+        return False, ""
+    if proof.get("passed") is not True:
+        return False, ""
+    if str(proof.get("status") or "").strip().lower() != "pass":
+        return False, ""
+    if proof.get("read_only") is not True:
+        return False, ""
+    trade_date_raw = str(proof.get("trade_date") or "").strip()
+    try:
+        date.fromisoformat(trade_date_raw)
+    except ValueError:
+        return False, ""
+    if str(proof.get("collection_mode") or "").strip() != "per_symbol":
+        return False, ""
+    receipt = proof.get("receipt")
+    if not isinstance(receipt, dict):
+        return False, ""
+    if str(receipt.get("status") or "").strip().lower() not in OK_WHOLE_MARKET_STATUSES:
+        return False, ""
+    if str(receipt.get("collection_mode") or "").strip() != "per_symbol":
+        return False, ""
+    coverage = proof.get("coverage")
+    if not isinstance(coverage, dict):
+        return False, ""
+    if coverage.get("partition_verified") is not True:
+        return False, ""
+    expected_symbols = coverage.get("expected_symbols")
+    if not (isinstance(expected_symbols, int) and not isinstance(expected_symbols, bool) and expected_symbols > 0):
+        return False, ""
+    return True, f"broker completion verified read-only for trade_date={trade_date_raw} ({expected_symbols} expected symbols)"
+
+
 def evaluate(
     step_outcomes: dict[str, str],
     outcomes_dir: Path,
     *,
     step_reasons: dict[str, str] | None = None,
+    broker_preflight_proof: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> tuple[list[dict[str, str]], list[str]]:
     """Return (rows, failures). Each row: kind, name, status, reason, ok."""
@@ -721,12 +776,46 @@ def evaluate(
         if not ok:
             failures.append(f"{kind} {name} ({status}{': ' + reason if reason else ''})")
 
+    proof_payload: dict[str, Any] | None
+    if broker_preflight_proof is not None:
+        proof_payload = broker_preflight_proof
+    else:
+        default_proof_path = outcomes_dir / BROKER_PREFLIGHT_PROOF_FILENAME
+        proof_payload = _read_json(default_proof_path) if default_proof_path.is_file() else None
+    proof_ok, proof_summary = _verified_broker_preflight_proof(proof_payload)
+    broker_preflight_outcome = (step_outcomes.get("broker_preflight") or "").strip().lower()
+    lease_outcome = (step_outcomes.get("lease") or "").strip().lower()
+    verified_preflight_skip = (
+        "lease" in step_outcomes
+        and lease_outcome == "skipped"
+        and broker_preflight_outcome == "success"
+        and proof_ok
+    )
+
+    if "broker_preflight" in step_outcomes:
+        bp_ok = broker_preflight_outcome in OK_STEP_OUTCOMES
+        bp_reason = (
+            proof_summary
+            if (broker_preflight_outcome == "success" and proof_ok)
+            else (reasons.get("broker_preflight", "") if bp_ok else "step outcome is not success/skipped")
+        )
+        add("step", "Check broker completion before acquiring lease", broker_preflight_outcome or "unknown", bp_reason, bp_ok)
+
     if "lease" in step_outcomes:
-        lease_outcome = (step_outcomes.get("lease") or "").strip().lower()
-        lease_reason = reasons.get("lease", "")
-        lease_ok = lease_outcome == "success" or (lease_outcome == "skipped" and bool(lease_reason))
-        if not lease_ok and not lease_reason:
-            lease_reason = "lease not acquired; no data written and source freshness unverified"
+        lease_reason = reasons.get("lease", "").strip()
+        lease_ok = lease_outcome == "success" or verified_preflight_skip
+        if verified_preflight_skip:
+            lease_reason = f"{lease_reason}; {proof_summary}" if lease_reason else proof_summary
+        elif not lease_ok:
+            if lease_outcome == "skipped":
+                suffix = "broker completion proof missing or invalid; no data written and source freshness unverified"
+                lease_reason = (
+                    f"{lease_reason}; {suffix}"
+                    if lease_reason
+                    else "lease skipped without verified broker completion proof; no data written and source freshness unverified"
+                )
+            elif not lease_reason:
+                lease_reason = "lease not acquired; no data written and source freshness unverified"
         add("step", "Acquire shared dev environment lease", lease_outcome or "unknown", lease_reason, lease_ok)
 
     for step_id, (label, files) in STEP_PROFILES.items():
@@ -781,11 +870,6 @@ def evaluate(
         for step_id in STEP_PROFILES
         if step_id in step_outcomes
     ]
-    verified_preflight_skip = (
-        "lease" in step_outcomes
-        and (step_outcomes.get("lease") or "").strip().lower() == "skipped"
-        and bool(reasons.get("lease"))
-    )
     if (
         profile_outcomes
         and all(o == "skipped" for o in profile_outcomes)
@@ -889,6 +973,7 @@ def main(argv: list[str] | None = None, *, run_date: date | None = None) -> int:
     parser.add_argument("--plan", metavar="SCHEDULE", default=None, help="print the bounded runtime plan (GITHUB_OUTPUT lines) for this cron schedule and exit")
     parser.add_argument("--finmind-token-present", action="store_true")
     parser.add_argument("--outcomes-dir", type=Path, default=None)
+    parser.add_argument("--broker-preflight-proof", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None, help="job summary file (GITHUB_STEP_SUMMARY)")
     parser.add_argument("--step", action="append", default=[], metavar="ID=OUTCOME")
     parser.add_argument("--step-reason", action="append", default=[], metavar="ID=REASON")
@@ -970,7 +1055,15 @@ def main(argv: list[str] | None = None, *, run_date: date | None = None) -> int:
         key, _, value = item.partition("=")
         if key:
             step_reasons[key] = value
-    rows, failures = evaluate(step_outcomes, args.outcomes_dir, step_reasons=step_reasons)
+    proof_arg: dict[str, Any] | None = None
+    if args.broker_preflight_proof is not None:
+        proof_arg = _read_json(args.broker_preflight_proof) or {}
+    rows, failures = evaluate(
+        step_outcomes,
+        args.outcomes_dir,
+        step_reasons=step_reasons,
+        broker_preflight_proof=proof_arg,
+    )
     text = render(rows, failures)
     if args.summary_file:
         with args.summary_file.open("a", encoding="utf-8") as fh:
