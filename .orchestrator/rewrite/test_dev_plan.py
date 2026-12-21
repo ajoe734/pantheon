@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1659,6 +1660,138 @@ def manager(monkeypatch):
     monkeypatch.syspath_prepend(os.environ["DEV_PLAN_BOARD_DIR"])
     import board
     return board
+
+
+@pytest.fixture
+def returned_scope(sandbox, monkeypatch):
+    """#9104 shape, with a real consumed queue event and one subsequent request."""
+    key = "AGORA-PLATFORM-SOURCES-LOADER-20261221"
+    files = ["services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
+             "services/source_ingestion/tests/test_steady_tick_overhead.py"]
+    task = row(key, generation=1, status="in_progress", target_repo="pantheon",
+               artifacts=["pantheon:services/source_ingestion/controller_worker.py",
+                          f"docs/deployment/evidence/{key}/evidence.json"],
+               review_notes_zh=["Retain earlier review findings"])
+    task["review_requeue_intent"] = api.new_review_requeue_intent(
+        key, 1, task["owner"], task["reviewer"], "Human/Ops", "CI failed", "2026-12-17T07:58:00Z")
+    handoffs = [{"task_id": key, "from": actor, "to": recipient, "status": "done"}
+                for actor, recipient in [("Codex", "Antigravity"), ("Antigravity", "Codex")]]
+    journal = sandbox(task, handoffs=handoffs)
+    queued = materialize_return(journal, monkeypatch)
+    monkeypatch.setattr(api, "repository_local_path", lambda *a: api.STATUS_ROOT)
+    for path in files:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).touch()
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", task["owner"])
+        owner.setattr(api, "iso_now", lambda: "2026-12-17T08:00:00Z")
+        api.command_blocker(state, [key, "Need both tests", "Human/Ops", "artifact-contract", *files])
+        api.sync_all(state, refresh_views=False)
+    before = store.load_snapshot(journal)["state"]
+    receipt = before["tasks"][0]["review_requeue_intent"]
+    assert receipt["status"] == "materialized" and receipt["queue_event_id"] == queued["event_id"]
+    assert before["handoffs"] == handoffs and before["blockers"][0]["requested_artifacts"] == files
+    return journal, before, files
+
+
+def test_returned_scope_transaction(returned_scope, monkeypatch):
+    journal, before, files = returned_scope
+    source, = before["tasks"]
+    history = api.load_logs()
+    digest = api.task_mutation_cas_digest(source)
+    changes = dict(artifacts=source["artifacts"] + files, next="Repair both tests")
+    with transaction() as (state, events):
+        revise(state, changes, expected_sha256=digest, resolve_scope=True)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    after = store.load_snapshot(journal)["state"]
+    saved, = after["tasks"]
+    expected = source | changes | dict(status="in_progress", generation=2, last_update=saved["last_update"])
+    receipt = expected.pop("review_requeue_intent")
+    expected.pop("waiting_for")
+    assert saved == expected and after["handoffs"] == before["handoffs"]
+    issue, = after["blockers"]
+    assert issue == before["blockers"][0] | dict(status="resolved", resolved_at=issue["resolved_at"])
+    logs = api.load_logs()
+    assert logs[:-1] == history and logs[-1]["type"] == "dev_plan_revised"
+    event = logs[-1]
+    assert event["expected_sha256"] == digest and event["result_sha256"] == api.task_mutation_cas_digest(saved)
+    assert event["changes"]["review_requeue_intent"] == [receipt, None]
+    assert event["changes"]["generation"] == [1, 2]
+    assert [e["review_requeue_intent"] for e in history if e["type"] == "review_requeue_materialized"] == [receipt]
+    assert any(e["state"]["tasks"] == [source] for e in store.load_events(journal))
+    refused(journal, changes, expected_sha256=digest, resolve_scope=True)
+    queued = assert_one_launch(journal, monkeypatch)
+    assert queued["task_generation"] == 2 and set(files) <= set(queued["target_files"])
+    assert not queued.get("review_requeue_intent_id") and queued["event_key"] != receipt["event_key"]
+
+
+@pytest.mark.parametrize("deny", [
+    "pending", "review_decision_intent", "operator_pause", "lease", "partial", "prose",
+    "wrong_owner", "wrong_generation", "handoff", "second_blocker", "writer",
+])
+def test_returned_scope_refuses_unsafe_resume(returned_scope, sandbox, deny):
+    _, before, files = returned_scope
+    task, = before["tasks"]
+    issue, = before["blockers"]
+    receipt = task["review_requeue_intent"]
+    runtime = {}
+    if deny == "pending":
+        receipt["status"] = "pending"
+        for field in ("queue_event_id", "event_key", "materialized_at"):
+            del receipt[field]
+    elif deny == "review_decision_intent":
+        task[deny] = {"nonce": "pending"}
+    elif deny == "operator_pause":
+        task[deny] = True
+    elif deny == "lease":
+        runtime["worker_worktrees"] = {"leases": {task["id"]: dict(task_id=task["id"], active=True)}}
+    elif deny == "partial":
+        files = files[:1]
+    elif deny == "prose":
+        issue["message"] = " ".join(issue.pop("requested_artifacts"))
+    elif deny == "wrong_owner":
+        receipt["owner"] = "Codex2"
+    elif deny == "wrong_generation":
+        issue["task_generation"] = 2
+    elif deny == "handoff":
+        before["handoffs"][0]["status"] = "pending"
+    elif deny == "second_blocker":
+        before["blockers"].append(dict(issue, message="Separate decision"))
+    elif deny == "writer":
+        before["tasks"].append(row("peer", status="in_progress", artifacts=[files[-1]]))
+    journal = sandbox(*before["tasks"], blockers=before["blockers"], handoffs=before["handoffs"], runtime=runtime)
+    refused(journal, dict(artifacts=task["artifacts"] + files, next="Repair both tests"), resolve_scope=True)
+
+
+def test_external_board_returned_scope(returned_scope, monkeypatch, tmp_path):
+    board = manager(monkeypatch)
+    from plan import digest, revision
+    import recovery_evidence
+
+    journal, before, files = returned_scope
+    source, = before["tasks"]
+    key = source["id"]
+    assert recovery_evidence.historical(api, before, source)
+    plan = dict(id=key, include=files, resume=True, next="Repair both tests", reason="Admit omitted tests",
+                cleared={"1-" + digest(before["blockers"][0])[:12]: "Both requested tests verified"})
+    expected = {key: revision(before, key)}
+    # Only the observed external adapter is expected to refuse nonempty include.
+    adapter = hashlib.sha256(Path(recovery_evidence.__file__).read_bytes()).hexdigest()
+    if adapter == "7c981622bb916875dcfb1d1a8521dc6ea8bdc8bbbc7ba215456a27a981553ea6":
+        history = api.load_logs()
+        with pytest.raises(ValueError, match="retain active or unverified return") as denial:
+            board.commit(config(tmp_path), expected, [plan])
+        frames = [frame.name for frame in denial.traceback]
+        assert "bind_return" in frames and "apply_dev_plan" not in frames
+        assert store.load_snapshot(journal)["state"] == before and api.load_logs() == history
+        return
+    result = board.commit(config(tmp_path), expected, [plan])
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"] == [result[key]] and result[key]["artifacts"] == source["artifacts"] + files
+    assert result[key]["generation"] == 2 and result[key]["status"] == "in_progress"
+    assert "review_requeue_intent" not in result[key] and saved["blockers"][0]["status"] == "resolved"
+    assert_one_launch(journal, monkeypatch)
 
 
 @pytest.mark.parametrize("path", ["tests/test_previous.py", "docs/operations/storage-manifest.json"])
