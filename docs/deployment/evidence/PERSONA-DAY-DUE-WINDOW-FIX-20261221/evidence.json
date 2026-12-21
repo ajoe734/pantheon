@@ -6,10 +6,12 @@
   "depends_on": [
     "FIX-EVOLUTION-OWNER-SOURCES-20261221"
   ],
-  "base_sha": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
+  "base_sha": "aa7d1b791e643c79be833e35c9f19b7b25573aeb",
   "anchor_commits": {
     "original": "688181c12230c5951ae5f47fb90d9ac241ccb900",
-    "rebased": "2a80ee4469cc5408dd48622309da34d2b42febe0"
+    "rebased": "2a80ee4469cc5408dd48622309da34d2b42febe0",
+    "all_skipped_pending": "010d22713f70eeabd36c8adfaa46f5ba3bbeb423",
+    "sync_origin_dev": "4a4659f6ca2cd056f3d61e79f63932c0f080cf5b"
   },
   "inherited_merges": {
     "FIX-EVOLUTION-OWNER-SOURCES-20261221": {
@@ -32,24 +34,26 @@
     "acceptance/README.md",
     "scripts/dev_acceptance_stage.py",
     "scripts/test_acceptance_workflows_truthful.py",
+    "scripts/test_dev_acceptance_stage.py",
     "docs/deployment/evidence/PERSONA-DAY-DUE-WINDOW-FIX-20261221/evidence.json"
   ],
   "source_blobs": {
-    ".github/workflows/dev-state-probes-acceptance.yml": "b0ac95c0aa6f9746468b1302d0db4cf6d828b8ba",
-    "acceptance/README.md": "dee8ff8a89f0c11eaf4db6459459a476a1253bea",
-    "scripts/dev_acceptance_stage.py": "e179e9fc0621aefe932e57f7fc3cef0e55967589",
-    "scripts/test_acceptance_workflows_truthful.py": "5cf3c2e17ddc6200eca747a03522d109bcfbfe08"
+    ".github/workflows/dev-state-probes-acceptance.yml": "906de067db324388ee0f617f2a7e1cb887eed184",
+    "acceptance/README.md": "cee8b6f4afd022843453aec5a5fd3303bdd6c7e9",
+    "scripts/dev_acceptance_stage.py": "1294ef89a9ec2eaee73e638bfab39671ca25efa0",
+    "scripts/test_acceptance_workflows_truthful.py": "379fbf5060a650b31ee7d63d050ffe55031d04e2",
+    "scripts/test_dev_acceptance_stage.py": "8dc5e6aecbc169d299b6ddeb5b07febe9834a80f"
   },
   "readme_alignment": {
     "source_of_truth": "acceptance/persona_day.py (lines 121-140) and services/control-plane/cron/workflows.py PERSONA_DAILY_CYCLE_WORKFLOW ('0 10 * * 1-5')",
     "workflow": ".github/workflows/persona-day-acceptance.yml cron '30 11 * * 1-5'",
-    "summary": "acceptance/README.md removes the stale previous-calendar-UTC-day wording and states the weekday 10:00 UTC schedule (Monday-Friday including weekday TWSE market holidays), the 45-minute settling window ending 10:45 UTC, fallback to the latest prior scheduled weekday before 10:45 UTC or on weekends, cycle_day / cycle_due_at_utc reporting, daily_cycle_cron_job failure on missing weekday packets including TWSE holidays, and separate state verdict counts/summary."
+    "summary": "acceptance/README.md removes the stale previous-calendar-UTC-day wording and states the weekday 10:00 UTC schedule (Monday-Friday including weekday TWSE market holidays), the 45-minute settling window ending 10:45 UTC, fallback to the latest prior scheduled weekday before 10:45 UTC or on weekends, cycle_day / cycle_due_at_utc reporting, daily_cycle_cron_job failure on missing weekday packets including TWSE holidays, separate state verdict counts/summary, and pending (all_probes_skipped) when all state probes skip (exit 77)."
   },
   "verdict_and_execution_separation": {
-    "stage_verdict_json": "scripts/dev_acceptance_stage.py build_state_verdict emits counts (passed, failed, skipped, optional other, total) and explicit skipped[] list alongside probes[] and failed[]. Existing verdict_status() semantics for exit 77 are preserved so test_state_reasons_survive_real_subprocess_clipping stays green.",
-    "github_output_and_summary": "dev_acceptance_stage.py state writes acceptance, passed_count, failed_count, skipped_count to GITHUB_OUTPUT and appends state_summary_markdown listing counts, failed probes, skipped probes (explicitly marked not passed), servedPair/probeRevision, and advisory exit 0 posture.",
-    "missing_verdict_and_nonzero_exit": "dev-state-probes-acceptance.yml captures stage_rc and verdict_present (non-empty verdict file). If stage_rc != 0 or verdict_present != true, both the state step error summary and the post-upload summary force effective_verdict to 'unavailable' even if a stale acceptance output were present.",
-    "upload_separation": "The upload-artifact step has id 'upload', and the always() post-upload summary step reports UPLOAD_OUTCOME separately from stage exit code, verdict file presence, effective state verdict, and passed/failed/skipped counts."
+    "stage_verdict_json": "scripts/dev_acceptance_stage.py state_verdict_status() and build_state_verdict() classify an all-skipped state probe run (skipped == total > 0, passed == 0, failed == 0) as acceptance='pending' with pendingReason='all_probes_skipped' and non-empty pendingDetail, emit counts (passed, failed, skipped, optional other, total) and explicit skipped[] alongside probes[] and failed[], and preserve single/partial skipped, failure-first precedence, advisory exit 0, and release-mode verdict_status() semantics.",
+    "github_output_and_summary": "dev_acceptance_stage.py state writes acceptance, pending_reason, passed_count, failed_count, skipped_count to GITHUB_OUTPUT and renders state_summary_markdown showing acceptance (including pending with all_probes_skipped reason), counts, failed probes, skipped probes (explicitly marked not passed), servedPair/probeRevision, and advisory exit 0 posture.",
+    "workflow_defense_in_depth": "dev-state-probes-acceptance.yml captures stage_rc and verdict_present (non-empty verdict file), passes PENDING_REASON into the always() post-upload summary step, forces effective_verdict to 'unavailable' on non-zero stage exit or missing verdict file, forces 'pending' ('all_probes_skipped') if STATE_VERDICT=='passed' with PASSED_COUNT==0, FAILED_COUNT==0, SKIPPED_COUNT!=0, and reports UPLOAD_OUTCOME separately from the state verdict.",
+    "regression_tests": "scripts/test_acceptance_workflows_truthful.py covers mixed, partial-skip, all-skipped, end-to-end stage.main(state) plus workflow post-upload Bash summary, and release-mode verdict_status; scripts/test_dev_acceptance_stage.py:test_state_reasons_survive_real_subprocess_clipping asserts pending/all_probes_skipped, pendingDetail, skipped[], and empty failed[] for exit 77 while preserving reasonCodes, exit_code, detail, and redaction checks."
   },
   "runtime_budget": {
     "new_recurring_jobs": 0,
@@ -62,34 +66,34 @@
       "batch": 1,
       "command": "timeout -k 10 180 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short acceptance/test_persona_day.py services/control-plane/bff/tests/test_persona_cycle_views.py",
       "exit_code": 0,
-      "result": "111 passed, 3 warnings in 36.00s"
+      "result": "111 passed, 3 warnings in 41.72s"
     },
     {
       "batch": 2,
       "command": "timeout -k 10 240 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_build_research_alpha_owner_export.py scripts/test_dev_state_probe_shallow_ancestry.py",
       "exit_code": 0,
-      "result": "168 passed, 2 warnings in 79.69s"
+      "result": "169 passed, 2 warnings in 83.22s (0:01:23)"
     },
     {
       "batch": 3,
       "command": "timeout -k 10 300 \"$PANTHEON_PY\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_stage.py -k \"not paper_ledger_replacement_continuity\"",
       "exit_code": 0,
-      "result": "159 passed, 294 deselected, 1 warning in 52.11s"
+      "result": "159 passed, 294 deselected, 1 warning in 41.47s"
     },
     {
       "batch": 4,
-      "command": "\"$PANTHEON_PY\" -c \"import yaml, pathlib; yaml.safe_load(pathlib.Path('.github/workflows/dev-state-probes-acceptance.yml').read_text(encoding='utf-8')); print('yaml ok')\"",
+      "command": "\"$PANTHEON_PY\" -c \"import yaml, pathlib; yaml.safe_load(pathlib.Path('.github/workflows/dev-state-probes-acceptance.yml').read_text(encoding='utf-8')); print('yaml ok')\" && git diff --check origin/dev...HEAD && git diff --check && python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "yaml ok"
+      "result": "yaml ok; diff --check exit 0; diff_budget exit 0 (pre-evidence-refresh: production +147/-6 net +141, test +386/-0 net +386, docs/evidence +107/-4 net +103); persona_day verbatim; #9099 and #9102 ancestors verified"
     }
   ],
   "validation_summary": {
-    "distinct_passed": 438,
+    "distinct_passed": 439,
     "failed": 0,
     "skipped": 0,
     "deselected": 294,
     "excluded": "294 unrelated paper_ledger_replacement_continuity cases"
   },
   "residual_findings": [],
-  "delivery_state_note": "Source, workflow, README, tests, and evidence are deterministically verified locally against origin/dev (0785d434fc484dfcdbdc3a9e3234918fc41787d0) containing PR #9099 and PR #9102. Hosted dev deployment and read-only workflow observation remain separate post-merge delivery states (merged -> deployed -> accepted); no hosted mutation or acceptance claim is made here."
+  "delivery_state_note": "Source, workflow, README, tests, and evidence are deterministically verified locally against origin/dev (aa7d1b791e643c79be833e35c9f19b7b25573aeb) containing PR #9099 and PR #9102. Hosted dev deployment and read-only workflow observation remain separate post-merge delivery states (merged -> deployed -> accepted); no hosted mutation or acceptance claim is made here."
 }
