@@ -992,15 +992,19 @@ def test_plugin_120_rejects_mismatched_pins(field, value, code):
     assert refused.status_code == 422 and _reason(refused)[0] == "library_schema_or_registry_incompatible"
 
 
-def test_plugin_120_library_runtime_lifecycle():
-    from ...auth.policy import bff_error
+def test_v5_registry_preserves_v4_and_adds_only_the_reviewed_graph():
     from ..widget_registry import approved_plugin_release, load_registry
-    from ..widget_runtime_records import MemoryPluginRuntimeRecordStore, compute_artifact_digest
-    from ..widget_runtime_status import create_widget_runtime_status_router
-    from .library_test_support import Clock, h, idem, make_app, make_workspace
-    from .store import TradingRoomStore
+    from ..widget_runtime_records import compute_artifact_digest
 
+    previous, _ = load_registry(_V4)
     entries, checksum = load_registry(_V5)
+    assert checksum == "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
+    pin = {k: v for k, v in _plugin_pin("1.2.0").items() if k != "plugin_id"}
+    pin["source_digest"] = _ARTIFACT_120["source_digest"]
+    expected = previous["candidate_funnel"]["plugin"]
+    expected.update(pin)
+    expected["approved_versions"].append(pin)
+    assert entries == previous
     desc = entries["candidate_funnel"]["plugin"]
     for version, digest in _PLUGIN_DIGESTS.items():
         release = approved_plugin_release(desc, version)
@@ -1008,6 +1012,15 @@ def test_plugin_120_library_runtime_lifecycle():
     assert desc["source_digest"] == _ARTIFACT_120["source_digest"]
     assert compute_artifact_digest(_ARTIFACT_120) == _PLUGIN_DIGESTS["1.2.0"]
     assert _create(_client(), _plugin_widget("1.2.0", registry=_V4)).status_code == 422
+
+
+@pytest.mark.parametrize("previous_registry", [_V4, _V5])
+def test_plugin_120_library_runtime_lifecycle(previous_registry):
+    from ...auth.policy import bff_error
+    from ..widget_runtime_records import MemoryPluginRuntimeRecordStore
+    from ..widget_runtime_status import create_widget_runtime_status_router
+    from .library_test_support import Clock, h, idem, make_app, make_workspace
+    from .store import TradingRoomStore
 
     clock, store = Clock("2026-12-21T00:00:00Z"), TradingRoomStore()
     records = MemoryPluginRuntimeRecordStore(clock=clock)
@@ -1019,7 +1032,7 @@ def test_plugin_120_library_runtime_lifecycle():
     )
     records.review_proposal("test-funnel", decision="approved", reviewer_id="test-peer", review_decision_ref="test://review")
     records.register_release_state(proposal_id="test-funnel", registry_version=_V5,
-                                   registry_checksum=checksum, actor_id="test-release", initial_state="active")
+                                   registry_checksum=_checksum(_V5), actor_id="test-release", initial_state="active")
     client = make_app(store, clock)
     client.app.include_router(create_widget_runtime_status_router(
         extract_identity=lambda _: {"user_id": "u1", "tenant_id": "t1", "session_id": "s-u1", "roles": []},
@@ -1040,7 +1053,9 @@ def test_plugin_120_library_runtime_lifecycle():
         lock = published["dependencyLock"]
         pin = payload["dependencyPins"]["plugin"]
         assert lock["plugins"] == [{"widget_type": "candidate_funnel", **pin}]
-        assert lock["registry"] == {"registry_version": _V5, "registry_checksum": checksum}
+        registry = payload["registryVersion"]
+        checksum = _checksum(registry)
+        assert lock["registry"] == {"registry_version": registry, "registry_checksum": checksum}
         assert data["installation"]["dependencyLock"] == lock
         reloaded = client.get(f"/bff/agora/trading-room/workspaces/{wid}", headers=h())
         assert reloaded.status_code == 200, reloaded.text
@@ -1052,7 +1067,7 @@ def test_plugin_120_library_runtime_lifecycle():
             installed_ids.append(widget["id"])
             assert widget["plugin"] == payload["plugin"]
             assert widget["dependencyPins"] == payload["dependencyPins"]
-            assert (widget["registryVersion"], widget["registryChecksum"]) == (_V5, checksum)
+            assert (widget["registryVersion"], widget["registryChecksum"]) == (registry, checksum)
         widget_id, reloaded_id = installed_ids
         assert widget_id == reloaded_id
         assert status(wid, previous_revision, widget_id).status_code == 409
@@ -1065,7 +1080,7 @@ def test_plugin_120_library_runtime_lifecycle():
 
     # Legacy catalog pins are source-only. Admission cannot create an active graph record.
     ws = make_workspace(client)
-    old = _plugin_widget("1.1.0", registry=_V5)
+    old = _plugin_widget("1.1.0", registry=previous_registry)
     new = _plugin_widget("1.2.0", registry=_V5)
     created = _create(client, old)
     first = _publish(client, created).json()["data"]["release"]
@@ -1102,6 +1117,7 @@ def test_plugin_120_drift_checks_the_pin_selected_by_runtime():
     desc = load_registry(_V5)[0]["candidate_funnel"]["plugin"]
     assert not _plugin_release_drift(desc)
     assert _plugin_release_drift(dict(desc, artifact_digest=desc["source_digest"]))
+    assert _plugin_release_drift(dict(desc, source_digest="sha256:" + "0" * 64))
     for version in ("1.1.0", "1.2.0"):
         conflict = {**_plugin_pin(version), "host_api_version": "1.0.1"}
         assert _plugin_release_drift(dict(desc, approved_versions=[*desc["approved_versions"], conflict]))

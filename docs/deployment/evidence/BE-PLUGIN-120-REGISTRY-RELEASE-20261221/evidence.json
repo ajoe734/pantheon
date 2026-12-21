@@ -1,0 +1,93 @@
+{
+  "task_id": "BE-PLUGIN-120-REGISTRY-RELEASE-20261221",
+  "owner": "Codex2",
+  "scope": "Source release only. No hosted activation, deployment or acceptance.",
+  "frontend": {
+    "repo": "ajoe734/execute-plans",
+    "pr": 1247,
+    "candidate_sha": "080f61948b4da67eaeedeb24bdf127ced39ae5ad",
+    "merge_sha": "7f026ba82688f979f13ee1602fe02a24e888c009",
+    "evidence_blob": "23827805445cf0c1b5796df17444704aeacae428",
+    "emission_sha": "d82926295fbafabb3ac7c22ecef60aeef1bb289c",
+    "d1_reviewer": "Antigravity",
+    "source_digest": "sha256:dc8f569bb91b35f7c43e40cd19f8bd0e27f979acf6ce5122a2a85b9eca961381",
+    "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
+    "build_manifest_sha256": "bbbd405f9bb636718a1506df9eaf7c37e851cfb6920e94321b8c282bf858e388",
+    "plugin_manifest": {
+      "manifest_version": "plugin_build_manifest.v2",
+      "catalog_version": "widget_plugin_catalog.v1",
+      "host_api_version": "1.0.0",
+      "artifacts": [
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.0.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js",
+              "kind": "js",
+              "bytes": 1365,
+              "sha256": "5421e4504dc61a78b2667d50289f5e6e89d5e55e7e006f6a7fce237136c88324"
+            }
+          ]
+        },
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.1.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js",
+              "kind": "js",
+              "bytes": 1414,
+              "sha256": "fb3e18b7c88a7c336de31ef31968f3d276c503598993b46518281b9d4ed33db8"
+            }
+          ]
+        },
+        {
+          "manifest_version": "1.0",
+          "plugin_id": "candidate-funnel-bars",
+          "plugin_version": "1.2.0",
+          "host_api_version": "1.0.0",
+          "source_digest": "sha256:dc8f569bb91b35f7c43e40cd19f8bd0e27f979acf6ce5122a2a85b9eca961381",
+          "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+          "entry": "assets/candidateFunnelBars.1.2.0-BDrYeT-0.js",
+          "files": [
+            {
+              "path": "assets/candidateFunnelBars.1.2.0-BDrYeT-0.js",
+              "kind": "js",
+              "bytes": 1566,
+              "sha256": "69af1d24f00afbd59e526a35c760384ea39c91b1f1f8a6c45714917afa8ca8e6"
+            }
+          ]
+        }
+      ],
+      "integrity": {
+        "candidate-funnel-bars@1.0.0": {
+          "assets/candidateFunnelBars.1.0.0-BZws_NvZ.js": "sha384-FFWMIEmSsISoM4A0JjJZj4/8QCiOksO8rKFZ5hEoe8WaTmykD88LGnscsHuyeJ2b"
+        },
+        "candidate-funnel-bars@1.1.0": {
+          "assets/candidateFunnelBars.1.1.0-Bxuy7q-4.js": "sha384-mOD9uVV4sJjNyO4+d5L53FzPIwQuMLxehpCisn83P4t4aVDs1jLpQwEMuFMzgDMq"
+        },
+        "candidate-funnel-bars@1.2.0": {
+          "assets/candidateFunnelBars.1.2.0-BDrYeT-0.js": "sha384-st2JXqmXwj0lOZ6b14qHX39Av23dLHhyJzyfa9fPtMQtM2rlVMOrLPhBpUuADcKk"
+        }
+      }
+    }
+  },
+  "registry": {
+    "registry_version": "widget_registry.v5",
+    "file": "widget_registry.v5.json",
+    "sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b",
+    "state": "active",
+    "created_at": "2026-12-21T00:00:00Z"
+  }
+}
