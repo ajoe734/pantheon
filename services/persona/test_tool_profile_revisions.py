@@ -10,6 +10,7 @@ import copy
 import json
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -2639,7 +2640,11 @@ def test_p03_sync_gateway_exception_preserves_terminal_p1_and_invalidates_pendin
         )
     assert exc_sync.value.status_code == 409
     assert exc_sync.value.reason == "request_rejected_during_sync"
-    assert calls["n"] == 1
+    assert calls["n"] == 2
+    gw_after = env["gw"].lookup("persona-alpha")
+    assert gw_after is not None
+    assert "market_data_get_snapshot" not in gw_after["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_after.get("pantheon_tool_grants", {})
 
     # P1 status must remain rejected (never overwritten back to applied).
     assert req_owner.get(
@@ -2673,3 +2678,432 @@ def test_p03_sync_gateway_exception_preserves_terminal_p1_and_invalidates_pendin
         tenant_id="tenant-alpha",
         request_id=req_id,
     )["status"] == "rejected"
+
+
+def test_p03_cas_conflict_with_concurrent_status_rejection_protects_terminal_both_interleavings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-3 defect 1: atomic P1 CAS protects terminal status across both /status interleavings."""
+    from services.persona import tool_lifecycle_governance as tlg
+    from services.persona.tool_profile_revisions import ToolProfileRevisionError
+
+    env = _build_stack(tmp_path, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_owner = env["profile_owner"].requests
+    orig_syncer = env["profile_owner"]._gateway_syncer
+    orig_cas = req_owner.records.compare_and_set
+
+    def _prepare_pending(run_ref: str, idem: str) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="market_data_get_snapshot",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = run_ref
+        tcr = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": idem},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        req_id = tcr_doc["request_id"]
+        dec_id = tcr_doc["governance_decision_id"]
+        gs = _make_grant_scope(tcr_doc, tools=["market_data_get_snapshot"], tool_version="1.0.9")
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr_doc, grant_scope=gs).status_code == 200
+        applied, _ = env["profile_owner"].apply_approved_decision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            request_id=req_id,
+            decision_id=dec_id,
+            expected_base_revision=env["base_rev"],
+            actor_id="admin-1",
+        )
+        return req_id, dec_id, applied["revision_id"]
+
+    # Interleaving A: /status writes rejected and pauses BEFORE _tombstone_pending_revision_for_request_or_decision.
+    req_a, dec_a, rev_a = _prepare_pending("ptr-run-cas-a", "p03-cas-a")
+    orig_tombstone = tlg._tombstone_pending_revision_for_request_or_decision
+    status_wrote_rejected = threading.Event()
+    release_tombstone = threading.Event()
+    status_result: dict[str, Any] = {}
+    cas_injected_a = {"done": False}
+    status_thread: threading.Thread | None = None
+
+    def _paused_tombstone(*args: Any, **kwargs: Any) -> bool:
+        if kwargs.get("request_id") == req_a:
+            status_wrote_rejected.set()
+            release_tombstone.wait(timeout=10.0)
+        return orig_tombstone(*args, **kwargs)
+
+    def _post_status_rejected_a() -> None:
+        resp = env["persona_client"].post(
+            f"/api/personas/persona-alpha/tool-capability-requests/{req_a}/status",
+            headers=admin_hdr,
+            json={"status": "rejected", "reason": "concurrent_reject_paused"},
+        )
+        status_result["status_code"] = resp.status_code
+        status_result["body"] = resp.json()
+
+    def _cas_with_interleaving_a(key: str, expected: Any, new_val: Any) -> tuple[bool, Any]:
+        nonlocal status_thread
+        if (
+            not cas_injected_a["done"]
+            and key == req_a
+            and isinstance(new_val, dict)
+            and new_val.get("status") == "applied"
+            and new_val.get("apply_last_error")
+        ):
+            cas_injected_a["done"] = True
+            status_thread = threading.Thread(target=_post_status_rejected_a, daemon=True)
+            status_thread.start()
+            assert status_wrote_rejected.wait(timeout=10.0), "status thread did not reach tombstone pause"
+        return orig_cas(key, expected, new_val)
+
+    def _timeout_syncer(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise TimeoutError("gateway timed out before CAS")
+
+    monkeypatch.setattr(tlg, "_tombstone_pending_revision_for_request_or_decision", _paused_tombstone)
+    req_owner.records.compare_and_set = _cas_with_interleaving_a
+    env["profile_owner"]._gateway_syncer = _timeout_syncer
+
+    try:
+        with pytest.raises(ToolProfileRevisionError) as exc_a:
+            env["profile_owner"].sync_and_activate_revision(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                revision_id=rev_a,
+                decision_id=dec_a,
+                actor_id="admin-1",
+            )
+        assert exc_a.value.status_code == 409
+        assert exc_a.value.reason == "request_rejected_during_sync"
+        assert cas_injected_a["done"] is True
+
+        # BEFORE releasing /status tombstone: P1 stays rejected and pending revision is already revoked.
+        assert req_owner.get(persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a)["status"] == "rejected"
+        st_a1 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+        assert st_a1["active_revision"] == env["base_rev"]
+        assert st_a1["pending_revision"] is None
+        assert dec_a in st_a1["revoked_decisions"]
+        assert next(r for r in st_a1["revisions"] if r["revision_id"] == rev_a)["state"] == "revoked"
+
+        # Restore healthy Gateway and retry sync BEFORE releasing /status -> must fail closed.
+        env["profile_owner"]._gateway_syncer = orig_syncer
+        with pytest.raises(ToolProfileRevisionError) as exc_a_retry:
+            env["profile_owner"].sync_and_activate_revision(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                revision_id=rev_a,
+                decision_id=dec_a,
+                actor_id="admin-1",
+            )
+        assert exc_a_retry.value.status_code == 409
+        assert exc_a_retry.value.reason == "approval_revoked"
+        gw_a = env["gw"].lookup("persona-alpha")
+        assert gw_a is not None
+        assert "market_data_get_snapshot" not in gw_a["tools"]["allow"]
+        assert "market_data_get_snapshot" not in gw_a.get("pantheon_tool_grants", {})
+        assert env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")["active_revision"] == env["base_rev"]
+    finally:
+        release_tombstone.set()
+        if status_thread is not None:
+            status_thread.join(timeout=10.0)
+            assert not status_thread.is_alive()
+        req_owner.records.compare_and_set = orig_cas
+        monkeypatch.setattr(tlg, "_tombstone_pending_revision_for_request_or_decision", orig_tombstone)
+
+    assert status_result["status_code"] == 200
+    assert status_result["body"]["status"] == "rejected"
+    assert req_owner.get(persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a)["status"] == "rejected"
+    st_a_final = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_a_final["active_revision"] == env["base_rev"]
+    assert st_a_final["pending_revision"] is None
+
+    # Interleaving B: /status returns completely (HTTP 200 rejected) before original CAS runs.
+    req_b, dec_b, rev_b = _prepare_pending("ptr-run-cas-b", "p03-cas-b")
+    cas_injected_b = {"done": False}
+
+    def _cas_with_interleaving_b(key: str, expected: Any, new_val: Any) -> tuple[bool, Any]:
+        if (
+            not cas_injected_b["done"]
+            and key == req_b
+            and isinstance(new_val, dict)
+            and new_val.get("status") == "applied"
+            and new_val.get("apply_last_error")
+        ):
+            cas_injected_b["done"] = True
+            resp = env["persona_client"].post(
+                f"/api/personas/persona-alpha/tool-capability-requests/{req_b}/status",
+                headers=admin_hdr,
+                json={"status": "rejected", "reason": "concurrent_reject_completed"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["status"] == "rejected"
+        return orig_cas(key, expected, new_val)
+
+    req_owner.records.compare_and_set = _cas_with_interleaving_b
+    env["profile_owner"]._gateway_syncer = _timeout_syncer
+    try:
+        with pytest.raises(ToolProfileRevisionError) as exc_b:
+            env["profile_owner"].sync_and_activate_revision(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                revision_id=rev_b,
+                decision_id=dec_b,
+                actor_id="admin-1",
+            )
+        assert exc_b.value.status_code == 409
+        assert exc_b.value.reason == "request_rejected_during_sync"
+        assert cas_injected_b["done"] is True
+    finally:
+        req_owner.records.compare_and_set = orig_cas
+        env["profile_owner"]._gateway_syncer = orig_syncer
+
+    assert req_owner.get(persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_b)["status"] == "rejected"
+    st_b = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_b["active_revision"] == env["base_rev"]
+    assert st_b["pending_revision"] is None
+    assert dec_b in st_b["revoked_decisions"]
+    with pytest.raises(ToolProfileRevisionError) as exc_b_retry:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=rev_b,
+            decision_id=dec_b,
+            actor_id="admin-1",
+        )
+    assert exc_b_retry.value.status_code == 409
+    assert exc_b_retry.value.reason == "approval_revoked"
+    gw_b = env["gw"].lookup("persona-alpha")
+    assert gw_b is not None
+    assert "market_data_get_snapshot" not in gw_b["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_b.get("pantheon_tool_grants", {})
+
+
+def test_p03_gateway_write_lost_response_rejection_restores_safe_revision_and_retries_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-3 defect 2: Gateway write + lost response + rejection restores safe rev and retries failures."""
+    from services.persona.tool_profile_revisions import ToolProfileRevisionError
+
+    env = _build_stack(tmp_path, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    orig_syncer = env["profile_owner"]._gateway_syncer
+
+    def _apply_pending(tool_name: str, tool_ver: str, run_ref: str, idem: str, base_rev: str) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = run_ref
+        tcr = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": idem},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        req_id = tcr_doc["request_id"]
+        dec_id = tcr_doc["governance_decision_id"]
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr_doc, grant_scope=gs).status_code == 200
+        applied, _ = env["profile_owner"].apply_approved_decision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            request_id=req_id,
+            decision_id=dec_id,
+            expected_base_revision=base_rev,
+            actor_id="admin-1",
+        )
+        return req_id, dec_id, applied["revision_id"]
+
+    # Case 1: Gateway write succeeds, /status rejects, TimeoutError raised -> immediate restore removes tool.
+    req_1, dec_1, rev_1 = _apply_pending("market_data_get_snapshot", "1.0.9", "ptr-run-gw1", "p03-gw-lost-1", env["base_rev"])
+    calls_1 = {"n": 0}
+
+    def _write_reject_timeout_1(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_1["n"] += 1
+        if calls_1["n"] == 1:
+            orig_syncer(persona_dict, **kw)
+            dirty = env["gw"].lookup("persona-alpha")
+            assert dirty is not None
+            assert "market_data_get_snapshot" in dirty["tools"]["allow"]
+            assert "market_data_get_snapshot" in dirty.get("pantheon_tool_grants", {})
+            r_rej = env["persona_client"].post(
+                f"/api/personas/persona-alpha/tool-capability-requests/{req_1}/status",
+                headers=admin_hdr,
+                json={"status": "rejected", "reason": "rejected_after_gw_write"},
+            )
+            assert r_rej.status_code == 200, r_rej.text
+            raise TimeoutError("lost response after gateway write")
+        return orig_syncer(persona_dict, **kw)
+
+    env["profile_owner"]._gateway_syncer = _write_reject_timeout_1
+    with pytest.raises(ToolProfileRevisionError) as exc_1:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=rev_1,
+            decision_id=dec_1,
+            actor_id="admin-1",
+        )
+    assert exc_1.value.status_code == 409
+    assert exc_1.value.reason == "request_rejected_during_sync"
+    assert env["gw"].set_calls == 2
+    gw_1 = env["gw"].lookup("persona-alpha")
+    assert gw_1 is not None
+    assert gw_1["profile_revision"] == env["base_rev"]
+    assert "market_data_get_snapshot" not in gw_1["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_1.get("pantheon_tool_grants", {})
+    st_1 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_1["active_revision"] == env["base_rev"]
+    assert st_1["pending_revision"] is None
+    base_row_1 = next(r for r in st_1["revisions"] if r["revision_id"] == env["base_rev"])
+    assert base_row_1["gateway_sync"]["verified"] is True
+    assert base_row_1["gateway_sync"]["pending_retry"] is False
+    assert base_row_1["snapshot_id"] is None
+
+    with pytest.raises(ToolProfileRevisionError) as exc_1_retry:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=rev_1,
+            decision_id=dec_1,
+            actor_id="admin-1",
+        )
+    assert exc_1_retry.value.status_code == 409
+    assert exc_1_retry.value.reason == "approval_revoked"
+    assert env["gw"].set_calls == 2
+
+    # Case 2: immediate rollback fails once -> pending_retry=True; retry sync heals Gateway.
+    req_2, dec_2, rev_2 = _apply_pending("market_data_get_snapshot", "1.0.9", "ptr-run-gw2", "p03-gw-lost-2", env["base_rev"])
+    calls_2 = {"n": 0}
+    sets_before_2 = env["gw"].set_calls
+
+    def _write_reject_timeout_then_fail_rollback(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_2["n"] += 1
+        if calls_2["n"] == 1:
+            orig_syncer(persona_dict, **kw)
+            r_rej = env["persona_client"].post(
+                f"/api/personas/persona-alpha/tool-capability-requests/{req_2}/status",
+                headers=admin_hdr,
+                json={"status": "rejected", "reason": "rejected_after_gw_write_retry"},
+            )
+            assert r_rej.status_code == 200, r_rej.text
+            raise TimeoutError("lost response after gateway write")
+        if calls_2["n"] == 2:
+            raise TimeoutError("gateway down during rollback")
+        return orig_syncer(persona_dict, **kw)
+
+    env["profile_owner"]._gateway_syncer = _write_reject_timeout_then_fail_rollback
+    with pytest.raises(ToolProfileRevisionError) as exc_2:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=rev_2,
+            decision_id=dec_2,
+            actor_id="admin-1",
+        )
+    assert exc_2.value.status_code == 409
+    assert exc_2.value.reason == "request_rejected_during_sync"
+    st_2 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    base_row_2 = next(r for r in st_2["revisions"] if r["revision_id"] == env["base_rev"])
+    assert base_row_2["gateway_sync"]["verified"] is False
+    assert base_row_2["gateway_sync"]["pending_retry"] is True
+    assert "market_data_get_snapshot" in base_row_2["gateway_sync"]["must_exclude_tools"]
+
+    with pytest.raises(ToolProfileRevisionError) as exc_2_retry:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=rev_2,
+            decision_id=dec_2,
+            actor_id="admin-1",
+        )
+    assert exc_2_retry.value.status_code == 409
+    assert exc_2_retry.value.reason == "approval_revoked"
+    assert env["gw"].set_calls == sets_before_2 + 2
+    gw_2 = env["gw"].lookup("persona-alpha")
+    assert gw_2 is not None
+    assert gw_2["profile_revision"] == env["base_rev"]
+    assert "market_data_get_snapshot" not in gw_2["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_2.get("pantheon_tool_grants", {})
+    st_2_healed = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    base_row_2_healed = next(r for r in st_2_healed["revisions"] if r["revision_id"] == env["base_rev"])
+    assert base_row_2_healed["gateway_sync"]["verified"] is True
+    assert base_row_2_healed["gateway_sync"]["pending_retry"] is False
+
+    # Case 3: previously verified active r2 downgraded on failed r3 rollback, healed via POST /retry-pending.
+    env["profile_owner"]._gateway_syncer = orig_syncer
+    _req_r2, dec_r2, rev_r2 = _apply_pending(
+        "pricing_run_analytics", "1.0.0", "ptr-run-gw3-base", "p03-gw-lost-3-base", env["base_rev"]
+    )
+    sy_r2 = env["profile_owner"].sync_and_activate_revision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        revision_id=rev_r2,
+        decision_id=dec_r2,
+        actor_id="admin-1",
+    )
+    assert sy_r2["active_revision"] == rev_r2
+    assert sy_r2["gateway_sync"]["verified"] is True
+
+    req_r3, dec_r3, rev_r3 = _apply_pending(
+        "market_data_get_snapshot", "1.0.9", "ptr-run-gw3-r3", "p03-gw-lost-3-r3", rev_r2
+    )
+    calls_3 = {"n": 0}
+
+    def _write_reject_timeout_then_fail_rollback_3(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_3["n"] += 1
+        if calls_3["n"] == 1:
+            orig_syncer(persona_dict, **kw)
+            r_rej = env["persona_client"].post(
+                f"/api/personas/persona-alpha/tool-capability-requests/{req_r3}/status",
+                headers=admin_hdr,
+                json={"status": "rejected", "reason": "rejected_r3_after_gw_write"},
+            )
+            assert r_rej.status_code == 200, r_rej.text
+            raise TimeoutError("lost response on r3")
+        if calls_3["n"] == 2:
+            raise TimeoutError("gateway down during r2 rollback")
+        return orig_syncer(persona_dict, **kw)
+
+    env["profile_owner"]._gateway_syncer = _write_reject_timeout_then_fail_rollback_3
+    with pytest.raises(ToolProfileRevisionError) as exc_3:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=rev_r3,
+            decision_id=dec_r3,
+            actor_id="admin-1",
+        )
+    assert exc_3.value.status_code == 409
+    assert exc_3.value.reason == "request_rejected_during_sync"
+    st_3 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_3["active_revision"] == rev_r2
+    r2_row_dirty = next(r for r in st_3["revisions"] if r["revision_id"] == rev_r2)
+    assert r2_row_dirty["gateway_sync"]["verified"] is False
+    assert r2_row_dirty["gateway_sync"]["pending_retry"] is True
+
+    rp_resp = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests/retry-pending",
+        headers=admin_hdr,
+    )
+    assert rp_resp.status_code == 200, rp_resp.text
+    gw_3 = env["gw"].lookup("persona-alpha")
+    assert gw_3 is not None
+    assert gw_3["profile_revision"] == rev_r2
+    assert "pricing_run_analytics" in gw_3["tools"]["allow"]
+    assert "pricing_run_analytics" in gw_3.get("pantheon_tool_grants", {})
+    assert "market_data_get_snapshot" not in gw_3["tools"]["allow"]
+    assert "market_data_get_snapshot" not in gw_3.get("pantheon_tool_grants", {})
+    st_3_healed = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    r2_row_healed = next(r for r in st_3_healed["revisions"] if r["revision_id"] == rev_r2)
+    assert r2_row_healed["gateway_sync"]["verified"] is True
+    assert r2_row_healed["gateway_sync"]["pending_retry"] is False

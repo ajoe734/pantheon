@@ -3185,6 +3185,24 @@ class PersistentToolLifecycleOwner:
                 results.append(err_row)
 
         latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+        active_rev_id = str(latest_state.get("active_revision") or "")
+        active_rev_obj = _find_revision(latest_state, active_rev_id)
+        active_gs = (
+            active_rev_obj.get("gateway_sync")
+            if isinstance(active_rev_obj, Mapping) and isinstance(active_rev_obj.get("gateway_sync"), Mapping)
+            else None
+        )
+        attempted_failed_sync = any(r.get("gateway_verified") is False for r in results)
+        if not attempted_failed_sync and active_gs is not None and active_gs.get("pending_retry") is True:
+            try:
+                self.profiles.reconcile_pending_active_gateway_sync(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                )
+            except Exception:
+                pass
+            latest_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
         return {
             "persona_id": persona_id,
             "tenant_id": tenant_id,
@@ -3467,7 +3485,24 @@ def _trigger_owner_reconcile(
             )
             for rec in (profile_state.get("lifecycle_recommendations") or [])
         )
+        active_rev_id = str(profile_state.get("active_revision") or "")
+        active_rev_obj = _find_revision(profile_state, active_rev_id)
+        active_gs = (
+            active_rev_obj.get("gateway_sync")
+            if isinstance(active_rev_obj, Mapping) and isinstance(active_rev_obj.get("gateway_sync"), Mapping)
+            else None
+        )
+        has_pending_gw_retry = active_gs is not None and active_gs.get("pending_retry") is True
         if not has_actionable:
+            if has_pending_gw_retry:
+                try:
+                    return lifecycle_owner.profiles.reconcile_pending_active_gateway_sync(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        actor_id=actor_id,
+                    )
+                except (ToolLifecycleError, ToolProfileRevisionError):
+                    return None
             return None
         try:
             return lifecycle_owner.reconcile_governance_decisions(

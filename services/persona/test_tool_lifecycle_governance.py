@@ -5250,7 +5250,7 @@ def test_p03_gateway_timeout_after_p1_rejection_protects_terminal_and_blocks_ret
     assert reconc_a1.json()["results"][0]["outcome"] == "request_rejected"
     assert reconc_a1.json()["results"][0]["status"] == "rejected"
     assert reconc_a1.json()["results"][0]["grant_mutated"] is False
-    assert sync_calls_a["n"] == 1
+    assert sync_calls_a["n"] == 2
 
     # P1 GET must stay rejected (NEVER overwritten back to applied).
     p1_a = stack_a["persona_client"].get(
@@ -5394,7 +5394,7 @@ def test_p03_gateway_timeout_after_p1_rejection_protects_terminal_and_blocks_ret
     assert res_b1["outcome"] == "request_rejected"
     assert res_b1["status"] == "rejected"
     assert res_b1["grant_mutated"] is False
-    assert sync_calls_b["n"] == 1
+    assert sync_calls_b["n"] == 2
 
     # Verify P1 preserved as rejected and pending revision revoked immediately.
     assert stack_b["persona_client"].get(
