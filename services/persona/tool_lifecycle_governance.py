@@ -708,38 +708,106 @@ def _tombstone_pending_revision_for_request_or_decision(
     reason: str,
     governance_state: str,
 ) -> bool:
-    cur_state = profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
-    pending_rev_id = str(cur_state.get("pending_revision") or "").strip()
-    if not pending_rev_id:
-        return False
-    pending_rev = _find_revision(cur_state, pending_rev_id)
-    if pending_rev is None or pending_rev.get("state") != "applied":
-        return False
-    binding = pending_rev.get("grant_binding") if isinstance(pending_rev.get("grant_binding"), Mapping) else {}
-    pending_dec = str(binding.get("decision_id") or "").strip()
-    pending_req = str(binding.get("request_id") or "").strip()
     clean_dec = str(decision_id or "").strip()
     clean_req = str(request_id or "").strip()
-    if clean_req and clean_dec:
-        matches = (pending_req == clean_req) and (pending_dec == clean_dec)
-    elif clean_req:
-        matches = bool(pending_req) and (pending_req == clean_req)
-    elif clean_dec:
-        matches = bool(pending_dec) and (pending_dec == clean_dec)
-    else:
-        matches = False
-    if not matches or not pending_dec:
+    if not clean_dec and not clean_req:
         return False
-    profiles._mark_decision_revoked_local(
-        persona_id=persona_id,
-        tenant_id=tenant_id,
-        decision_id=pending_dec,
-        request_id=pending_req or None,
-        actor_id=actor_id,
-        reason=reason,
-        governance_state=governance_state,
-    )
-    return True
+
+    cur_state = profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+    revisions = cur_state.get("revisions") or []
+
+    # First pass: scan ALL applied revisions (not only the latest pending_revision)
+    # so terminalizing an ancestor pending revision revokes it and supersedes descendants.
+    for row in revisions:
+        if not isinstance(row, Mapping) or row.get("state") != "applied":
+            continue
+        binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+        row_dec = str(binding.get("decision_id") or "").strip()
+        row_req = str(binding.get("request_id") or "").strip()
+        if clean_req and clean_dec:
+            matches = (row_req == clean_req) and (row_dec == clean_dec)
+        elif clean_req:
+            matches = bool(row_req) and (row_req == clean_req)
+        else:
+            matches = bool(row_dec) and (row_dec == clean_dec)
+        if matches and row_dec:
+            profiles._mark_decision_revoked_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                decision_id=row_dec,
+                request_id=row_req or None,
+                actor_id=actor_id,
+                reason=reason,
+                governance_state=governance_state,
+            )
+            return True
+
+    # Fallback pass: covers pruned ancestors or an already-effective ancestor
+    # inherited by an applied descendant. Fail closed on mismatched (req, dec).
+    target_dec = clean_dec
+    if clean_req:
+        try:
+            req_record = profiles.requests.get(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                request_id=clean_req,
+            )
+        except Exception:
+            return False
+        if not isinstance(req_record, Mapping):
+            return False
+        canonical_dec = str(req_record.get("governance_decision_id") or "").strip()
+        if target_dec:
+            if canonical_dec != target_dec:
+                return False
+        else:
+            target_dec = canonical_dec
+    if not target_dec:
+        return False
+
+    for row in revisions:
+        if not isinstance(row, Mapping):
+            continue
+        rstate = row.get("state")
+        if rstate == "applied":
+            grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+            if any(
+                isinstance(pin, Mapping) and str(pin.get("governance_decision_id") or "").strip() == target_dec
+                for pin in grants.values()
+            ):
+                profiles._mark_decision_revoked_local(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    decision_id=target_dec,
+                    request_id=clean_req or None,
+                    actor_id=actor_id,
+                    reason=reason,
+                    governance_state=governance_state,
+                )
+                return True
+        elif rstate == "effective":
+            binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+            row_dec = str(binding.get("decision_id") or "").strip()
+            row_req = str(binding.get("request_id") or "").strip()
+            if clean_req and clean_dec:
+                eff_matches = (row_req == clean_req) and (row_dec == clean_dec)
+            elif clean_req:
+                eff_matches = bool(row_req) and (row_req == clean_req) and (row_dec == target_dec)
+            else:
+                eff_matches = bool(row_dec) and (row_dec == target_dec)
+            if eff_matches:
+                profiles._mark_decision_revoked_local(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    decision_id=target_dec,
+                    request_id=row_req or clean_req or None,
+                    actor_id=actor_id,
+                    reason=reason,
+                    governance_state=governance_state,
+                )
+                return True
+
+    return False
 
 
 _CANARY_PIN_KEYS = frozenset({

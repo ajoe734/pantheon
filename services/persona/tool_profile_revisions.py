@@ -1003,6 +1003,26 @@ class PersistentToolProfileRevisionOwner:
                             "repair_action": "reread_current_profile_and_reverify_or_resubmit",
                         },
                     )
+                base_rev = _find_revision(st, current_head)
+                if base_rev is None:
+                    raise ToolProfileRevisionError("base_revision_not_found", 409)
+                inv = self._find_invalid_inherited_grant(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=st,
+                    revision=base_rev,
+                    own_decision_id=decision_id,
+                    now_dt=now_dt,
+                    check_governance=False,
+                    ignore_expired_only=(base_rev.get("state") == "effective"),
+                )
+                if inv is not None:
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked",
+                        409,
+                        inv["detail"],
+                        extra={"_inherited_invalid": inv},
+                    )
                 return True
 
             def _updates(cur: Any) -> dict[str, Any]:
@@ -1095,6 +1115,39 @@ class PersistentToolProfileRevisionOwner:
                     actor_id=actor_id,
                 )
             except ToolProfileRevisionError as exc:
+                inv = exc.extra.get("_inherited_invalid")
+                if isinstance(inv, Mapping):
+                    cur_state = self._ensure_state_dict(self.personas.get(persona_id))
+                    cur_base = _find_revision(cur_state, expected_base_revision)
+                    base_binding = (
+                        cur_base.get("grant_binding")
+                        if isinstance(cur_base, Mapping) and isinstance(cur_base.get("grant_binding"), Mapping)
+                        else {}
+                    )
+                    self._abort_for_invalid_inherited_grant(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=cur_state,
+                        revision_id=expected_base_revision,
+                        decision_id=str(base_binding.get("decision_id") or decision_id),
+                        inv=inv,
+                        actor_id=actor_id,
+                        is_active_effective=False,
+                        gateway_touched=False,
+                    )
+                    pub_extra: dict[str, Any] = {
+                        "inherited_decision_id": inv.get("decision_id"),
+                        "inherited_tool": inv.get("tool"),
+                        "repair_action": "reread_current_profile_and_reapply",
+                    }
+                    if inv.get("request_status"):
+                        pub_extra["inherited_request_status"] = inv["request_status"]
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked",
+                        409,
+                        str(inv.get("detail") or exc.detail),
+                        extra=pub_extra,
+                    ) from exc
                 if exc.reason == "base_revision_conflict":
                     self._record_request_apply_transition_if_non_terminal(
                         persona_id=persona_id,
@@ -1284,6 +1337,25 @@ class PersistentToolProfileRevisionOwner:
                         422,
                         f"Active grant decision {replaced_pin.get('governance_decision_id')!r} for {replaces_tool!r} does not match replaces_decision_id {replaces_decision_id!r}",
                     )
+                inv = self._find_invalid_inherited_grant(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=st,
+                    revision=base_rev,
+                    own_decision_id=decision_id,
+                    now_dt=now_dt,
+                    check_governance=False,
+                    exclude_tools={replaces_tool} if replaces_tool else None,
+                    exclude_decisions={replaces_decision_id} if replaces_decision_id else None,
+                    ignore_expired_only=(base_rev.get("state") == "effective"),
+                )
+                if inv is not None:
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked",
+                        409,
+                        inv["detail"],
+                        extra={"_inherited_invalid": inv},
+                    )
                 return True
 
             def _updates(cur: Any) -> dict[str, Any]:
@@ -1386,6 +1458,41 @@ class PersistentToolProfileRevisionOwner:
                     metadata_updates=_updates,
                     actor_id=actor_id,
                 )
+            except ToolProfileRevisionError as exc:
+                inv = exc.extra.get("_inherited_invalid")
+                if isinstance(inv, Mapping):
+                    cur_state = self._ensure_state_dict(self.personas.get(persona_id))
+                    cur_base = _find_revision(cur_state, expected_base_revision)
+                    base_binding = (
+                        cur_base.get("grant_binding")
+                        if isinstance(cur_base, Mapping) and isinstance(cur_base.get("grant_binding"), Mapping)
+                        else {}
+                    )
+                    self._abort_for_invalid_inherited_grant(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=cur_state,
+                        revision_id=expected_base_revision,
+                        decision_id=str(base_binding.get("decision_id") or decision_id),
+                        inv=inv,
+                        actor_id=actor_id,
+                        is_active_effective=False,
+                        gateway_touched=False,
+                    )
+                    pub_extra: dict[str, Any] = {
+                        "inherited_decision_id": inv.get("decision_id"),
+                        "inherited_tool": inv.get("tool"),
+                        "repair_action": "reread_current_profile_and_reapply",
+                    }
+                    if inv.get("request_status"):
+                        pub_extra["inherited_request_status"] = inv["request_status"]
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked",
+                        409,
+                        str(inv.get("detail") or exc.detail),
+                        extra=pub_extra,
+                    ) from exc
+                raise
             except PersonaConcurrentUpdate:
                 continue
             if not committed and "replay" in result_holder:
@@ -1591,6 +1698,434 @@ class PersistentToolProfileRevisionOwner:
             extra_exclude_tools=extra_exclude_tools,
         )
 
+    def _resolve_request_id_for_decision(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        state: Mapping[str, Any] | None,
+        decision_id: str,
+        evidence: ApprovalEvidence | None = None,
+    ) -> str | None:
+        clean_dec = str(decision_id or "").strip()
+        if not clean_dec:
+            return None
+        if isinstance(state, Mapping):
+            for row in reversed(list(state.get("revisions") or [])):
+                if not isinstance(row, Mapping):
+                    continue
+                binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+                if str(binding.get("decision_id") or "").strip() == clean_dec:
+                    req_id = str(binding.get("request_id") or "").strip()
+                    if req_id:
+                        return req_id
+        if evidence is not None:
+            target_id = str(getattr(evidence, "target_id", "") or "").strip()
+            if target_id:
+                return target_id
+            ev_meta = getattr(evidence, "metadata", None)
+            if isinstance(ev_meta, Mapping):
+                subj = approval_targets.subject_of(ev_meta)
+                subj_req = str(subj.get("request_id") or "").strip() if isinstance(subj, Mapping) else ""
+                if subj_req:
+                    return subj_req
+                gs = approval_targets.grant_scope_of(ev_meta)
+                gs_req = str(gs.get("request_id") or "").strip() if isinstance(gs, Mapping) else ""
+                if gs_req:
+                    return gs_req
+        records = getattr(self.requests, "records", None)
+        list_all = getattr(records, "list_all", None) if records is not None else None
+        if callable(list_all):
+            try:
+                for rec in list_all():
+                    if (
+                        isinstance(rec, Mapping)
+                        and rec.get("tenant_id") == tenant_id
+                        and rec.get("persona_id") == persona_id
+                        and str(rec.get("governance_decision_id") or "").strip() == clean_dec
+                    ):
+                        req_id = str(rec.get("request_id") or "").strip()
+                        if req_id:
+                            return req_id
+            except Exception:
+                pass
+        return None
+
+    def _find_invalid_inherited_grant(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        state: Mapping[str, Any],
+        revision: Mapping[str, Any],
+        own_decision_id: str,
+        now_dt: datetime,
+        check_governance: bool = True,
+        include_own_local_check: bool = False,
+        exclude_tools: set[str] | None = None,
+        exclude_decisions: set[str] | None = None,
+        ignore_expired_only: bool = False,
+    ) -> dict[str, Any] | None:
+        revoked_map = state.get("revoked_decisions") if isinstance(state.get("revoked_decisions"), Mapping) else {}
+        rev_grants = revision.get("active_grants") if isinstance(revision.get("active_grants"), Mapping) else {}
+        ex_tools = exclude_tools or set()
+        ex_decs = exclude_decisions or set()
+
+        for tool_name, pin in rev_grants.items():
+            clean_tool = str(tool_name).strip()
+            if not approval_targets.is_allowed_grant_tool(clean_tool) or is_forbidden_persona_tool(clean_tool):
+                raise ToolProfileRevisionError(
+                    "grant_scope_invalid",
+                    422,
+                    f"Revision carries disallowed tool outside strict brokered allowlist: {clean_tool}",
+                )
+            if not isinstance(pin, Mapping):
+                raise ToolProfileRevisionError("grant_scope_invalid", 422, f"Malformed grant pin for {clean_tool}")
+            pin_dec = str(pin.get("governance_decision_id") or "").strip()
+            if clean_tool in ex_tools or (pin_dec and pin_dec in ex_decs):
+                continue
+            pin_exp = _parse_iso_aware(pin.get("expires_at"))
+            if not pin_dec or pin_dec in revoked_map:
+                if pin_dec != own_decision_id or include_own_local_check:
+                    resolved_req = (
+                        self._resolve_request_id_for_decision(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            state=state,
+                            decision_id=pin_dec,
+                        )
+                        if pin_dec
+                        else None
+                    )
+                    return {
+                        "tool": clean_tool,
+                        "decision_id": pin_dec,
+                        "request_id": resolved_req,
+                        "request_status": None,
+                        "reason": f"inherited_grant_invalid:{pin_dec or clean_tool}",
+                        "governance_state": "revoked" if (pin_dec and pin_dec in revoked_map) else "expired",
+                        "needs_local_revoke": False,
+                        "detail": (
+                            f"Revision inherits revoked or expired grant for tool {clean_tool!r} "
+                            f"(decision={pin_dec!r}); reapply onto current active revision"
+                        ),
+                    }
+                continue
+            if (pin_exp is None or pin_exp <= now_dt) and not ignore_expired_only:
+                if pin_dec != own_decision_id or include_own_local_check:
+                    resolved_req = self._resolve_request_id_for_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=state,
+                        decision_id=pin_dec,
+                    )
+                    return {
+                        "tool": clean_tool,
+                        "decision_id": pin_dec,
+                        "request_id": resolved_req,
+                        "request_status": None,
+                        "reason": f"inherited_grant_invalid:{pin_dec or clean_tool}",
+                        "governance_state": "expired",
+                        "needs_local_revoke": False,
+                        "detail": (
+                            f"Revision inherits revoked or expired grant for tool {clean_tool!r} "
+                            f"(decision={pin_dec!r}); reapply onto current active revision"
+                        ),
+                    }
+                continue
+            if pin_dec == own_decision_id:
+                continue
+
+            pin_req_id = self._resolve_request_id_for_decision(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=state,
+                decision_id=pin_dec,
+            )
+            term_st = self._read_request_terminal_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                request_id=pin_req_id,
+            )
+            if term_st is not None:
+                return {
+                    "tool": clean_tool,
+                    "decision_id": pin_dec,
+                    "request_id": pin_req_id,
+                    "request_status": term_st,
+                    "reason": f"inherited_request_{term_st}",
+                    "governance_state": term_st,
+                    "needs_local_revoke": True,
+                    "detail": (
+                        f"Inherited grant for tool {clean_tool!r} (decision={pin_dec!r}, "
+                        f"request={pin_req_id!r}) is in terminal request status {term_st!r}; "
+                        "reapply onto current active revision"
+                    ),
+                }
+
+            if check_governance:
+                inherited_ev = self._read_governance_decision(pin_dec)
+                if pin_req_id is None:
+                    pin_req_id = self._resolve_request_id_for_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=state,
+                        decision_id=pin_dec,
+                        evidence=inherited_ev,
+                    )
+                    term_st = self._read_request_terminal_status(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=pin_req_id,
+                    )
+                    if term_st is not None:
+                        return {
+                            "tool": clean_tool,
+                            "decision_id": pin_dec,
+                            "request_id": pin_req_id,
+                            "request_status": term_st,
+                            "reason": f"inherited_request_{term_st}",
+                            "governance_state": term_st,
+                            "needs_local_revoke": True,
+                            "detail": (
+                                f"Inherited grant for tool {clean_tool!r} (decision={pin_dec!r}, "
+                                f"request={pin_req_id!r}) is in terminal request status {term_st!r}; "
+                                "reapply onto current active revision"
+                            ),
+                        }
+                try:
+                    inherited_ev.require_valid(
+                        expected={
+                            "tenant_id": tenant_id,
+                            "persona_id": persona_id,
+                            "target_type": "tool_capability_request",
+                        },
+                        now=now_dt,
+                    )
+                except ApprovalInvalid as exc:
+                    ev_exp_dt = _parse_iso_aware(inherited_ev.expires_at)
+                    expired_only = bool(
+                        inherited_ev.decision == "approved"
+                        and inherited_ev.decision_state == "decided"
+                        and not inherited_ev.revoked_at
+                        and not inherited_ev.superseded_by
+                        and ev_exp_dt is not None
+                        and ev_exp_dt <= now_dt
+                    )
+                    if expired_only:
+                        gov_st = "expired"
+                    elif inherited_ev.decision == "rejected":
+                        gov_st = "rejected"
+                    elif inherited_ev.decision_state == "superseded" or inherited_ev.superseded_by:
+                        gov_st = "superseded"
+                    elif inherited_ev.decision_state == "revoked" or inherited_ev.revoked_at:
+                        gov_st = "revoked"
+                    else:
+                        gov_st = "invalid"
+                    return {
+                        "tool": clean_tool,
+                        "decision_id": pin_dec,
+                        "request_id": pin_req_id,
+                        "request_status": None,
+                        "reason": f"inherited_grant_revoked:{pin_dec}",
+                        "governance_state": gov_st,
+                        "needs_local_revoke": not expired_only,
+                        "detail": (
+                            f"Inherited Governance decision {pin_dec!r} is no longer valid: {exc}"
+                        ),
+                    }
+
+        # Check pending ancestor chain so non-tool-carrying or replacement ancestors cannot slip through.
+        visited: set[str] = set()
+        cur_anc_id = str(revision.get("base_revision_id") or "").strip()
+        while cur_anc_id and cur_anc_id not in visited:
+            visited.add(cur_anc_id)
+            anc = _find_revision(state, cur_anc_id)
+            if anc is None or anc.get("state") != "applied":
+                break
+            anc_binding = anc.get("grant_binding") if isinstance(anc.get("grant_binding"), Mapping) else {}
+            anc_dec = str(anc_binding.get("decision_id") or "").strip()
+            anc_req = str(anc_binding.get("request_id") or "").strip() or None
+            if anc_dec and anc_dec != own_decision_id and anc_dec not in ex_decs:
+                if anc_dec in revoked_map:
+                    return {
+                        "tool": "",
+                        "decision_id": anc_dec,
+                        "request_id": anc_req,
+                        "request_status": None,
+                        "reason": f"inherited_grant_revoked:{anc_dec}",
+                        "governance_state": "revoked",
+                        "needs_local_revoke": False,
+                        "detail": (
+                            f"Pending ancestor revision {cur_anc_id!r} (decision={anc_dec!r}) "
+                            "is revoked; reapply onto current active revision"
+                        ),
+                    }
+                if anc_req is None:
+                    anc_req = self._resolve_request_id_for_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=state,
+                        decision_id=anc_dec,
+                    )
+                term_st = self._read_request_terminal_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=anc_req,
+                )
+                if term_st is not None:
+                    return {
+                        "tool": "",
+                        "decision_id": anc_dec,
+                        "request_id": anc_req,
+                        "request_status": term_st,
+                        "reason": f"inherited_request_{term_st}",
+                        "governance_state": term_st,
+                        "needs_local_revoke": True,
+                        "detail": (
+                            f"Pending ancestor revision {cur_anc_id!r} (decision={anc_dec!r}, "
+                            f"request={anc_req!r}) is in terminal request status {term_st!r}; "
+                            "reapply onto current active revision"
+                        ),
+                    }
+            cur_anc_id = str(anc.get("base_revision_id") or "").strip()
+
+        return None
+
+    def _heal_pending_active_gateway_if_needed(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        state: Mapping[str, Any],
+        actor_id: str,
+    ) -> str | None:
+        cur_active_rev = _find_revision(state, state.get("active_revision"))
+        cur_active_gs = (
+            cur_active_rev.get("gateway_sync")
+            if isinstance(cur_active_rev, Mapping) and isinstance(cur_active_rev.get("gateway_sync"), Mapping)
+            else None
+        )
+        if cur_active_gs is not None and cur_active_gs.get("pending_retry") is True:
+            res = self.reconcile_pending_active_gateway_sync(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+            )
+            return str(res.get("gateway_sync_status") or "")
+        return None
+
+    def _abort_for_invalid_inherited_grant(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        state: Mapping[str, Any],
+        revision_id: str,
+        decision_id: str,
+        inv: Mapping[str, Any],
+        actor_id: str,
+        is_active_effective: bool,
+        gateway_touched: bool,
+        extra_exclude_tools: Sequence[str] | None = None,
+    ) -> str:
+        inv_dec = str(inv.get("decision_id") or "").strip()
+        inv_reason = str(inv.get("reason") or "inherited_grant_revoked")
+        inv_gov_state = str(inv.get("governance_state") or "revoked")
+        inv_req = str(inv.get("request_id") or "").strip() or None
+        if inv.get("needs_local_revoke") and inv_dec:
+            rev_res = self._mark_decision_revoked_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                decision_id=inv_dec,
+                request_id=inv_req,
+                actor_id=actor_id,
+                reason=inv_reason,
+                governance_state=inv_gov_state,
+                force_gateway_reconcile=bool(gateway_touched or is_active_effective),
+                extra_exclude_tools=extra_exclude_tools if gateway_touched else None,
+            )
+            if not is_active_effective:
+                self._invalidate_tainted_pending_revision(
+                    persona_id=persona_id,
+                    revision_id=revision_id,
+                    decision_id=decision_id,
+                    reason=inv_reason,
+                    actor_id=actor_id,
+                )
+            return str(rev_res.get("gateway_sync_status") or "not_needed")
+        if is_active_effective:
+            rev_res = self._mark_decision_revoked_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                decision_id=None,
+                request_id=None,
+                actor_id=actor_id,
+                reason=inv_reason,
+                governance_state=inv_gov_state,
+                force_gateway_reconcile=True,
+                extra_exclude_tools=extra_exclude_tools,
+            )
+            return str(rev_res.get("gateway_sync_status") or "not_needed")
+        self._invalidate_tainted_pending_revision(
+            persona_id=persona_id,
+            revision_id=revision_id,
+            decision_id=decision_id,
+            reason=inv_reason,
+            actor_id=actor_id,
+        )
+        if gateway_touched:
+            return self._reconcile_gateway_to_owner_active(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                fallback_state=state,
+                actor_id=actor_id,
+                extra_exclude_tools=extra_exclude_tools,
+            )
+        self._heal_pending_active_gateway_if_needed(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            state=state,
+            actor_id=actor_id,
+        )
+        return "not_needed"
+
+    def _restore_safe_capability_snapshot_if_tainted(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        aborted_snapshot_id: str,
+        actor_id: str,
+    ) -> None:
+        from services.persona.write_owner import CapabilitySnapshotNotFound
+
+        if not aborted_snapshot_id:
+            return
+        try:
+            current_snap = self.capabilities.get_for_persona(persona_id, "daily_cycle")
+        except CapabilitySnapshotNotFound:
+            return
+        except Exception:
+            return
+        if str(getattr(current_snap, "snapshot_id", "") or "") != aborted_snapshot_id:
+            return
+        try:
+            fresh_persona = self.personas.get(persona_id)
+            fresh_st = self._ensure_state_dict(fresh_persona)
+            cur_active = _find_revision(fresh_st, fresh_st.get("active_revision"))
+            if cur_active is None:
+                return
+            self._issue_capability_snapshot(
+                persona=fresh_persona,
+                tenant_id=tenant_id,
+                revision=cur_active,
+                revoked_decisions=set((fresh_st.get("revoked_decisions") or {}).keys()),
+                actor_id=actor_id,
+            )
+        except Exception:
+            pass
+
     def _invalidate_tainted_pending_revision(
         self,
         *,
@@ -1600,7 +2135,7 @@ class PersistentToolProfileRevisionOwner:
         reason: str,
         actor_id: str,
     ) -> None:
-        """Supersede a pending revision tainted by an inherited revocation and free its decision for clean re-apply."""
+        """Supersede a pending revision (and any pending descendants) tainted by an inherited revocation and free decisions for clean re-apply."""
         from services.persona.write_owner import PersonaConcurrentUpdate
 
         now_iso = _utc_now(self.now)
@@ -1608,19 +2143,32 @@ class PersistentToolProfileRevisionOwner:
             def _upd(cur: Any) -> dict[str, Any]:
                 st = self._ensure_state_dict(cur)
                 applied_map = dict(st.get("applied_decisions") or {})
-                updated_revs: list[dict[str, Any]] = []
-                for item in st.get("revisions") or []:
-                    row = copy.deepcopy(dict(item))
-                    if str(row.get("revision_id") or "") == revision_id and row.get("state") == "applied":
+                updated_revs = [copy.deepcopy(dict(item)) for item in (st.get("revisions") or [])]
+                invalidated_ids: set[str] = {revision_id}
+                changed = True
+                while changed:
+                    changed = False
+                    for row in updated_revs:
+                        rid = str(row.get("revision_id") or "")
+                        if row.get("state") == "applied" and rid not in invalidated_ids:
+                            if str(row.get("base_revision_id") or "") in invalidated_ids:
+                                invalidated_ids.add(rid)
+                                changed = True
+                for row in updated_revs:
+                    rid = str(row.get("revision_id") or "")
+                    if rid in invalidated_ids and row.get("state") == "applied":
+                        row_binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+                        row_dec = str(row_binding.get("decision_id") or "").strip()
                         row["state"] = "superseded"
                         row["revoked_at"] = now_iso
                         row["revoked_by"] = actor_id
                         row["revocation_reason"] = reason
-                        if st.get("pending_revision") == revision_id:
+                        if st.get("pending_revision") == rid:
                             st["pending_revision"] = None
-                        if applied_map.get(decision_id) == revision_id:
+                        if row_dec and applied_map.get(row_dec) == rid:
+                            applied_map.pop(row_dec, None)
+                        elif rid == revision_id and applied_map.get(decision_id) == rid:
                             applied_map.pop(decision_id, None)
-                    updated_revs.append(row)
                 st["revisions"] = updated_revs
                 st["applied_decisions"] = applied_map
                 return {PROFILE_STATE_KEY: st}
@@ -1657,18 +2205,12 @@ class PersistentToolProfileRevisionOwner:
         request_id = str(binding.get("request_id") or "")
 
         if rev.get("state") == "revoked" or decision_id in (state.get("revoked_decisions") or {}):
-            cur_active_rev = _find_revision(state, state.get("active_revision"))
-            cur_active_gs = (
-                cur_active_rev.get("gateway_sync")
-                if isinstance(cur_active_rev, Mapping) and isinstance(cur_active_rev.get("gateway_sync"), Mapping)
-                else None
+            self._heal_pending_active_gateway_if_needed(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=state,
+                actor_id=actor_id,
             )
-            if cur_active_gs is not None and cur_active_gs.get("pending_retry") is True:
-                self.reconcile_pending_active_gateway_sync(
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    actor_id=actor_id,
-                )
             raise ToolProfileRevisionError("approval_revoked", 409, "Revision decision has been revoked")
 
         is_active_effective = (
@@ -1678,6 +2220,12 @@ class PersistentToolProfileRevisionOwner:
         )
         if not is_active_effective:
             if rev.get("state") != "applied":
+                self._heal_pending_active_gateway_if_needed(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=state,
+                    actor_id=actor_id,
+                )
                 raise ToolProfileRevisionError(
                     "revision_not_activatable",
                     409,
@@ -1689,6 +2237,24 @@ class PersistentToolProfileRevisionOwner:
                     409,
                     f"Revision {revision_id!r} cannot downgrade active revision {state.get('active_revision')!r}",
                 )
+
+        removed_tools = [
+            str(t).strip()
+            for t in ((rev.get("approved_delta") or {}).get("removed_tools") or [])
+            if str(t).strip()
+        ]
+        added_tools = [
+            str(t).strip()
+            for t in ((rev.get("approved_delta") or {}).get("added_tools") or [])
+            if str(t).strip()
+        ]
+        rev_grants = rev.get("active_grants") if isinstance(rev.get("active_grants"), Mapping) else {}
+        rev_exclude_on_abort = sorted(
+            {
+                *added_tools,
+                *(str(t).strip() for t in rev_grants.keys() if str(t).strip()),
+            }
+        )
 
         # Pre-sync live Governance verification (catches revocations/expiries before touching Gateway).
         allowed_kinds = (
@@ -1717,61 +2283,47 @@ class PersistentToolProfileRevisionOwner:
                 )
             raise
 
-        # Pre-sync check on ALL active_grants carried by this revision (strict allowlist + no inherited revoked/expired grants).
+        # Pre-sync check on ALL active_grants carried by this revision and pending ancestor chain
+        # (strict allowlist + no inherited revoked/expired/terminal-P1 grants).
         now_dt = self.now()
-        revoked_map = state.get("revoked_decisions") if isinstance(state.get("revoked_decisions"), Mapping) else {}
-        rev_grants = rev.get("active_grants") if isinstance(rev.get("active_grants"), Mapping) else {}
-        for tool_name, pin in rev_grants.items():
-            clean_tool = str(tool_name).strip()
-            if not approval_targets.is_allowed_grant_tool(clean_tool) or is_forbidden_persona_tool(clean_tool):
-                raise ToolProfileRevisionError(
-                    "grant_scope_invalid",
-                    422,
-                    f"Revision carries disallowed tool outside strict brokered allowlist: {clean_tool}",
-                )
-            if not isinstance(pin, Mapping):
-                raise ToolProfileRevisionError("grant_scope_invalid", 422, f"Malformed grant pin for {clean_tool}")
-            pin_dec = str(pin.get("governance_decision_id") or "").strip()
-            pin_exp = _parse_iso_aware(pin.get("expires_at"))
-            if not pin_dec or pin_dec in revoked_map or pin_exp is None or pin_exp <= now_dt:
-                if not is_active_effective:
-                    self._invalidate_tainted_pending_revision(
-                        persona_id=persona_id,
-                        revision_id=revision_id,
-                        decision_id=decision_id,
-                        reason=f"inherited_grant_invalid:{pin_dec or clean_tool}",
-                        actor_id=actor_id,
-                    )
-                raise ToolProfileRevisionError(
-                    "inherited_grant_revoked",
-                    409,
-                    f"Revision inherits revoked or expired grant for tool {clean_tool!r} (decision={pin_dec!r}); reapply onto current active revision",
-                )
-            if pin_dec != decision_id:
-                inherited_ev = self._read_governance_decision(pin_dec)
-                try:
-                    inherited_ev.require_valid(
-                        expected={
-                            "tenant_id": tenant_id,
-                            "persona_id": persona_id,
-                            "target_type": "tool_capability_request",
-                        },
-                        now=now_dt,
-                    )
-                except ApprovalInvalid as exc:
-                    if not is_active_effective:
-                        self._invalidate_tainted_pending_revision(
-                            persona_id=persona_id,
-                            revision_id=revision_id,
-                            decision_id=decision_id,
-                            reason=f"inherited_grant_revoked:{pin_dec}",
-                            actor_id=actor_id,
-                        )
-                    raise ToolProfileRevisionError(
-                        "inherited_grant_revoked",
-                        409,
-                        f"Inherited Governance decision {pin_dec!r} is no longer valid: {exc}",
-                    ) from exc
+        inv_pre = self._find_invalid_inherited_grant(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            state=state,
+            revision=rev,
+            own_decision_id=decision_id,
+            now_dt=now_dt,
+            check_governance=True,
+            include_own_local_check=True,
+        )
+        if inv_pre is not None:
+            gw_st = self._abort_for_invalid_inherited_grant(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=state,
+                revision_id=revision_id,
+                decision_id=decision_id,
+                inv=inv_pre,
+                actor_id=actor_id,
+                is_active_effective=is_active_effective,
+                gateway_touched=False,
+                extra_exclude_tools=rev_exclude_on_abort,
+            )
+            pre_extra: dict[str, Any] = {
+                "inherited_decision_id": inv_pre["decision_id"],
+                "inherited_tool": inv_pre["tool"],
+                "repair_action": "reread_current_profile_and_reapply",
+                "gateway_sync_status": gw_st,
+                "gateway_verified": gw_st == "synced",
+            }
+            if inv_pre.get("request_status"):
+                pre_extra["inherited_request_status"] = inv_pre["request_status"]
+            raise ToolProfileRevisionError(
+                "inherited_grant_revoked",
+                409,
+                inv_pre["detail"],
+                extra=pre_extra,
+            )
 
         # Already synced and effective -> idempotent readback.
         if is_active_effective:
@@ -1796,16 +2348,6 @@ class PersistentToolProfileRevisionOwner:
             "exec": dict(rev["exec_policy"]),
             **({"toolSearch": dict(rev["tool_search"])} if isinstance(rev.get("tool_search"), Mapping) else {}),
         }
-        removed_tools = [
-            str(t).strip()
-            for t in ((rev.get("approved_delta") or {}).get("removed_tools") or [])
-            if str(t).strip()
-        ]
-        added_tools = [
-            str(t).strip()
-            for t in ((rev.get("approved_delta") or {}).get("added_tools") or [])
-            if str(t).strip()
-        ]
         try:
             sync_receipt = self._invoke_gateway_syncer(
                 persona.model_dump(mode="json"),
@@ -1831,7 +2373,7 @@ class PersistentToolProfileRevisionOwner:
                     reason=f"request_{term_req_status}_during_sync",
                     governance_state=term_req_status,
                     force_gateway_reconcile=True,
-                    extra_exclude_tools=added_tools,
+                    extra_exclude_tools=rev_exclude_on_abort,
                 )
                 gw_st = rev_res.get("gateway_sync_status")
                 raise ToolProfileRevisionError(
@@ -1863,7 +2405,7 @@ class PersistentToolProfileRevisionOwner:
                         reason=f"{v_exc.reason}_during_sync",
                         governance_state=v_exc.reason,
                         force_gateway_reconcile=True,
-                        extra_exclude_tools=added_tools,
+                        extra_exclude_tools=rev_exclude_on_abort,
                     )
                     gw_st = rev_res.get("gateway_sync_status")
                     raise ToolProfileRevisionError(
@@ -1878,6 +2420,9 @@ class PersistentToolProfileRevisionOwner:
                     ) from v_exc
             except Exception:
                 pass
+            cur_persona = None
+            cur_st: dict[str, Any] | None = None
+            cur_rev: dict[str, Any] | None = None
             try:
                 cur_persona = self.personas.get(persona_id)
                 cur_st = self._ensure_state_dict(cur_persona)
@@ -1894,7 +2439,7 @@ class PersistentToolProfileRevisionOwner:
                         reason="approval_revoked_during_sync",
                         governance_state="revoked",
                         force_gateway_reconcile=True,
-                        extra_exclude_tools=added_tools,
+                        extra_exclude_tools=rev_exclude_on_abort,
                     )
                     gw_st = rev_res.get("gateway_sync_status")
                     raise ToolProfileRevisionError(
@@ -1906,10 +2451,74 @@ class PersistentToolProfileRevisionOwner:
                             "gateway_verified": gw_st == "synced",
                         },
                     ) from exc
+                if cur_rev is None or cur_rev.get("state") != "applied":
+                    gw_st = self._reconcile_gateway_to_owner_active(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        fallback_persona=cur_persona,
+                        fallback_state=cur_st,
+                        actor_id=actor_id,
+                        extra_exclude_tools=rev_exclude_on_abort,
+                    )
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked_during_sync",
+                        409,
+                        f"Pending revision {revision_id!r} was invalidated during Gateway sync; rolled back to safe revision",
+                        extra={
+                            "gateway_sync_status": gw_st,
+                            "gateway_verified": gw_st == "synced",
+                            "repair_action": "reread_current_profile_and_reapply",
+                        },
+                    ) from exc
             except ToolProfileRevisionError:
                 raise
             except Exception:
                 pass
+            if cur_st is not None:
+                inv_exc_chk: dict[str, Any] | None = None
+                try:
+                    inv_exc_chk = self._find_invalid_inherited_grant(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=cur_st,
+                        revision=rev,
+                        own_decision_id=decision_id,
+                        now_dt=self.now(),
+                        check_governance=True,
+                    )
+                except ToolProfileRevisionError as inv_err:
+                    if inv_err.reason == "grant_scope_invalid":
+                        raise
+                except Exception:
+                    inv_exc_chk = None
+                if inv_exc_chk is not None:
+                    gw_st = self._abort_for_invalid_inherited_grant(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=cur_st,
+                        revision_id=revision_id,
+                        decision_id=decision_id,
+                        inv=inv_exc_chk,
+                        actor_id=actor_id,
+                        is_active_effective=False,
+                        gateway_touched=True,
+                        extra_exclude_tools=rev_exclude_on_abort,
+                    )
+                    exc_extra: dict[str, Any] = {
+                        "inherited_decision_id": inv_exc_chk["decision_id"],
+                        "inherited_tool": inv_exc_chk["tool"],
+                        "repair_action": "reread_current_profile_and_reapply",
+                        "gateway_sync_status": gw_st,
+                        "gateway_verified": gw_st == "synced",
+                    }
+                    if inv_exc_chk.get("request_status"):
+                        exc_extra["inherited_request_status"] = inv_exc_chk["request_status"]
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked_during_sync",
+                        409,
+                        inv_exc_chk["detail"],
+                        extra=exc_extra,
+                    ) from exc
             self._attach_revision_sync_cas(
                 persona_id,
                 revision_id,
@@ -1941,7 +2550,7 @@ class PersistentToolProfileRevisionOwner:
                     reason=f"request_{term_st}_during_sync",
                     governance_state=term_st,
                     force_gateway_reconcile=True,
-                    extra_exclude_tools=added_tools,
+                    extra_exclude_tools=rev_exclude_on_abort,
                 )
                 gw_st = rev_res.get("gateway_sync_status")
                 raise ToolProfileRevisionError(
@@ -1981,7 +2590,7 @@ class PersistentToolProfileRevisionOwner:
                     reason=f"request_{term_req_status}_during_sync",
                     governance_state=term_req_status,
                     force_gateway_reconcile=True,
-                    extra_exclude_tools=added_tools,
+                    extra_exclude_tools=rev_exclude_on_abort,
                 )
                 gw_st = rev_res.get("gateway_sync_status")
                 raise ToolProfileRevisionError(
@@ -1994,13 +2603,79 @@ class PersistentToolProfileRevisionOwner:
                         "gateway_verified": gw_st == "synced",
                     },
                 )
+            rb_persona = self.personas.get(persona_id)
+            rb_st = self._ensure_state_dict(rb_persona)
+            rb_rev = _find_revision(rb_st, revision_id)
+            if rb_rev is None or rb_rev.get("state") != "applied":
+                gw_st = self._reconcile_gateway_to_owner_active(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    fallback_persona=rb_persona,
+                    fallback_state=rb_st,
+                    actor_id=actor_id,
+                    extra_exclude_tools=rev_exclude_on_abort,
+                )
+                raise ToolProfileRevisionError(
+                    "inherited_grant_revoked_during_sync",
+                    409,
+                    f"Pending revision {revision_id!r} was invalidated during Gateway sync; rolled back to safe revision",
+                    extra={
+                        "gateway_sync_status": gw_st,
+                        "gateway_verified": gw_st == "synced",
+                        "repair_action": "reread_current_profile_and_reapply",
+                    },
+                )
+            inv_rb: dict[str, Any] | None = None
+            try:
+                inv_rb = self._find_invalid_inherited_grant(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=rb_st,
+                    revision=rb_rev,
+                    own_decision_id=decision_id,
+                    now_dt=self.now(),
+                    check_governance=True,
+                )
+            except ToolProfileRevisionError as inv_err:
+                if inv_err.reason == "grant_scope_invalid":
+                    raise
+            except Exception:
+                inv_rb = None
+            if inv_rb is not None:
+                gw_st = self._abort_for_invalid_inherited_grant(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=rb_st,
+                    revision_id=revision_id,
+                    decision_id=decision_id,
+                    inv=inv_rb,
+                    actor_id=actor_id,
+                    is_active_effective=False,
+                    gateway_touched=True,
+                    extra_exclude_tools=rev_exclude_on_abort,
+                )
+                rb_extra: dict[str, Any] = {
+                    "inherited_decision_id": inv_rb["decision_id"],
+                    "inherited_tool": inv_rb["tool"],
+                    "repair_action": "reread_current_profile_and_reapply",
+                    "gateway_sync_status": gw_st,
+                    "gateway_verified": gw_st == "synced",
+                }
+                if inv_rb.get("request_status"):
+                    rb_extra["inherited_request_status"] = inv_rb["request_status"]
+                raise ToolProfileRevisionError(
+                    "inherited_grant_revoked_during_sync",
+                    409,
+                    inv_rb["detail"],
+                    extra=rb_extra,
+                )
             self._reconcile_gateway_to_owner_active(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 fallback_persona=persona,
                 fallback_state=state,
                 actor_id=actor_id,
-                extra_exclude_tools=added_tools,
+                extra_exclude_tools=rev_exclude_on_abort,
             )
             raise ToolProfileRevisionError(
                 "gateway_readback_mismatch",
@@ -2029,7 +2704,7 @@ class PersistentToolProfileRevisionOwner:
                     reason=f"{exc.reason}_during_sync",
                     governance_state=exc.reason,
                     force_gateway_reconcile=True,
-                    extra_exclude_tools=added_tools,
+                    extra_exclude_tools=rev_exclude_on_abort,
                 )
                 gw_st = rev_res.get("gateway_sync_status")
                 raise ToolProfileRevisionError(
@@ -2048,7 +2723,7 @@ class PersistentToolProfileRevisionOwner:
                 fallback_persona=persona,
                 fallback_state=state,
                 actor_id=actor_id,
-                extra_exclude_tools=added_tools,
+                extra_exclude_tools=rev_exclude_on_abort,
             )
             raise
         except Exception:
@@ -2058,21 +2733,117 @@ class PersistentToolProfileRevisionOwner:
                 fallback_persona=persona,
                 fallback_state=state,
                 actor_id=actor_id,
-                extra_exclude_tools=added_tools,
+                extra_exclude_tools=rev_exclude_on_abort,
             )
             raise
 
+        # Post-sync re-check of fresh local state AND ALL inherited grants before issuing snapshot.
+        fresh_persona = self.personas.get(persona_id)
+        fresh_st = self._ensure_state_dict(fresh_persona)
+        fresh_rev = _find_revision(fresh_st, revision_id)
+        if decision_id in (fresh_st.get("revoked_decisions") or {}) or (
+            fresh_rev is not None and fresh_rev.get("state") == "revoked"
+        ):
+            rev_res = self._mark_decision_revoked_local(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                decision_id=decision_id,
+                request_id=request_id,
+                actor_id=actor_id,
+                reason="approval_revoked_during_sync",
+                governance_state="revoked",
+                force_gateway_reconcile=True,
+                extra_exclude_tools=rev_exclude_on_abort,
+            )
+            gw_st = rev_res.get("gateway_sync_status")
+            raise ToolProfileRevisionError(
+                "approval_revoked_during_sync",
+                409,
+                "Pending revision was revoked during Gateway sync; rolled back to safe revision",
+                extra={
+                    "gateway_sync_status": gw_st,
+                    "gateway_verified": gw_st == "synced",
+                },
+            )
+        if fresh_rev is None or fresh_rev.get("state") != "applied":
+            gw_st = self._reconcile_gateway_to_owner_active(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                fallback_persona=fresh_persona,
+                fallback_state=fresh_st,
+                actor_id=actor_id,
+                extra_exclude_tools=rev_exclude_on_abort,
+            )
+            raise ToolProfileRevisionError(
+                "inherited_grant_revoked_during_sync",
+                409,
+                f"Pending revision {revision_id!r} was invalidated during Gateway sync; rolled back to safe revision",
+                extra={
+                    "gateway_sync_status": gw_st,
+                    "gateway_verified": gw_st == "synced",
+                    "repair_action": "reread_current_profile_and_reapply",
+                },
+            )
+        try:
+            inv_post = self._find_invalid_inherited_grant(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=fresh_st,
+                revision=fresh_rev,
+                own_decision_id=decision_id,
+                now_dt=self.now(),
+                check_governance=True,
+            )
+        except Exception:
+            self._reconcile_gateway_to_owner_active(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                fallback_persona=fresh_persona,
+                fallback_state=fresh_st,
+                actor_id=actor_id,
+                extra_exclude_tools=rev_exclude_on_abort,
+            )
+            raise
+        if inv_post is not None:
+            gw_st = self._abort_for_invalid_inherited_grant(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=fresh_st,
+                revision_id=revision_id,
+                decision_id=decision_id,
+                inv=inv_post,
+                actor_id=actor_id,
+                is_active_effective=False,
+                gateway_touched=True,
+                extra_exclude_tools=rev_exclude_on_abort,
+            )
+            post_extra: dict[str, Any] = {
+                "inherited_decision_id": inv_post["decision_id"],
+                "inherited_tool": inv_post["tool"],
+                "repair_action": "reread_current_profile_and_reapply",
+                "gateway_sync_status": gw_st,
+                "gateway_verified": gw_st == "synced",
+            }
+            if inv_post.get("request_status"):
+                post_extra["inherited_request_status"] = inv_post["request_status"]
+            raise ToolProfileRevisionError(
+                "inherited_grant_revoked_during_sync",
+                409,
+                inv_post["detail"],
+                extra=post_extra,
+            )
+
         now_iso = _utc_now(self.now)
-        revoked_set = set((state.get("revoked_decisions") or {}).keys())
-        rep_binding = rev.get("replacement_binding") if isinstance(rev.get("replacement_binding"), Mapping) else {}
+        revoked_set = set((fresh_st.get("revoked_decisions") or {}).keys())
+        rep_binding = fresh_rev.get("replacement_binding") if isinstance(fresh_rev.get("replacement_binding"), Mapping) else {}
         replaces_dec_id = str(rep_binding.get("replaces_decision_id") or "").strip()
         if replaces_dec_id:
             revoked_set.add(replaces_dec_id)
         try:
             snapshot = self._issue_capability_snapshot(
-                persona=persona,
+                persona=fresh_persona,
                 tenant_id=tenant_id,
-                revision=rev,
+                revision=fresh_rev,
                 revoked_decisions=revoked_set,
                 actor_id=actor_id,
             )
@@ -2080,10 +2851,10 @@ class PersistentToolProfileRevisionOwner:
             self._reconcile_gateway_to_owner_active(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
-                fallback_persona=persona,
-                fallback_state=state,
+                fallback_persona=fresh_persona,
+                fallback_state=fresh_st,
                 actor_id=actor_id,
-                extra_exclude_tools=added_tools,
+                extra_exclude_tools=rev_exclude_on_abort,
             )
             raise
         snapshot_id = str(snapshot["snapshot_id"])
@@ -2110,6 +2881,22 @@ class PersistentToolProfileRevisionOwner:
                         409,
                         f"ToolCapabilityRequest {request_id!r} became terminal ({term_req_status!r}) before activation; pending revision invalidated",
                         extra={"request_status": term_req_status},
+                    )
+                inv_act = self._find_invalid_inherited_grant(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=st,
+                    revision=target,
+                    own_decision_id=decision_id,
+                    now_dt=self.now(),
+                    check_governance=False,
+                )
+                if inv_act is not None:
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked_during_sync",
+                        409,
+                        inv_act["detail"],
+                        extra={"_inherited_invalid": inv_act},
                     )
                 if (
                     target.get("state") == "effective"
@@ -2209,6 +2996,42 @@ class PersistentToolProfileRevisionOwner:
                     actor_id=actor_id,
                 )
             except ToolProfileRevisionError as act_exc:
+                inv_act_err = act_exc.extra.get("_inherited_invalid")
+                if isinstance(inv_act_err, Mapping):
+                    cur_state = self._ensure_state_dict(self.personas.get(persona_id))
+                    gw_st = self._abort_for_invalid_inherited_grant(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=cur_state,
+                        revision_id=revision_id,
+                        decision_id=decision_id,
+                        inv=inv_act_err,
+                        actor_id=actor_id,
+                        is_active_effective=False,
+                        gateway_touched=True,
+                        extra_exclude_tools=rev_exclude_on_abort,
+                    )
+                    self._restore_safe_capability_snapshot_if_tainted(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        aborted_snapshot_id=snapshot_id,
+                        actor_id=actor_id,
+                    )
+                    act_extra: dict[str, Any] = {
+                        "inherited_decision_id": inv_act_err.get("decision_id"),
+                        "inherited_tool": inv_act_err.get("tool"),
+                        "repair_action": "reread_current_profile_and_reapply",
+                        "gateway_sync_status": gw_st,
+                        "gateway_verified": gw_st == "synced",
+                    }
+                    if inv_act_err.get("request_status"):
+                        act_extra["inherited_request_status"] = inv_act_err["request_status"]
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked_during_sync",
+                        409,
+                        str(inv_act_err.get("detail") or act_exc.detail),
+                        extra=act_extra,
+                    ) from act_exc
                 act_req_st = str(act_exc.extra.get("request_status") or "").strip().lower()
                 if act_req_st:
                     self._mark_decision_revoked_local(
@@ -2220,17 +3043,23 @@ class PersistentToolProfileRevisionOwner:
                         reason=f"request_{act_req_st}_during_sync",
                         governance_state=act_req_st,
                         force_gateway_reconcile=True,
-                        extra_exclude_tools=added_tools,
+                        extra_exclude_tools=rev_exclude_on_abort,
                     )
                 else:
                     self._reconcile_gateway_to_owner_active(
                         persona_id=persona_id,
                         tenant_id=tenant_id,
-                        fallback_persona=persona,
-                        fallback_state=state,
+                        fallback_persona=fresh_persona,
+                        fallback_state=fresh_st,
                         actor_id=actor_id,
-                        extra_exclude_tools=added_tools,
+                        extra_exclude_tools=rev_exclude_on_abort,
                     )
+                self._restore_safe_capability_snapshot_if_tainted(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    aborted_snapshot_id=snapshot_id,
+                    actor_id=actor_id,
+                )
                 raise
             except PersonaConcurrentUpdate:
                 continue
@@ -2260,7 +3089,13 @@ class PersistentToolProfileRevisionOwner:
                         reason=f"request_{term_st}_during_sync",
                         governance_state=term_st,
                         force_gateway_reconcile=True,
-                        extra_exclude_tools=added_tools,
+                        extra_exclude_tools=rev_exclude_on_abort,
+                    )
+                    self._restore_safe_capability_snapshot_if_tainted(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        aborted_snapshot_id=snapshot_id,
+                        actor_id=actor_id,
                     )
                     gw_st = rev_res.get("gateway_sync_status")
                     raise ToolProfileRevisionError(
@@ -2273,15 +3108,65 @@ class PersistentToolProfileRevisionOwner:
                             "gateway_verified": gw_st == "synced",
                         },
                     )
+                post_st = self._ensure_state_dict(self.personas.get(persona_id))
+                inv_final = self._find_invalid_inherited_grant(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=post_st,
+                    revision=activated_holder["rev"],
+                    own_decision_id=decision_id,
+                    now_dt=self.now(),
+                    check_governance=False,
+                )
+                if inv_final is not None:
+                    gw_st = self._abort_for_invalid_inherited_grant(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=post_st,
+                        revision_id=revision_id,
+                        decision_id=decision_id,
+                        inv=inv_final,
+                        actor_id=actor_id,
+                        is_active_effective=True,
+                        gateway_touched=True,
+                        extra_exclude_tools=rev_exclude_on_abort,
+                    )
+                    self._restore_safe_capability_snapshot_if_tainted(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        aborted_snapshot_id=snapshot_id,
+                        actor_id=actor_id,
+                    )
+                    fin_extra: dict[str, Any] = {
+                        "inherited_decision_id": inv_final["decision_id"],
+                        "inherited_tool": inv_final["tool"],
+                        "repair_action": "reread_current_profile_and_reapply",
+                        "gateway_sync_status": gw_st,
+                        "gateway_verified": gw_st == "synced",
+                    }
+                    if inv_final.get("request_status"):
+                        fin_extra["inherited_request_status"] = inv_final["request_status"]
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked_during_sync",
+                        409,
+                        inv_final["detail"],
+                        extra=fin_extra,
+                    )
                 return activated_holder["rev"]
 
         self._reconcile_gateway_to_owner_active(
             persona_id=persona_id,
             tenant_id=tenant_id,
-            fallback_persona=persona,
-            fallback_state=state,
+            fallback_persona=fresh_persona,
+            fallback_state=fresh_st,
             actor_id=actor_id,
-            extra_exclude_tools=added_tools,
+            extra_exclude_tools=rev_exclude_on_abort,
+        )
+        self._restore_safe_capability_snapshot_if_tainted(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            aborted_snapshot_id=snapshot_id,
+            actor_id=actor_id,
         )
         raise ToolProfileRevisionError("concurrent_profile_update", 409)
 
@@ -2295,6 +3180,7 @@ class PersistentToolProfileRevisionOwner:
         now_dt: datetime,
         now_iso: str,
         actor_id: str,
+        state: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], set[str], list[str]]:
         """Re-verify surviving dynamic grants locally and against live Governance before revocation resync."""
         reader = self._governance_reader or default_governance_decision_reader()
@@ -2319,13 +3205,55 @@ class PersistentToolProfileRevisionOwner:
 
             status = decision_status.get(dec_id)
             if status is None:
-                if reader is None:
+                pin_req_id = self._resolve_request_id_for_decision(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    state=state,
+                    decision_id=dec_id,
+                )
+                term_st = self._read_request_terminal_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=pin_req_id,
+                )
+                if term_st is not None:
+                    newly_revoked_map[dec_id] = {
+                        "revoked_at": now_iso,
+                        "revoked_by": actor_id,
+                        "reason": f"surviving_grant_request_{term_st}_on_resync",
+                        "governance_state": term_st,
+                    }
+                    extra_excluded_decisions.add(dec_id)
+                    status = "excluded"
+                elif reader is None:
                     status = "unverifiable"
                 else:
                     try:
                         raw = reader(dec_id)
                         ev = raw if isinstance(raw, ApprovalEvidence) else ApprovalEvidence.model_validate(dict(raw))
-                        if (
+                        if pin_req_id is None:
+                            pin_req_id = self._resolve_request_id_for_decision(
+                                persona_id=persona_id,
+                                tenant_id=tenant_id,
+                                state=state,
+                                decision_id=dec_id,
+                                evidence=ev,
+                            )
+                            term_st = self._read_request_terminal_status(
+                                persona_id=persona_id,
+                                tenant_id=tenant_id,
+                                request_id=pin_req_id,
+                            )
+                        if term_st is not None:
+                            newly_revoked_map[dec_id] = {
+                                "revoked_at": now_iso,
+                                "revoked_by": actor_id,
+                                "reason": f"surviving_grant_request_{term_st}_on_resync",
+                                "governance_state": term_st,
+                            }
+                            extra_excluded_decisions.add(dec_id)
+                            status = "excluded"
+                        elif (
                             ev.decision_state in {"revoked", "superseded"}
                             or ev.revoked_at
                             or ev.superseded_by
@@ -2444,6 +3372,7 @@ class PersistentToolProfileRevisionOwner:
                 now_dt=now_dt,
                 now_iso=now_iso,
                 actor_id=actor_id,
+                state=initial_state,
             )
         )
         checked_decisions: set[str] = {
@@ -2474,23 +3403,16 @@ class PersistentToolProfileRevisionOwner:
                     effective_excluded_set = revoked_set | extra_excluded_decisions
                     applied_map = dict(st.get("applied_decisions") or {})
 
-                    updated_revs: list[dict[str, Any]] = []
+                    updated_revs = [copy.deepcopy(dict(item)) for item in (st.get("revisions") or [])]
                     active_affected = False
                     prev_active_rev: dict[str, Any] | None = None
                     revoked_rev_ids: set[str] = set()
                     revoked_had_sync_attempt = False
                     revoked_added_tools: set[str] = set()
-                    for item in st.get("revisions") or []:
-                        row = copy.deepcopy(dict(item))
+                    for row in updated_revs:
                         rid = str(row.get("revision_id") or "")
                         binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
                         row_dec = str(binding.get("decision_id") or "").strip()
-                        grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
-                        inherits_revoked = any(
-                            isinstance(p, Mapping)
-                            and str(p.get("governance_decision_id") or "").strip() in effective_excluded_set
-                            for p in grants.values()
-                        )
                         if clean_dec and row_dec == clean_dec:
                             if row.get("state") != "revoked" and row.get("gateway_sync") is not None:
                                 revoked_had_sync_attempt = True
@@ -2498,6 +3420,11 @@ class PersistentToolProfileRevisionOwner:
                                 clean_added = str(added_t).strip()
                                 if clean_added:
                                     revoked_added_tools.add(clean_added)
+                            grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+                            for grant_t in grants.keys():
+                                clean_gt = str(grant_t).strip()
+                                if clean_gt:
+                                    revoked_added_tools.add(clean_gt)
                             row["state"] = "revoked"
                             row["revoked_at"] = now_iso
                             row["revoked_by"] = actor_id
@@ -2507,31 +3434,57 @@ class PersistentToolProfileRevisionOwner:
                                 st["pending_revision"] = None
                             if rid == st.get("active_revision"):
                                 active_affected = True
-                        elif row.get("state") == "applied" and (
-                            inherits_revoked or str(row.get("base_revision_id") or "") in revoked_rev_ids
-                        ):
-                            # Pending revision inherited the revoked/excluded grant: supersede it so it can NEVER sync
-                            # the invalid grant to Gateway, and free its still-valid decision_id for clean re-apply.
-                            if row.get("gateway_sync") is not None:
-                                revoked_had_sync_attempt = True
-                            for added_t in ((row.get("approved_delta") or {}).get("added_tools") or []):
-                                clean_added = str(added_t).strip()
-                                if clean_added:
-                                    revoked_added_tools.add(clean_added)
-                            row["state"] = "superseded"
-                            row["revoked_at"] = now_iso
-                            row["revoked_by"] = actor_id
-                            row["revocation_reason"] = f"inherited_revoked_decision:{clean_dec or 'reconcile'}"
-                            revoked_rev_ids.add(rid)
-                            if rid == st.get("pending_revision"):
-                                st["pending_revision"] = None
-                            if row_dec and applied_map.get(row_dec) == rid:
-                                applied_map.pop(row_dec, None)
+
+                    # Fixed-point transitive invalidation of all pending revisions inheriting a revoked/excluded
+                    # decision or descended from an invalidated revision (independent of list order).
+                    prop_changed = True
+                    while prop_changed:
+                        prop_changed = False
+                        for row in updated_revs:
+                            if row.get("state") != "applied":
+                                continue
+                            rid = str(row.get("revision_id") or "")
+                            binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+                            row_dec = str(binding.get("decision_id") or "").strip()
+                            grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+                            inherits_revoked = any(
+                                isinstance(p, Mapping)
+                                and str(p.get("governance_decision_id") or "").strip() in effective_excluded_set
+                                for p in grants.values()
+                            )
+                            if inherits_revoked or str(row.get("base_revision_id") or "") in revoked_rev_ids:
+                                if row.get("gateway_sync") is not None:
+                                    revoked_had_sync_attempt = True
+                                for added_t in ((row.get("approved_delta") or {}).get("added_tools") or []):
+                                    clean_added = str(added_t).strip()
+                                    if clean_added:
+                                        revoked_added_tools.add(clean_added)
+                                for grant_t in grants.keys():
+                                    clean_gt = str(grant_t).strip()
+                                    if clean_gt:
+                                        revoked_added_tools.add(clean_gt)
+                                row["state"] = "superseded"
+                                row["revoked_at"] = now_iso
+                                row["revoked_by"] = actor_id
+                                row["revocation_reason"] = f"inherited_revoked_decision:{clean_dec or 'reconcile'}"
+                                revoked_rev_ids.add(rid)
+                                if rid == st.get("pending_revision"):
+                                    st["pending_revision"] = None
+                                if row_dec and applied_map.get(row_dec) == rid:
+                                    applied_map.pop(row_dec, None)
+                                prop_changed = True
+
+                    for row in updated_revs:
+                        rid = str(row.get("revision_id") or "")
                         if rid == st.get("active_revision"):
                             prev_active_rev = row
-                            if inherits_revoked:
+                            grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+                            if any(
+                                isinstance(p, Mapping)
+                                and str(p.get("governance_decision_id") or "").strip() in effective_excluded_set
+                                for p in grants.values()
+                            ):
                                 active_affected = True
-                        updated_revs.append(row)
 
                     new_safe_rev: dict[str, Any] | None = None
                     if prev_active_rev is not None:
@@ -2681,6 +3634,7 @@ class PersistentToolProfileRevisionOwner:
                 now_dt=now_dt,
                 now_iso=now_iso,
                 actor_id=actor_id,
+                state=out_holder.get("state"),
             )
             checked_decisions.update(
                 str(p.get("governance_decision_id") or "").strip()
@@ -3225,7 +4179,32 @@ class PersistentToolProfileRevisionOwner:
                             }
                     updated_revs.append(row)
 
-                # Never resurrect revoked or expired grants even if they were present on target_revision_id!
+                # Never resurrect revoked, expired, or terminal-P1 grants even if present on target_revision_id!
+                target_grants = target.get("active_grants") if isinstance(target.get("active_grants"), Mapping) else {}
+                for _t_name, t_pin in target_grants.items():
+                    if not isinstance(t_pin, Mapping):
+                        continue
+                    t_dec = str(t_pin.get("governance_decision_id") or "").strip()
+                    if not t_dec or t_dec in revoked_map:
+                        continue
+                    t_req = self._resolve_request_id_for_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        state=st,
+                        decision_id=t_dec,
+                    )
+                    t_term = self._read_request_terminal_status(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=t_req,
+                    )
+                    if t_term is not None:
+                        revoked_map[t_dec] = {
+                            "revoked_at": now_iso,
+                            "revoked_by": actor_id,
+                            "reason": f"rollback_excluded_request_{t_term}",
+                            "governance_state": t_term,
+                        }
                 revoked_set = set(revoked_map.keys())
                 surviving_grants = _active_non_revoked_grants(
                     target,
@@ -3435,6 +4414,22 @@ class PersistentToolProfileRevisionOwner:
                         },
                         now=now_dt,
                     )
+                    pin_req_id = self._resolve_request_id_for_decision(
+                        persona_id=str(persona_dict.get("persona_id") or ""),
+                        tenant_id=str(persona_dict.get("tenant_id") or ""),
+                        state=state,
+                        decision_id=dec_id,
+                        evidence=ev,
+                    )
+                    term_st = self._read_request_terminal_status(
+                        persona_id=str(persona_dict.get("persona_id") or ""),
+                        tenant_id=str(persona_dict.get("tenant_id") or ""),
+                        request_id=pin_req_id,
+                    )
+                    if term_st is not None:
+                        checked[dec_id] = False
+                        newly_revoked.add(dec_id)
+                        continue
                     checked[dec_id] = True
                 except Exception:
                     # Fail closed: revoked, expired, superseded, or unreachable Governance denies the granted tool.

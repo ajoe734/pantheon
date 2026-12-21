@@ -3107,3 +3107,454 @@ def test_p03_gateway_write_lost_response_rejection_restores_safe_revision_and_re
     r2_row_healed = next(r for r in st_3_healed["revisions"] if r["revision_id"] == rev_r2)
     assert r2_row_healed["gateway_sync"]["verified"] is True
     assert r2_row_healed["gateway_sync"]["pending_retry"] is False
+
+
+def test_p03_inherited_terminal_p1_request_blocked_both_timings_and_clean_reapply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 AC2 regression: terminal P1 ancestor A never activates via pending descendant B across 4x2 timings."""
+    from services.persona.write_owner import CapabilitySnapshotNotFound
+
+    def _snapshot_tools(env: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
+        try:
+            snap = env["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+        except CapabilitySnapshotNotFound:
+            return set(), set(), set()
+        meta = snap.get("metadata") if isinstance(snap.get("metadata"), dict) else {}
+        return (
+            set(snap.get("effective_tools") or []),
+            set((meta.get("granted_tools") or {}).keys()),
+            set((meta.get("tool_pins") or {}).keys()),
+        )
+
+    def _create_and_approve(
+        env: dict[str, Any],
+        admin_hdr: dict[str, str],
+        *,
+        tool_name: str,
+        tool_ver: str,
+        run_ref: str,
+        idem: str,
+    ) -> tuple[str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = run_ref
+        tcr = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": idem},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr_doc, grant_scope=gs).status_code == 200
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"]
+
+    for timing in ("before_sync", "during_sync_after_gw_write_before_receipt"):
+        for term_status in ("rejected", "declined", "expired", "revoked"):
+            sub_dir = tmp_path / f"{timing}_{term_status}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            env = _build_stack(sub_dir, monkeypatch)
+            admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+            base_rev = env["base_rev"]
+
+            req_a, dec_a = _create_and_approve(
+                env,
+                admin_hdr,
+                tool_name="pricing_run_analytics",
+                tool_ver="1.0.0",
+                run_ref=f"ptr-inh-a-{timing}-{term_status}",
+                idem=f"p03-inh-a-{timing}-{term_status}",
+            )
+            req_b, dec_b = _create_and_approve(
+                env,
+                admin_hdr,
+                tool_name="market_data_get_snapshot",
+                tool_ver="1.0.9",
+                run_ref=f"ptr-inh-b-{timing}-{term_status}",
+                idem=f"p03-inh-b-{timing}-{term_status}",
+            )
+
+            ap_a = env["persona_client"].post(
+                "/api/personas/persona-alpha/tool-profile/apply",
+                headers={**admin_hdr, "Idempotency-Key": f"ap-a-{timing}-{term_status}"},
+                json={"request_id": req_a, "decision_id": dec_a, "expected_base_revision": base_rev},
+            )
+            assert ap_a.status_code == 201, ap_a.text
+            rev_a = ap_a.json()["revision_id"]
+
+            ap_b = env["persona_client"].post(
+                "/api/personas/persona-alpha/tool-profile/apply",
+                headers={**admin_hdr, "Idempotency-Key": f"ap-b-{timing}-{term_status}"},
+                json={"request_id": req_b, "decision_id": dec_b, "expected_base_revision": rev_a},
+            )
+            assert ap_b.status_code == 201, ap_b.text
+            rev_b = ap_b.json()["revision_id"]
+
+            orig_syncer = env["profile_owner"]._gateway_syncer
+            injected = {"done": False}
+            if timing == "before_sync":
+                r_term = env["persona_client"].post(
+                    f"/api/personas/persona-alpha/tool-capability-requests/{req_a}/status",
+                    headers=admin_hdr,
+                    json={"status": term_status, "reason": f"ancestor_{term_status}_before_b_sync"},
+                )
+                assert r_term.status_code == 200, r_term.text
+                assert r_term.json()["status"] == term_status
+            else:
+                def _term_after_gw_write(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                    receipt = orig_syncer(persona_dict, **kw)
+                    if not injected["done"] and kw.get("expected_revision") == rev_b:
+                        injected["done"] = True
+                        r_term_inner = env["persona_client"].post(
+                            f"/api/personas/persona-alpha/tool-capability-requests/{req_a}/status",
+                            headers=admin_hdr,
+                            json={"status": term_status, "reason": f"ancestor_{term_status}_during_b_sync"},
+                        )
+                        assert r_term_inner.status_code == 200, r_term_inner.text
+                        assert r_term_inner.json()["status"] == term_status
+                    return receipt
+
+                env["profile_owner"]._gateway_syncer = _term_after_gw_write
+
+            try:
+                sync_1 = env["persona_client"].post(
+                    "/api/personas/persona-alpha/tool-profile/sync",
+                    headers=admin_hdr,
+                    json={"revision_id": rev_b, "decision_id": dec_b},
+                )
+                sync_2 = env["persona_client"].post(
+                    "/api/personas/persona-alpha/tool-profile/sync",
+                    headers=admin_hdr,
+                    json={"revision_id": rev_b, "decision_id": dec_b},
+                )
+            finally:
+                env["profile_owner"]._gateway_syncer = orig_syncer
+
+            if timing == "during_sync_after_gw_write_before_receipt":
+                assert injected["done"] is True
+            assert sync_1.status_code == 409, f"{timing}/{term_status}: sync_1={sync_1.status_code} {sync_1.text}"
+            assert sync_2.status_code == 409, f"{timing}/{term_status}: sync_2={sync_2.status_code} {sync_2.text}"
+
+            # Governance A stays approved; P1 A stays terminal; owner, snapshot, and Gateway exclude both A and B.
+            assert env["gov_store"].get(dec_a).decision == "approved"
+            assert env["profile_owner"].requests.get(
+                persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a
+            )["status"] == term_status
+            st = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+            assert st["active_revision"] == base_rev
+            assert st["pending_revision"] is None
+            assert st["active_grants"] == {}
+            assert dec_a in st["revoked_decisions"]
+            assert dec_b not in st["revoked_decisions"]
+            rev_a_row = next(r for r in st["revisions"] if r["revision_id"] == rev_a)
+            rev_b_row = next(r for r in st["revisions"] if r["revision_id"] == rev_b)
+            assert rev_a_row["state"] == "revoked"
+            assert rev_b_row["state"] == "superseded"
+
+            snap_eff, snap_granted, snap_pins = _snapshot_tools(env)
+            assert "pricing_run_analytics" not in snap_eff
+            assert "market_data_get_snapshot" not in snap_eff
+            assert "pricing_run_analytics" not in snap_granted
+            assert "market_data_get_snapshot" not in snap_granted
+            assert "pricing_run_analytics" not in snap_pins
+            assert "market_data_get_snapshot" not in snap_pins
+
+            gw_after = env["gw"].lookup("persona-alpha")
+            if gw_after is not None:
+                if timing == "during_sync_after_gw_write_before_receipt":
+                    assert gw_after.get("profile_revision") == base_rev
+                else:
+                    assert gw_after.get("profile_revision") in (None, base_rev)
+                assert "pricing_run_analytics" not in gw_after["tools"]["allow"]
+                assert "market_data_get_snapshot" not in gw_after["tools"]["allow"]
+                assert "pricing_run_analytics" not in gw_after.get("pantheon_tool_grants", {})
+                assert "market_data_get_snapshot" not in gw_after.get("pantheon_tool_grants", {})
+
+            # Clean reapply path for still-valid B onto baseline r1 -> r4 activates B alone.
+            reap_b = env["persona_client"].post(
+                "/api/personas/persona-alpha/tool-profile/apply",
+                headers={**admin_hdr, "Idempotency-Key": f"reap-b-{timing}-{term_status}"},
+                json={"request_id": req_b, "decision_id": dec_b, "expected_base_revision": base_rev},
+            )
+            assert reap_b.status_code == 201, reap_b.text
+            rev_b2 = reap_b.json()["revision_id"]
+            assert rev_b2 != rev_b
+            assert set(reap_b.json()["active_grants"].keys()) == {"market_data_get_snapshot"}
+            sync_b2 = env["persona_client"].post(
+                "/api/personas/persona-alpha/tool-profile/sync",
+                headers=admin_hdr,
+                json={"revision_id": rev_b2, "decision_id": dec_b},
+            )
+            assert sync_b2.status_code == 200, sync_b2.text
+            assert sync_b2.json()["effective"] is True
+
+            st_final = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+            assert st_final["active_revision"] == rev_b2
+            assert set(st_final["active_grants"].keys()) == {"market_data_get_snapshot"}
+            snap_eff2, snap_granted2, snap_pins2 = _snapshot_tools(env)
+            assert "market_data_get_snapshot" in snap_eff2
+            assert "pricing_run_analytics" not in snap_eff2
+            assert set(snap_granted2) == {"market_data_get_snapshot"}
+            assert "pricing_run_analytics" not in snap_pins2
+            gw_final = env["gw"].lookup("persona-alpha")
+            assert gw_final is not None
+            assert gw_final["profile_revision"] == rev_b2
+            assert "market_data_get_snapshot" in gw_final["tools"]["allow"]
+            assert "pricing_run_analytics" not in gw_final["tools"]["allow"]
+            assert set(gw_final.get("pantheon_tool_grants", {}).keys()) == {"market_data_get_snapshot"}
+
+
+def test_p03_inherited_terminal_bypass_rollback_retry_apply_and_chain_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 AC2 regression: wrapper-bypass terminal ancestor, rollback retry, apply guard, 3-deep chain, rollback/live read."""
+    env = _build_stack(tmp_path, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_owner = env["profile_owner"].requests
+    orig_syncer = env["profile_owner"]._gateway_syncer
+
+    def _create_and_approve(tool_name: str, tool_ver: str, run_ref: str, idem: str) -> tuple[str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = run_ref
+        tcr = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": idem},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env, tcr_doc, grant_scope=gs).status_code == 200
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"]
+
+    def _apply_http(req_id: str, dec_id: str, base_rev: str, idem: str) -> str:
+        r = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**admin_hdr, "Idempotency-Key": idem},
+            json={"request_id": req_id, "decision_id": dec_id, "expected_base_revision": base_rev},
+        )
+        assert r.status_code == 201, r.text
+        return r.json()["revision_id"]
+
+    def _bypass_terminal(req_id: str, status: str) -> None:
+        type(req_owner).transition_terminal_status(
+            req_owner,
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            request_id=req_id,
+            status=status,
+            actor_id="direct-bypass",
+            reason=f"bypass_{status}",
+        )
+
+    # Subcase A: Wrapper-bypass terminal A after Gateway write of r3 + rollback fails once -> pending_retry healed by retry sync.
+    base_rev = env["base_rev"]
+    req_a1, dec_a1 = _create_and_approve("pricing_run_analytics", "1.0.0", "ptr-byp-a1", "p03-byp-a1")
+    req_b1, dec_b1 = _create_and_approve("market_data_get_snapshot", "1.0.9", "ptr-byp-b1", "p03-byp-b1")
+    rev_a1 = _apply_http(req_a1, dec_a1, base_rev, "ap-byp-a1")
+    rev_b1 = _apply_http(req_b1, dec_b1, rev_a1, "ap-byp-b1")
+    calls_a = {"n": 0}
+
+    def _bypass_then_fail_rollback(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_a["n"] += 1
+        if calls_a["n"] == 1:
+            receipt = orig_syncer(persona_dict, **kw)
+            _bypass_terminal(req_a1, "rejected")
+            return receipt
+        if calls_a["n"] == 2:
+            raise TimeoutError("rollback gateway down")
+        return orig_syncer(persona_dict, **kw)
+
+    env["profile_owner"]._gateway_syncer = _bypass_then_fail_rollback
+    try:
+        s1 = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=admin_hdr,
+            json={"revision_id": rev_b1, "decision_id": dec_b1},
+        )
+        assert s1.status_code == 409, s1.text
+        assert s1.json()["detail"]["reason"] == "inherited_grant_revoked_during_sync"
+        assert s1.json()["detail"]["gateway_verified"] is False
+        st_dirty = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+        base_row_dirty = next(r for r in st_dirty["revisions"] if r["revision_id"] == base_rev)
+        assert base_row_dirty["gateway_sync"]["pending_retry"] is True
+        assert {"pricing_run_analytics", "market_data_get_snapshot"} <= set(base_row_dirty["gateway_sync"]["must_exclude_tools"])
+
+        # Retry sync on superseded rev_b1 returns 409 AND heals Gateway to base_rev!
+        s2 = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=admin_hdr,
+            json={"revision_id": rev_b1, "decision_id": dec_b1},
+        )
+        assert s2.status_code == 409, s2.text
+        assert s2.json()["detail"]["reason"] == "revision_not_activatable"
+        gw_healed = env["gw"].lookup("persona-alpha")
+        assert gw_healed is not None
+        assert gw_healed["profile_revision"] == base_rev
+        assert "pricing_run_analytics" not in gw_healed["tools"]["allow"]
+        assert "market_data_get_snapshot" not in gw_healed["tools"]["allow"]
+        assert gw_healed.get("pantheon_tool_grants", {}) == {}
+        st_healed = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+        base_row_healed = next(r for r in st_healed["revisions"] if r["revision_id"] == base_rev)
+        assert base_row_healed["gateway_sync"]["verified"] is True
+        assert base_row_healed["gateway_sync"]["pending_retry"] is False
+    finally:
+        env["profile_owner"]._gateway_syncer = orig_syncer
+
+    # Clean reapply of B succeeds.
+    rev_b1_reap = _apply_http(req_b1, dec_b1, base_rev, "reap-byp-b1")
+    sb1 = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_b1_reap, "decision_id": dec_b1},
+    )
+    assert sb1.status_code == 200, sb1.text
+    assert set(sb1.json()["active_grants"].keys()) == {"market_data_get_snapshot"}
+    active_after_a = sb1.json()["active_revision"]
+
+    # Subcase B: Wrapper-bypass terminal A before B apply -> apply B onto r_a fails 409 inherited_grant_revoked.
+    req_a2, dec_a2 = _create_and_approve("pricing_run_analytics", "1.0.0", "ptr-byp-a2", "p03-byp-a2")
+    req_b2, dec_b2 = _create_and_approve("research_run_backtest", "1.0.0", "ptr-byp-b2", "p03-byp-b2")
+    rev_a2 = _apply_http(req_a2, dec_a2, active_after_a, "ap-byp-a2")
+    _bypass_terminal(req_a2, "declined")
+    ap_b2_fail = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        headers={**admin_hdr, "Idempotency-Key": "ap-byp-b2-fail"},
+        json={"request_id": req_b2, "decision_id": dec_b2, "expected_base_revision": rev_a2},
+    )
+    assert ap_b2_fail.status_code == 409, ap_b2_fail.text
+    assert ap_b2_fail.json()["detail"]["reason"] == "inherited_grant_revoked"
+    st_b = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_b["active_revision"] == active_after_a
+    assert st_b["pending_revision"] is None
+    assert dec_a2 in st_b["revoked_decisions"]
+    assert next(r for r in st_b["revisions"] if r["revision_id"] == rev_a2)["state"] == "revoked"
+    # Clean reapply of B2 onto active_after_a succeeds.
+    rev_b2_ok = _apply_http(req_b2, dec_b2, active_after_a, "ap-byp-b2-ok")
+    assert rev_b2_ok
+
+    # Subcase C: Gateway TimeoutError (lost response after Gateway write) when A became terminal during B sync.
+    req_a3, dec_a3 = _create_and_approve("pricing_run_analytics", "1.0.0", "ptr-byp-a3", "p03-byp-a3")
+    req_b3, dec_b3 = _create_and_approve("tool_search", "1.0.0", "ptr-byp-b3", "p03-byp-b3")
+    # Clear pending rev_b2_ok first by bypassing req_b2? Better: sync onto clean base via rollback first.
+    rb_clean = env["profile_owner"].rollback_to_safe_revision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        target_revision_id=base_rev,
+        reason="reset_for_subcase_c",
+        actor_id="admin-1",
+        freeze_new_grants=False,
+    )
+    base_c = rb_clean["active_revision"]
+    rev_a3 = _apply_http(req_a3, dec_a3, base_c, "ap-byp-a3")
+    rev_b3 = _apply_http(req_b3, dec_b3, rev_a3, "ap-byp-b3")
+    calls_c = {"n": 0}
+
+    def _write_bypass_timeout(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls_c["n"] += 1
+        if calls_c["n"] == 1:
+            orig_syncer(persona_dict, **kw)
+            _bypass_terminal(req_a3, "expired")
+            raise TimeoutError("lost response after gw write with terminal ancestor")
+        return orig_syncer(persona_dict, **kw)
+
+    env["profile_owner"]._gateway_syncer = _write_bypass_timeout
+    try:
+        sc = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            headers=admin_hdr,
+            json={"revision_id": rev_b3, "decision_id": dec_b3},
+        )
+        assert sc.status_code == 409, sc.text
+        assert sc.json()["detail"]["reason"] == "inherited_grant_revoked_during_sync"
+        assert sc.json()["detail"]["gateway_verified"] is True
+        gw_c = env["gw"].lookup("persona-alpha")
+        assert gw_c is not None
+        assert gw_c["profile_revision"] == base_c
+        assert "pricing_run_analytics" not in gw_c["tools"]["allow"]
+        assert "tool_search" not in gw_c["tools"]["allow"]
+        assert gw_c.get("pantheon_tool_grants", {}) == {}
+    finally:
+        env["profile_owner"]._gateway_syncer = orig_syncer
+
+    rev_b3_reap = _apply_http(req_b3, dec_b3, base_c, "reap-byp-b3")
+    assert env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_b3_reap, "decision_id": dec_b3},
+    ).status_code == 200
+
+    # Subcase D: 3-deep pending chain (r2 A -> r3 B -> r4 C); rejecting A revokes r2 and supersedes BOTH r3 & r4,
+    # and rollback_to_safe_revision / live_verify_active_grants exclude grants whose P1 request became terminal.
+    sub_d = tmp_path / "subcase_d"
+    sub_d.mkdir(parents=True, exist_ok=True)
+    env = _build_stack(sub_d, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_owner = env["profile_owner"].requests
+    base_d = env["base_rev"]
+    req_d_a, dec_d_a = _create_and_approve("pricing_run_analytics", "1.0.0", "ptr-chain-a", "p03-chain-a")
+    req_d_b, dec_d_b = _create_and_approve("market_data_get_snapshot", "1.0.9", "ptr-chain-b", "p03-chain-b")
+    req_d_c, dec_d_c = _create_and_approve("research_run_backtest", "1.0.0", "ptr-chain-c", "p03-chain-c")
+    rev_d_a = _apply_http(req_d_a, dec_d_a, base_d, "ap-chain-a")
+    rev_d_b = _apply_http(req_d_b, dec_d_b, rev_d_a, "ap-chain-b")
+    rev_d_c = _apply_http(req_d_c, dec_d_c, rev_d_b, "ap-chain-c")
+
+    rej_d = env["persona_client"].post(
+        f"/api/personas/persona-alpha/tool-capability-requests/{req_d_a}/status",
+        headers=admin_hdr,
+        json={"status": "rejected", "reason": "chain_root_rejected"},
+    )
+    assert rej_d.status_code == 200, rej_d.text
+    st_d = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_d["active_revision"] == base_d
+    assert st_d["pending_revision"] is None
+    assert next(r for r in st_d["revisions"] if r["revision_id"] == rev_d_a)["state"] == "revoked"
+    assert next(r for r in st_d["revisions"] if r["revision_id"] == rev_d_b)["state"] == "superseded"
+    assert next(r for r in st_d["revisions"] if r["revision_id"] == rev_d_c)["state"] == "superseded"
+    assert dec_d_b not in st_d["applied_decisions"]
+    assert dec_d_c not in st_d["applied_decisions"]
+
+    # Both B and C remain cleanly re-applicable onto base_d.
+    rev_d_b2 = _apply_http(req_d_b, dec_d_b, base_d, "reap-chain-b")
+    assert env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_d_b2, "decision_id": dec_d_b},
+    ).status_code == 200
+    rev_d_c2 = _apply_http(req_d_c, dec_d_c, rev_d_b2, "reap-chain-c")
+    assert env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": rev_d_c2, "decision_id": dec_d_c},
+    ).status_code == 200
+
+    # Bypass-terminal req_d_b while active -> live_verify_active_grants AND rollback_to_safe_revision exclude it!
+    _bypass_terminal(req_d_b, "revoked")
+    p_dict = env["persona_owner"].get("persona-alpha").model_dump(mode="json")
+    verified_dict = env["profile_owner"].live_verify_active_grants(p_dict)
+    assert dec_d_b in verified_dict["metadata"]["tool_profile_state"]["revoked_decisions"]
+    assert dec_d_c not in verified_dict["metadata"]["tool_profile_state"]["revoked_decisions"]
+
+    rb_excl = env["profile_owner"].rollback_to_safe_revision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        target_revision_id=rev_d_c2,
+        reason="exclude_terminal_grant_on_rollback",
+        actor_id="admin-1",
+        freeze_new_grants=False,
+    )
+    assert "market_data_get_snapshot" not in rb_excl["allowed_tools"]
+    assert "research_run_backtest" in rb_excl["allowed_tools"]
+    assert dec_d_b in rb_excl["revoked_decisions"]
