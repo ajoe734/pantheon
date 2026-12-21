@@ -287,13 +287,6 @@ def _read_bars_from_daily_bars_with_adjustment(
     return adjusted_bars, sessions, adjustment
 
 
-def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
-    """Bars and sessions of the newest ``MAX_BARS_PER_SYMBOL`` stored trade dates through DailyBarsReader,
-    split-adjusted anchored at the newest session."""
-    bars, sessions, _ = _read_bars_from_daily_bars_with_adjustment(root)
-    return bars, sessions
-
-
 def _read_captures_from_daily_bars(
     root: Path,
     sessions: Sequence[str],
@@ -589,26 +582,6 @@ def _closed_days_from_parts(
             for day, refs in per_day.items() if set(refs) == {"TWSE", "TPEx"}}
 
 
-def _read_closed_days(
-    paths: Sequence[Path],
-    status_paths: Sequence[Path] = (),
-    *,
-    today: str | None = None,
-    status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Both-venue schedule closures or both official dated no-data responses.
-
-    A day closed for one venue only is not accounted for: the other venue may have held a session.
-    """
-    per_day: dict[str, dict[str, str]] = {}
-    for venue, endpoint, nrow in _official_rows(paths, HOLIDAY_DATASET, _HOLIDAY_ENDPOINT):
-        day = str(nrow.get("date") or "")[:10]
-        if nrow.get("closed") is True and len(day) == 10:
-            per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
-    observations = status_observations if status_observations is not None else _status_captures(status_paths)
-    return _closed_days_from_parts(per_day, observations, today=today)
-
-
 def _read_closed_days_from_store(
     root: Path,
     *,
@@ -619,6 +592,10 @@ def _read_closed_days_from_store(
     status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
     force_run_files: bool = False,
 ) -> dict[str, dict[str, Any]]:
+    """Both-venue schedule closures or both official dated no-data responses.
+
+    A day closed for one venue only is not accounted for: the other venue may have held a session.
+    """
     per_day: dict[str, dict[str, str]] = {}
     if not force_run_files and _aux_uses_keyed(root, HOLIDAY_DATASET):
         for summary in _iter_aux_keyed_summaries(
@@ -745,20 +722,6 @@ def _suspension_captures_from_windows(
     return known, unknown
 
 
-def _suspension_captures(
-    paths: Sequence[Path], window: Sequence[str], price_captures: Mapping[tuple[str, str], Mapping[str, Any]],
-    *, symbols: frozenset[str] | None = None,
-) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
-    """Sessions whose suspended / non-traded securities are known, per venue, with the unknown ones' cause.
-
-    Known only when (1) the session's all-market page was stored with its no-close rows kept
-    (``non_traded`` is not None) and (2) the official suspension list was fetched for a range that
-    contains the session.  The list is the page's non-traded rows plus the listed suspension records in force.
-    """
-    windows, events = _suspension_windows(paths, symbols=symbols)
-    return _suspension_captures_from_windows(windows, events, window, price_captures)
-
-
 def _suspension_captures_from_store(
     root: Path,
     window: Sequence[str],
@@ -769,6 +732,12 @@ def _suspension_captures_from_store(
     parsed_manifests: Mapping[str, Mapping[str, Any]] | None = None,
     force_run_files: bool = False,
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
+    """Sessions whose suspended / non-traded securities are known, per venue, with the unknown ones' cause.
+
+    Known only when (1) the session's all-market page was stored with its no-close rows kept
+    (``non_traded`` is not None) and (2) the official suspension list was fetched for a range that
+    contains the session.  The list is the page's non-traded rows plus the listed suspension records in force.
+    """
     windows, events = _read_suspension_windows_from_store(
         root,
         symbols=symbols,
