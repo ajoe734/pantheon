@@ -6,11 +6,97 @@ and Persona cycle receipts. Never output bodies, prompts or private notes.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from datetime import datetime
 from typing import Any, Callable, Mapping
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
+
+VALID_EVIDENCE_MODES = frozenset({"hosted_live", "deterministic_replay"})
+REPLAY_MAX_BYTES = 8 * 1024 * 1024
+
+
+def build_verification_boundary(
+    verdict: str,
+    *,
+    evidence_mode: str = "hosted_live",
+    pending_observations: list[str] | tuple[str, ...] = (),
+    not_applicable_reasons: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Classify deterministic replay vs non-blocking operational monitoring."""
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    pending_list = list(pending_observations) if verdict == "pending" else []
+    return {
+        "policy": "agents_2026_12_20_no_natural_wait",
+        "evidence_mode": evidence_mode,
+        "hosted_acceptance_claim": evidence_mode == "hosted_live" and verdict == "passed",
+        "blocking": verdict in {"violation", "denied", "unavailable", "failed"},
+        "operational_monitoring": {
+            "non_blocking": True,
+            "natural_event_wait": verdict == "pending",
+            "reasons": pending_list,
+        },
+        "historical_verdict_preserved": verdict,
+        "not_applicable_reasons": list(not_applicable_reasons),
+    }
+
+
+def _not_applicable_reasons(report: Mapping[str, Any]) -> list[str]:
+    return [
+        f"return_feedback:{item['ticket_id']}:not_applicable"
+        for item in (report.get("return_feedback") or [])
+        if isinstance(item, dict) and item.get("status") == "not_applicable" and item.get("ticket_id")
+    ]
+
+
+def check_viewer_negative(viewer: Fetch, report: dict[str, Any], scope: tuple) -> dict[str, Any]:
+    """Verify an unrelated same-tenant viewer cannot read or list private tickets."""
+    if not report.get("tickets"):
+        return report
+    me, err = read(viewer, "/bff/me")
+    if err:
+        report["unavailable"].append("BFF:viewer_identity:" + err)
+    elif (me.get("tenant_id") != scope[0] or me.get("operator_id") == report.get("reader", {}).get("actor_id")
+          or not me.get("operator_id") or set(me.get("roles") or []) != {"viewer"}):
+        report["failed"].append("viewer_not_unrelated_same_tenant")
+    else:
+        denied = []
+        for ticket in report["tickets"]:
+            tid = ticket["ticket_id"]
+            _, err = read(viewer, TICKET_PATH.format(quote(tid, safe="")))
+            if err == "http_404":
+                denied.append(tid)
+            elif err:
+                report["unavailable"].append(f"Research:viewer_denial:{tid}:{err}")
+            else:
+                report["failed"].append(f"unrelated_viewer_read_private_ticket:{tid}")
+        query = urlencode({"meeting_linked": "true", "meeting_type": scope[1],
+                           "subject_ref": scope[2], "page_size": 24})
+        # The list is an envelope with data: [] (not a single-object data wrapper).
+        try:
+            page = viewer("/api/v1/research/tickets?" + query)
+            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                report["unavailable"].append("Research:viewer_list_shape")
+            elif page["data"]:
+                report["failed"].append("unrelated_viewer_listed_private_tickets")
+        except Exception:
+            report["unavailable"].append("Research:viewer_list_read")
+        report["viewer_negative"] = {"actor_id": me["operator_id"], "role": "viewer", "denied_ticket_ids": denied}
+    if report["failed"] or report["unavailable"]:
+        report["denied"] = [s for s in report["unavailable"] if s.endswith((":http_401", ":http_403"))]
+        report.update(passed=False, pending=False, verdict="violation" if report["failed"] else
+                      "denied" if report["denied"] else "unavailable")
+        if (isinstance(report.get("verification_boundary"), dict)
+                and report["verification_boundary"].get("evidence_mode") in VALID_EVIDENCE_MODES):
+            report["verification_boundary"] = build_verification_boundary(
+                report["verdict"],
+                evidence_mode=report["verification_boundary"]["evidence_mode"],
+                pending_observations=report.get("pending_observations") or [],
+                not_applicable_reasons=_not_applicable_reasons(report),
+            )
+    return report
 
 LEGACY_W47_MEETING_ID = "mtg-0f7fa4993625ca47"
 MEETING_PATH = "/bff/management/meetings/{}"
@@ -936,7 +1022,9 @@ def check_return_sources(packets, tickets, feedback, fails):
 
 
 def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_scope: tuple | None = None,
-                packet_ids: list[str] | None = None) -> dict:
+                packet_ids: list[str] | None = None, evidence_mode: str = "hosted_live") -> dict:
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
     report = {"passed": False, "pending": False, "failed": [], "unavailable": [],
               "pending_observations": [], "tickets": [], "m1": m1_id, "m2": m2_id}
     fails, unavailable, pending = (report[k] for k in ("failed", "unavailable", "pending_observations"))
@@ -947,6 +1035,12 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
         report["passed"] = not (fails or unavailable or pending)
         report["verdict"] = ("violation" if fails else "denied" if report["denied"] else
                              "unavailable" if unavailable else "pending" if pending else "passed")
+        report["verification_boundary"] = build_verification_boundary(
+            report["verdict"],
+            evidence_mode=evidence_mode,
+            pending_observations=pending,
+            not_applicable_reasons=_not_applicable_reasons(report),
+        )
         return report
 
     if not m1_id:
@@ -1055,6 +1149,135 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
             pending.append(f"m2_submitted_evidence_and_decision:{t['ticket_id']}")
     results(m2)
     return finish()
+
+
+def _replay_fetch(docs: Mapping[str, Any]) -> Fetch:
+    def get(path: str) -> Any:
+        if path not in docs:
+            raise RuntimeError("replay_response_missing")
+        body = docs[path]
+        if not isinstance(body, dict):
+            return copy.deepcopy(body)
+        if "http_error" in body and body["http_error"] is not None:
+            code = body["http_error"]
+            if type(code) is int and code in (401, 403, 404, 429, 500, 502, 503, 504):
+                raise RuntimeError(f"http_{code}")
+            raise RuntimeError("replay_http_error_invalid")
+        return copy.deepcopy(body)
+    return get
+
+
+def replay_chain(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Run deterministic offline L15 meeting-action replay with zero network calls."""
+    def invalid(reason: str, *, source: str | None = None) -> dict[str, Any]:
+        report = {
+            "passed": False,
+            "pending": False,
+            "verdict": "unavailable",
+            "failed": [],
+            "unavailable": [f"Replay:{reason}"],
+            "pending_observations": [],
+            "tickets": [],
+            "denied": [],
+            "verification_boundary": build_verification_boundary(
+                "unavailable", evidence_mode="deterministic_replay"
+            ),
+        }
+        if source is not None:
+            report["input_source"] = source
+        return report
+
+    if not isinstance(bundle, Mapping):
+        return invalid("invalid_bundle_contract")
+    input_source = bundle.get("input_source")
+    operator_docs = bundle.get("operator_responses")
+    if not isinstance(input_source, str) or not input_source.strip() or not isinstance(operator_docs, Mapping):
+        return invalid("invalid_bundle_contract")
+    source = input_source.strip()
+    m1 = bundle.get("m1")
+    m2 = bundle.get("m2")
+    if (m1 is not None and not isinstance(m1, str)) or (m2 is not None and not isinstance(m2, str)):
+        return invalid("invalid_bundle_contract", source=source)
+    raw_scope = bundle.get("scope")
+    if raw_scope is None:
+        scope = None
+    elif (isinstance(raw_scope, (list, tuple)) and len(raw_scope) == 3
+          and all(isinstance(v, str) and v.strip() for v in raw_scope)):
+        scope = tuple(v.strip() for v in raw_scope)
+    else:
+        return invalid("invalid_bundle_contract", source=source)
+    raw_packets = bundle.get("packet_ids")
+    if raw_packets is None:
+        packet_ids = None
+    elif isinstance(raw_packets, list) and all(isinstance(p, str) for p in raw_packets):
+        packet_ids = list(raw_packets)
+    else:
+        return invalid("invalid_bundle_contract", source=source)
+    viewer_docs = bundle.get("viewer_responses")
+    if viewer_docs is not None and not isinstance(viewer_docs, Mapping):
+        return invalid("invalid_bundle_contract", source=source)
+    in_round_cfg = bundle.get("in_round")
+    if in_round_cfg is not None:
+        if not isinstance(in_round_cfg, Mapping):
+            return invalid("invalid_bundle_contract", source=source)
+        in_round_mid = in_round_cfg.get("meeting_id")
+        in_round_ticket = in_round_cfg.get("expected_ticket")
+        if ((in_round_mid is not None and not isinstance(in_round_mid, str))
+                or (in_round_ticket is not None and not isinstance(in_round_ticket, Mapping))):
+            return invalid("invalid_bundle_contract", source=source)
+
+    try:
+        operator_fetch = _replay_fetch(operator_docs)
+        report = check_chain(
+            operator_fetch,
+            m1.strip() if isinstance(m1, str) and m1.strip() else None,
+            m2.strip() if isinstance(m2, str) and m2.strip() else None,
+            expected_scope=scope,
+            packet_ids=packet_ids,
+            evidence_mode="deterministic_replay",
+        )
+        if report.get("tickets"):
+            if viewer_docs is None:
+                report["unavailable"].append("Replay:viewer_responses_missing")
+                report["passed"], report["pending"] = False, False
+            elif scope is not None:
+                report = check_viewer_negative(_replay_fetch(viewer_docs), report, scope)
+        if in_round_cfg is not None:
+            inround = check_in_round_evidence(
+                operator_fetch,
+                in_round_cfg.get("meeting_id"),
+                expected_scope=scope,
+                expected_ticket=in_round_cfg.get("expected_ticket"),
+            )
+            report["in_round_evidence"] = inround
+            report["failed"] = list(report.get("failed") or []) + [
+                f"in_round_evidence:{x}" for x in inround.get("failed") or []
+            ]
+            report["unavailable"] = list(report.get("unavailable") or []) + [
+                f"in_round_evidence:{x}" for x in inround.get("unavailable") or []
+            ]
+            if inround.get("pending") and report.get("passed"):
+                report["passed"], report["pending"] = False, True
+            elif not inround.get("passed") and not inround.get("pending"):
+                report["passed"], report["pending"] = False, False
+        report["denied"] = [s for s in (report.get("unavailable") or []) if s.endswith((":http_401", ":http_403"))]
+        report["verdict"] = (
+            "violation" if report["failed"]
+            else "denied" if report["denied"]
+            else "unavailable" if report["unavailable"]
+            else "pending" if report["pending"]
+            else "passed"
+        )
+        report["input_source"] = source
+        report["verification_boundary"] = build_verification_boundary(
+            report["verdict"],
+            evidence_mode="deterministic_replay",
+            pending_observations=report.get("pending_observations") or [],
+            not_applicable_reasons=_not_applicable_reasons(report),
+        )
+    except Exception:
+        return invalid("evaluation_error", source=source)
+    return report
 
 
 def _item_id(item):
