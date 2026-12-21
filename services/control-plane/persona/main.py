@@ -196,7 +196,7 @@ class _OwnerPortAwareCycleController(OutcomeTrackingController):
         observe: Any,
         snapshots: Any,
     ) -> None:
-        """Preserve advisory HTTP readback while surfacing non-silent unavailability diagnostics."""
+        """Preserve advisory HTTP readback while surfacing non-silent unavailability/partial diagnostics."""
         if self._inner is not None:
             inner_fn = getattr(self._inner, "_observe_tool_experiences", None)
             if callable(inner_fn):
@@ -204,6 +204,8 @@ class _OwnerPortAwareCycleController(OutcomeTrackingController):
             return
         from services.persona.persona_cycle_controller import is_daily_cycle_persona
         from services.persona.tool_experience import (
+            _LOGGER as _te_logger,
+            _record_tool_experience_readback_status,
             clear_last_tool_experience_readback_status,
             diagnose_tool_experience_readback_config,
             get_last_tool_experience_readback_status,
@@ -222,27 +224,67 @@ class _OwnerPortAwareCycleController(OutcomeTrackingController):
             super()._observe_tool_experiences(persona, observe, snapshots)
             return
         clear_last_tool_experience_readback_status(persona_id=persona_id, tenant_id=tenant_id)
-        super()._observe_tool_experiences(persona, observe, snapshots)
-        if isinstance(observe, dict) and not observe.get("tool_experiences"):
+        reader = getattr(self.owners, "observe_tool_experiences", None)
+        if not callable(reader):
+            return
+        try:
+            items = reader(persona, observe=observe, snapshots=snapshots)
+        except Exception as exc:
+            exc_name = type(exc).__name__
+            prior = get_last_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            ) or {}
+            _record_tool_experience_readback_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                status="unavailable",
+                reason=f"tool_experience_projection_failed:{exc_name}",
+                http_status=prior.get("http_status"),
+                entry_count=int(prior.get("entry_count") or 0),
+            )
+            _te_logger.warning(
+                "tool_experience_projection_failed persona_id=%s tenant_id=%s exc=%s",
+                persona_id,
+                tenant_id,
+                exc_name,
+            )
+            items = []
+        if isinstance(observe, dict) and isinstance(items, list) and items:
+            observe["tool_experiences"] = items
+        if isinstance(observe, dict):
             last_status = get_last_tool_experience_readback_status(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
             )
-            if last_status is not None and last_status.get("status") == "unavailable":
-                diag: dict[str, Any] = {
-                    "status": "unavailable",
-                    "reason": str(last_status.get("reason") or "memory_readback_unavailable"),
+            if not observe.get("tool_experiences"):
+                if last_status is not None and last_status.get("status") == "unavailable":
+                    diag: dict[str, Any] = {
+                        "status": "unavailable",
+                        "reason": str(last_status.get("reason") or "memory_readback_unavailable"),
+                    }
+                    if last_status.get("http_status") is not None:
+                        diag["http_status"] = int(last_status["http_status"])
+                    if int(last_status.get("dropped_count") or 0) > 0:
+                        diag["dropped_count"] = int(last_status["dropped_count"])
+                    observe["tool_experience_readback"] = diag
+                elif last_status is None and not callable(getattr(self.owners, "tool_experience_reader", None)):
+                    cfg = diagnose_tool_experience_readback_config(getattr(self.owners, "env", os.environ))
+                    if not cfg.get("configured"):
+                        observe["tool_experience_readback"] = {
+                            "status": "unavailable",
+                            "reason": str(cfg.get("reason") or "memory_readback_unconfigured"),
+                        }
+            elif last_status is not None and last_status.get("status") == "partial":
+                diag = {
+                    "status": "partial",
+                    "reason": str(last_status.get("reason") or "tool_experience_projection_partial"),
                 }
                 if last_status.get("http_status") is not None:
                     diag["http_status"] = int(last_status["http_status"])
+                if int(last_status.get("dropped_count") or 0) > 0:
+                    diag["dropped_count"] = int(last_status["dropped_count"])
                 observe["tool_experience_readback"] = diag
-            elif last_status is None and not callable(getattr(self.owners, "tool_experience_reader", None)):
-                cfg = diagnose_tool_experience_readback_config(getattr(self.owners, "env", os.environ))
-                if not cfg.get("configured"):
-                    observe["tool_experience_readback"] = {
-                        "status": "unavailable",
-                        "reason": str(cfg.get("reason") or "memory_readback_unconfigured"),
-                    }
 
 
 def _build_tool_experience_reader(env_getter):

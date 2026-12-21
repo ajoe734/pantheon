@@ -121,6 +121,7 @@ def _record_tool_experience_readback_status(
     reason: str | None = None,
     http_status: int | None = None,
     entry_count: int = 0,
+    dropped_count: int = 0,
 ) -> dict[str, Any]:
     """Record bounded, secret-free machine diagnostics for the latest readback attempt."""
     clean_persona = str(persona_id or "").strip()
@@ -133,6 +134,8 @@ def _record_tool_experience_readback_status(
         "persona_id": clean_persona,
         "tenant_id": clean_tenant,
     }
+    if int(dropped_count) > 0:
+        record["dropped_count"] = int(dropped_count)
     if clean_persona and clean_tenant:
         key = (clean_tenant, clean_persona)
         with _LAST_READBACK_LOCK:
@@ -1239,6 +1242,7 @@ class PersistentToolExperienceOwner:
         min_real_works: int = MIN_REAL_WORKS_FOR_EXPERIENCE,
         extra_receipts: Sequence[Mapping[str, Any]] = (),
         deliver_now: bool = True,
+        retry_existing_pending: bool = True,
     ) -> dict[str, Any]:
         """Consolidate P3-A receipts, queue durable persona-private outbox intent, and deliver to Memory."""
         if not tool_experience_projection_enabled():
@@ -1284,11 +1288,15 @@ class PersistentToolExperienceOwner:
         existing_outbox = harness_state.get("outbox") if isinstance(harness_state, Mapping) else None
         if not consolidated.get("write_eligible"):
             retry_attempted = False
-            if deliver_now and _has_pending_tool_experience(
-                existing_outbox,
-                persona_id=persona_id,
-                tenant_id=tenant_id,
-                tool_id=consolidated["tool_id"],
+            if (
+                deliver_now
+                and retry_existing_pending
+                and _has_pending_tool_experience(
+                    existing_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    tool_id=consolidated["tool_id"],
+                )
             ):
                 self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
                 retry_attempted = True
@@ -1313,11 +1321,15 @@ class PersistentToolExperienceOwner:
         if isinstance(existing_row, Mapping):
             if existing_row.get("status") == "delivered":
                 retry_attempted = False
-                if deliver_now and _has_pending_tool_experience(
-                    existing_outbox,
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    tool_id=consolidated["tool_id"],
+                if (
+                    deliver_now
+                    and retry_existing_pending
+                    and _has_pending_tool_experience(
+                        existing_outbox,
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        tool_id=consolidated["tool_id"],
+                    )
                 ):
                     self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
                     retry_attempted = True
@@ -1338,11 +1350,15 @@ class PersistentToolExperienceOwner:
             )
         ) is not None:
             retry_attempted = False
-            if deliver_now and _has_pending_tool_experience(
-                existing_outbox,
-                persona_id=persona_id,
-                tenant_id=tenant_id,
-                tool_id=consolidated["tool_id"],
+            if (
+                deliver_now
+                and retry_existing_pending
+                and _has_pending_tool_experience(
+                    existing_outbox,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    tool_id=consolidated["tool_id"],
+                )
             ):
                 self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
                 retry_attempted = True
@@ -1359,11 +1375,15 @@ class PersistentToolExperienceOwner:
             try:
                 _validate_tool_experience_memory_contract(payload)
             except ToolExperienceError as exc:
-                if deliver_now and _has_pending_tool_experience(
-                    existing_outbox,
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    tool_id=consolidated["tool_id"],
+                if (
+                    deliver_now
+                    and retry_existing_pending
+                    and _has_pending_tool_experience(
+                        existing_outbox,
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        tool_id=consolidated["tool_id"],
+                    )
                 ):
                     self._harness.adoption.deliver(persona_id, actor_id, max_intents=4)
                     exc.extra["pending_retry_attempted"] = True
@@ -2431,6 +2451,7 @@ def build_cycle_tool_experience_writer(
                     market_regime_context=market_regime_context,
                     cycle_ids=cycle_ids,
                     deliver_now=deliver_now,
+                    retry_existing_pending=False,
                 )
             except ToolExperienceError as exc:
                 if exc.extra.get("pending_retry_attempted") or (
@@ -2689,16 +2710,18 @@ def _snapshot_effective_tool_versions(capability_snapshot: Mapping[str, Any] | N
     ).strip()
     effective: set[str] = set()
     versions: dict[str, str] = {}
-    for item in capability_snapshot.get("effective_tools") or []:
-        if isinstance(item, str) and item.strip():
-            effective.add(item.strip())
-        elif isinstance(item, Mapping):
-            tid = str(item.get("tool_id") or item.get("name") or item.get("capability_id") or "").strip()
-            if tid:
-                effective.add(tid)
-                ver = str(item.get("version") or item.get("tool_version") or "").strip()
-                if ver:
-                    versions[tid] = ver
+    raw_eff = capability_snapshot.get("effective_tools")
+    if isinstance(raw_eff, (list, tuple, set, frozenset)):
+        for item in raw_eff:
+            if isinstance(item, str) and item.strip():
+                effective.add(item.strip())
+            elif isinstance(item, Mapping):
+                tid = str(item.get("tool_id") or item.get("name") or item.get("capability_id") or "").strip()
+                if tid:
+                    effective.add(tid)
+                    ver = str(item.get("version") or item.get("tool_version") or "").strip()
+                    if ver:
+                        versions[tid] = ver
     raw_versions = capability_snapshot.get("tool_versions") or meta.get("tool_versions")
     if isinstance(raw_versions, Mapping):
         for k, v in raw_versions.items():
@@ -2709,7 +2732,7 @@ def _snapshot_effective_tool_versions(capability_snapshot: Mapping[str, Any] | N
 
 def _json_utf8_bytes(obj: Any) -> int:
     """Measure compact UTF-8 JSON byte length matching the bounded OODA projection."""
-    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
 
 
 def _compact_projected_tool_experience(
@@ -2810,170 +2833,290 @@ def project_relevant_tool_experiences(
     clean_tenant = str(tenant_id or "").strip()
     if not clean_persona or not clean_tenant:
         return []
-    now_dt = _utc_now(now_fn)
-    effective_tools, current_versions, current_profile_rev = _snapshot_effective_tool_versions(capability_snapshot)
-    has_snapshot = bool(effective_tools or current_versions or current_profile_rev)
+    try:
+        now_dt = _utc_now(now_fn)
+        effective_tools, current_versions, current_profile_rev = _snapshot_effective_tool_versions(capability_snapshot)
+        has_snapshot = bool(effective_tools or current_versions or current_profile_rev)
 
-    wanted_hyps = {str(h).strip().lower() for h in work_hypothesis_classes if str(h or "").strip()}
-    wanted_data = {str(d).strip().lower() for d in work_markets_or_datasets if str(d or "").strip()}
+        wanted_hyps = {str(h).strip().lower() for h in work_hypothesis_classes if str(h or "").strip()}
+        wanted_data = {str(d).strip().lower() for d in work_markets_or_datasets if str(d or "").strip()}
 
-    scored: list[tuple[int, str, dict[str, Any]]] = []
-    seen_ids: set[str] = set()
-    for raw in raw_entries:
-        if not isinstance(raw, Mapping):
-            continue
-        # Defense-in-depth strict private scope, owner, tenant, and active checks.
-        if str(raw.get("persona_id") or "").strip() != clean_persona:
-            continue
-        if str(raw.get("tenant_id") or "").strip() != clean_tenant:
-            continue
-        if str(raw.get("relevance_scope") or "").strip() != "persona_private":
-            continue
-        if str(raw.get("source_event_type") or "").strip() != "harness_experience":
-            continue
-        if str(raw.get("write_authority") or "").strip() != "persona-svc":
-            continue
-        if raw.get("superseded_by") or raw.get("archived_at"):
-            continue
-        exp_at = raw.get("expires_at")
-        if isinstance(exp_at, str) and exp_at.strip():
-            try:
-                parsed_exp = datetime.fromisoformat(exp_at.replace("Z", "+00:00"))
-                if parsed_exp <= now_dt:
+        scored: list[tuple[int, str, dict[str, Any]]] = []
+        seen_ids: set[str] = set()
+        malformed_count = 0
+        first_malformed_exc: str | None = None
+        for raw in raw_entries:
+            if not isinstance(raw, Mapping):
+                malformed_count += 1
+                first_malformed_exc = first_malformed_exc or "TypeError"
+                _LOGGER.warning(
+                    "tool_experience_projection_entry_malformed persona_id=%s tenant_id=%s memory_id=unknown exc=TypeError",
+                    clean_persona,
+                    clean_tenant,
+                )
+                continue
+            # Defense-in-depth strict private scope, owner, tenant, and active checks.
+            if str(raw.get("persona_id") or "").strip() != clean_persona:
+                continue
+            if str(raw.get("tenant_id") or "").strip() != clean_tenant:
+                continue
+            if str(raw.get("relevance_scope") or "").strip() != "persona_private":
+                continue
+            if str(raw.get("source_event_type") or "").strip() != "harness_experience":
+                continue
+            if str(raw.get("write_authority") or "").strip() != "persona-svc":
+                continue
+            if raw.get("superseded_by") or raw.get("archived_at"):
+                continue
+            exp_at = raw.get("expires_at")
+            if isinstance(exp_at, str) and exp_at.strip():
+                try:
+                    parsed_exp = datetime.fromisoformat(exp_at.replace("Z", "+00:00"))
+                    if parsed_exp.tzinfo is None:
+                        parsed_exp = parsed_exp.replace(tzinfo=timezone.utc)
+                    if parsed_exp <= now_dt:
+                        continue
+                except ValueError:
                     continue
-            except ValueError:
+
+            memory_id = str(raw.get("memory_id") or "").strip()
+            if not memory_id or memory_id in seen_ids:
+                continue
+            content = raw.get("content") if isinstance(raw.get("content"), Mapping) else {}
+            sp = content.get("structured_payload") if isinstance(content.get("structured_payload"), Mapping) else {}
+            if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
+                continue
+            te = sp.get("tool_experience")
+            if not isinstance(te, Mapping):
+                malformed_count += 1
+                first_malformed_exc = first_malformed_exc or "TypeError"
+                _LOGGER.warning(
+                    "tool_experience_projection_entry_malformed persona_id=%s tenant_id=%s memory_id=%s exc=TypeError",
+                    clean_persona,
+                    clean_tenant,
+                    _sanitize_text(memory_id, max_chars=80),
+                )
+                continue
+            if te.get("schema_version") != TOOL_EXPERIENCE_SCHEMA_VERSION:
+                continue
+            if _scan_forbidden_privacy_keys(te):
                 continue
 
-        memory_id = str(raw.get("memory_id") or "").strip()
-        if not memory_id or memory_id in seen_ids:
-            continue
-        content = raw.get("content") if isinstance(raw.get("content"), Mapping) else {}
-        sp = content.get("structured_payload") if isinstance(content.get("structured_payload"), Mapping) else {}
-        if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
-            continue
-        te = sp.get("tool_experience")
-        if not isinstance(te, Mapping) or te.get("schema_version") != TOOL_EXPERIENCE_SCHEMA_VERSION:
-            continue
-        if _scan_forbidden_privacy_keys(te):
-            continue
+            try:
+                tool_id = str(te.get("tool_id") or "").strip()
+                exp_tool_version = str(te.get("tool_version") or "unknown").strip()
+                exp_profile_rev = str(te.get("profile_revision") or "unknown").strip()
+                hyp = str(te.get("hypothesis_class") or "").strip()
 
-        seen_ids.add(memory_id)
-        tool_id = str(te.get("tool_id") or "").strip()
-        exp_tool_version = str(te.get("tool_version") or "unknown").strip()
-        exp_profile_rev = str(te.get("profile_revision") or "unknown").strip()
-        hyp = str(te.get("hypothesis_class") or "").strip()
-        app_data = te.get("applicable_data") if isinstance(te.get("applicable_data"), Mapping) else {}
+                raw_app_data = te.get("applicable_data")
+                if raw_app_data is not None and not isinstance(raw_app_data, Mapping):
+                    raise TypeError("applicable_data must be a mapping")
+                app_data = raw_app_data if isinstance(raw_app_data, Mapping) else {}
+                raw_dataset_refs = app_data.get("dataset_refs")
+                if raw_dataset_refs is not None and not isinstance(raw_dataset_refs, (list, tuple, set, frozenset)):
+                    raise TypeError("applicable_data.dataset_refs must be a sequence")
+                dataset_refs = raw_dataset_refs if raw_dataset_refs is not None else ()
 
-        # Compute relevance score against current cycle work / data scope.
-        rel_score = 1
-        if wanted_hyps and hyp.lower() in wanted_hyps:
-            rel_score += 10
-        data_tokens = {
-            str(app_data.get("market") or "").strip().lower(),
-            str(app_data.get("universe") or "").strip().lower(),
-            str(app_data.get("timeframe") or "").strip().lower(),
-            *(str(r).strip().lower() for r in (app_data.get("dataset_refs") or [])),
-        } - {""}
-        if wanted_data and data_tokens.intersection(wanted_data):
-            rel_score += 5
+                mapping_fields: dict[str, dict[str, Any]] = {}
+                for field_name in (
+                    "observation_window",
+                    "cost_summary",
+                    "latency_summary",
+                    "replay_distribution",
+                    "quality_distribution",
+                ):
+                    raw_val = te.get(field_name)
+                    if raw_val is not None and not isinstance(raw_val, Mapping):
+                        raise TypeError(f"{field_name} must be a mapping")
+                    mapping_fields[field_name] = dict(raw_val or {})
 
-        # Version / grant drift detection against current P0 capability snapshot.
-        drift_reasons: list[str] = []
-        if not has_snapshot:
-            drift_reasons.append("capability_snapshot_unavailable")
-        else:
-            if current_profile_rev and exp_profile_rev != "unknown" and current_profile_rev != exp_profile_rev:
-                drift_reasons.append("profile_revision_changed")
-            if effective_tools and tool_id not in effective_tools:
-                drift_reasons.append("tool_grant_changed_or_revoked")
-            cur_ver = current_versions.get(tool_id)
-            if cur_ver and exp_tool_version != "unknown" and cur_ver != exp_tool_version:
-                drift_reasons.append("tool_version_changed")
+                raw_confounders = te.get("confounders")
+                if raw_confounders is not None and not isinstance(raw_confounders, (list, tuple)):
+                    raise TypeError("confounders must be a list")
+                raw_source_refs = te.get("source_refs")
+                if raw_source_refs is not None and not isinstance(raw_source_refs, (list, tuple)):
+                    raise TypeError("source_refs must be a list")
 
-        reread_required = bool(drift_reasons)
-        projected = {
-            "canonical_ref": f"persona_memory:{memory_id}",
-            "memory_id": memory_id,
-            "source_event_id": str(raw.get("source_event_id") or ""),
-            "written_at": str(raw.get("written_at") or ""),
-            "hypothesis_class": hyp,
-            "tool_id": tool_id,
-            "tool_version": exp_tool_version,
-            "profile_revision": exp_profile_rev,
-            "applicable_data": dict(app_data),
-            "observation_window": dict(te.get("observation_window") or {}),
-            "work_count": te.get("work_count"),
-            "success_count": te.get("success_count"),
-            "failure_count": te.get("failure_count"),
-            "retry_count": te.get("retry_count", 0),
-            "cost_summary": dict(te.get("cost_summary") or {}),
-            "latency_summary": dict(te.get("latency_summary") or {}),
-            "replay_distribution": dict(te.get("replay_distribution") or {}),
-            "quality_distribution": dict(te.get("quality_distribution") or {}),
-            "confounders": list(te.get("confounders") or [])[:6],
-            "outcome": str(te.get("outcome") or sp.get("outcome") or "unknown"),
-            "recommendation": str(te.get("recommendation") or ""),
-            "source_refs": list(te.get("source_refs") or [])[:MAX_EXPERIENCE_SOURCE_REFS],
-            "reread_capability_snapshot_required": reread_required,
-            "drift_reasons": drift_reasons,
-            "summary": _sanitize_text(content.get("summary") or "", max_chars=MAX_EXPERIENCE_SUMMARY_CHARS),
-            "guidance_prompt": _EXPERIENCE_PROMPT_TIP,
-        }
-        scored.append((rel_score, str(raw.get("written_at") or ""), projected))
+                # Compute relevance score against current cycle work / data scope.
+                rel_score = 1
+                if wanted_hyps and hyp.lower() in wanted_hyps:
+                    rel_score += 10
+                data_tokens = {
+                    str(app_data.get("market") or "").strip().lower(),
+                    str(app_data.get("universe") or "").strip().lower(),
+                    str(app_data.get("timeframe") or "").strip().lower(),
+                    *(str(r).strip().lower() for r in dataset_refs),
+                } - {""}
+                if wanted_data and data_tokens.intersection(wanted_data):
+                    rel_score += 5
 
-    scored.sort(key=lambda item: (item[0], item[1], item[2]["memory_id"]), reverse=True)
-    bounded: list[dict[str, Any]] = []
-    used_bytes = 2  # JSON array brackets "[]"
-    skipped_for_budget = 0
-    cap_items = max(1, min(int(max_items), MAX_OBSERVED_TOOL_EXPERIENCES))
-    cap_bytes = max(512, min(int(max_bytes), MAX_OBSERVED_TOOL_EXPERIENCES_BYTES))
-    for _score, _ts, item in scored:
-        if len(bounded) >= cap_items:
-            break
-        sep = 1 if bounded else 0
-        remaining = cap_bytes - used_bytes - sep
-        chosen = _compact_projected_tool_experience(item, remaining) if remaining > 2 else None
-        if chosen is None:
-            skipped_for_budget += 1
-            continue
-        chosen_bytes = _json_utf8_bytes(chosen)
-        if used_bytes + sep + chosen_bytes > cap_bytes:
-            skipped_for_budget += 1
-            continue
-        bounded.append(chosen)
-        used_bytes += sep + chosen_bytes
-    if skipped_for_budget > 0:
-        if not bounded:
+                # Version / grant drift detection against current P0 capability snapshot.
+                drift_reasons: list[str] = []
+                if not has_snapshot:
+                    drift_reasons.append("capability_snapshot_unavailable")
+                else:
+                    if current_profile_rev and exp_profile_rev != "unknown" and current_profile_rev != exp_profile_rev:
+                        drift_reasons.append("profile_revision_changed")
+                    if effective_tools and tool_id not in effective_tools:
+                        drift_reasons.append("tool_grant_changed_or_revoked")
+                    cur_ver = current_versions.get(tool_id)
+                    if cur_ver and exp_tool_version != "unknown" and cur_ver != exp_tool_version:
+                        drift_reasons.append("tool_version_changed")
+
+                reread_required = bool(drift_reasons)
+                projected = {
+                    "canonical_ref": f"persona_memory:{memory_id}",
+                    "memory_id": memory_id,
+                    "source_event_id": str(raw.get("source_event_id") or ""),
+                    "written_at": str(raw.get("written_at") or ""),
+                    "hypothesis_class": hyp,
+                    "tool_id": tool_id,
+                    "tool_version": exp_tool_version,
+                    "profile_revision": exp_profile_rev,
+                    "applicable_data": dict(app_data),
+                    "observation_window": mapping_fields["observation_window"],
+                    "work_count": te.get("work_count"),
+                    "success_count": te.get("success_count"),
+                    "failure_count": te.get("failure_count"),
+                    "retry_count": te.get("retry_count", 0),
+                    "cost_summary": mapping_fields["cost_summary"],
+                    "latency_summary": mapping_fields["latency_summary"],
+                    "replay_distribution": mapping_fields["replay_distribution"],
+                    "quality_distribution": mapping_fields["quality_distribution"],
+                    "confounders": list(raw_confounders or [])[:6],
+                    "outcome": str(te.get("outcome") or sp.get("outcome") or "unknown"),
+                    "recommendation": str(te.get("recommendation") or ""),
+                    "source_refs": list(raw_source_refs or [])[:MAX_EXPERIENCE_SOURCE_REFS],
+                    "reread_capability_snapshot_required": reread_required,
+                    "drift_reasons": drift_reasons,
+                    "summary": _sanitize_text(content.get("summary") or "", max_chars=MAX_EXPERIENCE_SUMMARY_CHARS),
+                    "guidance_prompt": _EXPERIENCE_PROMPT_TIP,
+                }
+                _json_utf8_bytes(projected)
+            except Exception as exc:
+                exc_name = type(exc).__name__
+                malformed_count += 1
+                first_malformed_exc = first_malformed_exc or exc_name
+                _LOGGER.warning(
+                    "tool_experience_projection_entry_malformed persona_id=%s tenant_id=%s memory_id=%s exc=%s",
+                    clean_persona,
+                    clean_tenant,
+                    _sanitize_text(memory_id, max_chars=80),
+                    exc_name,
+                )
+                continue
+
+            seen_ids.add(memory_id)
+            scored.append((rel_score, str(raw.get("written_at") or ""), projected))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]["memory_id"]), reverse=True)
+        bounded: list[dict[str, Any]] = []
+        used_bytes = 2  # JSON array brackets "[]"
+        skipped_for_budget = 0
+        cap_items = max(1, min(int(max_items), MAX_OBSERVED_TOOL_EXPERIENCES))
+        cap_bytes = max(512, min(int(max_bytes), MAX_OBSERVED_TOOL_EXPERIENCES_BYTES))
+        for _score, _ts, item in scored:
+            if len(bounded) >= cap_items:
+                break
+            sep = 1 if bounded else 0
+            remaining = cap_bytes - used_bytes - sep
+            chosen = _compact_projected_tool_experience(item, remaining) if remaining > 2 else None
+            if chosen is None:
+                skipped_for_budget += 1
+                continue
+            chosen_bytes = _json_utf8_bytes(chosen)
+            if used_bytes + sep + chosen_bytes > cap_bytes:
+                skipped_for_budget += 1
+                continue
+            bounded.append(chosen)
+            used_bytes += sep + chosen_bytes
+
+        if malformed_count > 0 or skipped_for_budget > 0:
             prior = get_last_tool_experience_readback_status(
                 persona_id=clean_persona,
                 tenant_id=clean_tenant,
             ) or {}
-            _record_tool_experience_readback_status(
-                persona_id=clean_persona,
-                tenant_id=clean_tenant,
-                status="unavailable",
-                reason="tool_experience_projection_budget_exceeded",
-                http_status=prior.get("http_status"),
-                entry_count=int(prior.get("entry_count") or len(scored)),
-            )
-            _LOGGER.warning(
-                "tool_experience_projection_budget_exceeded persona_id=%s tenant_id=%s candidates=%d skipped=%d max_bytes=%d",
-                clean_persona,
-                clean_tenant,
-                len(scored),
-                skipped_for_budget,
-                cap_bytes,
-            )
-        else:
-            _LOGGER.warning(
-                "tool_experience_projection_partial_skip persona_id=%s tenant_id=%s kept=%d skipped=%d max_bytes=%d",
-                clean_persona,
-                clean_tenant,
-                len(bounded),
-                skipped_for_budget,
-                cap_bytes,
-            )
-    return bounded
+            total_entry_count = int(prior.get("entry_count") or (len(scored) + malformed_count))
+            if not bounded:
+                if malformed_count > 0 and skipped_for_budget > 0:
+                    fail_reason = "tool_experience_projection_malformed_and_budget_exceeded"
+                    total_dropped = malformed_count + skipped_for_budget
+                elif malformed_count > 0:
+                    fail_reason = f"tool_experience_projection_malformed:{first_malformed_exc or 'ValueError'}"
+                    total_dropped = malformed_count
+                else:
+                    fail_reason = "tool_experience_projection_budget_exceeded"
+                    total_dropped = skipped_for_budget
+                _record_tool_experience_readback_status(
+                    persona_id=clean_persona,
+                    tenant_id=clean_tenant,
+                    status="unavailable",
+                    reason=fail_reason,
+                    http_status=prior.get("http_status"),
+                    entry_count=total_entry_count,
+                    dropped_count=total_dropped,
+                )
+                _LOGGER.warning(
+                    "%s persona_id=%s tenant_id=%s candidates=%d malformed=%d skipped_budget=%d max_bytes=%d",
+                    fail_reason,
+                    clean_persona,
+                    clean_tenant,
+                    len(scored) + malformed_count,
+                    malformed_count,
+                    skipped_for_budget,
+                    cap_bytes,
+                )
+            elif malformed_count > 0:
+                partial_reason = f"tool_experience_projection_entry_malformed:{first_malformed_exc or 'ValueError'}"
+                _record_tool_experience_readback_status(
+                    persona_id=clean_persona,
+                    tenant_id=clean_tenant,
+                    status="partial",
+                    reason=partial_reason,
+                    http_status=prior.get("http_status"),
+                    entry_count=total_entry_count,
+                    dropped_count=malformed_count,
+                )
+                _LOGGER.warning(
+                    "tool_experience_projection_partial_malformed persona_id=%s tenant_id=%s kept=%d malformed=%d skipped_budget=%d max_bytes=%d",
+                    clean_persona,
+                    clean_tenant,
+                    len(bounded),
+                    malformed_count,
+                    skipped_for_budget,
+                    cap_bytes,
+                )
+            else:
+                _LOGGER.warning(
+                    "tool_experience_projection_partial_skip persona_id=%s tenant_id=%s kept=%d skipped=%d max_bytes=%d",
+                    clean_persona,
+                    clean_tenant,
+                    len(bounded),
+                    skipped_for_budget,
+                    cap_bytes,
+                )
+        return bounded
+    except Exception as exc:
+        exc_name = type(exc).__name__
+        prior = get_last_tool_experience_readback_status(
+            persona_id=clean_persona,
+            tenant_id=clean_tenant,
+        ) or {}
+        _record_tool_experience_readback_status(
+            persona_id=clean_persona,
+            tenant_id=clean_tenant,
+            status="unavailable",
+            reason=f"tool_experience_projection_failed:{exc_name}",
+            http_status=prior.get("http_status"),
+            entry_count=int(prior.get("entry_count") or 0),
+        )
+        _LOGGER.warning(
+            "tool_experience_projection_failed persona_id=%s tenant_id=%s exc=%s",
+            clean_persona,
+            clean_tenant,
+            exc_name,
+        )
+        return []
 
 
 def evaluate_tool_experience_decisions(
