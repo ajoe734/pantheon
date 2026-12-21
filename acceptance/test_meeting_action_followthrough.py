@@ -1260,3 +1260,212 @@ def test_archived_search_readback_distinguishes_outage_denial_and_admitted_fixtu
     assert not unavail["passed"] and unavail["verdict"] == "unavailable"
     serialized = json.dumps(unavail)
     assert "internal-secret" not in serialized and "token=abc" not in serialized
+
+
+def test_verification_boundary_separates_hosted_pending_and_not_applicable():
+    missing = maf.check_chain(lambda p: None, None, None)
+    assert missing["verdict"] == "pending" and not missing["passed"]
+    assert missing["verification_boundary"] == {
+        "policy": "agents_2026_12_20_no_natural_wait",
+        "evidence_mode": "hosted_live",
+        "hosted_acceptance_claim": False,
+        "blocking": False,
+        "operational_monitoring": {
+            "non_blocking": True,
+            "natural_event_wait": True,
+            "reasons": ["m1_not_yet_observed"],
+        },
+        "historical_verdict_preserved": "pending",
+        "not_applicable_reasons": [],
+    }
+    valid = run(component_chain(), M2)
+    assert valid["passed"] and valid["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert valid["verification_boundary"]["hosted_acceptance_claim"] is True
+    assert valid["verification_boundary"]["not_applicable_reasons"] == [f"return_feedback:{TID}:not_applicable"]
+    with pytest.raises(ValueError, match="invalid_evidence_mode"):
+        maf.build_verification_boundary("passed", evidence_mode="synthetic")
+
+
+def _run_maf_replay_cli(tmp_path, bundle_text):
+    bundle_path = tmp_path / "meeting_replay.json"
+    bundle_path.write_text(bundle_text, encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, "-I", str(PROBE_PATH), "--replay", str(bundle_path)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+def test_meeting_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):
+    # Missing / unreadable bundle -> exit 1, blocking, never hosted accepted
+    missing_path = tmp_path / "does_not_exist.json"
+    res_missing = subprocess.run(
+        [sys.executable, "-I", str(PROBE_PATH), "--replay", str(missing_path)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    out_missing = json.loads(res_missing.stdout)
+    assert res_missing.returncode == 1 and out_missing["verdict"] == "unavailable"
+    assert out_missing["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_missing["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_missing["verification_boundary"]["blocking"] is True
+
+    # Malformed JSON -> exit 1
+    res_bad_json = _run_maf_replay_cli(tmp_path, "{not-json")
+    assert res_bad_json.returncode == 1 and json.loads(res_bad_json.stdout)["verdict"] == "unavailable"
+
+    # Empty / invalid bundle contract -> exit 1
+    res_contract = _run_maf_replay_cli(tmp_path, json.dumps({"operator_responses": {}}))
+    out_contract = json.loads(res_contract.stdout)
+    assert res_contract.returncode == 1 and out_contract["unavailable"] == ["Replay:invalid_bundle_contract"]
+    assert out_contract["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Empty / pending natural M2 (real redacted M1 shape without M2) -> exit 77, non-blocking monitoring
+    h = hosted()
+    pending_bundle = {
+        "input_source": "redacted_hosted_m1_without_m2",
+        "m1": M1,
+        "m2": None,
+        "scope": list(SCOPE),
+        "packet_ids": [PID],
+        "operator_responses": h["operator"],
+        "viewer_responses": {
+            **h["viewer"],
+            "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24": {
+                "data": [],
+                "page_info": {"next_page_token": None},
+            },
+        },
+    }
+    res_pending = _run_maf_replay_cli(tmp_path, json.dumps(pending_bundle))
+    out_pending = json.loads(res_pending.stdout)
+    assert res_pending.returncode == 77
+    assert out_pending["verdict"] == "pending" and out_pending["passed"] is False
+    assert out_pending["input_source"] == "redacted_hosted_m1_without_m2"
+    vb_pending = out_pending["verification_boundary"]
+    assert vb_pending["evidence_mode"] == "deterministic_replay"
+    assert vb_pending["hosted_acceptance_claim"] is False
+    assert vb_pending["blocking"] is False
+    assert vb_pending["operational_monitoring"]["non_blocking"] is True
+    assert vb_pending["operational_monitoring"]["natural_event_wait"] is True
+    assert vb_pending["historical_verdict_preserved"] == "pending"
+
+    # Invalid / corrupted data (viewer reads private ticket) -> exit 1, violation
+    bad_viewer = copy.deepcopy(pending_bundle)
+    bad_viewer["viewer_responses"][TP] = copy.deepcopy(h["operator"][TP])
+    res_bad = _run_maf_replay_cli(tmp_path, json.dumps(bad_viewer))
+    out_bad = json.loads(res_bad.stdout)
+    assert res_bad.returncode == 1 and out_bad["verdict"] == "violation"
+    assert f"unrelated_viewer_read_private_ticket:{TID}" in out_bad["failed"]
+    assert out_bad["verification_boundary"]["blocking"] is True
+    assert out_bad["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid deterministic two-meeting replay -> exit 0, hosted_acceptance_claim MUST remain False
+    chain = component_chain()
+    valid_bundle = {
+        "input_source": "synthetic_component_two_meeting_replay",
+        "m1": M1,
+        "m2": M2,
+        "scope": list(SCOPE),
+        "packet_ids": [PID, RPID],
+        "operator_responses": chain,
+        "viewer_responses": pending_bundle["viewer_responses"],
+    }
+    res_ok = _run_maf_replay_cli(tmp_path, json.dumps(valid_bundle))
+    out_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0
+    assert out_ok["passed"] is True and out_ok["verdict"] == "passed"
+    assert out_ok["input_source"] == "synthetic_component_two_meeting_replay"
+    assert out_ok["viewer_negative"]["denied_ticket_ids"] == [TID]
+    vb_ok = out_ok["verification_boundary"]
+    assert vb_ok["evidence_mode"] == "deterministic_replay"
+    assert vb_ok["hosted_acceptance_claim"] is False
+    assert vb_ok["blocking"] is False
+    assert vb_ok["operational_monitoring"]["natural_event_wait"] is False
+    assert vb_ok["not_applicable_reasons"] == [f"return_feedback:{TID}:not_applicable"]
+
+    # Missing, malformed, or non-int viewer negative evidence must be unavailable, never http_404 denied
+    list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
+    for label, mutate, expected_err, ticket_must_not_be_denied in (
+        ("missing_ticket", lambda b: b["viewer_responses"].pop(TP), f"Research:viewer_denial:{TID}:read_unavailable", True),
+        ("list_ticket", lambda b: b["viewer_responses"].__setitem__(TP, []), f"Research:viewer_denial:{TID}:malformed_response", True),
+        ("bool_http_error", lambda b: b["viewer_responses"].__setitem__(TP, {"http_error": True}), f"Research:viewer_denial:{TID}:read_unavailable", True),
+        ("missing_viewer_responses", lambda b: b.pop("viewer_responses"), "Replay:viewer_responses_missing", True),
+        ("missing_viewer_me", lambda b: b["viewer_responses"].pop("/bff/me"), "BFF:viewer_identity:read_unavailable", True),
+        ("missing_viewer_list", lambda b: b["viewer_responses"].pop(list_path), "Research:viewer_list_read", False),
+        ("malformed_viewer_list", lambda b: b["viewer_responses"].__setitem__(list_path, []), "Research:viewer_list_shape", False),
+    ):
+        broken = copy.deepcopy(valid_bundle)
+        mutate(broken)
+        res_broken = _run_maf_replay_cli(tmp_path, json.dumps(broken))
+        out_broken = json.loads(res_broken.stdout)
+        assert res_broken.returncode == 1, (label, out_broken)
+        assert out_broken["verdict"] == "unavailable" and out_broken["passed"] is False, (label, out_broken)
+        assert expected_err in out_broken["unavailable"], (label, out_broken["unavailable"])
+        if ticket_must_not_be_denied:
+            assert TID not in (out_broken.get("viewer_negative") or {}).get("denied_ticket_ids", []), (label, out_broken)
+        assert out_broken["verification_boundary"]["blocking"] is True
+        assert out_broken["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Malformed viewer roles or invalid in_round fields must emit structured unavailable/1 (no traceback)
+    bad_roles = copy.deepcopy(valid_bundle)
+    bad_roles["viewer_responses"]["/bff/me"]["data"]["roles"] = [{}]
+    res_roles = _run_maf_replay_cli(tmp_path, json.dumps(bad_roles))
+    assert res_roles.returncode == 1 and res_roles.stderr == ""
+    out_roles = json.loads(res_roles.stdout)
+    assert out_roles["verdict"] == "unavailable" and out_roles["passed"] is False and out_roles["pending"] is False
+    assert out_roles["unavailable"] == ["Replay:evaluation_error"]
+    assert out_roles["input_source"] == valid_bundle["input_source"]
+    assert out_roles["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_roles["verification_boundary"]["blocking"] is True
+
+    for label, in_round in (
+        ("string_expected_ticket", {"meeting_id": M2, "expected_ticket": "not-a-mapping"}),
+        ("non_string_meeting_id", {"meeting_id": 123}),
+    ):
+        bad_in_round = copy.deepcopy(valid_bundle)
+        bad_in_round["in_round"] = in_round
+        res_ir = _run_maf_replay_cli(tmp_path, json.dumps(bad_in_round))
+        assert res_ir.returncode == 1 and res_ir.stderr == "", (label, res_ir.stderr)
+        out_ir = json.loads(res_ir.stdout)
+        assert out_ir["verdict"] == "unavailable" and out_ir["passed"] is False and out_ir["pending"] is False, (label, out_ir)
+        assert out_ir["unavailable"] == ["Replay:invalid_bundle_contract"], (label, out_ir)
+        assert out_ir["input_source"] == valid_bundle["input_source"], (label, out_ir)
+        assert out_ir["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out_ir["verification_boundary"]["blocking"] is True
+
+    # Empty M1 without viewer_responses preserves pending (m1_not_yet_observed)
+    empty_m1 = {
+        "input_source": "empty_m1_replay",
+        "m1": None,
+        "m2": None,
+        "scope": list(SCOPE),
+        "operator_responses": {},
+    }
+    res_empty_m1 = _run_maf_replay_cli(tmp_path, json.dumps(empty_m1))
+    out_empty_m1 = json.loads(res_empty_m1.stdout)
+    assert res_empty_m1.returncode == 77
+    assert out_empty_m1["verdict"] == "pending" and out_empty_m1["pending_observations"] == ["m1_not_yet_observed"]
+    assert out_empty_m1["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is True
+    assert out_empty_m1["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Oversized --replay bundle uses bounded read(MAX_BYTES + 1) and fails cleanly
+    assert "read_bytes(" not in PROBE_PATH.read_text(encoding="utf-8")
+    oversized = tmp_path / "oversized_meeting_replay.json"
+    with oversized.open("wb") as handle:
+        handle.truncate(probe.MAX_BYTES + 1)
+    res_big = subprocess.run(
+        [sys.executable, "-I", str(PROBE_PATH), "--replay", str(oversized)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    out_big = json.loads(res_big.stdout)
+    assert res_big.returncode == 1 and out_big["verdict"] == "unavailable"
+    assert "Replay:unreadable_bundle" in out_big["unavailable"]
+    assert out_big["verification_boundary"]["hosted_acceptance_claim"] is False

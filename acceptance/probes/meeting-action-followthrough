@@ -3,11 +3,18 @@
 """Operator positive + unrelated viewer negative, using normal dev-login options.
 
 POST is used only for dev-login, with no browser session. All product observation
-uses GET. No fixture mode, writes, token logging or release-switch gate.
+uses GET. No fixture mode in hosted runs, writes, token logging or release-switch gate.
+Under AGENTS 2026-12-20 No Natural-Event Waiting Gates:
+- Hosted mode: missing natural M1/M2 observations stay pending (exit 77) as non-blocking
+  operational monitoring and are never rewritten to passed.
+- Deterministic offline L15 replay: ``--replay <bundle.json>`` runs with zero network calls
+  and sets ``verification_boundary.evidence_mode="deterministic_replay"`` with
+  ``hosted_acceptance_claim=false``.
 Exit 0 passed, 77 natural observations pending/config missing, 1 violation/unavailable.
 """
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -49,48 +56,80 @@ def _request(request: urllib.request.Request) -> dict:
         raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
 
 
-def observe(module, operator, viewer, m1, m2, scope, packets):
-    report = module.check_chain(operator, m1, m2, expected_scope=scope, packet_ids=packets)
-    if not report.get("tickets"):
-        return report
-    me, err = module.read(viewer, "/bff/me")
-    if err:
-        report["unavailable"].append("BFF:viewer_identity:" + err)
-    elif (me.get("tenant_id") != scope[0] or me.get("operator_id") == report.get("reader", {}).get("actor_id")
-          or not me.get("operator_id") or set(me.get("roles") or []) != {"viewer"}):
-        report["failed"].append("viewer_not_unrelated_same_tenant")
-    else:
-        denied = []
-        for ticket in report["tickets"]:
-            tid = ticket["ticket_id"]
-            _, err = module.read(viewer, module.TICKET_PATH.format(urllib.parse.quote(tid, safe="")))
-            if err == "http_404":
-                denied.append(tid)
-            elif err:
-                report["unavailable"].append(f"Research:viewer_denial:{tid}:{err}")
-            else:
-                report["failed"].append(f"unrelated_viewer_read_private_ticket:{tid}")
-        query = urllib.parse.urlencode({"meeting_linked": "true", "meeting_type": scope[1],
-                                       "subject_ref": scope[2], "page_size": 24})
-        # The list is an envelope with data: [] (not a single-object data wrapper).
-        try:
-            page = viewer("/api/v1/research/tickets?" + query)
-            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
-                report["unavailable"].append("Research:viewer_list_shape")
-            elif page["data"]:
-                report["failed"].append("unrelated_viewer_listed_private_tickets")
-        except Exception:
-            report["unavailable"].append("Research:viewer_list_read")
-        report["viewer_negative"] = {"actor_id": me["operator_id"], "role": "viewer", "denied_ticket_ids": denied}
-    if report["failed"] or report["unavailable"]:
-        report["denied"] = [s for s in report["unavailable"] if s.endswith((":http_401", ":http_403"))]
-        report.update(passed=False, pending=False, verdict="violation" if report["failed"] else
-                      "denied" if report["denied"] else "unavailable")
+def observe(module, operator, viewer, m1, m2, scope, packets, *, evidence_mode="hosted_live"):
+    report = module.check_chain(
+        operator, m1, m2, expected_scope=scope, packet_ids=packets, evidence_mode=evidence_mode
+    )
+    report = module.check_viewer_negative(viewer, report, scope)
+    report["verification_boundary"] = module.build_verification_boundary(
+        report["verdict"],
+        evidence_mode=evidence_mode,
+        pending_observations=report.get("pending_observations") or [],
+        not_applicable_reasons=module._not_applicable_reasons(report),
+    )
     return report
 
 
-def main() -> int:
+def _load_replay_bundle(path_str: str) -> dict:
+    with Path(path_str).open("rb") as source:
+        raw = source.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("replay_bundle_too_large")
+    return json.loads(raw.decode("utf-8"))
+
+
+def main(argv: list[str] | None = None) -> int:
     module = _load()
+    raw_argv = sys.argv[1:] if argv is None else argv
+    replay_path = None
+    if argv is not None or any(
+        a == "--replay" or a.startswith("--replay=") or a in ("-h", "--help") for a in raw_argv
+    ):
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--replay", help="Offline deterministic L15 replay bundle JSON (zero network calls)")
+        args = parser.parse_args(raw_argv)
+        replay_path = args.replay
+    if replay_path is not None:
+        try:
+            bundle = _load_replay_bundle(replay_path)
+        except (OSError, ValueError, UnicodeDecodeError):
+            report = {
+                "passed": False,
+                "pending": False,
+                "verdict": "unavailable",
+                "failed": [],
+                "unavailable": ["Replay:unreadable_bundle"],
+                "pending_observations": [],
+                "tickets": [],
+                "denied": [],
+                "verification_boundary": module.build_verification_boundary(
+                    "unavailable", evidence_mode="deterministic_replay"
+                ),
+            }
+            print(json.dumps(report, sort_keys=True))
+            return 1
+        try:
+            report = module.replay_chain(bundle)
+        except Exception:
+            report = {
+                "passed": False,
+                "pending": False,
+                "verdict": "unavailable",
+                "failed": [],
+                "unavailable": ["Replay:evaluation_error"],
+                "pending_observations": [],
+                "tickets": [],
+                "denied": [],
+                "verification_boundary": module.build_verification_boundary(
+                    "unavailable", evidence_mode="deterministic_replay"
+                ),
+            }
+            if isinstance(bundle, dict) and isinstance(bundle.get("input_source"), str) and bundle["input_source"].strip():
+                report["input_source"] = bundle["input_source"].strip()
+            print(json.dumps(report, sort_keys=True))
+            return 1
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["passed"] else 77 if report["pending"] else 1
     m1 = os.environ.get("ACCEPTANCE_MEETING_ACTION_M1", "").strip()
     m2 = os.environ.get("ACCEPTANCE_MEETING_ACTION_M2", "").strip() or None
     if not m1:
@@ -129,7 +168,12 @@ def main() -> int:
         packets = [p.strip() for p in os.environ.get("ACCEPTANCE_MEETING_ACTION_PACKETS", "").split(",") if p.strip()]
         report = observe(module, operator, viewer, m1, m2, scope, packets)
     except Exception:
-        print(json.dumps({"passed": False, "verdict": "unavailable", "unavailable": ["BFF:login_or_response_contract"]}))
+        print(json.dumps({
+            "passed": False,
+            "verdict": "unavailable",
+            "unavailable": ["BFF:login_or_response_contract"],
+            "verification_boundary": module.build_verification_boundary("unavailable", evidence_mode="hosted_live"),
+        }))
         return 1
     inround_id = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND", "").strip()
     if inround_id:  # optional, GET-only: a chair return received during rounds 1-2 reached round 3
@@ -168,6 +212,20 @@ def main() -> int:
             report["passed"], report["pending"] = False, True
         elif not inround.get("passed") and not inround.get("pending"):
             report["passed"], report["pending"] = False, False
+        report["denied"] = [s for s in (report.get("unavailable") or []) if s.endswith((":http_401", ":http_403"))]
+        report["verdict"] = (
+            "violation" if report["failed"]
+            else "denied" if report["denied"]
+            else "unavailable" if report["unavailable"]
+            else "pending" if report["pending"]
+            else "passed"
+        )
+        report["verification_boundary"] = module.build_verification_boundary(
+            report["verdict"],
+            evidence_mode="hosted_live",
+            pending_observations=report.get("pending_observations") or [],
+            not_applicable_reasons=module._not_applicable_reasons(report),
+        )
     print(json.dumps(report, sort_keys=True))
     return 0 if report["passed"] else 77 if report["pending"] else 1
 
