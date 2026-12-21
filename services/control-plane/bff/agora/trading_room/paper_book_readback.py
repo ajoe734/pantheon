@@ -30,6 +30,7 @@ from services.control_plane.bff.agora.performance.service import (
     collect_expected_account_currencies,
     read_agora_ledger_pnl_facts,
     resolve_ledger_position_pnl_detail,
+    select_telemetry_position_records,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
     binding_id_of,
@@ -287,8 +288,16 @@ class BindingTelemetryReadClient:
                                 "unavailable_reason": "telemetry_scope_mismatch",
                                 "summary": None,
                             }
-                        summary_pool = _clean(summary.get("capital_pool_id"))
-                        if summary_pool and _clean(capital_pool_id) and summary_pool != _clean(capital_pool_id):
+                        summary_pool_ids = {
+                            val
+                            for val in (
+                                _clean(capital_pool_id),
+                                _clean(summary.get("capital_pool_id")),
+                                _clean(summary.get("pool_id")),
+                            )
+                            if val
+                        }
+                        if len(summary_pool_ids) > 1:
                             return {
                                 "available": False,
                                 "source": "read_surface",
@@ -392,8 +401,16 @@ class BindingTelemetryReadClient:
                 "unavailable_reason": "telemetry_scope_mismatch",
                 "summary": None,
             }
-        summary_pool = _clean(summary_obj.get("capital_pool_id"))
-        if summary_pool and _clean(capital_pool_id) and summary_pool != _clean(capital_pool_id):
+        summary_pool_ids = {
+            val
+            for val in (
+                _clean(capital_pool_id),
+                _clean(summary_obj.get("capital_pool_id")),
+                _clean(summary_obj.get("pool_id")),
+            )
+            if val
+        }
+        if len(summary_pool_ids) > 1:
             return {
                 "available": False,
                 "source": "telemetry_service",
@@ -445,6 +462,7 @@ def _extract_telemetry_positions(
     runtime_binding_id: str,
     runtime_id: str,
     servant_persona_id: str,
+    tenant_id: str = "",
     ledger_pnl: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Extract per-symbol position records from a binding telemetry summary payload."""
@@ -455,6 +473,7 @@ def _extract_telemetry_positions(
         if isinstance(ledger_pnl, Mapping)
         else read_agora_ledger_pnl_facts(
             telemetry_summary,
+            expected_tenant_id=tenant_id or None,
             expected_runtime_id=runtime_id or None,
             expected_binding_id=runtime_binding_id or None,
             expected_capital_pool_id=capital_pool_id or None,
@@ -467,33 +486,28 @@ def _extract_telemetry_positions(
         or telemetry_summary.get("positions_source") == "ledger_book_unavailable"
     ):
         return {}
-    perf = (
-        telemetry_summary.get("performance_telemetry")
-        if isinstance(telemetry_summary.get("performance_telemetry"), Mapping)
-        else {}
+    raw_items = select_telemetry_position_records(
+        telemetry_summary, preserve_map_symbol=True
     )
-    candidates: Any = (
-        telemetry_summary.get("positions")
-        or telemetry_summary.get("instrument_positions")
-        or telemetry_summary.get("holdings")
-        or perf.get("instrument_positions")
-        or perf.get("positions")
-        or []
-    )
-    raw_items: List[Mapping[str, Any]] = []
-    if isinstance(candidates, Mapping):
-        for sym_key, val in candidates.items():
-            if isinstance(val, Mapping):
-                raw_items.append({"symbol": sym_key, **dict(val)})
-            elif _opt_float(val) is not None:
-                raw_items.append({"symbol": sym_key, "quantity": _opt_float(val)})
-    elif isinstance(candidates, Sequence) and not isinstance(candidates, (str, bytes)):
-        for item in candidates:
-            if isinstance(item, Mapping):
-                raw_items.append(item)
 
     by_key: Dict[str, Dict[str, Any]] = {}
     for item in raw_items:
+        item_scope_conflict = False
+        for item_keys, expected_val in (
+            (("tenant_id",), _clean(tenant_id)),
+            (("runtime_id",), _clean(runtime_id)),
+            (("capital_pool_id", "pool_id"), _clean(capital_pool_id)),
+            (("persona_id", "servant_persona_id"), _clean(servant_persona_id)),
+            (("runtime_binding_id", "binding_id"), _clean(runtime_binding_id)),
+        ):
+            vals = {_clean(item.get(k)) for k in item_keys if _clean(item.get(k))}
+            if expected_val:
+                vals.add(expected_val)
+            if len(vals) > 1:
+                item_scope_conflict = True
+                break
+        if item_scope_conflict:
+            continue
         symbol = _clean(item.get("symbol") or item.get("instrument") or item.get("ticker"))
         if not symbol:
             continue
@@ -1022,12 +1036,68 @@ def build_trader_paper_book_readback(
         if isinstance((provisioned_book or {}).get("runtime_binding"), Mapping)
         else {}
     )
-    active_capital_pool_id = _clean((provisioned_book or {}).get("capital_pool_id"))
+    provisioned_binding_meta = (
+        provisioned_binding.get("metadata")
+        if isinstance(provisioned_binding.get("metadata"), Mapping)
+        else {}
+    )
+    active_capital_pool_id = _clean(
+        (provisioned_book or {}).get("capital_pool_id")
+        or (provisioned_book or {}).get("pool_id")
+        or provisioned_binding.get("capital_pool_id")
+        or provisioned_binding.get("pool_id")
+        or provisioned_binding_meta.get("capital_pool_id")
+        or provisioned_binding_meta.get("pool_id")
+    )
     book_runtime_bid = _clean((provisioned_book or {}).get("runtime_binding_id"))
     book_legacy_bid = _clean((provisioned_book or {}).get("binding_id"))
     embedded_runtime_bid = _clean(provisioned_binding.get("runtime_binding_id"))
     embedded_legacy_bid = _clean(provisioned_binding.get("binding_id"))
+    embedded_meta_runtime_bid = _clean(provisioned_binding_meta.get("runtime_binding_id"))
+    embedded_meta_legacy_bid = _clean(provisioned_binding_meta.get("binding_id"))
     embedded_bid = binding_id_of(provisioned_binding)
+    explicit_provisioned_tenant_ids = {
+        val
+        for val in (
+            clean_tenant,
+            _clean((provisioned_book or {}).get("tenant_id")),
+            _clean(provisioned_binding.get("tenant_id")),
+            _clean(provisioned_binding_meta.get("tenant_id")),
+        )
+        if val
+    }
+    explicit_provisioned_runtime_ids = {
+        val
+        for val in (
+            _clean((provisioned_book or {}).get("runtime_id")),
+            _clean(provisioned_binding.get("runtime_id")),
+            _clean(provisioned_binding_meta.get("runtime_id")),
+        )
+        if val
+    }
+    explicit_provisioned_pool_ids = {
+        val
+        for val in (
+            _clean((provisioned_book or {}).get("capital_pool_id")),
+            _clean((provisioned_book or {}).get("pool_id")),
+            _clean(provisioned_binding.get("capital_pool_id")),
+            _clean(provisioned_binding.get("pool_id")),
+            _clean(provisioned_binding_meta.get("capital_pool_id")),
+            _clean(provisioned_binding_meta.get("pool_id")),
+        )
+        if val
+    }
+    explicit_provisioned_persona_ids = {
+        val
+        for val in (
+            _clean((provisioned_book or {}).get("servant_persona_id")),
+            _clean((provisioned_book or {}).get("persona_id")),
+            _clean(provisioned_binding.get("persona_id")),
+            _clean(provisioned_binding.get("servant_persona_id")),
+            _clean(provisioned_binding_meta.get("persona_id")),
+        )
+        if val
+    }
     explicit_provisioned_binding_ids = {
         val
         for val in (
@@ -1035,6 +1105,8 @@ def build_trader_paper_book_readback(
             book_legacy_bid,
             embedded_runtime_bid,
             embedded_legacy_bid,
+            embedded_meta_runtime_bid,
+            embedded_meta_legacy_bid,
             embedded_bid,
         )
         if val
@@ -1614,11 +1686,15 @@ def build_trader_paper_book_readback(
     ledger_pnl = read_agora_ledger_pnl_facts(
         telemetry_summary,
         expected_tenant_id=clean_tenant,
+        expected_tenant_ids=explicit_provisioned_tenant_ids or None,
         expected_runtime_id=active_runtime_id,
+        expected_runtime_ids=explicit_provisioned_runtime_ids or None,
         expected_binding_id=active_runtime_binding_id,
         expected_binding_ids=explicit_provisioned_binding_ids or None,
         expected_capital_pool_id=active_capital_pool_id,
+        expected_capital_pool_ids=explicit_provisioned_pool_ids or None,
         expected_persona_id=active_servant_persona_id,
+        expected_persona_ids=explicit_provisioned_persona_ids or None,
         expected_currency=expected_currency,
         expected_currencies=explicit_expected_currencies or ([expected_currency] if expected_currency else None),
         snapshot_at=now_iso,
@@ -1630,6 +1706,7 @@ def build_trader_paper_book_readback(
         runtime_binding_id=active_runtime_binding_id,
         runtime_id=active_runtime_id,
         servant_persona_id=active_servant_persona_id,
+        tenant_id=clean_tenant,
         ledger_pnl=ledger_pnl,
     )
     positions = _derive_positions_from_fills(

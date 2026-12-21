@@ -550,12 +550,15 @@ def hydrate_persona_operating_context(
         str(val).strip()
         for val in (
             persona.get("capital_pool_id"),
+            persona.get("pool_id"),
             persona.get("internal_paper_capital_pool_id"),
             persona.get("legacy_paper_capital_pool_id"),
             metadata.get("capital_pool_id"),
+            metadata.get("pool_id"),
             metadata.get("internal_paper_capital_pool_id"),
             metadata.get("legacy_paper_capital_pool_id"),
             prov_readback.get("capital_pool_id"),
+            prov_readback.get("pool_id"),
             prov_readback.get("internal_paper_capital_pool_id"),
         )
         if val and str(val).strip()
@@ -608,7 +611,11 @@ def hydrate_persona_operating_context(
                     or ""
                 ).strip()
                 rb_pool_id = str(
-                    rb.get("capital_pool_id") or rb_meta.get("capital_pool_id") or ""
+                    rb.get("capital_pool_id")
+                    or rb.get("pool_id")
+                    or rb_meta.get("capital_pool_id")
+                    or rb_meta.get("pool_id")
+                    or ""
                 ).strip()
                 if (
                     rb_persona == persona_id
@@ -650,7 +657,11 @@ def hydrate_persona_operating_context(
                 active_rb.get("environment") or active_rb.get("mode") or rb_meta.get("environment") or "paper"
             ).strip().lower(),
             "capital_pool_id": str(
-                active_rb.get("capital_pool_id") or rb_meta.get("capital_pool_id") or ""
+                active_rb.get("capital_pool_id")
+                or active_rb.get("pool_id")
+                or rb_meta.get("capital_pool_id")
+                or rb_meta.get("pool_id")
+                or ""
             ).strip() or None,
             "persona_capital_binding_id": str(
                 active_rb.get("persona_capital_binding_id") or rb_meta.get("persona_capital_binding_id") or ""
@@ -717,6 +728,62 @@ def hydrate_persona_operating_context(
     active_binding_id = binding_id_of(active_rb) if isinstance(active_rb, Mapping) else ""
     active_binding_ids = explicit_binding_ids_of(active_rb)
     active_pool_id = str(runtime_binding_info.get("capital_pool_id") or "").strip()
+    active_pool_ids = (
+        {
+            str(val).strip()
+            for val in (
+                active_pool_id,
+                active_rb.get("capital_pool_id"),
+                active_rb.get("pool_id"),
+                rb_meta.get("capital_pool_id"),
+                rb_meta.get("pool_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({active_pool_id} if active_pool_id else set())
+    )
+    active_tenant_ids = (
+        {
+            str(val).strip()
+            for val in (
+                tenant_id,
+                active_rb.get("tenant_id"),
+                rb_meta.get("tenant_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({str(tenant_id).strip()} if str(tenant_id or "").strip() else set())
+    )
+    active_runtime_ids = (
+        {
+            str(val).strip()
+            for val in (
+                active_runtime_id,
+                active_rb.get("runtime_id"),
+                rb_meta.get("runtime_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({active_runtime_id} if active_runtime_id else set())
+    )
+    active_persona_ids = (
+        {
+            str(val).strip()
+            for val in (
+                persona_id,
+                active_rb.get("persona_id"),
+                active_rb.get("servant_persona_id"),
+                rb_meta.get("persona_id"),
+                rb_meta.get("sponsor_persona_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({str(persona_id).strip()} if str(persona_id or "").strip() else set())
+    )
     active_pool_record: Optional[Mapping[str, Any]] = None
     if active_pool_id and read_store is not None:
         if callable(getattr(read_store, "get_capital_pool", None)):
@@ -760,11 +827,15 @@ def hydrate_persona_operating_context(
             ledger_pnl = read_agora_ledger_pnl_facts(
                 raw_telem,
                 expected_tenant_id=tenant_id,
+                expected_tenant_ids=active_tenant_ids or None,
                 expected_runtime_id=active_runtime_id,
+                expected_runtime_ids=active_runtime_ids or None,
                 expected_binding_id=active_binding_id or None,
                 expected_binding_ids=active_binding_ids or None,
                 expected_capital_pool_id=active_pool_id or None,
+                expected_capital_pool_ids=active_pool_ids or None,
                 expected_persona_id=persona_id,
+                expected_persona_ids=active_persona_ids or None,
                 expected_currencies=expected_currencies or None,
                 snapshot_at=cutoff,
             )

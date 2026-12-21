@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from services.control_plane.bff.management_read_models.trading_performance import (
     _extract_fill_ledger_realized_pnl,
@@ -721,33 +721,117 @@ def collect_expected_account_currencies(*records: Optional[Mapping[str, Any]]) -
     return currencies
 
 
+_TELEMETRY_POSITION_COLLECTION_KEYS = (
+    "positions",
+    "instrument_positions",
+    "holdings",
+    "position_snapshots",
+)
+_TELEMETRY_SINGLE_POSITION_KEYS = ("position", "holding")
+
+
+def _iter_position_mappings(
+    value: Any,
+    *,
+    preserve_map_symbol: bool = False,
+) -> List[Mapping[str, Any]]:
+    items: List[Mapping[str, Any]] = []
+    if isinstance(value, Mapping):
+        for sym_key, val in value.items():
+            if isinstance(val, Mapping):
+                items.append({"symbol": sym_key, **dict(val)} if preserve_map_symbol else val)
+            elif preserve_map_symbol:
+                qty = _pm12_management_as_float(val)
+                if qty is not None:
+                    items.append({"symbol": sym_key, "quantity": qty})
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for item in value:
+            if isinstance(item, Mapping):
+                items.append(item)
+    return items
+
+
+def select_telemetry_position_records(
+    raw: Optional[Mapping[str, Any]],
+    *,
+    preserve_map_symbol: bool = False,
+) -> List[Mapping[str, Any]]:
+    """Select the active position list from telemetry using one shared priority order."""
+    if not isinstance(raw, Mapping):
+        return []
+    perf = raw.get("performance_telemetry") if isinstance(raw.get("performance_telemetry"), Mapping) else {}
+    sources = (
+        raw.get("positions"),
+        raw.get("instrument_positions"),
+        raw.get("holdings"),
+        raw.get("position_snapshots"),
+        perf.get("instrument_positions"),
+        perf.get("positions"),
+        perf.get("holdings"),
+        perf.get("position_snapshots"),
+    )
+    for candidate in sources:
+        items = _iter_position_mappings(candidate, preserve_map_symbol=preserve_map_symbol)
+        if items:
+            return items
+    for candidate in (
+        raw.get("position"),
+        raw.get("holding"),
+        perf.get("position"),
+        perf.get("holding"),
+    ):
+        if isinstance(candidate, Mapping):
+            return [candidate]
+    return []
+
+
+def collect_all_telemetry_position_records(
+    raw: Mapping[str, Any],
+    raw_facts: Optional[Mapping[str, Any]] = None,
+) -> List[Mapping[str, Any]]:
+    """Gather all position mappings across telemetry, nested blocks, and account_facts without short-circuiting."""
+    positions: List[Mapping[str, Any]] = []
+    perf = raw.get("performance_telemetry") if isinstance(raw.get("performance_telemetry"), Mapping) else None
+    for container in (raw, perf):
+        if not isinstance(container, Mapping):
+            continue
+        for key in _TELEMETRY_POSITION_COLLECTION_KEYS:
+            positions.extend(_iter_position_mappings(container.get(key)))
+        for key in _TELEMETRY_SINGLE_POSITION_KEYS:
+            value = container.get(key)
+            if isinstance(value, Mapping):
+                positions.append(value)
+
+    by_underlying = raw.get("positions_by_underlying")
+    if isinstance(by_underlying, Mapping):
+        for group in by_underlying.values():
+            if not isinstance(group, Mapping):
+                continue
+            for inst in group.get("instruments") or []:
+                if isinstance(inst, Mapping):
+                    positions.append(inst)
+
+    raw_account_facts = raw.get("account_facts")
+    if isinstance(raw_account_facts, Mapping):
+        positions.extend(_iter_position_mappings(raw_account_facts.get("positions")))
+
+    effective_facts = raw_facts
+    if not isinstance(effective_facts, Mapping):
+        book = raw.get("ledger_book")
+        if isinstance(book, Mapping) and isinstance(book.get("account_facts"), Mapping):
+            effective_facts = book.get("account_facts")
+    if isinstance(effective_facts, Mapping):
+        positions.extend(_iter_position_mappings(effective_facts.get("positions")))
+
+    return positions
+
+
 def _collect_position_scope_records(
     raw: Mapping[str, Any],
     raw_facts: Optional[Mapping[str, Any]],
 ) -> List[Mapping[str, Any]]:
     """Gather all position mappings across telemetry and ledger account_facts for scope checks."""
-    positions: List[Mapping[str, Any]] = []
-    for key in ("positions", "holdings", "position_snapshots", "instrument_positions"):
-        value = raw.get(key)
-        if isinstance(value, list):
-            for item in value:
-                if isinstance(item, Mapping):
-                    positions.append(item)
-        elif isinstance(value, Mapping):
-            for item in value.values():
-                if isinstance(item, Mapping):
-                    positions.append(item)
-    for key in ("position", "holding"):
-        value = raw.get(key)
-        if isinstance(value, Mapping):
-            positions.append(value)
-    if isinstance(raw_facts, Mapping):
-        af_positions = raw_facts.get("positions")
-        if isinstance(af_positions, list):
-            for item in af_positions:
-                if isinstance(item, Mapping):
-                    positions.append(item)
-    return positions
+    return collect_all_telemetry_position_records(raw, raw_facts)
 
 
 def _unavailable_ledger_pnl(
@@ -887,24 +971,19 @@ def _resolve_raw_telemetry_currency(
             _add_curr(ref.get("quote_currency"))
             _add_curr(ref.get("currency"))
 
-    for pos in _pm12_management_position_records(dict(raw)):
+    for pos in collect_all_telemetry_position_records(raw, facts):
         if _clean_ledger_id(pos.get("pnl_currency_status")).lower() == "mixed":
             has_mixed = True
-        for candidate in (pos.get("currency"), pos.get("pnl_currency"), pos.get("quote_currency")):
+        for candidate in (
+            pos.get("currency"),
+            pos.get("pnl_currency"),
+            pos.get("quote_currency"),
+            pos.get("ledger_currency"),
+        ):
             _add_curr(candidate)
         nested = _pm12_management_nested_dict(pos, "instrument", "asset", "contract")
-        for candidate in (nested.get("currency"), nested.get("quote_currency")):
+        for candidate in (nested.get("currency"), nested.get("quote_currency"), nested.get("pnl_currency")):
             _add_curr(candidate)
-
-    by_underlying = raw.get("positions_by_underlying")
-    if isinstance(by_underlying, Mapping):
-        for group in by_underlying.values():
-            if not isinstance(group, Mapping):
-                continue
-            for inst in group.get("instruments") or []:
-                if isinstance(inst, Mapping):
-                    for candidate in (inst.get("currency"), inst.get("quote_currency"), inst.get("pnl_currency")):
-                        _add_curr(candidate)
 
     for collection_key in ("ledgers", "constituent_ledgers", "member_virtual_books"):
         items = raw.get(collection_key)
@@ -982,11 +1061,15 @@ def read_agora_ledger_pnl_facts(
     raw: Optional[Mapping[str, Any]],
     *,
     expected_tenant_id: Optional[str] = None,
+    expected_tenant_ids: Optional[Iterable[str]] = None,
     expected_runtime_id: Optional[str] = None,
+    expected_runtime_ids: Optional[Iterable[str]] = None,
     expected_binding_id: Optional[str] = None,
     expected_binding_ids: Optional[Iterable[str]] = None,
     expected_capital_pool_id: Optional[str] = None,
+    expected_capital_pool_ids: Optional[Iterable[str]] = None,
     expected_persona_id: Optional[str] = None,
+    expected_persona_ids: Optional[Iterable[str]] = None,
     expected_currency: Optional[str] = None,
     expected_currencies: Optional[Iterable[str]] = None,
     snapshot_at: Optional[str] = None,
@@ -998,6 +1081,50 @@ def read_agora_ledger_pnl_facts(
     ``realized_pnl`` / ``unrealized_pnl`` fields and never coerces missing,
     refused, or mismatched ledger data to ``0``.
     """
+    exp_tenant = _clean_ledger_id(expected_tenant_id)
+    exp_tenant_set = {
+        _clean_ledger_id(val)
+        for val in (expected_tenant_ids or ())
+        if _clean_ledger_id(val)
+    }
+    if exp_tenant:
+        exp_tenant_set.add(exp_tenant)
+    if len(exp_tenant_set) > 1:
+        return _unavailable_ledger_pnl("account_tenant_mismatch", scope_mismatch=True)
+
+    exp_runtime = _clean_ledger_id(expected_runtime_id)
+    exp_runtime_set = {
+        _clean_ledger_id(val)
+        for val in (expected_runtime_ids or ())
+        if _clean_ledger_id(val)
+    }
+    if exp_runtime:
+        exp_runtime_set.add(exp_runtime)
+    if len(exp_runtime_set) > 1:
+        return _unavailable_ledger_pnl("account_runtime_mismatch", scope_mismatch=True)
+
+    exp_pool = _clean_ledger_id(expected_capital_pool_id)
+    exp_pool_set = {
+        _clean_ledger_id(val)
+        for val in (expected_capital_pool_ids or ())
+        if _clean_ledger_id(val)
+    }
+    if exp_pool:
+        exp_pool_set.add(exp_pool)
+    if len(exp_pool_set) > 1:
+        return _unavailable_ledger_pnl("account_pool_mismatch", scope_mismatch=True)
+
+    exp_persona = _clean_ledger_id(expected_persona_id)
+    exp_persona_set = {
+        _clean_ledger_id(val)
+        for val in (expected_persona_ids or ())
+        if _clean_ledger_id(val)
+    }
+    if exp_persona:
+        exp_persona_set.add(exp_persona)
+    if len(exp_persona_set) > 1:
+        return _unavailable_ledger_pnl("account_persona_mismatch", scope_mismatch=True)
+
     exp_binding = _clean_ledger_id(expected_binding_id)
     exp_binding_set = {
         _clean_ledger_id(val)
@@ -1024,10 +1151,6 @@ def read_agora_ledger_pnl_facts(
         else None
     )
 
-    exp_tenant = _clean_ledger_id(expected_tenant_id)
-    exp_runtime = _clean_ledger_id(expected_runtime_id)
-    exp_pool = _clean_ledger_id(expected_capital_pool_id)
-    exp_persona = _clean_ledger_id(expected_persona_id)
     exp_currency_set = {
         norm
         for val in (expected_currencies or ())
@@ -1045,7 +1168,7 @@ def read_agora_ledger_pnl_facts(
     tenant_ids = {
         val
         for val in (
-            exp_tenant,
+            *exp_tenant_set,
             _clean_ledger_id(raw.get("tenant_id")),
             _clean_ledger_id(pa.get("tenant_id")),
             *(_clean_ledger_id(pos.get("tenant_id")) for pos in scope_positions),
@@ -1058,7 +1181,7 @@ def read_agora_ledger_pnl_facts(
     runtime_ids = {
         val
         for val in (
-            exp_runtime,
+            *exp_runtime_set,
             _clean_ledger_id(raw.get("runtime_id")),
             _clean_ledger_id(pa.get("runtime_id")),
             *(_clean_ledger_id(pos.get("runtime_id")) for pos in scope_positions),
@@ -1071,7 +1194,7 @@ def read_agora_ledger_pnl_facts(
     pool_ids = {
         val
         for val in (
-            exp_pool,
+            *exp_pool_set,
             _clean_ledger_id(raw.get("capital_pool_id")),
             _clean_ledger_id(raw.get("pool_id")),
             _clean_ledger_id(pa.get("capital_pool_id")),
@@ -1090,15 +1213,46 @@ def read_agora_ledger_pnl_facts(
     persona_ids = {
         val
         for val in (
-            exp_persona,
+            *exp_persona_set,
             _clean_ledger_id(raw.get("persona_id")),
             _clean_ledger_id(pa.get("persona_id")),
-            *(_clean_ledger_id(pos.get("persona_id")) for pos in scope_positions),
+            *(
+                _clean_ledger_id(pos.get(key))
+                for pos in scope_positions
+                for key in ("persona_id", "servant_persona_id")
+            ),
         )
         if val
     }
     if len(persona_ids) > 1:
         return _unavailable_ledger_pnl("account_persona_mismatch", scope_mismatch=True)
+
+    effective_tenant = (
+        exp_tenant
+        or next(iter(exp_tenant_set), "")
+        or _clean_ledger_id(raw.get("tenant_id"))
+        or _clean_ledger_id(pa.get("tenant_id"))
+    )
+    effective_runtime = (
+        exp_runtime
+        or next(iter(exp_runtime_set), "")
+        or _clean_ledger_id(raw.get("runtime_id"))
+        or _clean_ledger_id(pa.get("runtime_id"))
+    )
+    effective_pool = (
+        exp_pool
+        or next(iter(exp_pool_set), "")
+        or _clean_ledger_id(raw.get("capital_pool_id"))
+        or _clean_ledger_id(raw.get("pool_id"))
+        or _clean_ledger_id(pa.get("capital_pool_id"))
+        or _clean_ledger_id(pa.get("pool_id"))
+    )
+    effective_persona = (
+        exp_persona
+        or next(iter(exp_persona_set), "")
+        or _clean_ledger_id(raw.get("persona_id"))
+        or _clean_ledger_id(pa.get("persona_id"))
+    )
 
     raw_runtime_bid = _clean_ledger_id(raw.get("runtime_binding_id"))
     raw_legacy_bid = _clean_ledger_id(raw.get("binding_id"))
@@ -1478,6 +1632,10 @@ def read_agora_ledger_pnl_facts(
         "scope_mismatch": False,
         "ledger_book_refused": False,
         "positions_source": "ledger_book",
+        "tenant_id": effective_tenant or None,
+        "runtime_id": effective_runtime or None,
+        "capital_pool_id": effective_pool or None,
+        "persona_id": effective_persona or None,
         "binding_id": effective_bid or None,
         "ledger_revision": book_rev,
         "currency": currency,
@@ -1514,6 +1672,48 @@ def resolve_ledger_position_pnl_detail(
     if not isinstance(af_positions, list):
         return None, None, "paper_ledger_positions_unavailable", "paper_ledger_positions_unavailable"
 
+    for pos_keys, ledger_key, mismatch_reason in (
+        (("tenant_id",), "tenant_id", "account_tenant_mismatch"),
+        (("runtime_id",), "runtime_id", "account_runtime_mismatch"),
+        (("capital_pool_id", "pool_id"), "capital_pool_id", "account_pool_mismatch"),
+        (("persona_id", "servant_persona_id"), "persona_id", "account_persona_mismatch"),
+        (("runtime_binding_id", "binding_id"), "binding_id", "binding_mismatch"),
+    ):
+        expected_val = _clean_ledger_id(ledger_pnl.get(ledger_key))
+        pos_vals = {
+            _clean_ledger_id(position.get(k))
+            for k in pos_keys
+            if _clean_ledger_id(position.get(k))
+        }
+        if expected_val:
+            pos_vals.add(expected_val)
+        if len(pos_vals) > 1:
+            return None, None, mismatch_reason, mismatch_reason
+
+    ledger_currency = normalize_iso_currency(ledger_pnl.get("currency"))
+    pos_nested = _pm12_management_nested_dict(dict(position), "instrument", "asset", "contract")
+    pos_currency_set = {
+        norm
+        for val in (
+            position.get("currency"),
+            position.get("pnl_currency"),
+            position.get("quote_currency"),
+            position.get("ledger_currency"),
+            pos_nested.get("currency"),
+            pos_nested.get("quote_currency"),
+            pos_nested.get("pnl_currency"),
+        )
+        for norm in [normalize_iso_currency(val)]
+        if norm
+    }
+    if ledger_currency:
+        pos_currency_set.add(ledger_currency)
+    if (
+        _clean_ledger_id(position.get("pnl_currency_status")).lower() == "mixed"
+        or len(pos_currency_set) > 1
+    ):
+        return None, None, "mixed_currency_without_fx", "mixed_currency_without_fx"
+
     pos_inst = _clean_ledger_id(position.get("instrument_id"))
     pos_sym = _clean_ledger_id(position.get("symbol") or position.get("instrument") or position.get("ticker"))
     pos_kind = _clean_ledger_id(position.get("kind") or position.get("instrument_kind")).lower()
@@ -1542,6 +1742,25 @@ def resolve_ledger_position_pnl_detail(
                 break
     if matched is None:
         return None, None, "ledger_position_not_found", "ledger_position_not_found"
+
+    matched_currency_set = {
+        norm
+        for val in (
+            matched.get("currency"),
+            matched.get("pnl_currency"),
+            matched.get("quote_currency"),
+            matched.get("ledger_currency"),
+        )
+        for norm in [normalize_iso_currency(val)]
+        if norm
+    }
+    if ledger_currency:
+        matched_currency_set.add(ledger_currency)
+    if (
+        _clean_ledger_id(matched.get("pnl_currency_status")).lower() == "mixed"
+        or len(matched_currency_set) > 1
+    ):
+        return None, None, "mixed_currency_without_fx", "mixed_currency_without_fx"
 
     gross = finite_number(matched.get("realized_pnl"))
     costs = finite_number(matched.get("costs"))
@@ -1975,13 +2194,40 @@ def pm12_performance_attribution_facts(
         telemetry = telemetry_by_runtime_id.get(runtime_id, {})
         summary = telemetry.get("summary") if isinstance(telemetry.get("summary"), dict) else {}
 
+        runtime_meta = (
+            runtime.get("metadata")
+            if isinstance(runtime, Mapping) and isinstance(runtime.get("metadata"), Mapping)
+            else {}
+        )
+        runtime_tenant_ids = {
+            val
+            for val in (
+                scoped_tenant,
+                _clean_ledger_id(runtime.get("tenant_id")),
+                _clean_ledger_id(runtime_meta.get("tenant_id")),
+            )
+            if val
+        }
+        runtime_pool_ids = {
+            val
+            for val in (
+                runtime_capital_pool_id,
+                _clean_ledger_id(runtime.get("capital_pool_id")),
+                _clean_ledger_id(runtime.get("pool_id")),
+                _clean_ledger_id(runtime_meta.get("capital_pool_id")),
+                _clean_ledger_id(runtime_meta.get("pool_id")),
+            )
+            if val
+        }
         ledger_pnl = read_agora_ledger_pnl_facts(
             telemetry,
             expected_tenant_id=scoped_tenant or None,
+            expected_tenant_ids=runtime_tenant_ids or None,
             expected_runtime_id=runtime_id or None,
             expected_binding_id=runtime_binding_id or None,
             expected_binding_ids=runtime_binding_ids or None,
             expected_capital_pool_id=runtime_capital_pool_id or None,
+            expected_capital_pool_ids=runtime_pool_ids or None,
             expected_persona_id=runtime_persona_id or None,
             expected_currencies=expected_currencies or None,
             snapshot_at=effective_snapshot_at,
