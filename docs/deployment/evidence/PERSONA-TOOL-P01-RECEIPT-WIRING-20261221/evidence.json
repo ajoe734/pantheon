@@ -3,8 +3,8 @@
   "owner": "Codex",
   "reviewer": "Antigravity",
   "problem_register_class": "RC2 / Same persona tool chain (R1) / P01",
-  "source_head_before_evidence": "ba68aa4cd9b583061222c307916a88ab99e5badc",
-  "base_dev_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
+  "source_head_before_evidence": "0e8016b75471064952b8e9f35e929c3b9bfced4e",
+  "base_dev_sha": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
   "scope": "Local deterministic verification of production daily and revision turn receipt delivery. No hosted deployment, trading action or change to broker authorization.",
   "delivery": {
     "source": "Only calls[].measurement from the daily broker record. Check owner tenant, persona, registered run and host run, original snapshot and profile binding, broker source, tool and outcome. A mismatched response ID never contributes measurements.",
@@ -41,23 +41,19 @@
   "validation": [
     {
       "command": "COMPOSE_PROFILES=core python -X faulthandler -m pytest -q -p no:cacheprovider -o faulthandler_timeout=180 services/persona --tb=short --disable-warnings",
-      "context": "Local run at 60277d172e with temporary EVOLUTION_DATA_DIR, INCIDENT_DATA_DIR and TMPDIR. The dev refresh left services/persona and the broker unchanged. The capability request suite was rerun after the refresh.",
+      "context": "Local run at ae1286a26f with temporary EVOLUTION_DATA_DIR, INCIDENT_DATA_DIR and TMPDIR. Finished in 640.45 seconds within the 810 second CI test budget. The subsequent dev merge left services/persona and services/openclaw-gateway-adapter unchanged. The updated persona_day suite and storage manifest check ran after that merge.",
       "passed": 978,
       "skipped": 2,
       "exit_code": 0
     },
     {
-      "command": "python -m pytest -q --tb=short -p no:cacheprovider services/persona/test_tool_capability_requests.py --disable-warnings",
-      "passed": 18,
+      "command": "COMPOSE_PROFILES=core python -X faulthandler -m pytest -q -o faulthandler_timeout=180 --tb=short -p no:cacheprovider services/persona/test_tool_capability_requests.py services/persona/test_tool_usage_measurements.py services/persona/test_persona_cycle_controller.py --disable-warnings",
+      "context": "The first batch reached its 180 second limit (exit 124). A fresh run at ae1286a26f with a 600 second limit passed in 209.37 seconds, including the OODA regression from review.",
+      "passed": 190,
       "exit_code": 0
     },
     {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-      "exit_code": 0
-    },
-    {
-      "command": "python -m pytest -q --tb=short -p no:cacheprovider services/persona/test_tool_usage_measurements.py services/persona/test_persona_cycle_controller.py --disable-warnings",
-      "passed": 172,
       "exit_code": 0
     },
     {
@@ -67,7 +63,7 @@
     },
     {
       "command": "python -m pytest -q --tb=short -p no:cacheprovider acceptance/test_persona_day.py --disable-warnings",
-      "passed": 68,
+      "passed": 79,
       "exit_code": 0
     },
     {
