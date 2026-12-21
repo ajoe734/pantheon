@@ -1383,6 +1383,25 @@ _STALLED_WORKER = [
 ]
 
 
+def test_cancel_before_worker_banner_reaps_unregistered_child(monkeypatch):
+    token = CancellationToken()
+    ex = BoundedFactorExecutor(worker_command=_STALLED_WORKER)
+    read = factor_executor._read_exact_fd
+
+    def cancel_on_banner(*args, **kwargs):
+        token.cancel()
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(factor_executor, "_read_exact_fd", cancel_on_banner)
+    try:
+        result = ex.execute(cancel_token=token, **_light_execution())
+        assert result.cancelled and result.error_code == "COMPUTE_CANCELLED"
+        (pid,) = ex.stats()["reaped_pids"]
+        _assert_released(ex, pid)
+    finally:
+        ex.shutdown()
+
+
 @pytest.mark.parametrize("entry", ["execute_async", "query_async"])
 def test_async_cancel_waits_for_reap_and_releases_once(entry, monkeypatch):
     ex = BoundedFactorExecutor(worker_command=_STALLED_WORKER)
@@ -1524,9 +1543,8 @@ def test_active_and_queued_work_reaps_once(mode, monkeypatch):
             ex.shutdown()
 
 
-def test_async_query_does_not_block_event_loop_and_propagates_cancellation():
-    """query_async runs off the asyncio event loop so concurrent event-loop ticks continue
-    unblocked, and cancelling the asyncio Task cancels & kills the running subprocess."""
+def test_async_query_does_not_block_event_loop():
+    """Concurrent event-loop ticks continue during a successful evaluation."""
     case, stamps, closes, start_z, end_z, cut_z = _heavy_case_and_data(n_bars=2500)
     prof = FactorExecutionProfile(
         max_workers=2,
@@ -1543,7 +1561,7 @@ def test_async_query_does_not_block_event_loop_and_propagates_cancellation():
     )
     req = _req(case, cutoff=cut_z, window={"start": start_z, "end": end_z})
 
-    async def _run_async() -> tuple[int, Any, bool]:
+    async def _run_async() -> tuple[int, Any]:
         ticks = 0
         stop = False
 
@@ -1558,22 +1576,12 @@ def test_async_query_does_not_block_event_loop_and_propagates_cancellation():
         stop = True
         await tick_task
 
-        # Now cancel an in-flight async task and verify cancellation propagates cleanly
-        cancel_task = asyncio.create_task(adapter.query_async(req, utc_now=cut_z))
-        await asyncio.sleep(0.05)
-        cancel_task.cancel()
-        cancelled_ok = False
-        try:
-            await cancel_task
-        except asyncio.CancelledError:
-            cancelled_ok = True
-        return ticks, resp, cancelled_ok
+        return ticks, resp
 
     try:
-        ticks, resp, cancelled_ok = asyncio.run(_run_async())
+        ticks, resp = asyncio.run(_run_async())
         assert resp.status == "ok" and len(resp.data["points"]) == 2500
         assert ticks >= 5, f"Event loop stalled during factor evaluation (only {ticks} ticks)"
-        assert cancelled_ok
         assert ex.stats()["in_flight_count"] == 0
     finally:
         ex.shutdown()

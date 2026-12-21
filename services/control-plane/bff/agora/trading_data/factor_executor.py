@@ -24,9 +24,8 @@ Runtime Budget (in-memory & ephemeral child processes only; 0 B/day persistent g
 from __future__ import annotations
 
 import asyncio
-import atexit
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
@@ -707,33 +706,27 @@ def _read_exact_fd(
 ) -> Tuple[Optional[bytes], Optional[str]]:
     """Read exactly ``n`` bytes from ``fd`` respecting deadline and cancellation."""
     buf = bytearray()
-    sel = selectors.DefaultSelector()
     try:
-        sel.register(fd, selectors.EVENT_READ)
-        while len(buf) < n:
-            if cancel_token is not None and cancel_token.cancelled:
-                return None, "CANCELLED"
-            if closed.is_set():
-                return None, "CLOSED"
-            rem = deadline - clock()
-            if rem <= 0:
-                return None, "DEADLINE"
-            events = sel.select(timeout=min(rem, 0.01))
-            if not events:
-                continue
-            chunk = os.read(fd, n - len(buf))
-            if not chunk:
-                return None, "EOF"
-            buf.extend(chunk)
-        return bytes(buf), None
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while len(buf) < n:
+                if cancel_token is not None and cancel_token.cancelled:
+                    return None, "CANCELLED"
+                if closed.is_set():
+                    return None, "CLOSED"
+                rem = deadline - clock()
+                if rem <= 0:
+                    return None, "DEADLINE"
+                events = sel.select(timeout=min(rem, 0.01))
+                if not events:
+                    continue
+                chunk = os.read(fd, n - len(buf))
+                if not chunk:
+                    return None, "EOF"
+                buf.extend(chunk)
+            return bytes(buf), None
     except OSError:
         return None, "EOF"
-    finally:
-        try:
-            sel.unregister(fd)
-        except Exception:
-            pass
-        sel.close()
 
 
 def _write_request_fd(
@@ -908,7 +901,8 @@ class BoundedFactorExecutor:
         self._restarted_worker_count = 0
         self._reaped_pids: deque[int] = deque(maxlen=128)
 
-        # Ensure child processes are always reaped on GC or process exit.
+        # weakref.finalize also runs at process exit. A separate atexit
+        # registration would retain a spent finalizer for every executor.
         self._finalizer = weakref.finalize(
             self,
             _shutdown_worker_registry,
@@ -916,7 +910,6 @@ class BoundedFactorExecutor:
             self._lock,
             self._profile.terminate_grace_seconds,
         )
-        atexit.register(self._finalizer)
 
     @property
     def profile(self) -> FactorExecutionProfile:
