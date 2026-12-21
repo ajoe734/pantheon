@@ -282,6 +282,8 @@ def _journey_replay_bundle(state):
     ] = {"data": {"items": rows}, "page_info": {"total": len(rows)}}
     for jid, body in (history | details).items():
         responses[probe.BASE + "/" + jid + "?tenant_id=fixture-tenant&environment=paper"] = {"data": body}
+    for jid, body in history.items():
+        responses[probe.BASE + "/" + jid + "?tenant_id=tenant-dev&environment=paper"] = {"data": body}
     return {
         "input_source": "synthetic_l06_journey_replay",
         "now": NOW.isoformat(),
@@ -365,12 +367,22 @@ def test_journey_replay_cli_missing_empty_invalid_and_valid(tmp_path):
     assert out_empty["verification_boundary"]["blocking"] is False
     assert out_empty["verification_boundary"]["operational_monitoring"]["natural_event_wait"] is True
 
-    # Invalid data (replay source_mode / reconciliation variance / missing refusal amounts) -> exit 1
-    for mutation in ("replay", "variance", "no_amounts"):
+    # Invalid data:
+    # - replay source_mode / served_pair_mismatch -> exit 1 (failed, blocking)
+    # - reconciliation variance / missing refusal amounts -> rejected as qualifying samples,
+    #   preserving original pending (exit 77, passed=False, never hosted accepted)
+    for mutation, expected_rc, expected_verdict, expected_blocking in (
+        ("replay", 1, "failed", True),
+        ("pair", 1, "failed", True),
+        ("variance", 77, "pending", False),
+        ("no_amounts", 77, "pending", False),
+    ):
         bad_state = fixture()
         if mutation == "replay":
             for ev in bad_state[5].values():
                 ev["source_mode"] = "replay"
+        elif mutation == "pair":
+            bad_state[1]["frontendSha"] = "c" * 40
         elif mutation == "variance":
             bad_state[5]["fixture-fill-reconciliation"]["metadata"]["reason_detail"][0].update(
                 actual=3, difference=1, status="failed"
@@ -381,8 +393,9 @@ def test_journey_replay_cli_missing_empty_invalid_and_valid(tmp_path):
         mut_path.write_text(json.dumps(_journey_replay_bundle(bad_state)), encoding="utf-8")
         res_mut = cli(mut_path)
         out_mut = json.loads(res_mut.stdout)
-        assert res_mut.returncode == 1 and out_mut["verdict"] == "failed"
-        assert out_mut["verification_boundary"]["blocking"] is True
+        assert res_mut.returncode == expected_rc and out_mut["verdict"] == expected_verdict, (mutation, out_mut)
+        assert out_mut["passed"] is False
+        assert out_mut["verification_boundary"]["blocking"] is expected_blocking
         assert out_mut["verification_boundary"]["hosted_acceptance_claim"] is False
 
     # Valid deterministic L06 replay -> exit 0, hosted_acceptance_claim MUST stay False
@@ -470,19 +483,25 @@ def test_corporate_action_probe_replay_cli_missing_pending_invalid_and_valid(tmp
         "event_id": "f-ca-replay-1",
         "event_type": "paper_fill_simulated",
         "created_at": "2025-06-10T01:05:00Z",
-        "binding_id": binding["binding_id"],
+        "tenant_id": "default",
         "runtime_id": binding["runtime_id"],
+        "capital_pool_id": binding["capital_pool_id"],
+        "binding_id": binding["binding_id"],
+        "runtime_binding_id": binding["binding_id"],
+        "deployment_stage": "paper",
+        "metrics": {
+            "fill_quantity": 1000.0,
+            "fill_price": 188.65,
+            "action": "BUY",
+            "submitted_to_broker": False,
+        },
         "metadata": {
             "symbol": "0050.TW",
-            "order_type": "market",
-            "side": "BUY",
-            "action": "BUY",
-            "fill_quantity": 1000.0,
-            "price": 188.65,
-            "market_price_as_of": "2025-06-10T01:05:00Z",
+            "kind": "cash_share",
+            "ledger_committed": True,
+            "ledger_fill_count": 1,
             "fee": 0.0,
             "tax": 0.0,
-            "ledger_fill_count": 1,
             "paper_account": identity,
         },
     }

@@ -79,12 +79,18 @@ def _load_replay_bundle(path_str: str) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     module = _load()
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--replay", help="Offline deterministic L15 replay bundle JSON (zero network calls)")
-    args = parser.parse_args(argv)
-    if args.replay is not None:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    replay_path = None
+    if argv is not None or any(
+        a == "--replay" or a.startswith("--replay=") or a in ("-h", "--help") for a in raw_argv
+    ):
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--replay", help="Offline deterministic L15 replay bundle JSON (zero network calls)")
+        args = parser.parse_args(raw_argv)
+        replay_path = args.replay
+    if replay_path is not None:
         try:
-            bundle = _load_replay_bundle(args.replay)
+            bundle = _load_replay_bundle(replay_path)
         except (OSError, ValueError, UnicodeDecodeError):
             report = {
                 "passed": False,
