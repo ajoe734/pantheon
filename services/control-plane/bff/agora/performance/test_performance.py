@@ -6353,7 +6353,7 @@ def test_review_r9_future_fill_currency_and_last_fill_respect_snapshot_at_cutoff
     _project_fill(store_5, ev_id="fill-r9-5-0400", at="2026-12-12T04:00:00Z", symbol="ABC", currency="USD", ledger_fill_count=2)
     raw_5 = _get_raw(store_5)
     _mgmt_5, pm12_5, ti_5, rb_5 = _r2_run_all_readers(binding, raw_5, snap="2026-12-12T03:00:00Z")
-    _assert_all_unavailable("case5_0300", pm12_5, ti_5, rb_5, expected_reason="no_currency_fact")
+    _assert_all_unavailable("case5_0300", pm12_5, ti_5, rb_5, expected_reason="fill_currency_cutoff_provenance_unresolved")
     assert pm12_5["data"]["summary"]["instrument_breakdown"][0]["currency"] is None
     assert ti_5["last_fill"] is None
 
@@ -6950,3 +6950,343 @@ def test_review_r10_refused_ledger_never_leaks_raw_total_trades() -> None:
     assert ti_rec_05["total_trades"] == 3
     assert pm12_rec_05["data"]["summary"]["total_trades"] == 3
     assert pm12_rec_05["data"]["items"][0]["metrics"]["total_trades"] == 3
+
+
+def test_review_r11_same_symbol_cross_cutoff_fill_currency_provenance_both_orders() -> None:
+    """PR #9103 R11: same-symbol cross-cutoff fills must never resolve via last_fill alone."""
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import ROW_2330, heartbeat
+
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+    row_abc = {
+        **ROW_2330,
+        "instrument_id": "eq:ABC",
+        "symbol": "ABC",
+        "normalised_underlying": "ABC",
+        "quantity": 10.0,
+        "average_entry_price": 2140.0,
+        "costs": 30.495,
+        "realized_pnl": 0.0,
+    }
+
+    def _project_fill(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        ev_id: str,
+        at: str,
+        symbol: str,
+        currency: str,
+        ledger_fill_count: int | None = None,
+    ) -> None:
+        metadata: dict = {"symbol": symbol, "currency": currency}
+        if ledger_fill_count is not None:
+            metadata["ledger_fill_count"] = ledger_fill_count
+        store.project_event(
+            {
+                "event_id": ev_id,
+                "event_type": "paper_fill_simulated",
+                "created_at": at,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {
+                    "symbol": symbol,
+                    "fill_quantity": 10.0,
+                    "fill_price": 2140.0,
+                    "action": "buy",
+                    "submitted_to_broker": False,
+                },
+                "metadata": metadata,
+            }
+        )
+
+    def _new_store(*, pre_fill: tuple[str, str, str, str, int | None] | None = None) -> RuntimeSummaryProjectionStore:
+        store = RuntimeSummaryProjectionStore(None)
+        if pre_fill is not None:
+            ev_id, at, symbol, currency, lfc = pre_fill
+            _project_fill(
+                store,
+                ev_id=ev_id,
+                at=at,
+                symbol=symbol,
+                currency=currency,
+                ledger_fill_count=lfc,
+            )
+        hb = heartbeat(
+            {
+                "initial_cash": 100_000.0,
+                "cash": 78_569.505,
+                "fill_count": 1,
+                "ledger_revision": 5,
+                "realized_pnl": 0.0,
+                "total_costs": 30.495,
+                "positions": [dict(row_abc)],
+                "binding_lineage": [binding_id],
+                "turnover_by_session": {"2026-12-12": 21_400.0},
+                "unavailable_reason": None,
+            },
+            n=1,
+            at="2026-12-12T02:00:00Z",
+            binding=binding_id,
+        )
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+        return store
+
+    def _project_open_pnl(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        ev_id: str,
+        at: str,
+        price: float,
+        pnl: float,
+        currency: str,
+    ) -> None:
+        store.project_event(
+            {
+                "event_id": ev_id,
+                "event_type": "pnl_snapshot",
+                "created_at": at,
+                "pnl_as_of": at,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {
+                    "pnl": pnl,
+                    "portfolio_value": 100_000.0 + pnl,
+                    "cash": 78_569.505,
+                    "initial_cash": 100_000.0,
+                    "fill_count": 1,
+                    "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                    "valuation_mark_count": 1,
+                    "pnl_currency": currency,
+                },
+                "metadata": {
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "mark_refs": [
+                        {
+                            "symbol": "ABC",
+                            "price": price,
+                            "as_of": at,
+                            "source_ref": f"bars:{ev_id}",
+                            "quote_currency": currency,
+                        }
+                    ],
+                },
+            }
+        )
+
+    def _get_raw(store: RuntimeSummaryProjectionStore) -> dict:
+        raw = store.get(runtime_id, tenant_id=tenant_id)
+        assert raw is not None
+        return raw
+
+    def _assert_all_unavailable(
+        label: str,
+        pm12_resp: dict,
+        ti: dict,
+        readback: dict,
+        *,
+        expected_reason: str,
+    ) -> None:
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, reason, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "unavailable", f"{label}/{reader_label}: status={status}"
+            assert reason == expected_reason, f"{label}/{reader_label}: reason={reason}"
+            assert curr is None, f"{label}/{reader_label}: curr={curr}"
+            assert rp is None and up is None and tp is None, f"{label}/{reader_label}: leaked ({rp}, {up}, {tp})"
+
+    def _assert_all_available(
+        label: str,
+        pm12_resp: dict,
+        ti: dict,
+        readback: dict,
+        *,
+        currency: str = "TWD",
+        realized: float = -30.495,
+        unrealized: float = 100.0,
+        total: float = 69.505,
+    ) -> None:
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "available", f"{label}/{reader_label}: status={status}"
+            assert curr == currency, f"{label}/{reader_label}: curr={curr}"
+            assert rp == realized, f"{label}/{reader_label}: rp={rp}"
+            assert up == unrealized, f"{label}/{reader_label}: up={up}"
+            assert tp == total, f"{label}/{reader_label}: tp={tp}"
+
+    # Baseline pre-append: 02:01 ABC/TWD val + 02:10 XYZ/USD lfc=2 -> 03:00Z mixed_currency_without_fx
+    store_base = _new_store()
+    _project_open_pnl(store_base, ev_id="pnl-r11-base-0201", at="2026-12-12T02:01:00Z", price=2150.0, pnl=69.505, currency="TWD")
+    _project_fill(store_base, ev_id="fill-r11-base-0210", at="2026-12-12T02:10:00Z", symbol="XYZ", currency="USD", ledger_fill_count=2)
+    raw_base = _get_raw(store_base)
+    assert raw_base["_currency_by_symbol"]["XYZ"] == "USD"
+    _m, pm12_b, ti_b, rb_b = _r2_run_all_readers(binding, raw_base, snap="2026-12-12T03:00:00Z")
+    _assert_all_unavailable("baseline_0300", pm12_b, ti_b, rb_b, expected_reason="mixed_currency_without_fx")
+
+    # Cases 1-5: same-symbol XYZ across cutoff in both arrival orders
+    cases = (
+        (
+            "case1_num_2_3_usd_usd",
+            (
+                ("fill-r11-c1-0210", "2026-12-12T02:10:00Z", "XYZ", "USD", 2),
+                ("fill-r11-c1-0400", "2026-12-12T04:00:00Z", "XYZ", "USD", 3),
+            ),
+        ),
+        (
+            "case2_num_2_3_usd_blank",
+            (
+                ("fill-r11-c2-0210", "2026-12-12T02:10:00Z", "XYZ", "USD", 2),
+                ("fill-r11-c2-0400", "2026-12-12T04:00:00Z", "XYZ", "", 3),
+            ),
+        ),
+        (
+            "case3_unnum_usd_usd",
+            (
+                ("fill-r11-c3-0210", "2026-12-12T02:10:00Z", "XYZ", "USD", None),
+                ("fill-r11-c3-0400", "2026-12-12T04:00:00Z", "XYZ", "USD", None),
+            ),
+        ),
+        (
+            "case4_unnum_usd_blank",
+            (
+                ("fill-r11-c4-0210", "2026-12-12T02:10:00Z", "XYZ", "USD", None),
+                ("fill-r11-c4-0400", "2026-12-12T04:00:00Z", "XYZ", "", None),
+            ),
+        ),
+        (
+            "case5a_mixed_num_pre_blank_post",
+            (
+                ("fill-r11-c5a-0210", "2026-12-12T02:10:00Z", "XYZ", "USD", 2),
+                ("fill-r11-c5a-0400", "2026-12-12T04:00:00Z", "XYZ", "", None),
+            ),
+        ),
+        (
+            "case5b_mixed_unnum_pre_num_blank_post",
+            (
+                ("fill-r11-c5b-0210", "2026-12-12T02:10:00Z", "XYZ", "USD", None),
+                ("fill-r11-c5b-0400", "2026-12-12T04:00:00Z", "XYZ", "", 2),
+            ),
+        ),
+    )
+    for case_label, fills_seq in cases:
+        for order_label, seq in (("chrono", fills_seq), ("rev", tuple(reversed(fills_seq)))):
+            store = _new_store()
+            _project_open_pnl(
+                store,
+                ev_id=f"pnl-r11-{case_label}-{order_label}",
+                at="2026-12-12T02:01:00Z",
+                price=2150.0,
+                pnl=69.505,
+                currency="TWD",
+            )
+            for ev_id, at, sym, curr, lfc in seq:
+                _project_fill(store, ev_id=ev_id, at=at, symbol=sym, currency=curr, ledger_fill_count=lfc)
+            raw = _get_raw(store)
+            assert raw["_currency_by_symbol"]["XYZ"] == "USD", f"{case_label}/{order_label}: missing XYZ=USD"
+            _m, pm12_03, ti_03, rb_03 = _r2_run_all_readers(binding, raw, snap="2026-12-12T03:00:00Z")
+            _assert_all_unavailable(
+                f"{case_label}_{order_label}_0300",
+                pm12_03,
+                ti_03,
+                rb_03,
+                expected_reason="fill_currency_cutoff_provenance_unresolved",
+            )
+            _m, pm12_05, ti_05, rb_05 = _r2_run_all_readers(binding, raw, snap="2026-12-12T05:00:00Z")
+            _assert_all_unavailable(
+                f"{case_label}_{order_label}_0500",
+                pm12_05,
+                ti_05,
+                rb_05,
+                expected_reason="mixed_currency_without_fx",
+            )
+
+    # Case 6: pre-book same-symbol conflict (01:59 XYZ/USD lfc=1 + 02:00 book + 02:01 ABC/TWD val + 04:00 XYZ/USD lfc=2)
+    store_6 = _new_store(pre_fill=("fill-r11-c6-0159", "2026-12-12T01:59:00Z", "XYZ", "USD", 1))
+    _project_open_pnl(store_6, ev_id="pnl-r11-c6-0201", at="2026-12-12T02:01:00Z", price=2150.0, pnl=69.505, currency="TWD")
+    _project_fill(store_6, ev_id="fill-r11-c6-0400", at="2026-12-12T04:00:00Z", symbol="XYZ", currency="USD", ledger_fill_count=2)
+    raw_6 = _get_raw(store_6)
+    assert raw_6["_currency_by_symbol"]["XYZ"] == "USD"
+    _m, pm12_6_03, ti_6_03, rb_6_03 = _r2_run_all_readers(binding, raw_6, snap="2026-12-12T03:00:00Z")
+    _assert_all_unavailable(
+        "case6_pre_book_0300",
+        pm12_6_03,
+        ti_6_03,
+        rb_6_03,
+        expected_reason="fill_currency_cutoff_provenance_unresolved",
+    )
+    _m, pm12_6_05, ti_6_05, rb_6_05 = _r2_run_all_readers(binding, raw_6, snap="2026-12-12T05:00:00Z")
+    _assert_all_unavailable(
+        "case6_pre_book_0500",
+        pm12_6_05,
+        ti_6_05,
+        rb_6_05,
+        expected_reason="mixed_currency_without_fx",
+    )
+
+    # Case 7 (control): ONLY future 04:00 XYZ/USD (lfc=2 and lfc=None) -> 03:00Z available TWD, 05:00Z mixed
+    for lfc_label, lfc_val in (("lfc2", 2), ("unnum", None)):
+        store_7 = _new_store()
+        _project_open_pnl(
+            store_7,
+            ev_id=f"pnl-r11-c7-{lfc_label}",
+            at="2026-12-12T02:01:00Z",
+            price=2150.0,
+            pnl=69.505,
+            currency="TWD",
+        )
+        _project_fill(
+            store_7,
+            ev_id=f"fill-r11-c7-{lfc_label}-0400",
+            at="2026-12-12T04:00:00Z",
+            symbol="XYZ",
+            currency="USD",
+            ledger_fill_count=lfc_val,
+        )
+        raw_7 = _get_raw(store_7)
+        _m, pm12_7_03, ti_7_03, rb_7_03 = _r2_run_all_readers(binding, raw_7, snap="2026-12-12T03:00:00Z")
+        _assert_all_available(f"case7_{lfc_label}_0300", pm12_7_03, ti_7_03, rb_7_03)
+        _m, pm12_7_05, ti_7_05, rb_7_05 = _r2_run_all_readers(binding, raw_7, snap="2026-12-12T05:00:00Z")
+        _assert_all_unavailable(
+            f"case7_{lfc_label}_0500",
+            pm12_7_05,
+            ti_7_05,
+            rb_7_05,
+            expected_reason="mixed_currency_without_fx",
+        )

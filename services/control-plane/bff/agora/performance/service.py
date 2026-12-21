@@ -1483,6 +1483,12 @@ def _collect_future_fill_currency_isolation(
             since_book_entries.append((entry_lfc if entry_lfc is not None else -1, entry_key))
 
     min_future_fills = max(future_obs_fill_count, 1 if lf_after_cutoff else 0)
+    obs_total_fills = pre_cutoff_obs_fills + future_obs_fill_count
+    counts_consistent = counted_fill_total is None or counted_fill_total == obs_total_fills
+    valid_since_book = (
+        all(lfc > 0 for lfc, _ in since_book_entries)
+        and len({lfc for lfc, _ in since_book_entries}) == len(since_book_entries)
+    )
     tainted_keys: Set[str] = set(last_fill_keys)
     drop_all = False
     provenance_reason: Optional[str] = None
@@ -1499,34 +1505,27 @@ def _collect_future_fill_currency_isolation(
             tainted_keys.update(currency_map_keys)
             drop_all = True
             resolved = True
-        # E2: single future fill identified by last_fill (no unexplained extra post-book key).
-        elif (
-            min_future_fills == 1
-            and lf_after_cutoff
-            and bool(last_fill_keys)
-            and not (
-                between_book_and_cutoff_obs_fills == 0
-                and any(k not in last_fill_keys for _, k in since_book_entries)
-            )
-        ):
-            tainted_keys = set(last_fill_keys)
-            if (
-                between_book_and_cutoff_obs_fills > 0
-                and len(since_book_entries) == between_book_and_cutoff_obs_fills
-                and any(k in last_fill_keys for _, k in since_book_entries)
-                and bool(currency_map_keys & last_fill_keys)
-            ):
-                provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
-            resolved = True
         # E3: all post-book fills are uniquely numbered in _fills_since_book.
         elif (
             future_obs_fill_count > 0
+            and counts_consistent
+            and valid_since_book
             and len(since_book_entries) == between_book_and_cutoff_obs_fills + future_obs_fill_count
-            and all(lfc > 0 for lfc, _ in since_book_entries)
-            and len({lfc for lfc, _ in since_book_entries}) == len(since_book_entries)
         ):
             if between_book_and_cutoff_obs_fills == 0:
                 tainted_keys.update(k for _, k in since_book_entries)
+                future_keys = {k for _, k in since_book_entries}
+                future_curr_keys = future_keys & currency_map_keys
+                only_pre_book_keys = currency_map_keys - future_keys
+                if (
+                    pre_or_at_book_obs_fills > 0
+                    and future_curr_keys
+                    and (
+                        counted_fill_total is None
+                        or len(only_pre_book_keys) < pre_or_at_book_obs_fills
+                    )
+                ):
+                    provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
                 resolved = True
             else:
                 ordered_since = sorted(since_book_entries, key=lambda pair: pair[0])
@@ -1536,11 +1535,61 @@ def _collect_future_fill_currency_isolation(
                     not last_fill_keys or future_since[-1][1] in last_fill_keys
                 ):
                     future_keys = {k for _, k in future_since}
-                    tainted_keys.update(future_keys)
                     pre_keys = {k for _, k in pre_since}
-                    if pre_keys & future_keys & currency_map_keys:
+                    tainted_keys.update(future_keys)
+                    future_curr_keys = future_keys & currency_map_keys
+                    pre_overlap = bool(pre_keys & future_curr_keys)
+                    only_pre_book_keys = currency_map_keys - future_keys - pre_keys
+                    pre_book_unproven = bool(
+                        pre_or_at_book_obs_fills > 0
+                        and future_curr_keys
+                        and (
+                            counted_fill_total is None
+                            or len(only_pre_book_keys) < pre_or_at_book_obs_fills
+                        )
+                    )
+                    if pre_overlap or pre_book_unproven:
                         provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
                     resolved = True
+        # E2: single future fill identified by last_fill (when post-book fills are not all numbered).
+        elif (
+            min_future_fills == 1
+            and future_obs_fill_count == 1
+            and lf_after_cutoff
+            and bool(last_fill_keys)
+            and counts_consistent
+            and len(since_book_entries) <= between_book_and_cutoff_obs_fills + future_obs_fill_count
+            and not (
+                between_book_and_cutoff_obs_fills == 0
+                and any(k not in last_fill_keys for _, k in since_book_entries)
+            )
+        ):
+            tainted_keys = set(last_fill_keys)
+            future_curr_keys = last_fill_keys & currency_map_keys
+            if future_curr_keys:
+                proven_no_pre_overlap = False
+                if (
+                    counted_fill_total is not None
+                    and len(currency_map_keys - last_fill_keys) == pre_cutoff_obs_fills
+                ):
+                    proven_no_pre_overlap = True
+                elif (
+                    valid_since_book
+                    and len(since_book_entries) == between_book_and_cutoff_obs_fills
+                ):
+                    since_keys = {k for _, k in since_book_entries}
+                    if not (since_keys & last_fill_keys):
+                        if pre_or_at_book_obs_fills == 0:
+                            proven_no_pre_overlap = True
+                        elif (
+                            counted_fill_total is not None
+                            and len(currency_map_keys - last_fill_keys - since_keys)
+                            == pre_or_at_book_obs_fills
+                        ):
+                            proven_no_pre_overlap = True
+                if not proven_no_pre_overlap:
+                    provenance_reason = _FILL_CURRENCY_PROVENANCE_UNRESOLVED
+            resolved = True
         # E4: pigeonhole bijection for single pre-cutoff fill + out-of-order unnumbered future fill(s).
         elif (
             pre_cutoff_obs_fills == 1
