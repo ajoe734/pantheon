@@ -1691,10 +1691,10 @@ class DistillationJobQueue:
             try:
                 self._recover_expired(connection, now=effective_now)
                 take = max(0, int(limit))
-                tenant_clause = ""
-                tenant_params: tuple[Any, ...] = ()
+                candidate_clause = ""
+                candidate_params: tuple[Any, ...] = ()
                 if tenant is not None:
-                    tenant_clause = """
+                    candidate_clause = """
                        AND EXISTS (
                            SELECT 1
                              FROM distillation_source_versions AS source_version
@@ -1703,19 +1703,22 @@ class DistillationJobQueue:
                               AND json_extract(source_version.payload_json, '$.metadata.tenant_id') = ?
                        )
                     """
-                    tenant_params = (tenant,)
+                    candidate_params = (tenant,)
                 if exclude_job_ids:
                     placeholders = ",".join("?" for _ in exclude_job_ids)
-                    tenant_clause += f" AND job_id NOT IN ({placeholders})"
-                    tenant_params += tuple(exclude_job_ids)
+                    candidate_clause += f" AND job_id NOT IN ({placeholders})"
+                    candidate_params += tuple(exclude_job_ids)
                 # A refetch can arrive while the previous version is still
                 # extracting. Let its started lease finish (or be recovered)
                 # before checking the answer cache in another worker. Filter
                 # before LIMIT so even a one-job claim can serve other sources.
                 # Placeholder claims are fenced by begin_job. Registry replays
                 # already have a committed seed and remain independent.
-                tenant_clause += """
-                    AND (seed_id IS NOT NULL OR source_digest = '' OR source_type = 'market'
+                text_types = tuple(kind.value for kind in _EXTERNAL_TEXT_TYPES)
+                candidate_params += text_types
+                candidate_clause += f"""
+                    AND (seed_id IS NOT NULL OR source_digest = ''
+                         OR source_type NOT IN ({",".join("?" for _ in text_types)})
                          OR NOT EXISTS (
                              SELECT 1 FROM distillation_outbox AS active
                                  INDEXED BY distillation_outbox_lease_idx
@@ -1737,9 +1740,9 @@ class DistillationJobQueue:
                              WHERE job_id IN ({placeholders})
                                AND status IN ('pending', 'retry_wait')
                                AND available_at <= ?
-                               {tenant_clause}
+                               {candidate_clause}
                             """,
-                            (*explicit_ids, effective_now, *tenant_params),
+                            (*explicit_ids, effective_now, *candidate_params),
                         ).fetchall():
                             selected[str(row["job_id"])] = row
                 else:
@@ -1754,11 +1757,11 @@ class DistillationJobQueue:
                             SELECT job_id, available_at, enqueued_at, deferred_since, defect_reattempted, priority_reason
                               FROM distillation_outbox
                              WHERE status = ? AND available_at <= ?
-                               {tenant_clause}
+                               {candidate_clause}
                              ORDER BY available_at, enqueued_at
                              LIMIT ?
                             """,
-                            (status, effective_now, *tenant_params, new_window),
+                            (status, effective_now, *candidate_params, new_window),
                         ).fetchall():
                             selected[str(row["job_id"])] = row
                         if any(int(r["defect_reattempted"] or 0) for r in selected.values()):
@@ -1769,11 +1772,11 @@ class DistillationJobQueue:
                                   FROM distillation_outbox
                                  WHERE status = ? AND available_at <= ?
                                    AND defect_reattempted = 0
-                                   {tenant_clause}
+                                   {candidate_clause}
                                  ORDER BY available_at, enqueued_at
                                  LIMIT ?
                                 """,
-                                (status, effective_now, *tenant_params, new_window),
+                                (status, effective_now, *candidate_params, new_window),
                             ).fetchall():
                                 selected[str(row["job_id"])] = row
                         if priority_by_tenant:
@@ -1788,11 +1791,11 @@ class DistillationJobQueue:
                                         WHERE paper_version.source_id = distillation_outbox.source_id
                                           AND paper_version.source_digest = distillation_outbox.source_digest
                                           AND json_extract(paper_version.payload_json, '$.source_type') = 'paper')
-                                   {tenant_clause}
+                                   {candidate_clause}
                                  ORDER BY available_at, enqueued_at
                                  LIMIT ?
                                 """,
-                                (status, effective_now, *tenant_params, take),
+                                (status, effective_now, *candidate_params, take),
                             ).fetchall():
                                 selected[str(row["job_id"])] = row
                         # Budget-deferred backlog precedes new work: take a bounded
@@ -1803,11 +1806,11 @@ class DistillationJobQueue:
                               FROM distillation_outbox
                              WHERE status = ? AND available_at <= ?
                                AND deferred_since IS NOT NULL
-                               {tenant_clause}
+                               {candidate_clause}
                              ORDER BY enqueued_at
                              LIMIT ?
                             """,
-                            (status, effective_now, *tenant_params, DEFERRED_CANDIDATE_WINDOW),
+                            (status, effective_now, *candidate_params, DEFERRED_CANDIDATE_WINDOW),
                         ).fetchall():
                             selected[str(row["job_id"])] = row
                 priorities = priority_by_tenant or {}

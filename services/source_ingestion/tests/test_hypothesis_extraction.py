@@ -1665,6 +1665,40 @@ def test_refetch_during_extraction_waits_for_answer_without_blocking_other_sourc
     assert ledger.summary()["distinct_sources"] == 2
 
 
+@pytest.mark.parametrize("kind, tenant, started", [
+    ("internal_note", "a", True),
+    ("news", "b", True),
+    ("news", "a", False),
+])
+def test_refetch_guard_leaves_other_scopes_and_placeholder_claims_alone(tmp_path, kind, tenant, started):
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    queue.enqueue_source_record(_source(stype=kind, tenant_id="a", revision=1), enqueued_at=100)
+    claimed, = queue.claim_due(worker_id="first", now=101)
+    if started:
+        queue.begin_job(claimed, lease_seconds=30, now=102)
+    newer = queue.enqueue_source_record(_source(stype=kind, tenant_id=tenant, revision=2), enqueued_at=103)
+    peer, = queue.claim_due(worker_id="peer", tenant_id=tenant, now=104)
+    assert peer.job_id == newer.job_id
+
+
+def test_refetch_can_run_after_started_lease_expires_without_refunding_unknown_spend(tmp_path):
+    transport = _Transport(ABSTAIN)
+    _, queue, ledger, clock = _queue_worker(tmp_path, transport)
+    first = queue.enqueue_source_record(_refetch(1))
+    claimed, = queue.claim_due(worker_id="lost")
+    queue.begin_job(claimed, lease_seconds=30)
+    assert ledger.reserve_call(first.source_id, first.source_digest)
+    clock[0] += 1
+    newer = queue.enqueue_source_record(_refetch(2))
+    assert not queue.claim_due(worker_id="peer", job_ids=[newer.job_id])
+    clock[0] += 30
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    assert worker.run_pending().skipped == 1
+    assert queue.get(newer.source_id, newer.source_digest).status == "skipped"
+    assert len(transport.calls) == 1
+    assert ledger.calls_today() == 2 and ledger.summary()["unsent_calls"] == 0
+
+
 def test_reused_card_creates_no_second_draft(tmp_path):
     transport = _Transport()
     worker, queue, ledger, _ = _queue_worker(tmp_path, transport)
@@ -2981,6 +3015,42 @@ def test_owner_read_reports_unsent_separately_without_writing(tmp_path, l2_http_
     assert summary["llm_calls"]["status"] == "ok"
     assert summary["llm_calls"]["calls"] == 0
     assert summary["llm_calls"]["unsent_calls"] == 1
+
+
+@pytest.mark.parametrize("unsent_step", ["extraction", "compile"])
+def test_discovery_rate_replay_by_reservation_day(tmp_path, monkeypatch, unsent_step):
+    """One possible distribution for run 50715244078, using only ledger reservations."""
+    from datetime import datetime, timezone
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+
+    day = "2026-12-21"
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: day)
+    path = tmp_path / "ledger.sqlite"
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    ledger = ExtractionLedger(path, reserve_compile_slot=True)
+    for i in range(31):
+        assert ledger.reserve_call(str(i), "v1")
+        if i < 17:
+            assert ledger.reserve_call(str(i), "v2")
+        if i < 5:
+            assert ledger.reserve_attempt(str(i), "v2", step="compile") == hypothesis_card.RESERVED
+    assert ledger.reserve_attempt("unsent", step=unsent_step) == hypothesis_card.RESERVED
+    assert ledger.calls_today() == 54
+    reserved_day = day
+    day = "2026-12-22"
+    ledger = ExtractionLedger(path, reserve_compile_slot=True)
+    assert ledger.reserve_attempt("0", "v2", step="compile") == hypothesis_card.RESERVED
+    ledger.note_unsent("unsent", day=reserved_day, step=unsent_step, reason="dns_failure", detail="")
+
+    def counts(utc_day):
+        now = datetime.fromisoformat(utc_day).replace(tzinfo=timezone.utc).timestamp()
+        llm = read_discovery_summary(queue_path=queue.path, tenant_id="tenant-dev",
+                                     ledger_path=path, now=now)["llm_calls"]
+        return tuple(llm[k] for k in ("calls", "compile_calls", "extraction_calls", "distinct_sources",
+                                      "unsent_calls", "calls_per_source", "extraction_calls_per_source", "daily_cap"))
+
+    assert counts(reserved_day) == (53, 5, 48, 31, 1, 1.71, 1.548, 400)
+    assert counts(day) == (1, 1, 0, 1, 0, 1.0, 0.0, 400)
 
 
 def test_call_step_split_and_mixed_limits(tmp_path, monkeypatch):
