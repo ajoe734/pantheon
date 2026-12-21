@@ -23,7 +23,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("research-orchestrator")
@@ -1341,12 +1341,40 @@ def _build_alpha_replication_entry(
     }
 
 
+def _approved_template_receipts(demands):
+    for demand in demands:
+        attempts = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
+        for receipt in attempts.values():
+            if not isinstance(receipt, dict):
+                continue
+            reg = receipt.get("registration")
+            artifact = receipt.get("artifact")
+            if not isinstance(reg, dict) or reg.get("status") != "approved" or not isinstance(artifact, dict):
+                continue
+            spec_id = str(reg.get("source_strategy_spec_id") or (artifact.get("lineage") or {}).get("source_strategy_spec_id") or "").strip()
+            if spec_id:
+                yield spec_id, demand, reg, artifact
+
+
 @app.get("/api/research-orchestrator/alpha-replication/entries")
 def list_alpha_replication_entries(
     tenant_id: str = Depends(_authenticated_alpha_replication_tenant),
+    response: Response = None,
 ) -> List[Dict[str, Any]]:
     """Return every replication admission of the authenticated tenant joined with its queue entry."""
-    admissions = list(alpha_replication_admission_store.list_admissions(tenant_id=tenant_id))
+    active_dir = Path(ALPHA_REPLICATION_DATA_DIR)
+    include_active = active_dir != alpha_replication_admission_store._data_dir
+    try:
+        expected_specs, admissions = alpha_replication_admission_store.tenant_snapshot(tenant_id)
+        if include_active:
+            specs, extra = ReplicationAdmissionStore(active_dir).tenant_snapshot(tenant_id)
+            expected_specs.update(specs)
+            admissions.extend(extra)
+    except ValueError as exc:
+        raise _incomplete_source() from exc
+    demands = research_demand_store.list(tenant_id)
+    expected_specs.update(spec for spec, *_ in _approved_template_receipts(demands))
+
     queue_store = (
         alpha_replication_queue
         if getattr(alpha_replication_queue, "_data_dir", None)
@@ -1354,9 +1382,7 @@ def list_alpha_replication_entries(
         else AlphaReplicationQueue(alpha_replication_admission_store._data_dir)
     )
     queue_entries = list(queue_store.list_all())
-    active_dir = Path(ALPHA_REPLICATION_DATA_DIR)
-    if active_dir != getattr(alpha_replication_admission_store, "_data_dir", None):
-        admissions.extend(ReplicationAdmissionStore(active_dir).list_admissions(tenant_id=tenant_id))
+    if include_active:
         queue_entries.extend(AlphaReplicationQueue(active_dir).list_all())
 
     queue_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
@@ -1383,35 +1409,33 @@ def list_alpha_replication_entries(
         queue_entry = queue_by_key.get((adm_tenant, spec_id))
         results.append(_build_alpha_replication_entry(admission, queue_entry))
 
-    for demand in research_demand_store.list(tenant_id):
-        attempts = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
-        for receipt in attempts.values():
-            if not isinstance(receipt, dict):
-                continue
-            reg = receipt.get("registration")
-            artifact = receipt.get("artifact")
-            if not isinstance(reg, dict) or reg.get("status") != "approved" or not isinstance(artifact, dict):
-                continue
-            spec_id = str(reg.get("source_strategy_spec_id") or (artifact.get("lineage") or {}).get("source_strategy_spec_id") or "").strip()
-            if not spec_id or spec_id in seen_specs:
-                continue
-            seen_specs.add(spec_id)
-            adm = {
-                "admission_id": reg.get("admission_id") or f"adm-tpl-{spec_id}",
-                "tenant_id": tenant_id,
-                "persona_id": demand.get("persona_id"),
-                "demand_ref": demand.get("demand_id"),
-                "strategy_spec_id": spec_id,
-                "strategy_id": artifact.get("strategy_id"),
-                "spec_version": artifact.get("version"),
-                "checksum": reg.get("checksum"),
-                "approval_decision_id": reg.get("approval_decision_id"),
-                "requested_by": "persona-pool-cycle",
-                "review_ref": f"review://{reg.get('approval_decision_id')}",
-                "mode": "initial",
-                "status": "admitted",
-            }
-            results.append(_build_alpha_replication_entry(adm, {**adm, "status": "completed"}))
+    for spec_id, demand, reg, artifact in _approved_template_receipts(demands):
+        if spec_id in seen_specs:
+            continue
+        seen_specs.add(spec_id)
+        adm = {
+            "admission_id": reg.get("admission_id") or f"adm-tpl-{spec_id}",
+            "tenant_id": tenant_id,
+            "persona_id": demand.get("persona_id"),
+            "demand_ref": demand.get("demand_id"),
+            "strategy_spec_id": spec_id,
+            "strategy_id": artifact.get("strategy_id"),
+            "spec_version": artifact.get("version"),
+            "checksum": reg.get("checksum"),
+            "approval_decision_id": reg.get("approval_decision_id"),
+            "requested_by": "persona-pool-cycle",
+            "review_ref": f"review://{reg.get('approval_decision_id')}",
+            "mode": "initial",
+            "status": "admitted",
+        }
+        results.append(_build_alpha_replication_entry(adm, {**adm, "status": "completed"}))
+
+    if (len(results) != len(expected_specs)
+            or {row["strategy_spec_id"] for row in results} != expected_specs
+            or any(row["tenant_id"] != tenant_id for row in results)):
+        raise _incomplete_source()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(len(expected_specs))
     return results
 
 

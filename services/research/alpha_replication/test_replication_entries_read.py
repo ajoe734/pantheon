@@ -502,3 +502,64 @@ def test_entries_route_returns_failure_reason_and_replay_facts_from_real_queue_s
     assert plain["replay_count"] == 0
     assert plain["last_replayed_at"] is None
     assert plain["revalidation_count"] == 1
+
+
+def test_entries_total_counts_unique_tenant_sources_before_join(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", JWT_SECRET)
+    module, client = _load_research_app(tmp_path, "source_total")
+    route = "/api/research-orchestrator/alpha-replication/entries"
+    store = module.alpha_replication_admission_store
+    local = {"tenant_id": "a", "strategy_spec_id": "s:1", "admission_id": "local"}
+    other = dict(local, tenant_id="b", admission_id="other")
+    store._path.write_text(json.dumps(local) + "\n" + json.dumps(other) + "\n")
+    active = tmp_path / "active"
+    monkeypatch.setattr(module, "ALPHA_REPLICATION_DATA_DIR", str(active))
+    _write_admissions_and_queue(
+        active, admissions={"dup": local, "a:2": dict(local, strategy_spec_id="s:2")},
+        queue_entries={"alone": dict(local, strategy_spec_id="queue-only")},
+    )
+
+    def receipt(spec_id, status="approved"):
+        return {"registration": {"status": status},
+                "artifact": {"lineage": {"source_strategy_spec_id": spec_id}}}
+
+    attempts = {"dup": receipt("s:2"), "extra": receipt("s:3"), "pending": receipt("s:4", "pending")}
+    module.research_demand_store.path.write_text(json.dumps([{
+        "tenant_id": "a", "status": "open", "expires_at": "2099-01-01T00:00:00Z",
+        "discovery": {"template_search": {"attempts": attempts}},
+    }]))
+    with mock.patch.object(store, "_read", wraps=store._read) as reads, mock.patch.object(
+        module.research_demand_store, "list", wraps=module.research_demand_store.list
+    ) as demands:
+        response = client.get(route, headers=_tenant_headers("a"))
+        reads.assert_called_once_with()
+        demands.assert_called_once_with("a")
+    assert response.status_code == 200
+    assert [row["strategy_spec_id"] for row in response.json()] == ["s:1", "s:2", "s:3"]
+    assert response.headers["x-total-count"] == "3"
+    for tenant, count in (("b", "1"), ("c", "0")):
+        response = client.get(route, headers=_tenant_headers(tenant))
+        assert response.headers["x-total-count"] == count
+        assert all(row["tenant_id"] == tenant for row in response.json())
+    for headers in ({}, {**_tenant_headers("a"), "X-Tenant-Id": "b"}):
+        response = client.get(route, headers=headers)
+        assert response.status_code in (401, 403)
+        assert "x-total-count" not in response.headers
+
+
+def test_entries_missing_spec_cannot_silently_shrink_source_total(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", JWT_SECRET)
+    module, client = _load_research_app(tmp_path, "missing_spec")
+    route = "/api/research-orchestrator/alpha-replication/entries"
+    _write_admissions_and_queue(Path(module.ALPHA_REPLICATION_DATA_DIR), admissions={
+        "valid": {"tenant_id": "a", "strategy_spec_id": "s"},
+        "missing": {"tenant_id": "a", "admission_id": "bad"},
+        "other": {"tenant_id": "b", "strategy_spec_id": "s"},
+    }, queue_entries={})
+    response = client.get(route, headers=_tenant_headers("a"))
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Incomplete research source read"}
+    assert "x-total-count" not in response.headers
+    assert client.get(route, headers=_tenant_headers("b")).headers["x-total-count"] == "1"
