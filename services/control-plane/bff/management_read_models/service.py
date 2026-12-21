@@ -2256,6 +2256,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     valuation_failure = raw.get("_valuation_failure")
     ledger_perf = extract_binding_ledger_performance(
         {
+            "tenant_id": row.get("tenant_id"),
             "runtime_id": row.get("runtime_id"),
             "runtime_binding_id": row.get("runtime_binding_id"),
             "persona_id": row.get("persona_id"),
@@ -2290,6 +2291,8 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
                 row["telemetry_summary"]["pnl_currency_status"] = currency_status
                 row["telemetry_summary"]["pnl_currency_reason"] = currency_reason
     row["initial_cash"] = ledger_perf["initial_cash"]
+    if ledger_perf["realized_pnl"] is not None:
+        row["realized_pnl"] = ledger_perf["realized_pnl"]
     row["portfolio_value"] = ledger_perf["portfolio_value"]
     row["cash"] = ledger_perf["cash"]
     row["return"] = ledger_perf["return"]
@@ -2317,6 +2320,18 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
             # withholding ranks after session close when fresh marks are unavailable.
             ctx["valuation_status"] = "last_valued_sample"
             ctx["metric_reasons"].setdefault("latest_valuation_attempt", failure_code)
+    # The projected scalar can echo a rejected sample. A ledger rejection
+    # takes precedence over a later marks failure, while legacy summaries
+    # without a full valuation can still supply an observed scalar.
+    pnl_reason = ledger_perf["unavailable_reasons"].get("pnl")
+    if not ledger_perf["has_valued_sample"] and pnl_reason in {
+        "ledger_valuation_fill_count_mismatch", "ledger_valuation_fill_count_unavailable",
+        "ledger_book_account_mismatch", "ledger_book_revision_mismatch",
+        "binding_mismatch", "mixed_currency_without_fx",
+    }:
+        metrics["pnl"] = None
+        reasons["pnl"] = pnl_reason
+        ctx["valuation_failure_reason"] = pnl_reason
     if not ctx.get("pnl_definition"):
         for observation in raw.get("quarter_equity_observations") or []:
             if (observation.get("status") == "known" and observation.get("as_of") == raw.get("pnl_at")
@@ -2475,8 +2490,13 @@ def read_strategy_runtime_truth(
         if not isinstance(sid, str) or not sid.strip():
             continue
         raw = _pulse_binding_telemetry(binding, index, snapshot_at)
-        row: Dict[str, Any] = {"runtime_binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or ""),
-                               "telemetry_summary": _project_runtime_state_telemetry_summary(raw)}
+        row: Dict[str, Any] = {
+            "runtime_binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or ""),
+            "runtime_id": _trading_pulse_runtime_id(binding),
+            "tenant_id": binding.get("tenant_id"),
+            "capital_pool_id": binding.get("capital_pool_id"),
+            "telemetry_summary": _project_runtime_state_telemetry_summary(raw),
+        }
         _pulse_performance(row, raw, snapshot_at)
         metrics, ctx = _trading_pulse_metric_map(row), row["performance_context"]
         reasons = ctx.get("metric_reasons") or {}
