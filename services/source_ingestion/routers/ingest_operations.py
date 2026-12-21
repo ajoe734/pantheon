@@ -268,6 +268,8 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
                 snapshot = universe.snapshot_for_request(symbol)
             else:
                 snapshot = runtime.latest_market_snapshot_store.get(symbol, dataset)
+            if snapshot is not None:
+                public = snapshot.to_public_dict(requested_symbol=symbol)
         except (MarketSnapshotStateError, RequirementStateError) as exc:
             raise HTTPException(
                 status_code=503,
@@ -286,7 +288,6 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
                     **({} if frequency == "1d" else {"frequency": frequency}),
                 },
             )
-        public = snapshot.to_public_dict(requested_symbol=symbol)
         if min_closes is not None and min_closes > SNAPSHOT_CLOSES and dataset == DAILY_SNAPSHOT_DATASET:
             # Older part from daily bars; the record itself is never enlarged. <=60 or absent: as before.
             reader = getattr(runtime, "_min_closes_reader", None)
