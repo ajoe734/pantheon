@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -1414,10 +1415,32 @@ def list_alpha_replication_entries(
     return results
 
 
+def _incomplete_source() -> HTTPException:
+    return HTTPException(status_code=503, detail="Incomplete research source read")
+
+
+def _source_rows(records: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    return [row for row in records.values() if isinstance(row, dict)]
+
+
 @app.get("/api/research-orchestrator/tasks")
 def list_tasks(status: Optional[str] = Query(default=None)) -> List[Dict[str, Any]]:
-    tasks = store.list_tasks() + _list_collector_query_plan_tasks()
-    return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()] if status else tasks
+    try:
+        records = store.task_snapshot()
+        plans = query_plan_store.task_snapshot()
+    except ValueError as exc:
+        raise _incomplete_source() from exc
+    tasks = _source_rows(records) + _list_collector_query_plan_tasks(_source_rows(plans))
+    if status:
+        return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()]
+    # Neither this route nor the legacy run list authenticates an export
+    # tenant. Consume the source totals here, never in public response headers.
+    expected = records.keys() | plans.keys()
+    if len(tasks) != len(records) + len(plans) or len(expected) != len(tasks) or {
+        task.get("task_id", task.get("id")) for task in tasks
+    } != expected:
+        raise _incomplete_source()
+    return tasks
 
 
 # --- PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: governed market snapshot owner read ---
@@ -4177,9 +4200,9 @@ def _project_collector_query_plan_task(
         return dict(task)
 
 
-def _list_collector_query_plan_tasks() -> List[Dict[str, Any]]:
+def _list_collector_query_plan_tasks(plans: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     demands_by_tenant: Dict[str, List[Dict[str, Any]]] = {}
-    return [_project_collector_query_plan_task(task, demands_by_tenant) for task in query_plan_store.list_tasks()]
+    return [_project_collector_query_plan_task(task, demands_by_tenant) for task in plans]
 
 
 def _get_collector_query_plan_task(task_id: str) -> Optional[Dict[str, Any]]:
@@ -4340,6 +4363,20 @@ def list_runs(
     (verified bearer bound to ``X-Tenant-Id``), newest first by (created_at, run_id), as
     ``{items, count, limit, order, next_cursor}``; only runs stamped with the tenant.
     """
+    if limit is None and not cursor and not task_id and not status:
+        try:
+            records = store.run_snapshot()
+        except ValueError as exc:
+            raise _incomplete_source() from exc
+        # Count by parent before projection, including historical null/absent
+        # stamps. Only the authorized joint capture can resolve tenant ownership.
+        parents = Counter(r.get("task_id") for r in records.values() if isinstance(r, dict))
+        rows = _source_rows(records)
+        if (len(rows) != len(records)
+                or {r.get("run_id", r.get("id")) for r in rows} != records.keys()
+                or Counter(r.get("task_id") for r in rows) != parents):
+            raise _incomplete_source()
+        return rows
     matches = (
         r for r in store.list_runs()
         if (not task_id or r.get("task_id") == task_id)
