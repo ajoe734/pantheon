@@ -1,0 +1,133 @@
+{
+  "task_id": "DISCOVERY-P08-REFILL-CHAIN-VERIFY-20261221",
+  "index": "P08",
+  "class": "RC2 discovery and pool-cycle",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_state": "merged_pending_review",
+  "base_dev_sha": "aa7d1b791e",
+  "anchor_commit": "d552dba78d0d79fe9cae3ba49e1df2bf7debd1c6",
+  "merge_commit_with_dev": "a663272318",
+  "scope": "Root-cause analysis of Dev State Probes run 50673380577 (artifact 17385710078, served backend b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065), bounded 2000-char tail failure summary in acceptance/discovery_pipeline_day.py render(), and deterministic offline E2E verification tests in acceptance/test_discovery_pipeline_day.py and acceptance/test_persona_pool_refill_day.py. No product runtime changes, no hosted writes, no deployment, no approval relaxation.",
+  "prior_prs_preserved_without_rework": {
+    "pr_numbers": [9071, 9073, 9081, 9083, 9084, 9085, 9092, 9094, 9096],
+    "all_ancestors_of_served_b6f50fa84b": true,
+    "admission_thresholds_relaxed": false,
+    "zero_passing_strategies_is_valid_research_output": true
+  },
+  "incident_50673380577_analysis": {
+    "run_id": "50673380577",
+    "artifact_id": "17385710078",
+    "served_backend_sha": "b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065",
+    "served_frontend_sha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+    "release_switched_at": "2026-12-20T19:36:35Z",
+    "distillation_checked_at": "2026-12-20T20:06:46Z",
+    "discovery_pipeline": {
+      "template_search": "PASSED (latest_at=2026-12-18T10:16:44Z, attempts=73, templates_attempted=1, reason_code=run_budget_exhausted)",
+      "gate_attempts": "PASSED (working_results=5, passes=0, verdict='no strategy passed')",
+      "hypothesis_cards": "FAILED (verified_last_24h=0, drafts_last_24h=0, ritual_events_since_switch=0)",
+      "root_cause": "Run 50673380577 executed on Sunday 2026-12-20 ~30 minutes after release switch. Service UTC-day counters (distinct_sources=43, compile_calls=7, extraction_calls_per_source=1.326, unsent_calls_today=1) match pre-#9092 Sunday runs 50645718166 (15:55Z) and 50646719829 (16:01Z), showing zero new extraction/compile calls after 19:36:35Z. Rolling 24h closures only decayed by aged-out rows (l2_irrelevant: 49->48, no_hypothesis: 145->132; not_expressible=6, l2_admission_denied=3, superseded_by_newer_version=1). Prior fixes #9073/#9084/#9092 do not retroactively reopen historical skipped rows.",
+      "probe_truncation_defect_fixed": "scripts/dev_acceptance_stage.py retains only the final 2000 characters of stdout. Because discovery_pipeline_day.render() printed stages 1..8 in fixed order without a tail failure summary, the 6 passing stages after hypothesis_cards clipped FAILED hypothesis_cards and sorted closed_last_24h_by_reason keys (e.g. hypothesis_needs_data) out of the 2000-char tail (artifact 50673380577 starts mid-key at 'not_expressible\": 6'). Fixed by adding bounded FAILED_STAGE summary lines immediately before STRATEGIES/VERDICT when failed_stages is non-empty (byte-identical output when all stages pass)."
+    },
+    "persona_pool_refill": {
+      "failed_personas": ["persona-6507750312870d03a241"],
+      "pending_personas": ["persona-ee7112a829d38b9135ac (search_only, candidate_count_0)"],
+      "non_failing_persona": "persona-2448c7053e33ea48da47",
+      "packet_ref": "packet:ooda-persona-e46310580023dad19c4343b64db4a2b3c3f369bee5e8175aaae62334b94a4be7",
+      "demand_id": "rd-796e24e24bf2055d3c42",
+      "action": "create_research_ticket",
+      "match_id": "psm-843f4e2a1fea8d3c",
+      "root_cause": "persona.daily-cycle runs weekdays only (0 10 * * 1-5). Sunday run 50673380577 still read the pre-#9083/pre-#9094 Friday packet. Under #9083, create_research_ticket is a TICKET_ACTION and never counts as a registrar receipt. With passes=0 in discovery-pipeline, open demand rd-796e24e24bf2055d3c42 stayed search_only past SAME_OUTCOME_BUDGET_CYCLES=3, yielding stalled:search_only. No defect found in acceptance/persona_pool_refill_day.py pagination, dedup, size caps, or tail STALLED grouping."
+    }
+  },
+  "changed_files": [
+    "acceptance/discovery_pipeline_day.py",
+    "acceptance/test_discovery_pipeline_day.py",
+    "acceptance/test_persona_pool_refill_day.py",
+    "docs/deployment/evidence/DISCOVERY-P08-REFILL-CHAIN-VERIFY-20261221/evidence.json"
+  ],
+  "deterministic_verification_cases": {
+    "discovery_pipeline": [
+      {
+        "test": "acceptance/test_discovery_pipeline_day.py::test_hosted_50673380577_shape_and_2000_char_tail_preserves_failed_stages",
+        "coverage": "Reconstructs Sunday 2026-12-20T20:06:46Z run 50673380577 shape (template_search PASSED, gate_attempts PASSED with passes=0 and 'no strategy passed', hypothesis_cards FAILED verified_last_24h=0); verifies 2000-char tail preserves FAILED_STAGE hypothesis_cards, 'hypothesis_needs_data':1, 'hypothesis_not_expressible':6, STRATEGIES, and VERDICT; verifies passing output emits no FAILED_STAGE lines; verifies all-8-failed FIXTURE preserves every FAILED_STAGE line plus VERDICT inside 2000 chars."
+      },
+      {
+        "test": "acceptance/test_discovery_pipeline_day.py::test_real_compiler_refetch_supersession_and_friday_sunday_monday_freshness",
+        "coverage": "Uses real DistillationJobQueue, ExtractionLedger, HypothesisCompiler, CompilerStore, DistillationWorker, and read_discovery_summary with fixed UTC clocks: (1) clean Friday 2026-12-18T10:16:44Z card passes Sat/Sun/Mon 10:16:44Z and fails Mon 10:16:45Z; (2) deferred card B refetched next day supersedes deferred row and compiles without being falsely skipped as duplicate of A; (3) retrying/re-enqueuing A and B produces zero duplicate cards, rules, or seeds (total=3); (4) needs_data/not_expressible/no_hypothesis closures fail hypothesis_cards while passing no_fallback_drafts; (5) survivorship_limited/below_threshold/run_budget_exhausted pass with 'no strategy passed' while template_search_unavailable timeout fails template_search."
+      }
+    ],
+    "persona_pool_refill": [
+      {
+        "test": "acceptance/test_persona_pool_refill_day.py::test_e2e_qualified_isolated_refill_chain_and_idempotent_retry",
+        "coverage": "Isolated real-owner E2E with zero numpy/pandas/vectorbt imports using 100-day slice of recorded TWSE MI_INDEX fixture (2330, 2883, 0050), library template qlib_alpha158:KMID (OOS Sharpe 1.8416 over 29 OOS days >= minimum_oos_days=20), unmodified PersonaStrategyPoolStore + pool_policy, OwnerEnvironment (real Research/Registry/Governance/ApprovedBaseline), PersonaPoolPublisher + FakeRuntimeManager, and paginated ControlLoopsService (page_size=20 across 2 pages): Day 1 opens 1 demand and 1 ticket; Day 2 registers/approves/baselines and exposes matching registration_trace + candidate_ref + opens trial_admission consultation (mid-chain probe pending); Day 3 admits trial member via unmodified pool policy and opens envelope_publication consultation; Day 4 publishes envelope (defer_confirmation confirmed via Day 5 when unconfirmed) and moves active RuntimeBinding; full 9-stage probe.check() returns ALL 9 stages PASSED with exact identity continuity; no_live_members demand transitions to satisfied (count=1); retry cycle leaves publication unchanged and adds zero duplicate demands/tickets."
+      },
+      {
+        "test": "acceptance/test_persona_pool_refill_day.py::test_e2e_persona_6507_search_only_stall_and_retry_idempotency",
+        "coverage": "Reproduces persona-6507750312870d03a241 with real PersonaCycleController, PoolAutonomyCycle, ResearchDemandStore, and ResearchWriteOwner across 6 weekday cycles (2026-12-14..2026-12-21) with ticket closed after Day 2 and 0 template candidates: POST /api/research/tickets == 1 and len(demands) == 1 across all 6 cycles; Days 1..5 (3 weekday cycles since demand_open) return pending/search_only; Days 1..6 (4 weekday cycles > 3) fail at registered with stalled:search_only and 2000-char tail preserves STALLED persona-6507750312870d03a241, demand_id, action=create_research_ticket, match=psm-843f4e2a1fea8d3c, and VERDICT failed."
+      },
+      {
+        "test": "acceptance/test_persona_pool_refill_day.py::test_e2e_unqualified_candidates_stop_at_registered_admitted_or_running",
+        "coverage": "Verifies unqualified cases stop at the exact stage without loosening gates: (1) 2-symbol recorded TWSE fixture (2330, 2883) registers and becomes visible, then unmodified pool policy refuses admission (admission_refused:insufficient_or_constant_returns), published/running stay not_reached, and retry Day 4 excludes the refused candidate and creates zero duplicate demands/tickets; (2) registration_refused stops at registered; (3) paused RuntimeBinding stays pending and missing RuntimeBinding fails at running."
+      }
+    ],
+    "note_on_fixture_scope": "The evaluation binding in OwnerEnvironment uses _governed_passing_evaluation_for_artifact on the recorded TWSE dataset strictly inside isolated offline tests; it never asserts hosted acceptance or touches live data."
+  },
+  "runtime_budget": {
+    "discovery_pipeline_probe": "Unchanged read-only cadence: 1 POST /bff/auth/dev-login + 2 GETs (/bff/alpha-factory?page_size=1, /bff/v5/loop-health/strategy_distillation), 30s timeout and 8 MiB response cap per request. Tail FAILED_STAGE lines bounded inside the existing 2000-char State Probes limit (per_stage_budget = max(120, 1300 // len(failed_stages))). 0 new jobs, 0 persistent writers, 0 bytes/day growth.",
+    "persona_pool_refill_probe": "Unchanged read-only cadence: 1 login + up to 10 paged GET /bff/ooda/packets?page_size=20 reads (200-packet window, 30s shared deadline, 8 MiB per response, <=80 MiB total) + 1 GET /api/v1/runtime-bindings + up to 3 reads per short persona. 0 new jobs, 0 persistent writers, 0 bytes/day growth."
+  },
+  "validation": [
+    {
+      "batch": "Batch 1 (acceptance probe suites)",
+      "command": "timeout 240 \"$PANTHEON_PY\" -m pytest -q --disable-warnings --tb=short -p no:cacheprovider acceptance/test_discovery_pipeline_day.py acceptance/test_persona_pool_refill_day.py acceptance/test_discovery_evaluation_asof.py",
+      "result": "186 passed, 89 warnings in 53.99s",
+      "exit_code": 0
+    },
+    {
+      "batch": "Batch 2 (CI no-heavy-deps simulation hiding numpy/pandas/vectorbt/scipy/QuantLib)",
+      "command": "python sys.meta_path filter blocking heavy deps + pytest acceptance/test_discovery_pipeline_day.py acceptance/test_persona_pool_refill_day.py -k '50673380577 or real_compiler_refetch_supersession or e2e_'",
+      "result": "6 passed, 171 deselected, 89 warnings in 21.11s",
+      "exit_code": 0
+    },
+    {
+      "batch": "Batch 2b (clean stdlib -S probes without ACCEPTANCE_* env vars)",
+      "command": "env -u ACCEPTANCE_BFF_URL -u ACCEPTANCE_VIEWER_CLIENT_ID -u ACCEPTANCE_VIEWER_CLIENT_SECRET -u PYTHONPATH -u PYTHONHOME python3 -S acceptance/probes/discovery-pipeline && persona-pool-refill",
+      "result": "both exited 77 with missing-env skip message and zero ModuleNotFoundError",
+      "exit_code": 77
+    },
+    {
+      "batch": "Batch 3a (served imports isolation)",
+      "command": "timeout 180 \"$PANTHEON_PY\" -m pytest -q --disable-warnings --tb=short -p no:cacheprovider scripts/test_dev_acceptance_served_imports.py",
+      "result": "35 passed in 32.40s",
+      "exit_code": 0
+    },
+    {
+      "batch": "Batch 3b (dev acceptance stage clipping and probe IDs)",
+      "command": "timeout 180 \"$PANTHEON_PY\" -m pytest -q --disable-warnings --tb=short -p no:cacheprovider scripts/test_dev_acceptance_stage.py -k 'detail_is_truncated or state_reasons_survive_real_subprocess_clipping or state_probe_ids_match_probe_files or discovery_pipeline or persona_pool_refill'",
+      "result": "5 passed, 448 deselected in 3.60s",
+      "exit_code": 0
+    },
+    {
+      "batch": "Batch 4 (CI guards)",
+      "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check",
+      "result": "test inventory ok; test wall-clock check: ok",
+      "exit_code": 0
+    },
+    {
+      "batch": "Batch 5 (companion persona demand & alpha factory contract suites)",
+      "command": "timeout 240 \"$PANTHEON_PY\" -m pytest -q --disable-warnings --tb=short -p no:cacheprovider services/persona/test_persona_demand_discovery.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py",
+      "result": "83 passed, 63 warnings in 14.68s",
+      "exit_code": 0
+    },
+    {
+      "batch": "Post-merge verification (after merging origin/dev aa7d1b791e / PR #9110)",
+      "command": "timeout 180 \"$PANTHEON_PY\" -m pytest -q --disable-warnings --tb=short -p no:cacheprovider acceptance/test_discovery_pipeline_day.py -k '50673380577 or real_compiler_refetch_supersession' && python3 scripts/ci_test_inventory.py check && python3 scripts/check_test_wall_clock.py check",
+      "result": "2 passed, 116 deselected in 3.55s; test inventory ok; test wall-clock check: ok",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings_outside_scope": [
+    "Per the 2026-12-20 No Natural-Event Waiting Gates rule, live hosted dev trading personas' empty pools (persona-6507750312870d03a241, persona-ee7112a829d38b9135ac, persona-2448c7053e33ea48da47) and the first post-#9092/#9094 weekday cycle remain non-blocking operational monitoring rather than task closeout gates."
+  ]
+}
