@@ -9,11 +9,11 @@
     "commit": "2ec759b77ff3a984dba75b64249c9b3827580754",
     "path": "docs/operations/supervisor-autoworker-unblock-collaboration-20261221.md"
   },
-  "base": "56b4f3d7e41f0ab57b7b78c659a8988f23204a5c",
+  "base": "80d18df9c6f85fe5f36cf0d60235cf3fdf71bc9a",
   "tested_source_blobs": {
-    ".orchestrator/rewrite/dev_plan.py": "94c143e65c4c6eadf135f098c6231bc2e3063217",
-    ".orchestrator/rewrite/test_dev_plan.py": "3b48db25b1aab934a4cc05abea6f305a23239778",
-    "docs/operations/supervisor-dev-plan.md": "6d1bd00c0c56ee5817d87bc3525a189a35c68c8c"
+    ".orchestrator/rewrite/dev_plan.py": "f29f4ef6517aff2a58fed29b802c9e62eb260117",
+    ".orchestrator/rewrite/test_dev_plan.py": "1ff1a1b32dcd88c006e5023f700287c704fb4355",
+    "docs/operations/supervisor-dev-plan.md": "8f7f59bbb07f7735ab3cd46077cbda838e510b7d"
   },
   "isolation": {
     "setup": "export PYTHONDONTWRITEBYTECODE=1 AI_NAME=Orchestrator; work=$(mktemp -d); py=$(timeout 80 python3 scripts/dev/provision_python_distribution.py --venv-dir \"$work/venv\" --print-python); cp \"$HOME/.local/share/development-supervisor/active/\"*.py \"$work/adapter/\"; cp \"$HOME/.local/share/development-supervisor/a2841d8cb1ce/\"*.py \"$work/legacy/\"; git archive HEAD scripts .orchestrator | tar -C \"$work/tree_final\" -xf -; cp .orchestrator/rewrite/{dev_plan,test_dev_plan}.py \"$work/tree_final/.orchestrator/rewrite/\"; git show efb6269901^:.orchestrator/rewrite/dev_plan.py > \"$work/tree_final/.orchestrator/rewrite/pre_9057.py\"",
@@ -30,25 +30,25 @@
     ],
     "exit": 0,
     "current_and_historical_editor": {
-      "passed": 500,
+      "passed": 527,
       "deselected": 3,
-      "duration_seconds": 72.76
+      "duration_seconds": 61.61
     },
     "legacy_board": {
       "passed": 3,
-      "deselected": 500,
-      "duration_seconds": 4.51
+      "deselected": 527,
+      "duration_seconds": 3.57
     },
-    "total_passed": 503,
+    "total_passed": 530,
     "failed": 0,
     "skipped": 0,
     "git_diff_check": "passed",
-    "initial_fixture_fix": "Initial Suite 1 run passed 499/500; the new test_external_board_anchor_pr_scope_request omitted branch_workflow.task_branch_prefix='task/' required by external board.py:257. Fixed that test fixture only and re-ran full Suite 1 (500 passed) and Suite 2 (3 passed)."
+    "review_fix_notes": "Addressed Codex WP-U3 reopen on PR #9132 head 3da6f3615d13025a1e716f8261d003510f38bdec: (1) replaced all 7 direct validate_task_repository_scope calls with _strict_task_repo_id validating every existing, proposed, and new dependency artifact against one registered Dev repo (rejecting mixed execute-plans:+pantheon:/bare tasks without target_repo and bare FE additions without top-level target_repo); (2) replaced legacy _normalized_task_artifact_scope in _validate_writers with registry-based _normalized_writer_scope handling colon, slash, execute_plans:, frontend-checkout:, and bare aliases. Initial re-run passed 522/523 (fixture re-seed dropped FE-PEER); split inferred FE refusal/positive tests into fresh sandboxes and tightened catalog veto test to exact artifact_conflict_guard schema with match='catalog veto' and on-disk byte checks before full 527+3 passing run."
   },
   "coverage": [
-    "WP-U3: dev_plan.py reads registered {pantheon, execute_plans} Dev repositories from coordination.repositories (defaulting to pantheon when absent) and enforces default_branch='dev', environment='dev', target_branch='dev', and strict single-repo scope (including tasks omitting target_repo or using slash/legacy aliases such as frontend-checkout: or execute-plans/).",
+    "WP-U3: dev_plan.py reads registered {pantheon, execute_plans} Dev repositories from coordination.repositories (defaulting to pantheon when absent) and enforces default_branch='dev', environment='dev', target_branch='dev', and strict single-repo scope via _strict_task_repo_id across all existing/proposed/dependency artifacts (rejecting mixed execute-plans:+pantheon:/bare tasks without target_repo, bare additions on inferred FE tasks without top-level target_repo, and slash/legacy aliases such as frontend-checkout: or execute-plans/).",
     "WP-U3: _check_new_file_execute_plans permanently blocks hidden/workflow paths (.github/**, .env*, .git/**), operational directories, package*.json, lockfiles, vite.config.*, tsconfig*.json, test/lint configs, Dockerfile*/docker-compose*, AGENTS.md, CODEOWNERS, cloudbuild.yaml, and auth/token/credential/secret/permission/rbac/signing/deploy names. Only structured scope_request=True allows existing same-feature-subtree src/**/*.ts(x) (with __tests__ mapped to its parent) and e2e/*.spec.ts (when e2e/ exists in original artifacts or original brief/acceptance names the exact path).",
-    "WP-U3: cross-repo dependency validation permits registered Dev repositories only; background non-file edits and admitted execute-plans dev_bridge tasks work while background execute-plans file additions are refused; _validate_writers normalizes slash aliases for both pantheon and execute_plans.",
+    "WP-U3: cross-repo dependency validation permits registered single-repo Dev tasks only; background non-file edits and admitted execute-plans dev_bridge tasks work while background execute-plans file additions are refused; _validate_writers uses registry-based _normalized_writer_scope across colon, slash, execute_plans:, frontend-checkout:, and bare forms (with negative transaction tests verifying no state/audit/disk mutation and catalog veto).",
     "WP-U4: resolve_scope=True allows scope expansion on blocked Human/Ops tasks carrying an unreviewed anchor/WIP github_review_bridge (mode != pull_request_review, decision in {None, '', 'anchor', 'wip'}, no github_review_id/review_proof_ref/intent_nonce, matching repo/base/head_branch, optional 40-hex head_sha, positive int pr or pr_number) with no review_decision_intent, integration_receipt, or reserved bindings. Atomically increments generation, resolves the blocker, resumes in_progress, and enforces github_review_bridge immutability (excluded from dev_plan_revised diff). Includes external board.py integration test for Pantheon anchor PR scope requests."
   ],
   "runtime_budget": "No new recurring jobs, no product-host writes, no new persistent writers, and no new file types. Each successful revision continues to emit one existing dev_plan_revised audit event (capped at 1 MiB) plus existing V2 TaskStore records; N edits/day produce N events up to N MiB payload. Existing 5 MiB activity-log rotation keeps the latest 1000 lines, and existing archive/journal retention applies. Isolated test artifacts live under worker TMPDIR.",

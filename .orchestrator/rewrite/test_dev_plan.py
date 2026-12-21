@@ -2337,3 +2337,184 @@ def test_external_board_anchor_pr_scope_request(sandbox, monkeypatch, tmp_path):
     assert saved["tasks"][0]["status"] == "in_progress"
     assert saved["tasks"][0]["generation"] == 2
     assert saved["blockers"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("mixed_artifacts", [
+    ["execute-plans:src/agora/plugins/catalog.ts", "pantheon:services/example.py"],
+    ["execute-plans:src/agora/plugins/catalog.ts", "pantheon/services/example.py"],
+    ["execute-plans:src/agora/plugins/catalog.ts", "services/example.py"],
+], ids=["colon-pantheon", "slash-pantheon", "bare-pantheon"])
+def test_mixed_repo_task_without_target_repo_refused(sandbox, tmp_path, mixed_artifacts):
+    sandbox()
+    fe_root = _enable_execute_plans(tmp_path)
+    (fe_root / "src/agora/plugins").mkdir(parents=True, exist_ok=True)
+    (fe_root / "src/agora/plugins/catalog.ts").touch()
+    (fe_root / "src/agora/plugins/PluginRuntime.ts").touch()
+    (api.STATUS_ROOT / "services").mkdir(parents=True, exist_ok=True)
+    (api.STATUS_ROOT / "services/example.py").touch()
+
+    mixed = row("FE-MIXED", status="blocked", waiting_for="Human/Ops", artifacts=list(mixed_artifacts))
+    addition = "execute-plans:src/agora/plugins/PluginRuntime.ts"
+    issue = dict(
+        task_id=mixed["id"], owner=mixed["owner"], task_generation=1,
+        message="request plugin runtime", requested_artifacts=[addition],
+        status="open", created_at=api.iso_now(), waiting_for="Human/Ops",
+    )
+    journal = sandbox(mixed, blockers=[issue])
+    refused(journal, {"next": "next-only edit"})
+    refused(journal, {"brief": "brief-only edit"})
+    refused(journal, {"artifacts": ["execute-plans:src/agora/plugins/catalog.ts"]})
+    refused(journal, {"artifacts": list(mixed_artifacts) + [addition]}, resolve_scope=True)
+
+
+@pytest.mark.parametrize("consumer_repo, consumer_artifacts", [
+    ("pantheon", ["services/search/filter.py"]),
+    ("execute-plans", ["execute-plans:src/agora/plugins/loaderMap.generated.ts"]),
+], ids=["pantheon-consumer", "fe-consumer"])
+@pytest.mark.parametrize("mixed_artifacts", [
+    ["execute-plans:src/agora/plugins/catalog.ts", "pantheon:services/example.py"],
+    ["execute-plans:src/agora/plugins/catalog.ts", "services/example.py"],
+], ids=["prefixed-mixed", "bare-mixed"])
+def test_adding_mixed_repo_dependency_without_target_repo_refused(
+    sandbox, tmp_path, consumer_repo, consumer_artifacts, mixed_artifacts
+):
+    sandbox()
+    _enable_execute_plans(tmp_path)
+    consumer = row("consumer", target_repo=consumer_repo, artifacts=list(consumer_artifacts))
+    mixed = row("FE-MIXED-DEP", artifacts=list(mixed_artifacts))
+    journal = sandbox(consumer, mixed)
+    refused(journal, {"depends_on": [mixed["id"]]})
+
+
+@pytest.mark.parametrize("addition, peer_artifact", [
+    ("src/agora/plugins/catalog.ts", None),
+    ("src/agora/plugins/catalog.ts", "execute-plans:src/agora/plugins/catalog.ts"),
+    ("execute-plans:src/agora/plugins/catalog.ts", "execute-plans:src/agora/plugins/catalog.ts"),
+    ("execute-plans:src/agora/plugins/catalog.ts", "execute_plans:src/agora/plugins/catalog.ts"),
+], ids=[
+    "bare-no-peer",
+    "bare-with-hyphen-peer",
+    "prefixed-with-hyphen-peer",
+    "prefixed-with-underscore-peer",
+])
+def test_inferred_fe_task_bare_addition_and_writer_conflicts_refused(
+    sandbox, tmp_path, addition, peer_artifact
+):
+    sandbox()
+    fe_root = _enable_execute_plans(tmp_path)
+    (fe_root / "src/agora/plugins").mkdir(parents=True, exist_ok=True)
+    (fe_root / "src/agora/plugins/loaderMap.generated.ts").touch()
+    (fe_root / "src/agora/plugins/catalog.ts").touch()
+    task = row(
+        "FE-INFERRED", status="blocked", waiting_for="Human/Ops",
+        artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+    )
+    issue = dict(
+        task_id=task["id"], owner=task["owner"], task_generation=1,
+        message="request catalog", requested_artifacts=[addition],
+        status="open", created_at=api.iso_now(), waiting_for="Human/Ops",
+    )
+    rows = [task]
+    if peer_artifact is not None:
+        rows.append(row("FE-PEER", status="in_progress", artifacts=[peer_artifact]))
+    journal = sandbox(*rows, blockers=[issue])
+    refused(journal, {"artifacts": task["artifacts"] + [addition]}, resolve_scope=True)
+
+
+def test_inferred_fe_task_prefixed_addition_positive(sandbox, tmp_path):
+    sandbox()
+    fe_root = _enable_execute_plans(tmp_path)
+    (fe_root / "src/agora/plugins").mkdir(parents=True, exist_ok=True)
+    (fe_root / "src/agora/plugins/loaderMap.generated.ts").touch()
+    (fe_root / "src/agora/plugins/catalog.ts").touch()
+    addition = "execute-plans:src/agora/plugins/catalog.ts"
+    task = row(
+        "FE-INFERRED", status="blocked", waiting_for="Human/Ops",
+        artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+    )
+    issue = dict(
+        task_id=task["id"], owner=task["owner"], task_generation=1,
+        message="request catalog", requested_artifacts=[addition],
+        status="open", created_at=api.iso_now(), waiting_for="Human/Ops",
+    )
+    journal = sandbox(task, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, {"artifacts": task["artifacts"] + [addition]}, resolve_scope=True)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert saved["blockers"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("addition", [
+    "execute-plans:src/agora/plugins/catalog.ts",
+    "src/agora/plugins/catalog.ts",
+], ids=["prefixed-add", "bare-add"])
+@pytest.mark.parametrize("peer_target, peer_artifact", [
+    ("execute-plans", "execute_plans:src/agora/plugins/catalog.ts"),
+    (None, "execute_plans:src/agora/plugins/catalog.ts"),
+    ("execute-plans", "execute_plans/src/agora/plugins/catalog.ts"),
+    ("execute-plans", "frontend-checkout:src/agora/plugins/catalog.ts"),
+    ("execute-plans", "frontend-checkout/src/agora/plugins/catalog.ts"),
+    ("execute-plans", "src/agora/plugins/catalog.ts"),
+    ("execute_plans", "src/agora/plugins/catalog.ts"),
+], ids=[
+    "underscore-colon-with-target",
+    "underscore-colon-no-target",
+    "underscore-slash",
+    "frontend-checkout-colon",
+    "frontend-checkout-slash",
+    "bare-hyphen-target",
+    "bare-underscore-target",
+])
+def test_explicit_fe_writer_conflict_normalization(sandbox, tmp_path, addition, peer_target, peer_artifact):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        [addition],
+    )
+    peer_kwargs = {"artifacts": [peer_artifact]}
+    if peer_target is not None:
+        peer_kwargs["target_repo"] = peer_target
+    peer = row("FE-PEER", status="in_progress", **peer_kwargs)
+    journal = sandbox(task, peer, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_explicit_fe_catalog_guard_veto_with_underscore_alias(sandbox, tmp_path):
+    sandbox()
+    addition = "execute-plans:src/agora/plugins/catalog.ts"
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        [addition],
+    )
+    peer = row(
+        "FE-GUARDED",
+        status="todo",
+        target_repo="execute-plans",
+        artifacts=["execute_plans:src/agora/plugins/catalog.ts"],
+    )
+    peer["artifact_conflict_guard"] = {
+        "schema_version": 1,
+        "program_id": "wp-u3-test",
+        "catalog_sha256": "0" * 64,
+        "task_id": peer["id"],
+        "artifact_scope": [
+            {"repo": repo, "path": path}
+            for repo, path in sorted(api._normalized_task_artifact_scope(peer))
+        ],
+        "allowed_overlap_task_ids": [],
+    }
+    journal = sandbox(task, peer, blockers=[issue])
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
+    initial = [p.read_bytes() if p.exists() else None for p in files]
+    with transaction() as (state, events):
+        before = deepcopy(state)
+        with pytest.raises(ValueError, match="catalog veto"):
+            revise(state, changes, resolve_scope=True)
+        assert state == before and events == []
+    assert [p.read_bytes() if p.exists() else None for p in files] == initial

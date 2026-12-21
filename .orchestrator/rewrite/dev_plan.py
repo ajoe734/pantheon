@@ -17,8 +17,10 @@ from development_bridge.dev_bridge_admission import load_admission_record
 from multi_repo_registry import (
     artifact_explicit_repository_id,
     matching_repo_id,
-    repository_artifact_prefixes,
+    repositories as registry_repositories,
     repository_relative_artifact_path,
+    task_declared_target_repository,
+    task_target_repository_id,
 )
 from runtime_state import runtime_admission_lock_path
 from rewrite.runtime_authority import validate_supervisor_launch_authority
@@ -102,6 +104,23 @@ def _registered_dev_repos(api, live):
     return result
 
 
+def _strict_task_repo_id(api, live, task):
+    repo_id = api.validate_task_repository_scope(live, task)
+    declared = task_target_repository_id(live, task)
+    top_target = matching_repo_id(live, task.get("target_repo"))
+    raw_artifacts = task.get("artifacts")
+    if raw_artifacts is not None:
+        _require(isinstance(raw_artifacts, list), "invalid task artifacts")
+        for item in raw_artifacts:
+            _require(isinstance(item, str) and item.strip(), "invalid task artifacts")
+            explicit = artifact_explicit_repository_id(live, item)
+            if explicit is not None:
+                _require(explicit == repo_id, "cross-repository scope")
+            elif repo_id != "pantheon":
+                _require(declared == repo_id and top_target == repo_id, "cross-repository scope")
+    return repo_id
+
+
 def _authority(api, state):
     root = Path(__file__).resolve().parents[2]
     _require(api is sys.modules.get("ai_status") and api.ROOT == root
@@ -161,7 +180,7 @@ def _verify_bridge(api, task, *, live=None, repo_id=None):
         _require(live_path.is_absolute(), "absolute live supervisor config required")
         live = json.loads(api.read_regular_file_bytes(live_path, source="Dev plan binding"))
     repos = _registered_dev_repos(api, live)
-    resolved_repo = repo_id or api.validate_task_repository_scope(live, task)
+    resolved_repo = repo_id or _strict_task_repo_id(api, live, task)
     bridge = task["dev_bridge"]
     _require(isinstance(bridge, dict) and bridge.get("operator_authorization_required") is False,
              "missing ordinary bridge authority or extra authorization required")
@@ -252,7 +271,7 @@ def _validate_anchor_pr_bridge(api, live, task, repo_id):
 def _editable(api, live, task, *, resolve_scope=False):
     _require(task["status"] in {"todo", "blocked"}, "plan requires pre-dispatch task")
     repos = _registered_dev_repos(api, live)
-    repo_id = api.validate_task_repository_scope(live, task)
+    repo_id = _strict_task_repo_id(api, live, task)
     _require(repo_id in repos
              and task.get("project", "pantheon") in _allowed_projects(repo_id)
              and task.get("environment", "dev") == "dev"
@@ -385,7 +404,7 @@ def _check_new_file_execute_plans(path, *, task, scope_request=False, live=None,
 def _artifacts(api, live, task, value, *, scope_request=False):
     paths = _strings(value, "artifacts")
     repos = _registered_dev_repos(api, live)
-    repo_id = api.validate_task_repository_scope(live, task)
+    repo_id = _strict_task_repo_id(api, live, task)
     _require(repo_id in repos, "outside registered Dev repositories")
     is_fe = _is_execute_plans(repo_id)
     previous = set(task.get("artifacts", []))
@@ -402,6 +421,8 @@ def _artifacts(api, live, task, value, *, scope_request=False):
         rel_key = api.repository_relative_artifact_path(live, item, repo_id).as_posix()
         _require(rel_key not in seen_rel, "invalid or duplicate artifacts")
         seen_rel.add(rel_key)
+    _require(_strict_task_repo_id(api, live, {**task, "artifacts": paths}) == repo_id,
+             "cross-repository scope")
     if is_fe:
         fe_root = api.repository_local_path(live, repo_id)
         _require(fe_root is not None, "missing execute-plans checkout path")
@@ -439,7 +460,7 @@ def _artifacts(api, live, task, value, *, scope_request=False):
         for root in roots:
             target = root / path
             _require(target.resolve() == target and not target.is_dir(), "symlink or directory")
-    _require(api.validate_task_repository_scope(live, {**task, "artifacts": paths}) == repo_id,
+    _require(_strict_task_repo_id(api, live, {**task, "artifacts": paths}) == repo_id,
              "cross-repository scope")
     return paths
 
@@ -459,7 +480,7 @@ def _dependencies(api, live, state, task, candidate, value):
         _require(source and source.get("terminal_outcome") != "superseded",
                  "unknown or superseded dependency")
         if dep not in old:
-            source_repo = api.validate_task_repository_scope(live, source)
+            source_repo = _strict_task_repo_id(api, live, source)
             _require(source_repo in repos
                      and source.get("project", "pantheon") in _allowed_projects(source_repo)
                      and source.get("environment", "dev") == "dev"
@@ -523,7 +544,7 @@ def _validate_landed_source(api, live, task):
     api.validate_delivery_binding_for_approval(task, review)
     prefix = live["branch_workflow"].get("task_branch_prefix", "task/")
     repos = _registered_dev_repos(api, live)
-    peer_repo = api.validate_task_repository_scope(live, task)
+    peer_repo = _strict_task_repo_id(api, live, task)
     _require(peer_repo in repos
              and task.get("project", "pantheon") in _allowed_projects(peer_repo)
              and task.get("environment", "dev") == "dev"
@@ -571,28 +592,65 @@ def _validate_handoff_runtime(api, runtime, key):
                  "unbound worktree lease")
 
 
+def _normalized_writer_scope(api, live, all_repos, row):
+    raw_artifacts = row.get("artifacts")
+    if not isinstance(raw_artifacts, list):
+        return set()
+    raw_target = task_declared_target_repository(row)
+    declared_repo = task_target_repository_id(live, row)
+    if declared_repo is not None:
+        default_repos = {declared_repo}
+    elif raw_target:
+        parts = [p.strip() for p in re.split(r"[+,]", raw_target) if p.strip()]
+        matched = {m for p in parts if (m := matching_repo_id(live, p)) is not None}
+        default_repos = matched if matched else {raw_target}
+    else:
+        default_repos = {"pantheon"}
+        try:
+            inferred = api.validate_task_repository_scope(live, row)
+        except ValueError:
+            inferred = None
+        if inferred:
+            default_repos.add(inferred)
+
+    def _rel_posix(raw_value, target_repo):
+        cleaned = str(raw_value).strip().replace("\\", "/")
+        was_abs = Path(cleaned).is_absolute()
+        if target_repo in all_repos:
+            rel = api.repository_relative_artifact_path(live, cleaned, target_repo).as_posix()
+        else:
+            rel = cleaned
+            while rel.startswith("./"):
+                rel = rel[2:]
+            prefix = f"{target_repo}:"
+            if rel.casefold().startswith(prefix.casefold()):
+                rel = rel[len(prefix):]
+            rel = rel.rstrip("/") or "."
+        if not was_abs:
+            rel = rel.lstrip("/") or "."
+        return rel
+
+    result = set()
+    for raw in raw_artifacts:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        explicit = artifact_explicit_repository_id(live, raw)
+        if explicit is not None:
+            result.add((explicit, _rel_posix(raw, explicit)))
+        else:
+            for target_repo in default_repos:
+                result.add((target_repo, _rel_posix(raw, target_repo)))
+    return result
+
+
 def _validate_writers(api, live, state, tasks, candidate, runtime):
     key = candidate["id"]
     api.enforce_artifact_conflict_admission(state, candidate)
     prospective = {**tasks, key: candidate}
     api._dependency_contract_reachability(prospective, terminal_only=False)
     after = api._dependency_contract_reachability(prospective, terminal_only=True)
-    repos = _registered_dev_repos(api, live)
-    repo_prefixes = {
-        ("execute-plans" if _is_execute_plans(rid) else rid): (rid, tuple(repository_artifact_prefixes(live, rid)))
-        for rid in repos
-    }
-
-    def normalized_scope(row):
-        # Native legacy scope parsing covers colon markers. Resolve slash
-        # aliases as the review/commit path does, too.
-        result = set()
-        for repo, path in api._normalized_task_artifact_scope(row):
-            entry = repo_prefixes.get(repo)
-            if entry and path.startswith(entry[1]):
-                path = api.repository_relative_artifact_path(live, path, entry[0]).as_posix()
-            result.add((repo, path))
-        return result
+    all_repos = registry_repositories(live)
+    normalized_scope = lambda row: _normalized_writer_scope(api, live, all_repos, row)
 
     scopes = {k: normalized_scope(row)
               for k, row in prospective.items() if row["status"] not in TERMINAL_TASK_STATUSES}
@@ -811,7 +869,7 @@ def _scope_request(api, live, state, task, added, runtime):
              and issue.get("task_generation", gen) == gen and not issue.get("blocker_kind")
              and not issue.get("kind") and not issue.get("dependency_id")
              and not any(issue.get(k) for k in _RESERVED), "not the current owner's scope request")
-    repo_id = api.validate_task_repository_scope(live, task)
+    repo_id = _strict_task_repo_id(api, live, task)
     is_fe = _is_execute_plans(repo_id)
     requested = issue.get("requested_artifacts")
     if requested is not None:
