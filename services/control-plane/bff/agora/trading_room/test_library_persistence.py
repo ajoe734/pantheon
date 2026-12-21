@@ -1359,3 +1359,64 @@ def test_memory_search_partial_multilingual_revoked_grants_and_tie_cursor(env):
     assert client.get(f"{A}/search", headers=h("u2"), params={"q": "eedle", "scope": "collection"}).json()["data"]["total"] == 0
     assert client.get(f"{A}/search", headers=h("u2"), params={"scope": "all"}).json()["data"]["total"] == 2
 
+
+
+def test_search_diff_private_noop_and_text_outside_snippet(env):
+    client, store, clock, ws = env
+    asset, etag = create_widget(client, ws, description="x" * 400 + " first")
+    url = f"{A}/assets/{asset['assetId']}"
+    original = copy.deepcopy(store.search_rows)
+    clock.iso = "2026-06-22T12:00:00Z"
+    noop = client.patch(url, headers=h(**{**K(), "If-Match": etag}), json={"canExport": True})
+    assert noop.status_code == 200
+    assert store.search_rows == original
+    summary = store.list_library_audit("t1")[-1]["summary_json"]
+    assert (summary["search_changed_rows"], summary["search_changed_bytes"]) == (0, 0)
+    patch = client.patch(url, headers=h(**{**K(), "If-Match": noop.headers["etag"]}),
+                         json={"description": "x" * 400 + " second"})
+    assert patch.status_code == 200
+    assert client.get(f"{A}/search", headers=h(), params={"q": "second"}).json()["data"]["total"] == 1
+    assert store.list_library_audit("t1")[-1]["summary_json"]["search_changed_rows"] == 1
+
+
+def test_search_diff_revoke_hides_exact_pin_despite_other_public_version(env):
+    client, store, _, ws = env
+    asset, rel, etag = published(client, ws)
+    assert publish(client, asset, etag).status_code == 201
+    rid = rel["releaseId"]
+    assert client.post(f"{A}/collections", headers=h("u2", **K()),
+                       json={"assetId": asset["assetId"], "releaseId": rid}).status_code == 201
+    original = copy.deepcopy(store.search_rows)
+    deleted = original.pop(f"rel:{rid}")
+    assert client.post(f"{A}/releases/{rid}/revoke", headers=h("admin", roles="admin", **K())).status_code == 200
+    assert store.search_rows == original
+    summary = store.list_library_audit("t1")[-1]["summary_json"]
+    assert summary["search_changed_rows"] == 1
+    assert summary["search_changed_bytes"] == len(json.dumps(deleted["projection_json"], ensure_ascii=False).encode())
+    for scope, expected in (("collection", 0), ("tenant", 1)):
+        assert client.get(f"{A}/search", headers=h("u2"), params={"scope": scope}).json()["data"]["total"] == expected
+
+
+def test_search_diff_ninth_row_rejects_entire_hard_delete(env):
+    client, store, _, ws = env
+    asset, etag = create_widget(client, ws)
+    aid = asset["assetId"]
+    # Simulate unpinned bookmarks remaining after retired releases were pruned.
+    for i in range(8):
+        key = f"col:t1:peer{i}:{aid}"
+        store.search_rows[key] = {**store.search_rows[f"priv:{aid}"], "search_row_id": key,
+                                  "entry_kind": "collection_entry", "owner_scope_user_id": f"peer{i}"}
+
+    def snapshot():
+        return copy.deepcopy((store.assets, store.revisions, store.search_rows, store._lib_quota,
+                              store.list_library_audit("t1"), store._idempotency_receipts))
+
+    before = snapshot()
+    headers = h(**{**K(), "If-Match": etag})
+    refused = client.delete(f"{A}/assets/{aid}", headers=headers)
+    assert refused.status_code == 429 and refused.json()["detail"]["reason"] == "library_quota_reached"
+    assert snapshot() == before
+    del store.search_rows[key]
+    assert client.delete(f"{A}/assets/{aid}", headers=headers).status_code == 200
+    assert not store.search_rows
+    assert store.list_library_audit("t1")[-1]["summary_json"]["search_changed_rows"] == 8

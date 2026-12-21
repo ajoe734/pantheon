@@ -242,16 +242,6 @@
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
   },
   {
-   "path": "scripts/test_probe_dev_runtime_paper_lifecycle.py",
-   "owner": "domain:delivery-scripts",
-   "reason": "failed when run once on the development host: 1 failed, 78 passed in 18.79s",
-   "failing_tests": [
-    "scripts/test_probe_dev_runtime_paper_lifecycle.py::test_execute_signals_accepts_a_real_negative_sell_fill"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
    "path": "scripts/test_project_market_data_to_bff_agora_surfaces.py",
    "owner": "domain:delivery-scripts",
    "reason": "failed when run once on the development host: 1 failed, 27 passed in 4.75s",
