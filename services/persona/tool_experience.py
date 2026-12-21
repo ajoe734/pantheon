@@ -898,14 +898,32 @@ def _archive_delivered_tool_experience(
     *,
     max_entries: int = MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES,
 ) -> dict[str, Any]:
-    """Archive a delivered tool-experience outbox row with FIFO retention; never archives pending rows."""
+    """Archive a delivered tool-experience outbox row with true FIFO retention across sort_keys reloads."""
     if not isinstance(row, Mapping) or row.get("status") != "delivered":
         return delivered_ledger
     cap = max(1, int(max_entries))
+    next_seq = (
+        max(
+            (int(v.get("archived_seq") or 0) for v in delivered_ledger.values() if isinstance(v, Mapping)),
+            default=0,
+        )
+        + 1
+    )
+    entry = _compact_delivered_ledger_entry(eid, row)
+    entry["archived_seq"] = next_seq
     delivered_ledger.pop(eid, None)
-    delivered_ledger[eid] = _compact_delivered_ledger_entry(eid, row)
+    delivered_ledger[eid] = entry
     while len(delivered_ledger) > cap:
-        delivered_ledger.pop(next(iter(delivered_ledger)), None)
+        oldest_key = min(
+            delivered_ledger,
+            key=lambda k: (
+                int(delivered_ledger[k].get("archived_seq") or 0)
+                if isinstance(delivered_ledger[k], Mapping)
+                else 0,
+                k,
+            ),
+        )
+        delivered_ledger.pop(oldest_key, None)
     return delivered_ledger
 
 
@@ -1005,7 +1023,10 @@ def _prune_tool_experience_outbox(
     tool_keys = _tool_experience_outbox_keys(outbox)
     if len(tool_keys) <= max_entries:
         return outbox
-    delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
+    delivered = sorted(
+        (k for k in tool_keys if outbox[k].get("status") == "delivered"),
+        key=lambda k: (int(outbox[k].get("queued_seq") or 0), k),
+    )
     excess = len(tool_keys) - max_entries
     for key in delivered[:excess]:
         evicted = outbox.pop(key, None)
@@ -1215,9 +1236,19 @@ class PersistentToolExperienceOwner:
                         "stored_delivered": copy.deepcopy(archived),
                     }
                 tool_keys = _tool_experience_outbox_keys(outbox)
+                next_queued_seq = (
+                    max(
+                        (int(outbox[k].get("queued_seq") or 0) for k in tool_keys if isinstance(outbox.get(k), Mapping)),
+                        default=0,
+                    )
+                    + 1
+                )
                 if len(tool_keys) >= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
                     need_to_free = len(tool_keys) - (MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES - 1)
-                    delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
+                    delivered = sorted(
+                        (k for k in tool_keys if outbox[k].get("status") == "delivered"),
+                        key=lambda k: (int(outbox[k].get("queued_seq") or 0), k),
+                    )
                     if len(delivered) < need_to_free:
                         pending_count = sum(
                             1 for k in tool_keys if outbox[k].get("status") != "delivered"
@@ -1233,6 +1264,7 @@ class PersistentToolExperienceOwner:
                     "payload": copy.deepcopy(payload),
                     "status": "pending",
                     "attempts": 0,
+                    "queued_seq": next_queued_seq,
                 }
                 if len(_tool_experience_outbox_keys(outbox)) > MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
                     _prune_tool_experience_outbox(

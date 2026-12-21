@@ -3239,7 +3239,8 @@ def test_tool_experience_events_bounded_preserving_other_harness_history(tmp_pat
     assert other_events[1:] == [non_tool_markers[k] for k in sorted(non_tool_markers)]
 
     # Replaying both an evicted-to-ledger eid and an in-outbox eid appends zero events.
-    evicted_eid = next(iter(state[TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY]))
+    assert set(state[TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY].keys()) == set(eids[:5])
+    evicted_eid = eids[0]
     evicted_tool = state[TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY][evicted_eid]["tool_id"]
     in_outbox_eid = next(k for k in eids if k in state["outbox"])
     in_outbox_tool = state["outbox"][in_outbox_eid]["payload"]["tool_experience"]["tool_id"]
@@ -3260,7 +3261,7 @@ def test_tool_experience_events_bounded_preserving_other_harness_history(tmp_pat
         assert replay["delivery_status"] == "delivered"
     assert harness_owner.read("p-events")["events"] == events_before_replay
 
-    # Verify FIFO eviction on _archive_delivered_tool_experience at max_entries.
+    # Verify true FIFO eviction on _archive_delivered_tool_experience across sort_keys JSON reload.
     fifo_ledger: dict[str, Any] = {}
     for idx in range(5):
         _archive_delivered_tool_experience(
@@ -3269,5 +3270,15 @@ def test_tool_experience_events_bounded_preserving_other_harness_history(tmp_pat
             {"status": "delivered", "payload": {"source_event_id": f"eid-{idx}", "tool_experience": {}}},
             max_entries=3,
         )
-    assert list(fifo_ledger.keys()) == ["eid-2", "eid-3", "eid-4"]
+    assert set(fifo_ledger.keys()) == {"eid-2", "eid-3", "eid-4"}
+    fifo_ledger = json.loads(json.dumps(fifo_ledger, sort_keys=True))
+    _archive_delivered_tool_experience(
+        fifo_ledger,
+        "eid-0000-newest",
+        {"status": "delivered", "payload": {"source_event_id": "eid-0000-newest", "tool_experience": {}}},
+        max_entries=3,
+    )
+    assert "eid-0000-newest" in fifo_ledger
+    assert "eid-2" not in fifo_ledger
+    assert set(fifo_ledger.keys()) == {"eid-3", "eid-4", "eid-0000-newest"}
 

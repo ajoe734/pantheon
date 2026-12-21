@@ -38,7 +38,7 @@
       "Added _canonical_result_from_stored_outbox_row() so PersistentToolExperienceOwner.synthesize_and_deliver returns the stored canonical payload/outcome on delivered replays (including concurrent insert races) and pending retries (offline or delivered on retry), preventing context-drift mismatches with Memory.",
       "Added _select_cycle_synthesis_tools() in build_cycle_tool_experience_writer to prioritize eligible new (tier 0) and pending retry (tier 1) tools over delivered replays (tier 2) and held history (tier 3), ordered by recency desc then tool_id asc and capped at MAX_CYCLE_SYNTHESIS_TOOLS=8.",
       "Added build_cycle_tool_experience_writer deriving cycle-stable hypothesis_class, applicable_data, and adverse-only market_regime_context (never keying source_event_id on volatile packet_id).",
-      "Added durable bounded delivered-experience ledger (TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY='tool_experience_delivered', MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128) archiving compact canonical metadata (source_event_id, tenant/persona/tool/hypothesis scope, outcome, recommendation, confounders, promotion flag, confidence/cue/lesson/summary/tags/expires_at/harness_version, receipt) whenever delivered outbox rows are evicted (never archiving pending rows), so post-eviction and post-restart replays perform 0 CAS writes, 0 sender calls, and return exact canonical outcomes under context drift; wired into synthesize_and_deliver (fast path + inside _reduce) and _select_cycle_synthesis_tools (tier 2).",
+      "Added durable bounded delivered-experience ledger (TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY='tool_experience_delivered', MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128) archiving compact canonical metadata (source_event_id, tenant/persona/tool/hypothesis scope, outcome, recommendation, confounders, promotion flag, confidence/cue/lesson/summary/tags/expires_at/harness_version, receipt, archived_seq) with monotonic queued_seq/archived_seq FIFO eviction immune to write_owner.py sort_keys=True JSON persistence whenever delivered outbox rows are evicted (never archiving pending rows), so post-eviction and post-restart replays perform 0 CAS writes, 0 sender calls, and return exact canonical outcomes under context drift; wired into synthesize_and_deliver (fast path + inside _reduce) and _select_cycle_synthesis_tools (tier 2).",
       "Added _prune_tool_experience_events() enforcing MAX_TOOL_EXPERIENCE_EVENTS=40 on action=='tool_experience_queued' entries only during enqueue inside _reduce, preserving chronological order and 100% of all non-tool harness events (initialized, proposed, shadow_compared, observed, never_again)."
     ],
     "services/persona/test_tool_experience.py": [
@@ -120,8 +120,8 @@
         "cadence": "Event-driven only when a delivered tool-experience outbox row is evicted at MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40; 0 writes on normal inserts below cap or on idempotent replays.",
         "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 128 compact ledger entries/persona (combined dedup window = 40 outbox + 128 ledger = 168 delivered entries, exceeding MAX_WORK_SUMMARIES_PER_PERSONA=100). Measured compact UTF-8 entry size: 1,539 B typical (2 works), 1,547 B heavy (16 works), 2,727 B near-cap. Per persona: <= ~197 KB typical, <= ~349 KB near-cap. Across 3 personas: <= ~591 KB typical, <= ~1.05 MB near-cap.",
         "growth_per_day": "0 B/day while outbox has <= 40 rows; up to ~4.6-13.9 KB/day typical (3-9 evictions/day) while filling ledger; 0 B/day net once MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128 is reached.",
-        "caps": "MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128 per persona (FIFO eviction in _archive_delivered_tool_experience; note write_owner.py persists JSON with sort_keys=True, so post-reload dict keys are lexicographically ordered while count remains strictly capped at 128).",
-        "cleanup": "Synchronous write-time FIFO eviction at cap inside _archive_delivered_tool_experience()."
+        "caps": "MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128 per persona (true monotonic queued_seq/archived_seq FIFO eviction immune to write_owner.py sort_keys=True JSON persistence; count remains strictly capped at 128).",
+        "cleanup": "Synchronous write-time FIFO eviction of lowest archived_seq at cap inside _archive_delivered_tool_experience()."
       },
       {
         "target": "persona.personas metadata.persona_harness.events (tool_experience_queued entries only inside existing persona.personas metadata)",
@@ -159,7 +159,12 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "13 passed in 33.88s"
+        "result": "13 passed in 43.74s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_cycle.py",
+        "exit_code": 0,
+        "result": "80 passed, 9 warnings in 66.29s (re-run after monotonic queued_seq/archived_seq FIFO fix)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_owner_port_health.py services/persona/test_case_file_outcomes.py services/persona/test_persona_demand_discovery.py services/persona/test_tool_lifecycle_governance.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_shadow_eval.py services/persona/test_harness_cycle.py",
