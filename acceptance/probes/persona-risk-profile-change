@@ -4,14 +4,59 @@
 
 Reuses the existing viewer/owner transport (24 requests, 180 s, bounded bodies).
 No edit, policy definition, vote, provisioning or deployment is performed here.
+
+PR #9096 (FIX-ISOLATED-PROFILE-INPUT-20261221) workflow alignment:
+- In ``.github/workflows/dev-state-probes-acceptance.yml``, ``ACCEPTANCE_EXPECTED_PERSONA_IDS``
+  is exported only on manual ``workflow_dispatch`` on ``refs/heads/dev`` with explicit
+  ``isolated_persona_ids`` (1-3 approved isolated dev paper acceptance Persona IDs) paired
+  with exact ``expected_bff_sha`` and ``expected_fe_sha`` (masked via ``::add-mask::``;
+  ``GITHUB_EVENT_PATH`` unset and ambient values cleared on ``workflow_run``, ``schedule``,
+  or non-dev refs).
+- When ``ACCEPTANCE_EXPECTED_PERSONA_IDS`` is unset or whitespace-only, this probe makes
+  zero HTTP requests and exits 77 (skipped; never rewritten to passed).
+
+Under AGENTS 2026-12-20 No Natural-Event Waiting Gates:
+- Deterministic offline L15 replay: ``--replay <bundle.json>`` runs with zero network calls
+  and sets ``verification_boundary.evidence_mode="deterministic_replay"`` with
+  ``hosted_acceptance_claim=false``.
 """
+import argparse
+import copy
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
 from datetime import datetime, timezone
 from urllib.parse import quote
+
+VALID_EVIDENCE_MODES = frozenset({"hosted_live", "deterministic_replay"})
+MAX_REPLAY_BYTES = 8 * 1024 * 1024
+
+
+def _verification_boundary(
+    passed, *, skipped=False, evidence_mode="hosted_live", not_applicable_reasons=()
+):
+    """Compact boundary summary; never include persona, pool, or approval IDs."""
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
+    raw_verdict = "skipped" if skipped else ("passed" if passed else "failed")
+    reasons = list(not_applicable_reasons)
+    return {
+        "policy": "agents_2026_12_20_no_natural_wait",
+        "evidence_mode": evidence_mode,
+        "hosted_acceptance_claim": evidence_mode == "hosted_live" and bool(passed) and not skipped,
+        "blocking": (not passed) and (not skipped),
+        "operational_monitoring": {
+            "non_blocking": True,
+            "natural_event_wait": False,
+            "operator_isolated_input_required": True,
+            "reasons": reasons,
+        },
+        "historical_verdict_preserved": raw_verdict,
+        "not_applicable_reasons": reasons,
+    }
 
 path = Path(__file__).with_name("paper-risk-policy-binding")
 loader = importlib.machinery.SourceFileLoader("paper_risk_binding_transport", str(path))
@@ -20,12 +65,15 @@ transport = importlib.util.module_from_spec(spec)
 loader.exec_module(transport)
 
 
-def run(fetch, expected, *, owner_read, pool_policy_reader=None, now=None):
+def run(fetch, expected, *, owner_read, pool_policy_reader=None, now=None, evidence_mode="hosted_live"):
+    if evidence_mode not in VALID_EVIDENCE_MODES:
+        raise ValueError("invalid_evidence_mode")
     now = now or datetime.now(timezone.utc)
     expected = tuple(expected)
     report = {"passed": False, "checked": 0, "personas": {}, "failed": []}
     if not expected or len(expected) > 3 or len(set(expected)) != len(expected):
         report["failed"].append("explicit_isolated_personas_required_max_three")
+        report["verification_boundary"] = _verification_boundary(False, evidence_mode=evidence_mode)
         return report
     approvals = transport.rows(fetch("/api/v1/approval-decisions"))
     for pid in expected:
@@ -103,10 +151,140 @@ def run(fetch, expected, *, owner_read, pool_policy_reader=None, now=None):
         if failures:
             report["failed"].append(pid)
     report["passed"] = not report["failed"] and report["checked"] == len(expected)
+    report["verification_boundary"] = _verification_boundary(
+        report["passed"], evidence_mode=evidence_mode
+    )
     return report
 
 
-def main():
+def replay(bundle):
+    """Run deterministic offline L15 isolated risk-profile replay with zero network calls."""
+    def invalid(reason, *, source=None):
+        report = {
+            "passed": False,
+            "checked": 0,
+            "personas": {},
+            "failed": [f"replay_bundle_invalid:{reason}"],
+            "verification_boundary": _verification_boundary(
+                False, evidence_mode="deterministic_replay"
+            ),
+        }
+        if source is not None:
+            report["input_source"] = source
+        return 1, report
+
+    if not isinstance(bundle, dict):
+        return invalid("not_object")
+    input_source = bundle.get("input_source")
+    responses = bundle.get("responses")
+    if not isinstance(input_source, str) or not input_source.strip() or not isinstance(responses, dict):
+        return invalid("bundle_contract")
+    source = input_source.strip()
+    raw_now = bundle.get("now")
+    try:
+        parsed_now = datetime.fromisoformat(str(raw_now).replace("Z", "+00:00"))
+        if parsed_now.tzinfo is None:
+            raise ValueError("tz_missing")
+    except (ValueError, TypeError):
+        return invalid("now", source=source)
+    raw_ids = bundle.get("expected_persona_ids")
+    if raw_ids is None or (isinstance(raw_ids, str) and not raw_ids.strip()) or raw_ids == []:
+        return 77, {
+            "passed": False,
+            "skipped": True,
+            "checked": 0,
+            "personas": {},
+            "failed": [],
+            "reason": "explicit_isolated_personas_required",
+            "input_source": source,
+            "verification_boundary": _verification_boundary(
+                False,
+                skipped=True,
+                evidence_mode="deterministic_replay",
+                not_applicable_reasons=["explicit_isolated_personas_required"],
+            ),
+        }
+    if isinstance(raw_ids, str):
+        items = [item.strip() for item in raw_ids.split(",")]
+        expected = () if any(not item for item in items) else tuple(items)
+    elif isinstance(raw_ids, list) and all(isinstance(item, str) for item in raw_ids):
+        items = [item.strip() for item in raw_ids]
+        expected = () if any(not item for item in items) else tuple(items)
+    else:
+        return invalid("expected_persona_ids", source=source)
+    owner_reads = bundle.get("owner_reads", {})
+    pool_policies = bundle.get("pool_policies")
+    if not isinstance(owner_reads, dict) or (pool_policies is not None and not isinstance(pool_policies, dict)):
+        return invalid("owner_reads", source=source)
+
+    def fetch(path):
+        if path not in responses or not isinstance(responses[path], dict):
+            raise RuntimeError("http_404")
+        return copy.deepcopy(responses[path])
+
+    def owner_read(kind, pool_id, tenant):
+        key = f"{kind}:{pool_id}:{tenant}"
+        if key in owner_reads and isinstance(owner_reads[key], dict):
+            return copy.deepcopy(owner_reads[key])
+        if pool_id in owner_reads and isinstance(owner_reads[pool_id], dict):
+            return copy.deepcopy(owner_reads[pool_id])
+        return {}
+
+    pool_reader = None
+    if pool_policies is not None:
+        def pool_reader(pool):
+            pid = pool.get("pool_id")
+            if pid not in pool_policies or not isinstance(pool_policies[pid], dict):
+                raise RuntimeError("http_404")
+            return copy.deepcopy(pool_policies[pid])
+
+    try:
+        report = run(
+            fetch,
+            expected,
+            owner_read=owner_read,
+            pool_policy_reader=pool_reader,
+            now=parsed_now,
+            evidence_mode="deterministic_replay",
+        )
+    except Exception:
+        return invalid("evaluation_error", source=source)
+    report["input_source"] = source
+    return (0 if report["passed"] else 1), report
+
+
+def main(argv=None):
+    raw_argv = sys.argv[1:] if argv is None else argv
+    replay_path = None
+    if argv is not None or any(
+        a == "--replay" or a.startswith("--replay=") or a in ("-h", "--help") for a in raw_argv
+    ):
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--replay", help="Offline deterministic L15 replay bundle JSON (zero network calls)")
+        args = parser.parse_args(raw_argv)
+        replay_path = args.replay
+    if replay_path is not None:
+        try:
+            with Path(replay_path).open("rb") as source:
+                raw = source.read(MAX_REPLAY_BYTES + 1)
+            if len(raw) > MAX_REPLAY_BYTES:
+                raise ValueError("replay_bundle_too_large")
+            bundle = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            report = {
+                "passed": False,
+                "checked": 0,
+                "personas": {},
+                "failed": ["replay_bundle_invalid:unreadable"],
+                "verification_boundary": _verification_boundary(
+                    False, evidence_mode="deterministic_replay"
+                ),
+            }
+            print(json.dumps(report, sort_keys=True, ensure_ascii=False))
+            return 1
+        code, report = replay(bundle)
+        print(json.dumps(report, sort_keys=True, ensure_ascii=False))
+        return code
     if not os.environ.get("ACCEPTANCE_EXPECTED_PERSONA_IDS", "").strip():
         print("skipped: ACCEPTANCE_EXPECTED_PERSONA_IDS must explicitly name isolated paper acceptance Personas")
         return 77
