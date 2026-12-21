@@ -63,7 +63,10 @@ TOOL_EXPERIENCE_CANARY_SCHEMA_VERSION = "persona_tool_canary_comparison.v1"
 TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION = "p3b_tool_experience_probe.v1"
 
 # Strict bounded runtime budget caps (0 new tables, files, or recurring jobs).
+TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY = "tool_experience_delivered"
 MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40
+MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128
+MAX_TOOL_EXPERIENCE_EVENTS = 40
 MAX_OBSERVED_TOOL_EXPERIENCES = 5
 MAX_EXPERIENCE_SUMMARY_CHARS = 512
 MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144
@@ -858,10 +861,145 @@ def _tool_experience_outbox_keys(outbox: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _compact_delivered_ledger_entry(eid: str, row: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract compact canonical metadata for durable post-eviction dedup and outcome replay."""
+    payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+    te = payload.get("tool_experience") if isinstance(payload.get("tool_experience"), Mapping) else {}
+    sample_suff = te.get("sample_sufficiency") if isinstance(te.get("sample_sufficiency"), Mapping) else {}
+    entry: dict[str, Any] = {
+        "source_event_id": str(payload.get("source_event_id") or eid),
+        "tenant_id": payload.get("tenant_id"),
+        "persona_id": payload.get("sponsor_persona_id"),
+        "tool_id": te.get("tool_id"),
+        "hypothesis_class": te.get("hypothesis_class"),
+        "outcome": te.get("outcome") if "outcome" in te else payload.get("outcome"),
+        "recommendation": te.get("recommendation"),
+        "confounders": copy.deepcopy(te.get("confounders")) if isinstance(te.get("confounders"), list) else [],
+        "eligible_for_preference_promotion": te.get("eligible_for_preference_promotion"),
+        "confidence": payload.get("confidence"),
+        "cue": payload.get("cue"),
+        "lesson": payload.get("lesson"),
+        "summary": payload.get("summary"),
+        "tags": list(payload.get("tags") or []),
+        "expires_at": payload.get("expires_at"),
+        "work_count": te.get("work_count"),
+        "simulated_receipts_excluded": sample_suff.get("simulated_receipts_excluded"),
+        "receipt": copy.deepcopy(row.get("receipt")),
+    }
+    if "harness_version" in payload:
+        entry["harness_version"] = payload.get("harness_version")
+    return entry
+
+
+def _archive_delivered_tool_experience(
+    delivered_ledger: dict[str, Any],
+    eid: str,
+    row: Mapping[str, Any],
+    *,
+    max_entries: int = MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES,
+) -> dict[str, Any]:
+    """Archive a delivered tool-experience outbox row with FIFO retention; never archives pending rows."""
+    if not isinstance(row, Mapping) or row.get("status") != "delivered":
+        return delivered_ledger
+    cap = max(1, int(max_entries))
+    delivered_ledger.pop(eid, None)
+    delivered_ledger[eid] = _compact_delivered_ledger_entry(eid, row)
+    while len(delivered_ledger) > cap:
+        delivered_ledger.pop(next(iter(delivered_ledger)), None)
+    return delivered_ledger
+
+
+def _delivered_ledger_match(
+    ledger: Any,
+    eid: str | None,
+    *,
+    persona_id: str,
+    tenant_id: str,
+) -> Mapping[str, Any] | None:
+    """Return matching compact delivered ledger entry for (eid, persona_id, tenant_id), or None."""
+    if not eid or not isinstance(ledger, Mapping):
+        return None
+    entry = ledger.get(eid)
+    if not isinstance(entry, Mapping):
+        return None
+    rec_tenant = entry.get("tenant_id")
+    rec_persona = entry.get("persona_id")
+    if rec_tenant is not None and rec_tenant != tenant_id:
+        return None
+    if rec_persona is not None and rec_persona != persona_id:
+        return None
+    return entry
+
+
+def _canonical_result_from_delivered_ledger(
+    consolidated: Mapping[str, Any],
+    ledger_entry: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Overlay canonical archived fields so post-eviction/restart replays never drift from Memory."""
+    out = copy.deepcopy(dict(consolidated))
+    payload = out.get("writeback_payload")
+    payload_copy = copy.deepcopy(dict(payload)) if isinstance(payload, Mapping) else {}
+    te = payload_copy.get("tool_experience")
+    if not isinstance(te, Mapping):
+        te = out.get("tool_experience")
+    te_copy = copy.deepcopy(dict(te)) if isinstance(te, Mapping) else {}
+
+    eid = ledger_entry.get("source_event_id")
+    if eid:
+        out["source_event_id"] = eid
+        payload_copy["source_event_id"] = eid
+    if ledger_entry.get("persona_id"):
+        out["persona_id"] = ledger_entry["persona_id"]
+        payload_copy["sponsor_persona_id"] = ledger_entry["persona_id"]
+    if ledger_entry.get("tenant_id"):
+        out["tenant_id"] = ledger_entry["tenant_id"]
+        payload_copy["tenant_id"] = ledger_entry["tenant_id"]
+    if ledger_entry.get("hypothesis_class"):
+        out["hypothesis_class"] = ledger_entry["hypothesis_class"]
+        te_copy["hypothesis_class"] = ledger_entry["hypothesis_class"]
+    if ledger_entry.get("tool_id"):
+        out["tool_id"] = ledger_entry["tool_id"]
+        te_copy["tool_id"] = ledger_entry["tool_id"]
+    if ledger_entry.get("outcome") is not None:
+        out["outcome"] = ledger_entry["outcome"]
+        payload_copy["outcome"] = ledger_entry["outcome"]
+        te_copy["outcome"] = ledger_entry["outcome"]
+    if ledger_entry.get("recommendation") is not None:
+        out["recommendation"] = ledger_entry["recommendation"]
+        te_copy["recommendation"] = ledger_entry["recommendation"]
+    if isinstance(ledger_entry.get("confounders"), list):
+        out["confounders"] = copy.deepcopy(ledger_entry["confounders"])
+        te_copy["confounders"] = copy.deepcopy(ledger_entry["confounders"])
+    if ledger_entry.get("eligible_for_preference_promotion") is not None:
+        out["eligible_for_preference_promotion"] = ledger_entry["eligible_for_preference_promotion"]
+        te_copy["eligible_for_preference_promotion"] = ledger_entry["eligible_for_preference_promotion"]
+    if ledger_entry.get("work_count") is not None:
+        out["real_work_count"] = ledger_entry["work_count"]
+        te_copy["work_count"] = ledger_entry["work_count"]
+    if ledger_entry.get("simulated_receipts_excluded") is not None:
+        out["simulated_receipt_count"] = ledger_entry["simulated_receipts_excluded"]
+        sample_suff = te_copy.get("sample_sufficiency")
+        sample_suff_copy = dict(sample_suff) if isinstance(sample_suff, Mapping) else {}
+        sample_suff_copy["simulated_receipts_excluded"] = ledger_entry["simulated_receipts_excluded"]
+        te_copy["sample_sufficiency"] = sample_suff_copy
+    for pkey in ("confidence", "cue", "lesson", "summary", "expires_at", "harness_version"):
+        if pkey in ledger_entry and ledger_entry[pkey] is not None:
+            payload_copy[pkey] = copy.deepcopy(ledger_entry[pkey])
+    if isinstance(ledger_entry.get("tags"), list):
+        payload_copy["tags"] = list(ledger_entry["tags"])
+    if te_copy:
+        payload_copy["tool_experience"] = te_copy
+        out["tool_experience"] = copy.deepcopy(te_copy)
+    if payload_copy:
+        out["writeback_payload"] = payload_copy
+    return out
+
+
 def _prune_tool_experience_outbox(
     outbox: dict[str, Any],
     *,
     max_entries: int = MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+    delivered_ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Synchronously bound tool-experience outbox rows without dropping pending rows."""
     tool_keys = _tool_experience_outbox_keys(outbox)
@@ -870,8 +1008,29 @@ def _prune_tool_experience_outbox(
     delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
     excess = len(tool_keys) - max_entries
     for key in delivered[:excess]:
-        outbox.pop(key, None)
+        evicted = outbox.pop(key, None)
+        if delivered_ledger is not None and isinstance(evicted, Mapping):
+            _archive_delivered_tool_experience(delivered_ledger, key, evicted)
     return outbox
+
+
+def _prune_tool_experience_events(
+    events: list[Any],
+    *,
+    max_entries: int = MAX_TOOL_EXPERIENCE_EVENTS,
+) -> list[Any]:
+    """Keep only the newest bounded slice of tool_experience_queued events; preserve all other history."""
+    cap = max(1, int(max_entries))
+    matching = [
+        idx
+        for idx, ev in enumerate(events)
+        if isinstance(ev, Mapping) and ev.get("action") == "tool_experience_queued"
+    ]
+    if len(matching) <= cap:
+        return events
+    drop_indices = set(matching[: len(matching) - cap])
+    events[:] = [ev for idx, ev in enumerate(events) if idx not in drop_indices]
+    return events
 
 
 def _canonical_result_from_stored_outbox_row(
@@ -1004,6 +1163,11 @@ class PersistentToolExperienceOwner:
 
         existing_outbox = harness_state.get("outbox") if isinstance(harness_state, Mapping) else None
         existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) else None
+        existing_delivered = (
+            harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY)
+            if isinstance(harness_state, Mapping)
+            else None
+        )
         canonical_row: Mapping[str, Any] | None = None
         if isinstance(existing_row, Mapping):
             if existing_row.get("status") == "delivered":
@@ -1017,41 +1181,74 @@ class PersistentToolExperienceOwner:
                 }
             canonical_row = existing_row
             queue_res: dict[str, Any] = {"queued": True, "already_present": True}
+        elif (
+            archived_row := _delivered_ledger_match(
+                existing_delivered, eid, persona_id=persona_id, tenant_id=tenant_id
+            )
+        ) is not None:
+            return {
+                **_canonical_result_from_delivered_ledger(consolidated, archived_row),
+                "queued": True,
+                "already_present": True,
+                "delivery_status": "delivered",
+                "delivery_error": None,
+                "memory_receipt": copy.deepcopy(archived_row.get("receipt")),
+            }
         else:
             def _reduce(p: Any, state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
                 if not state:
                     raise ToolExperienceError("harness_not_initialized", 409, "Persona harness must be initialized first")
                 outbox = state.setdefault("outbox", {})
                 existing = outbox.get(eid)
-                if existing is None:
-                    tool_keys = _tool_experience_outbox_keys(outbox)
-                    if len(tool_keys) >= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
-                        need_to_free = len(tool_keys) - (MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES - 1)
-                        delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
-                        if len(delivered) < need_to_free:
-                            pending_count = sum(
-                                1 for k in tool_keys if outbox[k].get("status") != "delivered"
-                            )
-                            raise _OutboxCapacityFull(pending_count)
-                        for key in delivered[:need_to_free]:
-                            outbox.pop(key, None)
-                    outbox[eid] = {
-                        "kind": "memory",
-                        "payload": copy.deepcopy(payload),
-                        "status": "pending",
-                        "attempts": 0,
+                if existing is not None:
+                    return state, {"queued": True, "already_present": True, "stored_row": copy.deepcopy(existing)}
+                archived = _delivered_ledger_match(
+                    state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY),
+                    eid,
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                )
+                if archived is not None:
+                    return state, {
+                        "queued": True,
+                        "already_present": True,
+                        "stored_delivered": copy.deepcopy(archived),
                     }
-                    _prune_tool_experience_outbox(outbox)
-                    self._harness._event(
-                        state,
-                        "tool_experience_queued",
-                        actor_id,
-                        source_event_id=eid,
-                        tool_id=consolidated["tool_id"],
-                        outcome=consolidated["outcome"],
+                tool_keys = _tool_experience_outbox_keys(outbox)
+                if len(tool_keys) >= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+                    need_to_free = len(tool_keys) - (MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES - 1)
+                    delivered = [k for k in tool_keys if outbox[k].get("status") == "delivered"]
+                    if len(delivered) < need_to_free:
+                        pending_count = sum(
+                            1 for k in tool_keys if outbox[k].get("status") != "delivered"
+                        )
+                        raise _OutboxCapacityFull(pending_count)
+                    delivered_ledger = state.setdefault(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY, {})
+                    for key in delivered[:need_to_free]:
+                        evicted = outbox.pop(key, None)
+                        if isinstance(evicted, Mapping):
+                            _archive_delivered_tool_experience(delivered_ledger, key, evicted)
+                outbox[eid] = {
+                    "kind": "memory",
+                    "payload": copy.deepcopy(payload),
+                    "status": "pending",
+                    "attempts": 0,
+                }
+                if len(_tool_experience_outbox_keys(outbox)) > MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES:
+                    _prune_tool_experience_outbox(
+                        outbox,
+                        delivered_ledger=state.setdefault(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY, {}),
                     )
-                    return state, {"queued": True, "already_present": False}
-                return state, {"queued": True, "already_present": True, "stored_row": copy.deepcopy(existing)}
+                self._harness._event(
+                    state,
+                    "tool_experience_queued",
+                    actor_id,
+                    source_event_id=eid,
+                    tool_id=consolidated["tool_id"],
+                    outcome=consolidated["outcome"],
+                )
+                _prune_tool_experience_events(state.setdefault("events", []))
+                return state, {"queued": True, "already_present": False}
 
             try:
                 queue_res = self._harness._mutate(persona_id, actor_id, _reduce, paper_only=False)
@@ -1090,6 +1287,16 @@ class PersistentToolExperienceOwner:
                         "delivery_error": None,
                         "memory_receipt": copy.deepcopy(canonical_row.get("receipt")),
                     }
+            if queue_res.get("already_present") and isinstance(queue_res.get("stored_delivered"), Mapping):
+                archived_row = queue_res["stored_delivered"]
+                return {
+                    **_canonical_result_from_delivered_ledger(consolidated, archived_row),
+                    "queued": True,
+                    "already_present": True,
+                    "delivery_status": "delivered",
+                    "delivery_error": None,
+                    "memory_receipt": copy.deepcopy(archived_row.get("receipt")),
+                }
         delivery_status = str(canonical_row.get("status") or "pending") if canonical_row is not None else "pending"
         memory_receipt = copy.deepcopy(canonical_row.get("receipt")) if canonical_row is not None else None
         delivery_error = canonical_row.get("error") if canonical_row is not None else None
@@ -1731,6 +1938,7 @@ def _select_cycle_synthesis_tools(
     market_regime_context: Mapping[str, Any],
     cycle_ids: Sequence[str],
     existing_outbox: Mapping[str, Any],
+    delivered_ledger: Mapping[str, Any] | None = None,
     active_harness_version: int | None,
     cap_tools: int,
     now_fn: Callable[[], datetime] | None = None,
@@ -1773,12 +1981,17 @@ def _select_cycle_synthesis_tools(
             if preview.get("write_eligible"):
                 eid = (preview.get("writeback_payload") or {}).get("source_event_id")
                 existing_row = existing_outbox.get(eid) if isinstance(existing_outbox, Mapping) and eid else None
-                if not isinstance(existing_row, Mapping):
-                    tier = 0
-                elif existing_row.get("status") != "delivered":
-                    tier = 1
-                else:
+                if isinstance(existing_row, Mapping):
+                    tier = 1 if existing_row.get("status") != "delivered" else 2
+                elif (
+                    _delivered_ledger_match(
+                        delivered_ledger, eid, persona_id=persona_id, tenant_id=tenant_id
+                    )
+                    is not None
+                ):
                     tier = 2
+                else:
+                    tier = 0
             else:
                 tier = 3
         except ToolExperienceError:
@@ -1898,6 +2111,12 @@ def build_cycle_tool_experience_writer(
             if isinstance(harness_state, Mapping) and isinstance(harness_state.get("outbox"), Mapping)
             else {}
         )
+        delivered_ledger = (
+            harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY)
+            if isinstance(harness_state, Mapping)
+            and isinstance(harness_state.get(TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY), Mapping)
+            else {}
+        )
         active_harness_version = (
             harness_state.get("active_version")
             if isinstance(harness_state, Mapping) and isinstance(harness_state.get("active_version"), int)
@@ -1914,6 +2133,7 @@ def build_cycle_tool_experience_writer(
             market_regime_context=market_regime_context,
             cycle_ids=cycle_ids,
             existing_outbox=existing_outbox,
+            delivered_ledger=delivered_ledger,
             active_harness_version=active_harness_version,
             cap_tools=cap_tools,
             now_fn=getattr(experience_owner, "_now_fn", None),

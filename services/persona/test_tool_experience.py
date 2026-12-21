@@ -2898,3 +2898,376 @@ def test_replay_and_pending_retry_preserve_canonical_outcome_under_context_drift
             for e in all_mem
         )
 
+
+def test_delivered_eviction_and_restart_preserve_dedup_canonical_outcome_and_pending_retry(
+    tmp_path, monkeypatch
+):
+    from services.persona.tool_experience import (
+        MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES,
+        MAX_TOOL_EXPERIENCE_EVENTS,
+        MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+        TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY,
+        PersistentToolExperienceOwner,
+        _tool_experience_outbox_keys,
+        build_cycle_tool_experience_writer,
+    )
+
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+    persona_path = tmp_path / "p_evict_dedup.json"
+    pm_store = PersonaMemoryStore(tmp_path / "evict_dedup_pm.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "evict_dedup_im.json")
+
+    sender_calls = 0
+    fail_sender = False
+
+    def _sender(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal sender_calls
+        assert kind == "memory"
+        sender_calls += 1
+        if fail_sender:
+            raise ConnectionError("memory_unavailable")
+        return write_learn_feedback(
+            payload,
+            persona_store=pm_store,
+            institutional_store=im_store,
+        )
+
+    def _build_stack():
+        po = PersistentPersonaOwner.from_json_path(persona_path)
+        ho = PersistentHarnessOwner(po)
+        ho.adoption.sender = _sender
+        mo = PersistentToolMeasurementOwner(po)
+        eo = PersistentToolExperienceOwner(po, ho, mo)
+        cw = build_cycle_tool_experience_writer(eo)
+        return po, ho, mo, eo, cw
+
+    persona_owner, harness_owner, meas_owner, _, cycle_writer = _build_stack()
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-evict",
+            name="Evict",
+            mandate="TW equity quantitative research",
+            tenant_id="tenant-a",
+            strategy_family="momentum_stat_test",
+            metadata={"profile_revision": "rev-1", "market": "TW"},
+        )
+    )
+    raw = persona_owner._records.get("p-evict")
+    assert persona_owner._records.compare_and_set("p-evict", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness_owner.initialize("p-evict", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+    p_dict = persona_owner.get("p-evict").model_dump(mode="json")
+
+    # 41 distinct tools, each with 1 success + 1 upstream_error (82 distinct works, server_id per tool).
+    receipts: list[dict[str, Any]] = []
+    for i in range(41):
+        tool_name = f"tool-{i:02d}"
+        server_id = f"srv-{tool_name}"
+        receipts.append(
+            _make_receipt(
+                source_event_id=f"ev-{i:02d}-s",
+                attempt_id=f"att-{i:02d}-s",
+                work_ref=f"w-{i:02d}-s",
+                persona_id="p-evict",
+                tool=tool_name,
+                server_id=server_id,
+                outcome_category="success",
+            )
+        )
+        receipts.append(
+            _make_receipt(
+                source_event_id=f"ev-{i:02d}-f",
+                attempt_id=f"att-{i:02d}-f",
+                work_ref=f"w-{i:02d}-f",
+                persona_id="p-evict",
+                tool=tool_name,
+                server_id=server_id,
+                outcome_category="upstream_error",
+            )
+        )
+    for start in range(0, len(receipts), 50):
+        meas_owner.record_receipts(
+            persona_id="p-evict",
+            tenant_id="tenant-a",
+            actor_id="openclaw-tool-broker",
+            receipts=receipts[start : start + 50],
+        )
+
+    # Rounds 1..6 under adverse_market=True deliver all 41 unique events (max 8 tools/cycle).
+    same_packet = {"packet_id": "pkt-evict-same"}
+    for _ in range(6):
+        wb = cycle_writer(
+            p_dict,
+            observe={"regime": {"adverse_market": True}},
+            packet=same_packet,
+        )
+        assert wb["status"] == "delivered"
+
+    assert sender_calls == 41
+    mem_entries = {e.source_event_id: e.to_dict() for e in pm_store.list(active_only=False)}
+    assert len(mem_entries) == 41
+    assert all(
+        e["content"]["structured_payload"]["outcome"] == "confounded"
+        for e in mem_entries.values()
+    )
+
+    state_after_6 = harness_owner.read("p-evict")
+    outbox_after_6 = state_after_6["outbox"]
+    ledger_after_6 = state_after_6[TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY]
+    assert len(_tool_experience_outbox_keys(outbox_after_6)) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    assert len(ledger_after_6) == 1
+    assert len(ledger_after_6) <= MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES
+    evicted_eid = next(iter(ledger_after_6))
+    evicted_tool = ledger_after_6[evicted_eid]["tool_id"]
+    assert evicted_eid not in outbox_after_6
+    assert evicted_eid in mem_entries
+    queued_events_6 = [e for e in state_after_6["events"] if e.get("action") == "tool_experience_queued"]
+    assert len(queued_events_6) == MAX_TOOL_EXPERIENCE_EVENTS
+
+    # Restart all owners from disk and spy on try_metadata_cas.
+    persona_owner2, harness_owner2, meas_owner2, exp_owner2, cycle_writer2 = _build_stack()
+    cas_calls = 0
+    orig_cas = persona_owner2.try_metadata_cas
+
+    def _spy_cas(*args, **kwargs):
+        nonlocal cas_calls
+        cas_calls += 1
+        return orig_cas(*args, **kwargs)
+
+    monkeypatch.setattr(persona_owner2, "try_metadata_cas", _spy_cas)
+
+    # Rounds 7..9 under drifted observe={} must perform 0 new sender calls, 0 CAS writes,
+    # 0 new queued events, and preserve canonical 'confounded' outcomes.
+    for _ in range(3):
+        wb_drift = cycle_writer2(p_dict, observe={}, packet=same_packet)
+        assert wb_drift["status"] == "delivered"
+        assert wb_drift["replayed_count"] == len(wb_drift["tools"])
+        assert all(t["outcome"] == "confounded" for t in wb_drift["tools"])
+
+    assert sender_calls == 41
+    assert cas_calls == 0
+    assert len(pm_store.list(active_only=False)) == 41
+    state_after_9 = harness_owner2.read("p-evict")
+    assert len(_tool_experience_outbox_keys(state_after_9["outbox"])) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    assert len([e for e in state_after_9["events"] if e.get("action") == "tool_experience_queued"]) == MAX_TOOL_EXPERIENCE_EVENTS
+
+    # Explicitly replay the evicted tool directly under context drift.
+    direct_evicted = exp_owner2.synthesize_and_deliver(
+        persona_id="p-evict",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool=evicted_tool,
+        actor_id="persona-daily-cycle",
+        applicable_data={"market": "TW"},
+        market_regime_context={},
+        deliver_now=True,
+    )
+    assert direct_evicted["already_present"] is True
+    assert direct_evicted["delivery_status"] == "delivered"
+    assert direct_evicted["source_event_id"] == evicted_eid
+    assert direct_evicted["outcome"] == "confounded"
+    assert direct_evicted["recommendation"] == "hold_confounded_wait_next_cycle"
+    assert direct_evicted["writeback_payload"]["outcome"] == "confounded"
+    assert direct_evicted["tool_experience"]["outcome"] == "confounded"
+    assert direct_evicted["memory_receipt"]["persona_memory_ids"] == [mem_entries[evicted_eid]["memory_id"]]
+    assert sender_calls == 41
+    assert cas_calls == 0
+
+    # Pending retry preservation after eviction: add tool-41 while sender fails, then recover under drift.
+    monkeypatch.setattr(persona_owner2, "try_metadata_cas", orig_cas)
+    meas_owner2.record_receipts(
+        persona_id="p-evict",
+        tenant_id="tenant-a",
+        actor_id="openclaw-tool-broker",
+        receipts=[
+            _make_receipt(
+                source_event_id="ev-41-s",
+                attempt_id="att-41-s",
+                work_ref="w-41-s",
+                persona_id="p-evict",
+                tool="tool-41",
+                server_id="srv-tool-41",
+                outcome_category="success",
+            ),
+            _make_receipt(
+                source_event_id="ev-41-f",
+                attempt_id="att-41-f",
+                work_ref="w-41-f",
+                persona_id="p-evict",
+                tool="tool-41",
+                server_id="srv-tool-41",
+                outcome_category="upstream_error",
+            ),
+        ],
+    )
+    fail_sender = True
+    wb_10 = cycle_writer2(
+        p_dict,
+        observe={"regime": {"adverse_market": True}},
+        packet={"packet_id": "pkt-evict-pend"},
+    )
+    t41_pend = next(t for t in wb_10["tools"] if t["tool_id"] == "tool-41")
+    assert t41_pend["status"] == "pending"
+    assert t41_pend["outcome"] == "confounded"
+    state_after_10 = harness_owner2.read("p-evict")
+    assert len(_tool_experience_outbox_keys(state_after_10["outbox"])) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    assert len(state_after_10[TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY]) == 2
+    assert state_after_10["outbox"][t41_pend["source_event_id"]]["status"] == "pending"
+
+    calls_before_recover = sender_calls
+    fail_sender = False
+    wb_11 = cycle_writer2(p_dict, observe={}, packet={"packet_id": "pkt-evict-recover"})
+    t41_rec = next(t for t in wb_11["tools"] if t["tool_id"] == "tool-41")
+    assert t41_rec["status"] == "delivered"
+    assert t41_rec["already_present"] is True
+    assert t41_rec["outcome"] == "confounded"
+    assert t41_rec["source_event_id"] == t41_pend["source_event_id"]
+    assert sender_calls == calls_before_recover + 1
+    assert len(pm_store.list(active_only=False)) == 42
+    mem_41 = next(
+        e.to_dict()
+        for e in pm_store.list(active_only=False)
+        if e.source_event_id == t41_pend["source_event_id"]
+    )
+    assert mem_41["content"]["structured_payload"]["outcome"] == "confounded"
+
+
+def test_tool_experience_events_bounded_preserving_other_harness_history(tmp_path, monkeypatch):
+    from services.persona.tool_experience import (
+        MAX_TOOL_EXPERIENCE_EVENTS,
+        TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY,
+        PersistentToolExperienceOwner,
+        _archive_delivered_tool_experience,
+    )
+
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "p_events.json")
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    meas_owner = PersistentToolMeasurementOwner(persona_owner)
+    exp_owner = PersistentToolExperienceOwner(persona_owner, harness_owner, meas_owner)
+    pm_store = PersonaMemoryStore(tmp_path / "events_pm.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "events_im.json")
+    harness_owner.adoption.sender = lambda kind, payload: write_learn_feedback(
+        payload,
+        persona_store=pm_store,
+        institutional_store=im_store,
+    )
+
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-events",
+            name="Events",
+            mandate="TW equity quantitative research",
+            tenant_id="tenant-a",
+            strategy_family="momentum_stat_test",
+            metadata={"profile_revision": "rev-1", "market": "TW"},
+        )
+    )
+    raw = persona_owner._records.get("p-events")
+    assert persona_owner._records.compare_and_set("p-events", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness_owner.initialize("p-events", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+
+    non_tool_markers = {
+        0: {"action": "proposed", "actor_id": "owner-actor", "at": "2026-12-20T00:00:01Z", "patch_id": "patch-1"},
+        15: {"action": "shadow_compared", "actor_id": "owner-actor", "at": "2026-12-20T00:05:00Z", "patch_id": "patch-1"},
+        30: {"action": "observed", "actor_id": "owner-actor", "at": "2026-12-20T00:10:00Z", "patch_id": "patch-1"},
+        44: {"action": "never_again", "actor_id": "owner-actor", "at": "2026-12-20T00:15:00Z", "patch_id": "patch-1"},
+    }
+
+    eids: list[str] = []
+    for i in range(45):
+        if i in non_tool_markers:
+            marker = copy.deepcopy(non_tool_markers[i])
+
+            def _append_marker(_persona, state, _m=marker):
+                state.setdefault("events", []).append(_m)
+                return state, {"ok": True}
+
+            harness_owner._mutate("p-events", "owner-actor", _append_marker, paper_only=False)
+
+        tool_name = f"ev-tool-{i:02d}"
+        meas_owner.record_receipts(
+            persona_id="p-events",
+            tenant_id="tenant-a",
+            actor_id="openclaw-tool-broker",
+            receipts=[
+                _make_receipt(
+                    source_event_id=f"te-{i:02d}-a",
+                    attempt_id=f"ta-{i:02d}-a",
+                    work_ref=f"tw-{i:02d}-a",
+                    persona_id="p-events",
+                    tool=tool_name,
+                    server_id=f"srv-{tool_name}",
+                    outcome_category="success",
+                ),
+                _make_receipt(
+                    source_event_id=f"te-{i:02d}-b",
+                    attempt_id=f"ta-{i:02d}-b",
+                    work_ref=f"tw-{i:02d}-b",
+                    persona_id="p-events",
+                    tool=tool_name,
+                    server_id=f"srv-{tool_name}",
+                    outcome_category="success",
+                ),
+            ],
+        )
+        res = exp_owner.synthesize_and_deliver(
+            persona_id="p-events",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool=tool_name,
+            actor_id="persona-daily-cycle",
+            applicable_data={"market": "TW"},
+            deliver_now=True,
+        )
+        eids.append(res["source_event_id"])
+
+    state = harness_owner.read("p-events")
+    queued_events = [e for e in state["events"] if e.get("action") == "tool_experience_queued"]
+    other_events = [e for e in state["events"] if e.get("action") != "tool_experience_queued"]
+
+    assert len(queued_events) == MAX_TOOL_EXPERIENCE_EVENTS
+    assert [e["source_event_id"] for e in queued_events] == eids[-MAX_TOOL_EXPERIENCE_EVENTS:]
+    assert [e["action"] for e in other_events] == [
+        "initialized",
+        "proposed",
+        "shadow_compared",
+        "observed",
+        "never_again",
+    ]
+    assert other_events[1:] == [non_tool_markers[k] for k in sorted(non_tool_markers)]
+
+    # Replaying both an evicted-to-ledger eid and an in-outbox eid appends zero events.
+    evicted_eid = next(iter(state[TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY]))
+    evicted_tool = state[TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY][evicted_eid]["tool_id"]
+    in_outbox_eid = next(k for k in eids if k in state["outbox"])
+    in_outbox_tool = state["outbox"][in_outbox_eid]["payload"]["tool_experience"]["tool_id"]
+    assert evicted_eid in eids
+    assert evicted_eid not in state["outbox"]
+    events_before_replay = copy.deepcopy(state["events"])
+    for target_tool in (evicted_tool, in_outbox_tool):
+        replay = exp_owner.synthesize_and_deliver(
+            persona_id="p-events",
+            tenant_id="tenant-a",
+            hypothesis_class="momentum_stat_test",
+            target_tool=target_tool,
+            actor_id="persona-daily-cycle",
+            applicable_data={"market": "TW"},
+            deliver_now=True,
+        )
+        assert replay["already_present"] is True
+        assert replay["delivery_status"] == "delivered"
+    assert harness_owner.read("p-events")["events"] == events_before_replay
+
+    # Verify FIFO eviction on _archive_delivered_tool_experience at max_entries.
+    fifo_ledger: dict[str, Any] = {}
+    for idx in range(5):
+        _archive_delivered_tool_experience(
+            fifo_ledger,
+            f"eid-{idx}",
+            {"status": "delivered", "payload": {"source_event_id": f"eid-{idx}", "tool_experience": {}}},
+            max_entries=3,
+        )
+    assert list(fifo_ledger.keys()) == ["eid-2", "eid-3", "eid-4"]
+

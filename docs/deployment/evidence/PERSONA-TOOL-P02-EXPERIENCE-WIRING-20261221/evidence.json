@@ -20,7 +20,7 @@
     "base_commit": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
     "initial_branch_base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
     "merge_refresh_commit": "f4f499114709091fda706c785799bfc31ffc779e",
-    "previous_reopened_head": "020e537ba307bb805c9172b2289d4b542bc99b1a"
+    "previous_reopened_head": "ce876974f9e38ae0702794a5f64921c90328d4bd"
   },
   "changes": {
     "services/control-plane/persona/main.py": [
@@ -37,7 +37,9 @@
       "Added _validate_memory_api_url() rejecting missing/non-http(s) schemes, control/whitespace chars, missing hostname, and invalid ports with bounded reason='memory_api_url_invalid' in both _resolve_tool_experience_reader_config and read_canonical_tool_experiences_http; wrapped Request construction and caught http.client.HTTPException (including IncompleteRead) as memory_http_protocol_error:<ExcType> with resp_status (added HTTPException to read_canonical_tool_experiences_http_with_status); cleared/recorded fallback errors in build_cycle_tool_experience_reader.",
       "Added _canonical_result_from_stored_outbox_row() so PersistentToolExperienceOwner.synthesize_and_deliver returns the stored canonical payload/outcome on delivered replays (including concurrent insert races) and pending retries (offline or delivered on retry), preventing context-drift mismatches with Memory.",
       "Added _select_cycle_synthesis_tools() in build_cycle_tool_experience_writer to prioritize eligible new (tier 0) and pending retry (tier 1) tools over delivered replays (tier 2) and held history (tier 3), ordered by recency desc then tool_id asc and capped at MAX_CYCLE_SYNTHESIS_TOOLS=8.",
-      "Added build_cycle_tool_experience_writer deriving cycle-stable hypothesis_class, applicable_data, and adverse-only market_regime_context (never keying source_event_id on volatile packet_id)."
+      "Added build_cycle_tool_experience_writer deriving cycle-stable hypothesis_class, applicable_data, and adverse-only market_regime_context (never keying source_event_id on volatile packet_id).",
+      "Added durable bounded delivered-experience ledger (TOOL_EXPERIENCE_DELIVERED_LEDGER_KEY='tool_experience_delivered', MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128) archiving compact canonical metadata (source_event_id, tenant/persona/tool/hypothesis scope, outcome, recommendation, confounders, promotion flag, confidence/cue/lesson/summary/tags/expires_at/harness_version, receipt) whenever delivered outbox rows are evicted (never archiving pending rows), so post-eviction and post-restart replays perform 0 CAS writes, 0 sender calls, and return exact canonical outcomes under context drift; wired into synthesize_and_deliver (fast path + inside _reduce) and _select_cycle_synthesis_tools (tier 2).",
+      "Added _prune_tool_experience_events() enforcing MAX_TOOL_EXPERIENCE_EVENTS=40 on action=='tool_experience_queued' entries only during enqueue inside _reduce, preserving chronological order and 100% of all non-tool harness events (initialized, proposed, shadow_compared, observed, never_again)."
     ],
     "services/persona/test_tool_experience.py": [
       "Updated test_production_startup_injects_tool_experience_writer_and_preserves_http_reader_fallback to assert both writer and dedicated HTTP reader are wired and that tool_experience_reader=None still preserves CycleOwners' built-in HTTP fallback.",
@@ -45,7 +47,9 @@
       "Upgraded test_startup_wired_owner_integration_fixed_outcomes_idempotency_recall_and_isolation to realistic split 0o400 token files matching docker-compose.yml:2282-2288 and scripts/issue_dev_paper_principals.py:215-225 using the real startup OwnerPortEnvView, verifying live 403 cross-checks (persona-svc cannot read; persona_session cannot write), Day N writes, 0-CAS-write replay, Day N+1 recall, and cross-persona/cross-tenant isolation.",
       "Added test_outbox_atomic_capacity_bound_under_memory_outage_and_recovery verifying 40-pending atomic refusal (0 committed compare_and_set writes when deliver_now=False; <=4 drain attempts when deliver_now=True; cycle writer returns degraded tool_experience_outbox_full; non-tool harness row preserved) and clean recovery once Memory returns with 0 pending rows dropped.",
       "Added test_cycle_writer_prioritizes_eligible_new_work_over_held_and_replayed_history_with_recall proving 8 alphabetically-earlier held tools and 8 delivered tools cannot starve eligible new tools (research.statsmodels.ols, z_new_tool) while keeping writes bounded at 8 and verifiable via next-cycle recall.",
-      "Added test_replay_and_pending_retry_preserve_canonical_outcome_under_context_drift proving adverse_market->observe={} replays (0 CAS writes) and pending retries (offline & delivered) preserve canonical outcome 'confounded' matching Memory with 0 duplicate writes."
+      "Added test_replay_and_pending_retry_preserve_canonical_outcome_under_context_drift proving adverse_market->observe={} replays (0 CAS writes) and pending retries (offline & delivered) preserve canonical outcome 'confounded' matching Memory with 0 duplicate writes.",
+      "Added test_delivered_eviction_and_restart_preserve_dedup_canonical_outcome_and_pending_retry reproducing Codex's 41-tool/82-work scenario (server_id per tool, max 8 tools/cycle, rounds 1-6 adverse_market=True, restart from JSON, rounds 7-9 observe={}), proving 41 total sender calls, 41 Memory entries, 0 CAS writes/0 sender calls on post-eviction/restart replays, canonical 'confounded' outcomes preserved (including direct replay of the evicted tool), outbox capped at 40, queued events capped at 40, and pending tool-41 retry preserved across eviction.",
+      "Added test_tool_experience_events_bounded_preserving_other_harness_history interleaving non-tool harness markers while queuing 45 tool experiences, asserting only newest 40 tool_experience_queued events are kept in order, 100% of other harness events remain unmodified in exact relative order, replays append 0 events, and _archive_delivered_tool_experience enforces FIFO eviction at max_entries."
     ],
     "forbidden_files_untouched": [
       "services/persona/persona_cycle_controller.py",
@@ -59,33 +63,79 @@
     "new_storage_tables": 0,
     "new_files_or_queues": 0,
     "measured_local_bytes": {
-      "writeback_payload_bytes": 2618,
-      "tool_experience_bytes": 1409,
+      "serialization_format": "compact UTF-8 JSON (ensure_ascii=False, sort_keys=True, separators=(',', ':'))",
+      "typical_2_works_harness_v1": {
+        "tool_experience_nested_bytes": 1447,
+        "writeback_payload_bytes": 2674,
+        "outbox_row_delivered_bytes": 3131,
+        "memory_entry_row_bytes": 3137,
+        "memory_receipt_bytes": 371,
+        "delivered_ledger_entry_bytes": 1539,
+        "tool_experience_queued_event_bytes": 226
+      },
+      "heavy_16_works_165char_work_refs_harness_v1": {
+        "tool_experience_nested_bytes": 4195,
+        "writeback_payload_bytes": 8166,
+        "outbox_row_delivered_bytes": 8623,
+        "memory_entry_row_bytes": 11731,
+        "delivered_ledger_entry_bytes": 1547
+      },
+      "near_8192_nested_cap_accepted": {
+        "tool_experience_nested_bytes": 7893,
+        "writeback_payload_bytes": 15149,
+        "outbox_row_delivered_bytes": 15606,
+        "memory_entry_row_bytes": 18908,
+        "delivered_ledger_entry_bytes": 2727,
+        "tool_experience_queued_event_max_bytes": 366
+      },
+      "ooda_writeback_summary_bytes": {
+        "1_tool": 689,
+        "3_tools": 1591,
+        "8_tools_typical": 3846,
+        "8_tools_worst_case": 5794
+      },
       "readback_diagnostic_dict_bytes": "75-95 (in-memory/packet field only when unavailable)",
-      "archive_expired_check": "archived_count=1, total_retained=1, active=0"
+      "archive_expired_check": "archived_count=1, total_retained=1, active=0",
+      "cap_scope_note": "MAX_TOOL_EXPERIENCE_BYTES=8192 in learn_feedback_writeback.py:822 restricts only the nested tool_experience object, NOT the outer writeback payload, outbox row, or PersonaMemoryEntry row."
     },
     "writers": [
       {
         "target": "memory.persona_memory_entries (existing, persona_private, persona_only=true; 0 institutional writes)",
         "cadence": "Event-driven at end of Persona daily_cycle (<= MAX_CYCLE_SYNTHESIS_TOOLS=8 tools/cycle) when >= MIN_REAL_WORKS_FOR_EXPERIENCE=2 real works exist; 0 new schedulers.",
-        "hosted_scale_count_and_bytes": "3 enrolled dev personas x ~1-3 synthesized experiences/persona/day (hard cap <= 8/cycle) x ~2.6-2.9 KB typical (8192 B hard cap) = <= ~9-26 KB/day typical (<= ~70 KB/day at 8 tools x ~2.9 KB; <= ~196 KB/day at 8 tools x 8192 B cap). Active working set over 90-day TTL: ~0.8-2.3 MB typical across 3 personas.",
-        "growth_per_day": "Active working set stabilizes after 90-day TTL via soft-archiving/supersession. Physical table growth does NOT reach 0 B/day because PersonaMemoryStore.archive_expired() and supersede() retain rows physically (empirically archived_count=1, total_retained=1, active=0); gross physical growth continues at <= ~9-26 KB/day typical (<= ~70 KB/day at 3 KB/entry, <= ~196 KB/day at 8192 B cap) until physical compaction/purge is added under RC3 WP3.1.",
-        "caps": "MAX_TOOL_EXPERIENCE_BYTES=8192/entry, MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_EXPERIENCE_SOURCE_REFS=16, MAX_CYCLE_SYNTHESIS_TOOLS=8, idempotent deterministic source_event_id.",
+        "hosted_scale_count_and_bytes": "3 enrolled dev personas x ~1-3 synthesized experiences/persona/day (hard cap <= 8/cycle). Measured compact UTF-8 row size (PersonaMemoryEntry.to_dict()): 3,137 B typical (2 works), 11,731 B heavy realistic (16 works, 165-char work_refs), 18,908 B near-cap accepted (nested tool_experience=7,893 B under 8,192 B cap; ~19.2 KB theoretical if nested hits 8,192 B). Daily volume: ~9.4-28.2 KB/day typical (up to ~75 KB/day at 8 tools x 3.1 KB); ~35-106 KB/day heavy (up to ~282 KB/day at 8 tools/cycle); up to ~454-461 KB/day theoretical max (3 personas x 8 tools x ~18.9-19.2 KB). Active working set over 90-day TTL: ~0.85-2.5 MB typical, ~3.2-9.5 MB heavy, <= ~40.8 MB theoretical max.",
+        "growth_per_day": "Active working set stabilizes after 90-day TTL via soft-archiving/supersession. Physical table growth does NOT reach 0 B/day because PersonaMemoryStore.archive_expired() and supersede() retain rows physically (empirically archived_count=1, total_retained=1, active=0); gross physical growth continues at ~9.4-28.2 KB/day typical (~35-106 KB/day heavy, <= ~454-461 KB/day theoretical near-cap max) until physical compaction/purge is added under RC3 WP3.1.",
+        "caps": "MAX_TOOL_EXPERIENCE_BYTES=8192/entry (nested tool_experience object only; learn_feedback_writeback.py:822), MAX_EXPERIENCE_SUMMARY_CHARS=512, MAX_EXPERIENCE_SOURCE_REFS=16, MAX_CYCLE_SYNTHESIS_TOOLS=8, idempotent deterministic source_event_id.",
         "cleanup": "90-day TTL (DEFAULT_EXPERIENCE_TTL_DAYS=90) soft-archived by PersonaMemoryStore.archive_expired() plus same-persona supersession; physical row purge/compaction is outside P02 and tracked under RC3 WP3.1."
       },
       {
         "target": "persona.personas metadata.persona_harness.outbox (existing)",
-        "cadence": "Event-driven on new source_event_id only; idempotent replays perform 0 CAS writes.",
-        "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 40 retained tool-experience outbox rows/persona x ~2.6-3 KB typical = <= ~120 KB/persona (<= ~360 KB total).",
-        "growth_per_day": "Normal steady-state: <= ~26 KB/day typical before cap, 0 B/day net once MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 is reached by pruning oldest delivered rows. Under Memory outage: hard atomic admission cap stays strictly at 40 tool-experience rows/persona (0 pending rows dropped); at 40 undelivered rows new admissions run one bounded 4-intent drain attempt (if deliver_now=True) and otherwise refuse atomically with ToolExperienceError('tool_experience_outbox_full', 503) and 0 committed CAS writes. Recovers automatically when Memory returns.",
+        "cadence": "Event-driven on new source_event_id only; idempotent replays (in outbox or tool_experience_delivered ledger) perform 0 CAS writes.",
+        "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 40 retained tool-experience outbox rows/persona. Measured compact UTF-8 row size: 3,131 B typical (2 works), 8,623 B heavy (16 works, 165-char refs), 15,606 B near-cap accepted. Per persona: <= ~125 KB typical, <= ~345 KB heavy, <= ~624 KB near-cap. Across 3 personas: <= ~376 KB typical, <= ~1.03 MB heavy, <= ~1.87 MB near-cap.",
+        "growth_per_day": "Before cap: ~9.4-28.2 KB/day typical across 3 personas. Steady-state: 0 B/day net once MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 is reached (evicted delivered rows archive into compact tool_experience_delivered ledger). Under Memory outage: hard atomic admission cap stays strictly at 40 tool-experience rows/persona (0 pending rows dropped); at 40 undelivered rows new admissions run one bounded 4-intent drain attempt (if deliver_now=True) and otherwise refuse atomically with ToolExperienceError('tool_experience_outbox_full', 503) and 0 committed CAS writes. Recovers automatically when Memory returns.",
         "caps": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 per persona enforced atomically inside try_metadata_cas.",
-        "cleanup": "Synchronous write-time pruning of oldest delivered tool-experience intents in _prune_tool_experience_outbox() and pre-insert admission enforcement inside _reduce; pending rows are never dropped."
+        "cleanup": "Synchronous write-time eviction of delivered tool-experience intents inside _reduce / _prune_tool_experience_outbox() into the compact delivered ledger; pending rows are never dropped or archived."
+      },
+      {
+        "target": "persona.personas metadata.persona_harness.tool_experience_delivered (compact dedup/outcome ledger inside existing persona.personas metadata)",
+        "cadence": "Event-driven only when a delivered tool-experience outbox row is evicted at MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40; 0 writes on normal inserts below cap or on idempotent replays.",
+        "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 128 compact ledger entries/persona (combined dedup window = 40 outbox + 128 ledger = 168 delivered entries, exceeding MAX_WORK_SUMMARIES_PER_PERSONA=100). Measured compact UTF-8 entry size: 1,539 B typical (2 works), 1,547 B heavy (16 works), 2,727 B near-cap. Per persona: <= ~197 KB typical, <= ~349 KB near-cap. Across 3 personas: <= ~591 KB typical, <= ~1.05 MB near-cap.",
+        "growth_per_day": "0 B/day while outbox has <= 40 rows; up to ~4.6-13.9 KB/day typical (3-9 evictions/day) while filling ledger; 0 B/day net once MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128 is reached.",
+        "caps": "MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES=128 per persona (FIFO eviction in _archive_delivered_tool_experience; note write_owner.py persists JSON with sort_keys=True, so post-reload dict keys are lexicographically ordered while count remains strictly capped at 128).",
+        "cleanup": "Synchronous write-time FIFO eviction at cap inside _archive_delivered_tool_experience()."
+      },
+      {
+        "target": "persona.personas metadata.persona_harness.events (tool_experience_queued entries only inside existing persona.personas metadata)",
+        "cadence": "Event-driven on new source_event_id enqueue only (0 events appended on delivered/ledger replays or pending retries).",
+        "hosted_scale_count_and_bytes": "3 enrolled dev personas x <= 40 tool_experience_queued events/persona. Measured compact UTF-8 event size: 226 B typical, 366 B worst-case (120-char tool_id). Per persona: <= ~9.0 KB typical, <= ~14.6 KB worst-case. Across 3 personas: <= ~27.1 KB typical, <= ~43.9 KB worst-case.",
+        "growth_per_day": "Before cap: 3 personas x 1-8 new queued events/day x 226-366 B = ~0.68-8.8 KB/day. Steady-state: 0 B/day net once MAX_TOOL_EXPERIENCE_EVENTS=40 is reached. All non-tool harness events (initialized, proposed, shadow_compared, observed, never_again) are untouched and preserved in exact order.",
+        "caps": "MAX_TOOL_EXPERIENCE_EVENTS=40 per persona scoped strictly to action=='tool_experience_queued'.",
+        "cleanup": "Synchronous write-time pruning in _prune_tool_experience_events() drops only the oldest tool_experience_queued entries in place while leaving all other harness history intact."
       },
       {
         "target": "ooda_packets.jsonl incremental fields (existing cycle.tool_experience_writeback, observe_bundle.tool_experience_readback)",
         "cadence": "At most 1 entry per daily cycle run per enrolled persona (3 runs/day at hosted dev scale).",
-        "hosted_scale_count_and_bytes": "3 runs/day x (~400-1500 B writeback summary + ~0-95 B unavailable readback diagnostic) = ~1.2-4.8 KB/day total.",
-        "growth_per_day": "<= ~4.8 KB/day incremental inside existing OODA packet journal.",
+        "hosted_scale_count_and_bytes": "Measured compact UTF-8 writeback summary: 689 B (1 tool), 1,591 B (3 tools), 3,846 B (8 typical tools), 5,794 B (8 worst-case tools with 120-char tool_id and 120-char delivery_error); plus 0-95 B unavailable readback diagnostic. Across 3 runs/day: ~2.1-4.8 KB/day typical (1-3 tools), ~11.5 KB/day (8 typical tools), <= ~17.7 KB/day worst-case.",
+        "growth_per_day": "~2.1-4.8 KB/day typical (1-3 tools), ~11.5 KB/day at 8 typical tools, <= ~17.7 KB/day worst-case incremental inside existing OODA packet journal.",
         "caps": "MAX_CYCLE_SYNTHESIS_TOOLS=8 per writeback summary; bounded machine-code reason <= 120 chars; no tokens/headers/raw bodies.",
         "cleanup": "Existing OODA packet store 30-day / 1000-record write-time retention."
       },
@@ -101,7 +151,7 @@
     "storage_manifest_registration_deferred": {
       "deferred": true,
       "reason": "Task brief forbids editing docs/operations/storage-manifest.json in P02 to avoid merge conflicts with parallel P01/P03 tasks.",
-      "followup_action": "Register the above runtime budget deltas under memory.persona_memory_entries (including physical vs active retention note), persona.personas metadata.persona_harness.outbox, and ooda_packets.jsonl in a unified follow-up PR after P01/P02/P03 merge."
+      "followup_action": "Register the above runtime budget deltas under memory.persona_memory_entries (including physical vs active retention note and 8192 B nested-only cap note), persona.personas metadata.persona_harness.outbox, persona.personas metadata.persona_harness.tool_experience_delivered, persona.personas metadata.persona_harness.events (tool_experience_queued bounded retention), and ooda_packets.jsonl in a unified follow-up PR after P01/P02/P03 merge."
     }
   },
   "local_verification": {
@@ -109,22 +159,22 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "11 passed in 9.12s"
+        "result": "13 passed in 33.88s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_owner_port_health.py services/persona/test_case_file_outcomes.py services/persona/test_persona_demand_discovery.py services/persona/test_tool_lifecycle_governance.py services/persona/test_harness.py services/persona/test_harness_adoption.py services/persona/test_harness_shadow_eval.py services/persona/test_harness_cycle.py",
         "exit_code": 0,
-        "result": "177 passed, 23 warnings in 93.95s"
+        "result": "177 passed, 23 warnings in 102.56s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m py_compile services/control-plane/persona/main.py services/persona/tool_experience.py services/persona/test_tool_experience.py && git diff --check origin/dev",
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m py_compile services/control-plane/persona/main.py services/persona/tool_experience.py services/persona/test_tool_experience.py && .venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221/evidence.json >/dev/null && git diff --check origin/dev",
         "exit_code": 0,
-        "result": "ALL GUARDS PASSED (storage manifest entries=397, bounded=50, failures=[]; test inventory ok; wall-clock ok; ci_stage0 valid target_count=22; py_compile ok; diff --check clean)"
+        "result": "ALL GUARDS PASSED (storage manifest entries=397, bounded=50, failures=[]; test inventory ok; wall-clock ok; ci_stage0 valid target_count=22; py_compile ok; evidence.json valid; diff --check clean after trimming trailing EOF blank line in test_tool_experience.py)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -c '<PersonaMemoryStore.archive_expired physical retention probe>'",
+        "command": ".venv-pantheon/bin/python3 -c '<compact UTF-8 serialized size measurement probe across typical 2-work, heavy 16-work/165-char refs, near-8192-nested-cap, ledger, queued events, and 1/3/8-tool writeback summaries>'",
         "exit_code": 0,
-        "result": "payload_bytes=2618, tool_exp_bytes=1409, archived_count=1, total_retained=1, active=0"
+        "result": "TYPICAL_2W: te=1447 payload=2674 outbox=3131 mem=3137 receipt=371 ledger=1539 event=226; HEAVY_16W_165CHAR: te=4195 payload=8166 outbox=8623 mem=11731 ledger=1547; NEAR_CAP_ACCEPTED: te=7893 payload=15149 outbox=15606 mem=18908 ledger=2727 event=366; WB_SUMMARY: 1_tool=689 3_tool=1591 8_tool_norm=3846 8_tool_worst=5794"
       }
     ]
   },
@@ -140,6 +190,8 @@
     "Invalid Memory API URL ('127.0.0.1:8000', 'ftp://127.0.0.1:8000') -> observe['tool_experiences'] absent, {status:'unavailable', reason:'memory_api_url_invalid'} across wired reader, direct helper (http_status=None), and built-in CycleOwners fallback.",
     "8 held tools (1 work each) + 8 delivered tools alphabetically ahead of eligible new tools -> eligible new tools prioritized first (bounded at 8/cycle) and recalled next cycle.",
     "Delivered replay and pending retry after context drift (adverse_market=True -> observe={}) -> canonical stored outcome 'confounded' preserved (never recomputed to 'hurt'), 0 CAS writes on delivered replay, 0 duplicate Memory entries.",
+    "41 distinct tools (82 distinct works, server_id per tool, max 8 tools/cycle) with rounds 1-6 adverse_market=True, full owner restart from JSON, and rounds 7-9 observe={} -> exactly 41 sender calls, 41 Memory entries, 0 CAS writes/0 sender calls on post-eviction/restart replays, canonical 'confounded' outcome preserved (including direct replay of evicted tool), outbox capped at 40, delivered ledger holds evicted rows (cap 128), tool_experience_queued events capped at 40; adding pending tool-41 during sender outage evicts a delivered row to ledger while preserving tool-41 pending retry and recovering cleanly under drift (42 total sender calls/Memory entries).",
+    "45 distinct tool enqueues interleaved with initialized/proposed/shadow_compared/observed/never_again harness events -> tool_experience_queued kept strictly at newest 40 in chronological order, 100% of other harness history preserved unmodified in exact relative order, replays append 0 events, and _archive_delivered_tool_experience enforces FIFO eviction at max_entries.",
     "Valid empty HTTP 200 {'hits':[]} -> status:'ok', reason:None, http_status:200, entries:[], no unavailable diagnostic recorded.",
     "Unreachable localhost port -> observe['tool_experiences'] absent, reason starts with 'memory_transport_unavailable:'.",
     "Memory outage with 40 pending tool-experience outbox rows -> deliver_now=False raises ToolExperienceError('tool_experience_outbox_full', 503) with 0 committed compare_and_set writes; deliver_now=True attempts <=4 drains and keeps count=40 (0 pending rows dropped); cycle writer returns status:'degraded', reason:'tool_experience_outbox_full'; recovers cleanly when Memory returns.",
