@@ -1095,6 +1095,7 @@ def build_trader_paper_book_readback(
             _clean(provisioned_binding.get("persona_id")),
             _clean(provisioned_binding.get("servant_persona_id")),
             _clean(provisioned_binding_meta.get("persona_id")),
+            _clean(provisioned_binding_meta.get("servant_persona_id")),
         )
         if val
     }

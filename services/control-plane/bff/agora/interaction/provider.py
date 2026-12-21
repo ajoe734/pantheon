@@ -777,6 +777,7 @@ def hydrate_persona_operating_context(
                 active_rb.get("persona_id"),
                 active_rb.get("servant_persona_id"),
                 rb_meta.get("persona_id"),
+                rb_meta.get("servant_persona_id"),
                 rb_meta.get("sponsor_persona_id"),
             )
             if val and str(val).strip()

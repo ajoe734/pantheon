@@ -4114,3 +4114,443 @@ def test_review_r4_currency_scan_covers_account_facts_and_all_active_position_so
             assert pos["pnl_status"] == "unavailable", f"{container}: pos status={pos['pnl_status']}"
             assert pos["pnl_unavailable_reason"] == "mixed_currency_without_fx"
             assert pos["realized_pnl"] is None and pos["unrealized_pnl"] is None
+
+
+def test_review_r5_same_timestamp_conflicting_pnl_snapshots_fail_closed_both_orders() -> None:
+    """PR #9103 R5 Finding 1: same-timestamp conflicting pnl_snapshots fail closed in both arrival orders."""
+    import copy
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import heartbeat
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    def _project_two_snapshots(
+        pnl_pair: tuple[float, float],
+        *,
+        event_ids: tuple[str, str] = ("pnl-snap-a", "pnl-snap-b"),
+    ) -> dict:
+        store = RuntimeSummaryProjectionStore(None)
+        book_facts = {
+            "initial_cash": 100_000.0,
+            "cash": 100_095.0,
+            "fill_count": 1,
+            "ledger_revision": 5,
+            "realized_pnl": 100.0,
+            "total_costs": 5.0,
+            "positions": [],
+            "binding_lineage": [binding_id],
+            "turnover_by_session": {"2026-12-12": 21_400.0},
+            "unavailable_reason": None,
+        }
+        hb = heartbeat(book_facts, n=1, at="2026-12-12T02:00:00Z", binding=binding_id)
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+        for ev_id, pnl_val in zip(event_ids, pnl_pair):
+            equity_val = 100_000.0 + pnl_val
+            store.project_event(
+                {
+                    "event_id": ev_id,
+                    "event_type": "pnl_snapshot",
+                    "created_at": "2026-12-12T02:01:00Z",
+                    "pnl_as_of": "2026-12-12T02:01:00Z",
+                    "tenant_id": tenant_id,
+                    "runtime_id": runtime_id,
+                    "capital_pool_id": pool_id,
+                    "persona_id": persona_id,
+                    "binding_id": binding_id,
+                    "deployment_stage": "paper",
+                    "environment": "paper",
+                    "metrics": {
+                        "pnl": pnl_val,
+                        "portfolio_value": equity_val,
+                        "cash": equity_val,
+                        "initial_cash": 100_000.0,
+                        "fill_count": 1,
+                        "pnl_currency": "TWD",
+                        "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                        "valuation_mark_count": 0,
+                    },
+                    "metadata": {
+                        "valuation_method": "fill_cash_ledger_mark_to_market",
+                        "mark_refs": [],
+                    },
+                }
+            )
+        raw = copy.deepcopy(next(iter(store._summaries.values())))
+        raw["persona_id"] = persona_id
+        raw["runtime_binding_id"] = binding_id
+        return raw
+
+    # Conflicting same-timestamp observations must fail closed regardless of arrival order.
+    for order_label, pair in (("95_then_900", (95.0, 900.0)), ("900_then_95", (900.0, 95.0))):
+        raw = _project_two_snapshots(pair)
+        obs_list = raw["quarter_equity_observations"]
+        assert len(obs_list) == 2
+        assert all(obs.get("status") == "known" for obs in obs_list)
+
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, reason, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "unavailable", f"{order_label}/{reader_label}: status={status}"
+            assert reason == "conflicting_valuation_observation", f"{order_label}/{reader_label}: reason={reason}"
+            assert rp is None and up is None and tp is None, f"{order_label}/{reader_label}: leaked pnl=({rp}, {up}, {tp})"
+        assert bt["unavailable_reason"] == "conflicting_valuation_observation"
+
+    # Equal replay (via projection store) must stay available.
+    replay_raw = _project_two_snapshots((95.0, 95.0), event_ids=("pnl-rep-1", "pnl-rep-2"))
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, replay_raw, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert pm_sum["ledger_pnl_status"] == "available"
+    assert pm_sum["realized_pnl"] == 95.0 and pm_sum["unrealized_pnl"] == 0.0 and pm_sum["total_pnl"] == 95.0
+    assert ti["ledger_pnl_status"] == "available"
+    assert ti["realized_pnl"] == 95.0 and ti["unrealized_pnl"] == 0.0 and ti["pnl"] == 95.0
+    assert bt["ledger_pnl_status"] == "available"
+    assert bt["realized_pnl"] == 95.0 and bt["unrealized_pnl"] == 0.0 and bt["pnl"] == 95.0
+
+    # Equal replay differing only in event_id and mark source_ref provenance must collapse cleanly.
+    mark_replay = _build_real_ledger_summary(
+        gross_realized=100.0, total_costs=5.0, rows=(), total_pnl=95.0, event_time="2026-12-12T02:01:00Z"
+    )
+    mark_replay["quarter_equity_observations"] = [
+        {
+            "runtime_id": runtime_id,
+            "binding_id": binding_id,
+            "event_id": "ev-prov-1",
+            "status": "known",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "as_of": "2026-12-12T02:01:00Z",
+            "initial_cash": 100_000.0,
+            "equity": 100_095.0,
+            "pnl": 95.0,
+            "fill_count": 1,
+            "currency": "TWD",
+            "period_start_at": "2026-10-01T00:00:00Z",
+            "mark_refs": [
+                {
+                    "symbol": "2330.TW",
+                    "price": 1000.0,
+                    "quote_currency": "TWD",
+                    "as_of": "2026-12-12T02:01:00Z",
+                    "source_ref": "bars:src-a",
+                }
+            ],
+        },
+        {
+            "runtime_id": runtime_id,
+            "binding_id": binding_id,
+            "event_id": "ev-prov-2",
+            "status": "known",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "as_of": "2026-12-12T02:01:00Z",
+            "initial_cash": 100_000.0,
+            "equity": 100_095.0,
+            "pnl": 95.0,
+            "fill_count": 1,
+            "currency": "TWD",
+            "period_start_at": "2026-10-01T00:00:00Z",
+            "mark_refs": [
+                {
+                    "symbol": "2330.TW",
+                    "price": 1000.0,
+                    "quote_currency": "TWD",
+                    "as_of": "2026-12-12T02:01:00Z",
+                    "source_ref": "bars:src-b",
+                }
+            ],
+        },
+    ]
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, mark_replay, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert pm_sum["ledger_pnl_status"] == "available" and pm_sum["total_pnl"] == 95.0
+    assert ti["ledger_pnl_status"] == "available" and ti["pnl"] == 95.0
+    assert bt["ledger_pnl_status"] == "available" and bt["pnl"] == 95.0
+
+    # Legitimate lineage: forward binding rb-parity-2 with lineage (rb-parity-1, rb-parity-2).
+    binding_v2 = {**binding, "runtime_binding_id": "rb-parity-2"}
+    lineage_two_obs = _build_real_ledger_summary(
+        binding_id="rb-parity-2",
+        binding_lineage=("rb-parity-1", "rb-parity-2"),
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+        event_time="2026-12-12T02:01:00Z",
+    )
+    lineage_two_obs["quarter_equity_observations"].insert(
+        0,
+        {
+            "runtime_id": runtime_id,
+            "binding_id": "rb-parity-1",
+            "status": "known",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "as_of": "2026-12-12T02:00:00Z",
+            "initial_cash": 100_000.0,
+            "equity": 100_050.0,
+            "pnl": 50.0,
+            "fill_count": 1,
+            "currency": "TWD",
+            "period_start_at": "2026-10-01T00:00:00Z",
+        },
+    )
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding_v2, lineage_two_obs, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert pm_sum["ledger_pnl_status"] == "available"
+    assert pm_sum["realized_pnl"] == 95.0 and pm_sum["unrealized_pnl"] == 0.0 and pm_sum["total_pnl"] == 95.0
+    assert ti["ledger_pnl_status"] == "available"
+    assert ti["realized_pnl"] == 95.0 and ti["unrealized_pnl"] == 0.0 and ti["pnl"] == 95.0
+    assert bt["ledger_pnl_status"] == "available"
+    assert bt["realized_pnl"] == 95.0 and bt["unrealized_pnl"] == 0.0 and bt["pnl"] == 95.0
+
+    # Carried-forward single rb-parity-1 observation on rb-parity-2 lineage.
+    lineage_carried = _build_real_ledger_summary(
+        binding_id="rb-parity-2",
+        binding_lineage=("rb-parity-1", "rb-parity-2"),
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+        event_time="2026-12-12T02:00:00Z",
+    )
+    lineage_carried["quarter_equity_observations"][0]["binding_id"] = "rb-parity-1"
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding_v2, lineage_carried, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert pm_sum["ledger_pnl_status"] == "available"
+    assert pm_sum["realized_pnl"] == 95.0 and pm_sum["unrealized_pnl"] == 0.0 and pm_sum["total_pnl"] == 95.0
+    assert ti["ledger_pnl_status"] == "available"
+    assert ti["realized_pnl"] == 95.0 and ti["unrealized_pnl"] == 0.0 and ti["pnl"] == 95.0
+    assert bt["ledger_pnl_status"] == "available"
+    assert bt["realized_pnl"] == 95.0 and bt["unrealized_pnl"] == 0.0 and bt["pnl"] == 95.0
+
+
+def test_review_r5_external_observations_never_supply_currency_or_pnl() -> None:
+    """PR #9103 R5 Finding 2: foreign runtime/tenant/pool/lineage observations never supply currency or PnL."""
+    import copy
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+    base_twd = _build_real_ledger_summary(
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+        currency="TWD",
+        event_time="2026-12-12T02:00:00Z",
+    )
+    base_no_curr = _build_real_ledger_summary(
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+        currency=None,
+        event_time="2026-12-12T02:00:00Z",
+    )
+
+    def _obs(**overrides):
+        obs = {
+            "runtime_id": runtime_id,
+            "binding_id": binding_id,
+            "status": "known",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "as_of": "2026-12-12T02:00:00Z",
+            "initial_cash": 100_000.0,
+            "equity": 100_095.0,
+            "pnl": 95.0,
+            "fill_count": 1,
+            "currency": "TWD",
+            "period_start_at": "2026-10-01T00:00:00Z",
+        }
+        obs.update(overrides)
+        return obs
+
+    # 2a: currency=None baseline + same-time same-binding rt-other TWD obs must stay no_currency_fact.
+    no_curr_plus_rt_other = copy.deepcopy(base_no_curr)
+    no_curr_plus_rt_other["quarter_equity_observations"].append(
+        _obs(runtime_id="rt-other", currency="TWD")
+    )
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, no_curr_plus_rt_other, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    for label, status, reason, curr, rp, up, tp in (
+        ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+        ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+        ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+    ):
+        assert status == "unavailable", f"2a/{label}: status={status}"
+        assert reason == "no_currency_fact", f"2a/{label}: reason={reason}"
+        assert curr is None, f"2a/{label}: curr={curr}"
+        assert rp is None and up is None and tp is None, f"2a/{label}: leaked pnl=({rp}, {up}, {tp})"
+
+    # 2b: TWD baseline + same-time same-binding rt-other USD obs must stay available TWD 95.0.
+    twd_plus_rt_other_usd = copy.deepcopy(base_twd)
+    twd_plus_rt_other_usd["quarter_equity_observations"].append(
+        _obs(runtime_id="rt-other", currency="USD")
+    )
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, twd_plus_rt_other_usd, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    for label, status, curr, rp, up, tp in (
+        ("pm12", pm_sum["ledger_pnl_status"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+        ("provider", ti["ledger_pnl_status"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+        ("readback", bt["ledger_pnl_status"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+    ):
+        assert status == "available", f"2b/{label}: status={status}"
+        assert curr == "TWD", f"2b/{label}: curr={curr}"
+        assert rp == 95.0 and up == 0.0 and tp == 95.0, f"2b/{label}: pnl=({rp}, {up}, {tp})"
+
+    # 2c: baseline obs tenant_id="other" or capital_pool_id="other" with pnl=900 / equity=100900.
+    for field in ("tenant_id", "capital_pool_id"):
+        only_foreign = copy.deepcopy(base_twd)
+        only_foreign["quarter_equity_observations"][0].update(
+            {field: "other", "pnl": 900.0, "equity": 100_900.0}
+        )
+        only_foreign.pop("pnl", None)
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, only_foreign, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for label, status, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "unavailable", f"2c-only/{field}/{label}: status={status}"
+            assert up is None and tp is None, f"2c-only/{field}/{label}: leaked ({up}, {tp})"
+
+        with_foreign = copy.deepcopy(base_twd)
+        with_foreign["quarter_equity_observations"].append(
+            _obs(as_of="2026-12-12T02:05:00Z", pnl=900.0, equity=100_900.0, **{field: "other"})
+        )
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, with_foreign, snap=snap)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for label, status, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "available", f"2c-append/{field}/{label}: status={status}"
+            assert rp == 95.0 and up == 0.0 and tp == 95.0, f"2c-append/{field}/{label}: ({rp}, {up}, {tp})"
+
+    # 2d: ledger binding_lineage=["rb-parity-1"] while summary paper_account_lineage_binding_ids adds "rb-other".
+    only_rb_other = copy.deepcopy(base_twd)
+    only_rb_other["paper_account_lineage_binding_ids"] = ["rb-parity-1", "rb-other"]
+    only_rb_other["quarter_equity_observations"] = [
+        _obs(binding_id="rb-other", pnl=900.0, equity=100_900.0)
+    ]
+    only_rb_other.pop("pnl", None)
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, only_rb_other, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    for label, status, up, tp in (
+        ("pm12", pm_sum["ledger_pnl_status"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+        ("provider", ti["ledger_pnl_status"], ti["unrealized_pnl"], ti["pnl"]),
+        ("readback", bt["ledger_pnl_status"], bt["unrealized_pnl"], bt["pnl"]),
+    ):
+        assert status == "unavailable", f"2d-only/{label}: status={status}"
+        assert up is None and tp is None, f"2d-only/{label}: leaked ({up}, {tp})"
+
+    append_rb_other = copy.deepcopy(base_twd)
+    append_rb_other["paper_account_lineage_binding_ids"] = ["rb-parity-1", "rb-other"]
+    append_rb_other["quarter_equity_observations"].append(
+        _obs(binding_id="rb-other", as_of="2026-12-12T02:05:00Z", pnl=900.0, equity=100_900.0)
+    )
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, append_rb_other, snap=snap)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    for label, status, rp, up, tp in (
+        ("pm12", pm_sum["ledger_pnl_status"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+        ("provider", ti["ledger_pnl_status"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+        ("readback", bt["ledger_pnl_status"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+    ):
+        assert status == "available", f"2d-append/{label}: status={status}"
+        assert rp == 95.0 and up == 0.0 and tp == 95.0, f"2d-append/{label}: ({rp}, {up}, {tp})"
+
+
+def test_review_r5_binding_metadata_explicit_identity_conflicts_fail_closed_all_readers() -> None:
+    """PR #9103 R5 Finding 3: explicit metadata binding/runtime/persona conflicts fail closed in all 3 readers."""
+    import copy
+
+    snap = "2026-12-12T03:00:00Z"
+    base_binding = {
+        "runtime_id": "rt-parity-1",
+        "runtime_binding_id": "rb-parity-1",
+        "persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": "tenant-parity",
+    }
+    flat_raw = _build_real_ledger_summary(
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+    )
+
+    for meta_key, expected_reason in (
+        ("runtime_binding_id", "binding_mismatch"),
+        ("binding_id", "binding_mismatch"),
+        ("runtime_id", "account_runtime_mismatch"),
+        ("persona_id", "account_persona_mismatch"),
+    ):
+        mutated_binding = {**base_binding, "metadata": {meta_key: "other"}}
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(
+            mutated_binding, copy.deepcopy(flat_raw), snap=snap
+        )
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+
+        assert pm_sum["ledger_pnl_status"] == "unavailable", f"{meta_key}/pm12: status={pm_sum['ledger_pnl_status']}"
+        assert pm_sum["ledger_pnl_unavailable_reason"] == expected_reason, f"{meta_key}/pm12: reason={pm_sum['ledger_pnl_unavailable_reason']}"
+        assert pm_sum["realized_pnl"] is None and pm_sum["unrealized_pnl"] is None and pm_sum["total_pnl"] is None
+
+        assert ti["status"] == "unavailable", f"{meta_key}/provider: status={ti['status']}"
+        assert ti["ledger_pnl_status"] == "unavailable", f"{meta_key}/provider: ledger_status={ti['ledger_pnl_status']}"
+        assert ti["ledger_pnl_unavailable_reason"] == expected_reason, f"{meta_key}/provider: reason={ti['ledger_pnl_unavailable_reason']}"
+        assert ti["realized_pnl"] is None and ti["unrealized_pnl"] is None and ti["pnl"] is None
+
+        assert bt["available"] is False, f"{meta_key}/readback: available={bt['available']}"
+        assert bt["ledger_pnl_status"] == "unavailable", f"{meta_key}/readback: status={bt['ledger_pnl_status']}"
+        assert bt["ledger_pnl_unavailable_reason"] == expected_reason, f"{meta_key}/readback: reason={bt['ledger_pnl_unavailable_reason']}"
+        assert bt["unavailable_reason"] == expected_reason, f"{meta_key}/readback: unavailable_reason={bt['unavailable_reason']}"
+        assert bt["realized_pnl"] is None and bt["unrealized_pnl"] is None and bt["pnl"] is None

@@ -9,16 +9,17 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from services.control_plane.bff.management_read_models.trading_performance import (
     _extract_fill_ledger_realized_pnl,
-    _extract_known_ledger_observations,
     _extract_ledger_cash,
     _telemetry_is_explicitly_stale,
     binding_id_of,
     finite_number,
+    iso_z,
     normalize_iso_currency,
     normalize_zero,
     parse_rfc3339,
@@ -688,14 +689,17 @@ def _clean_ledger_id(value: Any) -> str:
 
 
 def explicit_binding_ids_of(record: Optional[Mapping[str, Any]]) -> set[str]:
-    """Return all explicit binding identifiers on a binding/book record."""
+    """Return all explicit binding identifiers on a binding/book record and its metadata."""
     if not isinstance(record, Mapping):
         return set()
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
     ids = {
         val
         for val in (
             _clean_ledger_id(record.get("runtime_binding_id")),
             _clean_ledger_id(record.get("binding_id")),
+            _clean_ledger_id(meta.get("runtime_binding_id")),
+            _clean_ledger_id(meta.get("binding_id")),
             binding_id_of(record),
         )
         if val
@@ -884,31 +888,264 @@ def _unavailable_ledger_pnl(
     }
 
 
+def _verified_lineage_binding_ids(
+    raw: Mapping[str, Any],
+    raw_facts: Optional[Mapping[str, Any]],
+    effective_bid: str,
+) -> Set[str]:
+    """Return authoritative binding lineage ids without widening via summary declarations."""
+    if isinstance(raw_facts, Mapping) and raw_facts.get("binding_lineage") is not None:
+        raw_lineage = raw_facts.get("binding_lineage")
+        if isinstance(raw_lineage, list):
+            return {
+                item.strip()
+                for item in raw_lineage
+                if isinstance(item, str) and item.strip()
+            }
+        return set()
+    allowed = set(record_lineage_binding_ids(raw))
+    if effective_bid:
+        allowed.add(effective_bid)
+    return allowed
+
+
+def _observation_matches_account_scope(
+    obs: Any,
+    *,
+    tenant_id: str = "",
+    runtime_id: str = "",
+    capital_pool_id: str = "",
+    persona_id: str = "",
+    binding_id: str = "",
+    allowed_binding_ids: Optional[Set[str]] = None,
+) -> bool:
+    """Return True iff an observation/mark/fill matches the account, runtime, and lineage scope."""
+    if not isinstance(obs, Mapping):
+        return False
+    obs_tenant = _clean_ledger_id(obs.get("tenant_id"))
+    if tenant_id and obs_tenant and obs_tenant != tenant_id:
+        return False
+    obs_runtime = _clean_ledger_id(obs.get("runtime_id"))
+    if runtime_id and obs_runtime and obs_runtime != runtime_id:
+        return False
+    obs_pools = {
+        _clean_ledger_id(obs.get(k))
+        for k in ("capital_pool_id", "pool_id")
+        if _clean_ledger_id(obs.get(k))
+    }
+    if len(obs_pools) > 1 or (capital_pool_id and obs_pools and capital_pool_id not in obs_pools):
+        return False
+    obs_personas = {
+        _clean_ledger_id(obs.get(k))
+        for k in ("persona_id", "servant_persona_id")
+        if _clean_ledger_id(obs.get(k))
+    }
+    if len(obs_personas) > 1 or (persona_id and obs_personas and persona_id not in obs_personas):
+        return False
+    obs_bids = {
+        _clean_ledger_id(obs.get(k))
+        for k in ("runtime_binding_id", "binding_id")
+        if _clean_ledger_id(obs.get(k))
+    }
+    if len(obs_bids) > 1:
+        return False
+    if obs_bids:
+        obs_bid = next(iter(obs_bids))
+        if allowed_binding_ids:
+            if obs_bid not in allowed_binding_ids:
+                return False
+        elif binding_id and obs_bid != binding_id:
+            return False
+    return True
+
+
+def _agora_mark_valuation_identity(raw_marks: Any) -> Any:
+    """Reduce mark_refs to a provenance-free valuation tuple."""
+    if raw_marks is None or raw_marks == []:
+        return ()
+    if not isinstance(raw_marks, list):
+        return ("raw", type(raw_marks).__name__, json.dumps(raw_marks, sort_keys=True, default=str))
+    normalized: Set[Any] = set()
+    for mark in raw_marks:
+        if not isinstance(mark, Mapping):
+            normalized.add((1, type(mark).__name__, json.dumps(mark, sort_keys=True, default=str)))
+            continue
+        raw_symbol = _clean_ledger_id(mark.get("symbol"))
+        price_num = finite_number(mark.get("price"))
+        price_key = (0, round(float(price_num), 6)) if price_num is not None else (1, repr(mark.get("price")))
+        as_of_dt = parse_rfc3339(mark.get("as_of"))
+        as_of_key = (0, iso_z(as_of_dt)) if as_of_dt is not None else (1, _clean_ledger_id(mark.get("as_of")))
+        curr_key = normalize_iso_currency(mark.get("quote_currency") or mark.get("currency"))
+        normalized.add((0, raw_symbol, price_key, as_of_key, curr_key))
+    return tuple(sorted(normalized))
+
+
+def _agora_observation_valuation_identity(sample: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """Compare same-timestamp observations by valuation identity, ignoring event_id and mark provenance."""
+    pnl_num = finite_number(sample.get("pnl"))
+    eq_num = finite_number(sample.get("equity"))
+    init_num = finite_number(sample.get("initial_cash"))
+    cash_num = finite_number(sample.get("cash"))
+    curr = normalize_iso_currency(
+        sample.get("currency") or sample.get("pnl_currency") or sample.get("ledger_currency")
+    )
+    if "fill_count" in sample:
+        raw_fc = sample.get("fill_count")
+        fill_key: Any = (isinstance(raw_fc, bool), raw_fc)
+    else:
+        fill_key = None
+    ps_raw = sample.get("period_start_at")
+    ps_dt = parse_rfc3339(ps_raw)
+    period_key: Optional[str] = iso_z(ps_dt) if ps_dt is not None else (_clean_ledger_id(ps_raw) or None)
+    obs_bid = _clean_ledger_id(sample.get("runtime_binding_id") or sample.get("binding_id"))
+    marks_key = _agora_mark_valuation_identity(sample.get("mark_refs"))
+    return (
+        round(float(pnl_num), 6) if pnl_num is not None else None,
+        round(float(eq_num), 6) if eq_num is not None else None,
+        round(float(init_num), 6) if init_num is not None else None,
+        round(float(cash_num), 6) if cash_num is not None else None,
+        curr,
+        fill_key,
+        period_key,
+        obs_bid,
+        marks_key,
+    )
+
+
+def _agora_observation_sort_key(sample: Mapping[str, Any]) -> Tuple[str, str]:
+    return (
+        str(sample.get("event_id") or ""),
+        json.dumps(dict(sample), sort_keys=True, separators=(",", ":"), default=str),
+    )
+
+
+def _extract_agora_known_ledger_observations(
+    raw: Mapping[str, Any],
+    *,
+    tenant_id: str = "",
+    runtime_id: str = "",
+    capital_pool_id: str = "",
+    persona_id: str = "",
+    binding_id: str = "",
+    allowed_binding_ids: Optional[Set[str]] = None,
+    snapshot_dt: Optional[datetime] = None,
+) -> Tuple[List[Tuple[datetime, Dict[str, Any]]], Optional[str], Optional[str]]:
+    """Extract account-scoped ledger observations and reject same-timestamp valuation conflicts."""
+    samples_by_at: Dict[datetime, Dict[str, Any]] = {}
+    identity_by_at: Dict[datetime, Tuple[Any, ...]] = {}
+    post_close_failure: Optional[str] = None
+    conflict_reason: Optional[str] = None
+
+    for obs in raw.get("quarter_equity_observations") or []:
+        if not _observation_matches_account_scope(
+            obs,
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=capital_pool_id,
+            persona_id=persona_id,
+            binding_id=binding_id,
+            allowed_binding_ids=allowed_binding_ids,
+        ):
+            continue
+        if obs.get("status") != "known":
+            reason = str(obs.get("reason") or "").strip()
+            if reason in {"marks_unavailable", "missing_market_marks"}:
+                post_close_failure = reason
+            continue
+        if obs.get("valuation_method") != "fill_cash_ledger_mark_to_market":
+            continue
+        at = parse_rfc3339(obs.get("as_of"))
+        if at is None:
+            continue
+        if snapshot_dt is not None and at > snapshot_dt:
+            continue
+        pnl = finite_number(obs.get("pnl"))
+        equity = finite_number(obs.get("equity") if obs.get("equity") is not None else obs.get("portfolio_value"))
+        initial_cash = finite_number(obs.get("initial_cash"))
+        if pnl is None or equity is None or initial_cash is None or initial_cash <= 0:
+            continue
+        if not math.isclose(equity, initial_cash + pnl, rel_tol=1e-9, abs_tol=1e-6):
+            continue
+        normalized = {**obs, "as_of": iso_z(at), "pnl": pnl, "equity": equity, "initial_cash": initial_cash}
+        val_id = _agora_observation_valuation_identity(normalized)
+        previous = samples_by_at.get(at)
+        if previous is not None:
+            if identity_by_at[at] != val_id:
+                conflict_reason = "conflicting_valuation_observation"
+            elif _agora_observation_sort_key(normalized) < _agora_observation_sort_key(previous):
+                samples_by_at[at] = normalized
+        else:
+            samples_by_at[at] = normalized
+            identity_by_at[at] = val_id
+
+    if conflict_reason is not None:
+        return [], post_close_failure, conflict_reason
+    ordered = sorted(samples_by_at.items(), key=lambda pair: pair[0])
+    return ordered, post_close_failure, None
+
+
 def _resolve_raw_telemetry_currency(
     raw: Mapping[str, Any],
     *,
+    tenant_id: Optional[str] = None,
+    runtime_id: Optional[str] = None,
+    capital_pool_id: Optional[str] = None,
+    persona_id: Optional[str] = None,
     binding_id: Optional[str] = None,
+    allowed_binding_ids: Optional[Set[str]] = None,
     latest_obs: Optional[Mapping[str, Any]] = None,
     facts: Optional[Mapping[str, Any]] = None,
     paper_account: Optional[Mapping[str, Any]] = None,
     snapshot_dt: Optional[datetime] = None,
 ) -> Tuple[Optional[str], str, Optional[str]]:
-    """Resolve currency from telemetry, summary, positions, cutoff-filtered observations, and ledger book."""
-    raw_for_currency: Mapping[str, Any] = raw
-    if snapshot_dt is not None:
-        filtered_raw: Dict[str, Any] = dict(raw)
-        raw_obs = raw.get("quarter_equity_observations")
-        if isinstance(raw_obs, list):
-            filtered_obs: List[Any] = []
-            for obs in raw_obs:
-                if not isinstance(obs, Mapping):
-                    continue
+    """Resolve currency from telemetry, summary, positions, scoped cutoff-filtered observations, and ledger book."""
+    clean_tenant = _clean_ledger_id(tenant_id)
+    clean_runtime = _clean_ledger_id(runtime_id)
+    clean_pool = _clean_ledger_id(capital_pool_id)
+    clean_persona = _clean_ledger_id(persona_id)
+    clean_bid = _clean_ledger_id(binding_id)
+    effective_allowed_bindings = (
+        allowed_binding_ids
+        if allowed_binding_ids is not None
+        else _verified_lineage_binding_ids(raw, facts, clean_bid)
+    )
+
+    filtered_raw: Dict[str, Any] = dict(raw)
+    raw_obs = raw.get("quarter_equity_observations")
+    if isinstance(raw_obs, list):
+        filtered_obs: List[Any] = []
+        for obs in raw_obs:
+            if not _observation_matches_account_scope(
+                obs,
+                tenant_id=clean_tenant,
+                runtime_id=clean_runtime,
+                capital_pool_id=clean_pool,
+                persona_id=clean_persona,
+                binding_id=clean_bid,
+                allowed_binding_ids=effective_allowed_bindings,
+            ):
+                continue
+            if snapshot_dt is not None:
                 obs_at = parse_rfc3339(obs.get("as_of"))
-                if obs_at is not None and obs_at <= snapshot_dt:
-                    filtered_obs.append(obs)
-            filtered_raw["quarter_equity_observations"] = filtered_obs
-        raw_last_fill = raw.get("last_fill")
-        if isinstance(raw_last_fill, Mapping):
+                if obs_at is None or obs_at > snapshot_dt:
+                    continue
+            filtered_obs.append(obs)
+        filtered_raw["quarter_equity_observations"] = filtered_obs
+    if effective_allowed_bindings:
+        filtered_raw["paper_account_lineage_binding_ids"] = sorted(effective_allowed_bindings)
+    raw_last_fill = raw.get("last_fill")
+    if isinstance(raw_last_fill, Mapping):
+        lf_scope_ok = _observation_matches_account_scope(
+            raw_last_fill,
+            tenant_id=clean_tenant,
+            runtime_id=clean_runtime,
+            capital_pool_id=clean_pool,
+            persona_id=clean_persona,
+            binding_id=clean_bid,
+            allowed_binding_ids=effective_allowed_bindings,
+        )
+        lf_after_cutoff = False
+        if snapshot_dt is not None:
             lf_at = parse_rfc3339(
                 raw_last_fill.get("at")
                 or raw_last_fill.get("occurred_at")
@@ -916,11 +1153,12 @@ def _resolve_raw_telemetry_currency(
                 or raw_last_fill.get("created_at")
             )
             if lf_at is not None and lf_at > snapshot_dt:
-                filtered_raw.pop("last_fill", None)
-        raw_for_currency = filtered_raw
+                lf_after_cutoff = True
+        if not lf_scope_ok or lf_after_cutoff:
+            filtered_raw.pop("last_fill", None)
 
     currency, currency_status, currency_reason = resolve_ledger_pnl_currency(
-        raw_for_currency, binding_id=binding_id or None
+        filtered_raw, binding_id=clean_bid or None
     )
     has_mixed = currency_status == "mixed"
     all_currencies: set[str] = set()
@@ -958,10 +1196,15 @@ def _resolve_raw_telemetry_currency(
     raw_marks_map = raw.get("_marks_by_symbol")
     if isinstance(raw_marks_map, Mapping):
         for mark in raw_marks_map.values():
-            if not isinstance(mark, Mapping):
-                continue
-            mark_bid = _clean_ledger_id(mark.get("binding_id"))
-            if binding_id and mark_bid and mark_bid != str(binding_id):
+            if not _observation_matches_account_scope(
+                mark,
+                tenant_id=clean_tenant,
+                runtime_id=clean_runtime,
+                capital_pool_id=clean_pool,
+                persona_id=clean_persona,
+                binding_id=clean_bid,
+                allowed_binding_ids=effective_allowed_bindings,
+            ):
                 continue
             _add_curr(mark.get("quote_currency"))
             _add_curr(mark.get("currency"))
@@ -996,12 +1239,8 @@ def _resolve_raw_telemetry_currency(
                 for candidate in (item.get("pnl_currency"), item.get("currency"), item.get("quote_currency")):
                     _add_curr(candidate)
 
-    lineage = record_lineage_binding_ids(raw)
-    for observation in raw_for_currency.get("quarter_equity_observations") or []:
+    for observation in filtered_raw.get("quarter_equity_observations") or []:
         if not isinstance(observation, Mapping) or observation.get("status") != "known":
-            continue
-        obs_bid = _clean_ledger_id(observation.get("binding_id"))
-        if binding_id and obs_bid and obs_bid != str(binding_id) and obs_bid not in lineage:
             continue
         if raw.get("pnl_at") and observation.get("as_of") and observation.get("as_of") != raw.get("pnl_at"):
             continue
@@ -1309,6 +1548,7 @@ def read_agora_ledger_pnl_facts(
                 binding_id=effective_bid or None,
             )
 
+    allowed_binding_ids = _verified_lineage_binding_ids(raw, raw_facts, effective_bid)
     valuation_failure = (
         raw.get("_valuation_failure") if isinstance(raw.get("_valuation_failure"), Mapping) else None
     )
@@ -1318,11 +1558,14 @@ def read_agora_ledger_pnl_facts(
         else None
     )
     snapshot_dt = parse_rfc3339(snapshot_at) if snapshot_at else None
-    raw_rt = _clean_ledger_id(raw.get("runtime_id"))
-    known_obs, obs_post_close_failure = _extract_known_ledger_observations(
+    known_obs, obs_post_close_failure, obs_conflict_reason = _extract_agora_known_ledger_observations(
         raw,
-        runtime_id=exp_runtime or raw_rt,
+        tenant_id=effective_tenant,
+        runtime_id=effective_runtime,
+        capital_pool_id=effective_pool,
+        persona_id=effective_persona,
         binding_id=effective_bid,
+        allowed_binding_ids=allowed_binding_ids,
         snapshot_dt=snapshot_dt,
     )
     if not valuation_failure_code and obs_post_close_failure:
@@ -1331,7 +1574,12 @@ def read_agora_ledger_pnl_facts(
 
     raw_currency, raw_currency_status, raw_currency_reason = _resolve_raw_telemetry_currency(
         raw,
+        tenant_id=effective_tenant or None,
+        runtime_id=effective_runtime or None,
+        capital_pool_id=effective_pool or None,
+        persona_id=effective_persona or None,
         binding_id=effective_bid or None,
+        allowed_binding_ids=allowed_binding_ids,
         latest_obs=latest_obs,
         facts=raw_facts,
         paper_account=pa,
@@ -1355,7 +1603,7 @@ def read_agora_ledger_pnl_facts(
     valuation_pnl_num = finite_number(latest_obs.get("pnl")) if latest_obs else None
     initial_cash = finite_number(latest_obs.get("initial_cash")) if latest_obs else None
     equity_num = finite_number(latest_obs.get("equity")) if latest_obs else None
-    if valuation_pnl_num is None:
+    if valuation_pnl_num is None and not obs_conflict_reason:
         raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
         if snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
             valuation_pnl_num = finite_number(raw.get("pnl"))
@@ -1509,7 +1757,12 @@ def read_agora_ledger_pnl_facts(
 
     currency, currency_status, currency_reason = _resolve_raw_telemetry_currency(
         raw,
+        tenant_id=effective_tenant or None,
+        runtime_id=effective_runtime or None,
+        capital_pool_id=effective_pool or None,
+        persona_id=effective_persona or None,
         binding_id=effective_bid or None,
+        allowed_binding_ids=allowed_binding_ids,
         latest_obs=latest_obs,
         facts=facts,
         paper_account=pa,
@@ -1567,6 +1820,18 @@ def read_agora_ledger_pnl_facts(
             currency_reason="currency_mismatch",
             valuation_pnl=valuation_pnl,
             initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    if obs_conflict_reason:
+        return _unavailable_ledger_pnl(
+            obs_conflict_reason,
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            ledger_revision=book_rev,
+            currency=currency,
+            currency_status=currency_status,
+            currency_reason=currency_reason,
         )
 
     net_realized, realized_reason = _extract_fill_ledger_realized_pnl(raw)
@@ -2219,16 +2484,39 @@ def pm12_performance_attribution_facts(
             )
             if val
         }
+        runtime_runtime_ids = {
+            val
+            for val in (
+                runtime_id,
+                _clean_ledger_id(runtime.get("runtime_id")),
+                _clean_ledger_id(runtime_meta.get("runtime_id")),
+            )
+            if val
+        }
+        runtime_persona_ids = {
+            val
+            for val in (
+                runtime_persona_id,
+                canonical_runtime_persona_id,
+                _clean_ledger_id(runtime.get("persona_id")),
+                _clean_ledger_id(runtime.get("servant_persona_id")),
+                _clean_ledger_id(runtime_meta.get("persona_id")),
+                _clean_ledger_id(runtime_meta.get("servant_persona_id")),
+            )
+            if val
+        }
         ledger_pnl = read_agora_ledger_pnl_facts(
             telemetry,
             expected_tenant_id=scoped_tenant or None,
             expected_tenant_ids=runtime_tenant_ids or None,
             expected_runtime_id=runtime_id or None,
+            expected_runtime_ids=runtime_runtime_ids or None,
             expected_binding_id=runtime_binding_id or None,
             expected_binding_ids=runtime_binding_ids or None,
             expected_capital_pool_id=runtime_capital_pool_id or None,
             expected_capital_pool_ids=runtime_pool_ids or None,
             expected_persona_id=runtime_persona_id or None,
+            expected_persona_ids=runtime_persona_ids or None,
             expected_currencies=expected_currencies or None,
             snapshot_at=effective_snapshot_at,
         )
