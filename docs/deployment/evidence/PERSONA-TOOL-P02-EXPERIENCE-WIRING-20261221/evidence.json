@@ -2,18 +2,9 @@
   "task_id": "PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "review_independence": {
-    "independent": true,
-    "owner_family": "Antigravity",
-    "reviewer_family": "Codex"
-  },
+  "review_independence": {"independent": true, "owner_family": "Antigravity", "reviewer_family": "Codex"},
   "problem_register_class": "RC2 'Same persona tool chain (R1)'",
-  "delivery_state": {
-    "source_verified": true,
-    "merged": false,
-    "deployed": false,
-    "accepted": false
-  },
+  "delivery_state": {"source_verified": true, "merged": false, "deployed": false, "accepted": false},
   "manifest_sync_required": true,
   "git_identity": {
     "branch": "task/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
@@ -23,10 +14,7 @@
     "previous_merge_refresh_commit": "d4aefd2cc808f4943323cd19c030620edafd314b",
     "merge_refresh_commit": "218f88d346d43aeaced7f4d24dfa248f9c50ba89",
     "previous_reopened_head": "8b2c7bd4cceaa16b17dbbcabc8f1e054dc946323",
-    "prior_reopened_heads": [
-      "e6bc46b39ec7b8415744b59ca1d529d1fdb9d74f",
-      "8b2c7bd4cceaa16b17dbbcabc8f1e054dc946323"
-    ]
+    "prior_reopened_heads": ["e6bc46b39ec7b8415744b59ca1d529d1fdb9d74f", "8b2c7bd4cceaa16b17dbbcabc8f1e054dc946323"]
   },
   "changes": {
     "services/control-plane/persona/main.py": [
@@ -68,12 +56,7 @@
       "Added test_startup_recall_isolates_malformed_entry_preserves_valid_and_surfaces_projection_reason verifying strict-JWT HTTP + startup controller across baseline valid vol, mixed valid vol + malformed ols (dataset_refs=7 -> vol preserved, status='partial', dropped_count=1, reason='tool_experience_projection_entry_malformed:TypeError'), all-malformed p-bad (status='unavailable', dropped_count=1, reason='tool_experience_projection_malformed:TypeError'), synthetic controller projection exception (status='unavailable', reason='tool_experience_projection_failed:TypeError'), legitimate empty HTTP 200 {'hits':[]} (status='ok', no diagnostic), and legitimately filtered expired-only entry (status='ok', no diagnostic).",
       "Added test_multi_tool_eid_drift_shares_per_cycle_retry_budget_offline_and_recovery reproducing Codex's 5-tool research.quantlib.vol0..4 N=80 eid-drift scenario (2 success works + 14 extra works/tool in 2 batches of 35; 5 new payloads each 8895 B > 8192 B rejected pre-enqueue), proving exactly 4 offline sender calls (attempt deltas [1,1,1,1,0], not 20), recovery cycle 1 delivers 4 (pending=1), recovery cycle 2 delivers 1 (pending=0), and steady-state cycle 3 does 0 sender calls and 0 CAS writes."
     ],
-    "forbidden_files_untouched": [
-      "services/persona/persona_cycle_controller.py",
-      "services/persona/test_persona_cycle_controller.py",
-      "services/persona/write_owner.py",
-      "docs/operations/storage-manifest.json"
-    ]
+    "forbidden_files_untouched": ["services/persona/persona_cycle_controller.py", "services/persona/test_persona_cycle_controller.py", "services/persona/write_owner.py", "docs/operations/storage-manifest.json"]
   },
   "runtime_budget": {
     "new_recurring_jobs": 0,
@@ -81,30 +64,9 @@
     "new_files_or_queues": 0,
     "measured_local_bytes": {
       "serialization_format": "compact UTF-8 JSON (ensure_ascii=False, sort_keys=True, separators=(',', ':'))",
-      "typical_2_works_harness_v1": {
-        "tool_experience_nested_bytes": 1447,
-        "writeback_payload_bytes": 2674,
-        "outbox_row_delivered_bytes": 3131,
-        "memory_entry_row_bytes": 3137,
-        "memory_receipt_bytes": 371,
-        "delivered_ledger_entry_bytes": 1539,
-        "tool_experience_queued_event_bytes": 226
-      },
-      "heavy_16_works_165char_work_refs_harness_v1": {
-        "tool_experience_nested_bytes": 4195,
-        "writeback_payload_bytes": 8166,
-        "outbox_row_delivered_bytes": 8623,
-        "memory_entry_row_bytes": 11731,
-        "delivered_ledger_entry_bytes": 1547
-      },
-      "near_8192_nested_cap_accepted": {
-        "tool_experience_nested_bytes": 7893,
-        "writeback_payload_bytes": 15149,
-        "outbox_row_delivered_bytes": 15606,
-        "memory_entry_row_bytes": 18908,
-        "delivered_ledger_entry_bytes": 2727,
-        "tool_experience_queued_event_max_bytes": 366
-      },
+      "typical_2_works_harness_v1": {"tool_experience_nested_bytes": 1447, "writeback_payload_bytes": 2674, "outbox_row_delivered_bytes": 3131, "memory_entry_row_bytes": 3137, "memory_receipt_bytes": 371, "delivered_ledger_entry_bytes": 1539, "tool_experience_queued_event_bytes": 226},
+      "heavy_16_works_165char_work_refs_harness_v1": {"tool_experience_nested_bytes": 4195, "writeback_payload_bytes": 8166, "outbox_row_delivered_bytes": 8623, "memory_entry_row_bytes": 11731, "delivered_ledger_entry_bytes": 1547},
+      "near_8192_nested_cap_accepted": {"tool_experience_nested_bytes": 7893, "writeback_payload_bytes": 15149, "outbox_row_delivered_bytes": 15606, "memory_entry_row_bytes": 18908, "delivered_ledger_entry_bytes": 2727, "tool_experience_queued_event_max_bytes": 366},
       "recalled_compacted_ols_N60_plus_vol_N0_bytes": "ols_nested=7778B -> compacted=2684B (refs=2/16, drift preserved); vol=1893B (unmodified); total=4580B <= 6144B",
       "eid_drift_retry_budget": "1 bounded drain_pending_experiences(max_intents<=4) shared per cycle across all rejected/held/replayed tools via retry_existing_pending=False in build_cycle_tool_experience_writer's loop; verified on 5-tool vol0..4 N=80 eid-drift (new payloads 8895B > 8192B rejected): 4 offline sender calls (attempt deltas [1,1,1,1,0], not 20), recovery 4 then 1, steady state 0 calls / 0 CAS; direct synthesize_and_deliver retains single-call retry_existing_pending=True.",
       "readback_diagnostic_dict_bytes": "63-79 unavailable without dropped_count; 118 unavailable with dropped_count; 120 partial with dropped_count (in-memory/packet field only when unavailable or partial)",
@@ -133,109 +95,35 @@
       },
       "ooda_packet_writeback_delta_measured": {
         "measurement_basis": "Same empty observe_bundle, delta of append_ooda_packet() on-disk bytes with vs without persona_cycle.tool_experience_writeback",
-        "1_tool_typical": {
-          "compact_bytes": 743,
-          "delta_json_indent2_bytes": 1293,
-          "delta_jsonl_bytes": 772
-        },
-        "3_tools_typical": {
-          "compact_bytes": 1599,
-          "delta_json_indent2_bytes": 2703,
-          "delta_jsonl_bytes": 1628
-        },
-        "8_tools_typical": {
-          "compact_bytes": 3739,
-          "delta_json_indent2_bytes": 6228,
-          "delta_jsonl_bytes": 3768
-        },
-        "8_tools_offline_pending_ascii120_err120": {
-          "compact_bytes": 4034,
-          "delta_json_indent2_bytes": 6152,
-          "delta_jsonl_bytes": 4063
-        },
-        "8_tools_oversized_rejected": {
-          "compact_bytes": 1467
-        },
-        "recovery_8_backlog_plus_8_new_typical": {
-          "writes": 16,
-          "delivered": 8,
-          "backlog_memory_ids": 8,
-          "compact_bytes": 4090,
-          "delta_json_indent2_bytes": 6694,
-          "delta_jsonl_bytes": 4119
-        },
-        "recovery_40_backlog_plus_8_new_typical": {
-          "writes": 36,
-          "delivered": 6,
-          "pending": 2,
-          "backlog_memory_ids": 30,
-          "compact_bytes": 4894,
-          "delta_json_indent2_bytes": 7694,
-          "delta_jsonl_bytes": 4923
-        },
+        "1_tool_typical": {"compact_bytes": 743, "delta_json_indent2_bytes": 1293, "delta_jsonl_bytes": 772},
+        "3_tools_typical": {"compact_bytes": 1599, "delta_json_indent2_bytes": 2703, "delta_jsonl_bytes": 1628},
+        "8_tools_typical": {"compact_bytes": 3739, "delta_json_indent2_bytes": 6228, "delta_jsonl_bytes": 3768},
+        "8_tools_offline_pending_ascii120_err120": {"compact_bytes": 4034, "delta_json_indent2_bytes": 6152, "delta_jsonl_bytes": 4063},
+        "8_tools_oversized_rejected": {"compact_bytes": 1467},
+        "recovery_8_backlog_plus_8_new_typical": {"writes": 16, "delivered": 8, "backlog_memory_ids": 8, "compact_bytes": 4090, "delta_json_indent2_bytes": 6694, "delta_jsonl_bytes": 4119},
+        "recovery_40_backlog_plus_8_new_typical": {"writes": 36, "delivered": 6, "pending": 2, "backlog_memory_ids": 30, "compact_bytes": 4894, "delta_json_indent2_bytes": 7694, "delta_jsonl_bytes": 4923},
         "recovery_40_backlog_plus_8_new_ascii120_8d_28b": {
           "scenario": "p-recov, 48x120-char ASCII tool_id, 2 success works each, 5 batches x 8 deliver_now=False (40 pending), then 8 normal -> 36 real writes (8 delivered + 28 backlog IDs, reason='backlog_delivery_pending')",
           "compact_bytes": 5896,
           "delta_json_indent2_bytes": 8760,
           "delta_jsonl_bytes": 5925,
-          "variant_7d_1p_29b_delivery_pending": {
-            "compact_bytes": 5843,
-            "delta_json_indent2_bytes": 8675,
-            "delta_jsonl_bytes": 5872
-          },
-          "variant_6d_2p_30b_delivery_pending": {
-            "compact_bytes": 5798,
-            "delta_json_indent2_bytes": 8598,
-            "delta_jsonl_bytes": 5827
-          }
+          "variant_7d_1p_29b_delivery_pending": {"compact_bytes": 5843, "delta_json_indent2_bytes": 8675, "delta_jsonl_bytes": 5872},
+          "variant_6d_2p_30b_delivery_pending": {"compact_bytes": 5798, "delta_json_indent2_bytes": 8598, "delta_jsonl_bytes": 5827}
         },
-        "recovery_40_backlog_plus_8_new_cjk120_8d_28b": {
-          "scenario": "p-recov, 48x120-char 3-byte UTF-8 CJK tool_id, 2 success works each, 5 batches x 8 deliver_now=False (40 pending), then 8 normal -> 36 real writes (8 delivered + 28 backlog IDs)",
-          "compact_bytes": 7688,
-          "delta_json_indent2_bytes": 10552,
-          "delta_jsonl_bytes": 7717
-        }
+        "recovery_40_backlog_plus_8_new_cjk120_8d_28b": {"scenario": "p-recov, 48x120-char 3-byte UTF-8 CJK tool_id, 2 success works each, 5 batches x 8 deliver_now=False (40 pending), then 8 normal -> 36 real writes (8 delivered + 28 backlog IDs)", "compact_bytes": 7688, "delta_json_indent2_bytes": 10552, "delta_jsonl_bytes": 7717}
       },
       "ooda_packet_writeback_hard_upper_bounds": {
         "basis": "Structural ceiling combining MAX_CYCLE_SYNTHESIS_TOOLS=8, structural outbox cap MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 backlog_memory_ids, tool_id<=120 chars, and top-level reason<=120 chars (distinguished from empirical single-cycle 36-write measurements above)",
-        "ascii120_8_delivered_40_backlog": {
-          "compact_bytes": 6520,
-          "delta_json_indent2_bytes": 9540,
-          "delta_jsonl_bytes": 6549
-        },
-        "ascii120_8_pending_120char_err_40_backlog": {
-          "compact_bytes": 6753,
-          "delta_json_indent2_bytes": 9402,
-          "delta_jsonl_bytes": 6782
-        },
-        "utf8_3byte_120char_8_pending_120char_err_40_backlog": {
-          "compact_bytes": 10705,
-          "delta_json_indent2_bytes": 13354,
-          "delta_jsonl_bytes": 10734
-        },
+        "ascii120_8_delivered_40_backlog": {"compact_bytes": 6520, "delta_json_indent2_bytes": 9540, "delta_jsonl_bytes": 6549},
+        "ascii120_8_pending_120char_err_40_backlog": {"compact_bytes": 6753, "delta_json_indent2_bytes": 9402, "delta_jsonl_bytes": 6782},
+        "utf8_3byte_120char_8_pending_120char_err_40_backlog": {"compact_bytes": 10705, "delta_json_indent2_bytes": 13354, "delta_jsonl_bytes": 10734},
         "unbounded_field_note": "tool_experience_writeback has no single aggregate byte truncation cap; size is structurally bounded by component caps (MAX_CYCLE_SYNTHESIS_TOOLS=8, tool_id<=120 chars in tool_usage_measurements.py:690, backlog_memory_ids<=40 from MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40, top-level reason<=120 chars). Note that harness_adoption.py:263-264 stores type(exc).__name__ (+':'+str(exc.code) for HTTPError, <=25 chars) and does not truncate custom HarnessError message strings on individual pending rows."
       },
       "ooda_packet_recall_side_deltas_at_cap": {
-        "observe_bundle_tool_experiences_at_6144_cap": {
-          "compact_bytes": 6136,
-          "delta_json_indent2_bytes": 8447,
-          "delta_jsonl_bytes": 6155
-        },
-        "observe_bundle_tool_experience_readback_diagnostic": {
-          "compact_bytes": 120,
-          "compact_range_bytes": "63-120 (0 B on ok)",
-          "delta_json_indent2_bytes": 235,
-          "delta_jsonl_bytes": 147
-        },
-        "cycle_tool_experience_decisions_5_items": {
-          "compact_bytes": 2386,
-          "delta_json_indent2_bytes": 3314,
-          "delta_jsonl_bytes": 2415
-        },
-        "combined_recall_at_cap": {
-          "delta_json_indent2_bytes": 11988,
-          "delta_jsonl_bytes": 8718
-        }
+        "observe_bundle_tool_experiences_at_6144_cap": {"compact_bytes": 6136, "delta_json_indent2_bytes": 8447, "delta_jsonl_bytes": 6155},
+        "observe_bundle_tool_experience_readback_diagnostic": {"compact_bytes": 120, "compact_range_bytes": "63-120 (0 B on ok)", "delta_json_indent2_bytes": 235, "delta_jsonl_bytes": 147},
+        "cycle_tool_experience_decisions_5_items": {"compact_bytes": 2386, "delta_json_indent2_bytes": 3314, "delta_jsonl_bytes": 2415},
+        "combined_recall_at_cap": {"delta_json_indent2_bytes": 11988, "delta_jsonl_bytes": 8718}
       }
     },
     "writers": [
@@ -255,29 +143,13 @@
           "bound_status": "unreviewed",
           "register_class": "RC3",
           "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
-          "bound_proof": {
-            "file": "services/memory/learn_feedback_writeback.py",
-            "contains": "if encoded_bytes > MAX_TOOL_EXPERIENCE_BYTES:"
-          },
-          "additional_bound_proofs": [
-            {
-              "file": "services/persona/tool_experience.py",
-              "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"
-            },
-            {
-              "file": "services/persona/tool_experience.py",
-              "contains": "DEFAULT_EXPERIENCE_TTL_DAYS = 90"
-            }
-          ],
+          "bound_proof": {"file": "services/memory/learn_feedback_writeback.py", "contains": "if encoded_bytes > MAX_TOOL_EXPERIENCE_BYTES:"},
+          "additional_bound_proofs": [{"file": "services/persona/tool_experience.py", "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"}, {"file": "services/persona/tool_experience.py", "contains": "DEFAULT_EXPERIENCE_TTL_DAYS = 90"}],
           "growth_driver": "owner-store or SQL table rows written by the owner service; P02 adds event-driven persona_private tool_usage_experience writebacks at end of Persona daily_cycle (<=8 new tools/persona/cycle, deterministic source_event_id)",
           "growth_per_day": "P02 incremental: ~9.4-28.2 KB/day typical (~35-106 KB/day heavy, <= ~454-461 KB/day sustained near-cap across 3 personas; recovery burst up to 36 writes/persona or 108 across 3 personas); physical growth continues until RC3 WP3.1 purge/compaction",
           "cap": "Whole-table physical retention unreviewed under RC3 WP3.1; P02 nested tool_experience payload capped by MAX_TOOL_EXPERIENCE_BYTES = 8192 (outer row measured 3,137 B typical / 11,731 B heavy / 18,908 B near-cap), MAX_CYCLE_SYNTHESIS_TOOLS = 8 new tools/cycle, 90-day TTL soft-archive",
           "cleanup": "90-day TTL (DEFAULT_EXPERIENCE_TTL_DAYS=90) soft-archived by PersonaMemoryStore.archive_expired() plus supersession; physical purge/compaction tracked under RC3 WP3.1",
-          "readers": [
-            "services/memory/persona_memory_store.py",
-            "services/memory/learn_feedback_writeback.py",
-            "services/persona/tool_experience.py"
-          ]
+          "readers": ["services/memory/persona_memory_store.py", "services/memory/learn_feedback_writeback.py", "services/persona/tool_experience.py"]
         }
       },
       {
@@ -296,21 +168,12 @@
           "bound_status": "unreviewed",
           "register_class": "RC3",
           "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
-          "bound_proof": {
-            "file": "services/persona/tool_experience.py",
-            "contains": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40"
-          },
+          "bound_proof": {"file": "services/persona/tool_experience.py", "contains": "MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40"},
           "growth_driver": "owner-store or SQL table rows written by the owner service; P02 incremental metadata.persona_harness.outbox updated via atomic try_metadata_cas on new source_event_id only",
           "growth_per_day": "Whole-table legacy rows unmeasured (RC3 WP3.3); P02 outbox ~9.4-28.2 KB/day typical before cap, 0 B/day net steady-state once 40-row cap/persona is reached",
           "cap": "Whole-table legacy persona row cardinality unreviewed (RC3 WP3.1); P02 metadata.persona_harness.outbox bounded at MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40 per persona (<= ~376 KB typical / ~1.03 MB heavy / ~1.87 MB near-cap across 3 personas)",
           "cleanup": "Synchronous write-time eviction of delivered tool-experience intents in _prune_tool_experience_outbox() into tool_experience_delivered ledger; pending rows never dropped",
-          "readers": [
-            "services/persona/write_owner.py",
-            "services/persona/harness.py",
-            "services/persona/harness_adoption.py",
-            "services/persona/tool_experience.py",
-            "services/control-plane/persona/main.py"
-          ]
+          "readers": ["services/persona/write_owner.py", "services/persona/harness.py", "services/persona/harness_adoption.py", "services/persona/tool_experience.py", "services/control-plane/persona/main.py"]
         }
       },
       {
@@ -329,18 +192,12 @@
           "bound_status": "unreviewed",
           "register_class": "RC3",
           "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
-          "bound_proof": {
-            "file": "services/persona/tool_experience.py",
-            "contains": "MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128"
-          },
+          "bound_proof": {"file": "services/persona/tool_experience.py", "contains": "MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128"},
           "growth_driver": "P02 incremental metadata.persona_harness.tool_experience_delivered populated only when delivered outbox rows are evicted past cap=40",
           "growth_per_day": "0 B/day until outbox hits 40; ~4.6-13.9 KB/day typical while filling; 0 B/day net once 128-entry cap/persona is reached",
           "cap": "Whole-table legacy persona row cardinality unreviewed (RC3 WP3.1); P02 delivered ledger bounded at MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128 per persona (<= ~591 KB typical / ~1.05 MB near-cap across 3 personas)",
           "cleanup": "Synchronous write-time FIFO eviction of lowest archived_seq in _archive_delivered_tool_experience()",
-          "readers": [
-            "services/persona/write_owner.py",
-            "services/persona/tool_experience.py"
-          ]
+          "readers": ["services/persona/write_owner.py", "services/persona/tool_experience.py"]
         }
       },
       {
@@ -359,19 +216,12 @@
           "bound_status": "unreviewed",
           "register_class": "RC3",
           "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
-          "bound_proof": {
-            "file": "services/persona/tool_experience.py",
-            "contains": "MAX_TOOL_EXPERIENCE_EVENTS = 40"
-          },
+          "bound_proof": {"file": "services/persona/tool_experience.py", "contains": "MAX_TOOL_EXPERIENCE_EVENTS = 40"},
           "growth_driver": "P02 incremental metadata.persona_harness.events entries with action=='tool_experience_queued' appended on new source_event_id enqueue only",
           "growth_per_day": "~0.68-8.8 KB/day across 3 personas before cap; 0 B/day net steady-state once 40-event cap/persona is reached",
           "cap": "Whole-table legacy persona row cardinality unreviewed (RC3 WP3.1); P02 tool_experience_queued events bounded at MAX_TOOL_EXPERIENCE_EVENTS = 40 per persona (<= ~27.1 KB typical / ~43.9 KB worst-case across 3 personas)",
           "cleanup": "Synchronous write-time pruning in _prune_tool_experience_events() dropping only oldest tool_experience_queued entries",
-          "readers": [
-            "services/persona/write_owner.py",
-            "services/persona/harness.py",
-            "services/persona/tool_experience.py"
-          ]
+          "readers": ["services/persona/write_owner.py", "services/persona/harness.py", "services/persona/tool_experience.py"]
         }
       },
       {
@@ -388,43 +238,18 @@
           "kind": "compose_path",
           "pattern": "^/data/bff/ooda_packets\\.json$",
           "bound_status": "bounded",
-          "bound_proof": {
-            "file": "services/persona/cron_ooda_closure.py",
-            "contains": "PANTHEON_OODA_PACKET_RETENTION_DAYS"
-          },
-          "additional_bound_proofs": [
-            {
-              "file": "services/persona/cron_ooda_closure.py",
-              "contains": "PANTHEON_OODA_PACKET_MAX_RECORDS"
-            },
-            {
-              "file": "services/persona/tool_experience.py",
-              "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"
-            },
-            {
-              "file": "services/persona/tool_experience.py",
-              "contains": "MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144"
-            }
-          ],
+          "bound_proof": {"file": "services/persona/cron_ooda_closure.py", "contains": "PANTHEON_OODA_PACKET_RETENTION_DAYS"},
+          "additional_bound_proofs": [{"file": "services/persona/cron_ooda_closure.py", "contains": "PANTHEON_OODA_PACKET_MAX_RECORDS"}, {"file": "services/persona/tool_experience.py", "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"}, {"file": "services/persona/tool_experience.py", "contains": "MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144"}],
           "growth_driver": "one daily-cycle packet per persona per day (claim and final collapse by packet_id in _apply_cap), plus P02 observe_bundle.tool_experiences/tool_experience_readback and cycle.tool_experience_decisions/tool_experience_writeback incremental fields",
           "growth_per_day": "P02 JSON (indent=2) incremental across 3 personas: ~3.9-8.1 KB/day typical (1-3 tools), ~18.7 KB/day (8 typical), ~26.3 KB/day measured 40+8 ASCII-120 recovery burst (~62.2 KB/day incl. max recall+diag+decisions), <= ~28.6 KB/day ASCII structural / <= ~40.1 KB/day UTF-8 3B structural; 0 B/day net after 30-day/1000-record window",
           "cap": "PANTHEON_OODA_PACKET_RETENTION_DAYS=30, PANTHEON_OODA_PACKET_MAX_RECORDS=1000, PACKET_LIST_BOUND=64; P02 MAX_CYCLE_SYNTHESIS_TOOLS=8, MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40 (backlog_memory_ids<=40), MAX_OBSERVED_TOOL_EXPERIENCES=5, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144",
           "cleanup": "append_ooda_packet() (.json branch) and compact_ooda_packet_store() prune records past 30 days or 1000 records and dedupe by packet_id; watermarks kept in ooda_packets.json.index",
-          "readers": [
-            "docker-compose.yml",
-            "services/persona/persona_cycle_controller.py",
-            "services/persona/cron_ooda_closure.py",
-            "services/control-plane/bff/personas/cycle_views.py",
-            "services/control-plane/bff/ports/persona_pool.py"
-          ]
+          "readers": ["docker-compose.yml", "services/persona/persona_cycle_controller.py", "services/persona/cron_ooda_closure.py", "services/control-plane/bff/personas/cycle_views.py", "services/control-plane/bff/ports/persona_pool.py"]
         }
       },
       {
         "target": "ooda_packets.jsonl / ooda_loop_packets.jsonl incremental fields (optional .jsonl suffix or fallback when PANTHEON_BFF_OODA_PACKET_STORE is unset; compact single-line append-only JSONL, UNBOUNDED)",
-        "existing_manifest_keys": [
-          "jsonl:ooda_packets.jsonl",
-          "jsonl:ooda_loop_packets.jsonl"
-        ],
+        "existing_manifest_keys": ["jsonl:ooda_packets.jsonl", "jsonl:ooda_loop_packets.jsonl"],
         "manifest_action": "update_existing_entries",
         "cadence": "Event-driven append per snapshot when a .jsonl path is configured (cron_ooda_closure.py:193,382-384 -> OodaJsonlAppendStore.append_packet at services/control-plane/ooda/jsonl_store.py:186); 3 daily-cycle runs/day at hosted dev scale (claim and final snapshots are NOT deduped on disk in .jsonl, though writeback is only present on the final snapshot).",
         "hosted_scale_count_and_bytes": "Empirical single-packet append_ooda_packet() deltas on compact JSONL (separators=(',',':'), empty observe_bundle baseline): writeback-only +772 B (1 tool), +1,628 B (3 tools), +3,768 B (8 typical tools), +4,119 B (8 backlog + 8 new typical), +5,925 B (40 backlog + 8 new, 120-char ASCII tool_id, 36 writes, 8 delivered + 28 backlog IDs, reason='backlog_delivery_pending'), +7,717 B (same with 120-char 3-byte UTF-8 CJK tool_id); recall-side at cap up to +8,718 B (observe.tool_experiences 6,144 B compact cap -> +6,155 B, readback diagnostic -> +147 B, tool_experience_decisions -> +2,415 B). Structural hard upper bounds (writeback-only, 8 tools + 40 structural max backlog IDs): <= +6,549 B (ASCII 120-char 8 delivered) / <= +6,782 B (ASCII 120-char 8 pending 120-char error), <= +10,734 B (3-byte UTF-8 120-char + 120-char error). 3-persona daily writeback-only: ~2.3-4.9 KB/day typical (1-3 tools), ~11.3 KB/day (8 typical tools), ~17.8 KB/day (measured 40+8 ASCII-120 recovery burst across all 3 personas; ~43.9 KB/day incl. max recall+diag+decisions), <= ~20.3 KB/day ASCII structural / <= ~32.2 KB/day UTF-8 3B structural.",
@@ -438,19 +263,12 @@
           "bound_status": "unbounded",
           "register_class": "RC3",
           "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
-          "bound_proof": {
-            "file": "services/persona/tool_experience.py",
-            "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"
-          },
+          "bound_proof": {"file": "services/persona/tool_experience.py", "contains": "MAX_CYCLE_SYNTHESIS_TOOLS = 8"},
           "growth_driver": "append-only compact JSONL written by OodaJsonlAppendStore.append_packet() when PANTHEON_BFF_OODA_PACKET_STORE uses .jsonl or is unset (no _apply_cap, no TTL, no packet_id dedupe)",
           "growth_per_day": "UNBOUNDED linear growth when .jsonl is active: P02 writeback-only ~2.3-4.9 KB/day typical (~0.85-1.78 MB/yr), ~11.3 KB/day at 8 typical tools (~4.13 MB/yr), recovery burst day ~17.8 KB/day measured (~20.3-32.2 KB/day structural; ~43.9 KB/day incl. max recall+diag+decisions)",
           "cap": "none at file level (MAX_RECORDS=1 retained 2 lines locally); only per-packet P02 fields are bounded (MAX_CYCLE_SYNTHESIS_TOOLS=8, MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES=40, MAX_OBSERVED_TOOL_EXPERIENCES_BYTES=6144)",
           "cleanup": "none in code for .jsonl (compact_ooda_packet_store skips .jsonl at cron_ooda_closure.py:331); residual risk RES-P02-004 tracked under RC3 WP3.1",
-          "readers": [
-            "services/control-plane/ooda/jsonl_store.py",
-            "services/persona/cron_ooda_closure.py",
-            "services/persona/human_management_ooda_validation.py"
-          ]
+          "readers": ["services/control-plane/ooda/jsonl_store.py", "services/persona/cron_ooda_closure.py", "services/persona/human_management_ooda_validation.py"]
         }
       },
       {
@@ -467,18 +285,12 @@
           "kind": "in_memory_cache",
           "pattern": "^services/persona/tool_experience\\.py::_LAST_READBACK_STATUS$",
           "bound_status": "bounded",
-          "bound_proof": {
-            "file": "services/persona/tool_experience.py",
-            "contains": "MAX_READBACK_STATUS_CACHE_ENTRIES = 256"
-          },
+          "bound_proof": {"file": "services/persona/tool_experience.py", "contains": "MAX_READBACK_STATUS_CACHE_ENTRIES = 256"},
           "growth_driver": "in-memory HTTP readback diagnostic updates (0 disk writes)",
           "growth_per_day": "0 B/day persistent; bounded FIFO eviction in RAM",
           "cap": "MAX_READBACK_STATUS_CACHE_ENTRIES = 256 (~25-40 KB RAM ceiling)",
           "cleanup": "FIFO eviction at cap + clear_last_tool_experience_readback_status() before each cycle readback",
-          "readers": [
-            "services/persona/tool_experience.py",
-            "services/control-plane/persona/main.py"
-          ]
+          "readers": ["services/persona/tool_experience.py", "services/control-plane/persona/main.py"]
         }
       }
     ],
@@ -492,11 +304,7 @@
   },
   "local_verification": {
     "commands": [
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py",
-        "exit_code": 0,
-        "result": "19 passed in 55.98s (3 Python files byte-identical to reopened @8b2c7bd4cc; merged origin/dev e8bdca6f636d08388c761d63294bdee7cd6c0e8f with zero overlap)"
-      },
+      {"command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_experience.py", "exit_code": 0, "result": "19 passed in 55.98s (3 Python files byte-identical to reopened @8b2c7bd4cc; merged origin/dev e8bdca6f636d08388c761d63294bdee7cd6c0e8f with zero overlap)"},
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m json.tool docs/deployment/evidence/PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221/evidence.json >/dev/null && git diff --check origin/dev",
         "exit_code": 0,
@@ -542,20 +350,8 @@
     "Multi-tool eid-drift shared retry budget (5 tools research.quantlib.vol0..4, N=80, +14 works/tool in 2 batches of 35, new payloads 8895 B > 8192 B rejected pre-enqueue) -> offline round performs strictly 4 sender calls with attempt deltas [1,1,1,1,0] (not 20), recovery cycle 1 delivers 4 (pending=1), recovery cycle 2 delivers 1 (pending=0), steady-state cycle 3 does 0 sender calls and 0 CAS writes."
   ],
   "residual_findings": [
-    {
-      "id": "RES-P02-001",
-      "category": "storage_manifest_registration_deferred",
-      "severity": "low",
-      "status": "open_followup",
-      "summary": "Unified registration of P02/P3-B runtime budget entries in docs/operations/storage-manifest.json (including physical vs active retention note for memory.persona_memory_entries) is intentionally deferred per task brief to avoid colliding with parallel P01/P03 work."
-    },
-    {
-      "id": "RES-P02-002",
-      "category": "hosted_deployment_and_acceptance",
-      "severity": "delivery_state",
-      "status": "open_post_merge",
-      "summary": "Delivery state remains merged=false, deployed=false, accepted=false pending independent Codex review, CI, merge, hosted dev deploy, and read-only probe verification."
-    },
+    {"id": "RES-P02-001", "category": "storage_manifest_registration_deferred", "severity": "low", "status": "open_followup", "summary": "Unified registration of P02/P3-B runtime budget entries in docs/operations/storage-manifest.json (including physical vs active retention note for memory.persona_memory_entries) is intentionally deferred per task brief to avoid colliding with parallel P01/P03 work."},
+    {"id": "RES-P02-002", "category": "hosted_deployment_and_acceptance", "severity": "delivery_state", "status": "open_post_merge", "summary": "Delivery state remains merged=false, deployed=false, accepted=false pending independent Codex review, CI, merge, hosted dev deploy, and read-only probe verification."},
     {
       "id": "RES-P02-003",
       "category": "preexisting_test_fixture_drift",
