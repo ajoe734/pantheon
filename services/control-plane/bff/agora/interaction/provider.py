@@ -9,9 +9,23 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from pydantic import BaseModel, Field, model_validator
+
+from services.control_plane.bff.agora.performance.service import (
+    collect_expected_account_currencies,
+    explicit_binding_ids_of,
+    read_agora_ledger_pnl_facts,
+    resolve_cutoff_last_fill,
+    resolve_cutoff_total_trades,
+    resolve_ledger_position_pnl_detail,
+    resolve_position_mark_cutoff_reason,
+)
+from services.control_plane.bff.management_read_models.trading_performance import (
+    binding_id_of,
+    parse_rfc3339,
+)
 
 
 ADVISORY_ENVIRONMENT_ORDER = ("analysis", "research", "shadow", "paper")
@@ -540,12 +554,15 @@ def hydrate_persona_operating_context(
         str(val).strip()
         for val in (
             persona.get("capital_pool_id"),
+            persona.get("pool_id"),
             persona.get("internal_paper_capital_pool_id"),
             persona.get("legacy_paper_capital_pool_id"),
             metadata.get("capital_pool_id"),
+            metadata.get("pool_id"),
             metadata.get("internal_paper_capital_pool_id"),
             metadata.get("legacy_paper_capital_pool_id"),
             prov_readback.get("capital_pool_id"),
+            prov_readback.get("pool_id"),
             prov_readback.get("internal_paper_capital_pool_id"),
         )
         if val and str(val).strip()
@@ -598,7 +615,11 @@ def hydrate_persona_operating_context(
                     or ""
                 ).strip()
                 rb_pool_id = str(
-                    rb.get("capital_pool_id") or rb_meta.get("capital_pool_id") or ""
+                    rb.get("capital_pool_id")
+                    or rb.get("pool_id")
+                    or rb_meta.get("capital_pool_id")
+                    or rb_meta.get("pool_id")
+                    or ""
                 ).strip()
                 if (
                     rb_persona == persona_id
@@ -640,7 +661,11 @@ def hydrate_persona_operating_context(
                 active_rb.get("environment") or active_rb.get("mode") or rb_meta.get("environment") or "paper"
             ).strip().lower(),
             "capital_pool_id": str(
-                active_rb.get("capital_pool_id") or rb_meta.get("capital_pool_id") or ""
+                active_rb.get("capital_pool_id")
+                or active_rb.get("pool_id")
+                or rb_meta.get("capital_pool_id")
+                or rb_meta.get("pool_id")
+                or ""
             ).strip() or None,
             "persona_capital_binding_id": str(
                 active_rb.get("persona_capital_binding_id") or rb_meta.get("persona_capital_binding_id") or ""
@@ -704,38 +729,187 @@ def hydrate_persona_operating_context(
     telemetry_info: Dict[str, Any]
     telemetry_not_provided: List[str] = []
     telemetry_pos_refs: List[str] = []
+    active_binding_id = binding_id_of(active_rb) if isinstance(active_rb, Mapping) else ""
+    active_binding_ids = explicit_binding_ids_of(active_rb)
+    active_pool_id = str(runtime_binding_info.get("capital_pool_id") or "").strip()
+    active_pool_ids = (
+        {
+            str(val).strip()
+            for val in (
+                active_pool_id,
+                active_rb.get("capital_pool_id"),
+                active_rb.get("pool_id"),
+                rb_meta.get("capital_pool_id"),
+                rb_meta.get("pool_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({active_pool_id} if active_pool_id else set())
+    )
+    active_tenant_ids = (
+        {
+            str(val).strip()
+            for val in (
+                tenant_id,
+                active_rb.get("tenant_id"),
+                rb_meta.get("tenant_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({str(tenant_id).strip()} if str(tenant_id or "").strip() else set())
+    )
+    active_runtime_ids = (
+        {
+            str(val).strip()
+            for val in (
+                active_runtime_id,
+                active_rb.get("runtime_id"),
+                rb_meta.get("runtime_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({active_runtime_id} if active_runtime_id else set())
+    )
+    active_persona_ids = (
+        {
+            str(val).strip()
+            for val in (
+                persona_id,
+                active_rb.get("persona_id"),
+                active_rb.get("servant_persona_id"),
+                rb_meta.get("persona_id"),
+                rb_meta.get("servant_persona_id"),
+                rb_meta.get("sponsor_persona_id"),
+            )
+            if val and str(val).strip()
+        }
+        if isinstance(active_rb, Mapping)
+        else ({str(persona_id).strip()} if str(persona_id or "").strip() else set())
+    )
+    active_pool_record: Optional[Mapping[str, Any]] = None
+    if active_pool_id and read_store is not None:
+        if callable(getattr(read_store, "get_capital_pool", None)):
+            try:
+                candidate_pool = read_store.get_capital_pool(active_pool_id)
+                if isinstance(candidate_pool, Mapping):
+                    active_pool_record = candidate_pool
+            except Exception:
+                active_pool_record = None
+        elif callable(getattr(read_store, "list_capital_pools", None)):
+            try:
+                for pool_item in read_store.list_capital_pools(include_market_persona_defaults=True) or []:
+                    if not isinstance(pool_item, Mapping):
+                        continue
+                    item_pool_id = str(pool_item.get("pool_id") or pool_item.get("id") or "").strip()
+                    if item_pool_id == active_pool_id:
+                        active_pool_record = pool_item
+                        break
+            except Exception:
+                active_pool_record = None
+    expected_currencies = collect_expected_account_currencies(
+        active_rb if isinstance(active_rb, Mapping) else None,
+        rb_meta if isinstance(rb_meta, Mapping) else None,
+        active_pool_record,
+        (
+            active_pool_record.get("metadata")
+            if isinstance(active_pool_record, Mapping) and isinstance(active_pool_record.get("metadata"), Mapping)
+            else None
+        ),
+        persona if isinstance(persona, Mapping) else None,
+        metadata if isinstance(metadata, Mapping) else None,
+        prov_readback if isinstance(prov_readback, Mapping) else None,
+        (metadata.get("paper_book") if isinstance(metadata.get("paper_book"), Mapping) else None),
+    )
     if active_runtime_id and read_store is not None and callable(getattr(read_store, "get_telemetry_summary", None)):
         try:
             raw_telem = read_store.get_telemetry_summary(active_runtime_id)
         except Exception:
             raw_telem = None
         if isinstance(raw_telem, dict):
-            telem_tenant = str(raw_telem.get("tenant_id") or "").strip()
-            telem_persona = str(raw_telem.get("persona_id") or "").strip()
-            if (telem_tenant and telem_tenant != tenant_id) or (telem_persona and telem_persona != persona_id):
+            ledger_pnl = read_agora_ledger_pnl_facts(
+                raw_telem,
+                expected_tenant_id=tenant_id,
+                expected_tenant_ids=active_tenant_ids or None,
+                expected_runtime_id=active_runtime_id,
+                expected_runtime_ids=active_runtime_ids or None,
+                expected_binding_id=active_binding_id or None,
+                expected_binding_ids=active_binding_ids or None,
+                expected_capital_pool_id=active_pool_id or None,
+                expected_capital_pool_ids=active_pool_ids or None,
+                expected_persona_id=persona_id,
+                expected_persona_ids=active_persona_ids or None,
+                expected_currencies=expected_currencies or None,
+                snapshot_at=cutoff,
+            )
+            if ledger_pnl["scope_mismatch"]:
                 telemetry_info = {
                     "status": "unavailable",
                     "runtime_id": active_runtime_id,
                     "positions": None,
-                    "reason": "telemetry_scope_mismatch_excluded",
+                    "position_snapshot_refs": [],
+                    "pnl": None,
+                    "realized_pnl": None,
+                    "unrealized_pnl": None,
+                    "total_trades": None,
+                    "cash": None,
+                    "currency": None,
+                    "ledger_revision": None,
+                    "ledger_pnl_status": "unavailable",
+                    "ledger_pnl_unavailable_reason": ledger_pnl["reason"],
+                    "unavailable_reasons": dict(ledger_pnl["unavailable_reasons"]),
+                    "not_provided_fields": ["positions", "mark_price", "last_fill", "total_trades", "pnl", "realized_pnl", "unrealized_pnl", "return_percent"],
+                    "reason": ledger_pnl["reason"],
                 }
             else:
+                positions_unavailable = (
+                    ledger_pnl["ledger_book_refused"]
+                    or bool(ledger_pnl.get("ledger_book_after_cutoff"))
+                    or raw_telem.get("positions_source") == "ledger_book_unavailable"
+                )
                 raw_positions = raw_telem.get("positions")
                 bounded_positions: Optional[List[Dict[str, Any]]] = None
-                if isinstance(raw_positions, list):
+                if positions_unavailable:
+                    telemetry_not_provided.append("positions")
+                elif isinstance(raw_positions, list):
                     bounded_positions = []
                     for pos in raw_positions[:10]:
                         if not isinstance(pos, dict):
                             continue
+                        pos_realized, pos_unrealized, pos_realized_reason, pos_unrealized_reason = (
+                            resolve_ledger_position_pnl_detail(pos, ledger_pnl)
+                        )
+                        pos_pnl_reason = pos_realized_reason or pos_unrealized_reason
+                        pos_kind = pos.get("kind") or pos.get("instrument_kind")
+                        pos_mark_cutoff_reason = resolve_position_mark_cutoff_reason(pos, ledger_pnl)
+                        if pos_mark_cutoff_reason is not None:
+                            pos_mark_price = None
+                            pos_mark_as_of = None
+                        else:
+                            pos_mark_price = (
+                                pos.get("mark_price")
+                                if pos.get("mark_price") is not None or raw_telem.get("positions_source") == "ledger_book"
+                                else raw_telem.get("mark_price")
+                            )
+                            pos_mark_as_of = pos.get("mark_as_of") or raw_telem.get("mark_as_of") or raw_telem.get("updated_at")
                         bounded_positions.append({
                             "symbol": pos.get("symbol") or pos.get("instrument"),
+                            "instrument_id": pos.get("instrument_id"),
+                            "kind": pos_kind,
+                            "instrument_kind": pos_kind,
+                            "contract_month": pos.get("contract_month"),
+                            "multiplier": pos.get("multiplier"),
                             "side": pos.get("side"),
                             "quantity": pos.get("quantity") if pos.get("quantity") is not None else pos.get("net_quantity"),
                             "avg_entry_price": pos.get("avg_entry_price") if pos.get("avg_entry_price") is not None else pos.get("entry_price"),
-                            "mark_price": pos.get("mark_price") if pos.get("mark_price") is not None else raw_telem.get("mark_price"),
-                            "mark_as_of": pos.get("mark_as_of") or raw_telem.get("mark_as_of") or raw_telem.get("updated_at"),
-                            "unrealized_pnl": pos.get("unrealized_pnl"),
-                            "realized_pnl": pos.get("realized_pnl"),
+                            "mark_price": pos_mark_price,
+                            "mark_as_of": pos_mark_as_of,
+                            "unrealized_pnl": pos_unrealized,
+                            "realized_pnl": pos_realized,
+                            "pnl_status": "available" if pos_pnl_reason is None else "unavailable",
+                            "pnl_unavailable_reason": pos_pnl_reason,
                             "snapshot_ref": pos.get("snapshot_ref") or pos.get("position_snapshot_ref"),
                         })
                         snap_ref = str(pos.get("snapshot_ref") or pos.get("position_snapshot_ref") or "").strip()
@@ -750,47 +924,106 @@ def hydrate_persona_operating_context(
                     if ref not in telemetry_pos_refs:
                         telemetry_pos_refs.append(ref)
 
-                tracked_metrics = (
-                    "mark_price",
-                    "last_fill",
-                    "total_trades",
-                    "pnl",
-                    "realized_pnl",
-                    "unrealized_pnl",
-                    "return_percent",
-                    "drawdown",
-                    "fill_rate",
+                resolved_realized = ledger_pnl["realized_pnl"]
+                resolved_unrealized = ledger_pnl["unrealized_pnl"]
+                resolved_pnl = ledger_pnl["pnl"] if ledger_pnl["available"] else None
+                book_after_cutoff = bool(ledger_pnl.get("ledger_book_after_cutoff"))
+                resolved_total_trades = resolve_cutoff_total_trades(raw_telem, ledger_pnl)
+                resolved_last_fill = resolve_cutoff_last_fill(raw_telem, ledger_pnl)
+                cutoff_dt = parse_rfc3339(cutoff) if cutoff else None
+                raw_top_mark_as_of = raw_telem.get("mark_as_of")
+                top_mark_after_cutoff = bool(book_after_cutoff)
+                if not top_mark_after_cutoff and cutoff_dt is not None:
+                    for top_ts_key in (
+                        "mark_as_of",
+                        "marked_at",
+                        "last_known_mark_as_of",
+                        "mark_observed_at",
+                        "last_known_mark_observed_at",
+                    ):
+                        raw_top_ts = raw_telem.get(top_ts_key)
+                        if raw_top_ts not in (None, ""):
+                            top_ts_dt = parse_rfc3339(raw_top_ts)
+                            if top_ts_dt is None or top_ts_dt > cutoff_dt:
+                                top_mark_after_cutoff = True
+                                break
+                resolved_top_mark_price = None if top_mark_after_cutoff else raw_telem.get("mark_price")
+                resolved_top_mark_as_of = (
+                    None
+                    if top_mark_after_cutoff
+                    else (raw_top_mark_as_of or raw_telem.get("updated_at"))
                 )
-                for field_name in tracked_metrics:
-                    if raw_telem.get(field_name) is None:
-                        telemetry_not_provided.append(field_name)
-
-                telemetry_info = {
-                    "status": "partial" if telemetry_not_provided else "complete",
-                    "runtime_id": active_runtime_id,
-                    "positions": bounded_positions,
-                    "position_snapshot_refs": telemetry_pos_refs,
-                    "mark_price": raw_telem.get("mark_price"),
-                    "mark_as_of": raw_telem.get("mark_as_of") or raw_telem.get("updated_at"),
-                    "mark_source_ref": raw_telem.get("mark_source_ref") or f"telemetry:{active_runtime_id}",
-                    "last_fill": raw_telem.get("last_fill"),
-                    "total_trades": raw_telem.get("total_trades"),
-                    "pnl": raw_telem.get("pnl"),
-                    "realized_pnl": raw_telem.get("realized_pnl"),
-                    "unrealized_pnl": raw_telem.get("unrealized_pnl"),
+                resolved_metrics = {
+                    "mark_price": resolved_top_mark_price,
+                    "last_fill": resolved_last_fill,
+                    "total_trades": resolved_total_trades,
+                    "pnl": resolved_pnl,
+                    "realized_pnl": resolved_realized,
+                    "unrealized_pnl": resolved_unrealized,
                     "return_percent": raw_telem.get("return_percent"),
                     "drawdown": raw_telem.get("drawdown"),
                     "fill_rate": raw_telem.get("fill_rate"),
+                }
+                for field_name, field_value in resolved_metrics.items():
+                    if field_value is None:
+                        telemetry_not_provided.append(field_name)
+
+                has_non_pnl_telemetry = any(
+                    raw_telem.get(k) is not None for k in ("mark_price", "drawdown", "fill_rate")
+                )
+                if not ledger_pnl["available"] and (positions_unavailable or bounded_positions is None) and not has_non_pnl_telemetry:
+                    telem_status = "unavailable"
+                elif telemetry_not_provided or not ledger_pnl["available"]:
+                    telem_status = "partial"
+                else:
+                    telem_status = "complete"
+
+                telemetry_info = {
+                    "status": telem_status,
+                    "runtime_id": active_runtime_id,
+                    "positions": bounded_positions,
+                    "position_snapshot_refs": telemetry_pos_refs,
+                    "mark_price": resolved_metrics["mark_price"],
+                    "mark_as_of": resolved_top_mark_as_of,
+                    "mark_source_ref": raw_telem.get("mark_source_ref") or f"telemetry:{active_runtime_id}",
+                    "last_fill": resolved_metrics["last_fill"],
+                    "total_trades": resolved_total_trades,
+                    "pnl": resolved_pnl,
+                    "realized_pnl": resolved_realized,
+                    "unrealized_pnl": resolved_unrealized,
+                    "cash": ledger_pnl["cash"],
+                    "currency": ledger_pnl["currency"],
+                    "ledger_revision": ledger_pnl["ledger_revision"],
+                    "ledger_pnl_status": ledger_pnl["status"],
+                    "ledger_pnl_unavailable_reason": ledger_pnl["reason"],
+                    "unavailable_reasons": dict(ledger_pnl["unavailable_reasons"]),
+                    "return_percent": resolved_metrics["return_percent"],
+                    "drawdown": resolved_metrics["drawdown"],
+                    "fill_rate": resolved_metrics["fill_rate"],
                     "updated_at": raw_telem.get("updated_at"),
                     "not_provided_fields": sorted(set(telemetry_not_provided)),
                 }
+                if not ledger_pnl["available"] and ledger_pnl["reason"]:
+                    telemetry_info["reason"] = ledger_pnl["reason"]
         else:
             telemetry_info = {
                 "status": "unavailable",
                 "runtime_id": active_runtime_id,
                 "positions": None,
                 "position_snapshot_refs": [],
-                "not_provided_fields": ["positions", "mark_price", "last_fill", "pnl", "realized_pnl", "return_percent"],
+                "pnl": None,
+                "realized_pnl": None,
+                "unrealized_pnl": None,
+                "cash": None,
+                "currency": None,
+                "ledger_revision": None,
+                "ledger_pnl_status": "unavailable",
+                "ledger_pnl_unavailable_reason": "telemetry_summary_not_found",
+                "unavailable_reasons": {
+                    field: "telemetry_summary_not_found"
+                    for field in ("realized_pnl", "unrealized_pnl", "pnl", "cash", "equity", "currency")
+                },
+                "not_provided_fields": ["positions", "mark_price", "last_fill", "pnl", "realized_pnl", "unrealized_pnl", "return_percent"],
                 "reason": "telemetry_summary_not_found",
             }
     else:
@@ -799,7 +1032,19 @@ def hydrate_persona_operating_context(
             "runtime_id": active_runtime_id or None,
             "positions": None,
             "position_snapshot_refs": [],
-            "not_provided_fields": ["positions", "mark_price", "last_fill", "pnl", "realized_pnl", "return_percent"],
+            "pnl": None,
+            "realized_pnl": None,
+            "unrealized_pnl": None,
+            "cash": None,
+            "currency": None,
+            "ledger_revision": None,
+            "ledger_pnl_status": "unavailable",
+            "ledger_pnl_unavailable_reason": "no_bound_runtime_telemetry",
+            "unavailable_reasons": {
+                field: "no_bound_runtime_telemetry"
+                for field in ("realized_pnl", "unrealized_pnl", "pnl", "cash", "equity", "currency")
+            },
+            "not_provided_fields": ["positions", "mark_price", "last_fill", "pnl", "realized_pnl", "unrealized_pnl", "return_percent"],
             "reason": "no_bound_runtime_telemetry",
         }
 
