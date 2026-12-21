@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
@@ -135,11 +136,27 @@ def test_library_known_sources_cover_all_registry_releases():
 
 _LIB = "/bff/agora/library"
 _V4 = "widget_registry.v4"
+_V5 = "widget_registry.v5"
 _VEGA_PINS = {"vega_lite": "6.5.0", "vega": "6.4.0", "vega_interpreter": "2.3.2"}
 _PLUGIN_ID = "candidate-funnel-bars"
-_PLUGIN_DIGESTS = {
+_LEGACY_DIGESTS = {
     "1.0.0": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
     "1.1.0": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+}
+
+# execute-plans #1247, evidence blob 23827805445cf0c1b5796df17444704aeacae428.
+_PLUGIN_DIGESTS = {
+    **_LEGACY_DIGESTS,
+    "1.2.0": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
+}
+_ENTRY_120 = "assets/candidateFunnelBars.1.2.0-BDrYeT-0.js"
+_ARTIFACT_120 = {
+    "manifest_version": "1.0", "plugin_id": _PLUGIN_ID, "plugin_version": "1.2.0", "host_api_version": "1.0.0",
+    "source_digest": "sha256:dc8f569bb91b35f7c43e40cd19f8bd0e27f979acf6ce5122a2a85b9eca961381",
+    "build_recipe_digest": "sha256:0357f067df60e6d0a7c926f325369f6715eb86d77bbdfa0be5079414190e3fcb",
+    "entry": _ENTRY_120,
+    "files": [{"path": _ENTRY_120, "kind": "js", "bytes": 1566,
+               "sha256": "69af1d24f00afbd59e526a35c760384ea39c91b1f1f8a6c45714917afa8ca8e6"}],
 }
 
 
@@ -202,7 +219,7 @@ def _plugin_pin(version="1.1.0", **override):
     return pin
 
 
-def _plugin_widget(version="1.1.0", *, plugin_override=None, **override):
+def _plugin_widget(version="1.1.0", *, registry=_V4, plugin_override=None, **override):
     chart = {"spec_version": "1.0", "kind": "sankey", "encodings": {
         "source": {"field": "source", "type": "nominal"}, "target": {"field": "target", "type": "nominal"},
         "value": {"field": "flow", "type": "quantitative"}}, "transforms": [], "tooltip_fields": [],
@@ -210,9 +227,9 @@ def _plugin_widget(version="1.1.0", *, plugin_override=None, **override):
     widget = _common("v4_candidate_funnel", "candidate_funnel", "agora.candidate.members", chart,
                      [{"kind": "filter_workspace"}, {"kind": "open_candidate"}, {"kind": "request_widget_revision"}])
     pin = _plugin_pin(version, **(plugin_override or {}))
-    widget.update(renderMode="plugin", registryVersion=_V4, registryChecksum=_checksum(_V4),
+    widget.update(renderMode="plugin", registryVersion=registry, registryChecksum=_checksum(registry),
                   plugin={**pin, "config": {}},
-                  dependencyPins={"registry": {"version": _V4, "checksum": _checksum(_V4)}, "plugin": pin})
+                  dependencyPins={"registry": {"version": registry, "checksum": _checksum(registry)}, "plugin": pin})
     widget.update(override)
     return widget
 
@@ -243,10 +260,10 @@ def _publish(client, created):
 
 def test_v4_registry_is_immutable_successor_with_approved_plugin():
     import hashlib
-    import json
     from ..widget_registry import REGISTRY_RELEASE_FILES, _SPECS_DIR, check_registry_drift, load_registry
 
     pinned = {
+        _V4: "6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc",
         "widget_registry.v1": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
         "widget_registry.v2": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
         "widget_registry.v3": "54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f",
@@ -262,7 +279,7 @@ def test_v4_registry_is_immutable_successor_with_approved_plugin():
     assert funnel["allowed_renderer_adapters"] == ["echarts", "plugin"] and funnel["renderer"] == "plugin"
     plugin = funnel["plugin"]
     assert (plugin["plugin_id"], plugin["host_api_version"]) == (_PLUGIN_ID, "1.0.0")
-    assert {v["plugin_version"]: v["artifact_digest"] for v in plugin["approved_versions"]} == _PLUGIN_DIGESTS
+    assert {v["plugin_version"]: v["artifact_digest"] for v in plugin["approved_versions"]} == _LEGACY_DIGESTS
     with open(f"{_SPECS_DIR}/widget_registry.release.json") as fh:
         releases = {r["registry_version"]: r for r in json.load(fh)["releases"]}
     assert releases[_V4]["state"] == "active" and releases[_V4]["sha256"] == checksum
@@ -415,7 +432,6 @@ def test_plain_widgets_keep_default_registry_and_vega_specs_stay_out_of_v2():
 
 
 def test_bff_version_publishes_registry_release_matching_manifest():
-    import json
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from ...core.app_factory import create_core_router, create_version_handler, sem_bff_version_default
@@ -427,8 +443,8 @@ def test_bff_version_publishes_registry_release_matching_manifest():
         app = FastAPI()
         app.include_router(create_core_router({"sem_bff_version": handler}))
         body = TestClient(app).get("/bff/version").json()
-        assert body["registry_release"] == latest["registry_version"] == _V4
-        assert body["registry_release_sha256"] == latest["sha256"] == _checksum(_V4)
+        assert body["registry_release"] == latest["registry_version"] == _V5
+        assert body["registry_release_sha256"] == latest["sha256"] == _checksum(_V5)
         assert body["service"] == "operator-bff" and body["version"] == "0.2.0"
 
 
@@ -550,14 +566,6 @@ def test_widget22_chart21_survives_publish_install_and_reload():
         assert reloaded.status_code == 200, reloaded.text
         check_workspace(reloaded.json()["data"], expected)
 
-    def change_install(previous, action):
-        installation = previous.json()["data"]["installation"]["installationId"]
-        url = f"{_LIB}/installations/{installation}/{action}"
-        preview = client.post(f"{url}-preview", headers=h(**{"Idempotency-Key": idem()}), json={})
-        assert preview.status_code == 201, preview.text
-        return client.post(f"{url}-apply", headers=h(**{"Idempotency-Key": idem(), "If-Match": previous.headers["etag"]}),
-                           json={"previewId": preview.json()["data"]["previewId"]})
-
     check_install(applied, payload, lock)
     updated = copy.deepcopy(payload)
     updated["chartSpec"]["interactions"][0]["params"]["note"] = "second"
@@ -567,9 +575,9 @@ def test_widget22_chart21_survives_publish_install_and_reload():
     assert patch.status_code == 200, patch.text
     second = _publish(client, patch)
     assert second.status_code == 201, second.text
-    upgraded = change_install(applied, "upgrade")
+    upgraded = _change_install(client, applied, "upgrade")
     check_install(upgraded, updated, second.json()["data"]["release"]["dependencyLock"])
-    check_install(change_install(upgraded, "rollback"), payload, lock)
+    check_install(_change_install(client, upgraded, "rollback"), payload, lock)
 
 
 def test_widget22_negative_controls_are_refused_and_legacy_lock_unchanged():
@@ -955,3 +963,161 @@ def test_chartless_widget22_saves_publishes_and_installs_without_a_dummy_chart(w
     missing = _widget22()
     missing.pop("chartSpec")  # chart_spec render mode still requires a chart
     assert _create(client, missing).status_code == 422
+
+
+def _change_install(client, previous, action):
+    from .library_test_support import h, idem
+    installation = previous.json()["data"]["installation"]["installationId"]
+    url = f"{_LIB}/installations/{installation}/{action}"
+    preview = client.post(f"{url}-preview", headers=h(**{"Idempotency-Key": idem()}), json={})
+    assert preview.status_code == 201, preview.text
+    return client.post(f"{url}-apply", headers=h(**{"Idempotency-Key": idem(), "If-Match": previous.headers["etag"]}),
+                       json={"previewId": preview.json()["data"]["previewId"]})
+
+
+@pytest.mark.parametrize("field,value,code", [
+    ("plugin_version", "1.2.1", "PLUGIN_PIN_MISMATCH"),
+    ("artifact_digest", _ARTIFACT_120["source_digest"], "PLUGIN_DIGEST_MISMATCH"),
+    ("artifact_digest", _LEGACY_DIGESTS["1.1.0"], "PLUGIN_DIGEST_MISMATCH"),
+    ("host_api_version", "1.0.1", "PLUGIN_PIN_MISMATCH"),
+])
+def test_plugin_120_rejects_mismatched_pins(field, value, code):
+    from ..widget_registry import load_registry, plugin_pin_errors
+
+    widget = _plugin_widget("1.2.0", registry=_V5)
+    widget["plugin"][field] = widget["dependencyPins"]["plugin"][field] = value
+    desc = load_registry(_V5)[0]["candidate_funnel"]["plugin"]
+    assert [(e["path"], e["code"]) for e in plugin_pin_errors(widget["plugin"], desc)] == [(f"plugin.{field}", code)]
+    refused = _create(_client(), widget)
+    assert refused.status_code == 422 and _reason(refused)[0] == "library_schema_or_registry_incompatible"
+
+
+def test_v5_registry_preserves_v4_and_adds_only_the_reviewed_graph():
+    from ..widget_registry import approved_plugin_release, load_registry
+    from ..widget_runtime_records import compute_artifact_digest
+
+    previous, _ = load_registry(_V4)
+    entries, checksum = load_registry(_V5)
+    assert checksum == "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
+    pin = {k: v for k, v in _plugin_pin("1.2.0").items() if k != "plugin_id"}
+    pin["source_digest"] = _ARTIFACT_120["source_digest"]
+    expected = previous["candidate_funnel"]["plugin"]
+    expected.update(pin)
+    expected["approved_versions"].append(pin)
+    assert entries == previous
+    desc = entries["candidate_funnel"]["plugin"]
+    for version, digest in _PLUGIN_DIGESTS.items():
+        release = approved_plugin_release(desc, version)
+        assert release["artifact_digest"] == digest and release["host_api_version"] == "1.0.0"
+    assert desc["source_digest"] == _ARTIFACT_120["source_digest"]
+    assert compute_artifact_digest(_ARTIFACT_120) == _PLUGIN_DIGESTS["1.2.0"]
+    assert _create(_client(), _plugin_widget("1.2.0", registry=_V4)).status_code == 422
+
+
+@pytest.mark.parametrize("previous_registry", [_V4, _V5])
+def test_plugin_120_library_runtime_lifecycle(previous_registry):
+    from ...auth.policy import bff_error
+    from ..widget_runtime_records import MemoryPluginRuntimeRecordStore
+    from ..widget_runtime_status import create_widget_runtime_status_router
+    from .library_test_support import Clock, h, idem, make_app, make_workspace
+    from .store import TradingRoomStore
+
+    clock, store = Clock("2026-12-21T00:00:00Z"), TradingRoomStore()
+    records = MemoryPluginRuntimeRecordStore(clock=clock)
+    records.create_proposal(
+        proposal_id="test-funnel", widget_type="candidate_funnel", source_repo="ajoe734/execute-plans",
+        source_pr_ref="PR#1247", source_commit_sha="d82926295fbafabb3ac7c22ecef60aeef1bb289c",
+        artifact_manifest=_ARTIFACT_120, required_data_sources=["agora.candidate.members"],
+        allowed_interactions=["filter_workspace"], sensitivity="user_private", proposer_id="test-owner",
+    )
+    records.review_proposal("test-funnel", decision="approved", reviewer_id="test-peer", review_decision_ref="test://review")
+    records.register_release_state(proposal_id="test-funnel", registry_version=_V5,
+                                   registry_checksum=_checksum(_V5), actor_id="test-release", initial_state="active")
+    client = make_app(store, clock)
+    client.app.include_router(create_widget_runtime_status_router(
+        extract_identity=lambda _: {"user_id": "u1", "tenant_id": "t1", "session_id": "s-u1", "roles": []},
+        require_read_role=lambda _: None, bff_error=bff_error, utc_now=clock,
+        trading_room_store=store, plugin_record_store=records,
+    ))
+
+    def status(wid, revision, widget_id, **extra):
+        return client.post("/bff/agora/widget-runtime/status", headers=h(), json={
+            "request_version": "1.0", "context": {"kind": "workspace", "id": wid, "revision": revision},
+            "widget_ids": [widget_id], **extra,
+        })
+
+    def check(response, published, payload, previous_revision, decision, reason):
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        wid = data["workspace"]["id"]
+        lock = published["dependencyLock"]
+        pin = payload["dependencyPins"]["plugin"]
+        assert lock["plugins"] == [{"widget_type": "candidate_funnel", **pin}]
+        registry = payload["registryVersion"]
+        checksum = _checksum(registry)
+        assert lock["registry"] == {"registry_version": registry, "registry_checksum": checksum}
+        assert data["installation"]["dependencyLock"] == lock
+        reloaded = client.get(f"/bff/agora/trading-room/workspaces/{wid}", headers=h())
+        assert reloaded.status_code == 200, reloaded.text
+        revision = response.headers["etag"]
+        assert reloaded.headers["etag"] == revision != previous_revision
+        installed_ids = []
+        for workspace in (data["workspace"], reloaded.json()["data"]):
+            widget, = [w for v in workspace["views"] for w in v["widgets"] if w["id"].startswith(payload["id"])]
+            installed_ids.append(widget["id"])
+            assert widget["plugin"] == payload["plugin"]
+            assert widget["dependencyPins"] == payload["dependencyPins"]
+            assert (widget["registryVersion"], widget["registryChecksum"]) == (registry, checksum)
+        widget_id, reloaded_id = installed_ids
+        assert widget_id == reloaded_id
+        assert status(wid, previous_revision, widget_id).status_code == 409
+        result = status(wid, revision, widget_id)
+        assert result.status_code == 200, result.text
+        runtime = result.json()["data"]
+        assert runtime["context_revision"] == revision
+        assert runtime["items"] == [{"widget_id": widget_id, **pin, "decision": decision, "reason_code": reason}]
+        return runtime
+
+    # Legacy catalog pins are source-only. Admission cannot create an active graph record.
+    ws = make_workspace(client)
+    old = _plugin_widget("1.1.0", registry=previous_registry)
+    new = _plugin_widget("1.2.0", registry=_V5)
+    created = _create(client, old)
+    first = _publish(client, created).json()["data"]["release"]
+    applied = _apply(client, _install_preview(client, first["releaseId"], ws), ws)
+    check(applied, first, old, ws["etag"], "unavailable", "ARTIFACT_UNAVAILABLE")
+
+    url = f"{_LIB}/assets/{created.json()['data']['asset']['assetId']}"
+    etag = client.get(url, headers=h()).headers["etag"]
+    patch = client.patch(url, headers=h(**{"Idempotency-Key": idem(), "If-Match": etag}), json={"payload": new})
+    assert patch.status_code == 200, patch.text
+    second = _publish(client, patch).json()["data"]["release"]
+    upgraded = _change_install(client, applied, "upgrade")
+    check(upgraded, second, new, applied.headers["etag"], "allow", None)
+    rolled_back = _change_install(client, upgraded, "rollback")
+    check(rolled_back, first, old, upgraded.headers["etag"], "unavailable", "ARTIFACT_UNAVAILABLE")
+
+    fresh = make_workspace(client, strategy="strat-fresh")
+    installed = _apply(client, _install_preview(client, second["releaseId"], fresh), fresh)
+    active = check(installed, second, new, fresh["etag"], "allow", None)
+    records.revoke_release(_PLUGIN_ID, "1.2.0", actor_id="test-revoke")
+    result = status(fresh["workspace"]["id"], installed.headers["etag"], active["items"][0]["widget_id"],
+                    known_status_revision=active["status_revision"])
+    assert result.status_code == 200, result.text
+    revoked = result.json()["data"]
+    assert revoked["context_revision"] == active["context_revision"]
+    assert revoked["status_revision"] != active["status_revision"]
+    assert revoked["items"] == [{**active["items"][0], "decision": "blocked_revoked",
+                                 "reason_code": "PLUGIN_RELEASE_REVOKED"}]
+
+
+def test_plugin_120_drift_checks_the_pin_selected_by_runtime():
+    from ..widget_registry import _plugin_release_drift, load_registry
+
+    desc = load_registry(_V5)[0]["candidate_funnel"]["plugin"]
+    assert not _plugin_release_drift(desc)
+    assert _plugin_release_drift(dict(desc, artifact_digest=desc["source_digest"]))
+    assert _plugin_release_drift(dict(desc, source_digest="sha256:" + "0" * 64))
+    for version in ("1.1.0", "1.2.0"):
+        conflict = {**_plugin_pin(version), "host_api_version": "1.0.1"}
+        assert _plugin_release_drift(dict(desc, approved_versions=[*desc["approved_versions"], conflict]))
