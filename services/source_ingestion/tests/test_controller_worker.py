@@ -1906,6 +1906,7 @@ def baseline_desired_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     """The official-market-only holder (the deployment default minus the Collector admissions)."""
 
     payload = json.loads(controller_worker.DEFAULT_DESIRED_STATE_PATH.read_text(encoding="utf-8"))
+    payload.pop("platform_sources")
     holder = payload["personas"][0]
     holder["required_data_sources"] = [
         req for req in holder["required_data_sources"] if req["connector_candidates"] == ["tw-twse-tpex-official-market"]
@@ -5217,3 +5218,193 @@ def test_steady_pull_single_continuing_venue_failure_rotation_and_history_backlo
     actual["connectors"] = [tpex_done, twse_failing, holidays, suspension]
     selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
     assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [holidays_id]
+
+
+@pytest.fixture
+def agora_desired(tmp_path, monkeypatch):
+    path = tmp_path / "deployment.json"
+    data = json.loads(controller_worker.DEFAULT_DESIRED_STATE_PATH.read_text())
+    monkeypatch.setenv("SOURCE_INGEST_DESIRED_STATE_PATH", str(path))
+    monkeypatch.delenv("SOURCE_INGEST_DESIRED_STATE_URL", raising=False)
+    return path, data["platform_sources"][0]
+
+
+def test_agora_default_snapshot_reconciles_in_independent_api_process(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    monkeypatch.delenv("SOURCE_INGEST_DESIRED_STATE_PATH", raising=False)
+    monkeypatch.delenv("SOURCE_INGEST_DESIRED_STATE_URL", raising=False)
+    personas, meta = controller_worker.load_desired_state()
+    deployment = json.loads(controller_worker.DEFAULT_DESIRED_STATE_PATH.read_text())
+    assert list(personas) == deployment["personas"] + deployment["platform_sources"]
+    assert meta["requirement_count"] == sum(len(p["required_data_sources"]) for p in personas)
+    assert meta["sha256"] == controller_worker._digest(list(personas))
+    assert meta["sha256"] != controller_worker._digest(deployment["personas"])
+
+    # Importing the loader here can register providers in this process only.
+    # Exercise the API's actual cold-start import order without that side effect.
+    script = """
+import json, sys
+from services.source_ingestion.main import runtime
+from services.source_ingestion.api_models import PersonaSourceProvisioningRequest
+request = PersonaSourceProvisioningRequest(**json.load(sys.stdin))
+response = runtime.reconcile_persona_source_provisioning(request, authorization="Bearer " + runtime.controller_token)
+assert response["summary"]["unsupported"] == response["summary"]["conflicts"] == 0, response["summary"]
+schedule = runtime.schedule_config_store.get_schedule("agora-platform-source")
+assert schedule.enabled and schedule.interval_seconds == 3600
+assert response["accepted_requirement_snapshot"]["desired_state_sha256"] == request.desired_state_sha256
+"""
+    subprocess.run(
+        [sys.executable, "-c", script], check=True, timeout=30, text=True,
+        env={**os.environ, "SOURCE_INGEST_DATA_DIR": str(tmp_path), "PANTHEON_COLLECTOR_HOST": "",
+             "SOURCE_INGEST_EVIDENCE_BACKEND": "jsonl", "SOURCE_MANAGEMENT_STORE_BACKEND": "jsonl"},
+        input=json.dumps({"personas": personas, "authoritative_snapshot": True, "dry_run": False,
+                          "desired_state_sha256": meta["sha256"]}),
+    )
+
+
+def test_agora_owner_only_merge_and_removal_keep_platform_separate(agora_desired, monkeypatch):
+    path, platform = agora_desired
+    owner = {"items": [{"persona_id": "p", "required_data_sources": [_simulation_requirement()]}]}
+    monkeypatch.setenv("SOURCE_INGEST_DESIRED_STATE_URL", "http://persona/api/personas")
+    monkeypatch.setattr(controller_worker, "_request_json", lambda *a, **kw: owner)
+    path.write_text('{"personas":[]}')
+    public, _ = controller_worker.load_desired_state()
+    assert public == ({"persona_id": controller_worker.DEPLOYMENT_REQUIREMENT_HOLDER_ID,
+                       "required_data_sources": [_simulation_requirement()]},)
+    path.write_text(json.dumps({"platform_sources": [platform]}))
+    merged, meta = controller_worker.load_desired_state()
+    assert merged == (*public, platform)
+    assert meta["requirement_count"] == meta["persona_count"] == 2
+    owner["items"][0]["status"] = "retired"
+    remaining, updated = controller_worker.load_desired_state()
+    assert remaining == (platform,)
+    assert updated["sha256"] != meta["sha256"]
+
+
+@pytest.mark.parametrize("invalid", ["list", "item", "unknown", "holder", "cadence", "gates", "tenant", "enabled", "conflict"])
+def test_agora_rejects_invalid_platform_snapshot(agora_desired, invalid):
+    path, platform = agora_desired
+    req = platform["required_data_sources"][0]
+    sources = [platform]
+    if invalid == "list":
+        sources = {}
+    elif invalid == "item":
+        sources.append(None)
+    elif invalid == "unknown":
+        req["connector_candidates"] = [CONNECTOR_ID]
+    elif invalid == "holder":
+        platform["persona_id"] = controller_worker.DEPLOYMENT_REQUIREMENT_HOLDER_ID
+    elif invalid == "cadence":
+        req["cadence"] = "minutely"
+    elif invalid == "gates":
+        req["policy_gates"] = ["public-source-only"]
+    elif invalid == "tenant":
+        platform["tenant_id"] = "another-tenant"
+    elif invalid == "enabled":
+        platform["enabled"] = "false"
+    else:
+        sources.append({**platform, "enabled": False})
+    path.write_text(json.dumps({"personas": [], "platform_sources": sources}))
+    with pytest.raises(ControllerTickError) as error:
+        controller_worker.load_desired_state()
+    assert error.value.stage == "desired_state_validate"
+
+
+@pytest.mark.parametrize("attempt", ["holder", "platform_sources", "dataset", "candidate"])
+def test_agora_owner_cannot_request_private_adapter(agora_desired, monkeypatch, attempt):
+    path, platform = agora_desired
+    path.write_text(json.dumps({"platform_sources": [{**platform, "enabled": False}]}))
+    req = _simulation_requirement()
+    persona = {"persona_id": "p", "required_data_sources": [req]}
+    owner = {"personas": [persona]}
+    if attempt == "holder":
+        persona["persona_id"] = platform["persona_id"]
+    elif attempt == "platform_sources":
+        owner["platform_sources"] = [platform]
+    elif attempt == "dataset":
+        req["dataset"] = "agora_platform_records"
+    else:
+        req["connector_candidates"].append(" agora-platform-source ")
+    monkeypatch.setenv("SOURCE_INGEST_DESIRED_STATE_URL", "http://persona/api/personas")
+    monkeypatch.setattr(controller_worker, "_request_json", lambda *a, **kw: owner)
+    with pytest.raises(ControllerTickError) as error:
+        controller_worker.load_desired_state()
+    assert error.value.stage == "persona_owner_read"
+
+
+def test_agora_duplicate_schedule_receipt_and_disable(agora_desired, tmp_path, monkeypatch):
+    import io
+    from urllib.parse import urlsplit
+
+    from fastapi.testclient import TestClient
+    from services.source_ingestion.connectors import agora_owner
+    from services.source_ingestion.tests.test_agora_owner_connector import (
+        _build_test_owner_app, _seed_recorded_agora_rows,
+    )
+
+    path, platform = agora_desired
+    path.write_text(json.dumps({"platform_sources": [platform]}))
+    _, single = controller_worker.load_desired_state()
+    duplicate = deepcopy(platform)
+    duplicate["required_data_sources"][0]["policy_gates"].reverse()
+    duplicate["required_data_sources"] *= 2
+    path.write_text(json.dumps({"platform_sources": [platform, duplicate]}))
+    _, deduped = controller_worker.load_desired_state()
+    assert deduped["sha256"] == single["sha256"]
+    assert deduped["requirement_count"] == 1
+
+    monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-alpha")
+    monkeypatch.setenv("SOURCE_INGEST_CONTROLLER_STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.delenv("SEARCH_INGEST_NOTIFY_URL", raising=False)
+    _, owner, client = _build_test_owner_app(tmp_path, monkeypatch)
+    _seed_recorded_agora_rows(owner)
+    from services.source_ingestion.main import create_app
+
+    runtime = create_runtime(data_dir=tmp_path / "source_ingest_data")
+    api = TestClient(create_app(runtime))
+    requests = []
+
+    def owner_read(request, **kwargs):
+        url = urlsplit(request.full_url)
+        requests.append(url.query)
+        response = client.get(url.path + "?" + url.query, headers=dict(request.header_items()))
+        response.raise_for_status()
+        return io.BytesIO(response.content)
+
+    def local_request(url, *, method="GET", payload=None, bearer_token=None, **kwargs):
+        headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else {}
+        response = api.request(method, urlsplit(url).path, json=payload, headers=headers)
+        response.raise_for_status()
+        return response.json()
+
+    monkeypatch.setattr(agora_owner, "open_internal_service_url", owner_read)
+    monkeypatch.setattr(controller_worker, "_request_json", local_request)
+    state = _state(tenant_id="tenant-alpha")
+    config = replace(_config(tmp_path), controller_token=runtime.controller_token, max_concurrency=1,
+                     state_path=runtime.CONTROLLER_STATE_PATH)
+
+    def tick():
+        return run_controller_tick(config=config, state=state, store=ControllerStateStore(config.state_path),
+                                   writer=RecordingWriter([]))
+
+    assert tick()["status"] == "ok"
+    item, = runtime._controller_readback_payload()["connectors"]
+    assert item["desired_state"]["persona_id"] == platform["persona_id"]
+    assert item["schedule"]["interval_seconds"] == 3600
+    assert item["schedule"]["enabled"] is True
+    record = item["latest_source_record"]
+    receipt = item["latest_source_record_receipt"]
+    assert record["source_id"] == "agora:tenant-alpha:servant_insight:ins-20261116-002"
+    assert receipt["connector_id"] == record["connector_id"] == "agora-platform-source"
+    assert receipt["ingest_run_id"] == record["provenance"]["source_ingest_run_id"]
+    assert receipt["status"] == "completed"
+    assert tick()["status"] == "ok"
+    assert len(requests) == 1
+
+    path.write_text(json.dumps({"platform_sources": [{**platform, "enabled": False}]}))
+    assert tick()["status"] == "ok"
+    assert runtime.schedule_config_store.get_schedule("agora-platform-source").enabled is False
+    assert len(requests) == 1

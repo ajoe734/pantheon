@@ -948,6 +948,25 @@ def preexisting_dlq_backlog(
     return {"count": sum(item["unresolved_count"] for item in by_connector.values()), "by_connector": by_connector}
 
 
+def _agora_pull_completed(freshness: Mapping[str, Any]) -> bool:
+    """An hourly poll of an event stream can succeed without a recent event."""
+    run = freshness.get("latest_run")
+    receipt = freshness.get("latest_receipt")
+    return (
+        isinstance(run, Mapping) and isinstance(receipt, Mapping)
+        and receipt.get("connector_id") == AGORA_PLATFORM_SOURCE_CONNECTOR_ID
+        and receipt.get("status") == run.get("status") == "completed"
+        and bool(run.get("ingest_run_id"))
+        and receipt.get("ingest_run_id") == run["ingest_run_id"]
+        and receipt.get("finished_at") == freshness.get("last_success_at")
+        and bool(receipt.get("finished_at"))
+        and receipt.get("rejected_count") == run.get("rejected_count") == 0
+        and receipt.get("normalized_count") == run.get("normalized_count")
+        and receipt.get("raw_count") == run.get("raw_count") == run.get("normalized_count")
+        and type(run.get("raw_count")) is int and run["raw_count"] >= 0
+    )
+
+
 def _validate_terminal_readback(
     *,
     reconcile: Mapping[str, Any],
@@ -1300,6 +1319,14 @@ def _validate_terminal_readback(
                 and now_dt >= _collector_cover_session_close(collector_close_cover["trade_date"])
             )
             accepted_freshness = {"fresh", "not_yet_published"} if connector_id in CHIP_PUBLICATION_SCHEDULES else {"fresh"}
+            is_agora = connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID
+            empty_poll = False
+            if is_agora:
+                if not _agora_pull_completed(freshness):
+                    invalid.append(f"{connector_id}:unverified_poll")
+                else:
+                    accepted_freshness.add("stale")  # Run cadence is checked below, independent of event age.
+                    empty_poll = freshness["latest_receipt"]["raw_count"] == 0
             if freshness.get("status") not in accepted_freshness and not is_collector and not collector_cover_applies:
                 invalid.append(f"{connector_id}:freshness_not_accepted")
             staleness_seconds = freshness.get("staleness_seconds")
@@ -1334,7 +1361,9 @@ def _validate_terminal_readback(
                         staleness_seconds = 0
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
-            if not isinstance(record, Mapping) or record.get("status") != "normalized":
+            if empty_poll and record is None:
+                pass  # A completed zero-row poll has no source ID to attest.
+            elif not isinstance(record, Mapping) or record.get("status") != "normalized":
                 invalid.append(f"{connector_id}:normalized_record_missing")
             else:
                 if record.get("connector_id") != connector_id:
@@ -1359,7 +1388,17 @@ def _validate_terminal_readback(
                 missing_provenance = sorted(key for key in required_provenance if provenance.get(key) in (None, "", []))
                 if missing_provenance:
                     invalid.append(f"{connector_id}:provenance_missing[{','.join(missing_provenance)}]")
-                if is_collector:
+                if is_agora:
+                    tenant = controller_state.get("tenant_id")
+                    receipt = item.get("latest_source_record_receipt")
+                    if (not tenant or provenance.get("tenant_id") != tenant
+                            or not str(record.get("source_id")).startswith(f"agora:{tenant}:")
+                            or provenance.get("dataset") != AGORA_PLATFORM_SOURCE_DATASET
+                            or not isinstance(receipt, Mapping) or receipt.get("status") != "completed"
+                            or receipt.get("connector_id") != connector_id
+                            or receipt.get("ingest_run_id") != provenance.get("source_ingest_run_id")):
+                        invalid.append(f"{connector_id}:unverified_agora_record")
+                elif is_collector:
                     connector_meta = (
                         item.get("connector", {}).get("metadata")
                         if isinstance(item.get("connector"), Mapping)
@@ -1408,7 +1447,10 @@ def _validate_terminal_readback(
                     else CADENCE_SOURCE_AGE_LIMIT_SECONDS.get(cadence)
                 )
                 is_tw = connector_id == "tw-twse-tpex-official-market"
-                if is_collector:
+                if is_agora:
+                    if available_at is None or (available_at - now_dt).total_seconds() > 300:
+                        invalid.append(f"{connector_id}:invalid_event_availability")
+                elif is_collector:
                     # PIT: availability must be valid and not in the future; run freshness is
                     # enforced by the cadence/run/health checks (bundle age is host-defined).
                     if available_at is None or (available_at - now_dt).total_seconds() > 300:
@@ -1531,7 +1573,7 @@ def _validate_terminal_readback(
                                 for entry in collector_close_cover["lineage"]
                             )
                         )
-                        if not retained_close_attested:
+                        if not retained_close_attested and not empty_poll:
                             invalid.append(f"{connector_id}:record_run_mismatch")
     if invalid:
         raise ControllerTickError(

@@ -44,8 +44,6 @@ from .source_management_models import (
     assert_no_raw_secrets,
 )
 
-register_agora_provider_adapter()
-
 CONNECTOR_DEFINITION_SCHEMA_VERSION = "connector_definition.v1"
 DEFAULT_DEPLOYMENT_SHA = os.environ.get("PANTHEON_DEPLOYMENT_SHA", "40de8fcb1c69fad0bf5e54d4c0bd6e508c9162e0")
 
@@ -1417,3 +1415,8 @@ def validate_connector_definition(definition: ConnectorDefinition) -> None:
             f"Fingerprint mismatch on definition {definition.definition_id}: expected {expected_fp}, got {definition.fingerprint}"
         )
     assert_no_raw_secrets(definition.config_schema)
+
+
+# The API and controller start in separate interpreters. The reconciler imports
+# this catalog, so its factory can only be registered once the catalog is built.
+register_agora_provider_adapter()

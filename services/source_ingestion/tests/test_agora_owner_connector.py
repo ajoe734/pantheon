@@ -824,6 +824,7 @@ def test_configured_connector_fetcher_live_http_pull_and_shadow_mode_c4_compatib
     try:
         live_url = f"http://127.0.0.1:{port}/internal/agora/platform-source/records"
         monkeypatch.setenv("AGORA_PLATFORM_SOURCE_URL", live_url)
+        monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-alpha")
 
         connector_store = JsonlConfiguredConnectorStore(tmp_path / "live_connectors.jsonl")
         schedule_store = JsonlConnectorScheduleStore(tmp_path / "live_schedules.jsonl")
