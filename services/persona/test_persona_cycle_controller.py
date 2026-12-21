@@ -3219,7 +3219,15 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
         }
 
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "openclaw-gateway-adapter"))
-    from persona_tool_broker import BrokerConfig, PersonaToolBroker
+    from persona_tool_broker import BrokerConfig, MemoryCallError, PersonaToolBroker
+
+    memory_attempts = []
+
+    def memory_get(*args, **kwargs):
+        memory_attempts.append(1)
+        if len(memory_attempts) == 1:
+            raise MemoryCallError(504, "memory_timeout")
+        return {"hits": []}
 
     broker = PersonaToolBroker(
         BrokerConfig(
@@ -3233,7 +3241,7 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             if aid == "persona-cycle-test"
             else None
         ),
-        memory_get=lambda *a, **kw: {"hits": []},
+        memory_get=memory_get,
         capability_get=capability_get,
         gateway_catalog_get=gateway_catalog_get,
     )
@@ -3326,6 +3334,7 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
         captured_snapshot["result"] = snap_resp.body["result"]
         # Record a valid proposal so _brokered_turn completes cleanly.
         for tc_id, tool_name, params in (
+            ("tc-timeout", "persona_memory_recall", {"query": "daily", "bank": "own"}),
             ("tc-mem-1", "persona_memory_recall", {"query": "daily", "bank": "own"}),
             (
                 "tc-prop-1",
@@ -3362,7 +3371,7 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
                     "params": params,
                 },
             )
-            assert c.status_code == 200
+            assert c.status_code == (503 if tc_id == "tc-timeout" else 200)
         return SimpleNamespace(
             status="completed",
             persona_id=persona_id,
@@ -3373,8 +3382,26 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
 
     controller.turn_runner = runner
     persona = owner.get("persona-cycle-test").model_dump(mode="json")
-    _, output, _ = controller._brokered_turn(persona, "daily prompt")
+    use = {}
+    _, output, _ = controller._brokered_turn(persona, "daily prompt", use)
     assert len(output.proposals) == 1
+    assert use["measurement_delivery"]["added"] == 5, use
+    # The HTTP app and production CycleOwners share the persistent Persona owner.
+    view = persona_app.state.tool_measurement_owner.get_measurements(
+        persona_id=persona["persona_id"], tenant_id=TENANT_A, run_ref=use["run_ref"])
+    by_call = {m["tool_call_id"]: m for m in view["receipts"]}
+    assert {cid: m["outcome_category"] for cid, m in by_call.items()} == {
+        "tc-mm-denied": "refused", "tc-snap-1": "success", "tc-timeout": "timeout",
+        "tc-mem-1": "success", "tc-prop-1": "success",
+    }
+    assert all(m["source_event_id"] == f"broker:{use['run_ref']}:{cid}"
+               and m["profile_revision"] == PERSONA_TOOL_PROFILE_REVISION
+               and m["tenant_id"] == TENANT_A and m["persona_id"] == persona["persona_id"]
+               for cid, m in by_call.items())
+    work = view["works"][by_call["tc-timeout"]["work_ref"]]
+    assert work["attempt_count"] == 2 and work["retry_count"] == 1
+    assert work["outcome_counts"] == {"timeout": 1, "success": 1}
+    assert work["cost_summary"]["unknown_cost_attempts"] == 2
     assert registered_payloads == [
         {
             "persona_id": "persona-cycle-test",
@@ -4940,9 +4967,14 @@ def test_20261211_six_refused_native_calls_produce_no_success_or_verdict(system)
     controller, state, owner, _ = system
     state["answer"] = {"proposals": []}
     state["record_override"] = lambda rec: {
-        **rec, "profile_revision": "persona-tool-profile-v3:ae7b25e09afd",
+        **rec, "tenant_id": TENANT_A, "profile_revision": "persona-tool-profile-v3:ae7b25e09afd",
         "calls": [{"id": i, "tool": "tool_call", "outcome": "refused", "reason": "tool_call_target_required",
-                   "measurement": {"outcome_category": "refused", "work_ref": f"work:{i}"}}
+                   "measurement": {"outcome": "refused", "outcome_category": "refused", "work_ref": f"work:{i}",
+                                   "source_kind": "broker_receipt", "producer": "openclaw-gateway-adapter",
+                                   "source_event_id": f"broker:{rec['run_ref']}:{i}", "attempt_id": str(i),
+                                   "run_ref": rec["run_ref"], "run_id": rec["run_id"], "effective_tool": "tool_call",
+                                   "tenant_id": TENANT_A, "persona_id": rec["persona_id"],
+                                   "profile_revision": "persona-tool-profile-v3:ae7b25e09afd"}}
                   for i in range(172, 178)]}
     now = datetime(2026, 12, 11, 11, 5, tzinfo=timezone.utc)
     job = {**run(1), "runAtMs": int(now.replace(hour=10, minute=4, second=35).timestamp() * 1000)}
@@ -4952,6 +4984,10 @@ def test_20261211_six_refused_native_calls_produce_no_success_or_verdict(system)
     assert cycle["failure_reason"] == "tool_record_unavailable:no_proposal_submitted"
     assert cycle["tool_use"]["tool_call_by_target"] == {}
     assert cycle["tool_use"]["tool_measurements_summary"]["outcome_counts"] == {"refused": 6}
+    assert cycle["tool_use"]["measurement_delivery"]["added"] == 6
+    view = controller.owners.tool_measurement_owner.get_measurements(
+        persona_id=persona["persona_id"], tenant_id=TENANT_A)
+    assert view["aggregates"]["failed_works"] == 6 and view["aggregates"]["successful_works"] == 0
     day = evaluate_persona_day(persona["persona_id"], lifecycle_state="paper_owner", cron_jobs=None,
                                packets=[packet], now=now)
     assert day["capability_status"] == "cycle_not_run" and day["capabilities"] == {}
