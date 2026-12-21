@@ -2570,3 +2570,106 @@ def test_p03_verify_decision_and_sync_fail_closed_on_terminal_p1_request_and_rep
         assert exc_pin.value.status_code == 422
         assert exc_pin.value.reason == "replacement_target_pin_mismatch"
     assert env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")["active_revision"] == active_r2
+
+
+def test_p03_sync_gateway_exception_preserves_terminal_p1_and_invalidates_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 re-review #1: Gateway exception after P1 becomes terminal preserves terminal P1 and invalidates pending rev."""
+    from services.persona.tool_profile_revisions import ToolProfileRevisionError
+
+    env = _build_stack(tmp_path, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    body = _valid_tcr_body(
+        gap_type="existing_tool_permission",
+        requested_op="market_data_get_snapshot",
+        snapshot_id="snap-base-1",
+        data_classes=["market_daily"],
+    )
+    body["run_ref"] = "ptr-run-gw-exc-term"
+    tcr = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        headers={**admin_hdr, "Idempotency-Key": "p03-gw-exc-term"},
+        json=body,
+    ).json()
+    req_id = tcr["request_id"]
+    dec_id = tcr["governance_decision_id"]
+    gs = _make_grant_scope(tcr, tools=["market_data_get_snapshot"], tool_version="1.0.9")
+    gs["data_classes"] = ["market_daily"]
+    assert _approve_in_governance(env, tcr, grant_scope=gs).status_code == 200
+
+    applied, _ = env["profile_owner"].apply_approved_decision(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=req_id,
+        decision_id=dec_id,
+        expected_base_revision=env["base_rev"],
+        actor_id="admin-1",
+    )
+    pending_rev = applied["revision_id"]
+
+    orig_syncer = env["profile_owner"]._gateway_syncer
+    req_owner = env["profile_owner"].requests
+    calls = {"n": 0}
+
+    def _reject_then_timeout(persona_dict: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            type(req_owner).transition_terminal_status(
+                req_owner,
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                request_id=req_id,
+                status="rejected",
+                actor_id="gov-reject",
+                reason="rejected_during_sync",
+            )
+            raise TimeoutError("gateway timeout after rejection")
+        return orig_syncer(persona_dict, **kw)
+
+    env["profile_owner"]._gateway_syncer = _reject_then_timeout
+    with pytest.raises(ToolProfileRevisionError) as exc_sync:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=pending_rev,
+            decision_id=dec_id,
+            actor_id="admin-1",
+        )
+    assert exc_sync.value.status_code == 409
+    assert exc_sync.value.reason == "request_rejected_during_sync"
+    assert calls["n"] == 1
+
+    # P1 status must remain rejected (never overwritten back to applied).
+    assert req_owner.get(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=req_id,
+    )["status"] == "rejected"
+
+    st_after = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st_after["active_revision"] == env["base_rev"]
+    assert st_after["pending_revision"] is None
+    assert dec_id in st_after["revoked_decisions"]
+    rev_row = next(r for r in st_after["revisions"] if r["revision_id"] == pending_rev)
+    assert rev_row["state"] == "revoked"
+
+    # Restore healthy Gateway; retry sync must fail closed and never activate pending_rev.
+    env["profile_owner"]._gateway_syncer = orig_syncer
+    with pytest.raises(ToolProfileRevisionError) as exc_retry:
+        env["profile_owner"].sync_and_activate_revision(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            revision_id=pending_rev,
+            decision_id=dec_id,
+            actor_id="admin-1",
+        )
+    assert exc_retry.value.status_code == 409
+    assert exc_retry.value.reason == "approval_revoked"
+    assert env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")["active_revision"] == env["base_rev"]
+    assert req_owner.get(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        request_id=req_id,
+    )["status"] == "rejected"

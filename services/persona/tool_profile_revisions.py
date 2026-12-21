@@ -665,6 +665,52 @@ class PersistentToolProfileRevisionOwner:
             raise ToolProfileRevisionError("grant_scope_invalid", 422, "; ".join(scope_errs))
         return persona, req_record, evidence, copy.deepcopy(dict(grant_scope))
 
+    def _read_request_terminal_status(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        request_id: str | None,
+    ) -> str | None:
+        if not request_id:
+            return None
+        from services.persona.tool_capability_requests import TERMINAL_REQUEST_STATES
+
+        try:
+            cur_req = self.requests.get(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                request_id=request_id,
+            )
+        except Exception:
+            return None
+        if isinstance(cur_req, Mapping):
+            req_st = str(cur_req.get("status") or "").strip().lower()
+            if req_st in TERMINAL_REQUEST_STATES:
+                return req_st
+        return None
+
+    def _record_request_apply_transition_if_non_terminal(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        request_id: str | None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        if not request_id:
+            return None
+        if (
+            self._read_request_terminal_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                request_id=request_id,
+            )
+            is not None
+        ):
+            return None
+        return self.requests.record_apply_transition(request_id=request_id, **kwargs)
+
     def _issue_capability_snapshot(
         self,
         *,
@@ -948,7 +994,9 @@ class PersistentToolProfileRevisionOwner:
                 )
             except ToolProfileRevisionError as exc:
                 if exc.reason == "base_revision_conflict":
-                    self.requests.record_apply_transition(
+                    self._record_request_apply_transition_if_non_terminal(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
                         request_id=request_id,
                         status="apply_failed",
                         actor_id=actor_id,
@@ -963,7 +1011,9 @@ class PersistentToolProfileRevisionOwner:
                 return result_holder["replay"], False
             if committed and "created" in result_holder:
                 created_rec = result_holder["created"]
-                self.requests.record_apply_transition(
+                self._record_request_apply_transition_if_non_terminal(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
                     request_id=request_id,
                     status="applied",
                     actor_id=actor_id,
@@ -1224,7 +1274,9 @@ class PersistentToolProfileRevisionOwner:
                 return result_holder["replay"], False
             if committed and "created" in result_holder:
                 created_rec = result_holder["created"]
-                self.requests.record_apply_transition(
+                self._record_request_apply_transition_if_non_terminal(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
                     request_id=request_id,
                     status="applied",
                     actor_id=actor_id,
@@ -1498,7 +1550,73 @@ class PersistentToolProfileRevisionOwner:
                 must_exclude_tools=removed_tools or None,
             )
         except Exception as exc:
-            self.requests.record_apply_transition(
+            term_req_status = self._read_request_terminal_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                request_id=request_id,
+            )
+            if term_req_status is not None:
+                self._mark_decision_revoked_local(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    decision_id=decision_id,
+                    request_id=request_id,
+                    actor_id=actor_id,
+                    reason=f"request_{term_req_status}_during_sync",
+                    governance_state=term_req_status,
+                )
+                raise ToolProfileRevisionError(
+                    f"request_{term_req_status}_during_sync",
+                    409,
+                    f"ToolCapabilityRequest {request_id!r} became terminal ({term_req_status!r}) during Gateway sync; pending revision invalidated",
+                    extra={"request_status": term_req_status},
+                ) from exc
+            try:
+                self.verify_decision_for_request(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=request_id,
+                    decision_id=decision_id,
+                    allowed_decision_kinds=allowed_kinds,
+                )
+            except ToolProfileRevisionError as v_exc:
+                if v_exc.reason in _SYNC_ABORT_REASONS:
+                    self._mark_decision_revoked_local(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        decision_id=decision_id,
+                        request_id=request_id,
+                        actor_id=actor_id,
+                        reason=f"{v_exc.reason}_during_sync",
+                        governance_state=v_exc.reason,
+                    )
+                    raise ToolProfileRevisionError(
+                        f"{v_exc.reason}_during_sync",
+                        409,
+                        f"Governance decision or request became invalid ({v_exc.reason}) during Gateway sync; pending revision invalidated",
+                        extra=v_exc.extra,
+                    ) from v_exc
+            except Exception:
+                pass
+            try:
+                cur_persona = self.personas.get(persona_id)
+                cur_st = self._ensure_state_dict(cur_persona)
+                cur_rev = _find_revision(cur_st, revision_id)
+                if decision_id in (cur_st.get("revoked_decisions") or {}) or (
+                    cur_rev is not None and cur_rev.get("state") == "revoked"
+                ):
+                    raise ToolProfileRevisionError(
+                        "approval_revoked_during_sync",
+                        409,
+                        "Pending revision was revoked during Gateway sync",
+                    ) from exc
+            except ToolProfileRevisionError:
+                raise
+            except Exception:
+                pass
+            self._record_request_apply_transition_if_non_terminal(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
                 request_id=request_id,
                 status="applied",
                 actor_id=actor_id,
@@ -1524,6 +1642,27 @@ class PersistentToolProfileRevisionOwner:
                 fallback_persona=persona,
                 fallback_state=state,
             )
+            term_req_status = self._read_request_terminal_status(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                request_id=request_id,
+            )
+            if term_req_status is not None:
+                self._mark_decision_revoked_local(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    decision_id=decision_id,
+                    request_id=request_id,
+                    actor_id=actor_id,
+                    reason=f"request_{term_req_status}_during_sync",
+                    governance_state=term_req_status,
+                )
+                raise ToolProfileRevisionError(
+                    f"request_{term_req_status}_during_sync",
+                    409,
+                    f"ToolCapabilityRequest {request_id!r} became terminal ({term_req_status!r}) during Gateway sync; pending revision invalidated",
+                    extra={"request_status": term_req_status},
+                )
             raise ToolProfileRevisionError(
                 "gateway_readback_mismatch",
                 502,
@@ -1607,6 +1746,18 @@ class PersistentToolProfileRevisionOwner:
                     raise ToolProfileRevisionError("profile_revision_not_found", 404)
                 if target.get("state") == "revoked":
                     raise ToolProfileRevisionError("approval_revoked", 409)
+                term_req_status = self._read_request_terminal_status(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=request_id,
+                )
+                if term_req_status is not None:
+                    raise ToolProfileRevisionError(
+                        f"request_{term_req_status}_during_sync",
+                        409,
+                        f"ToolCapabilityRequest {request_id!r} became terminal ({term_req_status!r}) before activation; pending revision invalidated",
+                        extra={"request_status": term_req_status},
+                    )
                 if (
                     target.get("state") == "effective"
                     and st.get("active_revision") == revision_id
@@ -1704,20 +1855,33 @@ class PersistentToolProfileRevisionOwner:
                     metadata_updates=_activate_updates,
                     actor_id=actor_id,
                 )
-            except ToolProfileRevisionError:
+            except ToolProfileRevisionError as act_exc:
                 self._reconcile_gateway_to_owner_active(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     fallback_persona=persona,
                     fallback_state=state,
                 )
+                act_req_st = str(act_exc.extra.get("request_status") or "").strip().lower()
+                if act_req_st:
+                    self._mark_decision_revoked_local(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        decision_id=decision_id,
+                        request_id=request_id,
+                        actor_id=actor_id,
+                        reason=f"request_{act_req_st}_during_sync",
+                        governance_state=act_req_st,
+                    )
                 raise
             except PersonaConcurrentUpdate:
                 continue
             if not committed and "replay" in activated_holder:
                 return activated_holder["replay"]
             if committed and "rev" in activated_holder:
-                self.requests.record_apply_transition(
+                self._record_request_apply_transition_if_non_terminal(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
                     request_id=request_id,
                     status="effective",
                     actor_id=actor_id,
@@ -2308,28 +2472,16 @@ class PersistentToolProfileRevisionOwner:
 
         if request_id:
             try:
-                from services.persona.tool_capability_requests import TERMINAL_REQUEST_STATES
-
-                skip_request_update = False
-                try:
-                    cur_req = self.requests.get(
-                        persona_id=persona_id,
-                        tenant_id=tenant_id,
-                        request_id=request_id,
-                    )
-                    if str(cur_req.get("status") or "").strip().lower() in TERMINAL_REQUEST_STATES:
-                        skip_request_update = True
-                except Exception:
-                    pass
-                if not skip_request_update:
-                    self.requests.record_apply_transition(
-                        request_id=request_id,
-                        status="revoked",
-                        actor_id=actor_id,
-                        profile_changed=False,
-                        governance_decision_state=governance_state,
-                        persona_summary="Capability grant revoked; removed from active Persona profile.",
-                    )
+                self._record_request_apply_transition_if_non_terminal(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=request_id,
+                    status="revoked",
+                    actor_id=actor_id,
+                    profile_changed=False,
+                    governance_decision_state=governance_state,
+                    persona_summary="Capability grant revoked; removed from active Persona profile.",
+                )
             except Exception:
                 pass
 

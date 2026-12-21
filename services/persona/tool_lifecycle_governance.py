@@ -720,17 +720,21 @@ def _tombstone_pending_revision_for_request_or_decision(
     pending_req = str(binding.get("request_id") or "").strip()
     clean_dec = str(decision_id or "").strip()
     clean_req = str(request_id or "").strip()
-    matches = (clean_dec and pending_dec == clean_dec) or (clean_req and pending_req == clean_req)
-    if not matches:
-        return False
-    eff_dec = pending_dec or clean_dec
-    if not eff_dec:
+    if clean_req and clean_dec:
+        matches = (pending_req == clean_req) and (pending_dec == clean_dec)
+    elif clean_req:
+        matches = bool(pending_req) and (pending_req == clean_req)
+    elif clean_dec:
+        matches = bool(pending_dec) and (pending_dec == clean_dec)
+    else:
+        matches = False
+    if not matches or not pending_dec:
         return False
     profiles._mark_decision_revoked_local(
         persona_id=persona_id,
         tenant_id=tenant_id,
-        decision_id=eff_dec,
-        request_id=pending_req or clean_req or None,
+        decision_id=pending_dec,
+        request_id=pending_req or None,
         actor_id=actor_id,
         reason=reason,
         governance_state=governance_state,
@@ -1109,6 +1113,34 @@ def _select_bounded_evidence_works(
     return sorted(chosen, key=lambda w: str(w.get("work_ref") or ""))
 
 
+def _build_bounded_auto_idempotency_key(
+    *,
+    tenant_id: str,
+    persona_id: str,
+    active_rev_id: str,
+    tool_id: str,
+    tool_version: str,
+    action: str,
+    eval_digest: str,
+) -> str:
+    scope_digest = _canonical_digest({
+        "tenant_id": tenant_id,
+        "persona_id": persona_id,
+        "active_revision": active_rev_id,
+        "tool_id": tool_id,
+        "tool_version": tool_version,
+        "action": action,
+        "eval_digest": eval_digest,
+    })
+    key = (
+        f"auto-meas:{persona_id[:24]}:{tool_id[:24]}:{action[:16]}:"
+        f"{scope_digest[:32]}:{eval_digest[:24]}"
+    )
+    if len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        key = f"auto-meas:{scope_digest[:64]}"
+    return key
+
+
 def evaluate_measurement_recommendations(
     *,
     persona_id: str,
@@ -1283,9 +1315,14 @@ def evaluate_measurement_recommendations(
             ],
             "request": req_body.model_dump(mode="json"),
         })
-        idempotency_key = (
-            f"auto-meas:{persona_id}:{active_rev_id}:{tool_id}:{tool_version}:"
-            f"{action}:{eval_digest[:24]}"
+        idempotency_key = _build_bounded_auto_idempotency_key(
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+            active_rev_id=active_rev_id,
+            tool_id=tool_id,
+            tool_version=tool_version,
+            action=action,
+            eval_digest=eval_digest,
         )
         candidates.append({
             "idempotency_key": idempotency_key,
@@ -1527,12 +1564,46 @@ class PersistentToolLifecycleOwner:
             evidence_refs=body.evidence_refs,
         )
 
-        # If linked to a P1 ToolCapabilityRequest, verify it belongs to this exact persona + tenant.
+        # If linked to a P1 ToolCapabilityRequest, verify it belongs to this exact persona + tenant
+        # and that governance_decision_id (when supplied) matches the canonical P1 binding.
         if body.request_id:
             try:
-                self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=body.request_id)
+                linked_req = self.requests.get(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=body.request_id,
+                )
             except Exception as exc:
                 raise ToolLifecycleError("linked_request_not_found", 404, f"Linked request {body.request_id!r} not found") from exc
+            if body.governance_decision_id:
+                canonical_req_dec = str(linked_req.get("governance_decision_id") or "").strip()
+                clean_body_dec = str(body.governance_decision_id).strip()
+                if canonical_req_dec != clean_body_dec:
+                    allow_revoke_dec = False
+                    if action in {"disable", "revoke"} and canonical_req_dec:
+                        from services.governance import approval_targets
+
+                        try:
+                            dec_ev = self.profiles._read_governance_decision(clean_body_dec)
+                            if dec_ev.tenant_id == tenant_id and dec_ev.persona_id == persona_id:
+                                dec_meta = getattr(dec_ev, "metadata", None)
+                                dec_scope = approval_targets.grant_scope_of(
+                                    dec_meta if isinstance(dec_meta, Mapping) else None
+                                )
+                                allow_revoke_dec = bool(
+                                    isinstance(dec_scope, Mapping)
+                                    and str(dec_scope.get("decision_kind") or "").strip() == "tool_revoke"
+                                    and str(dec_scope.get("target_decision_id") or "").strip() == canonical_req_dec
+                                )
+                        except ToolProfileRevisionError:
+                            allow_revoke_dec = False
+                    if not allow_revoke_dec:
+                        raise ToolLifecycleError(
+                            "decision_request_binding_mismatch",
+                            422,
+                            f"governance_decision_id={clean_body_dec!r} does not match ToolCapabilityRequest "
+                            f"{body.request_id!r} canonical governance_decision_id={canonical_req_dec!r}",
+                        )
 
         effective_work_count = (
             body.observed_work_count
@@ -2299,6 +2370,20 @@ class PersistentToolLifecycleOwner:
 
         elif action == "replace":
             req_id = str(body.request_id or rec.get("request_id") or "").strip()
+            req_record: Mapping[str, Any] | None = None
+            if req_id:
+                try:
+                    req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
+                except Exception as exc:
+                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                canonical_req_dec = str(req_record.get("governance_decision_id") or "").strip()
+                if canonical_req_dec != body.decision_id:
+                    raise ToolLifecycleError(
+                        "decision_request_binding_mismatch",
+                        422,
+                        f"decision_id={body.decision_id!r} does not match ToolCapabilityRequest "
+                        f"{req_id!r} canonical governance_decision_id={canonical_req_dec!r}",
+                    )
             rejected_ev = None
             try:
                 ev = self.profiles._read_governance_decision(body.decision_id)
@@ -2341,10 +2426,7 @@ class PersistentToolLifecycleOwner:
                     )
                 if not req_id:
                     raise ToolLifecycleError("request_id_required", 422, "Linked P1 request_id is required for tool replacement")
-                try:
-                    req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
-                except Exception as exc:
-                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                assert req_record is not None
                 req_status = str(req_record.get("status") or "").strip().lower()
                 if req_status in TERMINAL_REQUEST_STATES:
                     _tombstone_pending_revision_for_request_or_decision(
@@ -2447,6 +2529,77 @@ class PersistentToolLifecycleOwner:
                             actor_id=actor_id,
                         )
                     except ToolProfileRevisionError as exc:
+                        sync_req_st = str(exc.extra.get("request_status") or "").strip().lower()
+                        if sync_req_st in TERMINAL_REQUEST_STATES:
+                            term_status = _recommendation_terminal_status_for_request(sync_req_st)
+                            try:
+                                self._mark_recommendation_terminal_non_mutating(
+                                    persona_id=persona_id,
+                                    recommendation_id=recommendation_id,
+                                    decision_id=body.decision_id,
+                                    request_id=req_id,
+                                    status=term_status,
+                                    decision_fact={
+                                        "recorded": True,
+                                        "governance_decision_id": body.decision_id,
+                                        "decision_state": sync_req_st,
+                                        "request_status": sync_req_st,
+                                        "decided_at": now_iso,
+                                        "decider_id": actor_id,
+                                    },
+                                    actor_id=actor_id,
+                                )
+                            except ToolLifecycleError:
+                                pass
+                            raise ToolLifecycleError(
+                                exc.reason,
+                                409,
+                                exc.detail,
+                                {
+                                    **exc.extra,
+                                    "request_status": sync_req_st,
+                                    "status": term_status,
+                                    "grant_mutated": False,
+                                },
+                            ) from exc
+                        if exc.reason in {
+                            "approval_revoked_during_sync",
+                            "approval_expired_during_sync",
+                            "approval_superseded_during_sync",
+                        }:
+                            term_status = (
+                                "expired"
+                                if exc.reason == "approval_expired_during_sync"
+                                else "revoked"
+                            )
+                            try:
+                                self._mark_recommendation_terminal_non_mutating(
+                                    persona_id=persona_id,
+                                    recommendation_id=recommendation_id,
+                                    decision_id=body.decision_id,
+                                    request_id=req_id,
+                                    status=term_status,
+                                    decision_fact={
+                                        "recorded": True,
+                                        "governance_decision_id": body.decision_id,
+                                        "decision_state": term_status,
+                                        "decided_at": now_iso,
+                                        "decider_id": actor_id,
+                                    },
+                                    actor_id=actor_id,
+                                )
+                            except ToolLifecycleError:
+                                pass
+                            raise ToolLifecycleError(
+                                exc.reason,
+                                409,
+                                exc.detail,
+                                {
+                                    **exc.extra,
+                                    "status": term_status,
+                                    "grant_mutated": False,
+                                },
+                            ) from exc
                         if exc.reason == "gateway_sync_unavailable":
                             self._persist_recommendation_update(
                                 persona_id=persona_id,
@@ -2491,6 +2644,20 @@ class PersistentToolLifecycleOwner:
 
         elif action == "propose_new_tool":
             req_id = str(body.request_id or rec.get("request_id") or "").strip()
+            req_record: Mapping[str, Any] | None = None
+            if req_id:
+                try:
+                    req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
+                except Exception as exc:
+                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                canonical_req_dec = str(req_record.get("governance_decision_id") or "").strip()
+                if canonical_req_dec != body.decision_id:
+                    raise ToolLifecycleError(
+                        "decision_request_binding_mismatch",
+                        422,
+                        f"decision_id={body.decision_id!r} does not match ToolCapabilityRequest "
+                        f"{req_id!r} canonical governance_decision_id={canonical_req_dec!r}",
+                    )
             # Check Governance decision first so a rejected recommendation lacking request_id records clean rejection.
             try:
                 ev = self.profiles._read_governance_decision(body.decision_id)
@@ -2512,10 +2679,7 @@ class PersistentToolLifecycleOwner:
             else:
                 if not req_id:
                     raise ToolLifecycleError("request_id_required", 422, "Linked P1 request_id is required for propose_new_tool")
-                try:
-                    req_record = self.requests.get(persona_id=persona_id, tenant_id=tenant_id, request_id=req_id)
-                except Exception as exc:
-                    raise ToolLifecycleError("request_not_found", 404, f"Linked request {req_id!r} not found") from exc
+                assert req_record is not None
                 req_status = str(req_record.get("status") or "").strip().lower()
                 if req_status in TERMINAL_REQUEST_STATES:
                     _tombstone_pending_revision_for_request_or_decision(
@@ -2611,6 +2775,77 @@ class PersistentToolLifecycleOwner:
                             actor_id=actor_id,
                         )
                     except ToolProfileRevisionError as exc:
+                        sync_req_st = str(exc.extra.get("request_status") or "").strip().lower()
+                        if sync_req_st in TERMINAL_REQUEST_STATES:
+                            term_status = _recommendation_terminal_status_for_request(sync_req_st)
+                            try:
+                                self._mark_recommendation_terminal_non_mutating(
+                                    persona_id=persona_id,
+                                    recommendation_id=recommendation_id,
+                                    decision_id=body.decision_id,
+                                    request_id=req_id,
+                                    status=term_status,
+                                    decision_fact={
+                                        "recorded": True,
+                                        "governance_decision_id": body.decision_id,
+                                        "decision_state": sync_req_st,
+                                        "request_status": sync_req_st,
+                                        "decided_at": now_iso,
+                                        "decider_id": actor_id,
+                                    },
+                                    actor_id=actor_id,
+                                )
+                            except ToolLifecycleError:
+                                pass
+                            raise ToolLifecycleError(
+                                exc.reason,
+                                409,
+                                exc.detail,
+                                {
+                                    **exc.extra,
+                                    "request_status": sync_req_st,
+                                    "status": term_status,
+                                    "grant_mutated": False,
+                                },
+                            ) from exc
+                        if exc.reason in {
+                            "approval_revoked_during_sync",
+                            "approval_expired_during_sync",
+                            "approval_superseded_during_sync",
+                        }:
+                            term_status = (
+                                "expired"
+                                if exc.reason == "approval_expired_during_sync"
+                                else "revoked"
+                            )
+                            try:
+                                self._mark_recommendation_terminal_non_mutating(
+                                    persona_id=persona_id,
+                                    recommendation_id=recommendation_id,
+                                    decision_id=body.decision_id,
+                                    request_id=req_id,
+                                    status=term_status,
+                                    decision_fact={
+                                        "recorded": True,
+                                        "governance_decision_id": body.decision_id,
+                                        "decision_state": term_status,
+                                        "decided_at": now_iso,
+                                        "decider_id": actor_id,
+                                    },
+                                    actor_id=actor_id,
+                                )
+                            except ToolLifecycleError:
+                                pass
+                            raise ToolLifecycleError(
+                                exc.reason,
+                                409,
+                                exc.detail,
+                                {
+                                    **exc.extra,
+                                    "status": term_status,
+                                    "grant_mutated": False,
+                                },
+                            ) from exc
                         if exc.reason == "gateway_sync_unavailable":
                             self._persist_recommendation_update(
                                 persona_id=persona_id,
@@ -2717,15 +2952,25 @@ class PersistentToolLifecycleOwner:
                     except Exception:
                         req_record = None
                     if isinstance(req_record, Mapping):
+                        canonical_req_dec = str(req_record.get("governance_decision_id") or "").strip()
+                        if dec_id and canonical_req_dec != dec_id:
+                            results.append({
+                                "recommendation_id": rid,
+                                "outcome": "decision_request_binding_mismatch",
+                                "reason": "decision_request_binding_mismatch",
+                                "status": status,
+                                "grant_mutated": False,
+                            })
+                            continue
                         req_status = str(req_record.get("status") or "").strip().lower()
                         if req_status in TERMINAL_REQUEST_STATES:
-                            eff_dec_id = dec_id or str(req_record.get("governance_decision_id") or "").strip()
+                            eff_dec_id = canonical_req_dec
                             _tombstone_pending_revision_for_request_or_decision(
                                 self.profiles,
                                 persona_id=persona_id,
                                 tenant_id=tenant_id,
                                 request_id=req_id,
-                                decision_id=eff_dec_id,
+                                decision_id=eff_dec_id or None,
                                 actor_id=actor_id,
                                 reason=f"request_{req_status}",
                                 governance_state=req_status,
@@ -2806,20 +3051,16 @@ class PersistentToolLifecycleOwner:
                     is_revoked_or_sup = ev.decision_state in {"revoked", "superseded"} or bool(ev.revoked_at) or bool(ev.superseded_by)
                     is_expired = exp_dt is None or exp_dt <= now_dt
                     if is_revoked_or_sup or is_expired:
-                        cur_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
-                        pending_rev_id = str(cur_state.get("pending_revision") or "")
-                        pending_rev = _find_revision(cur_state, pending_rev_id) if pending_rev_id else None
-                        pending_dec = str(((pending_rev or {}).get("grant_binding") or {}).get("decision_id") or "")
-                        if pending_rev is not None and pending_rev.get("state") == "applied" and pending_dec == dec_id:
-                            self.profiles._mark_decision_revoked_local(
-                                persona_id=persona_id,
-                                tenant_id=tenant_id,
-                                decision_id=dec_id,
-                                request_id=req_id,
-                                actor_id=actor_id,
-                                reason="approval_revoked" if is_revoked_or_sup else "approval_expired",
-                                governance_state="revoked" if is_revoked_or_sup else "expired",
-                            )
+                        _tombstone_pending_revision_for_request_or_decision(
+                            self.profiles,
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            request_id=req_id,
+                            decision_id=dec_id,
+                            actor_id=actor_id,
+                            reason="approval_revoked" if is_revoked_or_sup else "approval_expired",
+                            governance_state="revoked" if is_revoked_or_sup else "expired",
+                        )
                         term_status = "revoked" if is_revoked_or_sup else "expired"
                         self._mark_recommendation_terminal_non_mutating(
                             persona_id=persona_id,
@@ -2920,6 +3161,18 @@ class PersistentToolLifecycleOwner:
                         "grant_mutated": bool(exec_res.get("grant_mutated")),
                     })
             except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+                err_req_st = str(exc.extra.get("request_status") or "").strip().lower()
+                if err_req_st in TERMINAL_REQUEST_STATES:
+                    results.append({
+                        "recommendation_id": rid,
+                        "outcome": f"request_{err_req_st}",
+                        "status": str(
+                            exc.extra.get("status")
+                            or _recommendation_terminal_status_for_request(err_req_st)
+                        ),
+                        "grant_mutated": False,
+                    })
+                    continue
                 err_row: dict[str, Any] = {
                     "recommendation_id": rid,
                     "outcome": "retryable_error",
