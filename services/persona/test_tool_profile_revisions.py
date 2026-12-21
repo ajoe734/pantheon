@@ -4625,3 +4625,161 @@ def test_p03_stale_writer_snapshot_and_gateway_cas_failure_repair(
     assert r5_final["gateway_sync"]["verified"] is True
     assert r5_final["gateway_sync"]["pending_retry"] is False
     assert r5_final["gateway_sync"]["snapshot_pending"] is False
+
+
+def test_p03_round10_rollback_seals_superseded_and_blocks_previously_effective_reapply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-10 AC2 regression:
+    1. Rolling back A+B -> r1 and then attempting rollback -> r2 (freeze=True) never resurrects A.
+    2. apply_approved_decision rejects previously-effective superseded decisions with 409
+       decision_already_consumed even if absent from revoked_decisions, while never-effective
+       superseded decisions still cleanly re-apply with 201.
+    """
+    def _create_approve_apply(
+        env_i: dict[str, Any],
+        admin_hdr: dict[str, str],
+        tool_name: str,
+        tool_ver: str,
+        base_rev: str,
+        tag: str,
+    ) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-r10p-{tag}"
+        tcr = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": f"tcr-r10p-{tag}"},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env_i, tcr_doc, grant_scope=gs, expires_delta_hours=24).status_code == 200
+        ap = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**admin_hdr, "Idempotency-Key": f"ap-r10p-{tag}"},
+            json={
+                "request_id": tcr_doc["request_id"],
+                "decision_id": tcr_doc["governance_decision_id"],
+                "expected_base_revision": base_rev,
+            },
+        )
+        assert ap.status_code == 201, ap.text
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"], ap.json()["revision_id"]
+
+    # Part 1: A, B effective -> rollback(r1, freeze=True) -> rollback(r2, freeze=True) stays empty on all 3 planes.
+    env1 = _build_stack(tmp_path / "rb_double", monkeypatch)
+    hdr1 = {"Authorization": f"Bearer {env1['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    po1 = env1["profile_owner"]
+    _, dec_a, rev_a = _create_approve_apply(env1, hdr1, "market_data_get_snapshot", "1.0.9", env1["base_rev"], "1a")
+    assert env1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr1,
+        json={"revision_id": rev_a, "decision_id": dec_a},
+    ).status_code == 200
+    _, dec_b, rev_b = _create_approve_apply(env1, hdr1, "pricing_run_analytics", "1.0.0", rev_a, "1b")
+    assert env1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr1,
+        json={"revision_id": rev_b, "decision_id": dec_b},
+    ).status_code == 200
+
+    rb1 = env1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/rollback",
+        headers=hdr1,
+        json={"target_revision_id": env1["base_rev"], "reason": "r10p_rb_r1", "freeze_new_grants": True},
+    )
+    assert rb1.status_code == 200, rb1.text
+    assert dec_a in rb1.json()["revoked_decisions"]
+    assert dec_b in rb1.json()["revoked_decisions"]
+    rb2 = env1["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/rollback",
+        headers=hdr1,
+        json={"target_revision_id": rev_a, "reason": "r10p_rb_r2", "freeze_new_grants": True},
+    )
+    assert rb2.status_code == 200, rb2.text
+    st1 = po1.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st1["active_grants"] == {}
+    gw_rb = env1["gw"].lookup("persona-alpha")
+    assert "market_data_get_snapshot" not in set((gw_rb.get("tools") or {}).get("allow") or [])
+    assert set((gw_rb.get("pantheon_tool_grants") or {}).keys()) == set()
+    snap1 = env1["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+    assert "market_data_get_snapshot" not in set(snap1.get("effective_tools") or [])
+    assert set(((snap1.get("metadata") or {}).get("granted_tools") or {}).keys()) == set()
+
+    # Part 2: Defense-in-depth at apply_approved_decision (consumed effective superseded vs never-effective superseded).
+    env2 = _build_stack(tmp_path / "def_in_depth", monkeypatch)
+    hdr2 = {"Authorization": f"Bearer {env2['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req_2a, dec_2a, rev_2a = _create_approve_apply(
+        env2, hdr2, "market_data_get_snapshot", "1.0.9", env2["base_rev"], "2a"
+    )
+    assert env2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr2,
+        json={"revision_id": rev_2a, "decision_id": dec_2a},
+    ).status_code == 200
+    req_2b, dec_2b, rev_2b = _create_approve_apply(env2, hdr2, "pricing_run_analytics", "1.0.0", rev_2a, "2b")
+    assert env2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr2,
+        json={"revision_id": rev_2b, "decision_id": dec_2b},
+    ).status_code == 200
+
+    # Simulate stale state where rev_2a is superseded (with effective_at set) and dec_2a is absent from revoked_decisions.
+    def _strip_revoked_a(cur: Any) -> dict[str, Any]:
+        st_cur = copy.deepcopy(cur.metadata["tool_profile_state"])
+        st_cur.setdefault("revoked_decisions", {}).pop(dec_2a, None)
+        return {"tool_profile_state": st_cur}
+
+    ok_s, _ = env2["persona_owner"].try_metadata_cas(
+        "persona-alpha", guard=lambda _c: True, metadata_updates=_strip_revoked_a, actor_id="test:setup"
+    )
+    assert ok_s is True
+    reapply_consumed = env2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        headers={**hdr2, "Idempotency-Key": "ap-r10p-2a-retry"},
+        json={"request_id": req_2a, "decision_id": dec_2a, "expected_base_revision": rev_2b},
+    )
+    assert reapply_consumed.status_code == 409, reapply_consumed.text
+    assert reapply_consumed.json()["detail"]["reason"] == "decision_already_consumed"
+
+    # Also verify applied_decisions entry pointing to effective+superseded fails closed with decision_already_consumed.
+    def _repoint_applied_a(cur: Any) -> dict[str, Any]:
+        st_cur = copy.deepcopy(cur.metadata["tool_profile_state"])
+        st_cur.setdefault("applied_decisions", {})[dec_2a] = rev_2a
+        return {"tool_profile_state": st_cur}
+
+    ok_rp, _ = env2["persona_owner"].try_metadata_cas(
+        "persona-alpha", guard=lambda _c: True, metadata_updates=_repoint_applied_a, actor_id="test:setup"
+    )
+    assert ok_rp is True
+    reapply_consumed_map = env2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        headers={**hdr2, "Idempotency-Key": "ap-r10p-2a-retry-map"},
+        json={"request_id": req_2a, "decision_id": dec_2a, "expected_base_revision": rev_2b},
+    )
+    assert reapply_consumed_map.status_code == 409, reapply_consumed_map.text
+    assert reapply_consumed_map.json()["detail"]["reason"] == "decision_already_consumed"
+
+    # Never-effective superseded pending decision C still cleanly re-applies with 201!
+    req_2c, dec_2c, rev_2c = _create_approve_apply(env2, hdr2, "research_run_backtest", "1.0.0", rev_2b, "2c")
+    env2["profile_owner"]._invalidate_tainted_pending_revision(
+        persona_id="persona-alpha",
+        revision_id=rev_2c,
+        decision_id=dec_2c,
+        reason="test_never_effective_supersede",
+        actor_id="test:setup",
+    )
+    reapply_fresh = env2["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        headers={**hdr2, "Idempotency-Key": "ap-r10p-2c-retry"},
+        json={"request_id": req_2c, "decision_id": dec_2c, "expected_base_revision": rev_2b},
+    )
+    assert reapply_fresh.status_code == 201, reapply_fresh.text
+    assert reapply_fresh.json()["idempotent_replay"] is False

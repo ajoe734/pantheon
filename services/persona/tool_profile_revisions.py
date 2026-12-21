@@ -434,6 +434,90 @@ def _active_non_revoked_grants(
     return live
 
 
+def _extract_grant_decision_ids(grants: Mapping[str, Any] | None) -> set[str]:
+    if not isinstance(grants, Mapping):
+        return set()
+    ids: set[str] = set()
+    for pin in grants.values():
+        if isinstance(pin, Mapping):
+            dec_id = str(pin.get("governance_decision_id") or "").strip()
+            if dec_id:
+                ids.add(dec_id)
+    return ids
+
+
+def _revision_was_effective(rev: Mapping[str, Any] | None) -> bool:
+    return isinstance(rev, Mapping) and bool(str(rev.get("effective_at") or "").strip())
+
+
+def _check_applied_decision_for_reapply(
+    st: Mapping[str, Any],
+    *,
+    decision_id: str,
+    request_id: str,
+    content_digest: str,
+) -> dict[str, Any] | None:
+    """Validate whether a decision can be replayed, re-applied (only if never effective), or rejected."""
+    applied_map = st.get("applied_decisions") or {}
+    if decision_id in applied_map:
+        existing_rev_id = str(applied_map[decision_id])
+        existing_rev = _find_revision(st, existing_rev_id)
+        if existing_rev is None:
+            raise ToolProfileRevisionError("decision_replay_conflict", 409)
+        existing_binding = existing_rev.get("grant_binding") or {}
+        if (
+            existing_binding.get("request_id") != request_id
+            or existing_binding.get("content_digest") != content_digest
+        ):
+            raise ToolProfileRevisionError("decision_replay_conflict", 409)
+        existing_state = str(existing_rev.get("state") or "")
+        if existing_state in {"applied", "effective"}:
+            return {
+                **existing_rev,
+                "active_revision": st["active_revision"],
+                "pending_revision": st.get("pending_revision"),
+                "effective": existing_state == "effective",
+                "idempotent_replay": True,
+            }
+        if existing_state == "superseded" and not _revision_was_effective(existing_rev):
+            # If the previous pending revision was superseded before ever becoming effective
+            # (for example after an upstream inherited grant was revoked), allow clean re-application.
+            return None
+        if existing_state in {"revoked", "rolled_back", "replaced"}:
+            raise ToolProfileRevisionError(
+                "approval_revoked",
+                409,
+                f"Governance decision {decision_id!r} was previously {existing_state} and cannot be re-applied",
+            )
+        raise ToolProfileRevisionError(
+            "decision_already_consumed",
+            409,
+            f"Governance decision {decision_id!r} was already effective on revision {existing_rev_id!r} ({existing_state}) and cannot be re-applied",
+        )
+
+    # Defense-in-depth scan over revision history even if applied_decisions was popped or pruned.
+    for hist_rev in st.get("revisions") or []:
+        if not isinstance(hist_rev, Mapping):
+            continue
+        hist_binding = hist_rev.get("grant_binding") if isinstance(hist_rev.get("grant_binding"), Mapping) else {}
+        if str(hist_binding.get("decision_id") or "").strip() != decision_id:
+            continue
+        hist_state = str(hist_rev.get("state") or "")
+        if hist_state in {"revoked", "rolled_back", "replaced"}:
+            raise ToolProfileRevisionError(
+                "approval_revoked",
+                409,
+                f"Governance decision {decision_id!r} was previously {hist_state} and cannot be re-applied",
+            )
+        if _revision_was_effective(hist_rev) and hist_state != "effective":
+            raise ToolProfileRevisionError(
+                "decision_already_consumed",
+                409,
+                f"Governance decision {decision_id!r} was already effective on revision {hist_rev.get('revision_id')!r} ({hist_state}) and cannot be re-applied",
+            )
+    return None
+
+
 def _extract_tool_pins_from_grant_scope(
     grant_scope: Mapping[str, Any],
     *,
@@ -1029,29 +1113,15 @@ class PersistentToolProfileRevisionOwner:
                         409,
                         "Governance decision is already recorded as revoked for this Persona",
                     )
-                applied_map = st.get("applied_decisions") or {}
-                if decision_id in applied_map:
-                    existing_rev_id = str(applied_map[decision_id])
-                    existing_rev = _find_revision(st, existing_rev_id)
-                    if existing_rev is None:
-                        raise ToolProfileRevisionError("decision_replay_conflict", 409)
-                    existing_binding = existing_rev.get("grant_binding") or {}
-                    if (
-                        existing_binding.get("request_id") != request_id
-                        or existing_binding.get("content_digest") != req_record["content_digest"]
-                    ):
-                        raise ToolProfileRevisionError("decision_replay_conflict", 409)
-                    if existing_rev.get("state") in {"applied", "effective"}:
-                        result_holder["replay"] = {
-                            **existing_rev,
-                            "active_revision": st["active_revision"],
-                            "pending_revision": st.get("pending_revision"),
-                            "effective": existing_rev.get("state") == "effective",
-                            "idempotent_replay": True,
-                        }
-                        return False
-                    # If the previous pending revision was superseded/invalidated (for example after an
-                    # upstream inherited grant was revoked), allow clean re-application onto expected_base_revision.
+                replay_doc = _check_applied_decision_for_reapply(
+                    st,
+                    decision_id=decision_id,
+                    request_id=request_id,
+                    content_digest=str(req_record["content_digest"]),
+                )
+                if replay_doc is not None:
+                    result_holder["replay"] = replay_doc
+                    return False
 
                 current_head = str(st.get("pending_revision") or st.get("active_revision") or "")
                 if expected_base_revision != current_head:
@@ -1344,26 +1414,15 @@ class PersistentToolProfileRevisionOwner:
                     raise ToolProfileRevisionError("tool_profile_grants_frozen", 503, "Persona tool profile new grants are frozen")
                 if decision_id in (st.get("revoked_decisions") or {}):
                     raise ToolProfileRevisionError("approval_revoked", 409, "Governance decision is already revoked")
-                applied_map = st.get("applied_decisions") or {}
-                if decision_id in applied_map:
-                    existing_rev = _find_revision(st, str(applied_map[decision_id]))
-                    if existing_rev is None:
-                        raise ToolProfileRevisionError("decision_replay_conflict", 409)
-                    existing_binding = existing_rev.get("grant_binding") or {}
-                    if (
-                        existing_binding.get("request_id") != request_id
-                        or existing_binding.get("content_digest") != req_record["content_digest"]
-                    ):
-                        raise ToolProfileRevisionError("decision_replay_conflict", 409)
-                    if existing_rev.get("state") in {"applied", "effective"}:
-                        result_holder["replay"] = {
-                            **existing_rev,
-                            "active_revision": st["active_revision"],
-                            "pending_revision": st.get("pending_revision"),
-                            "effective": existing_rev.get("state") == "effective",
-                            "idempotent_replay": True,
-                        }
-                        return False
+                replay_doc = _check_applied_decision_for_reapply(
+                    st,
+                    decision_id=decision_id,
+                    request_id=request_id,
+                    content_digest=str(req_record["content_digest"]),
+                )
+                if replay_doc is not None:
+                    result_holder["replay"] = replay_doc
+                    return False
                 current_head = str(st.get("pending_revision") or st.get("active_revision") or "")
                 if expected_base_revision != current_head:
                     raise ToolProfileRevisionError(
@@ -5542,21 +5601,34 @@ class PersistentToolProfileRevisionOwner:
                 f"Revision {target_revision_id} was never effective and cannot be promoted via rollback",
             )
         initial_target_num = int(initial_target.get("revision_number") or 0)
-        rollback_excluded_set = set((initial_state.get("revoked_decisions") or {}).keys())
-        for row in initial_state.get("revisions") or []:
-            if not isinstance(row, Mapping):
-                continue
-            rnum = int(row.get("revision_number") or 0)
-            if rnum > initial_target_num and row.get("state") in {"applied", "effective"}:
-                binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
-                bid = str(binding.get("decision_id") or "").strip()
-                if bid:
-                    rollback_excluded_set.add(bid)
         initial_target_grants = (
             initial_target.get("active_grants")
             if isinstance(initial_target.get("active_grants"), Mapping)
             else {}
         )
+        initial_target_grant_decisions = _extract_grant_decision_ids(initial_target_grants)
+        rollback_excluded_set = set((initial_state.get("revoked_decisions") or {}).keys())
+        for row in initial_state.get("revisions") or []:
+            if not isinstance(row, Mapping):
+                continue
+            rnum = int(row.get("revision_number") or 0)
+            rstate = str(row.get("state") or "")
+            if rnum > initial_target_num and (
+                rstate in {"applied", "effective"}
+                or (rstate == "superseded" and _revision_was_effective(row))
+            ):
+                binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+                bid = str(binding.get("decision_id") or "").strip()
+                if bid and bid not in initial_target_grant_decisions:
+                    rollback_excluded_set.add(bid)
+                rollback_excluded_set.update(
+                    _extract_grant_decision_ids(row.get("active_grants")) - initial_target_grant_decisions
+                )
+        initial_active_rev = _find_revision(initial_state, initial_state.get("active_revision"))
+        if initial_active_rev is not None:
+            rollback_excluded_set.update(
+                _extract_grant_decision_ids(initial_active_rev.get("active_grants")) - initial_target_grant_decisions
+            )
         _, newly_revoked_map, extra_excluded_decisions, unverifiable_decisions = (
             self._verify_surviving_grants_live(
                 persona_id=persona_id,
@@ -5604,27 +5676,43 @@ class PersistentToolProfileRevisionOwner:
                 applied_map = dict(st.get("applied_decisions") or {})
                 target_num = int(target.get("revision_number") or 0)
                 prev_active_rev = _find_revision(st, st.get("active_revision"))
+                target_grants = target.get("active_grants") if isinstance(target.get("active_grants"), Mapping) else {}
+                target_grant_decisions = _extract_grant_decision_ids(target_grants)
+                rollback_removed_decisions: set[str] = set()
+                rolled_back_grant_tools: set[str] = set()
 
                 updated_revs: list[dict[str, Any]] = []
                 for item in st.get("revisions") or []:
                     row = copy.deepcopy(dict(item))
                     rid = str(row.get("revision_id") or "")
                     rnum = int(row.get("revision_number") or 0)
+                    rstate = str(row.get("state") or "")
                     binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
                     bid = str(binding.get("decision_id") or "").strip()
-                    if rnum > target_num and row.get("state") in {"applied", "effective"}:
+                    is_rolled_back_row = rnum > target_num and (
+                        rstate in {"applied", "effective"}
+                        or (rstate == "superseded" and _revision_was_effective(row))
+                    )
+                    if is_rolled_back_row:
                         row["state"] = "rolled_back"
                         row["revoked_at"] = now_iso
                         row["revoked_by"] = actor_id
                         row["revocation_reason"] = reason
-                        if bid and bid not in revoked_map:
-                            revoked_map[bid] = {
-                                "revoked_at": now_iso,
-                                "revoked_by": actor_id,
-                                "reason": f"rolled_back:{reason}",
-                                "governance_state": "rolled_back",
-                            }
-                        if bid and applied_map.get(bid) == rid:
+                        if bid and bid not in target_grant_decisions:
+                            rollback_removed_decisions.add(bid)
+                        row_grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+                        rollback_removed_decisions.update(
+                            _extract_grant_decision_ids(row_grants) - target_grant_decisions
+                        )
+                        for grant_t in row_grants.keys():
+                            clean_gt = str(grant_t).strip()
+                            if clean_gt:
+                                rolled_back_grant_tools.add(clean_gt)
+                        for added_t in ((row.get("approved_delta") or {}).get("added_tools") or []):
+                            clean_added = str(added_t).strip()
+                            if clean_added:
+                                rolled_back_grant_tools.add(clean_added)
+                        if bid and bid not in target_grant_decisions and applied_map.get(bid) == rid:
                             applied_map.pop(bid, None)
                     elif bid and bid in newly_revoked_map and row.get("state") in {"applied", "effective"}:
                         row["state"] = "revoked"
@@ -5649,8 +5737,22 @@ class PersistentToolProfileRevisionOwner:
                         row["revocation_reason"] = f"superseded_by_rollback:{reason}"
                     updated_revs.append(row)
 
+                # Also seal inherited grants carried by the previous active revision even if
+                # their introducing revision was compacted out of st["revisions"].
+                rollback_removed_decisions.update(
+                    _extract_grant_decision_ids((prev_active_rev or {}).get("active_grants")) - target_grant_decisions
+                )
+                for rm_dec in sorted(rollback_removed_decisions):
+                    if rm_dec not in revoked_map:
+                        revoked_map[rm_dec] = {
+                            "revoked_at": now_iso,
+                            "revoked_by": actor_id,
+                            "reason": f"rolled_back:{reason}",
+                            "governance_state": "rolled_back",
+                        }
+                    applied_map.pop(rm_dec, None)
+
                 # Never resurrect revoked, expired, or terminal-P1 grants even if present on target_revision_id!
-                target_grants = target.get("active_grants") if isinstance(target.get("active_grants"), Mapping) else {}
                 for _t_name, t_pin in target_grants.items():
                     if not isinstance(t_pin, Mapping):
                         continue
@@ -5701,6 +5803,7 @@ class PersistentToolProfileRevisionOwner:
                         set(prev_allowed)
                         | {str(t).strip() for t in prev_must_exclude if str(t).strip()}
                         | {str(t).strip() for t in target_grants.keys() if str(t).strip()}
+                        | rolled_back_grant_tools
                     )
                     - set(safe_profile["allow"])
                 )

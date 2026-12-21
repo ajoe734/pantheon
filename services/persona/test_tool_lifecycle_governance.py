@@ -7738,3 +7738,648 @@ def test_p03_round9_stale_revoke_and_rollback_interleaving_snapshot_and_gateway_
         headers=ctx_up["mut_hdr"],
     ).status_code == 200
     ctx_up["assert_converged_r5"]("late_cap_upsert_repair_outage:healed", expected_r5=r5_up, expect_b_revoked=False)
+
+
+def test_p03_round10_rollback_seals_superseded_and_inherited_grants_blocks_old_rec_reactivation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #9114 round-10 AC2 regression:
+    Rollback must seal removed grants (including superseded previously-effective revisions and
+    inherited grants), prevent stale recommendation/decision reactivation across all triggers,
+    and keep untainted never-effective retries working across owner, Gateway, and daily_cycle.
+    """
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+
+    def _new_ctx(sub_name: str) -> dict[str, Any]:
+        sub_dir = tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        now_box = [_t0()]
+        stack = _build_stack(sub_dir, monkeypatch, clock=now_box)
+        pid = f"persona-p03-r10-{sub_name.replace('_', '-')}"
+        stack["seed_persona"](pid, "tenant-alpha")
+        admin_tok = _mint_jwt(sub="persona-admin-r10", roles=["persona.admin"], tenant_id="tenant-alpha")
+        approver_tok = _mint_jwt(
+            sub="gov-approver-r10",
+            roles=["risk_owner", "governance_committee"],
+            tenant_id="tenant-alpha",
+        )
+        reader_tok = _mint_jwt(sub="auditor-r10", roles=["viewer"], tenant_id="tenant-alpha")
+        mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+        read_hdr = {"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"}
+
+        def _submit_tcr(tool_name: str, idem: str, dcs: list[str] | None = None) -> tuple[dict[str, Any], str]:
+            use_dcs = dcs or (
+                ["market_daily", "governed_research"]
+                if tool_name == "pricing_run_analytics"
+                else ["market_daily"]
+            )
+            resp = stack["persona_client"].post(
+                f"/api/personas/{pid}/tool-capability-requests",
+                headers={**mut_hdr, "Idempotency-Key": idem},
+                json=stack["make_tcr_body"](
+                    persona_id=pid,
+                    tenant_id="tenant-alpha",
+                    tool_name=tool_name,
+                    tool_version="1.0.0",
+                    dcs=use_dcs,
+                    idem_suffix=idem,
+                ),
+            )
+            assert resp.status_code in (200, 201), resp.text
+            data = resp.json()
+            return data, data["governance_decision_id"]
+
+        def _grant_scope(req_doc: dict[str, Any], tool_name: str, schema_digest: str, server_id: str) -> dict[str, Any]:
+            dcs = (
+                ["market_daily", "governed_research"]
+                if tool_name == "pricing_run_analytics"
+                else ["market_daily"]
+            )
+            return {
+                "decision_kind": "tool_use_grant",
+                "tenant_id": "tenant-alpha",
+                "persona_id": pid,
+                "request_id": req_doc["request_id"],
+                "request_version": str(req_doc["version"]),
+                "content_digest": req_doc["content_digest"],
+                "run_purpose": "daily_cycle",
+                "granted_tools": [tool_name],
+                "tool_version": "1.0.0",
+                "schema_digest": schema_digest,
+                "server_id": server_id,
+                "data_classes": dcs,
+                "read_write_behavior": "read_only",
+            }
+
+        def _decide(dec_id: str, scope: dict[str, Any]) -> None:
+            dec_obj = stack["gov_store"].get(dec_id)
+            r = stack["gov_client"].post(
+                f"/api/governance/approvals/{dec_id}/decide",
+                headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": f"dec-{dec_id}"},
+                json={
+                    "expected_version": dec_obj.version,
+                    "actor_id": "gov-approver-r10",
+                    "actor_role": "risk_owner",
+                    "outcome": "approved",
+                    "rationale": "round-10 deterministic replay",
+                    "expires_at": (now_box[0] + timedelta(hours=24)).isoformat().replace("+00:00", "Z"),
+                    "grant_scope": scope,
+                },
+            )
+            assert r.status_code == 200, r.text
+
+        def _revoke_live(dec_id: str, idem: str) -> None:
+            dec_obj = stack["gov_store"].get(dec_id)
+            r = stack["gov_client"].post(
+                f"/api/governance/approvals/{dec_id}/revoke",
+                headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": idem},
+                json={
+                    "expected_version": dec_obj.version,
+                    "actor_id": "gov-approver-r10",
+                    "actor_role": "risk_owner",
+                },
+            )
+            assert r.status_code == 200, r.text
+
+        def _submit_rec(req_doc: dict[str, Any], dec_id: str, tool_name: str, base_rev: str, idem: str) -> dict[str, Any]:
+            r = stack["persona_client"].post(
+                f"/api/personas/{pid}/tool-lifecycle/recommendations",
+                headers={**mut_hdr, "Idempotency-Key": idem},
+                json={
+                    "action": "propose_new_tool",
+                    "current_capability": "persona_memory_recall",
+                    "current_version": "1.0.0",
+                    "candidate_ref": f"{tool_name}@1.0.0",
+                    "scope": {"tenant_id": "tenant-alpha", "persona_id": pid, "run_purpose": "daily_cycle"},
+                    "evidence_refs": [f"hyp:{idem}"],
+                    "expected_effect": f"PR #9114 round-10 {sub_name}",
+                    "expected_profile_revision": base_rev,
+                    "request_id": req_doc["request_id"],
+                    "governance_decision_id": dec_id,
+                },
+            )
+            assert r.status_code == 201, r.text
+            return r.json()
+
+        def _assert_three_planes(
+            label: str,
+            *,
+            expected_grants: set[str],
+            forbidden_tools: set[str],
+            expected_rev: str | None = None,
+        ) -> dict[str, Any]:
+            st = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
+            act_rev = str(st["active_revision"])
+            if expected_rev is not None:
+                assert act_rev == expected_rev, f"{label}: active_rev={act_rev} != {expected_rev}"
+            assert set((st.get("active_grants") or {}).keys()) == expected_grants, (
+                f"{label}: owner grants={st.get('active_grants')}"
+            )
+            gw_rb = readback_agent_tool_profile(_make_gateway_cli_runner(stack["agents_state"]), pid)
+            assert gw_rb.get("profile_revision") == act_rev, (
+                f"{label}: gw rev={gw_rb.get('profile_revision')} != {act_rev}"
+            )
+            gw_allow = set((gw_rb.get("tools") or {}).get("allow") or [])
+            gw_grants = set((gw_rb.get("pantheon_tool_grants") or {}).keys())
+            assert gw_grants == expected_grants, f"{label}: gw grants={gw_grants}"
+            assert expected_grants <= gw_allow, f"{label}: gw allow missing {expected_grants - gw_allow}"
+            assert not (forbidden_tools & gw_allow), f"{label}: gw allow leaked {forbidden_tools & gw_allow}"
+
+            snap = stack["cap_owner"].get_for_persona(pid, "daily_cycle").model_dump(mode="json")
+            meta = snap.get("metadata") if isinstance(snap.get("metadata"), dict) else {}
+            assert meta.get("profile_revision") == act_rev, (
+                f"{label}: snap rev={meta.get('profile_revision')} != {act_rev}"
+            )
+            snap_eff = set(snap.get("effective_tools") or [])
+            snap_grants = set((meta.get("granted_tools") or {}).keys())
+            snap_pins = set((meta.get("tool_pins") or {}).keys())
+            assert snap_grants == expected_grants, f"{label}: snap grants={snap_grants}"
+            assert expected_grants <= snap_eff, f"{label}: snap eff missing {expected_grants - snap_eff}"
+            assert not (forbidden_tools & snap_eff), f"{label}: snap eff leaked {forbidden_tools & snap_eff}"
+            assert not (forbidden_tools & snap_pins), f"{label}: snap pins leaked {forbidden_tools & snap_pins}"
+            return st
+
+        return {
+            "stack": stack,
+            "pid": pid,
+            "mut_hdr": mut_hdr,
+            "read_hdr": read_hdr,
+            "now_box": now_box,
+            "submit_tcr": _submit_tcr,
+            "grant_scope": _grant_scope,
+            "decide": _decide,
+            "revoke_live": _revoke_live,
+            "submit_rec": _submit_rec,
+            "assert_three_planes": _assert_three_planes,
+        }
+
+    def _setup_codex_stale_rec_a_and_b_then_rollback_r1(sub_name: str) -> dict[str, Any]:
+        ctx = _new_ctx(sub_name)
+        stack = ctx["stack"]
+        pid = ctx["pid"]
+        r1_id = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")["active_revision"]
+
+        req_a, dec_a = ctx["submit_tcr"]("market_data_get_snapshot", f"r10-a-{sub_name}")
+        ctx["decide"](
+            dec_a,
+            ctx["grant_scope"](req_a, "market_data_get_snapshot", MARKET_DATA_SCHEMA_DIGEST, MARKET_DATA_MCP_SERVER_ID),
+        )
+        rec_a = ctx["submit_rec"](req_a, dec_a, "market_data_get_snapshot", r1_id, f"r10-rec-a-{sub_name}")
+        rec_a_id = rec_a["recommendation_id"]
+
+        ex_a = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations/{rec_a_id}/execute",
+            headers=ctx["mut_hdr"],
+            json={"decision_id": dec_a, "request_id": req_a["request_id"], "sync_now": False},
+        )
+        assert ex_a.status_code == 200, ex_a.text
+        assert ex_a.json()["status"] == "applied_pending_sync"
+
+        ap_a = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-profile/apply",
+            headers={**ctx["mut_hdr"], "Idempotency-Key": f"r10-ap-a-{sub_name}"},
+            json={"request_id": req_a["request_id"], "decision_id": dec_a, "expected_base_revision": r1_id},
+        )
+        assert ap_a.status_code in (200, 201), ap_a.text
+        r2_id = ap_a.json()["revision_id"]
+        sy_a = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-profile/sync",
+            headers=ctx["mut_hdr"],
+            json={"revision_id": r2_id, "decision_id": dec_a},
+        )
+        assert sy_a.status_code == 200, sy_a.text
+
+        # Recommendation A remains applied_pending_sync while r2 is effective.
+        rec_a_mid = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations/{rec_a_id}",
+            headers=ctx["read_hdr"],
+        ).json()
+        assert rec_a_mid["status"] == "applied_pending_sync"
+
+        # Approve and activate B -> r3 effective (r2 becomes superseded).
+        g_b = stack["grant_tool_e2e"](
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            tool_name="pricing_run_analytics",
+            tool_version="1.0.0",
+            schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+            server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+            idem_suffix=f"r10-b-{sub_name}",
+        )
+        st_r3 = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
+        r3_id = st_r3["active_revision"]
+        r2_row = next(r for r in st_r3["revisions"] if r["revision_id"] == r2_id)
+        assert r2_row["state"] == "superseded" and r2_row.get("effective_at")
+
+        # Rollback to r1 (freeze_new_grants=False) -> r4 empty grants.
+        rb = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-profile/rollback",
+            headers=ctx["mut_hdr"],
+            json={"target_revision_id": r1_id, "reason": f"r10_rb_{sub_name}", "freeze_new_grants": False},
+        )
+        assert rb.status_code == 200, rb.text
+        r4_id = rb.json()["active_revision"]
+        st_r4 = ctx["assert_three_planes"](
+            f"{sub_name}:after_rb",
+            expected_grants=set(),
+            forbidden_tools={"market_data_get_snapshot", "pricing_run_analytics"},
+            expected_rev=r4_id,
+        )
+        assert dec_a in st_r4["revoked_decisions"]
+        assert g_b["decision_id"] in st_r4["revoked_decisions"]
+        assert next(r for r in st_r4["revisions"] if r["revision_id"] == r2_id)["state"] == "rolled_back"
+        assert next(r for r in st_r4["revisions"] if r["revision_id"] == r3_id)["state"] == "rolled_back"
+
+        return {
+            **ctx,
+            "r1_id": r1_id,
+            "r2_id": r2_id,
+            "r3_id": r3_id,
+            "r4_id": r4_id,
+            "req_a": req_a,
+            "dec_a": dec_a,
+            "rec_a_id": rec_a_id,
+            "dec_b": g_b["decision_id"],
+        }
+
+    # ① Trigger 1: POST /tool-measurements/receipts (1 persona_memory_recall ok)
+    ctx1 = _setup_codex_stale_rec_a_and_b_then_rollback_r1("trig_receipt")
+    rcpt = ctx1["stack"]["persona_client"].post(
+        f"/api/personas/{ctx1['pid']}/tool-measurements/receipts",
+        headers={**ctx1["mut_hdr"], "Idempotency-Key": "r10-rcpt-mem-1"},
+        json={
+            "receipts": [
+                _make_p3a_receipt(
+                    persona_id=ctx1["pid"],
+                    tenant_id="tenant-alpha",
+                    source_event_id="evt-r10-mem-1",
+                    attempt_id="att-r10-mem-1",
+                    work_ref="work_ref:r10-mem-1",
+                    tool_id="persona_memory_recall",
+                    outcome="ok",
+                )
+            ]
+        },
+    )
+    assert rcpt.status_code in (200, 201), rcpt.text
+    ctx1["assert_three_planes"](
+        "trig_receipt:after",
+        expected_grants=set(),
+        forbidden_tools={"market_data_get_snapshot", "pricing_run_analytics"},
+        expected_rev=ctx1["r4_id"],
+    )
+    rec_a_1 = ctx1["stack"]["persona_client"].get(
+        f"/api/personas/{ctx1['pid']}/tool-lifecycle/recommendations/{ctx1['rec_a_id']}",
+        headers=ctx1["read_hdr"],
+    ).json()
+    assert rec_a_1["status"] == "revoked" and rec_a_1["grant_mutated"] is False
+
+    # ② Trigger 2: POST /tool-capability-requests/retry-pending
+    ctx2 = _setup_codex_stale_rec_a_and_b_then_rollback_r1("trig_retry_pending")
+    rp2 = ctx2["stack"]["persona_client"].post(
+        f"/api/personas/{ctx2['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx2["mut_hdr"],
+    )
+    assert rp2.status_code == 200, rp2.text
+    ctx2["assert_three_planes"](
+        "trig_retry_pending:after",
+        expected_grants=set(),
+        forbidden_tools={"market_data_get_snapshot", "pricing_run_analytics"},
+        expected_rev=ctx2["r4_id"],
+    )
+    rec_a_2 = ctx2["stack"]["persona_client"].get(
+        f"/api/personas/{ctx2['pid']}/tool-lifecycle/recommendations/{ctx2['rec_a_id']}",
+        headers=ctx2["read_hdr"],
+    ).json()
+    assert rec_a_2["status"] == "revoked" and rec_a_2["grant_mutated"] is False
+
+    # ③ Trigger 3: POST /tool-lifecycle/recommendations/reconcile {} + direct execute/apply denied 409
+    ctx3 = _setup_codex_stale_rec_a_and_b_then_rollback_r1("trig_reconcile")
+    rc3 = ctx3["stack"]["persona_client"].post(
+        f"/api/personas/{ctx3['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx3["mut_hdr"],
+        json={},
+    )
+    assert rc3.status_code == 200, rc3.text
+    ctx3["assert_three_planes"](
+        "trig_reconcile:after",
+        expected_grants=set(),
+        forbidden_tools={"market_data_get_snapshot", "pricing_run_analytics"},
+        expected_rev=ctx3["r4_id"],
+    )
+    rec_a_3 = ctx3["stack"]["persona_client"].get(
+        f"/api/personas/{ctx3['pid']}/tool-lifecycle/recommendations/{ctx3['rec_a_id']}",
+        headers=ctx3["read_hdr"],
+    ).json()
+    assert rec_a_3["status"] == "revoked" and rec_a_3["grant_mutated"] is False
+    # Direct execute with another decision or direct apply with dec_A fails closed 409.
+    dir_exec = ctx3["stack"]["persona_client"].post(
+        f"/api/personas/{ctx3['pid']}/tool-lifecycle/recommendations/{ctx3['rec_a_id']}/execute",
+        headers=ctx3["mut_hdr"],
+        json={"decision_id": ctx3["dec_b"], "request_id": ctx3["req_a"]["request_id"], "sync_now": True},
+    )
+    assert dir_exec.status_code == 409, dir_exec.text
+    dir_apply = ctx3["stack"]["persona_client"].post(
+        f"/api/personas/{ctx3['pid']}/tool-profile/apply",
+        headers={**ctx3["mut_hdr"], "Idempotency-Key": "r10-direct-apply-a"},
+        json={
+            "request_id": ctx3["req_a"]["request_id"],
+            "decision_id": ctx3["dec_a"],
+            "expected_base_revision": ctx3["r4_id"],
+        },
+    )
+    assert dir_apply.status_code == 409, dir_apply.text
+    ctx3["assert_three_planes"](
+        "trig_reconcile:after_direct_reject",
+        expected_grants=set(),
+        forbidden_tools={"market_data_get_snapshot", "pricing_run_analytics"},
+        expected_rev=ctx3["r4_id"],
+    )
+
+    # Control: A only (no B) rollback -> r1 + retry-pending + reconcile stays empty.
+    ctx_ctrl = _new_ctx("control_a_only")
+    r1_c = ctx_ctrl["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_ctrl["pid"], tenant_id="tenant-alpha"
+    )["active_revision"]
+    req_ac, dec_ac = ctx_ctrl["submit_tcr"]("market_data_get_snapshot", "r10-ctrl-a")
+    ctx_ctrl["decide"](
+        dec_ac,
+        ctx_ctrl["grant_scope"](req_ac, "market_data_get_snapshot", MARKET_DATA_SCHEMA_DIGEST, MARKET_DATA_MCP_SERVER_ID),
+    )
+    rec_ac = ctx_ctrl["submit_rec"](req_ac, dec_ac, "market_data_get_snapshot", r1_c, "r10-ctrl-rec-a")
+    assert ctx_ctrl["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_ctrl['pid']}/tool-lifecycle/recommendations/{rec_ac['recommendation_id']}/execute",
+        headers=ctx_ctrl["mut_hdr"],
+        json={"decision_id": dec_ac, "request_id": req_ac["request_id"], "sync_now": False},
+    ).status_code == 200
+    ap_ac = ctx_ctrl["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_ctrl['pid']}/tool-profile/apply",
+        headers={**ctx_ctrl["mut_hdr"], "Idempotency-Key": "r10-ctrl-ap-a"},
+        json={"request_id": req_ac["request_id"], "decision_id": dec_ac, "expected_base_revision": r1_c},
+    ).json()
+    assert ctx_ctrl["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_ctrl['pid']}/tool-profile/sync",
+        headers=ctx_ctrl["mut_hdr"],
+        json={"revision_id": ap_ac["revision_id"], "decision_id": dec_ac},
+    ).status_code == 200
+    rb_ctrl = ctx_ctrl["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_ctrl['pid']}/tool-profile/rollback",
+        headers=ctx_ctrl["mut_hdr"],
+        json={"target_revision_id": r1_c, "reason": "r10_ctrl_rb", "freeze_new_grants": False},
+    )
+    assert rb_ctrl.status_code == 200, rb_ctrl.text
+    assert ctx_ctrl["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_ctrl['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx_ctrl["mut_hdr"],
+    ).status_code == 200
+    assert ctx_ctrl["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_ctrl['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx_ctrl["mut_hdr"],
+        json={},
+    ).status_code == 200
+    ctx_ctrl["assert_three_planes"](
+        "control_a_only:after",
+        expected_grants=set(),
+        forbidden_tools={"market_data_get_snapshot"},
+        expected_rev=rb_ctrl.json()["active_revision"],
+    )
+
+    # ④ No recommendation: A, B effective -> rollback r1 (freeze=True) -> rollback r2 (freeze=True) stays empty.
+    ctx4 = _new_ctx("double_rollback_no_rec")
+    r1_4 = ctx4["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx4["pid"], tenant_id="tenant-alpha"
+    )["active_revision"]
+    g4_a = ctx4["stack"]["grant_tool_e2e"](
+        persona_id=ctx4["pid"],
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="r10-4-a",
+    )
+    r2_4 = ctx4["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx4["pid"], tenant_id="tenant-alpha"
+    )["active_revision"]
+    g4_b = ctx4["stack"]["grant_tool_e2e"](
+        persona_id=ctx4["pid"],
+        tenant_id="tenant-alpha",
+        tool_name="pricing_run_analytics",
+        tool_version="1.0.0",
+        schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+        server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+        idem_suffix="r10-4-b",
+    )
+    rb4_1 = ctx4["stack"]["persona_client"].post(
+        f"/api/personas/{ctx4['pid']}/tool-profile/rollback",
+        headers=ctx4["mut_hdr"],
+        json={"target_revision_id": r1_4, "reason": "r10_rb_r1", "freeze_new_grants": True},
+    )
+    assert rb4_1.status_code == 200, rb4_1.text
+    assert g4_a["decision_id"] in rb4_1.json()["revoked_decisions"]
+    assert g4_b["decision_id"] in rb4_1.json()["revoked_decisions"]
+    rb4_2 = ctx4["stack"]["persona_client"].post(
+        f"/api/personas/{ctx4['pid']}/tool-profile/rollback",
+        headers=ctx4["mut_hdr"],
+        json={"target_revision_id": r2_4, "reason": "r10_rb_r2", "freeze_new_grants": True},
+    )
+    assert rb4_2.status_code == 200, rb4_2.text
+    ctx4["assert_three_planes"](
+        "double_rollback_no_rec:after_r2",
+        expected_grants=set(),
+        forbidden_tools={"market_data_get_snapshot", "pricing_run_analytics"},
+        expected_rev=rb4_2.json()["active_revision"],
+    )
+
+    # ⑤ Target-preserving partial rollback: A(r2)->B(r3)->C(r4), rollback(target=r2) keeps A and seals B & C.
+    ctx5 = _new_ctx("partial_rollback_keep_a")
+    g5_a = ctx5["stack"]["grant_tool_e2e"](
+        persona_id=ctx5["pid"],
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="r10-5-a",
+    )
+    r2_5 = ctx5["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx5["pid"], tenant_id="tenant-alpha"
+    )["active_revision"]
+    g5_b = ctx5["stack"]["grant_tool_e2e"](
+        persona_id=ctx5["pid"],
+        tenant_id="tenant-alpha",
+        tool_name="pricing_run_analytics",
+        tool_version="1.0.0",
+        schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+        server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+        idem_suffix="r10-5-b",
+    )
+    g5_c = ctx5["stack"]["grant_tool_e2e"](
+        persona_id=ctx5["pid"],
+        tenant_id="tenant-alpha",
+        tool_name="research_run_backtest",
+        tool_version="1.0.0",
+        schema_digest=RESEARCH_BACKTEST_SCHEMA_DIGEST,
+        server_id="research-worker-gateway",
+        idem_suffix="r10-5-c",
+    )
+    rb5 = ctx5["stack"]["persona_client"].post(
+        f"/api/personas/{ctx5['pid']}/tool-profile/rollback",
+        headers=ctx5["mut_hdr"],
+        json={"target_revision_id": r2_5, "reason": "r10_keep_a", "freeze_new_grants": False},
+    )
+    assert rb5.status_code == 200, rb5.text
+    st5 = ctx5["assert_three_planes"](
+        "partial_rollback_keep_a:after_rb",
+        expected_grants={"market_data_get_snapshot"},
+        forbidden_tools={"pricing_run_analytics", "research_run_backtest"},
+        expected_rev=rb5.json()["active_revision"],
+    )
+    assert g5_a["decision_id"] not in st5["revoked_decisions"]
+    assert g5_b["decision_id"] in st5["revoked_decisions"]
+    assert g5_c["decision_id"] in st5["revoked_decisions"]
+    assert ctx5["stack"]["persona_client"].post(
+        f"/api/personas/{ctx5['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx5["mut_hdr"],
+    ).status_code == 200
+    assert ctx5["stack"]["persona_client"].post(
+        f"/api/personas/{ctx5['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx5["mut_hdr"],
+        json={},
+    ).status_code == 200
+    ctx5["assert_three_planes"](
+        "partial_rollback_keep_a:after_triggers",
+        expected_grants={"market_data_get_snapshot"},
+        forbidden_tools={"pricing_run_analytics", "research_run_backtest"},
+        expected_rev=rb5.json()["active_revision"],
+    )
+
+    # ⑥ Pruned intermediate revision inherited grant: remove r2 from revisions while r3 inherits dec_A.
+    ctx6b = _new_ctx("pruned_intermediate")
+    r1_6 = ctx6b["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx6b["pid"], tenant_id="tenant-alpha"
+    )["active_revision"]
+    req_6a, dec_6a = ctx6b["submit_tcr"]("market_data_get_snapshot", "r10-6-a")
+    ctx6b["decide"](
+        dec_6a,
+        ctx6b["grant_scope"](req_6a, "market_data_get_snapshot", MARKET_DATA_SCHEMA_DIGEST, MARKET_DATA_MCP_SERVER_ID),
+    )
+    rec_6a = ctx6b["submit_rec"](req_6a, dec_6a, "market_data_get_snapshot", r1_6, "r10-6-rec-a")
+    assert ctx6b["stack"]["persona_client"].post(
+        f"/api/personas/{ctx6b['pid']}/tool-lifecycle/recommendations/{rec_6a['recommendation_id']}/execute",
+        headers=ctx6b["mut_hdr"],
+        json={"decision_id": dec_6a, "request_id": req_6a["request_id"], "sync_now": False},
+    ).status_code == 200
+    ap_6a = ctx6b["stack"]["persona_client"].post(
+        f"/api/personas/{ctx6b['pid']}/tool-profile/apply",
+        headers={**ctx6b["mut_hdr"], "Idempotency-Key": "r10-6-ap-a"},
+        json={"request_id": req_6a["request_id"], "decision_id": dec_6a, "expected_base_revision": r1_6},
+    ).json()
+    r2_6 = ap_6a["revision_id"]
+    assert ctx6b["stack"]["persona_client"].post(
+        f"/api/personas/{ctx6b['pid']}/tool-profile/sync",
+        headers=ctx6b["mut_hdr"],
+        json={"revision_id": r2_6, "decision_id": dec_6a},
+    ).status_code == 200
+    ctx6b["stack"]["grant_tool_e2e"](
+        persona_id=ctx6b["pid"],
+        tenant_id="tenant-alpha",
+        tool_name="pricing_run_analytics",
+        tool_version="1.0.0",
+        schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+        server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+        idem_suffix="r10-6-b",
+    )
+    # Compact out r2 directly via owner CAS while r3 keeps inherited dec_6a in active_grants.
+    def _prune_r2(cur: Any) -> dict[str, Any]:
+        st_cur = copy.deepcopy(cur.metadata["tool_profile_state"])
+        st_cur["revisions"] = [r for r in st_cur["revisions"] if r.get("revision_id") != r2_6]
+        return {"tool_profile_state": st_cur}
+
+    ok_prune, _ = ctx6b["stack"]["persona_owner"].try_metadata_cas(
+        ctx6b["pid"], guard=lambda _c: True, metadata_updates=_prune_r2, actor_id="test:prune"
+    )
+    assert ok_prune is True
+    rb6 = ctx6b["stack"]["persona_client"].post(
+        f"/api/personas/{ctx6b['pid']}/tool-profile/rollback",
+        headers=ctx6b["mut_hdr"],
+        json={"target_revision_id": r1_6, "reason": "r10_pruned_rb", "freeze_new_grants": False},
+    )
+    assert rb6.status_code == 200, rb6.text
+    assert dec_6a in rb6.json()["revoked_decisions"]
+    assert ctx6b["stack"]["persona_client"].post(
+        f"/api/personas/{ctx6b['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx6b["mut_hdr"],
+    ).status_code == 200
+    assert ctx6b["stack"]["persona_client"].post(
+        f"/api/personas/{ctx6b['pid']}/tool-lifecycle/recommendations/reconcile",
+        headers=ctx6b["mut_hdr"],
+        json={},
+    ).status_code == 200
+    ctx6b["assert_three_planes"](
+        "pruned_intermediate:after",
+        expected_grants=set(),
+        forbidden_tools={"market_data_get_snapshot", "pricing_run_analytics"},
+        expected_rev=rb6.json()["active_revision"],
+    )
+
+    # ⑦ Untainted never-effective retry preserved: A effective (r2), B applied_pending_sync (r3, effective_at=None),
+    # revoke A -> r3 superseded (never effective), r4 empty -> retry-pending cleanly activates B alone (r5).
+    ctx7 = _new_ctx("untainted_never_effective_retry")
+    g7_a = ctx7["stack"]["grant_tool_e2e"](
+        persona_id=ctx7["pid"],
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="r10-7-a",
+    )
+    r2_7 = ctx7["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx7["pid"], tenant_id="tenant-alpha"
+    )["active_revision"]
+    req_7b, dec_7b = ctx7["submit_tcr"]("pricing_run_analytics", "r10-7-b")
+    ctx7["decide"](
+        dec_7b,
+        ctx7["grant_scope"](req_7b, "pricing_run_analytics", PRICING_ANALYTICS_SCHEMA_DIGEST, PRICING_ANALYTICS_MCP_SERVER_ID),
+    )
+    rec_7b = ctx7["submit_rec"](req_7b, dec_7b, "pricing_run_analytics", r2_7, "r10-7-rec-b")
+    ex_7b = ctx7["stack"]["persona_client"].post(
+        f"/api/personas/{ctx7['pid']}/tool-lifecycle/recommendations/{rec_7b['recommendation_id']}/execute",
+        headers=ctx7["mut_hdr"],
+        json={"decision_id": dec_7b, "request_id": req_7b["request_id"], "sync_now": False},
+    )
+    assert ex_7b.status_code == 200, ex_7b.text
+    r3_7 = ex_7b.json()["facts"]["profile_revision_submitted"]["applied_revision_id"]
+    ctx7["revoke_live"](g7_a["decision_id"], "r10-7-rev-a")
+    rp7 = ctx7["stack"]["persona_client"].post(
+        f"/api/personas/{ctx7['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx7["mut_hdr"],
+    )
+    assert rp7.status_code == 200, rp7.text
+    st7_mid = ctx7["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx7["pid"], tenant_id="tenant-alpha"
+    )
+    r3_7_row = next(r for r in st7_mid["revisions"] if r["revision_id"] == r3_7)
+    assert r3_7_row["state"] == "superseded" and not r3_7_row.get("effective_at")
+    assert g7_a["decision_id"] in st7_mid["revoked_decisions"]
+    assert dec_7b not in st7_mid["revoked_decisions"]
+    rp7_2 = ctx7["stack"]["persona_client"].post(
+        f"/api/personas/{ctx7['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx7["mut_hdr"],
+    )
+    assert rp7_2.status_code == 200, rp7_2.text
+    st7_final = ctx7["assert_three_planes"](
+        "untainted_never_effective_retry:after",
+        expected_grants={"pricing_run_analytics"},
+        forbidden_tools={"market_data_get_snapshot"},
+    )
+    assert st7_final["active_revision"] not in {r2_7, r3_7}
+    assert g7_a["decision_id"] in st7_final["revoked_decisions"]
+    assert dec_7b not in st7_final["revoked_decisions"]
+    rec_7b_final = ctx7["stack"]["persona_client"].get(
+        f"/api/personas/{ctx7['pid']}/tool-lifecycle/recommendations/{rec_7b['recommendation_id']}",
+        headers=ctx7["read_hdr"],
+    ).json()
+    assert rec_7b_final["status"] == "executed"

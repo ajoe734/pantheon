@@ -52,8 +52,10 @@ from services.persona.tool_profile_revisions import (
     _active_non_revoked_grants,
     _extract_tool_pins_from_grant_scope,
     _find_revision,
+    _is_revision_gateway_verified,
     _parse_iso_aware,
     _prune_bounded_state,
+    _revision_was_effective,
 )
 from services.persona.tool_usage_measurements import (
     FAILURE_OUTCOME_CATEGORIES,
@@ -702,6 +704,72 @@ def _recommendation_terminal_status_for_request(req_status: str) -> str:
     if clean == "revoked":
         return "revoked"
     return "rejected"
+
+
+def _inspect_local_decision_consumption(
+    state: Mapping[str, Any],
+    *,
+    decision_id: str,
+    submitted_rev_id: str,
+    now_dt: datetime,
+) -> tuple[str, dict[str, Any] | None]:
+    """Inspect whether a Governance decision was revoked, rolled back, consumed, or still active locally."""
+    clean_dec = str(decision_id or "").strip()
+    if not clean_dec:
+        return ("eligible", None)
+    revoked_map = state.get("revoked_decisions") if isinstance(state.get("revoked_decisions"), Mapping) else {}
+    if clean_dec in revoked_map and isinstance(revoked_map[clean_dec], Mapping):
+        return ("revoked_local", dict(revoked_map[clean_dec]))
+
+    candidate_revs: list[Mapping[str, Any]] = []
+    seen_ids: set[str] = set()
+    for row in state.get("revisions") or []:
+        if not isinstance(row, Mapping):
+            continue
+        binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+        if str(binding.get("decision_id") or "").strip() == clean_dec:
+            rid = str(row.get("revision_id") or "")
+            if rid:
+                seen_ids.add(rid)
+            candidate_revs.append(row)
+    applied_map = state.get("applied_decisions") if isinstance(state.get("applied_decisions"), Mapping) else {}
+    for extra_rid in (submitted_rev_id, str(applied_map.get(clean_dec) or "")):
+        clean_rid = str(extra_rid or "").strip()
+        if not clean_rid or clean_rid in seen_ids:
+            continue
+        found = _find_revision(state, clean_rid)
+        if isinstance(found, Mapping):
+            binding = found.get("grant_binding") if isinstance(found.get("grant_binding"), Mapping) else {}
+            if str(binding.get("decision_id") or "").strip() == clean_dec:
+                seen_ids.add(clean_rid)
+                candidate_revs.append(found)
+
+    for row in candidate_revs:
+        if str(row.get("state") or "") in {"revoked", "rolled_back", "replaced"}:
+            return ("revoked_revision", dict(row))
+
+    for row in candidate_revs:
+        if _revision_was_effective(row) and str(row.get("state") or "") == "superseded":
+            active_rev = _find_revision(state, state.get("active_revision"))
+            active_grants = (
+                _active_non_revoked_grants(
+                    active_rev,
+                    revoked_decisions=set(revoked_map.keys()),
+                    now=now_dt,
+                )
+                if active_rev is not None
+                else {}
+            )
+            active_dec_ids = {
+                str(pin.get("governance_decision_id") or "").strip()
+                for pin in active_grants.values()
+                if isinstance(pin, Mapping)
+            }
+            if clean_dec in active_dec_ids and active_rev is not None:
+                return ("already_active_on_current", dict(active_rev))
+            return ("consumed_not_active", dict(row))
+
+    return ("eligible", None)
 
 
 def _parse_candidate_ref(candidate_ref: str | None) -> tuple[str, str]:
@@ -2163,6 +2231,207 @@ class PersistentToolLifecycleOwner:
             actor_id=actor_id,
         )
 
+    def _reject_locally_consumed_decision(
+        self,
+        *,
+        persona_id: str,
+        recommendation_id: str,
+        decision_id: str,
+        request_id: str | None,
+        cons_kind: str,
+        cons_info: Mapping[str, Any] | None,
+        ev: Any,
+        now_iso: str,
+        actor_id: str,
+    ) -> None:
+        info = cons_info or {}
+        if cons_kind == "revoked_local":
+            local_gov_st = str(info.get("governance_state") or "revoked").strip().lower()
+        elif cons_kind == "revoked_revision":
+            local_gov_st = str(info.get("state") or "revoked").strip().lower()
+        else:
+            local_gov_st = "superseded"
+        term_status = "expired" if local_gov_st in {"expired", "approval_expired"} else "revoked"
+        err_reason = (
+            "approval_expired"
+            if term_status == "expired"
+            else ("decision_already_consumed" if cons_kind == "consumed_not_active" else "approval_revoked")
+        )
+        try:
+            self._mark_recommendation_terminal_non_mutating(
+                persona_id=persona_id,
+                recommendation_id=recommendation_id,
+                decision_id=decision_id,
+                request_id=request_id,
+                status=term_status,
+                decision_fact={
+                    "recorded": True,
+                    "governance_decision_id": decision_id,
+                    "decision_state": local_gov_st or term_status,
+                    "decided_at": str(info.get("revoked_at") or getattr(ev, "decided_at", "") or now_iso),
+                    "decider_id": str(info.get("revoked_by") or getattr(ev, "actor_id", "") or actor_id),
+                    "rationale": str(info.get("reason") or info.get("revocation_reason") or "")[
+                        :MAX_DECISION_RATIONALE_LENGTH
+                    ],
+                },
+                actor_id=actor_id,
+            )
+        except ToolLifecycleError:
+            pass
+        raise ToolLifecycleError(
+            err_reason,
+            409,
+            f"Governance decision {decision_id!r} cannot be re-applied ({local_gov_st or term_status})",
+            extra={
+                "status": term_status,
+                "grant_mutated": False,
+                "governance_state": local_gov_st or term_status,
+            },
+        )
+
+    def _complete_already_active_decision(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        recommendation_id: str,
+        action: str,
+        rec: Mapping[str, Any],
+        decision_id: str,
+        request_id: str | None,
+        ev: Any,
+        st: Mapping[str, Any],
+        active_rev_cur: Mapping[str, Any],
+        decision_fact: dict[str, Any],
+        rev_fact: dict[str, Any],
+        rt_fact: dict[str, Any],
+        sync_now: bool,
+        reason: str | None,
+        now_iso: str,
+        actor_id: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, bool, dict[str, Any] | None]:
+        cur_dec_fact = (
+            dict(decision_fact)
+            if decision_fact.get("recorded") is True
+            else {
+                "recorded": True,
+                "governance_decision_id": decision_id,
+                "decision_state": "decided",
+                "decided_at": str(getattr(ev, "decided_at", "") or now_iso),
+                "decider_id": str(getattr(ev, "actor_id", "") or actor_id),
+            }
+        )
+        cur_rev_fact = (
+            dict(rev_fact)
+            if rev_fact.get("applied_revision_id")
+            else {
+                "submitted": True,
+                "applied_revision_id": str(active_rev_cur.get("revision_id") or ""),
+                "applied_at": str(active_rev_cur.get("applied_at") or now_iso),
+            }
+        )
+        cur_rt_fact = dict(rt_fact)
+        final_status = "applied_pending_sync"
+        work_reconciliation: dict[str, Any] | None = None
+        if sync_now:
+            fresh_st = st
+            fresh_active: Mapping[str, Any] | None = active_rev_cur
+            if self.profiles._active_revision_needs_sync_repair(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                state=fresh_st,
+                revision=fresh_active,
+            ):
+                try:
+                    self.profiles.reconcile_pending_active_gateway_sync(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        actor_id=actor_id,
+                    )
+                except Exception:
+                    pass
+                fresh_st = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+                fresh_active = _find_revision(fresh_st, fresh_st.get("active_revision"))
+            fresh_revoked = (
+                fresh_st.get("revoked_decisions")
+                if isinstance(fresh_st.get("revoked_decisions"), Mapping)
+                else {}
+            )
+            fresh_grants = (
+                _active_non_revoked_grants(
+                    fresh_active,
+                    revoked_decisions=set(fresh_revoked.keys()),
+                    now=self.now(),
+                )
+                if fresh_active is not None
+                else {}
+            )
+            fresh_active_decs = {
+                str(pin.get("governance_decision_id") or "").strip()
+                for pin in fresh_grants.values()
+                if isinstance(pin, Mapping)
+            }
+            if fresh_active is None or decision_id in fresh_revoked or decision_id not in fresh_active_decs:
+                self._reject_locally_consumed_decision(
+                    persona_id=persona_id,
+                    recommendation_id=recommendation_id,
+                    decision_id=decision_id,
+                    request_id=request_id,
+                    cons_kind="revoked_local" if decision_id in fresh_revoked else "consumed_not_active",
+                    cons_info=(
+                        fresh_revoked.get(decision_id)
+                        if isinstance(fresh_revoked.get(decision_id), Mapping)
+                        else fresh_active
+                    ),
+                    ev=ev,
+                    now_iso=now_iso,
+                    actor_id=actor_id,
+                )
+            assert fresh_active is not None
+            if not _is_revision_gateway_verified(fresh_active) or not bool(fresh_active.get("snapshot_id")):
+                self._persist_recommendation_update(
+                    persona_id=persona_id,
+                    recommendation_id=recommendation_id,
+                    decision_id=decision_id,
+                    request_id=request_id,
+                    status="applied_pending_sync",
+                    grant_mutated=True,
+                    decision_fact=cur_dec_fact,
+                    rev_fact=cur_rev_fact,
+                    rt_fact=cur_rt_fact,
+                    actor_id=actor_id,
+                )
+                raise ToolLifecycleError(
+                    "gateway_sync_unavailable",
+                    503,
+                    "Active revision containing decision is not yet Gateway-verified; retry to complete sync",
+                    extra={
+                        "status": "applied_pending_sync",
+                        "grant_mutated": True,
+                        "gateway_verified": False,
+                    },
+                )
+            cur_rt_fact = {
+                "verified": True,
+                "effective_revision_id": fresh_active.get("revision_id"),
+                "effective_at": str(fresh_active.get("effective_at") or now_iso),
+                "snapshot_id": fresh_active.get("snapshot_id"),
+                "gateway_verified": True,
+            }
+            if action == "replace":
+                if self._broker_reconciler is not None:
+                    work_reconciliation = self._broker_reconciler(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        tool_name=str(rec.get("current_capability") or ""),
+                        decision_id=decision_id,
+                        reason=reason or "replaced",
+                    )
+                final_status = "replaced"
+            else:
+                final_status = "executed"
+        return cur_dec_fact, cur_rev_fact, cur_rt_fact, final_status, True, work_reconciliation
+
     def execute_governance_decision(
         self,
         *,
@@ -2571,174 +2840,221 @@ class PersistentToolLifecycleOwner:
                         422,
                         "Governance approval is missing locked grant_scope binding",
                     )
-                active_rev_obj = _find_revision(st, st.get("active_revision"))
-                active_grants_now = (
-                    _active_non_revoked_grants(
-                        active_rev_obj,
-                        revoked_decisions=set((st.get("revoked_decisions") or {}).keys()),
-                        now=self.now(),
-                    )
-                    if active_rev_obj is not None
-                    else {}
-                )
-                _validate_replace_alignment(
-                    rec=rec,
-                    canary=canary,
-                    grant_scope=grant_scope,
+                submitted_rev_id = str(rev_fact.get("applied_revision_id") or "").strip()
+                cons_kind, cons_info = _inspect_local_decision_consumption(
+                    st,
                     decision_id=body.decision_id,
-                    expires_at=str(ev.expires_at or ""),
-                    active_grants=active_grants_now,
+                    submitted_rev_id=submitted_rev_id,
+                    now_dt=self.now(),
                 )
-                try:
-                    applied_rev, _ = self.profiles.apply_replacement_decision(
+                if cons_kind in {"revoked_local", "revoked_revision", "consumed_not_active"}:
+                    self._reject_locally_consumed_decision(
                         persona_id=persona_id,
-                        tenant_id=tenant_id,
-                        request_id=req_id,
+                        recommendation_id=recommendation_id,
                         decision_id=body.decision_id,
-                        expected_base_revision=expected_rev,
+                        request_id=req_id,
+                        cons_kind=cons_kind,
+                        cons_info=cons_info,
+                        ev=ev,
+                        now_iso=now_iso,
                         actor_id=actor_id,
                     )
-                except ToolProfileRevisionError as exc:
-                    raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
-
-                binding = applied_rev.get("grant_binding") if isinstance(applied_rev.get("grant_binding"), Mapping) else {}
-                decision_fact = {
-                    "recorded": True,
-                    "governance_decision_id": body.decision_id,
-                    "decision_state": "decided",
-                    "decided_at": str(binding.get("decided_at") or now_iso),
-                    "decider_id": str(binding.get("actor_id") or actor_id),
-                }
-                rev_fact = {
-                    "submitted": True,
-                    "applied_revision_id": applied_rev["revision_id"],
-                    "applied_at": str(applied_rev.get("applied_at") or now_iso),
-                }
-                final_status = "applied_pending_sync"
-                grant_mutated = True
-
-                if body.sync_now:
+                if cons_kind == "already_active_on_current" and cons_info is not None:
+                    (
+                        decision_fact,
+                        rev_fact,
+                        rt_fact,
+                        final_status,
+                        grant_mutated,
+                        work_reconciliation,
+                    ) = self._complete_already_active_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        recommendation_id=recommendation_id,
+                        action=action,
+                        rec=rec,
+                        decision_id=body.decision_id,
+                        request_id=req_id,
+                        ev=ev,
+                        st=st,
+                        active_rev_cur=cons_info,
+                        decision_fact=decision_fact,
+                        rev_fact=rev_fact,
+                        rt_fact=rt_fact,
+                        sync_now=body.sync_now,
+                        reason=body.reason,
+                        now_iso=now_iso,
+                        actor_id=actor_id,
+                    )
+                else:
+                    active_rev_obj = _find_revision(st, st.get("active_revision"))
+                    active_grants_now = (
+                        _active_non_revoked_grants(
+                            active_rev_obj,
+                            revoked_decisions=set((st.get("revoked_decisions") or {}).keys()),
+                            now=self.now(),
+                        )
+                        if active_rev_obj is not None
+                        else {}
+                    )
+                    _validate_replace_alignment(
+                        rec=rec,
+                        canary=canary,
+                        grant_scope=grant_scope,
+                        decision_id=body.decision_id,
+                        expires_at=str(ev.expires_at or ""),
+                        active_grants=active_grants_now,
+                    )
                     try:
-                        synced_rev = self.profiles.sync_and_activate_revision(
+                        applied_rev, _ = self.profiles.apply_replacement_decision(
                             persona_id=persona_id,
                             tenant_id=tenant_id,
-                            revision_id=applied_rev["revision_id"],
+                            request_id=req_id,
                             decision_id=body.decision_id,
+                            expected_base_revision=expected_rev,
                             actor_id=actor_id,
                         )
                     except ToolProfileRevisionError as exc:
-                        sync_req_st = str(exc.extra.get("request_status") or "").strip().lower()
-                        if sync_req_st in TERMINAL_REQUEST_STATES:
-                            term_status = _recommendation_terminal_status_for_request(sync_req_st)
-                            try:
-                                self._mark_recommendation_terminal_non_mutating(
-                                    persona_id=persona_id,
-                                    recommendation_id=recommendation_id,
-                                    decision_id=body.decision_id,
-                                    request_id=req_id,
-                                    status=term_status,
-                                    decision_fact={
-                                        "recorded": True,
-                                        "governance_decision_id": body.decision_id,
-                                        "decision_state": sync_req_st,
-                                        "request_status": sync_req_st,
-                                        "decided_at": now_iso,
-                                        "decider_id": actor_id,
-                                    },
-                                    actor_id=actor_id,
-                                )
-                            except ToolLifecycleError:
-                                pass
-                            raise ToolLifecycleError(
-                                exc.reason,
-                                409,
-                                exc.detail,
-                                {
-                                    **exc.extra,
-                                    "request_status": sync_req_st,
-                                    "status": term_status,
-                                    "grant_mutated": False,
-                                },
-                            ) from exc
-                        if exc.reason in {
-                            "approval_revoked_during_sync",
-                            "approval_expired_during_sync",
-                            "approval_superseded_during_sync",
-                        }:
-                            term_status = (
-                                "expired"
-                                if exc.reason == "approval_expired_during_sync"
-                                else "revoked"
-                            )
-                            try:
-                                self._mark_recommendation_terminal_non_mutating(
-                                    persona_id=persona_id,
-                                    recommendation_id=recommendation_id,
-                                    decision_id=body.decision_id,
-                                    request_id=req_id,
-                                    status=term_status,
-                                    decision_fact={
-                                        "recorded": True,
-                                        "governance_decision_id": body.decision_id,
-                                        "decision_state": term_status,
-                                        "decided_at": now_iso,
-                                        "decider_id": actor_id,
-                                    },
-                                    actor_id=actor_id,
-                                )
-                            except ToolLifecycleError:
-                                pass
-                            raise ToolLifecycleError(
-                                exc.reason,
-                                409,
-                                exc.detail,
-                                {
-                                    **exc.extra,
-                                    "status": term_status,
-                                    "grant_mutated": False,
-                                },
-                            ) from exc
-                        if exc.reason == "gateway_sync_unavailable":
-                            self._persist_recommendation_update(
+                        raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+
+                    binding = applied_rev.get("grant_binding") if isinstance(applied_rev.get("grant_binding"), Mapping) else {}
+                    decision_fact = {
+                        "recorded": True,
+                        "governance_decision_id": body.decision_id,
+                        "decision_state": "decided",
+                        "decided_at": str(binding.get("decided_at") or now_iso),
+                        "decider_id": str(binding.get("actor_id") or actor_id),
+                    }
+                    rev_fact = {
+                        "submitted": True,
+                        "applied_revision_id": applied_rev["revision_id"],
+                        "applied_at": str(applied_rev.get("applied_at") or now_iso),
+                    }
+                    final_status = "applied_pending_sync"
+                    grant_mutated = True
+
+                    if body.sync_now:
+                        try:
+                            synced_rev = self.profiles.sync_and_activate_revision(
                                 persona_id=persona_id,
-                                recommendation_id=recommendation_id,
+                                tenant_id=tenant_id,
+                                revision_id=applied_rev["revision_id"],
                                 decision_id=body.decision_id,
-                                request_id=req_id,
-                                status="applied_pending_sync",
-                                grant_mutated=True,
-                                decision_fact=decision_fact,
-                                rev_fact=rev_fact,
-                                rt_fact=rt_fact,
                                 actor_id=actor_id,
                             )
-                            raise ToolLifecycleError(
-                                exc.reason,
-                                exc.status_code,
-                                exc.detail,
-                                {
-                                    **exc.extra,
-                                    "status": "applied_pending_sync",
-                                    "grant_mutated": True,
-                                    "gateway_verified": False,
-                                },
-                            ) from exc
-                        raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
-                    rt_fact = {
-                        "verified": bool(synced_rev.get("effective") is True),
-                        "effective_revision_id": synced_rev.get("active_revision"),
-                        "effective_at": str(synced_rev.get("effective_at") or now_iso),
-                        "snapshot_id": synced_rev.get("snapshot_id"),
-                        "gateway_verified": True,
-                    }
-                    if self._broker_reconciler is not None:
-                        work_reconciliation = self._broker_reconciler(
-                            persona_id=persona_id,
-                            tenant_id=tenant_id,
-                            tool_name=str(rec.get("current_capability") or ""),
-                            decision_id=body.decision_id,
-                            reason=body.reason or "replaced",
-                        )
-                    final_status = "replaced"
+                        except ToolProfileRevisionError as exc:
+                            sync_req_st = str(exc.extra.get("request_status") or "").strip().lower()
+                            if sync_req_st in TERMINAL_REQUEST_STATES:
+                                term_status = _recommendation_terminal_status_for_request(sync_req_st)
+                                try:
+                                    self._mark_recommendation_terminal_non_mutating(
+                                        persona_id=persona_id,
+                                        recommendation_id=recommendation_id,
+                                        decision_id=body.decision_id,
+                                        request_id=req_id,
+                                        status=term_status,
+                                        decision_fact={
+                                            "recorded": True,
+                                            "governance_decision_id": body.decision_id,
+                                            "decision_state": sync_req_st,
+                                            "request_status": sync_req_st,
+                                            "decided_at": now_iso,
+                                            "decider_id": actor_id,
+                                        },
+                                        actor_id=actor_id,
+                                    )
+                                except ToolLifecycleError:
+                                    pass
+                                raise ToolLifecycleError(
+                                    exc.reason,
+                                    409,
+                                    exc.detail,
+                                    {
+                                        **exc.extra,
+                                        "request_status": sync_req_st,
+                                        "status": term_status,
+                                        "grant_mutated": False,
+                                    },
+                                ) from exc
+                            if exc.reason in {
+                                "approval_revoked_during_sync",
+                                "approval_expired_during_sync",
+                                "approval_superseded_during_sync",
+                            }:
+                                term_status = (
+                                    "expired"
+                                    if exc.reason == "approval_expired_during_sync"
+                                    else "revoked"
+                                )
+                                try:
+                                    self._mark_recommendation_terminal_non_mutating(
+                                        persona_id=persona_id,
+                                        recommendation_id=recommendation_id,
+                                        decision_id=body.decision_id,
+                                        request_id=req_id,
+                                        status=term_status,
+                                        decision_fact={
+                                            "recorded": True,
+                                            "governance_decision_id": body.decision_id,
+                                            "decision_state": term_status,
+                                            "decided_at": now_iso,
+                                            "decider_id": actor_id,
+                                        },
+                                        actor_id=actor_id,
+                                    )
+                                except ToolLifecycleError:
+                                    pass
+                                raise ToolLifecycleError(
+                                    exc.reason,
+                                    409,
+                                    exc.detail,
+                                    {
+                                        **exc.extra,
+                                        "status": term_status,
+                                        "grant_mutated": False,
+                                    },
+                                ) from exc
+                            if exc.reason == "gateway_sync_unavailable":
+                                self._persist_recommendation_update(
+                                    persona_id=persona_id,
+                                    recommendation_id=recommendation_id,
+                                    decision_id=body.decision_id,
+                                    request_id=req_id,
+                                    status="applied_pending_sync",
+                                    grant_mutated=True,
+                                    decision_fact=decision_fact,
+                                    rev_fact=rev_fact,
+                                    rt_fact=rt_fact,
+                                    actor_id=actor_id,
+                                )
+                                raise ToolLifecycleError(
+                                    exc.reason,
+                                    exc.status_code,
+                                    exc.detail,
+                                    {
+                                        **exc.extra,
+                                        "status": "applied_pending_sync",
+                                        "grant_mutated": True,
+                                        "gateway_verified": False,
+                                    },
+                                ) from exc
+                            raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+                        rt_fact = {
+                            "verified": bool(synced_rev.get("effective") is True),
+                            "effective_revision_id": synced_rev.get("active_revision"),
+                            "effective_at": str(synced_rev.get("effective_at") or now_iso),
+                            "snapshot_id": synced_rev.get("snapshot_id"),
+                            "gateway_verified": True,
+                        }
+                        if self._broker_reconciler is not None:
+                            work_reconciliation = self._broker_reconciler(
+                                persona_id=persona_id,
+                                tenant_id=tenant_id,
+                                tool_name=str(rec.get("current_capability") or ""),
+                                decision_id=body.decision_id,
+                                reason=body.reason or "replaced",
+                            )
+                        final_status = "replaced"
 
         elif action == "propose_new_tool":
             req_id = str(body.request_id or rec.get("request_id") or "").strip()
@@ -2837,146 +3153,193 @@ class PersistentToolLifecycleOwner:
                             422,
                             f"Governance approved version {approved_pins[rec_cand_tool].get('tool_version')!r} does not match candidate_ref version {rec_cand_ver!r}",
                         )
-                try:
-                    applied_rev, _ = self.profiles.apply_approved_decision(
+                submitted_rev_id = str(rev_fact.get("applied_revision_id") or "").strip()
+                cons_kind, cons_info = _inspect_local_decision_consumption(
+                    st,
+                    decision_id=body.decision_id,
+                    submitted_rev_id=submitted_rev_id,
+                    now_dt=self.now(),
+                )
+                if cons_kind in {"revoked_local", "revoked_revision", "consumed_not_active"}:
+                    self._reject_locally_consumed_decision(
                         persona_id=persona_id,
-                        tenant_id=tenant_id,
-                        request_id=req_id,
+                        recommendation_id=recommendation_id,
                         decision_id=body.decision_id,
-                        expected_base_revision=expected_rev,
+                        request_id=req_id,
+                        cons_kind=cons_kind,
+                        cons_info=cons_info,
+                        ev=ev,
+                        now_iso=now_iso,
                         actor_id=actor_id,
                     )
-                except ToolProfileRevisionError as exc:
-                    raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
-                binding = applied_rev.get("grant_binding") if isinstance(applied_rev.get("grant_binding"), Mapping) else {}
-                decision_fact = {
-                    "recorded": True,
-                    "governance_decision_id": body.decision_id,
-                    "decision_state": "decided",
-                    "decided_at": str(binding.get("decided_at") or now_iso),
-                    "decider_id": str(binding.get("actor_id") or actor_id),
-                }
-                rev_fact = {
-                    "submitted": True,
-                    "applied_revision_id": applied_rev["revision_id"],
-                    "applied_at": str(applied_rev.get("applied_at") or now_iso),
-                }
-                final_status = "applied_pending_sync"
-                grant_mutated = True
-                if body.sync_now:
+                if cons_kind == "already_active_on_current" and cons_info is not None:
+                    (
+                        decision_fact,
+                        rev_fact,
+                        rt_fact,
+                        final_status,
+                        grant_mutated,
+                        work_reconciliation,
+                    ) = self._complete_already_active_decision(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        recommendation_id=recommendation_id,
+                        action=action,
+                        rec=rec,
+                        decision_id=body.decision_id,
+                        request_id=req_id,
+                        ev=ev,
+                        st=st,
+                        active_rev_cur=cons_info,
+                        decision_fact=decision_fact,
+                        rev_fact=rev_fact,
+                        rt_fact=rt_fact,
+                        sync_now=body.sync_now,
+                        reason=body.reason,
+                        now_iso=now_iso,
+                        actor_id=actor_id,
+                    )
+                else:
                     try:
-                        synced_rev = self.profiles.sync_and_activate_revision(
+                        applied_rev, _ = self.profiles.apply_approved_decision(
                             persona_id=persona_id,
                             tenant_id=tenant_id,
-                            revision_id=applied_rev["revision_id"],
+                            request_id=req_id,
                             decision_id=body.decision_id,
+                            expected_base_revision=expected_rev,
                             actor_id=actor_id,
                         )
                     except ToolProfileRevisionError as exc:
-                        sync_req_st = str(exc.extra.get("request_status") or "").strip().lower()
-                        if sync_req_st in TERMINAL_REQUEST_STATES:
-                            term_status = _recommendation_terminal_status_for_request(sync_req_st)
-                            try:
-                                self._mark_recommendation_terminal_non_mutating(
-                                    persona_id=persona_id,
-                                    recommendation_id=recommendation_id,
-                                    decision_id=body.decision_id,
-                                    request_id=req_id,
-                                    status=term_status,
-                                    decision_fact={
-                                        "recorded": True,
-                                        "governance_decision_id": body.decision_id,
-                                        "decision_state": sync_req_st,
-                                        "request_status": sync_req_st,
-                                        "decided_at": now_iso,
-                                        "decider_id": actor_id,
-                                    },
-                                    actor_id=actor_id,
-                                )
-                            except ToolLifecycleError:
-                                pass
-                            raise ToolLifecycleError(
-                                exc.reason,
-                                409,
-                                exc.detail,
-                                {
-                                    **exc.extra,
-                                    "request_status": sync_req_st,
-                                    "status": term_status,
-                                    "grant_mutated": False,
-                                },
-                            ) from exc
-                        if exc.reason in {
-                            "approval_revoked_during_sync",
-                            "approval_expired_during_sync",
-                            "approval_superseded_during_sync",
-                        }:
-                            term_status = (
-                                "expired"
-                                if exc.reason == "approval_expired_during_sync"
-                                else "revoked"
-                            )
-                            try:
-                                self._mark_recommendation_terminal_non_mutating(
-                                    persona_id=persona_id,
-                                    recommendation_id=recommendation_id,
-                                    decision_id=body.decision_id,
-                                    request_id=req_id,
-                                    status=term_status,
-                                    decision_fact={
-                                        "recorded": True,
-                                        "governance_decision_id": body.decision_id,
-                                        "decision_state": term_status,
-                                        "decided_at": now_iso,
-                                        "decider_id": actor_id,
-                                    },
-                                    actor_id=actor_id,
-                                )
-                            except ToolLifecycleError:
-                                pass
-                            raise ToolLifecycleError(
-                                exc.reason,
-                                409,
-                                exc.detail,
-                                {
-                                    **exc.extra,
-                                    "status": term_status,
-                                    "grant_mutated": False,
-                                },
-                            ) from exc
-                        if exc.reason == "gateway_sync_unavailable":
-                            self._persist_recommendation_update(
+                        raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+                    binding = applied_rev.get("grant_binding") if isinstance(applied_rev.get("grant_binding"), Mapping) else {}
+                    decision_fact = {
+                        "recorded": True,
+                        "governance_decision_id": body.decision_id,
+                        "decision_state": "decided",
+                        "decided_at": str(binding.get("decided_at") or now_iso),
+                        "decider_id": str(binding.get("actor_id") or actor_id),
+                    }
+                    rev_fact = {
+                        "submitted": True,
+                        "applied_revision_id": applied_rev["revision_id"],
+                        "applied_at": str(applied_rev.get("applied_at") or now_iso),
+                    }
+                    final_status = "applied_pending_sync"
+                    grant_mutated = True
+                    if body.sync_now:
+                        try:
+                            synced_rev = self.profiles.sync_and_activate_revision(
                                 persona_id=persona_id,
-                                recommendation_id=recommendation_id,
+                                tenant_id=tenant_id,
+                                revision_id=applied_rev["revision_id"],
                                 decision_id=body.decision_id,
-                                request_id=req_id,
-                                status="applied_pending_sync",
-                                grant_mutated=True,
-                                decision_fact=decision_fact,
-                                rev_fact=rev_fact,
-                                rt_fact=rt_fact,
                                 actor_id=actor_id,
                             )
-                            raise ToolLifecycleError(
-                                exc.reason,
-                                exc.status_code,
-                                exc.detail,
-                                {
-                                    **exc.extra,
-                                    "status": "applied_pending_sync",
-                                    "grant_mutated": True,
-                                    "gateway_verified": False,
-                                },
-                            ) from exc
-                        raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
-                    rt_fact = {
-                        "verified": bool(synced_rev.get("effective") is True),
-                        "effective_revision_id": synced_rev.get("active_revision"),
-                        "effective_at": str(synced_rev.get("effective_at") or now_iso),
-                        "snapshot_id": synced_rev.get("snapshot_id"),
-                        "gateway_verified": True,
-                    }
-                    final_status = "executed"
+                        except ToolProfileRevisionError as exc:
+                            sync_req_st = str(exc.extra.get("request_status") or "").strip().lower()
+                            if sync_req_st in TERMINAL_REQUEST_STATES:
+                                term_status = _recommendation_terminal_status_for_request(sync_req_st)
+                                try:
+                                    self._mark_recommendation_terminal_non_mutating(
+                                        persona_id=persona_id,
+                                        recommendation_id=recommendation_id,
+                                        decision_id=body.decision_id,
+                                        request_id=req_id,
+                                        status=term_status,
+                                        decision_fact={
+                                            "recorded": True,
+                                            "governance_decision_id": body.decision_id,
+                                            "decision_state": sync_req_st,
+                                            "request_status": sync_req_st,
+                                            "decided_at": now_iso,
+                                            "decider_id": actor_id,
+                                        },
+                                        actor_id=actor_id,
+                                    )
+                                except ToolLifecycleError:
+                                    pass
+                                raise ToolLifecycleError(
+                                    exc.reason,
+                                    409,
+                                    exc.detail,
+                                    {
+                                        **exc.extra,
+                                        "request_status": sync_req_st,
+                                        "status": term_status,
+                                        "grant_mutated": False,
+                                    },
+                                ) from exc
+                            if exc.reason in {
+                                "approval_revoked_during_sync",
+                                "approval_expired_during_sync",
+                                "approval_superseded_during_sync",
+                            }:
+                                term_status = (
+                                    "expired"
+                                    if exc.reason == "approval_expired_during_sync"
+                                    else "revoked"
+                                )
+                                try:
+                                    self._mark_recommendation_terminal_non_mutating(
+                                        persona_id=persona_id,
+                                        recommendation_id=recommendation_id,
+                                        decision_id=body.decision_id,
+                                        request_id=req_id,
+                                        status=term_status,
+                                        decision_fact={
+                                            "recorded": True,
+                                            "governance_decision_id": body.decision_id,
+                                            "decision_state": term_status,
+                                            "decided_at": now_iso,
+                                            "decider_id": actor_id,
+                                        },
+                                        actor_id=actor_id,
+                                    )
+                                except ToolLifecycleError:
+                                    pass
+                                raise ToolLifecycleError(
+                                    exc.reason,
+                                    409,
+                                    exc.detail,
+                                    {
+                                        **exc.extra,
+                                        "status": term_status,
+                                        "grant_mutated": False,
+                                    },
+                                ) from exc
+                            if exc.reason == "gateway_sync_unavailable":
+                                self._persist_recommendation_update(
+                                    persona_id=persona_id,
+                                    recommendation_id=recommendation_id,
+                                    decision_id=body.decision_id,
+                                    request_id=req_id,
+                                    status="applied_pending_sync",
+                                    grant_mutated=True,
+                                    decision_fact=decision_fact,
+                                    rev_fact=rev_fact,
+                                    rt_fact=rt_fact,
+                                    actor_id=actor_id,
+                                )
+                                raise ToolLifecycleError(
+                                    exc.reason,
+                                    exc.status_code,
+                                    exc.detail,
+                                    {
+                                        **exc.extra,
+                                        "status": "applied_pending_sync",
+                                        "grant_mutated": True,
+                                        "gateway_verified": False,
+                                    },
+                                ) from exc
+                            raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
+                        rt_fact = {
+                            "verified": bool(synced_rev.get("effective") is True),
+                            "effective_revision_id": synced_rev.get("active_revision"),
+                            "effective_at": str(synced_rev.get("effective_at") or now_iso),
+                            "snapshot_id": synced_rev.get("snapshot_id"),
+                            "gateway_verified": True,
+                        }
+                        final_status = "executed"
 
         updated_rec = self._persist_recommendation_update(
             persona_id=persona_id,
@@ -3197,6 +3560,63 @@ class PersistentToolLifecycleOwner:
                         })
                         continue
 
+                    cur_state = self.profiles.get_profile_state(persona_id=persona_id, tenant_id=tenant_id)
+                    submitted_rev_id = str(
+                        ((rec.get("facts") or {}).get("profile_revision_submitted") or {}).get("applied_revision_id")
+                        or ""
+                    ).strip()
+                    cons_kind, cons_info = _inspect_local_decision_consumption(
+                        cur_state,
+                        decision_id=dec_id,
+                        submitted_rev_id=submitted_rev_id,
+                        now_dt=now_dt,
+                    )
+                    if cons_kind in {"revoked_local", "revoked_revision", "consumed_not_active"}:
+                        info = cons_info or {}
+                        if cons_kind == "revoked_local":
+                            local_gov_st = str(info.get("governance_state") or "revoked").strip().lower()
+                        elif cons_kind == "revoked_revision":
+                            local_gov_st = str(info.get("state") or "revoked").strip().lower()
+                        else:
+                            local_gov_st = "superseded"
+                        term_status = "expired" if local_gov_st in {"expired", "approval_expired"} else "revoked"
+                        term_reason = (
+                            "approval_expired"
+                            if term_status == "expired"
+                            else ("decision_already_consumed" if cons_kind == "consumed_not_active" else "approval_revoked")
+                        )
+                        term_outcome = (
+                            "expired"
+                            if term_status == "expired"
+                            else ("rolled_back" if local_gov_st == "rolled_back" else "decision_revoked")
+                        )
+                        self._mark_recommendation_terminal_non_mutating(
+                            persona_id=persona_id,
+                            recommendation_id=rid,
+                            decision_id=dec_id,
+                            request_id=req_id,
+                            status=term_status,
+                            decision_fact={
+                                "recorded": True,
+                                "governance_decision_id": dec_id,
+                                "decision_state": local_gov_st or term_status,
+                                "decided_at": str(info.get("revoked_at") or ev.decided_at or now_iso),
+                                "decider_id": str(info.get("revoked_by") or ev.actor_id or actor_id),
+                                "rationale": str(info.get("reason") or info.get("revocation_reason") or "")[
+                                    :MAX_DECISION_RATIONALE_LENGTH
+                                ],
+                            },
+                            actor_id=actor_id,
+                        )
+                        results.append({
+                            "recommendation_id": rid,
+                            "outcome": term_outcome,
+                            "reason": term_reason,
+                            "status": term_status,
+                            "grant_mutated": False,
+                        })
+                        continue
+
                     if action == "replace":
                         canary = rec.get("canary") if isinstance(rec.get("canary"), Mapping) else None
                         if canary is None or canary.get("status") != "canary_passed" or canary.get("eligible_for_cutover") is not True:
@@ -3292,13 +3712,21 @@ class PersistentToolLifecycleOwner:
                     "approval_revoked_during_sync",
                     "approval_expired_during_sync",
                     "approval_superseded_during_sync",
+                    "approval_revoked",
+                    "approval_expired",
+                    "decision_already_consumed",
                 }:
+                    is_exp = exc.reason in {"approval_expired_during_sync", "approval_expired"}
                     term_outcome = (
-                        "expired" if exc.reason == "approval_expired_during_sync" else "decision_revoked"
+                        "expired"
+                        if is_exp
+                        else (
+                            "rolled_back"
+                            if str(exc.extra.get("governance_state") or "").strip().lower() == "rolled_back"
+                            else "decision_revoked"
+                        )
                     )
-                    term_status = (
-                        "expired" if exc.reason == "approval_expired_during_sync" else "revoked"
-                    )
+                    term_status = "expired" if is_exp else "revoked"
                     term_row: dict[str, Any] = {
                         "recommendation_id": rid,
                         "outcome": term_outcome,
