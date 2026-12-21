@@ -13384,3 +13384,487 @@ def test_p03_round19_replay_attribution_isolation_across_works_sources_and_order
             profile_state={**prof_state_a, "lifecycle_recommendations": []},
         )
         assert [c["request"].action for c in cands] == ["retain"], (case_name, cands)
+
+
+def test_p03_round20_replay_tool_and_version_attribution_matches_deciding_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 20 AC1: replays attribute strictly to the deciding receipt's tool and version without ambiguity."""
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+    from services.persona.tool_lifecycle_governance import evaluate_measurement_recommendations
+
+    t1 = "2026-12-21T00:00:01Z"
+    t2 = "2026-12-21T00:00:02Z"
+
+    def _with_timing(rec: dict[str, Any], *, ts: str) -> dict[str, Any]:
+        return {
+            **rec,
+            "timing": {"started_at": ts, "completed_at": ts, "monotonic_duration_ms": 20},
+        }
+
+    def _assert_md_grant_unchanged(stack: dict[str, Any], pid: str, decision_id: str) -> None:
+        st = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
+        pin = (st.get("active_grants") or {}).get("market_data_get_snapshot")
+        assert isinstance(pin, dict), f"missing market_data_get_snapshot active grant: {st.get('active_grants')}"
+        assert pin.get("governance_decision_id") == decision_id
+        gw = readback_agent_tool_profile(_make_gateway_cli_runner(stack["agents_state"]), pid)
+        assert "market_data_get_snapshot" in set((gw.get("tools") or {}).get("allow") or [])
+        assert "market_data_get_snapshot" in set((gw.get("pantheon_tool_grants") or {}).keys())
+        snap = stack["cap_owner"].get_for_persona(pid, "daily_cycle").model_dump(mode="json")
+        assert "market_data_get_snapshot" in set(snap.get("effective_tools") or [])
+
+    def _new_ctx(sub_name: str) -> dict[str, Any]:
+        sub_dir = tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        stack = _build_stack(sub_dir, monkeypatch, clock=[_t0()])
+        pid = f"persona-p03-r20-{sub_name.replace('_', '-')}"
+        stack["seed_persona"](pid, "tenant-alpha")
+        admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+        reader_tok = _mint_jwt(sub="auditor-1", roles=["viewer"], tenant_id="tenant-alpha")
+        mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+        read_hdr = {"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"}
+        g_md = stack["grant_tool_e2e"](
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            tool_name="market_data_get_snapshot",
+            tool_version="1.0.0",
+            schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+            server_id=MARKET_DATA_MCP_SERVER_ID,
+            idem_suffix=f"p03-r20-{sub_name}",
+        )
+        orig_produce = stack["lifecycle_owner"].produce_recommendations_from_measurements
+        produce_calls: list[list[str] | None] = []
+
+        def _counting_produce(**kwargs: Any) -> dict[str, Any]:
+            tt = kwargs.get("target_tools")
+            produce_calls.append(list(tt) if tt is not None else None)
+            return orig_produce(**kwargs)
+
+        stack["lifecycle_owner"].produce_recommendations_from_measurements = _counting_produce
+        return {
+            "stack": stack,
+            "pid": pid,
+            "rev_id": g_md["revision_id"],
+            "decision_id": g_md["decision_id"],
+            "mut_hdr": mut_hdr,
+            "read_hdr": read_hdr,
+            "produce_calls": produce_calls,
+            "orig_produce": orig_produce,
+        }
+
+    def _post_receipts(ctx: dict[str, Any], idem: str, receipts: list[dict[str, Any]], expected_status: int) -> None:
+        resp = ctx["stack"]["persona_client"].post(
+            f"/api/personas/{ctx['pid']}/tool-measurements/receipts",
+            headers={**ctx["mut_hdr"], "Idempotency-Key": idem},
+            json={"receipts": receipts},
+        )
+        assert resp.status_code == expected_status, resp.text
+
+    def _post_replay_pair(
+        ctx: dict[str, Any],
+        idem_prefix: str,
+        replay_body: dict[str, Any],
+        *,
+        expected_calls: list[list[str] | None],
+    ) -> None:
+        ctx["produce_calls"].clear()
+        r_new = ctx["stack"]["persona_client"].post(
+            f"/api/personas/{ctx['pid']}/tool-measurements/replays",
+            headers={**ctx["mut_hdr"], "Idempotency-Key": f"{idem_prefix}-new"},
+            json={"replay_receipt": replay_body},
+        )
+        assert r_new.status_code == 201, r_new.text
+        assert r_new.json()["deduplicated"] is False
+        assert ctx["produce_calls"] == expected_calls, (idem_prefix, "new", ctx["produce_calls"])
+
+        ctx["produce_calls"].clear()
+        r_dup = ctx["stack"]["persona_client"].post(
+            f"/api/personas/{ctx['pid']}/tool-measurements/replays",
+            headers={**ctx["mut_hdr"], "Idempotency-Key": f"{idem_prefix}-dup"},
+            json={"replay_receipt": replay_body},
+        )
+        assert r_dup.status_code == 200, r_dup.text
+        assert r_dup.json()["deduplicated"] is True
+        assert ctx["produce_calls"] == expected_calls, (idem_prefix, "dup", ctx["produce_calls"])
+
+    def _get_recs(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+        return ctx["stack"]["persona_client"].get(
+            f"/api/personas/{ctx['pid']}/tool-lifecycle/recommendations",
+            headers=ctx["read_hdr"],
+        ).json()["items"]
+
+    def _make_work_pair(
+        ctx: dict[str, Any],
+        *,
+        first_tool: str,
+        first_version: str,
+        shared_attempt: bool = False,
+        tag: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        first_recs: list[dict[str, Any]] = []
+        second_recs: list[dict[str, Any]] = []
+        for idx in (1, 2):
+            wref = f"w{idx}"
+            att_1 = f"att-{tag}-{idx}-shared" if shared_attempt else f"att-{tag}-{idx}-first"
+            att_2 = f"att-{tag}-{idx}-shared" if shared_attempt else f"att-{tag}-{idx}-second"
+            first_recs.append(
+                _with_timing(
+                    _make_p3a_receipt(
+                        persona_id=ctx["pid"],
+                        tenant_id="tenant-alpha",
+                        source_event_id=f"ev-{tag}-{idx}-first",
+                        attempt_id=att_1,
+                        work_ref=wref,
+                        tool_id=first_tool,
+                        tool_version=first_version,
+                        outcome="ok",
+                        producer="persona_tool_broker",
+                        profile_revision=ctx["rev_id"],
+                        repro_status="unavailable",
+                    ),
+                    ts=t1,
+                )
+            )
+            second_recs.append(
+                _with_timing(
+                    _make_p3a_receipt(
+                        persona_id=ctx["pid"],
+                        tenant_id="tenant-alpha",
+                        source_event_id=f"ev-{tag}-{idx}-second",
+                        attempt_id=att_2,
+                        work_ref=wref,
+                        tool_id="market_data_get_snapshot",
+                        tool_version="1.0.0",
+                        outcome="ok",
+                        producer="persona_tool_broker",
+                        profile_revision=ctx["rev_id"],
+                        repro_status="unavailable",
+                    ),
+                    ts=t2,
+                )
+            )
+        ordered_forward = [first_recs[0], second_recs[0], first_recs[1], second_recs[1]]
+        return ordered_forward, first_recs, second_recs
+
+    def _strip_embedded(receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        cleaned: list[dict[str, Any]] = []
+        for r in receipts:
+            rc = dict(r)
+            rc.pop("reproducibility", None)
+            cleaned.append(rc)
+        return cleaned
+
+    # 1 & 2: Cross-tool and cross-version regressions across forward and reverse receipt orders.
+    scenario_specs = (
+        ("cross_tool", "persona_memory_recall", "1.0.0"),
+        ("cross_version", "market_data_get_snapshot", "2.0.0"),
+    )
+    for scen_name, first_tool, first_version in scenario_specs:
+        for order_name, reverse_order in (("forward", False), ("reverse", True)):
+            sub = f"{scen_name}_{order_name}"
+            ctx = _new_ctx(sub)
+            fwd_batch, first_recs, second_recs = _make_work_pair(
+                ctx,
+                first_tool=first_tool,
+                first_version=first_version,
+                tag=sub,
+            )
+            batch = list(reversed(fwd_batch)) if reverse_order else fwd_batch
+            _post_receipts(ctx, f"r20-{sub}-batch", batch, 201)
+            init_recs = _get_recs(ctx)
+            assert [r["action"] for r in init_recs] == ["retain"], (sub, init_recs)
+            assert init_recs[0]["current_capability"] == "market_data_get_snapshot"
+            assert init_recs[0]["current_version"] == "1.0.0"
+
+            for idx, first_rec in enumerate(first_recs, start=1):
+                _post_replay_pair(
+                    ctx,
+                    f"r20-{sub}-rp-{idx}",
+                    {
+                        "replay_receipt_id": f"rp-r20-{sub}-first-{idx}",
+                        "original_attempt_id": first_rec["attempt_id"],
+                        "original_source_event_id": first_rec["source_event_id"],
+                        "work_ref": first_rec["work_ref"],
+                        "tenant_id": "tenant-alpha",
+                        "persona_id": ctx["pid"],
+                        "verifier": "independent-replay-verifier",
+                        "status": "diverged",
+                    },
+                    expected_calls=[],
+                )
+                recs_now = _get_recs(ctx)
+                assert [r["action"] for r in recs_now] == ["retain"], (sub, idx, recs_now)
+                assert recs_now[0]["grant_mutated"] is False
+
+            _assert_md_grant_unchanged(ctx["stack"], ctx["pid"], ctx["decision_id"])
+            direct = ctx["orig_produce"](
+                persona_id=ctx["pid"],
+                tenant_id="tenant-alpha",
+                actor_id="persona-admin-1",
+            )
+            assert direct["produced_count"] == 0 and direct["replayed_count"] == 1
+            assert [r["action"] for r in _get_recs(ctx)] == ["retain"]
+
+            # Direct eval with embedded reproducibility stripped (independent of RES-P03-003).
+            meas = ctx["stack"]["measurement_owner"].get_measurements(
+                persona_id=ctx["pid"], tenant_id="tenant-alpha"
+            )
+            prof_state = ctx["stack"]["profile_owner"].get_profile_state(
+                persona_id=ctx["pid"], tenant_id="tenant-alpha"
+            )
+            stripped_cands = evaluate_measurement_recommendations(
+                persona_id=ctx["pid"],
+                tenant_id="tenant-alpha",
+                measurement_view={
+                    "receipts": _strip_embedded(meas["receipts"]),
+                    "replay_receipts": meas["replay_receipts"],
+                },
+                profile_state={**prof_state, "lifecycle_recommendations": []},
+            )
+            assert [c["request"].action for c in stripped_cands] == ["retain"], (sub, stripped_cands)
+
+            # Direct eval with misplaced embedded diverged verdict on the second receipt pointing to first replay.
+            first_rp_by_work = {rp["work_ref"]: rp for rp in meas["replay_receipts"]}
+            misplaced_receipts: list[dict[str, Any]] = []
+            second_ids = {r["source_event_id"] for r in second_recs}
+            for r in meas["receipts"]:
+                rc = dict(r)
+                if rc.get("source_event_id") in second_ids:
+                    bad_rp = first_rp_by_work[rc["work_ref"]]
+                    rc["reproducibility"] = {
+                        "status": "diverged",
+                        "verifier": "independent-replay-verifier",
+                        "replayed_at": bad_rp["replayed_at"],
+                        "replay_receipt_ref": bad_rp["replay_receipt_ref"],
+                        "original_attempt_id": rc["attempt_id"],
+                    }
+                misplaced_receipts.append(rc)
+            misplaced_cands = evaluate_measurement_recommendations(
+                persona_id=ctx["pid"],
+                tenant_id="tenant-alpha",
+                measurement_view={
+                    "receipts": misplaced_receipts,
+                    "replay_receipts": meas["replay_receipts"],
+                },
+                profile_state={**prof_state, "lifecycle_recommendations": []},
+            )
+            assert [c["request"].action for c in misplaced_cands] == ["retain"], (sub, misplaced_cands)
+
+    # 3: Indistinguishable cross-tool / cross-version sources must never be presumed onto the deciding receipt.
+    for scen_name, first_tool, first_version in scenario_specs:
+        sub = f"ambig_{scen_name}"
+        ctx = _new_ctx(sub)
+        fwd_batch, first_recs, second_recs = _make_work_pair(
+            ctx,
+            first_tool=first_tool,
+            first_version=first_version,
+            shared_attempt=True,
+            tag=sub,
+        )
+        _post_receipts(ctx, f"r20-{sub}-batch", fwd_batch, 201)
+        assert [r["action"] for r in _get_recs(ctx)] == ["retain"]
+
+        for idx, rec in enumerate(first_recs, start=1):
+            _post_replay_pair(
+                ctx,
+                f"r20-{sub}-rp-{idx}",
+                {
+                    "replay_receipt_id": f"rp-r20-{sub}-{idx}",
+                    "original_attempt_id": rec["attempt_id"],
+                    "work_ref": rec["work_ref"],
+                    "tenant_id": "tenant-alpha",
+                    "persona_id": ctx["pid"],
+                    "verifier": "independent-replay-verifier",
+                    "status": "diverged",
+                },
+                expected_calls=[],
+            )
+        meas_amb = ctx["stack"]["measurement_owner"].get_measurements(
+            persona_id=ctx["pid"], tenant_id="tenant-alpha"
+        )
+        # Confirm P3-A backfilled embedded diverged onto both receipts for each shared attempt.
+        assert len(meas_amb["receipts"]) == 4
+        assert all(r["reproducibility"]["status"] == "diverged" for r in meas_amb["receipts"])
+        assert [r["action"] for r in _get_recs(ctx)] == ["retain"]
+        _assert_md_grant_unchanged(ctx["stack"], ctx["pid"], ctx["decision_id"])
+
+        prof_amb = ctx["stack"]["profile_owner"].get_profile_state(
+            persona_id=ctx["pid"], tenant_id="tenant-alpha"
+        )
+        for mode, view_recs in (("with_embedded", meas_amb["receipts"]), ("stripped", _strip_embedded(meas_amb["receipts"]))):
+            cands_amb = evaluate_measurement_recommendations(
+                persona_id=ctx["pid"],
+                tenant_id="tenant-alpha",
+                measurement_view={"receipts": view_recs, "replay_receipts": meas_amb["replay_receipts"]},
+                profile_state={**prof_amb, "lifecycle_recommendations": []},
+            )
+            assert [c["request"].action for c in cands_amb] == ["retain"], (sub, mode, cands_amb)
+
+    # Direct eval: distinct producers sharing (work_ref, attempt_id, source_event_id) across tool/version or unknown version.
+    ctx_dir = _new_ctx("direct_ambiguity")
+    prof_dir = ctx_dir["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_dir["pid"], tenant_id="tenant-alpha"
+    )
+    direct_amb_cases = (
+        ("same_event_diff_tool", "persona_memory_recall", "1.0.0", "1.0.0", "ev-amb-1"),
+        ("same_event_diff_ver", "market_data_get_snapshot", "2.0.0", "1.0.0", "ev-amb-2"),
+        ("unknown_vs_known_ver", "market_data_get_snapshot", "unknown", "1.0.0", "ev-amb-3"),
+        ("both_unknown_ver", "market_data_get_snapshot", "unknown", "unknown", "ev-amb-4"),
+    )
+    for case_name, other_tool, other_ver, dec_ver, ev_id in direct_amb_cases:
+        w1_other = {
+            **_with_timing(
+                _make_p3a_receipt(
+                    persona_id=ctx_dir["pid"],
+                    tenant_id="tenant-alpha",
+                    source_event_id=ev_id,
+                    attempt_id=f"att-{case_name}",
+                    work_ref="w1",
+                    tool_id=other_tool,
+                    tool_version=other_ver,
+                    outcome="ok",
+                    producer="producer-a",
+                    profile_revision=ctx_dir["rev_id"],
+                    repro_status="unavailable",
+                ),
+                ts=t1,
+            ),
+            "outcome_category": "success",
+        }
+        w1_dec = {
+            **_with_timing(
+                _make_p3a_receipt(
+                    persona_id=ctx_dir["pid"],
+                    tenant_id="tenant-alpha",
+                    source_event_id=ev_id,
+                    attempt_id=f"att-{case_name}",
+                    work_ref="w1",
+                    tool_id="market_data_get_snapshot",
+                    tool_version=dec_ver,
+                    outcome="ok",
+                    producer="producer-b",
+                    profile_revision=ctx_dir["rev_id"],
+                    repro_status="unavailable",
+                ),
+                ts=t2,
+            ),
+            "outcome_category": "success",
+        }
+        w2_dec = {
+            **_with_timing(
+                _make_p3a_receipt(
+                    persona_id=ctx_dir["pid"],
+                    tenant_id="tenant-alpha",
+                    source_event_id=f"{ev_id}-w2",
+                    attempt_id=f"att-{case_name}-w2",
+                    work_ref="w2",
+                    tool_id="market_data_get_snapshot",
+                    tool_version=dec_ver,
+                    outcome="ok",
+                    producer="producer-b",
+                    profile_revision=ctx_dir["rev_id"],
+                    repro_status="unavailable",
+                ),
+                ts=t2,
+            ),
+            "outcome_category": "success",
+        }
+        amb_replays = [
+            {
+                "replay_receipt_id": f"rp-{case_name}-w1",
+                "replay_receipt_ref": f"replay_receipt:rp-{case_name}-w1",
+                "original_attempt_id": f"att-{case_name}",
+                "original_source_event_id": ev_id,
+                "work_ref": "w1",
+                "tenant_id": "tenant-alpha",
+                "persona_id": ctx_dir["pid"],
+                "verifier": "independent-replay-verifier",
+                "status": "diverged",
+                "replayed_at": "2026-12-21T00:05:00Z",
+            }
+        ]
+        # Test both without embedded and with embedded diverged backfilled on deciding receipt.
+        for embedded_mode in (False, True):
+            dec_copy = dict(w1_dec)
+            if embedded_mode:
+                dec_copy["reproducibility"] = {
+                    "status": "diverged",
+                    "verifier": "independent-replay-verifier",
+                    "replayed_at": "2026-12-21T00:05:00Z",
+                    "replay_receipt_ref": f"replay_receipt:rp-{case_name}-w1",
+                    "original_attempt_id": f"att-{case_name}",
+                }
+            cands = evaluate_measurement_recommendations(
+                persona_id=ctx_dir["pid"],
+                tenant_id="tenant-alpha",
+                measurement_view={"receipts": [w1_other, dec_copy, w2_dec], "replay_receipts": amb_replays},
+                profile_state={**prof_dir, "lifecycle_recommendations": []},
+            )
+            assert [c["request"].action for c in cands] == ["retain"], (case_name, embedded_mode, cands)
+
+    # 4: Positive controls — replays pointing to the SECOND (deciding) receipt MUST emit deprioritise then revoke.
+    for scen_name, first_tool, first_version in scenario_specs:
+        sub = f"pos_{scen_name}"
+        ctx = _new_ctx(sub)
+        fwd_batch, _first_recs, second_recs = _make_work_pair(
+            ctx,
+            first_tool=first_tool,
+            first_version=first_version,
+            tag=sub,
+        )
+        _post_receipts(ctx, f"r20-{sub}-batch", fwd_batch, 201)
+        assert [r["action"] for r in _get_recs(ctx)] == ["retain"]
+
+        # First deciding-receipt replay (w1) -> deprioritise 1/2.
+        _post_replay_pair(
+            ctx,
+            f"r20-{sub}-rp-1",
+            {
+                "replay_receipt_id": f"rp-r20-{sub}-second-1",
+                "original_attempt_id": second_recs[0]["attempt_id"],
+                "original_source_event_id": second_recs[0]["source_event_id"],
+                "work_ref": second_recs[0]["work_ref"],
+                "tenant_id": "tenant-alpha",
+                "persona_id": ctx["pid"],
+                "verifier": "independent-replay-verifier",
+                "status": "diverged",
+            },
+            expected_calls=[["market_data_get_snapshot"]],
+        )
+        recs_1 = _get_recs(ctx)
+        assert [r["action"] for r in recs_1] == ["retain", "deprioritise"], (sub, recs_1)
+        assert "1/2" in recs_1[1]["expected_effect"]
+        assert recs_1[1]["grant_mutated"] is False
+
+        # Second deciding-receipt replay (w2) -> submitted revoke 2/2 with grant unchanged.
+        _post_replay_pair(
+            ctx,
+            f"r20-{sub}-rp-2",
+            {
+                "replay_receipt_id": f"rp-r20-{sub}-second-2",
+                "original_attempt_id": second_recs[1]["attempt_id"],
+                "original_source_event_id": second_recs[1]["source_event_id"],
+                "work_ref": second_recs[1]["work_ref"],
+                "tenant_id": "tenant-alpha",
+                "persona_id": ctx["pid"],
+                "verifier": "independent-replay-verifier",
+                "status": "diverged",
+            },
+            expected_calls=[["market_data_get_snapshot"]],
+        )
+        recs_2 = _get_recs(ctx)
+        assert [r["action"] for r in recs_2] == ["retain", "deprioritise", "revoke"], (sub, recs_2)
+        rev = recs_2[2]
+        assert rev["status"] == "submitted"
+        assert rev["current_capability"] == "market_data_get_snapshot"
+        assert rev["current_version"] == "1.0.0"
+        assert rev["observed_work_count"] == 2
+        assert sorted(rev["evidence_refs"]) == ["work_ref:w1", "work_ref:w2"]
+        assert rev["grant_mutated"] is False
+        _assert_md_grant_unchanged(ctx["stack"], ctx["pid"], ctx["decision_id"])
+        direct_pos = ctx["orig_produce"](
+            persona_id=ctx["pid"],
+            tenant_id="tenant-alpha",
+            actor_id="persona-admin-1",
+        )
+        assert direct_pos["produced_count"] == 0 and direct_pos["replayed_count"] == 1

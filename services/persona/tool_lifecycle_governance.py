@@ -704,11 +704,124 @@ def _replay_matches_real_receipt(
     return True
 
 
+def _receipt_tool_and_version(receipt: Mapping[str, Any]) -> tuple[str, str]:
+    """Return normalized (tool_id, tool_version) for a measurement receipt."""
+    tool = str(receipt.get("effective_tool") or receipt.get("tool") or receipt.get("tool_id") or "").strip()
+    version = _normalize_tool_version_sentinel(receipt.get("tool_version"))
+    return (tool, version)
+
+
+def _receipt_identity_tuple(receipt: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Return canonical P3-A identity tuple for comparing receipt copies."""
+    return (
+        str(receipt.get("source_event_id") or "").strip(),
+        str(receipt.get("attempt_id") or "").strip(),
+        str(receipt.get("producer") or "").strip(),
+        str(receipt.get("producer_revision") or "unknown").strip() or "unknown",
+    )
+
+
+def _replay_matches_work_deciding_scope(
+    replay: Mapping[str, Any],
+    *,
+    deciding_attempt: Mapping[str, Any],
+    work_real_receipts: Sequence[Mapping[str, Any]],
+    tenant_id: str,
+    persona_id: str,
+    expected_work_ref: str,
+    sim_attempt_keys: set[tuple[str, str, str, str]] | None = None,
+    sim_event_keys: set[tuple[str, str, str, str, str]] | None = None,
+) -> bool:
+    """Verify a replay attributes unambiguously to the work's deciding receipt tool and version."""
+    deciding_tool, deciding_version = _receipt_tool_and_version(deciding_attempt)
+    if not deciding_tool:
+        return False
+    matched_receipts = [
+        rec
+        for rec in work_real_receipts
+        if _replay_matches_real_receipt(
+            replay,
+            rec,
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+            expected_work_ref=expected_work_ref,
+            sim_attempt_keys=sim_attempt_keys,
+            sim_event_keys=sim_event_keys,
+        )
+    ]
+    if not matched_receipts:
+        return False
+    for rec in matched_receipts:
+        rec_tool, rec_version = _receipt_tool_and_version(rec)
+        if not rec_tool or rec_tool != deciding_tool or rec_version != deciding_version:
+            return False
+    if _is_unknown_tool_version(deciding_version):
+        deciding_id = _receipt_identity_tuple(deciding_attempt)
+        if not all(_receipt_identity_tuple(rec) == deciding_id for rec in matched_receipts):
+            return False
+    return True
+
+
+def _replay_unambiguously_matches_receipt(
+    replay: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    work_real_receipts: Sequence[Mapping[str, Any]] | None = None,
+    deciding_attempt: Mapping[str, Any] | None = None,
+    tenant_id: str,
+    persona_id: str,
+    expected_work_ref: str | None = None,
+    sim_attempt_keys: set[tuple[str, str, str, str]] | None = None,
+    sim_event_keys: set[tuple[str, str, str, str, str]] | None = None,
+) -> bool:
+    """Verify a replay matches a specific receipt without cross-tool/version ambiguity."""
+    if not _replay_matches_real_receipt(
+        replay,
+        receipt,
+        tenant_id=tenant_id,
+        persona_id=persona_id,
+        expected_work_ref=expected_work_ref,
+        sim_attempt_keys=sim_attempt_keys,
+        sim_event_keys=sim_event_keys,
+    ):
+        return False
+    rec_tool, rec_version = _receipt_tool_and_version(receipt)
+    if not rec_tool:
+        return False
+    rec_id = _receipt_identity_tuple(receipt)
+    if deciding_attempt is not None:
+        dec_tool, dec_version = _receipt_tool_and_version(deciding_attempt)
+        if not dec_tool or rec_tool != dec_tool or rec_version != dec_version:
+            return False
+        if _is_unknown_tool_version(dec_version) and rec_id != _receipt_identity_tuple(deciding_attempt):
+            return False
+    if work_real_receipts is not None:
+        for other in work_real_receipts:
+            if not _replay_matches_real_receipt(
+                replay,
+                other,
+                tenant_id=tenant_id,
+                persona_id=persona_id,
+                expected_work_ref=expected_work_ref,
+                sim_attempt_keys=sim_attempt_keys,
+                sim_event_keys=sim_event_keys,
+            ):
+                continue
+            other_tool, other_version = _receipt_tool_and_version(other)
+            if not other_tool or other_tool != rec_tool or other_version != rec_version:
+                return False
+            if _is_unknown_tool_version(rec_version) and _receipt_identity_tuple(other) != rec_id:
+                return False
+    return True
+
+
 def _sanitize_receipt_embedded_reproducibility(
     receipt: Mapping[str, Any],
     *,
     replays: Sequence[Mapping[str, Any]] = (),
     replays_by_ref: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    work_real_receipts: Sequence[Mapping[str, Any]] | None = None,
+    deciding_attempt: Mapping[str, Any] | None = None,
     tenant_id: str | None = None,
     persona_id: str | None = None,
     expected_work_ref: str | None = None,
@@ -733,22 +846,32 @@ def _sanitize_receipt_embedded_reproducibility(
     if _is_simulated_replay_receipt(repro):
         should_strip = True
     elif repro_ref:
-        ref_index = replays_by_ref if replays_by_ref is not None else _index_replays_by_ref(replays)
-        candidates = ref_index.get(repro_ref, ())
-        matched = any(
-            _replay_matches_real_receipt(
-                rp,
-                receipt,
-                tenant_id=eff_tid,
-                persona_id=eff_pid,
-                expected_work_ref=eff_wref,
-                sim_attempt_keys=sim_attempt_keys,
-                sim_event_keys=sim_event_keys,
-            )
-            for rp in candidates
-        )
-        if not matched:
+        rec_att = str(receipt.get("attempt_id") or "").strip()
+        if repro_orig_attempt and repro_orig_attempt != rec_att:
             should_strip = True
+        else:
+            ref_index = replays_by_ref if replays_by_ref is not None else _index_replays_by_ref(replays)
+            candidates = ref_index.get(repro_ref, ())
+            matched = any(
+                _replay_unambiguously_matches_receipt(
+                    rp,
+                    receipt,
+                    work_real_receipts=work_real_receipts,
+                    deciding_attempt=deciding_attempt,
+                    tenant_id=eff_tid,
+                    persona_id=eff_pid,
+                    expected_work_ref=eff_wref,
+                    sim_attempt_keys=sim_attempt_keys,
+                    sim_event_keys=sim_event_keys,
+                )
+                and (
+                    repro_status not in {"diverged", "verified"}
+                    or str(rp.get("status") or "").strip().lower() == repro_status
+                )
+                for rp in candidates
+            )
+            if not matched:
+                should_strip = True
     elif (
         repro_orig_attempt
         or repro_replayed_at
@@ -760,9 +883,11 @@ def _sanitize_receipt_embedded_reproducibility(
             should_strip = True
         else:
             matched = any(
-                _replay_matches_real_receipt(
+                _replay_unambiguously_matches_receipt(
                     rp,
                     receipt,
+                    work_real_receipts=work_real_receipts,
+                    deciding_attempt=deciding_attempt,
                     tenant_id=eff_tid,
                     persona_id=eff_pid,
                     expected_work_ref=eff_wref,
@@ -862,11 +987,14 @@ def _derive_real_work_summary(
         persona_id=clean_pid,
     )
     replays_by_ref = _index_replays_by_ref(replays)
+    deciding_attempt = _select_deciding_attempt(real_receipts)
     sanitized_real_receipts = [
         _sanitize_receipt_embedded_reproducibility(
             r,
             replays=replays,
             replays_by_ref=replays_by_ref,
+            work_real_receipts=real_receipts,
+            deciding_attempt=deciding_attempt,
             tenant_id=clean_tid,
             persona_id=clean_pid,
             expected_work_ref=clean_wref,
@@ -879,21 +1007,18 @@ def _derive_real_work_summary(
         rp
         for rp in replays
         if isinstance(rp, Mapping)
-        and any(
-            _replay_matches_real_receipt(
-                rp,
-                r,
-                tenant_id=clean_tid,
-                persona_id=clean_pid,
-                expected_work_ref=clean_wref,
-                sim_attempt_keys=sim_attempt_keys,
-                sim_event_keys=sim_event_keys,
-            )
-            for r in real_receipts
+        and _replay_matches_work_deciding_scope(
+            rp,
+            deciding_attempt=deciding_attempt,
+            work_real_receipts=real_receipts,
+            tenant_id=clean_tid,
+            persona_id=clean_pid,
+            expected_work_ref=clean_wref,
+            sim_attempt_keys=sim_attempt_keys,
+            sim_event_keys=sim_event_keys,
         )
     ]
     summary = _recompute_work_summary(clean_wref, sanitized_real_receipts, linked_real_replays)
-    deciding_attempt = _select_deciding_attempt(sanitized_real_receipts)
     deciding_version = _normalize_tool_version_sentinel(deciding_attempt.get("tool_version"))
     summary["effective_tool_version"] = deciding_version
     summary["effective_tool_versions"] = (
@@ -4926,7 +5051,8 @@ def _derive_real_effective_tools_for_replay(
         return set()
     clean_tid = str(tenant_id or "").strip()
     clean_pid = str(persona_id or "").strip()
-    if not clean_tid or not clean_pid:
+    rp_wref = str(replay_receipt.get("work_ref") or "").strip()
+    if not clean_tid or not clean_pid or not rp_wref:
         return set()
     all_receipts = [
         rec
@@ -4938,27 +5064,30 @@ def _derive_real_effective_tools_for_replay(
         tenant_id=clean_tid,
         persona_id=clean_pid,
     )
-    matched_wrefs = {
-        str(rec.get("work_ref") or "").strip()
+    work_real_receipts = [
+        rec
         for rec in all_receipts
-        if _replay_matches_real_receipt(
-            replay_receipt,
-            rec,
-            tenant_id=clean_tid,
-            persona_id=clean_pid,
-            sim_attempt_keys=sim_attempt_keys,
-            sim_event_keys=sim_event_keys,
-        )
-        and str(rec.get("work_ref") or "").strip()
-    }
-    if not matched_wrefs:
+        if str(rec.get("tenant_id") or "").strip() == clean_tid
+        and str(rec.get("persona_id") or "").strip() == clean_pid
+        and str(rec.get("work_ref") or "").strip() == rp_wref
+        and not _is_simulated_receipt(rec)
+    ]
+    if not work_real_receipts:
         return set()
-    return _derive_real_effective_tools_for_work_refs(
-        work_refs=sorted(matched_wrefs),
-        measurement_state=measurement_state,
+    deciding_attempt = _select_deciding_attempt(work_real_receipts)
+    if not _replay_matches_work_deciding_scope(
+        replay_receipt,
+        deciding_attempt=deciding_attempt,
+        work_real_receipts=work_real_receipts,
         tenant_id=clean_tid,
         persona_id=clean_pid,
-    )
+        expected_work_ref=rp_wref,
+        sim_attempt_keys=sim_attempt_keys,
+        sim_event_keys=sim_event_keys,
+    ):
+        return set()
+    deciding_tool, _ = _receipt_tool_and_version(deciding_attempt)
+    return {deciding_tool} if deciding_tool else set()
 
 
 def _load_persisted_measurement_state(
@@ -5558,6 +5687,9 @@ def wire_measurement_lifecycle_producer(
                 rp_wref = str(replay_obj.get("work_ref") or "").strip()
                 ws_wref = str(ws.get("work_ref") or "").strip()
                 eff_tool = str(ws.get("effective_tool") or "").strip()
+                attempt_ids = [str(a).strip() for a in (ws.get("attempt_ids") or ()) if str(a).strip()]
+                tool_versions = [str(v).strip() for v in (ws.get("tool_versions") or ()) if str(v).strip()]
+                attempt_count = int(ws.get("attempt_count") or 0)
                 if (
                     eff_tool
                     and rp_tid == str(tenant_id or "").strip()
@@ -5565,6 +5697,10 @@ def wire_measurement_lifecycle_producer(
                     and rp_att
                     and rp_wref
                     and rp_wref == ws_wref
+                    and attempt_count <= 1
+                    and len(attempt_ids) <= 1
+                    and (not attempt_ids or rp_att in attempt_ids)
+                    and len(tool_versions) <= 1
                 ):
                     target_tools = sorted(deferred_tools | {eff_tool})
                 else:
