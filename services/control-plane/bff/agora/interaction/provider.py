@@ -933,10 +933,20 @@ def hydrate_persona_operating_context(
                 cutoff_dt = parse_rfc3339(cutoff) if cutoff else None
                 raw_top_mark_as_of = raw_telem.get("mark_as_of")
                 top_mark_after_cutoff = bool(book_after_cutoff)
-                if not top_mark_after_cutoff and cutoff_dt is not None and raw_top_mark_as_of not in (None, ""):
-                    top_mark_dt = parse_rfc3339(raw_top_mark_as_of)
-                    if top_mark_dt is None or top_mark_dt > cutoff_dt:
-                        top_mark_after_cutoff = True
+                if not top_mark_after_cutoff and cutoff_dt is not None:
+                    for top_ts_key in (
+                        "mark_as_of",
+                        "marked_at",
+                        "last_known_mark_as_of",
+                        "mark_observed_at",
+                        "last_known_mark_observed_at",
+                    ):
+                        raw_top_ts = raw_telem.get(top_ts_key)
+                        if raw_top_ts not in (None, ""):
+                            top_ts_dt = parse_rfc3339(raw_top_ts)
+                            if top_ts_dt is None or top_ts_dt > cutoff_dt:
+                                top_mark_after_cutoff = True
+                                break
                 resolved_top_mark_price = None if top_mark_after_cutoff else raw_telem.get("mark_price")
                 resolved_top_mark_as_of = (
                     None

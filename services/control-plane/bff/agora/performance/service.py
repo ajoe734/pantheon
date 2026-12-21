@@ -861,6 +861,7 @@ def _unavailable_ledger_pnl(
     persona_id: Optional[str] = None,
     allowed_binding_ids: Optional[Iterable[str]] = None,
     future_mark_reasons_by_key: Optional[Mapping[str, str]] = None,
+    future_mark_observed_reasons_by_key: Optional[Mapping[str, str]] = None,
     raw_pnl_after_cutoff: bool = False,
     future_fill_currency_keys: Optional[Iterable[str]] = None,
     drop_all_fill_currencies: bool = False,
@@ -904,6 +905,7 @@ def _unavailable_ledger_pnl(
         "persona_id": persona_id,
         "_allowed_binding_ids": sorted(allowed_binding_ids or ()),
         "_future_mark_reasons_by_key": dict(future_mark_reasons_by_key or {}),
+        "_future_mark_observed_reasons_by_key": dict(future_mark_observed_reasons_by_key or {}),
         "_raw_pnl_after_cutoff": bool(raw_pnl_after_cutoff),
         "_future_fill_currency_keys": sorted(future_fill_currency_keys or ()),
         "_drop_all_fill_currencies": bool(drop_all_fill_currencies),
@@ -1010,11 +1012,9 @@ def _mark_matches_scope_and_cutoff(
     ):
         return False
     if snapshot_dt is not None:
-        raw_mark_at = mark.get("as_of") or mark.get("mark_as_of") or mark.get("at")
-        if raw_mark_at not in (None, ""):
-            mark_at = parse_rfc3339(raw_mark_at)
-            if mark_at is None or mark_at > snapshot_dt:
-                return False
+        reason, _from_obs = _mark_entry_cutoff_reason(mark, snapshot_dt)
+        if reason is not None:
+            return False
     return True
 
 
@@ -1078,44 +1078,139 @@ def _position_lookup_keys(
     return tuple(keys)
 
 
+_MARK_TIME_KEYS = ("as_of", "mark_as_of", "marked_at", "last_known_mark_as_of", "at")
+_MARK_OBSERVED_TIME_KEYS = ("observed_at", "mark_observed_at", "last_known_mark_observed_at")
+
+
 def _explicit_mark_timestamp_reason(
     raw_mark_at: Any,
     snapshot_dt: datetime,
+    *,
+    invalid_reason: str = "mark_as_of_invalid",
+    after_cutoff_reason: str = "mark_after_snapshot_cutoff",
 ) -> Optional[str]:
     if raw_mark_at in (None, ""):
         return None
     mark_dt = parse_rfc3339(raw_mark_at)
     if mark_dt is None:
-        return "mark_as_of_invalid"
+        return invalid_reason
     if mark_dt > snapshot_dt:
-        return "mark_after_snapshot_cutoff"
+        return after_cutoff_reason
     return None
+
+
+def _mark_entry_cutoff_reason(
+    mark: Mapping[str, Any],
+    snapshot_dt: datetime,
+) -> Tuple[Optional[str], bool]:
+    """Return ``(reason, from_observed_at)`` when a mark entry violates snapshot_dt."""
+    if not isinstance(mark, Mapping):
+        return None, False
+    for key in _MARK_TIME_KEYS:
+        reason = _explicit_mark_timestamp_reason(
+            mark.get(key),
+            snapshot_dt,
+            invalid_reason="mark_as_of_invalid",
+        )
+        if reason is not None:
+            return reason, False
+    for key in _MARK_OBSERVED_TIME_KEYS:
+        reason = _explicit_mark_timestamp_reason(
+            mark.get(key),
+            snapshot_dt,
+            invalid_reason="mark_observed_at_invalid",
+        )
+        if reason is not None:
+            return reason, True
+    return None, False
+
+
+def _observation_after_cutoff(
+    obs: Mapping[str, Any],
+    snapshot_dt: datetime,
+) -> bool:
+    """Return True if an observation or any of its mark_refs exceeds snapshot_dt."""
+    if not isinstance(obs, Mapping):
+        return False
+    obs_at = parse_rfc3339(obs.get("as_of"))
+    if obs_at is not None and obs_at > snapshot_dt:
+        return True
+    obs_observed_raw = obs.get("observed_at")
+    if obs_observed_raw not in (None, ""):
+        if _explicit_mark_timestamp_reason(
+            obs_observed_raw,
+            snapshot_dt,
+            invalid_reason="mark_observed_at_invalid",
+        ) is not None:
+            return True
+    raw_refs = obs.get("mark_refs")
+    if isinstance(raw_refs, list):
+        for ref in raw_refs:
+            if isinstance(ref, Mapping) and _mark_entry_cutoff_reason(ref, snapshot_dt)[0] is not None:
+                return True
+    return False
+
+
+def _raw_pnl_is_after_cutoff(
+    raw: Mapping[str, Any],
+    snapshot_dt: Optional[datetime],
+) -> Tuple[Optional[datetime], bool]:
+    """Return ``(raw_pnl_at_dt, after_cutoff)`` checking pnl_at, pnl_observed_at, and matching obs."""
+    raw_pnl_at_val = raw.get("pnl_at") or raw.get("pnl_as_of")
+    raw_pnl_at_dt = parse_rfc3339(raw_pnl_at_val) if raw_pnl_at_val not in (None, "") else None
+    if snapshot_dt is None:
+        return raw_pnl_at_dt, False
+    if raw_pnl_at_dt is not None and raw_pnl_at_dt > snapshot_dt:
+        return raw_pnl_at_dt, True
+    raw_pnl_obs = raw.get("pnl_observed_at")
+    if raw_pnl_obs not in (None, ""):
+        if _explicit_mark_timestamp_reason(
+            raw_pnl_obs,
+            snapshot_dt,
+            invalid_reason="mark_observed_at_invalid",
+        ) is not None:
+            return raw_pnl_at_dt, True
+    pnl_event_id = _clean_ledger_id(raw.get("pnl_event_id"))
+    if pnl_event_id:
+        for obs in raw.get("quarter_equity_observations") or []:
+            if isinstance(obs, Mapping) and _clean_ledger_id(obs.get("event_id")) == pnl_event_id:
+                if _observation_after_cutoff(obs, snapshot_dt):
+                    return raw_pnl_at_dt, True
+    return raw_pnl_at_dt, False
 
 
 def _collect_future_mark_reasons_by_key(
     raw: Optional[Mapping[str, Any]],
     snapshot_dt: Optional[datetime],
-) -> Dict[str, str]:
-    """Index position keys whose projected or stored mark timestamps exceed snapshot_dt."""
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Index position keys whose mark or mark-observation timestamps exceed snapshot_dt."""
     if snapshot_dt is None or not isinstance(raw, Mapping):
-        return {}
+        return {}, {}
     reasons: Dict[str, str] = {}
+    observed_reasons: Dict[str, str] = {}
     raw_marks = raw.get("_marks_by_symbol")
     if isinstance(raw_marks, Mapping):
         for mark_key, mark in raw_marks.items():
             if not isinstance(mark, Mapping):
                 continue
-            reason = _explicit_mark_timestamp_reason(
-                mark.get("as_of") or mark.get("mark_as_of") or mark.get("at"),
-                snapshot_dt,
-            )
+            reason, from_obs = _mark_entry_cutoff_reason(mark, snapshot_dt)
             if reason is not None:
-                clean_key = _clean_ledger_id(mark_key)
-                if clean_key:
-                    reasons[clean_key] = reason
-                mark_sym = _clean_ledger_id(mark.get("symbol"))
-                if mark_sym:
-                    reasons.setdefault(mark_sym, reason)
+                mark_keys = [
+                    _clean_ledger_id(mark_key),
+                    _clean_ledger_id(mark.get("symbol")),
+                    _clean_ledger_id(mark.get("instrument_id")),
+                ]
+                for k in mark_keys:
+                    if not k:
+                        continue
+                    if k == _clean_ledger_id(mark_key):
+                        reasons[k] = reason
+                        if from_obs:
+                            observed_reasons[k] = reason
+                    else:
+                        reasons.setdefault(k, reason)
+                        if from_obs:
+                            observed_reasons.setdefault(k, reason)
 
     perf = raw.get("performance_telemetry") if isinstance(raw.get("performance_telemetry"), Mapping) else None
     for container in (raw, perf):
@@ -1130,22 +1225,70 @@ def _collect_future_mark_reasons_by_key(
                 pos_items.append(value)
         for pos in pos_items:
             raw_mark_obj = pos.get("mark") if isinstance(pos.get("mark"), Mapping) else {}
-            pos_reason: Optional[str] = None
+            pos_mark_reason: Optional[str] = None
             for candidate in (
                 pos.get("mark_as_of"),
                 pos.get("marked_at"),
                 pos.get("last_known_mark_as_of"),
                 raw_mark_obj.get("as_of"),
                 raw_mark_obj.get("mark_as_of"),
+                raw_mark_obj.get("marked_at"),
+                raw_mark_obj.get("last_known_mark_as_of"),
                 raw_mark_obj.get("at"),
             ):
-                pos_reason = _explicit_mark_timestamp_reason(candidate, snapshot_dt)
-                if pos_reason is not None:
+                pos_mark_reason = _explicit_mark_timestamp_reason(
+                    candidate,
+                    snapshot_dt,
+                    invalid_reason="mark_as_of_invalid",
+                )
+                if pos_mark_reason is not None:
                     break
-            if pos_reason is not None:
+            pos_obs_reason: Optional[str] = None
+            for candidate in (
+                pos.get("mark_observed_at"),
+                pos.get("last_known_mark_observed_at"),
+                raw_mark_obj.get("observed_at"),
+                raw_mark_obj.get("mark_observed_at"),
+                raw_mark_obj.get("last_known_mark_observed_at"),
+            ):
+                pos_obs_reason = _explicit_mark_timestamp_reason(
+                    candidate,
+                    snapshot_dt,
+                    invalid_reason="mark_observed_at_invalid",
+                )
+                if pos_obs_reason is not None:
+                    break
+            if pos_mark_reason is not None or pos_obs_reason is not None:
+                combined = pos_mark_reason or pos_obs_reason
+                assert combined is not None
                 for k in _position_lookup_keys(pos):
-                    reasons[k] = pos_reason
-    return reasons
+                    reasons[k] = combined
+                    if pos_obs_reason is not None:
+                        observed_reasons[k] = pos_obs_reason
+
+    if reasons or observed_reasons:
+        raw_book = raw.get("ledger_book") if isinstance(raw.get("ledger_book"), Mapping) else None
+        raw_facts = (
+            raw_book.get("account_facts")
+            if isinstance(raw_book, Mapping) and isinstance(raw_book.get("account_facts"), Mapping)
+            else None
+        )
+        pos_sources = [
+            *_iter_position_mappings(raw.get("positions")),
+            *_iter_position_mappings(raw_facts.get("positions") if isinstance(raw_facts, Mapping) else None),
+        ]
+        for pos in pos_sources:
+            lookup = _position_lookup_keys(pos)
+            matched_reason = next((reasons[k] for k in lookup if k in reasons), None)
+            if matched_reason is not None:
+                for k in lookup:
+                    reasons.setdefault(k, matched_reason)
+            matched_obs_reason = next((observed_reasons[k] for k in lookup if k in observed_reasons), None)
+            if matched_obs_reason is not None:
+                for k in lookup:
+                    observed_reasons.setdefault(k, matched_obs_reason)
+
+    return reasons, observed_reasons
 
 
 def _position_mark_cutoff_reason(
@@ -1153,6 +1296,7 @@ def _position_mark_cutoff_reason(
     snapshot_dt: Optional[datetime],
     *,
     future_mark_reasons_by_key: Optional[Mapping[str, str]] = None,
+    future_mark_observed_reasons_by_key: Optional[Mapping[str, str]] = None,
     raw_pnl_after_cutoff: bool = False,
     fallback_symbol: str = "",
 ) -> Optional[str]:
@@ -1160,24 +1304,54 @@ def _position_mark_cutoff_reason(
     if snapshot_dt is None or not isinstance(position, Mapping):
         return None
     raw_mark_obj = position.get("mark") if isinstance(position.get("mark"), Mapping) else {}
-    saw_explicit_ts = False
+    saw_explicit_mark_ts = False
     for candidate in (
         position.get("mark_as_of"),
         position.get("marked_at"),
         position.get("last_known_mark_as_of"),
         raw_mark_obj.get("as_of"),
         raw_mark_obj.get("mark_as_of"),
+        raw_mark_obj.get("marked_at"),
+        raw_mark_obj.get("last_known_mark_as_of"),
         raw_mark_obj.get("at"),
     ):
         if candidate in (None, ""):
             continue
-        saw_explicit_ts = True
-        reason = _explicit_mark_timestamp_reason(candidate, snapshot_dt)
+        saw_explicit_mark_ts = True
+        reason = _explicit_mark_timestamp_reason(
+            candidate,
+            snapshot_dt,
+            invalid_reason="mark_as_of_invalid",
+        )
         if reason is not None:
             return reason
-    if not saw_explicit_ts:
+    saw_explicit_observed_ts = False
+    for candidate in (
+        position.get("mark_observed_at"),
+        position.get("last_known_mark_observed_at"),
+        raw_mark_obj.get("observed_at"),
+        raw_mark_obj.get("mark_observed_at"),
+        raw_mark_obj.get("last_known_mark_observed_at"),
+    ):
+        if candidate in (None, ""):
+            continue
+        saw_explicit_observed_ts = True
+        reason = _explicit_mark_timestamp_reason(
+            candidate,
+            snapshot_dt,
+            invalid_reason="mark_observed_at_invalid",
+        )
+        if reason is not None:
+            return reason
+    lookup_keys = _position_lookup_keys(position, fallback_symbol=fallback_symbol)
+    if not saw_explicit_observed_ts and future_mark_observed_reasons_by_key:
+        for key in lookup_keys:
+            mapped = _clean_ledger_id(future_mark_observed_reasons_by_key.get(key))
+            if mapped:
+                return mapped
+    if not saw_explicit_mark_ts:
         if future_mark_reasons_by_key:
-            for key in _position_lookup_keys(position, fallback_symbol=fallback_symbol):
+            for key in lookup_keys:
                 mapped = _clean_ledger_id(future_mark_reasons_by_key.get(key))
                 if mapped:
                     return mapped
@@ -1203,10 +1377,16 @@ def resolve_position_mark_cutoff_reason(
         if isinstance(ledger_pnl.get("_future_mark_reasons_by_key"), Mapping)
         else None
     )
+    future_obs_reasons = (
+        ledger_pnl.get("_future_mark_observed_reasons_by_key")
+        if isinstance(ledger_pnl.get("_future_mark_observed_reasons_by_key"), Mapping)
+        else None
+    )
     return _position_mark_cutoff_reason(
         position,
         snapshot_dt,
         future_mark_reasons_by_key=future_reasons,
+        future_mark_observed_reasons_by_key=future_obs_reasons,
         raw_pnl_after_cutoff=bool(ledger_pnl.get("_raw_pnl_after_cutoff")),
     )
 
@@ -1694,6 +1874,7 @@ def _sanitize_position_value_for_cutoff(
     snapshot_dt: datetime,
     *,
     future_mark_reasons_by_key: Mapping[str, str],
+    future_mark_observed_reasons_by_key: Optional[Mapping[str, str]] = None,
     raw_pnl_after_cutoff: bool,
     tainted_fill_currency_keys: Optional[Set[str]] = None,
     drop_all_fill_currencies: bool = False,
@@ -1707,6 +1888,7 @@ def _sanitize_position_value_for_cutoff(
                         item,
                         snapshot_dt,
                         future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
                         raw_pnl_after_cutoff=raw_pnl_after_cutoff,
                         fallback_symbol=str(sym_key),
                     )
@@ -1734,6 +1916,7 @@ def _sanitize_position_value_for_cutoff(
                         item,
                         snapshot_dt,
                         future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
                         raw_pnl_after_cutoff=raw_pnl_after_cutoff,
                     )
                     is not None
@@ -1858,7 +2041,7 @@ def _extract_agora_known_ledger_observations(
         ):
             continue
         at = parse_rfc3339(obs.get("as_of"))
-        if snapshot_dt is not None and at is not None and at > snapshot_dt:
+        if snapshot_dt is not None and _observation_after_cutoff(obs, snapshot_dt):
             continue
         obs_event_id = _clean_ledger_id(obs.get("event_id"))
         if obs.get("status") != "known":
@@ -1959,7 +2142,7 @@ def _resolve_raw_telemetry_currency(
                 continue
             if snapshot_dt is not None:
                 obs_at = parse_rfc3339(obs.get("as_of"))
-                if obs_at is None or obs_at > snapshot_dt:
+                if obs_at is None or _observation_after_cutoff(obs, snapshot_dt):
                     continue
             if isinstance(obs.get("mark_refs"), list):
                 obs = {
@@ -2020,9 +2203,8 @@ def _resolve_raw_telemetry_currency(
 
     fill_provenance_reason: Optional[str] = fill_currency_provenance_reason
     if snapshot_dt is not None:
-        raw_pnl_at_val = filtered_raw.get("pnl_at") or filtered_raw.get("pnl_as_of")
-        raw_pnl_at_dt = parse_rfc3339(raw_pnl_at_val) if raw_pnl_at_val not in (None, "") else None
-        if raw_pnl_at_dt is not None and raw_pnl_at_dt > snapshot_dt:
+        raw_pnl_at_dt, raw_pnl_after_cutoff = _raw_pnl_is_after_cutoff(filtered_raw, snapshot_dt)
+        if raw_pnl_after_cutoff:
             for key in (
                 "pnl_currency",
                 "pnl_currency_status",
@@ -2086,14 +2268,16 @@ def _resolve_raw_telemetry_currency(
                 for sym_key, sym_curr in filtered_raw["_currency_by_symbol"].items()
                 if _clean_ledger_id(sym_key) not in tainted_fill_keys
             }
-        future_mark_reasons_by_key = _collect_future_mark_reasons_by_key(raw, snapshot_dt)
-        raw_pnl_after_cutoff = bool(raw_pnl_at_dt is not None and raw_pnl_at_dt > snapshot_dt)
+        future_mark_reasons_by_key, future_mark_observed_reasons_by_key = _collect_future_mark_reasons_by_key(
+            raw, snapshot_dt
+        )
         for pos_key in _TELEMETRY_POSITION_COLLECTION_KEYS:
             if pos_key in filtered_raw:
                 filtered_raw[pos_key] = _sanitize_position_value_for_cutoff(
                     filtered_raw[pos_key],
                     snapshot_dt,
                     future_mark_reasons_by_key=future_mark_reasons_by_key,
+                    future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
                     raw_pnl_after_cutoff=raw_pnl_after_cutoff,
                     tainted_fill_currency_keys=tainted_fill_keys,
                     drop_all_fill_currencies=drop_all_fills,
@@ -2106,6 +2290,7 @@ def _resolve_raw_telemetry_currency(
                         single_pos,
                         snapshot_dt,
                         future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
                         raw_pnl_after_cutoff=raw_pnl_after_cutoff,
                     )
                     is not None
@@ -2126,6 +2311,7 @@ def _resolve_raw_telemetry_currency(
                         sanitized_perf[pos_key],
                         snapshot_dt,
                         future_mark_reasons_by_key=future_mark_reasons_by_key,
+                        future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
                         raw_pnl_after_cutoff=raw_pnl_after_cutoff,
                         tainted_fill_currency_keys=tainted_fill_keys,
                         drop_all_fill_currencies=drop_all_fills,
@@ -2138,6 +2324,7 @@ def _resolve_raw_telemetry_currency(
                             single_pos,
                             snapshot_dt,
                             future_mark_reasons_by_key=future_mark_reasons_by_key,
+                            future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
                             raw_pnl_after_cutoff=raw_pnl_after_cutoff,
                         )
                         is not None
@@ -2163,6 +2350,7 @@ def _resolve_raw_telemetry_currency(
                                     inst,
                                     snapshot_dt,
                                     future_mark_reasons_by_key=future_mark_reasons_by_key,
+                                    future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
                                     raw_pnl_after_cutoff=False,
                                     fallback_symbol=str(sym_key),
                                 )
@@ -2445,9 +2633,10 @@ def read_agora_ledger_pnl_facts(
     snapshot_at_norm: Optional[str] = (
         iso_z(snapshot_dt) if snapshot_dt is not None else (_clean_ledger_id(snapshot_at) or None)
     )
-    future_mark_reasons_by_key = _collect_future_mark_reasons_by_key(raw, snapshot_dt)
-    raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
-    raw_pnl_after_cutoff = bool(snapshot_dt is not None and raw_pnl_at is not None and raw_pnl_at > snapshot_dt)
+    future_mark_reasons_by_key, future_mark_observed_reasons_by_key = _collect_future_mark_reasons_by_key(
+        raw, snapshot_dt
+    )
+    raw_pnl_at, raw_pnl_after_cutoff = _raw_pnl_is_after_cutoff(raw, snapshot_dt)
     effective_tenant = ""
     effective_runtime = ""
     effective_pool = ""
@@ -2467,6 +2656,7 @@ def read_agora_ledger_pnl_facts(
             persona_id=effective_persona or None,
             allowed_binding_ids=allowed_binding_ids,
             future_mark_reasons_by_key=future_mark_reasons_by_key,
+            future_mark_observed_reasons_by_key=future_mark_observed_reasons_by_key,
             raw_pnl_after_cutoff=raw_pnl_after_cutoff,
             future_fill_currency_keys=future_fill_currency_keys,
             drop_all_fill_currencies=effective_drop_all_fill_currencies,
@@ -2796,7 +2986,7 @@ def read_agora_ledger_pnl_facts(
         and not valuation_funding_reason
         and not rejected_valuation_reason
     ):
-        if snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
+        if not raw_pnl_after_cutoff:
             valuation_pnl_num = finite_number(raw.get("pnl"))
             if valuation_pnl_num is not None:
                 initial_cash = finite_number(raw.get("initial_cash"))
@@ -3137,7 +3327,7 @@ def read_agora_ledger_pnl_facts(
         and not valuation_fill_count_reason
         and not valuation_funding_reason
         and not rejected_valuation_reason
-        and (snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt)
+        and not raw_pnl_after_cutoff
     ):
         raw_initial = finite_number(raw.get("initial_cash"))
         if raw_initial is not None and raw_initial > 0:
@@ -3197,6 +3387,7 @@ def read_agora_ledger_pnl_facts(
         "snapshot_at": snapshot_at_norm,
         "_allowed_binding_ids": sorted(allowed_binding_ids),
         "_future_mark_reasons_by_key": dict(future_mark_reasons_by_key),
+        "_future_mark_observed_reasons_by_key": dict(future_mark_observed_reasons_by_key),
         "_raw_pnl_after_cutoff": raw_pnl_after_cutoff,
         "_future_fill_currency_keys": sorted(future_fill_currency_keys),
         "_drop_all_fill_currencies": bool(effective_drop_all_fill_currencies),
