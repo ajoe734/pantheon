@@ -1,0 +1,276 @@
+{
+  "task_id": "DEV-TOOLING-UNBLOCK-DOC-20261221",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_scope": "docs_only",
+  "scope_confirmation": "Only docs/operations/supervisor-autoworker-unblock-collaboration-20261221.md and docs/deployment/evidence/DEV-TOOLING-UNBLOCK-DOC-20261221/evidence.json are modified. No product code, runtime, workflow, or guardrail files were changed.",
+  "source_provenance": {
+    "pr_number": 9113,
+    "source_branch": "docs/supervisor-autoworker-unblock-collaboration-20261221",
+    "source_commit": "2ec759b77ff3a984dba75b64249c9b3827580754",
+    "source_author": "ajoe734 <bjoe734@gmail.com>",
+    "source_authored_at": "2026-12-21T00:53:33Z",
+    "source_branch_preserved": true,
+    "source_doc_sha256": "6e5b353c96eb8e60b886c19c79b6cd498ba8fe847ed4d1ac7270c3fcd4b1f155",
+    "imported_verbatim_commit": "9dd593d74a3315df21b359ccfa76d85168ebf8aa",
+    "rebased_origin_dev": "e8bdca6f636d08388c761d63294bdee7cd6c0e8f",
+    "trailer_repair": "Added missing Reviewer: Codex trailer while preserving original author (ajoe734 <bjoe734@gmail.com>) and authorship timestamp (2026-12-21T00:53:33Z) on the verbatim import commit."
+  },
+  "post_merge_action": "After this canonical PR merges to dev, close superseded PR #9113 (docs/supervisor-autoworker-unblock-collaboration-20261221) citing the merged canonical PR.",
+  "diff_and_audit_summary": [
+    {
+      "section": "Header metadata",
+      "change": "Added re-audit baseline note recording origin/dev e8bdca6f636d08388c761d63294bdee7cd6c0e8f, PR #9113 / commit 2ec759b77ff3a984dba75b64249c9b3827580754, unchanged dev_plan.py and ai_status.py between 91c02819b1 and e8bdca6f63, merged PR #9108 (G03) and PR #9118 (WP-U6, pending supervisor runtime promotion), merged execute-plans PR #1247 (7f026ba826), and local development-supervisor/active switch from f24c5cba35b7 to 20261221-u3u4u5."
+    },
+    {
+      "section": "Section 1 table",
+      "change": "Updated scripts/ai_status.py command_artifact_contract citation from :6431 to :6410, 6431 (definition at L6410, Human/Ops check at L6431)."
+    },
+    {
+      "section": "Section 2 evidence table",
+      "change": "Added snapshot clarification note for PR head SHAs. Fixed BE-PLUGIN-120 to include board.py:350-360 (f24c5cba35b7; active 20261221-u3u4u5 L384-394 taskstore_window). Fixed dev_plan.py citations on F04/F01-FE (L74-79, 158-163, 208, 215-216, 234-235; original L226 checks file suffixes), P09 board.py citations (f24c5cba35b7 L229-234, 262-264, 269-270; active 20261221-u3u4u5 L240-247, 296-299, 304-305; original L266 is 'if not fields: return'), and P01 CAS citation (dev_plan.py:571)."
+    },
+    {
+      "section": "Section 3 WP-U1",
+      "change": "Corrected _check_new_file range to L183-199 and _artifacts range to L202-236. Annotated services/control-plane/bff/admin/** as a defensive prefix not yet present on origin/dev. Replaced absent negative-test path services/control-plane/bff/governance/policy.py with existing services/control-plane/bff/governance/router.py."
+    },
+    {
+      "section": "Section 3 WP-U2",
+      "change": "Corrected _artifacts range from L202-228 to L202-236."
+    },
+    {
+      "section": "Section 3 WP-U3",
+      "change": "Corrected dev_plan.py ranges (_authority L48-96 with Pantheon check L74-79; _editable L158-172 with L160-163; _artifacts L202-236 with L208, 215-216, 234-235; _dependencies L239-261 with L253-255) and board.py ranges (f24c5cba35b7 extend_returned_scope L229-255 with repo check L238-241, validate_pantheon L313-347 with L320-322; active 20261221-u3u4u5 _task_repo_scope L19-24, extend_returned_scope L240-290, validate_pantheon L348-380). Corrected canonical repository ID from 'execute-plans' to 'execute_plans' matching .orchestrator/config.json and .orchestrator/multi_repo_registry.py:28, 446-495."
+    },
+    {
+      "section": "Section 3 WP-U4",
+      "change": "Corrected board.py ranges (f24c5cba35b7 L229-255, L258-310; active 20261221-u3u4u5 L240-290, L292-345) and added dev_plan.py _prepare CAS check line L571."
+    },
+    {
+      "section": "Section 3 WP-U6",
+      "change": "Cross-referenced board.py:260 (f24c5cba35b7) with active 20261221-u3u4u5 L294 and documented the current command syntax in scripts/ai_status.py (command_blocker) and merged PR #9118 (.orchestrator/skills/worker-artifact-scope-preflight.md): blocker <task-id> <reason> Human/Ops artifact-contract <exact-paths...>."
+    },
+    {
+      "section": "Section 5 delivery status note",
+      "change": "Clarified that PR #9118 (WP-U6) merged to origin/dev (pending runtime promotion) and local development-supervisor/active switched to 20261221-u3u4u5 after the original snapshot, while this document itself modifies no code or guardrails."
+    },
+    {
+      "section": "Section 5 isolated verification command",
+      "change": "Fixed line 235 from `cp \"$HOME/.local/share/development-supervisor/active/\"{board,plan}.py \"$adapter/\"` to `cp \"$HOME/.local/share/development-supervisor/active/\"*.py \"$adapter/\"` because development-supervisor release 20261221-u3u4u5 board.py:10-11 also imports recheck and continuation (previously failing with ModuleNotFoundError: recheck at test_dev_plan.py:513 test_external_board_transaction)."
+    },
+    {
+      "section": "Section 1 problem summary (line 22)",
+      "change": "Reclassified the >=8 Human/Ops artifacts-scope blockers through 2026-12-21T00:50:00Z from attributing all >=8 to post-implementation handoff rejection to distinguishing 5 explicit handoff rejections (#9100, #9103, #9101, execute-plans #1247, #1248) from 3 in-progress/pre-handoff scope expansions (#9104 WIP held before review, #9108 pending HTTP transport migration, #9107 Phase 1 anchor awaiting shared-file release and Phase 2 expansion). Recorded full per-task classification basis in artifact_scope_blocker_classification while preserving PR #9113 provenance."
+    }
+  ],
+  "artifact_scope_blocker_classification": {
+    "window": "2026-12-20T23:58:24Z..2026-12-21T00:50:00Z",
+    "source_activity_archive": "ai-activity-log.jsonl-ee329252a31ce5e1fdfc7bd615700cd10e3bdde397ce2a76a19b73e020a3ea2f.gz",
+    "total_artifacts_scope_blocked": 8,
+    "explicit_handoff_rejected": [
+      {
+        "task_id": "SURVIVORSHIP-TEST-BRANCH-CLEANUP-P10-20261221",
+        "pr": "pantheon#9100",
+        "head_sha": "cbcd754de7c2fb424039fbda094de3ab794d7c49",
+        "blocked_at": "2026-12-20T23:58:24Z",
+        "activity_event_id": "ai-status-event-82d099f9193a2d83e1b88db09cf1de3abbb7e813c2234c70149953e3212e6349",
+        "basis": "Blocker states: \"handoff 被拒 changed file 'scripts/cleanup_market_run_files.py' is outside the task artifact contract\"."
+      },
+      {
+        "task_id": "FE-PLUGIN-120-RELEASE-CATALOG-20261221",
+        "pr": "execute-plans#1247",
+        "head_sha": "080f61948b4da67eaeedeb24bdf127ced39ae5ad",
+        "blocked_at": "2026-12-21T00:10:15Z",
+        "activity_event_id": "ai-status-event-24b2eef5d84233d39ec95ed106051172c2892e5d977031edb6fad875828e02a2",
+        "basis": "Blocker states: \"Handoff refused for execute-plans PR #1247 head 080f61948b4da67eaeedeb24bdf127ced39ae5ad\"."
+      },
+      {
+        "task_id": "AGORA-PNL-LEDGER-FACTS-READERS-20261221",
+        "pr": "pantheon#9103",
+        "head_sha": "a8887b34ae2b00966e8da995e4c53af19e6eec91",
+        "blocked_at": "2026-12-21T00:12:39Z",
+        "activity_event_id": "ai-status-event-e15fecb970236f292949084a9fa6677da1eaec387a44065582c12432b002ab96",
+        "basis": "Blocker states: \"Handoff gate rejected PR #9103 (head a8887b34ae2b00966e8da995e4c53af19e6eec91) because 'services/control-plane/bff/tests/test_agora_paper_book_readback.py' is outside the task's canonical artifacts contract\"."
+      },
+      {
+        "task_id": "FE-RETIRED-WORKFLOW-OBLIGATIONS-F04-20261221",
+        "pr": "execute-plans#1248",
+        "head_sha": "2e287394da4895d19e4879f193a3000a64e20180",
+        "blocked_at": "2026-12-21T00:15:18Z",
+        "activity_event_id": "ai-status-event-76b52e0b8ba9e262ef7201c0f040b2129ec35b3adbabc3b8a9aade8e415c4095",
+        "basis": "Blocker states: \"implemented, locally verified ..., and pushed, but handoff to Codex is rejected because 10 changed files are outside the initial 6-file artifact contract\"."
+      },
+      {
+        "task_id": "PERSONA-TOOL-P01-RECEIPT-WIRING-20261221",
+        "pr": "pantheon#9101",
+        "head_sha": "21edf50e9047e6bfaab5cd6aaa443e2472d96c02",
+        "blocked_at": "2026-12-21T00:47:14Z",
+        "activity_event_id": "ai-status-event-b4fc40cc802f646f23f8d1b9aa7f0865c364e08eb659a179882cf83223cffd4d",
+        "basis": "Blocker states: \"Handoff rejected for PR #9101 head 21edf50e9047e6bfaab5cd6aaa443e2472d96c02: services/persona/test_tool_capability_requests.py is outside the artifact contract\"."
+      }
+    ],
+    "in_progress_scope_expansion": [
+      {
+        "task_id": "AGORA-PLATFORM-SOURCES-LOADER-20261221",
+        "pr": "pantheon#9104",
+        "head_sha": "3491620dd93d6af1192734d4fee4661b8f251626",
+        "blocked_at": "2026-12-21T00:14:24Z",
+        "activity_event_id": "ai-status-event-a94bb2f45a0edd89ca389284d2ddc527535eecec9519d75025416ef541f7903b",
+        "basis": "Blocker states WIP (\"PR #9104 WIP 3491620dd93d6af1192734d4fee4661b8f251626，禁止合併，未交獨審\") requesting contract expansion for runtime.py, routers/ingest_operations.py, persona_source_reconciler.py, and configured.py. Commit 3491620dd9:docs/deployment/evidence/AGORA-PLATFORM-SOURCES-LOADER-20261221/evidence.json scope states \"Held before review for the private read boundary.\""
+      },
+      {
+        "task_id": "FACTOR-CANCEL-UNIFICATION-G03-20261221",
+        "pr": "pantheon#9108",
+        "head_sha": "d3809069f2994720de029e565e707fabdb910cdd",
+        "blocked_at": "2026-12-21T00:33:42Z",
+        "activity_event_id": "ai-status-event-87cb69a5e3edf38f6aa0e844f959a2fbbcbb30acc093b934e16eb93a3df2902b",
+        "basis": "Blocker states \"Awaiting transport migration before Antigravity handoff.\" pending router.py and test_trading_data.py contract expansion. Commit d3809069f2:docs/deployment/evidence/FACTOR-CANCEL-UNIFICATION-G03-20261221/evidence.json pending lists [\"HTTP source migration\", \"Antigravity independent review\", \"Required CI and supervisor integration\"]."
+      },
+      {
+        "task_id": "FUNDAMENTALS-GATE-RESIDUALS-P09-20261221",
+        "pr": "pantheon#9107",
+        "head_sha": "6535ee766addccaeabe1b950b44c76499387aa68",
+        "blocked_at": "2026-12-21T00:41:17Z",
+        "activity_event_id": "ai-status-event-9a79b47729b86adc705b6d04c379163969d1840ff404e6e4811378d04c4e0f74",
+        "basis": "Blocker states Phase 1 anchor commit 6535ee766addccaeabe1b950b44c76499387aa68 pushed on PR #9107; Phase 2 held waiting for P07/P10 shared-file release and Human/Ops artifact-contract expansion for services/source_ingestion/candidate_pool_market_feed.py and services/source_ingestion/tests/test_candidate_pool_market_feed.py."
+      }
+    ]
+  },
+  "verified_references": {
+    "pantheon_origin_dev": "e8bdca6f636d08388c761d63294bdee7cd6c0e8f",
+    "pantheon_files_checked_existing": [
+      ".orchestrator/rewrite/dev_plan.py",
+      ".orchestrator/rewrite/test_dev_plan.py",
+      ".orchestrator/supervisor.py",
+      ".orchestrator/config.json",
+      ".orchestrator/multi_repo_registry.py",
+      ".orchestrator/skills/worker-artifact-scope-preflight.md",
+      "scripts/ai_status.py",
+      "scripts/ai-status.sh",
+      "scripts/human-ops-status.sh",
+      "scripts/canonical-task-state-binding.sh",
+      "scripts/run_with_dev_environment_lease.sh",
+      "scripts/disposable_container.py",
+      "scripts/cleanup_market_run_files.py",
+      "scripts/test_cleanup_market_run_files.py",
+      "scripts/deploy_nonprod_vm.sh",
+      "services/broker/main.py",
+      "services/runtime_auth.py",
+      "services/runtime_auth_inbound.py",
+      "services/service_token_file.py",
+      "services/control-plane/bff/auth/router.py",
+      "services/control-plane/bff/governance/router.py",
+      "services/control-plane/bff/tests/test_agora_paper_book_readback.py",
+      "services/control-plane/bff/agora/trading_data/factor_executor.py",
+      "services/control-plane/bff/agora/trading_data/router.py",
+      "services/control-plane/bff/agora/trading_data/test_trading_data.py",
+      "services/control-plane/bff/agora/trading_room/paper_book_readback.py",
+      "services/control-plane/persona/main.py",
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/runtime.py",
+      "services/source_ingestion/configured.py",
+      "services/source_ingestion/persona_source_reconciler.py",
+      "services/source_ingestion/routers/ingest_operations.py",
+      "services/persona/test_tool_capability_requests.py",
+      "docs/operations/supervisor-dev-plan.md",
+      "docs/operations/management-ai-openclaw-dev-bridge.md",
+      "docs/operations/problem-register.md",
+      "docs/operations/storage-manifest.json"
+    ],
+    "pantheon_paths_confirmed_absent_and_annotated": [
+      "services/control-plane/bff/admin (annotated as defensive blacklist prefix)",
+      "services/control-plane/bff/governance/policy.py (replaced with services/control-plane/bff/governance/router.py)"
+    ],
+    "shas_verified_local": [
+      "cbcd754de7",
+      "91c02819b1",
+      "a8887b34ae",
+      "d3809069f2",
+      "6535ee766a",
+      "21edf50e90",
+      "3491620dd9"
+    ],
+    "prs_verified_github": {
+      "pantheon": {
+        "9100": "MERGED (head=cbcd754de7, merge=91c02819b1)",
+        "9101": "OPEN (head=e89ea32fc4)",
+        "9103": "OPEN (head=dc266fe9fb)",
+        "9104": "OPEN (head=8fa3e0b9ce)",
+        "9107": "OPEN (head=90305803b0)",
+        "9108": "MERGED (head=3045bcb3af, merge=e8bdca6f63)",
+        "9113": "OPEN (head=2ec759b77f, source spec PR preserved untouched until canonical merge)",
+        "9118": "MERGED (head=4619bf750e, merge=9141763a87)"
+      },
+      "execute_plans": {
+        "1247": "MERGED (head=080f61948b, merge=7f026ba826)",
+        "1248": "OPEN (head=df433ae828)"
+      }
+    },
+    "development_supervisor_releases_checked": {
+      "snapshot_release": "f24c5cba35b7",
+      "active_release": "20261221-u3u4u5"
+    }
+  },
+  "residual_findings": [
+    {
+      "severity": "medium",
+      "scope": "outside_task_scope",
+      "component": "~/.local/share/development-supervisor/active/board.py (release 20261221-u3u4u5)",
+      "location": "board.py:16, 21, 255",
+      "finding": "REGISTERED_DEV_REPOS is ('pantheon', 'execute-plans'), whereas .orchestrator/multi_repo_registry.py:validate_task_repository_scope returns canonical repo id 'execute_plans' (underscore). As a result, execute-plans tasks still fail _task_repo_scope with 'wrong actor or project'.",
+      "recommended_owner_lane": "WP-U3 / development-supervisor"
+    },
+    {
+      "severity": "medium",
+      "scope": "outside_task_scope",
+      "component": "docs/operations/supervisor-dev-plan.md",
+      "location": "docs/operations/supervisor-dev-plan.md:69",
+      "finding": "Isolated verification snippet also copies only {board,plan}.py instead of *.py, omitting recheck.py and continuation.py required by development-supervisor release 20261221-u3u4u5 board.py:10-11. Left untouched because docs/operations/supervisor-dev-plan.md is outside DEV-TOOLING-UNBLOCK-DOC-20261221 declared artifacts; track via coordination.",
+      "recommended_owner_lane": "coordination / supervisor-dev-plan doc follow-up"
+    }
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --rev 2ec759b77ff3a984dba75b64249c9b3827580754 --delivery-class auto",
+      "exit_code": 1,
+      "summary": "Confirmed original PR #9113 commit was classified delivery_class=product and failed solely for missing trailer: Reviewer."
+    },
+    {
+      "command": "git show 2ec759b77ff3a984dba75b64249c9b3827580754:docs/operations/supervisor-autoworker-unblock-collaboration-20261221.md | sha256sum (compared to imported file)",
+      "exit_code": 0,
+      "summary": "Byte-identical SHA-256 6e5b353c96eb8e60b886c19c79b6cd498ba8fe847ed4d1ac7270c3fcd4b1f155."
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --skip-merge --delivery-class auto --range origin/dev..HEAD (after Commit 1)",
+      "exit_code": 0,
+      "summary": "Commit 9dd593d74a3315df21b359ccfa76d85168ebf8aa passed as delivery_class=product with Author ajoe734 <bjoe734@gmail.com> preserved."
+    },
+    {
+      "command": "adapter=$(mktemp -d); trap 'rm -rf \"$adapter\"' EXIT; cp \"$HOME/.local/share/development-supervisor/active/\"*.py \"$adapter/\"; AI_NAME=Codex DEV_PLAN_BOARD_DIR=\"$adapter\" timeout 90 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py",
+      "exit_code": 0,
+      "summary": "315 passed, 6 skipped in 45.54s (isolated adapter copied with *.py including recheck.py and continuation.py)."
+    },
+    {
+      "command": "python3 -m unittest discover -s \"$HOME/.local/share/development-supervisor/active\" -p 'test_*.py'",
+      "exit_code": 0,
+      "summary": "Ran 351 tests in 1.418s — OK."
+    },
+    {
+      "command": "python3 -m json.tool docs/deployment/evidence/DEV-TOOLING-UNBLOCK-DOC-20261221/evidence.json >/dev/null",
+      "exit_code": 0,
+      "summary": "Valid JSON syntax verified after updating diff summary, artifact_scope_blocker_classification, residual findings, and validation results."
+    }
+  ],
+  "runtime_budget": {
+    "cadence": "none (docs-only specification and evidence manifest)",
+    "new_schedules": 0,
+    "new_product_writes": 0,
+    "new_persistent_writers": 0,
+    "additional_hosted_records": 0,
+    "additional_hosted_bytes": 0,
+    "additional_hosted_bytes_per_day": 0,
+    "cap": "Static git-tracked markdown spec and task evidence JSON only",
+    "cleanup": "None required"
+  },
+  "manifest_sync_required": false
+}
