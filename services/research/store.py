@@ -152,13 +152,16 @@ class ResearchOrchestratorStore:
             "research_artifacts.json": _store_record_cap("RESEARCH_STORE_MAX_ARTIFACTS", 10000),
         }
 
-    def _read_map(self, path: Path) -> Dict[str, Dict[str, Any]]:
+    def _load_map(self, path: Path) -> Any:
         if not path.exists():
             return {}
         text = path.read_text(encoding="utf-8").strip()
         if not text:
             return {}
-        payload = json.loads(text)
+        return json.loads(text)
+
+    def _read_map(self, path: Path) -> Dict[str, Dict[str, Any]]:
+        payload = self._load_map(path)
         if not isinstance(payload, dict):
             return {}
         return {str(key): value for key, value in payload.items() if isinstance(value, dict)}
@@ -181,6 +184,21 @@ class ResearchOrchestratorStore:
                 prune_record_map(records, cap)
             self._write_map(path, records)
             return stored
+
+    def _source_snapshot(self, path: Path) -> Dict[str, Any]:
+        # Preserve all source keys before the usual non-record filtering. Never
+        # reread the file to count it: a writer can atomically replace it.
+        with self._lock:
+            records = self._load_map(path)
+        if not isinstance(records, dict):
+            raise ValueError("Invalid research record map")
+        return records
+
+    def task_snapshot(self) -> Dict[str, Any]:
+        return self._source_snapshot(self.tasks_path)
+
+    def run_snapshot(self) -> Dict[str, Any]:
+        return self._source_snapshot(self.runs_path)
 
     def _list_records(self, path: Path) -> List[Dict[str, Any]]:
         with self._lock:

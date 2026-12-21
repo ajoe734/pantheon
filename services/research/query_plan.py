@@ -287,8 +287,14 @@ class QueryPlanStore:
     def tenants(self) -> list[str]:
         return sorted({t["tenant_id"] for t in self._load().values()})
 
+    def task_snapshot(self) -> dict[str, Any]:
+        records = self._load()
+        if not isinstance(records, dict):
+            raise QueryPlanError("Invalid collector task map")
+        return records
+
     def list_tasks(self):
-        return list(self._load().values())
+        return list(self.task_snapshot().values())
 
     def get_task(self, task_id: str):
         return self._load().get(task_id)
