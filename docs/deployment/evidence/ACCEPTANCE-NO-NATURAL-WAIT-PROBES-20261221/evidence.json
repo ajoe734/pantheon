@@ -104,12 +104,12 @@
       "index": "L15",
       "owner_task": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202",
       "entrypoint": "acceptance/probes/paper-corporate-action-quantity --snapshot <path> --state-root <dir> --corporate-action-root <dir> [--as-of YYYY-MM-DD] [--persona-ids <csv>]",
-      "deterministic_input_source": "Offline owner snapshot JSON, temp ledger state root, and SQLite tw_corporate_action index with 0050.TW 4x split",
+      "deterministic_input_source": "Offline owner snapshot JSON (optionally carrying as_of_session YYYY-MM-DD), temp ledger state root, and SQLite tw_corporate_action index with 0050.TW 4x split",
       "deterministic_results": {
-        "missing": "empty env/no args -> exit 77 unverifiable (paper_corporate_action_read_only_inputs_unavailable, natural_event_wait=false, data_source_unavailable=true); --persona-ids without --snapshot rejected (exit 2); missing or corrupt/unreadable SQLite tw_corporate_action index with --as-of 2025-06-18 -> exit 77 pending (corporate_action_store_unavailable, natural_event_wait=false, data_source_unavailable=true, input_source=offline_snapshot_replay)",
+        "missing": "empty env/no args -> exit 77 unverifiable (paper_corporate_action_read_only_inputs_unavailable, natural_event_wait=false, data_source_unavailable=true); --persona-ids without --snapshot rejected (exit 2); unpinned --snapshot (omitting both --as-of and snapshot.as_of_session) -> exit 1 failed (paper_corporate_action_probe_as_of_required, evidence_mode=unpinned_snapshot, blocking=true, hosted_acceptance_claim=false); missing or corrupt/unreadable SQLite tw_corporate_action index with --as-of 2025-06-18 -> exit 77 pending (corporate_action_store_unavailable, natural_event_wait=false, data_source_unavailable=true, input_source=offline_snapshot_replay)",
         "empty": "before ex-date (2025-06-10) -> exit 77 pending (no_held_or_parked_corporate_action_event_yet, natural_event_wait=true, data_source_unavailable=false, hosted_acceptance_claim=false)",
-        "invalid": "malformed snapshot JSON or unadjusted ledger on ex-date -> exit 1 failed (blocking=true, hosted_acceptance_claim=false)",
-        "valid": "split applied ledger + parked decision (4000.0) -> exit 0 passed (input_source=offline_snapshot_replay, evidence_mode=deterministic_replay, hosted_acceptance_claim=false)"
+        "invalid": "malformed snapshot JSON, invalid --as-of or snapshot.as_of_session (e.g. 2025-6-18, 2025-06-99, not-a-date, 2025-06-18extra -> paper_corporate_action_probe_invalid_as_of, evidence_mode=unpinned_snapshot), or unadjusted ledger on ex-date -> exit 1 failed (blocking=true, hosted_acceptance_claim=false)",
+        "valid": "split applied ledger + parked decision (4000.0) with explicit --as-of 2025-06-18 or snapshot.as_of_session=2025-06-18 (invariant across simulated clocks 2026-12-21 and 2027-09-01) -> exit 0 passed (as_of_session=2025-06-18, input_source=offline_snapshot_replay, evidence_mode=deterministic_replay, hosted_acceptance_claim=false); hosted_live mode preserves wall-clock cutoff behavior when --as-of is omitted"
       },
       "original_hosted_verdict": "skipped (exit 77, no_held_or_parked_corporate_action_event_yet)",
       "non_blocking_monitoring_reason": "Waiting for a natural corporate action on a held or parked Taiwan symbol is non-blocking operational monitoring."
@@ -121,8 +121,8 @@
       "deterministic_input_source": "Offline JSON replay bundle modeling empty active members (50673380577 shape), stale watermark, mismatch, and completed official open matching settlement",
       "deterministic_results": {
         "missing": "empty env -> exit 77 skipped; missing/malformed/oversized (>8 MiB) --replay -> exit 1 failed (no top-level reason); valid contract with responses={} -> exit 1 failed (replay_bundle_invalid:evaluation_error, input_source preserved, no top-level reason)",
-        "empty": "empty active members -> exit 77 skipped (no_member_books_to_check); stale/missing or 2026-12-02 watermark (< fixed MIN_WATERMARK 2026-12-03) -> exit 77 skipped (member_books_pending_the_latest_official_bar, books_checked=0)",
-        "invalid": "minimum_watermark override in replay bundle (matching or mismatched fill price) -> exit 1 failed (replay_bundle_invalid:minimum_watermark_override_forbidden, books_checked=0, input_source preserved, no top-level reason); settlement price mismatch -> exit 1 failed (no top-level reason, blocking=true, hosted_acceptance_claim=false)",
+        "empty": "empty active members -> exit 77 skipped (no_member_books_to_check); stale/missing (None or empty string) or 2026-12-02 watermark (< fixed MIN_WATERMARK 2026-12-03, compared as date objects) -> exit 77 skipped (member_books_pending_the_latest_official_bar, books_checked=0)",
+        "invalid": "malformed official_open.latest_official_bar (2026-12-2, 2026-12-99, 2026-02-29, not-a-date, 2026-12-03T00:00:00Z, 20261203) in both --replay and hosted_live run() -> exit 1 failed (official_open_latest_bar_invalid:<ref>, books_checked=0, latest_official_bar=null, no top-level reason, blocking=true, hosted_acceptance_claim=false); minimum_watermark override in replay bundle (matching or mismatched fill price) -> exit 1 failed (replay_bundle_invalid:minimum_watermark_override_forbidden, books_checked=0, input_source preserved, no top-level reason); settlement price mismatch -> exit 1 failed (no top-level reason, blocking=true, hosted_acceptance_claim=false)",
         "valid": "completed official open matching settlement price -> exit 0 passed (evidence_mode=deterministic_replay, hosted_acceptance_claim=false, no official_receipt)"
       },
       "original_hosted_verdict": "skipped (exit 77, no_member_books_to_check, books_checked=0)",
@@ -162,66 +162,66 @@
       "finding": "Natural meeting pairs, corporate actions, binding replacements holding positions, fresh paper fills/refusals, and active member books remain non-blocking post-deploy monitoring under AGENTS 2026-12-20. This PR provides deterministic offline verification and does not claim hosted acceptance."
     }
   ],
-  "base_sha": "9141763a8735943d3af6b66bf5fc57485a4e29b7",
-  "tested_source_sha": "d66b71947a636be7fafc0c472240230be8467341",
+  "base_sha": "e8bdca6f636d08388c761d63294bdee7cd6c0e8f",
+  "tested_source_sha": "da8a7d3ca17a04cbbe12cf33a9c5ad4d2cab6dbb",
   "source_blobs": {
     "acceptance/meeting_action_followthrough.py": "a82f4f015c00a97ec74899a81b53c30608bac917",
     "acceptance/probes/meeting-action-followthrough": "7863bac101c9f41b51ad944d7fbd775fd968a135",
-    "acceptance/probes/paper-corporate-action-quantity": "56b64b6bad82eec92276d0eddbdac230683627fb",
+    "acceptance/probes/paper-corporate-action-quantity": "86d82da26c347659a36d310c0b3725dd2bb64f57",
     "acceptance/probes/paper-risk-journey": "042bafc208171e6ec87ac463ed7009bb0103eb3d",
-    "acceptance/probes/persona-member-book-official-open": "6411d5d1b5df04df85c59000c40bc9029bee550b",
+    "acceptance/probes/persona-member-book-official-open": "d791e344d2574809008418b4266e63b33023b127",
     "acceptance/probes/persona-risk-profile-change": "70540978856c61d3c1edfbbd24b857dab9494ab4",
     "acceptance/test_meeting_action_followthrough.py": "44f9ae166677b18b2618b208647dd150ad31e8eb",
-    "acceptance/test_paper_risk_journey.py": "b499fcb0e9e8c06430234ac11d55d7ec1adce2dc",
-    "acceptance/test_persona_risk_profile_change.py": "2a8fa5130c74f691c3f0696e3a5c079511b068a9"
+    "acceptance/test_paper_risk_journey.py": "bede8cce4bf7b34472e41b4239d1b34b342ec2ca",
+    "acceptance/test_persona_risk_profile_change.py": "61963dc005c8dd12be1ff3620088a7041f2a3869"
   },
   "validation_context": "py is the checkout interpreter provisioned into a temp venv under $TMPDIR via scripts/dev/provision_python_distribution.py --venv-dir with PYTHONDONTWRITEBYTECODE=1. Offline deterministic verification only; zero hosted writes or network calls.",
   "validations": [
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 180s \"$py\" -m pytest -q -p no:cacheprovider --tb=short acceptance/test_meeting_action_followthrough.py acceptance/test_paper_risk_journey.py acceptance/test_persona_risk_profile_change.py acceptance/test_paper_risk_policy_binding.py acceptance/test_paper_risk_journey_day.py acceptance/test_memory_writeback_readback.py",
-      "commit": "d66b71947a636be7fafc0c472240230be8467341",
-      "passed": 430,
+      "commit": "da8a7d3ca17a04cbbe12cf33a9c5ad4d2cab6dbb",
+      "passed": 432,
       "exit": 0,
-      "duration_seconds": 32.59
+      "duration_seconds": 34.47
     },
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 240s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_acceptance_stage.py -k \"not paper_ledger_replacement_continuity\"",
-      "commit": "d66b71947a636be7fafc0c472240230be8467341",
+      "commit": "da8a7d3ca17a04cbbe12cf33a9c5ad4d2cab6dbb",
       "passed": 215,
       "deselected": 294,
       "warnings": 1,
       "exit": 0,
-      "duration_seconds": 67.88
+      "duration_seconds": 58.23
     },
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 180s \"$py\" -m pytest -q -p no:cacheprovider --tb=short services/execution/lean_runtime/test_paper_runtime.py -k \"corporate_action\"",
-      "commit": "d66b71947a636be7fafc0c472240230be8467341",
+      "commit": "da8a7d3ca17a04cbbe12cf33a9c5ad4d2cab6dbb",
       "passed": 2,
       "deselected": 202,
       "exit": 0,
-      "duration_seconds": 1.84
+      "duration_seconds": 1.9
     },
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 240s \"$py\" -m pytest -q -p no:cacheprovider --tb=short services/execution/lean_runtime/test_paper_runtime.py scripts/test_dev_acceptance_stage.py -k \"corporate_action\"",
-      "commit": "d66b71947a636be7fafc0c472240230be8467341",
+      "commit": "da8a7d3ca17a04cbbe12cf33a9c5ad4d2cab6dbb",
       "passed": 3,
       "deselected": 654,
       "exit": 0,
-      "duration_seconds": 9.39
+      "duration_seconds": 9.26
     },
     {
       "command": "PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 120s \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_acceptance_stage.py -k \"test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample or test_paper_ledger_replacement_continuity_passes_three_named_accounts_non_flat_flat_and_cross_binding_fill or test_paper_ledger_replacement_continuity_distinguishes_unverifiable_from_failed\"",
-      "commit": "d66b71947a636be7fafc0c472240230be8467341",
+      "commit": "da8a7d3ca17a04cbbe12cf33a9c5ad4d2cab6dbb",
       "passed": 3,
       "deselected": 450,
       "exit": 0,
-      "duration_seconds": 19.98
+      "duration_seconds": 16.28
     },
     {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/meeting-action-followthrough < /dev/null", "exit": 77, "result": "pending (m1_not_yet_observed, natural_event_wait=true)"},
     {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/paper-corporate-action-quantity < /dev/null", "exit": 77, "result": "unverifiable (paper_corporate_action_read_only_inputs_unavailable, natural_event_wait=false, data_source_unavailable=true)"},
     {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/paper-risk-journey < /dev/null", "exit": 77, "result": "skipped (missing ACCEPTANCE_FE_URL, ACCEPTANCE_BACKEND_SHA, ACCEPTANCE_FRONTEND_SHA)"},
     {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/persona-member-book-official-open < /dev/null", "exit": 77, "result": "skipped (missing ACCEPTANCE_BFF_URL, ACCEPTANCE_FE_URL, ACCEPTANCE_VIEWER_CLIENT_ID, ACCEPTANCE_VIEWER_CLIENT_SECRET)"},
-    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/persona-risk-profile-change < /dev/null", "exit": 77, "result": "skipped (ACCEPTANCE_EXPECTED_PERSONA_IDS required)"},
+    {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/persona-risk-profile-change < /dev/null", "exit": 77, "result": "skipped (ACCEPTANCE_EXPECTED_PERSONA_IDS must explicitly name isolated paper acceptance Personas)"},
     {"command": "env -i PATH=/usr/bin:/bin python3 -I -S -B acceptance/probes/paper-risk-journey < /dev/null", "exit": 77, "result": "skipped (zero network calls)"},
     {"command": "env -i PATH=/usr/bin:/bin python3 -I -S -B acceptance/probes/persona-risk-profile-change < /dev/null", "exit": 77, "result": "skipped (zero network calls)"},
     {"command": "env -i PATH=/usr/bin:/bin python3 -I acceptance/probes/paper-ledger-carry-across-bindings < /dev/null", "exit": 77, "result": "unverifiable (paper_account_read_only_inputs_unavailable)"},
@@ -229,7 +229,7 @@
     {
       "command": "git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit": 0,
-      "totals_before_evidence_update": "production +832 (+918/-86), test +1095 (+1095/-0), docs/evidence +239 (+239/-0)"
+      "totals_before_evidence_update": "production +938 (+1041/-103), test +1501 (+1501/-0), docs/evidence +239 (+239/-0)"
     }
   ],
   "earlier_runs": [
