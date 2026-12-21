@@ -41,6 +41,7 @@ from services.source_ingestion.distillation_worker import (
     DistillationJob,
     DistillationJobQueue,
     MARKET_SOURCE_SKIP_REASON,
+    PRUNE_BATCH,
     RegistrySyncRequest,
     RegistrySyncResult,
     make_distillation_worker,
@@ -111,9 +112,6 @@ LINEAGE_SETTLE_PER_TICK = 10
 # Consecutive hard failures per alive path (process-local; a restart resets it
 # and the alive file then simply ages out while ticks keep failing).
 _HARD_FAILURES: dict[str, int] = {}
-# Pruned payload bytes since the last compaction (process-local).
-_PRUNED_BYTES: dict[str, int] = {}
-COMPACT_AFTER_PRUNED_BYTES = 64 * 1024 * 1024
 # Max auth (401/403) dead letters redriven per tick; bounds recovery Registry load.
 AUTH_REDRIVE_PER_TICK = 100
 SUPERSEDED_RESOLVE_PER_TICK = 100
@@ -762,6 +760,38 @@ def _controller_tick_evidence_ref(state: ControllerState) -> str:
     return f"distillation-controller:{state.controller_id}:tick:{state.sequence_no}"
 
 
+def _maintain_queue(
+    queue: DistillationJobQueue, config: DistillationControllerConfig,
+    reconcile: dict[str, Any], deadline: float, clock: Callable[[], float],
+) -> None:
+    if clock() >= deadline:
+        reconcile["maintenance_deferred"] = True
+        return
+    try:
+        pruned = queue.prune(
+            terminal_retention_seconds=config.terminal_retention_seconds,
+            dead_letter_retention_seconds=config.dead_letter_retention_seconds,
+        )
+        reconcile["pruned"] = pruned
+        stats = queue.compaction_status()
+        reconcile["queue_storage"] = stats
+        full = max(pruned["payloads"], pruned["dead_letters"]) >= PRUNE_BATCH
+        vacuum = queue.vacuum_due(stats, full_batch=full)
+        # A committed VACUUM may still be in the WAL behind a pinned reader.
+        checkpoint = (stats["file_bytes"] > stats["page_bytes"]
+                      or stats["wal_bytes"] >= stats["cap_bytes"])
+        if vacuum or checkpoint:
+            if deadline - clock() < COMPACT_MIN_REMAINING_SECONDS:
+                reconcile["maintenance_deferred"] = True
+                return
+            queue.compact(checkpoint_only=not vacuum, deadline=deadline, monotonic=clock)
+            reconcile["compacted"] = vacuum
+            reconcile["queue_storage"] = queue.compaction_status()
+    except Exception as exc:
+        reconcile["maintenance_deferred"] = True
+        reconcile["prune_error"] = f"{type(exc).__name__}: {exc}"
+
+
 def run_controller_tick(
     *,
     config: DistillationControllerConfig,
@@ -981,33 +1011,9 @@ def run_controller_tick(
         except Exception as exc:
             raise DistillationControllerError("reconcile_worker", f"Failed to run distillation catch-up: {exc}")
 
-        # Bounded growth: prune terminal payloads / resolved dead letters a
-        # fixed batch per tick when time remains. Deferring prune/compact keeps
-        # cold-start ticks inside the health window; _PRUNED_BYTES stays intact
-        # so compaction runs on the next warm tick with sufficient headroom.
-        if _clock() < tick_deadline:
-            try:
-                pruned = queue.prune(
-                    terminal_retention_seconds=config.terminal_retention_seconds,
-                    dead_letter_retention_seconds=config.dead_letter_retention_seconds,
-                )
-                reconcile_meta["pruned"] = pruned
-                key = str(config.job_queue_path)
-                _PRUNED_BYTES[key] = _PRUNED_BYTES.get(key, 0) + int(pruned.get("bytes", 0))
-                if _PRUNED_BYTES[key] >= COMPACT_AFTER_PRUNED_BYTES:
-                    if (
-                        not source_summary.get("source_read_partial")
-                        and (tick_deadline - _clock()) >= COMPACT_MIN_REMAINING_SECONDS
-                    ):
-                        queue.compact()
-                        _PRUNED_BYTES[key] = 0
-                        reconcile_meta["compacted"] = True
-                    else:
-                        reconcile_meta["maintenance_deferred"] = True
-            except Exception as exc:
-                reconcile_meta["prune_error"] = f"{type(exc).__name__}: {exc}"
-        else:
-            reconcile_meta["maintenance_deferred"] = True
+        # A partial source read is independent of SQLite maintenance. Use
+        # remaining time, including on consecutive partial ticks and restarts.
+        _maintain_queue(queue, config, reconcile_meta, tick_deadline, _clock)
 
         if run_result.lease_lost:
             raise DistillationControllerError(
