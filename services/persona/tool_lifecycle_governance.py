@@ -3239,7 +3239,7 @@ class PersistentToolLifecycleOwner:
             except (ToolLifecycleError, ToolProfileRevisionError) as exc:
                 err_req_st = str(exc.extra.get("request_status") or "").strip().lower()
                 if err_req_st in TERMINAL_REQUEST_STATES:
-                    results.append({
+                    req_row: dict[str, Any] = {
                         "recommendation_id": rid,
                         "outcome": f"request_{err_req_st}",
                         "status": str(
@@ -3247,7 +3247,32 @@ class PersistentToolLifecycleOwner:
                             or _recommendation_terminal_status_for_request(err_req_st)
                         ),
                         "grant_mutated": False,
-                    })
+                    }
+                    if "gateway_verified" in exc.extra:
+                        req_row["gateway_verified"] = bool(exc.extra["gateway_verified"])
+                    results.append(req_row)
+                    continue
+                if exc.reason in {
+                    "approval_revoked_during_sync",
+                    "approval_expired_during_sync",
+                    "approval_superseded_during_sync",
+                }:
+                    term_outcome = (
+                        "expired" if exc.reason == "approval_expired_during_sync" else "decision_revoked"
+                    )
+                    term_status = (
+                        "expired" if exc.reason == "approval_expired_during_sync" else "revoked"
+                    )
+                    term_row: dict[str, Any] = {
+                        "recommendation_id": rid,
+                        "outcome": term_outcome,
+                        "reason": exc.reason,
+                        "status": str(exc.extra.get("status") or term_status),
+                        "grant_mutated": False,
+                    }
+                    if "gateway_verified" in exc.extra:
+                        term_row["gateway_verified"] = bool(exc.extra["gateway_verified"])
+                    results.append(term_row)
                     continue
                 err_row: dict[str, Any] = {
                     "recommendation_id": rid,

@@ -4276,4 +4276,3 @@ def test_p03_inherited_expiry_during_sync_rebuilds_safe_revision_and_supports_ro
     assert "research_run_backtest" in pins_c
     assert "pricing_run_analytics" not in pins_c
     assert "market_data_get_snapshot" not in pins_c
-

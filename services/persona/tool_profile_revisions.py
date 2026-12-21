@@ -2123,6 +2123,49 @@ class PersistentToolProfileRevisionOwner:
                             "reapply onto current active revision"
                         ),
                     }
+                if check_governance:
+                    anc_ev = self._read_governance_decision(anc_dec)
+                    try:
+                        anc_ev.require_valid(
+                            expected={
+                                "tenant_id": tenant_id,
+                                "persona_id": persona_id,
+                                "target_type": "tool_capability_request",
+                            },
+                            now=now_dt,
+                        )
+                    except ApprovalInvalid as exc:
+                        ev_exp_dt = _parse_iso_aware(anc_ev.expires_at)
+                        expired_only = bool(
+                            anc_ev.decision == "approved"
+                            and anc_ev.decision_state == "decided"
+                            and not anc_ev.revoked_at
+                            and not anc_ev.superseded_by
+                            and ev_exp_dt is not None
+                            and ev_exp_dt <= now_dt
+                        )
+                        if expired_only:
+                            gov_st = "expired"
+                        elif anc_ev.decision == "rejected":
+                            gov_st = "rejected"
+                        elif anc_ev.decision_state == "superseded" or anc_ev.superseded_by:
+                            gov_st = "superseded"
+                        elif anc_ev.decision_state == "revoked" or anc_ev.revoked_at:
+                            gov_st = "revoked"
+                        else:
+                            gov_st = "invalid"
+                        return {
+                            "tool": "",
+                            "decision_id": anc_dec,
+                            "request_id": anc_req,
+                            "request_status": None,
+                            "reason": f"inherited_grant_revoked:{anc_dec}",
+                            "governance_state": gov_st,
+                            "needs_local_revoke": not expired_only,
+                            "detail": (
+                                f"Pending ancestor Governance decision {anc_dec!r} is no longer valid: {exc}"
+                            ),
+                        }
             cur_anc_id = str(anc.get("base_revision_id") or "").strip()
 
         return None
@@ -3139,6 +3182,23 @@ class PersistentToolProfileRevisionOwner:
                         f"Governance decision {decision_id!r} expired before activation; pending revision invalidated",
                         extra={"_own_expired": True},
                     )
+                try:
+                    self.verify_decision_for_request(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=request_id,
+                        decision_id=decision_id,
+                        allowed_decision_kinds=allowed_kinds,
+                    )
+                except ToolProfileRevisionError as v_exc:
+                    if v_exc.reason in _SYNC_ABORT_REASONS:
+                        raise ToolProfileRevisionError(
+                            f"{v_exc.reason}_during_sync",
+                            409,
+                            v_exc.detail,
+                            extra={**v_exc.extra, "_own_sync_abort_reason": v_exc.reason},
+                        ) from v_exc
+                    raise
                 inv_act = self._find_invalid_inherited_grant(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
@@ -3146,7 +3206,7 @@ class PersistentToolProfileRevisionOwner:
                     revision=target,
                     own_decision_id=decision_id,
                     now_dt=now_act,
-                    check_governance=False,
+                    check_governance=True,
                     include_own_local_check=True,
                 )
                 if inv_act is not None:
@@ -3318,9 +3378,42 @@ class PersistentToolProfileRevisionOwner:
                         str(inv_act_err.get("detail") or act_exc.detail),
                         extra=act_extra,
                     ) from act_exc
+                own_abort_reason = str(act_exc.extra.get("_own_sync_abort_reason") or "").strip()
+                if own_abort_reason:
+                    pub_extra = {
+                        k: v for k, v in act_exc.extra.items() if k != "_own_sync_abort_reason"
+                    }
+                    rev_res = self._mark_decision_revoked_local(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        decision_id=decision_id,
+                        request_id=request_id,
+                        actor_id=actor_id,
+                        reason=f"{own_abort_reason}_during_sync",
+                        governance_state=own_abort_reason,
+                        force_gateway_reconcile=True,
+                        extra_exclude_tools=rev_exclude_on_abort,
+                    )
+                    self._restore_safe_capability_snapshot_if_tainted(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        aborted_snapshot_id=snapshot_id,
+                        actor_id=actor_id,
+                    )
+                    gw_st = rev_res.get("gateway_sync_status")
+                    raise ToolProfileRevisionError(
+                        f"{own_abort_reason}_during_sync",
+                        409,
+                        "Governance decision became invalid before activation; rolled back to safe revision",
+                        extra={
+                            **pub_extra,
+                            "gateway_sync_status": gw_st,
+                            "gateway_verified": gw_st == "synced",
+                        },
+                    ) from act_exc
                 act_req_st = str(act_exc.extra.get("request_status") or "").strip().lower()
                 if act_req_st:
-                    self._mark_decision_revoked_local(
+                    rev_res = self._mark_decision_revoked_local(
                         persona_id=persona_id,
                         tenant_id=tenant_id,
                         decision_id=decision_id,
@@ -3331,6 +3424,23 @@ class PersistentToolProfileRevisionOwner:
                         force_gateway_reconcile=True,
                         extra_exclude_tools=rev_exclude_on_abort,
                     )
+                    self._restore_safe_capability_snapshot_if_tainted(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        aborted_snapshot_id=snapshot_id,
+                        actor_id=actor_id,
+                    )
+                    gw_st = rev_res.get("gateway_sync_status")
+                    raise ToolProfileRevisionError(
+                        act_exc.reason,
+                        act_exc.status_code,
+                        act_exc.detail,
+                        extra={
+                            **act_exc.extra,
+                            "gateway_sync_status": gw_st,
+                            "gateway_verified": gw_st == "synced",
+                        },
+                    ) from act_exc
                 else:
                     self._reconcile_gateway_to_owner_active(
                         persona_id=persona_id,
@@ -3349,6 +3459,22 @@ class PersistentToolProfileRevisionOwner:
                 raise
             except PersonaConcurrentUpdate:
                 continue
+            except Exception:
+                self._reconcile_gateway_to_owner_active(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    fallback_persona=fresh_persona,
+                    fallback_state=fresh_st,
+                    actor_id=actor_id,
+                    extra_exclude_tools=rev_exclude_on_abort,
+                )
+                self._restore_safe_capability_snapshot_if_tainted(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    aborted_snapshot_id=snapshot_id,
+                    actor_id=actor_id,
+                )
+                raise
             if not committed and "replay" in activated_holder:
                 return activated_holder["replay"]
             if committed and "rev" in activated_holder:
@@ -3426,6 +3552,67 @@ class PersistentToolProfileRevisionOwner:
                             "gateway_verified": gw_st == "synced",
                         },
                     )
+                try:
+                    self.verify_decision_for_request(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        request_id=request_id,
+                        decision_id=decision_id,
+                        allowed_decision_kinds=allowed_kinds,
+                    )
+                except ToolProfileRevisionError as fin_exc:
+                    if fin_exc.reason in _SYNC_ABORT_REASONS:
+                        rev_res = self._mark_decision_revoked_local(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            decision_id=decision_id,
+                            request_id=request_id,
+                            actor_id=actor_id,
+                            reason=f"{fin_exc.reason}_during_sync",
+                            governance_state=fin_exc.reason,
+                            force_gateway_reconcile=True,
+                            extra_exclude_tools=rev_exclude_on_abort,
+                        )
+                        self._restore_safe_capability_snapshot_if_tainted(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            aborted_snapshot_id=snapshot_id,
+                            actor_id=actor_id,
+                        )
+                        gw_st = rev_res.get("gateway_sync_status")
+                        raise ToolProfileRevisionError(
+                            f"{fin_exc.reason}_during_sync",
+                            409,
+                            "Governance decision became invalid during activation; activated revision revoked",
+                            extra={
+                                **fin_exc.extra,
+                                "gateway_sync_status": gw_st,
+                                "gateway_verified": gw_st == "synced",
+                            },
+                        ) from fin_exc
+                    if fin_exc.reason in {
+                        "approval_rejected",
+                        "approval_verification_failed",
+                        "approval_conditions_unsatisfied",
+                    }:
+                        self._mark_decision_revoked_local(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            decision_id=decision_id,
+                            request_id=request_id,
+                            actor_id=actor_id,
+                            reason=f"{fin_exc.reason}_during_sync",
+                            governance_state=fin_exc.reason,
+                            force_gateway_reconcile=True,
+                            extra_exclude_tools=rev_exclude_on_abort,
+                        )
+                        self._restore_safe_capability_snapshot_if_tainted(
+                            persona_id=persona_id,
+                            tenant_id=tenant_id,
+                            aborted_snapshot_id=snapshot_id,
+                            actor_id=actor_id,
+                        )
+                    raise
                 inv_final = self._find_invalid_inherited_grant(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
@@ -3433,7 +3620,7 @@ class PersistentToolProfileRevisionOwner:
                     revision=activated_holder["rev"],
                     own_decision_id=decision_id,
                     now_dt=now_fin,
-                    check_governance=False,
+                    check_governance=True,
                     include_own_local_check=True,
                 )
                 if inv_final is not None:
@@ -3990,7 +4177,7 @@ class PersistentToolProfileRevisionOwner:
         needs_force_sync = bool(force_gateway_reconcile or out_holder.get("revoked_had_sync_attempt"))
         cur_gs: Mapping[str, Any] | None = None
         if new_safe_rev is not None:
-            snapshot = self._issue_capability_snapshot(
+            snapshot = self._issue_capability_snapshot_impl(
                 persona=latest_persona,
                 tenant_id=tenant_id,
                 revision=new_safe_rev,
@@ -4023,7 +4210,7 @@ class PersistentToolProfileRevisionOwner:
                 if existing_snap:
                     snapshot_id_out = existing_snap
                 elif str(cur_active_rev.get("revocation_reason") or "").startswith("revoked_decision:"):
-                    snapshot = self._issue_capability_snapshot(
+                    snapshot = self._issue_capability_snapshot_impl(
                         persona=latest_persona,
                         tenant_id=tenant_id,
                         revision=cur_active_rev,
