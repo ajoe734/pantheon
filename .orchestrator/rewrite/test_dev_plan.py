@@ -1494,6 +1494,48 @@ def scope(key, path):
     return task, request
 
 
+BFF = "services/control-plane/bff"
+TRADING = f"{BFF}/agora/trading_data"
+CLEANUP = "scripts/cleanup_market_run_files.py"
+CLEANUP_TEST = "scripts/test_cleanup_market_run_files.py"
+
+
+def engineering_request(monkeypatch, original, additions):
+    monkeypatch.setattr(api, "repository_local_path", lambda *a: api.STATUS_ROOT)
+    task, issue = scope("consumer", additions[0])
+    task["artifacts"] = original
+    issue["requested_artifacts"] = additions
+    for raw in original + additions:
+        target = api.STATUS_ROOT / raw.removeprefix("pantheon:")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+    return task, issue, {"artifacts": original + additions}
+
+
+@pytest.mark.parametrize("original, additions, brief", [
+    ([f"{BFF}/agora/trading_room/paper_book_readback.py"],
+     [f"{BFF}/tests/test_agora_paper_book_readback.py"], "Verify readback"),
+    ([f"pantheon:{TRADING}/factor_executor.py"],
+     [f"{TRADING}/router.py", f"{TRADING}/test_trading_data.py"], "Unify cancellation"),
+    (["src/market.py"], [CLEANUP, CLEANUP_TEST], f"Check `{CLEANUP}` and `{CLEANUP_TEST}`."),
+], ids=["L02", "G03", "P10"])
+def test_scoped_engineering_examples(sandbox, monkeypatch, original, additions, brief):
+    task, issue, changes = engineering_request(monkeypatch, original, additions)
+    task["brief"] = brief
+    journal = sandbox(task, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        event, = events
+        assert event["type"] == "dev_plan_revised"
+        assert event["changes"]["artifacts"] == [original, changes["artifacts"]]
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["artifacts"] == changes["artifacts"]
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert saved["blockers"][0]["status"] == "resolved"
+
+
 def config(tmp_path):
     return dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
                 live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
