@@ -1,0 +1,69 @@
+{
+  "task_id": "DEV-FIX-F14BB195FD14A5F6",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "problem_register": {
+    "class": "RC4 / development delivery",
+    "instance": "branch-ci-smoke-postgres-initialization",
+    "related": "DEV-FIX-D855C1DF71D28867 moved both images to ECR Public. A service pull still precedes checkout, so even a docs-only Smoke job could fail without executing its reader guard.",
+    "return_to": "TW-MARKET-REFRESH-LEASE-HARDENING-L09-20261221 (#9124). After integration the owner can refresh from dev and rerun Branch CI under the normal admission process. This task leaves that candidate, its checks and hosted acceptance with the original owner."
+  },
+  "historical_smoke_failures": [
+    {
+      "pr": 9124,
+      "head": "93d47d335df42e94148cd68708a07d00fae1f87e",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/50719430330/job/156525955021",
+      "pulls_denied": 3,
+      "last_error_utc": "2026-12-21T04:40:05Z"
+    },
+    {
+      "pr": 9115,
+      "head": "a94eb9d07a638a34a7fc80ff5eab06615cc7e7d2",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/50704775265/job/156469129545",
+      "pulls_denied": 3,
+      "last_error_utc": "2026-12-21T01:58:19Z"
+    }
+  ],
+  "failure": "Verified both job logs and step conclusions via gh api. Initialize containers failed on public.ecr.aws/docker/library/postgres:16 with toomanyrequests: Data limit exceeded. Checkout, Python setup, classification, reader inventory guard, source ingestion and compose tests were skipped.",
+  "runner": {
+    "image": "Both failed jobs reported ubuntu-24.04 20261129.29.1. The corresponding inventory lists PostgreSQL 16.16 and a disabled system service.",
+    "inventory": "https://github.com/actions/runner-images/blob/ubuntu24/20261129.29/images/ubuntu/Ubuntu2404-Readme.md",
+    "installation": "https://github.com/actions/runner-images/blob/ubuntu24/20261129.29/images/ubuntu/scripts/build/install-postgresql.sh",
+    "startup": "https://www.postgresql.org/docs/16/app-pg-ctl.html",
+    "contract": "Use /usr/lib/postgresql/16/bin as the runner user. Initialize a private UTF-8 cluster with SCRAM, loopback TCP only, and create source_ingest_test as pantheon. Require pg_ctl -w, pg_isready and authenticated SQL reporting major 16. No system service changes, image fallback, new action, permission or paid runner."
+  },
+  "validation": {
+    "comparison": "Parsed cd063659fa and the branch workflow. Only smoke changed. The build-input reader guard, source ingestion and compose steps compare equal. Replayed a rejecting docker stub against both service maps, three refusals before checkout on the old map and zero calls on the new one.",
+    "contracts": [
+      "python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision (42 passed)",
+      "python3 -m pytest -q scripts/test_branch_ci_postgres_images.py scripts/test_ci_docs_only_change.py (74 passed)",
+      "python3 scripts/ci_test_inventory.py check (passed)",
+      "python3 scripts/check_storage_manifest.py --output $TMPDIR/storage-manifest-report.json (398 entries, zero failures)"
+    ],
+    "negative_cases": "Test doubles exercise initdb, pg_ctl, createdb, readiness, SQL, wrong major, each consumer exit, docs-only, mixed and empty classifier output. A real occupied loopback port made pg_ctl fail with status 1, no output binding and no postmaster left behind.",
+    "local_replay": "Ubuntu 24.04, PostgreSQL server and client 16.16 extracted from Ubuntu packages in TMPDIR. Executed the YAML shell steps with the extracted binary prefix and a free loopback port substituted throughout to isolate the shared worker. Kept the job's role, password, database and consumer commands. CI retains port 5432.",
+    "source_shards": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 collected 5711 tests in 183 files. Local 25 minute timeout, exit 124. Shard 0 reported 684 passed and 1 skipped, shard 3 reported 1747 passed and 5 skipped. Shards 1 and 2 did not finish. Full suite remains unverified until same-head CI.",
+    "compose": "The local harness ran the original Run compose contract tests step independently after that timeout, including test_rendered_compose_operator_bff_readiness_with_postgres_reader. 34 passed, exit 0. The workflow still stops on source failure.",
+    "postgres_focus": "Fresh cluster after rebase. python3 -m pytest -q -rs -p no:cacheprovider services/source_ingestion/test_pg_store.py services/source_ingestion/test_postgres_store.py returned 0. 38 passed, 3 opt-in benchmarks skipped, no database availability skips. Both local teardown steps exited 0.",
+    "refresh": "Rebased on 80d18df9c6 and repeated both workflow contract suites, inventory and storage checks. The workflow, tests, source ingestion and shard runner were unchanged by the rebase. PR checks and independent review bind to the published head."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Existing Branch CI PR, push and promote dispatch triggers. Zero clusters for a docs-only answer, otherwise at most one per Smoke job reaching the database tests.",
+    "hosted_runtime": "0 product processes, files, bytes or database writes. No new job or recurring schedule.",
+    "local_size": "One directory including data and log. About 48 MB after initialization, 511 MB observed during the four shards (sample, not a maximum), 303 MB just before teardown. Directory absent after stop.",
+    "daily_growth": "For N qualifying jobs, up to N temporary clusters created, zero retained bytes/day. No upload, cache or volume.",
+    "cap": "One temporary directory, one cluster and server log, one application database. Startup 2 min including pg_ctl 45 s, tests 25 and 10 min, stop 1 min. Smoke has a 55 min total limit. Disk shared with the job on the standard runner, no separate reserved quota.",
+    "cleanup": "After both consumers pg_ctl fast stop waits up to 30 s, then removes only the generated directory. Failed or cancelled jobs rely on runner teardown. GitHub discards the VM at job end.",
+    "proposed_entry": {
+      "owner": "Branch CI / Smoke acceptance",
+      "kind": "ephemeral PostgreSQL test cluster",
+      "pattern": "$RUNNER_TEMP/smoke-pg.????????/",
+      "bound_proof": ".github/workflows/branch-ci.yml jobs.smoke and https://docs.github.com/en/actions/reference/runners/github-hosted-runners (14 GB standard SSD shared by all steps)"
+    }
+  },
+  "residual_findings": [
+    "RC4 delivery: Service suites (postgres) retains its separate 16-alpine service and isolated databases. Its pull failed three times in https://github.com/ajoe734/pantheon/actions/runs/50657111351/job/156312811583. The aggregator still rejects a failed leg.",
+    "Build-input reader inventory drift: 2 failed, 1 passed running the three existing guard tests. All 29 unaudited reader lines matched prior dev job https://github.com/ajoe734/pantheon/actions/runs/50707378858/job/156483380367. Unconditional placement test passed. Preserve the existing advisory annotation and route inventory maintenance to the delivery owner."
+  ]
+}
