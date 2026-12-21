@@ -1862,3 +1862,800 @@ def test_live_adapter_closeout(sandbox, monkeypatch, tmp_path, human):
     monkeypatch.setattr(merged_recovery.evidence, "verified_dev_deployment", lambda *a: receipt)
     result = merged_recovery.poll_taskstore(config(tmp_path), api.load_state(), {"workers":{}}, lambda: None)
     assert result["prior"]["status"] == ("done" if human else "review_approved"), result
+
+
+# ---------------------------------------------------------------------------
+# WP-U3: Registered execute-plans Dev repository support
+# ---------------------------------------------------------------------------
+
+def _enable_execute_plans(tmp_path, *, default_branch="dev", registered=True, repo_slug="ajoe734/execute-plans"):
+    fe_root = tmp_path / "execute-plans"
+    fe_root.mkdir(exist_ok=True)
+    path = api._live_supervisor_config_path()
+    cfg = json.loads(path.read_text())
+    repos = {"pantheon": {"repo": "ajoe734/pantheon", "local_path": str(api.STATUS_ROOT), "default_branch": "dev"}}
+    if registered:
+        repos["execute_plans"] = {
+            "repo": repo_slug,
+            "local_path": str(fe_root),
+            "default_branch": default_branch,
+        }
+    cfg["coordination"] = {"repositories": repos}
+    path.write_text(json.dumps(cfg))
+    return fe_root
+
+
+def _fe_scope_fixture(tmp_path, original, additions, *, brief="Extend plugin runtime", acceptance=None,
+                      requested=None, bridge=None, **task_overrides):
+    fe_root = _enable_execute_plans(tmp_path)
+    for raw in original + additions:
+        rel = raw.removeprefix("execute-plans:")
+        if rel.startswith("pantheon:") or rel.startswith("pantheon/") or rel.startswith("frontend-checkout:"):
+            continue
+        if rel.startswith("execute-plans/"):
+            rel = rel.removeprefix("execute-plans/")
+        target = fe_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+    task = row(
+        "FE-PLUGIN-120",
+        status="blocked",
+        waiting_for="Human/Ops",
+        target_repo="execute-plans",
+        artifacts=list(original),
+        brief=brief,
+        acceptance=acceptance if acceptance is not None else ["preserve plugin contract"],
+        **task_overrides,
+    )
+    if bridge is not None:
+        task["github_review_bridge"] = bridge
+    issue = dict(
+        task_id=task["id"],
+        owner=task["owner"],
+        task_generation=task.get("generation", 1),
+        message="request frontend scope files",
+        requested_artifacts=list(additions) if requested is None else list(requested),
+        status="open",
+        created_at=api.iso_now(),
+        waiting_for="Human/Ops",
+    )
+    return fe_root, task, issue, {"artifacts": list(original) + list(additions)}
+
+
+def _anchor_bridge(task_id="anchor-task", *, repo="ajoe734/pantheon", decision="anchor",
+                   pr=9107, pr_key="pr", head_sha="a" * 40, base="dev", head_branch=None, **extra):
+    bridge = {
+        "repository": repo,
+        "base": base,
+        "head_branch": head_branch if head_branch is not None else f"task/{task_id}",
+        pr_key: pr,
+    }
+    if decision is not None:
+        bridge["decision"] = decision
+    if head_sha is not None:
+        bridge["head_sha"] = head_sha
+    bridge.update(extra)
+    return bridge
+
+
+@pytest.mark.parametrize("original, additions, requested", [
+    (
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/PluginRuntime.ts", "execute-plans:src/agora/plugins/catalog.ts"],
+        None,
+    ),
+    (
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/PluginRuntime.test.tsx", "execute-plans:src/agora/plugins/__tests__/loader.test.ts"],
+        ["src/agora/plugins/PluginRuntime.test.tsx", "src/agora/plugins/__tests__/loader.test.ts"],
+    ),
+    (
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["src/agora/plugins/PluginRuntime.ts"],
+        ["execute-plans:src/agora/plugins/PluginRuntime.ts"],
+    ),
+    (
+        ["execute-plans:e2e/existing.spec.ts"],
+        ["execute-plans:e2e/agora-winner-branch-hosted.spec.ts"],
+        None,
+    ),
+], ids=["plugins-prefixed", "tests-bare-request", "bare-add-prefixed-request", "e2e-existing"])
+def test_execute_plans_scope_request_positive(sandbox, tmp_path, original, additions, requested):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(tmp_path, original, additions, requested=requested)
+    journal = sandbox(task, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        event, = events
+        assert event["type"] == "dev_plan_revised"
+        assert event["changes"]["artifacts"] == [original, changes["artifacts"]]
+        assert event["changes"]["status"] == ["blocked", "in_progress"]
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["artifacts"] == changes["artifacts"]
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert "waiting_for" not in saved["tasks"][0]
+    assert saved["blockers"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("field", ["brief", "acceptance"])
+def test_execute_plans_e2e_allowed_when_named_in_original_contract(sandbox, tmp_path, field):
+    sandbox()
+    e2e = "e2e/plugins-smoke.spec.ts"
+    kwargs = {field: f"Run execute-plans:{e2e} after update." if field == "brief" else [f"Verify {e2e}"]}
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        [f"execute-plans:{e2e}"],
+        **kwargs,
+    )
+    journal = sandbox(task, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    assert store.load_snapshot(journal)["state"]["tasks"][0]["artifacts"] == changes["artifacts"]
+
+
+def test_execute_plans_background_revision_and_cross_repo_dep(sandbox, tmp_path):
+    sandbox()
+    _enable_execute_plans(tmp_path)
+    fe_task = row("FE-1", target_repo="execute-plans", project="execute-plans",
+                  artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"])
+    be_task = row("BE-1", target_repo="pantheon", artifacts=["services/search/filter.py"])
+    journal = sandbox(fe_task, be_task)
+    with transaction() as (state, events):
+        revise(state, {"brief": "Align with BE contract", "next": "check schema", "depends_on": ["BE-1"]})
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    assert saved["depends_on"] == ["BE-1"] and saved["next"] == "check schema"
+    assert saved["brief"].endswith("Align with BE contract") and saved["generation"] == 2
+
+    # Background file addition to execute-plans is strictly forbidden.
+    refused(journal, {"artifacts": fe_task["artifacts"] + ["execute-plans:src/agora/plugins/PluginRuntime.ts"]})
+
+
+def test_execute_plans_admitted_bridge_plan(sandbox, monkeypatch, tmp_path):
+    from development_bridge import dev_bridge_dispatcher as dispatcher
+    from development_bridge import dev_bridge_signer as signer
+    from development_bridge.dev_bridge_models import DevTaskPacket, TaskDispatchRecord
+
+    sandbox()
+    _enable_execute_plans(tmp_path)
+    packet = DevTaskPacket(
+        packetId="fe-bridge", emittedAt=api.iso_now(), workClass="functional", mode="dev",
+        actor={"id": "fixture-source", "capabilities": ["assistant.dev.dispatch"]},
+        sourceConversationId="isolated", sourceTurnIds=["source"],
+        documents=[{"path": "docs/fe.md", "sourceRefs": ["fe"]}],
+        tasks=[dict(id="fe-src", owner="Codex", reviewer="Antigravity", title="Update FE plugin",
+                    targetRepo="execute-plans",
+                    artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+                    acceptance=["preserve contract"], summary="FE", phase="Development")],
+        constraints={"allowedRepos": ["execute-plans"], "requiresBranchPrMerge": True, "noDirectShellFromWeb": True},
+    )
+    keys = {"fixture": os.urandom(32)}
+    signed = signer.sign_packet(packet, key_id="fixture", key_store=keys)
+    monkeypatch.setenv(signer.PUBLIC_KEYS_ENV, signer.public_key_environment(keys))
+    state = api.default_state() | {"tasks": [], "blockers": [], "handoffs": []}
+    batch = dispatcher._materialization_batch_payload(signed)
+    api.verify_signed_dev_bridge_packet(batch, state=state)
+    with api.buffer_activity_events():
+        api.run_dev_bridge_materialize_batch(state, batch, commands={"assign": api.command_assign})
+    provenance = dispatcher._admission_provenance(signed)
+    del provenance["work_class"], provenance["operator_authorization_required"]
+    records = [TaskDispatchRecord(taskId=t.id, owner=t.owner, reviewer=t.reviewer)
+               .model_dump(mode="json", by_alias=True) for t in signed.tasks]
+    dispatcher.persist_admission_record(
+        repo_root=str(api.STATUS_ROOT), packet_id=signed.packet_id,
+        packet_digest=signer.packet_digest(signed), admitted_at=api.iso_now(),
+        dispatch_records=records, **provenance,
+    )
+    task = state["tasks"][0]
+    journal = sandbox(task)
+    with transaction() as (st, events):
+        revise(st, {"next": "verify plugin catalog"})
+        assert len(events) == 1
+        api.sync_all(st, refresh_views=False)
+    assert store.load_snapshot(journal)["state"]["tasks"][0]["next"] == "verify plugin catalog"
+
+
+@pytest.mark.parametrize("path", [
+    ".github/workflows/pfg-agora-journey-e2e-hosted-acceptance.yml",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "vite.config.ts",
+    "tsconfig.json",
+    "tsconfig.app.json",
+    ".env",
+    ".env.local",
+    "src/agora/plugins/auth.ts",
+    "src/agora/plugins/tokenStore.ts",
+    "src/agora/plugins/deployConfig.ts",
+    "e2e/deploy-check.spec.ts",
+    "e2e/auth.spec.ts",
+    "Dockerfile",
+    "crawl_final.mjs",
+    "src/agora/trading-room/Foo.tsx",
+    "src/management/pages/Users.tsx",
+    "src/agora/plugins/styles.css",
+    "e2e/nested/smoke.spec.ts",
+    "e2e/unrelated.spec.ts",
+])
+def test_execute_plans_blocked_and_out_of_subtree_paths(sandbox, tmp_path, path):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        [f"execute-plans:{path}"],
+    )
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+    refused(journal, changes)
+
+
+def test_execute_plans_top_level_src_cannot_enter_subdir(sandbox, tmp_path):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/a.ts"],
+        ["execute-plans:src/agora/plugins/catalog.ts"],
+    )
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("case", [
+    "fe_add_pantheon_colon",
+    "fe_add_pantheon_slash",
+    "fe_no_target_repo_mix",
+    "pantheon_add_fe",
+    "fe_alias_frontend_checkout",
+    "fe_alias_slash",
+    "fe_duplicate_rel",
+])
+def test_cross_repo_mixing_and_aliases_refused(sandbox, tmp_path, case):
+    sandbox()
+    fe_root = _enable_execute_plans(tmp_path)
+    (fe_root / "src/agora/plugins").mkdir(parents=True, exist_ok=True)
+    (fe_root / "src/agora/plugins/loaderMap.generated.ts").touch()
+    (fe_root / "src/agora/plugins/PluginRuntime.ts").touch()
+    (api.STATUS_ROOT / "services").mkdir(parents=True, exist_ok=True)
+    (api.STATUS_ROOT / "services/foo.py").touch()
+
+    if case == "pantheon_add_fe":
+        task = row("P-1", status="blocked", waiting_for="Human/Ops", target_repo="pantheon",
+                   artifacts=["services/foo.py"])
+        add = "execute-plans:src/agora/plugins/PluginRuntime.ts"
+    elif case == "fe_no_target_repo_mix":
+        task = row("FE-MIX", status="blocked", waiting_for="Human/Ops",
+                   artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"])
+        add = "pantheon:services/foo.py"
+    else:
+        task = row("FE-MIX", status="blocked", waiting_for="Human/Ops", target_repo="execute-plans",
+                   artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"])
+        add = {
+            "fe_add_pantheon_colon": "pantheon:services/foo.py",
+            "fe_add_pantheon_slash": "pantheon/services/foo.py",
+            "fe_alias_frontend_checkout": "frontend-checkout:src/agora/plugins/PluginRuntime.ts",
+            "fe_alias_slash": "execute-plans/src/agora/plugins/PluginRuntime.ts",
+            "fe_duplicate_rel": "src/agora/plugins/loaderMap.generated.ts",
+        }[case]
+    issue = dict(task_id=task["id"], owner=task["owner"], task_generation=1, message=add,
+                 requested_artifacts=[add], status="open", created_at=api.iso_now(), waiting_for="Human/Ops")
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, {"artifacts": task["artifacts"] + [add]}, resolve_scope=True)
+
+
+@pytest.mark.parametrize("case", [
+    "unregistered", "non_dev_branch", "staging_env", "main_target_branch",
+    "lean_engine", "prose_only", "missing_file", "symlink_file", "symlink_source",
+])
+def test_execute_plans_registration_and_file_integrity_refused(sandbox, tmp_path, case):
+    sandbox()
+    original = ["execute-plans:src/agora/plugins/loaderMap.generated.ts"]
+    additions = ["execute-plans:src/agora/plugins/PluginRuntime.ts"]
+    fe_root, task, issue, changes = _fe_scope_fixture(tmp_path, original, additions)
+    if case == "unregistered":
+        _enable_execute_plans(tmp_path, registered=False)
+    elif case == "non_dev_branch":
+        _enable_execute_plans(tmp_path, default_branch="main")
+    elif case == "staging_env":
+        task["environment"] = "staging"
+    elif case == "main_target_branch":
+        task["target_branch"] = "main"
+    elif case == "lean_engine":
+        task["target_repo"] = "lean_engine"
+    elif case == "prose_only":
+        issue.pop("requested_artifacts")
+        issue["message"] = additions[0]
+    elif case == "missing_file":
+        (fe_root / "src/agora/plugins/PluginRuntime.ts").unlink()
+    elif case == "symlink_file":
+        target = fe_root / "src/agora/plugins/PluginRuntime.ts"
+        target.unlink()
+        target.symlink_to(fe_root / "src/agora/plugins/loaderMap.generated.ts")
+    elif case == "symlink_source":
+        src = fe_root / "src/agora/plugins/loaderMap.generated.ts"
+        other = fe_root / "src/agora/plugins/real.ts"
+        other.touch()
+        src.unlink()
+        src.symlink_to(other)
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+
+
+# ---------------------------------------------------------------------------
+# WP-U4: Anchor / WIP PR scope expansion with immutable github_review_bridge
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("decision, pr_key", [
+    ("anchor", "pr"),
+    ("wip", "pr"),
+    (None, "pr"),
+    ("anchor", "pr_number"),
+])
+def test_anchor_pr_scope_request_positive(sandbox, monkeypatch, decision, pr_key):
+    original = [f"{TRADING}/factor_executor.py"]
+    additions = [f"{TRADING}/router.py"]
+    task, issue, changes = engineering_request(monkeypatch, original, additions)
+    bridge = _anchor_bridge(task["id"], decision=decision, pr_key=pr_key)
+    task["github_review_bridge"] = deepcopy(bridge)
+    journal = sandbox(task, blockers=[issue])
+    digest = api.task_mutation_cas_digest(task)
+    with transaction() as (state, events):
+        revise(state, changes, expected_sha256=digest, resolve_scope=True)
+        event, = events
+        assert event["type"] == "dev_plan_revised"
+        assert "github_review_bridge" not in event["changes"]
+        assert event["changes"]["status"] == ["blocked", "in_progress"]
+        assert event["changes"]["artifacts"] == [original, changes["artifacts"]]
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["github_review_bridge"] == bridge
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert "waiting_for" not in saved["tasks"][0]
+    assert saved["blockers"][0]["status"] == "resolved"
+    refused(journal, {"next": "stale"}, expected_sha256=digest, resolve_scope=True)
+
+
+def test_execute_plans_anchor_pr_scope_request_positive(sandbox, tmp_path):
+    sandbox()
+    original = ["execute-plans:src/agora/plugins/loaderMap.generated.ts"]
+    additions = [
+        "execute-plans:src/agora/plugins/PluginRuntime.ts",
+        "execute-plans:src/agora/plugins/catalog.ts",
+    ]
+    bridge = _anchor_bridge("FE-PLUGIN-120", repo="ajoe734/execute-plans", pr=1247, decision="anchor")
+    _, task, issue, changes = _fe_scope_fixture(tmp_path, original, additions, bridge=deepcopy(bridge))
+    journal = sandbox(task, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        event, = events
+        assert "github_review_bridge" not in event["changes"]
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]["tasks"][0]
+    assert saved["github_review_bridge"] == bridge
+    assert saved["artifacts"] == changes["artifacts"]
+    assert saved["generation"] == 2
+    assert saved["status"] == "in_progress"
+
+
+def test_anchor_pr_background_edit_refused(sandbox, monkeypatch):
+    task, issue, changes = engineering_request(
+        monkeypatch, [f"{TRADING}/factor_executor.py"], [f"{TRADING}/router.py"]
+    )
+    task["github_review_bridge"] = _anchor_bridge(task["id"])
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=False)
+    refused(journal, {"next": "background note"}, resolve_scope=False)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("review_decision_intent", {"nonce": "pending"}),
+    ("integration_receipt", {"result": "landed"}),
+    ("review_binding", {"pr": 9107}),
+    ("delivery_binding", {"pr": 9107}),
+    ("approved_head", "b" * 40),
+    ("review_file", "evidence.json"),
+    ("manual_hold", True),
+    ("operator_hold", True),
+])
+def test_anchor_pr_rejects_reserved_state(sandbox, monkeypatch, field, value):
+    task, issue, changes = engineering_request(
+        monkeypatch, [f"{TRADING}/factor_executor.py"], [f"{TRADING}/router.py"]
+    )
+    task["github_review_bridge"] = _anchor_bridge(task["id"])
+    task[field] = value
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("bad_bridge, waiting_for, status", [
+    (_anchor_bridge("consumer", decision="approve"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", decision="reopen"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", mode="pull_request_review"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", github_review_id=51), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", review_proof_ref="refs/tags/pantheon-review/approve/" + "a" * 40), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", intent_nonce="deadbeef"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", repo="ajoe734/execute-plans"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", head_branch="task/other"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", base="master"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", head_sha="not-a-sha"), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", pr=0), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", pr=True), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer", pr=None), "Human/Ops", "blocked"),
+    (_anchor_bridge("consumer"), "Codex", "blocked"),
+    (_anchor_bridge("consumer"), "Human/Ops", "todo"),
+])
+def test_anchor_pr_rejects_invalid_bridge_or_wait(sandbox, monkeypatch, bad_bridge, waiting_for, status):
+    task, issue, changes = engineering_request(
+        monkeypatch, [f"{TRADING}/factor_executor.py"], [f"{TRADING}/router.py"]
+    )
+    task["github_review_bridge"] = bad_bridge
+    task["waiting_for"] = waiting_for
+    task["status"] = status
+    issue["waiting_for"] = waiting_for
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_external_board_anchor_pr_scope_request(sandbox, monkeypatch, tmp_path):
+    board = manager(monkeypatch)
+    from plan import digest, revision
+
+    original = [f"{TRADING}/factor_executor.py"]
+    addition = f"{TRADING}/router.py"
+    task, _, _ = engineering_request(monkeypatch, original, [addition])
+    task["status"] = "in_progress"
+    task.pop("waiting_for", None)
+    bridge = _anchor_bridge(task["id"], decision="anchor", pr=9107)
+    task["github_review_bridge"] = deepcopy(bridge)
+    journal = sandbox(task)
+    live_path = api._live_supervisor_config_path()
+    live_cfg = json.loads(live_path.read_text())
+    live_cfg["branch_workflow"]["task_branch_prefix"] = "task/"
+    live_path.write_text(json.dumps(live_cfg))
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", task["owner"])
+        api.command_blocker(state, [task["id"], "need router", "Human/Ops", "artifact-contract", addition])
+        api.sync_all(state, refresh_views=False)
+    before = api.load_state()
+    plan = dict(
+        id=task["id"], include=[addition], resume=True, next="Update router",
+        reason="Anchor PR scope request",
+        cleared={"1-" + digest(before["blockers"][0])[:12]: "verified router sibling"},
+    )
+    result = board.commit(config(tmp_path), {task["id"]: revision(before, task["id"])}, [plan])
+    saved = store.load_snapshot(journal)["state"]
+    assert result[task["id"]] == saved["tasks"][0]
+    assert saved["tasks"][0]["github_review_bridge"] == bridge
+    assert saved["tasks"][0]["artifacts"] == original + [addition]
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["blockers"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("mixed_artifacts", [
+    ["execute-plans:src/agora/plugins/catalog.ts", "pantheon:services/example.py"],
+    ["execute-plans:src/agora/plugins/catalog.ts", "pantheon/services/example.py"],
+    ["execute-plans:src/agora/plugins/catalog.ts", "services/example.py"],
+], ids=["colon-pantheon", "slash-pantheon", "bare-pantheon"])
+def test_mixed_repo_task_without_target_repo_refused(sandbox, tmp_path, mixed_artifacts):
+    sandbox()
+    fe_root = _enable_execute_plans(tmp_path)
+    (fe_root / "src/agora/plugins").mkdir(parents=True, exist_ok=True)
+    (fe_root / "src/agora/plugins/catalog.ts").touch()
+    (fe_root / "src/agora/plugins/PluginRuntime.ts").touch()
+    (api.STATUS_ROOT / "services").mkdir(parents=True, exist_ok=True)
+    (api.STATUS_ROOT / "services/example.py").touch()
+
+    mixed = row("FE-MIXED", status="blocked", waiting_for="Human/Ops", artifacts=list(mixed_artifacts))
+    addition = "execute-plans:src/agora/plugins/PluginRuntime.ts"
+    issue = dict(
+        task_id=mixed["id"], owner=mixed["owner"], task_generation=1,
+        message="request plugin runtime", requested_artifacts=[addition],
+        status="open", created_at=api.iso_now(), waiting_for="Human/Ops",
+    )
+    journal = sandbox(mixed, blockers=[issue])
+    refused(journal, {"next": "next-only edit"})
+    refused(journal, {"brief": "brief-only edit"})
+    refused(journal, {"artifacts": ["execute-plans:src/agora/plugins/catalog.ts"]})
+    refused(journal, {"artifacts": list(mixed_artifacts) + [addition]}, resolve_scope=True)
+
+
+@pytest.mark.parametrize("consumer_repo, consumer_artifacts", [
+    ("pantheon", ["services/search/filter.py"]),
+    ("execute-plans", ["execute-plans:src/agora/plugins/loaderMap.generated.ts"]),
+], ids=["pantheon-consumer", "fe-consumer"])
+@pytest.mark.parametrize("mixed_artifacts", [
+    ["execute-plans:src/agora/plugins/catalog.ts", "pantheon:services/example.py"],
+    ["execute-plans:src/agora/plugins/catalog.ts", "services/example.py"],
+], ids=["prefixed-mixed", "bare-mixed"])
+def test_adding_mixed_repo_dependency_without_target_repo_refused(
+    sandbox, tmp_path, consumer_repo, consumer_artifacts, mixed_artifacts
+):
+    sandbox()
+    _enable_execute_plans(tmp_path)
+    consumer = row("consumer", target_repo=consumer_repo, artifacts=list(consumer_artifacts))
+    mixed = row("FE-MIXED-DEP", artifacts=list(mixed_artifacts))
+    journal = sandbox(consumer, mixed)
+    refused(journal, {"depends_on": [mixed["id"]]})
+
+
+@pytest.mark.parametrize("addition, peer_artifact", [
+    ("src/agora/plugins/catalog.ts", None),
+    ("src/agora/plugins/catalog.ts", "execute-plans:src/agora/plugins/catalog.ts"),
+    ("execute-plans:src/agora/plugins/catalog.ts", "execute-plans:src/agora/plugins/catalog.ts"),
+    ("execute-plans:src/agora/plugins/catalog.ts", "execute_plans:src/agora/plugins/catalog.ts"),
+], ids=[
+    "bare-no-peer",
+    "bare-with-hyphen-peer",
+    "prefixed-with-hyphen-peer",
+    "prefixed-with-underscore-peer",
+])
+def test_inferred_fe_task_bare_addition_and_writer_conflicts_refused(
+    sandbox, tmp_path, addition, peer_artifact
+):
+    sandbox()
+    fe_root = _enable_execute_plans(tmp_path)
+    (fe_root / "src/agora/plugins").mkdir(parents=True, exist_ok=True)
+    (fe_root / "src/agora/plugins/loaderMap.generated.ts").touch()
+    (fe_root / "src/agora/plugins/catalog.ts").touch()
+    task = row(
+        "FE-INFERRED", status="blocked", waiting_for="Human/Ops",
+        artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+    )
+    issue = dict(
+        task_id=task["id"], owner=task["owner"], task_generation=1,
+        message="request catalog", requested_artifacts=[addition],
+        status="open", created_at=api.iso_now(), waiting_for="Human/Ops",
+    )
+    rows = [task]
+    if peer_artifact is not None:
+        rows.append(row("FE-PEER", status="in_progress", artifacts=[peer_artifact]))
+    journal = sandbox(*rows, blockers=[issue])
+    refused(journal, {"artifacts": task["artifacts"] + [addition]}, resolve_scope=True)
+
+
+def test_inferred_fe_task_prefixed_addition_positive(sandbox, tmp_path):
+    sandbox()
+    fe_root = _enable_execute_plans(tmp_path)
+    (fe_root / "src/agora/plugins").mkdir(parents=True, exist_ok=True)
+    (fe_root / "src/agora/plugins/loaderMap.generated.ts").touch()
+    (fe_root / "src/agora/plugins/catalog.ts").touch()
+    addition = "execute-plans:src/agora/plugins/catalog.ts"
+    task = row(
+        "FE-INFERRED", status="blocked", waiting_for="Human/Ops",
+        artifacts=["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+    )
+    issue = dict(
+        task_id=task["id"], owner=task["owner"], task_generation=1,
+        message="request catalog", requested_artifacts=[addition],
+        status="open", created_at=api.iso_now(), waiting_for="Human/Ops",
+    )
+    journal = sandbox(task, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, {"artifacts": task["artifacts"] + [addition]}, resolve_scope=True)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert saved["blockers"][0]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("addition", [
+    "execute-plans:src/agora/plugins/catalog.ts",
+    "src/agora/plugins/catalog.ts",
+], ids=["prefixed-add", "bare-add"])
+@pytest.mark.parametrize("peer_target, peer_artifact", [
+    ("execute-plans", "execute_plans:src/agora/plugins/catalog.ts"),
+    (None, "execute_plans:src/agora/plugins/catalog.ts"),
+    ("execute-plans", "execute_plans/src/agora/plugins/catalog.ts"),
+    ("execute-plans", "frontend-checkout:src/agora/plugins/catalog.ts"),
+    ("execute-plans", "frontend-checkout/src/agora/plugins/catalog.ts"),
+    ("execute-plans", "src/agora/plugins/catalog.ts"),
+    ("execute_plans", "src/agora/plugins/catalog.ts"),
+], ids=[
+    "underscore-colon-with-target",
+    "underscore-colon-no-target",
+    "underscore-slash",
+    "frontend-checkout-colon",
+    "frontend-checkout-slash",
+    "bare-hyphen-target",
+    "bare-underscore-target",
+])
+def test_explicit_fe_writer_conflict_normalization(sandbox, tmp_path, addition, peer_target, peer_artifact):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        [addition],
+    )
+    peer_kwargs = {"artifacts": [peer_artifact]}
+    if peer_target is not None:
+        peer_kwargs["target_repo"] = peer_target
+    peer = row("FE-PEER", status="in_progress", **peer_kwargs)
+    journal = sandbox(task, peer, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_explicit_fe_catalog_guard_veto_with_underscore_alias(sandbox, tmp_path):
+    sandbox()
+    addition = "execute-plans:src/agora/plugins/catalog.ts"
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        [addition],
+    )
+    peer = row(
+        "FE-GUARDED",
+        status="todo",
+        target_repo="execute-plans",
+        artifacts=["execute_plans:src/agora/plugins/catalog.ts"],
+    )
+    peer["artifact_conflict_guard"] = {
+        "schema_version": 1,
+        "program_id": "wp-u3-test",
+        "catalog_sha256": "0" * 64,
+        "task_id": peer["id"],
+        "artifact_scope": [
+            {"repo": repo, "path": path}
+            for repo, path in sorted(api._normalized_task_artifact_scope(peer))
+        ],
+        "allowed_overlap_task_ids": [],
+    }
+    journal = sandbox(task, peer, blockers=[issue])
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
+    initial = [p.read_bytes() if p.exists() else None for p in files]
+    with transaction() as (state, events):
+        before = deepcopy(state)
+        with pytest.raises(ValueError, match="catalog veto"):
+            revise(state, changes, resolve_scope=True)
+        assert state == before and events == []
+    assert [p.read_bytes() if p.exists() else None for p in files] == initial
+
+
+@pytest.mark.parametrize("path, kwargs", [
+    ("src/agora/plugins/broker/policy.ts", {}),
+    ("src/agora/plugins/capital/policy.ts", {}),
+    ("src/agora/plugins/execution/policy.ts", {}),
+    ("src/agora/plugins/governance/policy.ts", {}),
+    ("src/agora/plugins/live_order/policy.ts", {}),
+    ("src/agora/plugins/live-order/policy.ts", {}),
+    ("src/agora/plugins/BrokerClient.ts", {}),
+    ("src/agora/plugins/GovernancePanel.tsx", {}),
+    ("e2e/broker.spec.ts", {"brief": "Run execute-plans:e2e/broker.spec.ts"}),
+    ("e2e/governance.spec.ts", {"acceptance": ["Verify e2e/governance.spec.ts"]}),
+], ids=[
+    "broker-policy",
+    "capital-policy",
+    "execution-policy",
+    "governance-policy",
+    "live-order-underscore",
+    "live-order-hyphen",
+    "broker-client",
+    "governance-panel",
+    "e2e-broker-named-in-brief",
+    "e2e-governance-named-in-acceptance",
+])
+def test_execute_plans_control_plane_paths_refused(sandbox, tmp_path, path, kwargs):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/PluginRuntime.ts"],
+        [f"execute-plans:{path}"],
+        **kwargs,
+    )
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+    refused(journal, changes, resolve_scope=False)
+
+
+@pytest.mark.parametrize("peer_target, peer_artifacts", [
+    ("frontend-checkout", ["src/agora/plugins/catalog.ts"]),
+    ("FRONTEND-CHECKOUT", ["src/agora/plugins/catalog.ts"]),
+    ("frontend-checkout/", ["src/agora/plugins/catalog.ts"]),
+    ("ajoe734/execute-plans", ["src/agora/plugins/catalog.ts"]),
+    ("pantheon+frontend-checkout", ["src/agora/plugins/catalog.ts"]),
+    ("unknown-legacy-fe", ["src/agora/plugins/catalog.ts"]),
+    ("pantheon+unknown-legacy-fe", ["src/agora/plugins/catalog.ts"]),
+    (None, [
+        "execute-plans:src/agora/plugins/other.ts",
+        "lean_engine:Algorithm.cs",
+        "src/agora/plugins/catalog.ts",
+    ]),
+], ids=[
+    "frontend-checkout-bare",
+    "frontend-checkout-upper",
+    "frontend-checkout-slash",
+    "slug-execute-plans",
+    "pantheon-plus-frontend-checkout",
+    "unknown-target-repo",
+    "pantheon-plus-unknown-target",
+    "ambiguous-multi-non-pantheon",
+])
+def test_fe_writer_conflict_legacy_and_ambiguous_target_repo_refused(
+    sandbox, tmp_path, peer_target, peer_artifacts
+):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/catalog.ts"],
+    )
+    peer_kwargs = {"artifacts": list(peer_artifacts)}
+    if peer_target is not None:
+        peer_kwargs["target_repo"] = peer_target
+    peer = row("FE-PEER", status="in_progress", **peer_kwargs)
+    journal = sandbox(task, peer, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+    if peer_target == "frontend-checkout":
+        saved = store.load_snapshot(journal)["state"]
+        assert saved["tasks"][0]["status"] == "blocked"
+        assert saved["tasks"][0].get("generation", 1) == 1
+        assert saved["blockers"][0]["status"] == "open"
+
+
+def test_fe_catalog_guard_veto_with_frontend_checkout_target(sandbox, tmp_path):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/catalog.ts"],
+    )
+    peer = row(
+        "FE-GUARDED",
+        status="todo",
+        target_repo="frontend-checkout",
+        artifacts=["src/agora/plugins/catalog.ts"],
+    )
+    peer["artifact_conflict_guard"] = {
+        "schema_version": 1,
+        "program_id": "wp-u3-test",
+        "catalog_sha256": "0" * 64,
+        "task_id": peer["id"],
+        "artifact_scope": [
+            {"repo": repo, "path": path}
+            for repo, path in sorted(api._normalized_task_artifact_scope(peer))
+        ],
+        "allowed_overlap_task_ids": [],
+    }
+    journal = sandbox(task, peer, blockers=[issue])
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
+    initial = [p.read_bytes() if p.exists() else None for p in files]
+    with transaction() as (state, events):
+        before = deepcopy(state)
+        with pytest.raises(SystemExit, match="artifact conflict guard rejected overlap: FE-PLUGIN-120 <-> FE-GUARDED"):
+            revise(state, changes, resolve_scope=True)
+        assert state == before and events == []
+    assert [p.read_bytes() if p.exists() else None for p in files] == initial
+
+
+def test_pantheon_peer_same_relpath_does_not_conflict_with_execute_plans(sandbox, tmp_path):
+    sandbox()
+    _, task, issue, changes = _fe_scope_fixture(
+        tmp_path,
+        ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
+        ["execute-plans:src/agora/plugins/catalog.ts"],
+    )
+    peer = row(
+        "BE-PEER",
+        status="in_progress",
+        target_repo="pantheon",
+        artifacts=["src/agora/plugins/catalog.ts"],
+    )
+    journal = sandbox(task, peer, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert len(events) == 1
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["artifacts"] == changes["artifacts"]
+    assert saved["tasks"][0]["status"] == "in_progress"
+    assert saved["tasks"][0]["generation"] == 2
+    assert saved["blockers"][0]["status"] == "resolved"

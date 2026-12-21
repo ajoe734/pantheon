@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-PLAN-U3U4-MULTIREPO-ANCHOR-20261221",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "scope": "WP-U3 and WP-U4 Pantheon side only (.orchestrator/rewrite/dev_plan.py, .orchestrator/rewrite/test_dev_plan.py, docs/operations/supervisor-dev-plan.md). External development-supervisor board.py changes are tracked separately. No runtime promotion, configuration, authority, CI workflow, or product changes.",
+  "specification": {
+    "pr": 9113,
+    "commit": "2ec759b77ff3a984dba75b64249c9b3827580754",
+    "path": "docs/operations/supervisor-autoworker-unblock-collaboration-20261221.md"
+  },
+  "base": "c84978b9749816c095c54c4d02f724ef2cc13543",
+  "tested_source_blobs": {
+    ".orchestrator/rewrite/dev_plan.py": "c6e5249bfd92a1b83303db6dc538bf1f5ea3ec85",
+    ".orchestrator/rewrite/test_dev_plan.py": "5b618a957ec294c56151a2d7233d2b7b76ed09e1",
+    "docs/operations/supervisor-dev-plan.md": "581b5d892d3dac642d48be29945b05fa5aa5acb9"
+  },
+  "isolation": {
+    "setup": "export PYTHONDONTWRITEBYTECODE=1 AI_NAME=Orchestrator; work=$(mktemp -d); py=$(timeout 80 python3 scripts/dev/provision_python_distribution.py --venv-dir \"$work/venv\" --print-python); cp \"$HOME/.local/share/development-supervisor/active/\"*.py \"$work/adapter/\"; cp \"$HOME/.local/share/development-supervisor/a2841d8cb1ce/\"*.py \"$work/legacy/\"; git archive HEAD scripts .orchestrator | tar -C \"$work/tree_final\" -xf -; cp .orchestrator/rewrite/{dev_plan,test_dev_plan}.py \"$work/tree_final/.orchestrator/rewrite/\"; git show efb6269901^:.orchestrator/rewrite/dev_plan.py > \"$work/tree_final/.orchestrator/rewrite/pre_9057.py\"",
+    "board_sha256": "b0c25b298c5afb9c11b8f32305993ae6f12a9992ab30e8a29e448c212c040a7e",
+    "plan_sha256": "33bcd2c6d099827a067c2f67b8bd0fb0eb3abb62c1900fe730bf259e022bcb06",
+    "legacy_board_sha256": "a37e832385ba5d321ac028e7ac4737c4b56097f4ff0a88c0c7071f6ceaac7fd8",
+    "historical_editor_blob": "2b23ee007c7e363af2e06bcaaf91e084d6b19327",
+    "note": "Current and historical adapter tests run in separate processes against disposable status, journal, runtime, and Git directories. Live TaskStore and development-supervisor state were not modified."
+  },
+  "validation": {
+    "commands": [
+      "DEV_PLAN_BOARD_DIR=\"$work/adapter\" timeout 150 \"$py\" -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'not legacy_board'",
+      "unset DEV_PLAN_BOARD_DIR; DEV_PLAN_LEGACY_BOARD_DIR=\"$work/legacy\" timeout 90 \"$py\" -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -k legacy_board"
+    ],
+    "exit": 0,
+    "current_and_historical_editor": {
+      "passed": 547,
+      "deselected": 3,
+      "duration_seconds": 93.77
+    },
+    "legacy_board": {
+      "passed": 3,
+      "deselected": 547,
+      "duration_seconds": 5.52
+    },
+    "total_passed": 550,
+    "failed": 0,
+    "skipped": 0,
+    "git_diff_check": "passed",
+    "review_fix_notes": "Addressed Codex WP-U3 reopen on PR #9132 head 3f16db84c8909e81fa5752d6b6bec7992639e79e (in addition to prior fixes from 3da6f3615d13025a1e716f8261d003510f38bdec): (1) expanded _FE_SENSITIVE_NAMES to _SENSITIVE_NAMES + _CONTROL_NAMES + ('live-order',) so _check_new_file_execute_plans rejects broker, capital, execution, governance, live_order, and live-order control-plane paths (including e2e paths even when named in brief/acceptance) for both resolve_scope=True and False; (2) added _LEGACY_WRITER_REPO_ALIASES, _writer_repo_id, and _repo_matches in _normalized_writer_scope/_overlaps/_validate_writers to canonicalize legacy target_repo aliases (including frontend-checkout, execute_plans, ajoe734/execute-plans, and multi-repo +/, splits) and fail closed (None repo marker) on ambiguous or unrecognized peer repository ownership (never retiring an ambiguous peer via directory handoff). Initial re-run passed 546/547; the single failure was in the new frontend-checkout catalog guard test expecting ValueError('catalog veto'), whereas api.enforce_artifact_conflict_admission caught the overlap first with SystemExit('artifact conflict guard rejected overlap: FE-PLUGIN-120 <-> FE-GUARDED'). Updated that assertion and re-ran clean 547+3 passing batches."
+  },
+  "coverage": [
+    "WP-U3: dev_plan.py reads registered {pantheon, execute_plans} Dev repositories from coordination.repositories (defaulting to pantheon when absent) and enforces default_branch='dev', environment='dev', target_branch='dev', and strict single-repo scope via _strict_task_repo_id across all existing/proposed/dependency artifacts (rejecting mixed execute-plans:+pantheon:/bare tasks without target_repo, bare additions on inferred FE tasks without top-level target_repo, and slash/legacy aliases such as frontend-checkout: or execute-plans/).",
+    "WP-U3: _check_new_file_execute_plans permanently blocks hidden/workflow paths (.github/**, .env*, .git/**), operational directories, package*.json, lockfiles, vite.config.*, tsconfig*.json, test/lint configs, Dockerfile*/docker-compose*, AGENTS.md, CODEOWNERS, cloudbuild.yaml, and auth/token/credential/secret/permission/rbac/signing/broker/capital/execution/governance/deploy/live_order/live-order names. Only structured scope_request=True allows existing same-feature-subtree src/**/*.ts(x) (with __tests__ mapped to its parent) and e2e/*.spec.ts (when e2e/ exists in original artifacts or original brief/acceptance names the exact path).",
+    "WP-U3: cross-repo dependency validation permits registered single-repo Dev tasks only; background non-file edits and admitted execute-plans dev_bridge tasks work while background execute-plans file additions are refused; _validate_writers uses registry-based _normalized_writer_scope and _repo_matches across colon, slash, execute_plans:, frontend-checkout:, bare, and legacy target_repo aliases (including frontend-checkout, ajoe734/execute-plans, and multi-repo +/, splits), failing closed on ambiguous/unrecognized peer ownership while preserving cross-repo isolation for explicit pantheon peers (with negative transaction tests verifying zero state/audit/disk mutation and catalog veto).",
+    "WP-U4: resolve_scope=True allows scope expansion on blocked Human/Ops tasks carrying an unreviewed anchor/WIP github_review_bridge (mode != pull_request_review, decision in {None, '', 'anchor', 'wip'}, no github_review_id/review_proof_ref/intent_nonce, matching repo/base/head_branch, optional 40-hex head_sha, positive int pr or pr_number) with no review_decision_intent, integration_receipt, or reserved bindings. Atomically increments generation, resolves the blocker, resumes in_progress, and enforces github_review_bridge immutability (excluded from dev_plan_revised diff). Includes external board.py integration test for Pantheon anchor PR scope requests."
+  ],
+  "runtime_budget": "No new recurring jobs, no product-host writes, no new persistent writers, and no new file types. Each successful revision continues to emit one existing dev_plan_revised audit event (capped at 1 MiB) plus existing V2 TaskStore records; N edits/day produce N events up to N MiB payload. Existing 5 MiB activity-log rotation keeps the latest 1000 lines, and existing archive/journal retention applies. Isolated test artifacts live under worker TMPDIR.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "External ~/.local/share/development-supervisor/active/board.py:16 defines REGISTERED_DEV_REPOS = ('pantheon', 'execute-plans'), whereas Pantheon's multi_repo_registry.validate_task_repository_scope returns canonical 'execute_plans' (underscore). Until the external development-supervisor repo aligns that constant or normalizes repo IDs, end-to-end board.py execute-plans anchor/scope calls through validate_task_repository_scope will reject 'execute_plans'. External development-supervisor changes are out of scope for this Pantheon task and tracked separately."
+  ]
+}
