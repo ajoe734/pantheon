@@ -3658,3 +3658,55 @@ def test_paper_book_readback_ledger_facts_parity_and_bounds():
     assert bt_oc["ledger_pnl_status"] == "unavailable"
     assert bt_oc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
     assert bt_oc["realized_pnl"] is None and bt_oc["currency"] is None
+
+    # R3: stale provisioned_book.runtime_binding_id vs embedded runtime_binding.runtime_binding_id="rb-new"
+    stale_book_conflict = {
+        **book_record,
+        "runtime_binding_id": binding_id,
+        "runtime_binding": {**binding, "runtime_binding_id": "rb-new"},
+    }
+    rb_conflict_book = build_trader_paper_book_readback(
+        store=_EmptyStore(),
+        decision_lock_owner=_NoLockOwner(),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        broker_order_client=_StubBroker(),
+        binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _FlatRS()),
+        paper_book_reader=lambda *_a, **_kw: stale_book_conflict,
+        utc_now=lambda: snap,
+    )["binding_telemetry"]
+    assert rb_conflict_book["available"] is False
+    assert rb_conflict_book["ledger_pnl_status"] == "unavailable"
+    assert rb_conflict_book["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert rb_conflict_book["realized_pnl"] is None and rb_conflict_book["pnl"] is None
+
+    # R3: raw currency conflict, obs self-conflict, and future obs cutoff
+    raw_curr_conflict = {**flat_raw, "currency": "USD", "pnl_currency": "TWD"}
+    bt_rc = _readback(raw_curr_conflict)["binding_telemetry"]
+    assert bt_rc["ledger_pnl_status"] == "unavailable"
+    assert bt_rc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert bt_rc["realized_pnl"] is None and bt_rc["currency"] is None
+
+    obs_self_conflict = {
+        **flat_raw,
+        "quarter_equity_observations": [
+            {**flat_raw["quarter_equity_observations"][0], "currency": "TWD", "pnl_currency": "USD"}
+        ],
+    }
+    bt_osc = _readback(obs_self_conflict)["binding_telemetry"]
+    assert bt_osc["ledger_pnl_status"] == "unavailable"
+    assert bt_osc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert bt_osc["realized_pnl"] is None and bt_osc["currency"] is None
+
+    no_curr_obs = {
+        k: v for k, v in flat_raw.items() if k not in ("_currency_by_symbol", "currency", "pnl_currency", "pnl_at", "pnl_as_of")
+    }
+    no_curr_obs["ledger_fill_count"] = 3
+    no_curr_obs["quarter_equity_observations"] = [
+        {k: v for k, v in flat_raw["quarter_equity_observations"][0].items() if k != "currency"},
+        {**flat_raw["quarter_equity_observations"][0], "as_of": "2026-12-12T04:00:00Z", "currency": "TWD"},
+    ]
+    bt_fc = _readback(no_curr_obs)["binding_telemetry"]
+    assert bt_fc["ledger_pnl_status"] == "unavailable"
+    assert bt_fc["ledger_pnl_unavailable_reason"] == "no_currency_fact"
+    assert bt_fc["realized_pnl"] is None and bt_fc["currency"] is None

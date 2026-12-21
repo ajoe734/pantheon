@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from services.agora.shadow_mode import DEFAULT_CONFIDENCE, DISPLAY_LABELS
 from services.control_plane.bff.agora.performance.service import (
+    collect_expected_account_currencies,
     read_agora_ledger_pnl_facts,
     resolve_ledger_position_pnl_detail,
 )
@@ -1022,10 +1023,24 @@ def build_trader_paper_book_readback(
         else {}
     )
     active_capital_pool_id = _clean((provisioned_book or {}).get("capital_pool_id"))
+    book_runtime_bid = _clean((provisioned_book or {}).get("runtime_binding_id"))
+    book_legacy_bid = _clean((provisioned_book or {}).get("binding_id"))
+    embedded_runtime_bid = _clean(provisioned_binding.get("runtime_binding_id"))
+    embedded_legacy_bid = _clean(provisioned_binding.get("binding_id"))
+    embedded_bid = binding_id_of(provisioned_binding)
+    explicit_provisioned_binding_ids = {
+        val
+        for val in (
+            book_runtime_bid,
+            book_legacy_bid,
+            embedded_runtime_bid,
+            embedded_legacy_bid,
+            embedded_bid,
+        )
+        if val
+    }
     active_runtime_binding_id = _clean(
-        (provisioned_book or {}).get("runtime_binding_id")
-        or (provisioned_book or {}).get("binding_id")
-        or binding_id_of(provisioned_binding)
+        embedded_bid or book_runtime_bid or book_legacy_bid
     )
     active_runtime_id = _clean((provisioned_book or {}).get("runtime_id"))
     active_persona_capital_binding_id = _clean(
@@ -1581,16 +1596,31 @@ def build_trader_paper_book_readback(
     starting_receipt = starting_capital if isinstance(starting_capital, Mapping) else {}
     binding = (provisioned_book or {}).get("runtime_binding")
     binding = binding if isinstance(binding, Mapping) else {}
-    expected_currency = _clean(starting_receipt.get("currency") or (provisioned_book or {}).get("currency")) or "TWD"
+    explicit_expected_currencies = collect_expected_account_currencies(
+        starting_receipt,
+        provisioned_book,
+        binding,
+        binding.get("metadata") if isinstance(binding.get("metadata"), Mapping) else None,
+        (provisioned_book or {}).get("capital_pool") if isinstance((provisioned_book or {}).get("capital_pool"), Mapping) else None,
+        (provisioned_book or {}).get("persona_capital_binding") if isinstance((provisioned_book or {}).get("persona_capital_binding"), Mapping) else None,
+    )
+    if len(explicit_expected_currencies) == 1:
+        expected_currency: Optional[str] = next(iter(explicit_expected_currencies))
+    elif len(explicit_expected_currencies) > 1:
+        expected_currency = None
+    else:
+        expected_currency = _clean(starting_receipt.get("currency") or (provisioned_book or {}).get("currency")) or "TWD"
 
     ledger_pnl = read_agora_ledger_pnl_facts(
         telemetry_summary,
         expected_tenant_id=clean_tenant,
         expected_runtime_id=active_runtime_id,
         expected_binding_id=active_runtime_binding_id,
+        expected_binding_ids=explicit_provisioned_binding_ids or None,
         expected_capital_pool_id=active_capital_pool_id,
         expected_persona_id=active_servant_persona_id,
         expected_currency=expected_currency,
+        expected_currencies=explicit_expected_currencies or ([expected_currency] if expected_currency else None),
         snapshot_at=now_iso,
     )
 

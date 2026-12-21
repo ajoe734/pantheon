@@ -3457,3 +3457,391 @@ def test_review_r2_missing_mark_price_rejects_unrealized_pnl_and_preserves_net_r
     assert rb_p["unrealized_pnl"] is None
     assert rb_p["pnl_status"] == "unavailable"
     assert rb_p["pnl_unavailable_reason"] == "mark_price_unavailable"
+
+
+def test_review_r3_position_pool_conflict_never_attributes_account_pnl_to_other_pool() -> None:
+    """PR #9103 R3 Finding 1: position capital_pool_id/pool_id conflict must never attribute account PnL."""
+    import copy
+    from services.control_plane.bff.agora.performance import service as perf
+    from services.telemetry.test_runtime_summary_ledger_book import ROW_2330
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+    base = _build_real_ledger_summary(
+        gross_realized=0.0,
+        total_costs=30.495,
+        rows=(ROW_2330,),
+        total_pnl=69.505,
+        fill_count=1,
+        mark_price=2150.0,
+        cash=78_569.505,
+    )
+
+    def _pm12_pool(raw_telem: dict, *, pool_filter: str | None = None) -> dict:
+        sources = {
+            "tenant_id": tenant_id,
+            "runtime_bindings": [binding],
+            "plans_by_id": {},
+            "bindings_by_id": {},
+            "pools_by_id": {pool_id: {"name": "Parity Pool"}, "another-pool": {"name": "Other Pool"}},
+            "personas_by_id": {persona_id: {"persona_id": persona_id, "tenant_id": tenant_id}},
+            "telemetry_by_runtime_id": {runtime_id: raw_telem},
+        }
+        return perf.pm12_performance_attribution_response(
+            period="latest",
+            tenant_id=tenant_id,
+            capital_pool_id=pool_filter,
+            sources_fn=lambda _t: sources,
+            utc_now=lambda: snap,
+            dimensions=["pool"],
+            page_size=10,
+            page_token=None,
+        )["data"]
+
+    # Baseline unmutated: another-pool query is empty
+    baseline_other = _pm12_pool(base, pool_filter="another-pool")
+    assert baseline_other["items"] == []
+    assert baseline_other["summary"]["total_pnl"] is None
+    assert baseline_other["summary"]["ledger_pnl_status"] == "unavailable"
+
+    for pool_key in ("capital_pool_id", "pool_id"):
+        mutated = copy.deepcopy(base)
+        mutated["positions"][0][pool_key] = "another-pool"
+
+        other_data = _pm12_pool(mutated, pool_filter="another-pool")
+        assert other_data["items"] == []
+        assert other_data["summary"]["total_pnl"] is None
+        assert other_data["summary"]["realized_pnl"] is None
+        assert other_data["summary"]["unrealized_pnl"] is None
+        assert other_data["summary"]["ledger_pnl_status"] == "unavailable"
+
+        for pf in (None, pool_id):
+            data = _pm12_pool(mutated, pool_filter=pf)
+            assert "another-pool" not in {item["dimension_key"] for item in data["items"]}
+            s = data["summary"]
+            assert s["total_pnl"] is None
+            assert s["realized_pnl"] is None
+            assert s["unrealized_pnl"] is None
+            assert s["ledger_pnl_status"] == "unavailable"
+            assert s["ledger_pnl_unavailable_reason"] == "account_pool_mismatch"
+
+        _mgmt, _pm12, ti, readback = _r2_run_all_readers(binding, mutated, snap=snap)
+        bt = readback["binding_telemetry"]
+        assert ti["status"] == "unavailable"
+        assert ti["ledger_pnl_status"] == "unavailable"
+        assert ti["ledger_pnl_unavailable_reason"] == "account_pool_mismatch"
+        assert ti["pnl"] is None and ti["realized_pnl"] is None and ti["unrealized_pnl"] is None
+        assert bt["available"] is False
+        assert bt["ledger_pnl_status"] == "unavailable"
+        assert bt["ledger_pnl_unavailable_reason"] == "account_pool_mismatch"
+        assert bt["pnl"] is None and bt["realized_pnl"] is None and bt["unrealized_pnl"] is None
+
+
+def test_review_r3_readback_cross_checks_provisioned_book_and_embedded_runtime_binding() -> None:
+    """PR #9103 R3 Finding 2: stale provisioned_book.runtime_binding_id vs embedded runtime_binding must reject."""
+    binding_new = {
+        "runtime_id": "rt-parity-1",
+        "runtime_binding_id": "rb-new",
+        "persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": "tenant-parity",
+    }
+    old_raw = _build_real_ledger_summary(
+        binding_id="rb-parity-1",
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+    )
+    new_raw = _build_real_ledger_summary(
+        binding_id="rb-new",
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+    )
+    conflicting_book = {
+        "tenant_id": "tenant-parity",
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_binding_id": "rb-parity-1",
+        "runtime_id": "rt-parity-1",
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding_new,
+    }
+
+    mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding_new, old_raw, book_record=conflicting_book)
+    pm12_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert mgmt["valuation_status"] == "binding_mismatch" and mgmt["pnl"] is None
+    assert pm12_sum["ledger_pnl_status"] == "unavailable" and pm12_sum["total_pnl"] is None
+    assert ti["ledger_pnl_status"] == "unavailable" and ti["pnl"] is None
+    assert bt["available"] is False
+    assert bt["pnl"] is None and bt["realized_pnl"] is None and bt["unrealized_pnl"] is None
+    assert bt["ledger_pnl_status"] == "unavailable"
+    assert bt["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert bt["unavailable_reason"] == "binding_mismatch"
+
+    # Converse: even if telemetry matches rb-new, stale provisioned_book.runtime_binding_id must still fail closed.
+    _mgmt2, _pm12_2, _ti2, rb_converse = _r2_run_all_readers(binding_new, new_raw, book_record=conflicting_book)
+    bt2 = rb_converse["binding_telemetry"]
+    assert bt2["available"] is False
+    assert bt2["pnl"] is None and bt2["realized_pnl"] is None and bt2["unrealized_pnl"] is None
+    assert bt2["ledger_pnl_status"] == "unavailable"
+    assert bt2["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert bt2["unavailable_reason"] == "binding_mismatch"
+
+
+def test_review_r3_currency_resolution_respects_snapshot_at_cutoff() -> None:
+    """PR #9103 R3 Finding 3: future observations after snapshot_at must not alter currency resolution."""
+    import copy
+
+    snap = "2026-12-12T03:00:00Z"
+    binding = {
+        "runtime_id": "rt-parity-1",
+        "runtime_binding_id": "rb-parity-1",
+        "persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": "tenant-parity",
+    }
+    book_record = {
+        "tenant_id": "tenant-parity",
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": "persona-parity",
+        "capital_pool_id": "pool-parity",
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_binding_id": "rb-parity-1",
+        "runtime_id": "rt-parity-1",
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding,
+    }
+
+    # 3a: 02:00 observation has no currency and no pnl_at; adding 04:00 TWD obs must stay no_currency_fact.
+    no_curr = _build_real_ledger_summary(
+        gross_realized=100.0,
+        total_costs=5.0,
+        rows=(),
+        total_pnl=95.0,
+        currency=None,
+        event_time="2026-12-12T02:00:00Z",
+    )
+    no_curr.pop("pnl_at", None)
+    no_curr.pop("pnl_as_of", None)
+
+    for variant in (
+        no_curr,
+        {
+            **copy.deepcopy(no_curr),
+            "quarter_equity_observations": [
+                *copy.deepcopy(no_curr["quarter_equity_observations"]),
+                {
+                    "runtime_id": "rt-parity-1",
+                    "binding_id": "rb-parity-1",
+                    "status": "known",
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "as_of": "2026-12-12T04:00:00Z",
+                    "initial_cash": 100_000.0,
+                    "equity": 100_095.0,
+                    "pnl": 95.0,
+                    "cash": 100_095.0,
+                    "fill_count": 1,
+                    "currency": "TWD",
+                    "period_start_at": "2026-10-01T00:00:00Z",
+                },
+            ],
+        },
+    ):
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, variant, snap=snap, book_record=book_record)
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        assert pm_sum["ledger_pnl_status"] == "unavailable"
+        assert pm_sum["ledger_pnl_unavailable_reason"] == "no_currency_fact"
+        assert pm_sum["currency"] is None and pm_sum["realized_pnl"] is None and pm_sum["unrealized_pnl"] is None and pm_sum["total_pnl"] is None
+        assert ti["ledger_pnl_status"] == "unavailable"
+        assert ti["ledger_pnl_unavailable_reason"] == "no_currency_fact"
+        assert ti["currency"] is None and ti["realized_pnl"] is None and ti["unrealized_pnl"] is None and ti["pnl"] is None
+        assert bt["ledger_pnl_status"] == "unavailable"
+        assert bt["ledger_pnl_unavailable_reason"] == "no_currency_fact"
+        assert bt["currency"] is None and bt["realized_pnl"] is None and bt["unrealized_pnl"] is None and bt["pnl"] is None
+
+    # 3b: 02:00 TWD obs + 04:00 USD obs (no top-level currency/pnl_at) must remain available TWD 95.
+    twd_only_obs = copy.deepcopy(no_curr)
+    twd_only_obs["quarter_equity_observations"][0]["currency"] = "TWD"
+    twd_only_obs["quarter_equity_observations"].append(
+        {
+            "runtime_id": "rt-parity-1",
+            "binding_id": "rb-parity-1",
+            "status": "known",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "as_of": "2026-12-12T04:00:00Z",
+            "initial_cash": 100_000.0,
+            "equity": 100_095.0,
+            "pnl": 95.0,
+            "cash": 100_095.0,
+            "fill_count": 1,
+            "currency": "USD",
+            "period_start_at": "2026-10-01T00:00:00Z",
+        }
+    )
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, twd_only_obs, snap=snap, book_record=book_record)
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    assert pm_sum["ledger_pnl_status"] == "available" and pm_sum["currency"] == "TWD"
+    assert pm_sum["realized_pnl"] == 95.0 and pm_sum["unrealized_pnl"] == 0.0 and pm_sum["total_pnl"] == 95.0
+    assert ti["ledger_pnl_status"] == "available" and ti["currency"] == "TWD"
+    assert ti["realized_pnl"] == 95.0 and ti["unrealized_pnl"] == 0.0 and ti["pnl"] == 95.0
+    assert bt["ledger_pnl_status"] == "available" and bt["currency"] == "TWD"
+    assert bt["realized_pnl"] == 95.0 and bt["unrealized_pnl"] == 0.0 and bt["pnl"] == 95.0
+
+
+def test_review_r3_conflicting_currency_sources_and_expected_account_currency() -> None:
+    """PR #9103 R3 Finding 4: reject conflicting raw/obs currency sources and expected account currency mismatch."""
+    import copy
+    from services.control_plane.bff.agora.interaction.provider import hydrate_persona_operating_context
+    from services.control_plane.bff.agora.performance import service as perf
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+
+    base_binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+    base_book = {
+        "tenant_id": tenant_id,
+        "agora_user_id": "trader-parity",
+        "servant_persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "persona_capital_binding_id": "pcb-parity",
+        "runtime_binding_id": binding_id,
+        "runtime_id": runtime_id,
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": base_binding,
+    }
+
+    # 4a: raw.currency=USD vs raw.pnl_currency=TWD and obs.currency=TWD
+    raw_conflict = _build_real_ledger_summary(
+        gross_realized=100.0, total_costs=5.0, rows=(), total_pnl=95.0, currency="TWD"
+    )
+    raw_conflict["currency"] = "USD"
+    raw_conflict["pnl_currency"] = "TWD"
+
+    # 4b: observation itself has currency=TWD vs pnl_currency=USD
+    obs_self_conflict = _build_real_ledger_summary(
+        gross_realized=100.0, total_costs=5.0, rows=(), total_pnl=95.0, currency="TWD"
+    )
+    obs_self_conflict["quarter_equity_observations"][0]["currency"] = "TWD"
+    obs_self_conflict["quarter_equity_observations"][0]["pnl_currency"] = "USD"
+
+    for bad_raw in (raw_conflict, obs_self_conflict):
+        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(
+            base_binding, bad_raw, snap=snap, book_record=base_book
+        )
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        assert pm_sum["ledger_pnl_status"] == "unavailable"
+        assert pm_sum["currency"] is None and pm_sum["realized_pnl"] is None and pm_sum["unrealized_pnl"] is None and pm_sum["total_pnl"] is None
+        assert pm_sum["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+        assert ti["ledger_pnl_status"] == "unavailable"
+        assert ti["currency"] is None and ti["realized_pnl"] is None and ti["unrealized_pnl"] is None and ti["pnl"] is None
+        assert ti["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+        assert bt["ledger_pnl_status"] == "unavailable"
+        assert bt["currency"] is None and bt["realized_pnl"] is None and bt["unrealized_pnl"] is None and bt["pnl"] is None
+        assert bt["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+
+    # 4c: account expected currency TWD (binding + pool + starting_capital) vs consistent USD telemetry
+    usd_raw = _build_real_ledger_summary(
+        gross_realized=100.0, total_costs=5.0, rows=(), total_pnl=95.0, currency="USD"
+    )
+    twd_binding = {**base_binding, "currency": "TWD"}
+    twd_book = {**base_book, "runtime_binding": twd_binding}
+    _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(
+        twd_binding, usd_raw, snap=snap, book_record=twd_book
+    )
+    pm_sum = pm12_resp["data"]["summary"]
+    bt = readback["binding_telemetry"]
+    for label, res_pnl, res_curr, res_status, res_reason in (
+        ("pm12", pm_sum["total_pnl"], pm_sum["currency"], pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"]),
+        ("provider", ti["pnl"], ti["currency"], ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"]),
+        ("readback", bt["pnl"], bt["currency"], bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"]),
+    ):
+        assert res_pnl is None, f"{label} leaked pnl={res_pnl}"
+        assert res_curr is None, f"{label} leaked currency={res_curr}"
+        assert res_status == "unavailable", f"{label} status={res_status}"
+        assert res_reason == "currency_mismatch", f"{label} reason={res_reason}"
+
+    # Pool-only expected currency TWD (no binding["currency"]) vs USD telemetry
+    sources_pool_twd = {
+        "tenant_id": tenant_id,
+        "runtime_bindings": [base_binding],
+        "plans_by_id": {},
+        "bindings_by_id": {},
+        "pools_by_id": {pool_id: {"name": "Parity Pool", "currency": "TWD"}},
+        "personas_by_id": {persona_id: {"persona_id": persona_id, "tenant_id": tenant_id}},
+        "telemetry_by_runtime_id": {runtime_id: copy.deepcopy(usd_raw)},
+    }
+    pm_pool_sum = perf.pm12_performance_attribution_response(
+        period="latest",
+        tenant_id=tenant_id,
+        sources_fn=lambda _t: sources_pool_twd,
+        utc_now=lambda: snap,
+        dimensions=["runtime"],
+        page_size=10,
+        page_token=None,
+    )["data"]["summary"]
+    assert pm_pool_sum["ledger_pnl_status"] == "unavailable"
+    assert pm_pool_sum["currency"] is None and pm_pool_sum["total_pnl"] is None
+    assert pm_pool_sum["ledger_pnl_unavailable_reason"] == "currency_mismatch"
+
+    class _PoolStore:
+        def list_runtime_bindings(self):
+            return [base_binding]
+
+        def get_telemetry_summary(self, rid):
+            return copy.deepcopy(usd_raw) if rid == runtime_id else None
+
+        def get_capital_pool(self, pid):
+            return {"pool_id": pool_id, "currency": "TWD"} if pid == pool_id else None
+
+        def read_persona_operating_episodes(self, *_a, **_kw):
+            return {"status": "empty", "episodes": [], "episode_count": 0, "open_episode_count": 0}
+
+    ti_pool = hydrate_persona_operating_context(
+        persona={"persona_id": persona_id, "tenant_id": tenant_id, "lifecycle_state": "paper_running"},
+        read_store=_PoolStore(),
+        tenant_id=tenant_id,
+        captured_at=snap,
+        evidence_cutoff=snap,
+        authorization=None,
+    )["telemetry_and_positions"]
+    assert ti_pool["ledger_pnl_status"] == "unavailable"
+    assert ti_pool["currency"] is None and ti_pool["pnl"] is None
+    assert ti_pool["ledger_pnl_unavailable_reason"] == "currency_mismatch"

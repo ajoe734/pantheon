@@ -1672,3 +1672,52 @@ def test_grounding_packet_ledger_facts_parity_and_bounds():
     assert ti_oc["ledger_pnl_status"] == "unavailable"
     assert ti_oc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
     assert ti_oc["realized_pnl"] is None and ti_oc["currency"] is None
+
+    # R3: raw currency vs pnl_currency, obs currency vs pnl_currency, future obs cutoff, expected binding/pool currency mismatch
+    raw_curr_conflict = copy.deepcopy(open_raw)
+    raw_curr_conflict["currency"] = "USD"
+    raw_curr_conflict["pnl_currency"] = "TWD"
+    ti_rc = _grounding(raw_curr_conflict)
+    assert ti_rc["ledger_pnl_status"] == "unavailable"
+    assert ti_rc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert ti_rc["realized_pnl"] is None and ti_rc["currency"] is None
+
+    obs_self_conflict = copy.deepcopy(open_raw)
+    obs_self_conflict["quarter_equity_observations"][0]["pnl_currency"] = "USD"
+    ti_osc = _grounding(obs_self_conflict)
+    assert ti_osc["ledger_pnl_status"] == "unavailable"
+    assert ti_osc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert ti_osc["realized_pnl"] is None and ti_osc["currency"] is None
+
+    future_curr_raw = _summary(currency=None)
+    future_curr_raw["ledger_fill_count"] = 2
+    future_curr_raw.pop("pnl_at", None)
+    future_curr_raw.pop("pnl_as_of", None)
+    future_curr_raw["quarter_equity_observations"].append({
+        **future_curr_raw["quarter_equity_observations"][0],
+        "as_of": "2026-12-12T04:00:00Z",
+        "currency": "TWD",
+    })
+    ti_fc = _grounding(future_curr_raw)
+    assert ti_fc["ledger_pnl_status"] == "unavailable"
+    assert ti_fc["ledger_pnl_unavailable_reason"] == "no_currency_fact"
+    assert ti_fc["realized_pnl"] is None and ti_fc["currency"] is None
+
+    usd_raw = _summary(currency="USD")
+    pool_twd_store_cls = type("_PoolTwdStore", (), {
+        "list_runtime_bindings": lambda self: [{**binding, "currency": "TWD"}],
+        "get_telemetry_summary": lambda self, rid: usd_raw if rid == runtime_id else None,
+        "get_capital_pool": lambda self, pid: {"pool_id": pool_id, "currency": "TWD"} if pid == pool_id else None,
+        "read_persona_operating_episodes": lambda self, *_a, **_kw: {"status": "empty", "episodes": [], "episode_count": 0, "open_episode_count": 0},
+    })
+    ti_exp = hydrate_persona_operating_context(
+        persona={"persona_id": persona_id, "tenant_id": tenant_id, "lifecycle_state": "paper_running"},
+        read_store=pool_twd_store_cls(),
+        tenant_id=tenant_id,
+        captured_at=snap,
+        evidence_cutoff=snap,
+        authorization=None,
+    )["telemetry_and_positions"]
+    assert ti_exp["ledger_pnl_status"] == "unavailable"
+    assert ti_exp["ledger_pnl_unavailable_reason"] == "currency_mismatch"
+    assert ti_exp["realized_pnl"] is None and ti_exp["pnl"] is None and ti_exp["currency"] is None

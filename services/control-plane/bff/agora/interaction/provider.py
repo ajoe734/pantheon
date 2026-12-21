@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Literal, Mapping, Optional
 from pydantic import BaseModel, Field, model_validator
 
 from services.control_plane.bff.agora.performance.service import (
+    collect_expected_account_currencies,
+    explicit_binding_ids_of,
     read_agora_ledger_pnl_facts,
     resolve_ledger_position_pnl_detail,
 )
@@ -713,6 +715,42 @@ def hydrate_persona_operating_context(
     telemetry_not_provided: List[str] = []
     telemetry_pos_refs: List[str] = []
     active_binding_id = binding_id_of(active_rb) if isinstance(active_rb, Mapping) else ""
+    active_binding_ids = explicit_binding_ids_of(active_rb)
+    active_pool_id = str(runtime_binding_info.get("capital_pool_id") or "").strip()
+    active_pool_record: Optional[Mapping[str, Any]] = None
+    if active_pool_id and read_store is not None:
+        if callable(getattr(read_store, "get_capital_pool", None)):
+            try:
+                candidate_pool = read_store.get_capital_pool(active_pool_id)
+                if isinstance(candidate_pool, Mapping):
+                    active_pool_record = candidate_pool
+            except Exception:
+                active_pool_record = None
+        elif callable(getattr(read_store, "list_capital_pools", None)):
+            try:
+                for pool_item in read_store.list_capital_pools(include_market_persona_defaults=True) or []:
+                    if not isinstance(pool_item, Mapping):
+                        continue
+                    item_pool_id = str(pool_item.get("pool_id") or pool_item.get("id") or "").strip()
+                    if item_pool_id == active_pool_id:
+                        active_pool_record = pool_item
+                        break
+            except Exception:
+                active_pool_record = None
+    expected_currencies = collect_expected_account_currencies(
+        active_rb if isinstance(active_rb, Mapping) else None,
+        rb_meta if isinstance(rb_meta, Mapping) else None,
+        active_pool_record,
+        (
+            active_pool_record.get("metadata")
+            if isinstance(active_pool_record, Mapping) and isinstance(active_pool_record.get("metadata"), Mapping)
+            else None
+        ),
+        persona if isinstance(persona, Mapping) else None,
+        metadata if isinstance(metadata, Mapping) else None,
+        prov_readback if isinstance(prov_readback, Mapping) else None,
+        (metadata.get("paper_book") if isinstance(metadata.get("paper_book"), Mapping) else None),
+    )
     if active_runtime_id and read_store is not None and callable(getattr(read_store, "get_telemetry_summary", None)):
         try:
             raw_telem = read_store.get_telemetry_summary(active_runtime_id)
@@ -724,8 +762,10 @@ def hydrate_persona_operating_context(
                 expected_tenant_id=tenant_id,
                 expected_runtime_id=active_runtime_id,
                 expected_binding_id=active_binding_id or None,
-                expected_capital_pool_id=runtime_binding_info.get("capital_pool_id"),
+                expected_binding_ids=active_binding_ids or None,
+                expected_capital_pool_id=active_pool_id or None,
                 expected_persona_id=persona_id,
+                expected_currencies=expected_currencies or None,
                 snapshot_at=cutoff,
             )
             if ledger_pnl["scope_mismatch"]:
