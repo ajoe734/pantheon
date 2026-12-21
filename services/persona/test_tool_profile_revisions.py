@@ -2069,3 +2069,121 @@ def test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_app
     kept_ids = [r["recommendation_id"] for r in state["lifecycle_recommendations"]]
     assert len(kept_ids) == MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
     assert all(rid.startswith("sub-") for rid in kept_ids)
+
+
+def test_p03_reconcile_revocation_retries_unverified_gateway_without_new_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient Gateway error or unverified readback keeps local revoke and retries the same safe revision."""
+    env = _build_stack(tmp_path, monkeypatch)
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    tcr_resp = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        headers={**admin_hdr, "Idempotency-Key": "p03-gw-retry-g1"},
+        json=_valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op="market_data_get_snapshot",
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        ),
+    )
+    assert tcr_resp.status_code == 201, tcr_resp.text
+    tcr = tcr_resp.json()
+    dec_id = tcr["governance_decision_id"]
+    gs = _make_grant_scope(tcr, tools=["market_data_get_snapshot"], tool_version="1.0.0")
+    gs["data_classes"] = ["market_daily"]
+    assert _approve_in_governance(env, tcr, grant_scope=gs).status_code == 200
+    ap = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        headers={**admin_hdr, "Idempotency-Key": "p03-gw-retry-ap1"},
+        json={"request_id": tcr["request_id"], "decision_id": dec_id, "expected_base_revision": env["base_rev"]},
+    )
+    assert ap.status_code in (200, 201), ap.text
+    sy = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=admin_hdr,
+        json={"revision_id": ap.json()["revision_id"], "decision_id": dec_id},
+    )
+    assert sy.status_code == 200, sy.text
+
+    dec_obj = env["gov_store"].get(dec_id)
+    assert env["gov_client"].post(
+        f"/api/governance/approvals/{dec_id}/revoke",
+        headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "p03-gw-retry-rev"},
+        json={"expected_version": dec_obj.version, "actor_id": "gov-reviewer-1", "actor_role": "risk_owner"},
+    ).status_code == 200
+
+    orig_syncer = env["profile_owner"]._gateway_syncer
+    attempts = {"count": 0}
+
+    def _flaky_syncer(persona_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient_gateway_503")
+        if attempts["count"] == 2:
+            return {
+                "verified": False,
+                "profile_revision": kwargs["expected_revision"],
+                "config_digest": "wrong-digest",
+            }
+        return orig_syncer(persona_dict, **kwargs)
+
+    env["profile_owner"]._gateway_syncer = _flaky_syncer
+
+    # Call 1: transient exception -> local revoke committed, deferred_owner_already_revoked.
+    r1 = env["profile_owner"].reconcile_revocation(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        decision_id=dec_id,
+        actor_id="admin-1",
+    )
+    assert r1["status"] == "revoked"
+    assert r1["gateway_sync_status"] == "deferred_owner_already_revoked"
+    assert attempts["count"] == 1
+    st1 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    safe_rev_id = st1["active_revision"]
+    safe_rev_count = len(st1["revisions"])
+    assert "market_data_get_snapshot" not in st1["active_grants"]
+
+    # Call 2: unverified readback -> stays deferred, same safe revision, no duplicate revision.
+    r2 = env["profile_owner"].reconcile_revocation(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        decision_id=dec_id,
+        actor_id="admin-1",
+    )
+    assert r2["gateway_sync_status"] == "deferred_owner_already_revoked"
+    assert attempts["count"] == 2
+    st2 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st2["active_revision"] == safe_rev_id
+    assert len(st2["revisions"]) == safe_rev_count
+
+    # Call 3: Gateway recovers -> syncs SAME safe revision, returns synced.
+    r3 = env["profile_owner"].reconcile_revocation(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        decision_id=dec_id,
+        actor_id="admin-1",
+    )
+    assert r3["gateway_sync_status"] == "synced"
+    assert r3["active_revision"] == safe_rev_id
+    assert attempts["count"] == 3
+    st3 = env["profile_owner"].get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert st3["active_revision"] == safe_rev_id
+    assert len(st3["revisions"]) == safe_rev_count
+    assert "market_data_get_snapshot" not in st3["active_grants"]
+    safe_rev_obj = next(r for r in st3["revisions"] if r["revision_id"] == safe_rev_id)
+    assert safe_rev_obj["gateway_sync"]["verified"] is True
+    assert safe_rev_obj["gateway_sync"]["pending_retry"] is False
+
+    # Call 4: already verified -> does not re-invoke Gateway.
+    r4 = env["profile_owner"].reconcile_revocation(
+        persona_id="persona-alpha",
+        tenant_id="tenant-alpha",
+        decision_id=dec_id,
+        actor_id="admin-1",
+    )
+    assert r4["gateway_sync_status"] == "synced"
+    assert r4["active_revision"] == safe_rev_id
+    assert attempts["count"] == 3

@@ -12,7 +12,7 @@
   },
   "base_branch": "dev",
   "initial_branch_base_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
-  "base_dev_sha": "2863ee7968daeceb76d8fc4ff9af13f569810c6f",
+  "base_dev_sha": "249dc0b4f9970e341475c5f4cab7af54068427d9",
   "delivery_states": {
     "merged": false,
     "deployed": false,
@@ -38,19 +38,22 @@
   "changed_files_and_symbols": {
     "services/persona/tool_profile_revisions.py": [
       "_prune_bounded_state (added 'expired' to terminal_states for lifecycle_recommendations compaction under MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50)",
+      "_is_revision_gateway_verified, _attach_revision_sync_cas (never downgrades verified gateway_sync; sync_and_activate_revision marks verified=True, pending_retry=False)",
+      "PersistentToolProfileRevisionOwner._mark_decision_revoked_local (preserves original revoked_map entry; retries unverified/deferred safe revocation revision without creating duplicate revisions; validates Gateway readback revision/digest/excluded tools)",
       "PersistentToolProfileRevisionOwner.reconcile_revocation (closed fail-open bug where proposed/under_review/rejected decisions with expires_at=None fell through into 'expired' and revoked active grants; added validated support for Governance-approved decision_kind='tool_revoke' targeting grant_scope.target_decision_id and returning revoke_decision_id)"
     ],
     "services/persona/tool_lifecycle_governance.py": [
-      "constants: MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION = 2, DISABLE_FAILURE_RATE_THRESHOLD = 0.75, DEPRIORITISE_FAILURE_RATE_THRESHOLD = 0.34, MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10",
+      "constants: MIN_WORKS_FOR_LIFECYCLE_RECOMMENDATION = 2, DISABLE_FAILURE_RATE_THRESHOLD = 0.75, DEPRIORITISE_FAILURE_RATE_THRESHOLD = 0.34, MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10, _TERMINAL_RECOMMENDATION_STATUSES, _PRODUCER_NONBLOCKING_REASONS",
       "ReconcileLifecycleDecisionsRequest (strict Pydantic model for recommendation reconciliation)",
-      "_is_tool_failure_work, _is_severe_failure_work, evaluate_measurement_recommendations (pure deterministic evaluator over real terminal P3-A works; excludes simulated receipts; separates tool failure from strategy_no_alpha; zero grant mutation)",
+      "_is_tool_failure_work, _is_severe_failure_work, _select_bounded_evidence_works, evaluate_measurement_recommendations (pure deterministic evaluator over real terminal P3-A works; excludes simulated receipts; separates tool failure from strategy_no_alpha; prioritizes triggering failures within MAX_EVIDENCE_REFS=16; hashes all evaluated works + request body in idempotency_key; zero grant mutation)",
       "PersistentToolLifecycleOwner._verify_evidence_refs_belong_to_scope (replaced non-existent self.measurements.list_receipts call with self.measurements.get_measurements and added work_summary fallback + effective_tool/tool_versions scope checks)",
+      "PersistentToolLifecycleOwner.record_canary_result (CAS guard rejects canary updates on terminal statuses and applied_pending_sync; prevents late canary overwrite of rejected replace)",
       "PersistentToolLifecycleOwner.produce_recommendations_from_measurements (production producer submitting traceable work_ref recommendations via submit_recommendation without self-approval or grant mutation)",
-      "PersistentToolLifecycleOwner._persist_recommendation_update, _mark_recommendation_terminal_non_mutating",
-      "PersistentToolLifecycleOwner.execute_governance_decision (fail-closed terminal replay guard for expired/rejected/executed/replaced/revoked; records rejected status with grant_mutated=False on disable/revoke/replace/propose_new_tool; persists applied_pending_sync on transient gateway_sync_unavailable; tenant/persona scope checks on decision readback)",
-      "PersistentToolLifecycleOwner.reconcile_governance_decisions (Governance decision consumer handling pending, approved tool_use_grant/tool_replace/tool_revoke, rejected, expired before apply, expired after apply before sync with tombstone, blocked canary, retryable errors)",
+      "PersistentToolLifecycleOwner._persist_recommendation_update, _mark_recommendation_terminal_non_mutating (CAS guard protects terminal statuses and enforces request_id/governance_decision_id bindings, allowing tool_revoke targeting bound decision)",
+      "PersistentToolLifecycleOwner.execute_governance_decision (fail-closed terminal replay & pre-mutation request/decision binding guards; records rejected status with grant_mutated=False; persists revoked_pending_sync on unverified revocation Gateway sync and applied_pending_sync on transient grant/replace sync errors)",
+      "PersistentToolLifecycleOwner.reconcile_governance_decisions (uses _TERMINAL_RECOMMENDATION_STATUSES so revoked_pending_sync/applied_pending_sync retry cleanly; propagates extra status/grant_mutated/gateway_verified on retryable_error; handles pending, approved, rejected, expired, blocked canary)",
       "register_tool_lifecycle_routes (mounted POST /api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile on the existing Persona owner FastAPI app)",
-      "wire_measurement_lifecycle_producer (idempotently wraps record_receipts and record_replay_receipt to invoke produce_recommendations_from_measurements on newly committed receipts/replays without breaking P3-A ingestion for consultable/non-enrolled personas or paused rollback state)"
+      "wire_measurement_lifecycle_producer (idempotently wraps record_receipts and record_replay_receipt; catches only _PRODUCER_NONBLOCKING_REASONS so unexpected conflicts/errors are never silently swallowed)"
     ],
     "services/persona/write_owner.py": [
       "create_app (calls wire_measurement_lifecycle_producer(active_tool_measurement_owner, active_tool_lifecycle_owner) after register_tool_lifecycle_routes)"
@@ -58,10 +61,14 @@
     "services/persona/test_tool_lifecycle_governance.py": [
       "_make_p3a_receipt",
       "test_p03_measurement_producer_wiring_traceable_recommendations_and_zero_self_grant",
-      "test_p03_governance_consumer_approve_reject_expire_retry_deterministic_replay"
+      "test_p03_governance_consumer_approve_reject_expire_retry_deterministic_replay",
+      "test_p03_rejected_replace_terminal_cas_guards_late_canary_and_rebind",
+      "test_p03_revocation_transient_gateway_failure_preserves_local_revoke_and_retries_sync",
+      "test_p03_producer_over_16_works_idempotency_and_failure_traceable_evidence"
     ],
     "services/persona/test_tool_profile_revisions.py": [
-      "test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_approved_tool_revoke_and_prunes_expired_recs"
+      "test_p03_reconcile_revocation_rejects_undecided_or_rejected_and_executes_approved_tool_revoke_and_prunes_expired_recs",
+      "test_p03_reconcile_revocation_retries_unverified_gateway_without_new_revision"
     ]
   },
   "governance_boundary_and_replay_verification": {
@@ -87,7 +94,10 @@
       "Expired after apply (sync_now=False) before sync -> reconcile tombstones pending revision in revoked_decisions, clears pending_revision, marks status='expired' (grant_mutated=False), active_revision unchanged.",
       "End-to-end producer -> Governance revoke -> reconcile -> active_grants stripped; active Governance decision leaves pending_governance_revocation without mutating grants.",
       "Governance-approved decision_kind='tool_revoke' with expires_at=None -> reconcile_revocation executes target_decision_id revocation cleanly and replays idempotently.",
-      "Bounded cap (>50 recommendations including expired/rejected) -> _prune_bounded_state evicts oldest terminal recs first and restart reload from AtomicJsonRecordStore preserves exact 50-record cap."
+      "Bounded cap (>50 recommendations including expired/rejected) -> _prune_bounded_state evicts oldest terminal recs first and restart reload from AtomicJsonRecordStore preserves exact 50-record cap.",
+      "Review fix #1 (CAS terminal/binding guards): rejected replace bound to A refuses execute with B (409 recommendation_request/decision_binding_mismatch pre-terminal, recommendation_already_rejected post-terminal), refuses late passing canary (409 recommendation_already_rejected), refuses direct _persist_recommendation_update overwrite, and active_revision never switches.",
+      "Review fix #2 (revocation Gateway sync retry): transient Gateway error or unverified readback keeps local revoke stripped, marks revoked_pending_sync with gateway_verified=False, and retry via reconcile/reconcile_revocation syncs and verifies the same safe revision without creating a duplicate revision before marking revoked/already_terminal.",
+      "Review fix #3 (>16 works idempotency & traceable failures): 16 successful works z00..z15 plus a0 (same frozen clock) produce 17/17 retain with zero idempotency_conflict; adding refused a1,a2 yields 2/19 revoke whose 16 evidence_refs retain both work_ref:a1 and work_ref:a2; exact-data replays produce zero duplicates."
     ]
   },
   "grep_proofs": {
@@ -99,22 +109,22 @@
     "production_callers_after_wiring": {
       "command": "git grep -n \"tool-lifecycle/recommendations\\|submit_recommendation\\|execute_governance_decision\\|wire_measurement_lifecycle_producer\" -- services/persona/ | grep -v \"test_\"",
       "matches": [
-        "services/persona/tool_lifecycle_governance.py:845:    def submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:1189:            rec, created = self.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:1300:    def execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:1727:                exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:1802:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:1857:                    exec_res = self.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:1957:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
-        "services/persona/tool_lifecycle_governance.py:1975:            rec, created = lifecycle_owner.submit_recommendation(",
-        "services/persona/tool_lifecycle_governance.py:1988:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
-        "services/persona/tool_lifecycle_governance.py:2017:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
-        "services/persona/tool_lifecycle_governance.py:2045:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
-        "services/persona/tool_lifecycle_governance.py:2069:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
-        "services/persona/tool_lifecycle_governance.py:2097:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
-        "services/persona/tool_lifecycle_governance.py:2113:            return lifecycle_owner.execute_governance_decision(",
-        "services/persona/tool_lifecycle_governance.py:2126:def wire_measurement_lifecycle_producer(",
-        "services/persona/tool_lifecycle_governance.py:2242:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
+        "services/persona/tool_lifecycle_governance.py:917:    def submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:1268:            rec, created = self.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:1433:    def execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:1970:                exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2045:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2103:                    exec_res = self.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2206:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
+        "services/persona/tool_lifecycle_governance.py:2224:            rec, created = lifecycle_owner.submit_recommendation(",
+        "services/persona/tool_lifecycle_governance.py:2237:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\")",
+        "services/persona/tool_lifecycle_governance.py:2266:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
+        "services/persona/tool_lifecycle_governance.py:2294:    @app.get(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}\")",
+        "services/persona/tool_lifecycle_governance.py:2318:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/canary\")",
+        "services/persona/tool_lifecycle_governance.py:2346:    @app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/{recommendation_id}/execute\")",
+        "services/persona/tool_lifecycle_governance.py:2362:            return lifecycle_owner.execute_governance_decision(",
+        "services/persona/tool_lifecycle_governance.py:2375:def wire_measurement_lifecycle_producer(",
+        "services/persona/tool_lifecycle_governance.py:2493:        f\"{base}/api/personas/{persona_id}/tool-lifecycle/recommendations\",",
         "services/persona/write_owner.py:2280:        wire_measurement_lifecycle_producer,",
         "services/persona/write_owner.py:2294:    wire_measurement_lifecycle_producer("
       ]
@@ -170,12 +180,12 @@
     "focused_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
-      "summary": "16 passed, 5 warnings in 20.23s"
+      "summary": "20 passed, 5 warnings in 25.39s"
     },
     "adjacent_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py",
       "exit_code": 1,
-      "summary": "1 failed (pre-existing read_only_violation in test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe, see RES-P03-001), 26 passed, 15 warnings in 32.04s"
+      "summary": "1 failed (pre-existing read_only_violation in test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe, see RES-P03-001), 26 passed, 15 warnings in 21.25s"
     },
     "cli_probe_standalone": {
       "command": "env -i PATH=/usr/bin:/bin \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe",

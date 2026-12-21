@@ -260,6 +260,20 @@ def _find_revision(state: Mapping[str, Any], revision_id: str | None) -> dict[st
     return None
 
 
+def _is_revision_gateway_verified(rev: Mapping[str, Any] | None) -> bool:
+    if not isinstance(rev, Mapping):
+        return False
+    gs = rev.get("gateway_sync")
+    if not isinstance(gs, Mapping):
+        return False
+    if gs.get("verified") is False or gs.get("pending_retry") is True:
+        return False
+    return (
+        str(gs.get("verified_revision") or "") == str(rev.get("revision_id") or "")
+        and str(gs.get("config_digest") or "") == str(rev.get("config_digest") or "")
+    )
+
+
 def _prune_bounded_state(state: dict[str, Any]) -> None:
     """Enforce hard in-record caps without ever dropping active, pending, or baseline r1 revisions."""
     revs = list(state.get("revisions") or [])
@@ -1596,6 +1610,8 @@ class PersistentToolProfileRevisionOwner:
                         row["snapshot_id"] = snapshot_id
                         row["gateway_sync"] = {
                             "synced_at": now_iso,
+                            "verified": True,
+                            "pending_retry": False,
                             "config_digest": sync_receipt["config_digest"],
                             "verified_revision": sync_receipt["profile_revision"],
                             "verified_tools": list(sync_receipt.get("allowed_tools") or rev["allowed_tools"]),
@@ -1697,12 +1713,13 @@ class PersistentToolProfileRevisionOwner:
             def _revoke_updates(cur: Any) -> dict[str, Any]:
                 st = self._ensure_state_dict(cur)
                 revoked_map = copy.deepcopy(dict(st.get("revoked_decisions") or {}))
-                revoked_map[decision_id] = {
-                    "revoked_at": now_iso,
-                    "revoked_by": actor_id,
-                    "reason": reason or governance_state,
-                    "governance_state": governance_state,
-                }
+                if decision_id not in revoked_map:
+                    revoked_map[decision_id] = {
+                        "revoked_at": now_iso,
+                        "revoked_by": actor_id,
+                        "reason": reason or governance_state,
+                        "governance_state": governance_state,
+                    }
                 revoked_set = set(revoked_map.keys())
                 applied_map = dict(st.get("applied_decisions") or {})
 
@@ -1819,6 +1836,7 @@ class PersistentToolProfileRevisionOwner:
                 _prune_bounded_state(st)
                 out_holder["state"] = copy.deepcopy(st)
                 out_holder["new_safe_rev"] = copy.deepcopy(new_safe_rev)
+                out_holder["active_rev"] = copy.deepcopy(_find_revision(st, st.get("active_revision")))
                 return {
                     PROFILE_STATE_KEY: st,
                     "profile_revision": st["active_revision"],
@@ -1846,8 +1864,10 @@ class PersistentToolProfileRevisionOwner:
 
         st = out_holder.get("state") or self._ensure_state_dict(self.personas.get(persona_id))
         new_safe_rev = out_holder.get("new_safe_rev")
-        snapshot: dict[str, Any] | None = None
+        cur_active_rev = out_holder.get("active_rev") or _find_revision(st, st.get("active_revision"))
+        snapshot_id_out: str | None = None
         gateway_status = "not_needed"
+        sync_target_rev: dict[str, Any] | None = None
 
         if new_safe_rev is not None:
             snapshot = self._issue_capability_snapshot(
@@ -1857,31 +1877,125 @@ class PersistentToolProfileRevisionOwner:
                 revoked_decisions=set((st.get("revoked_decisions") or {}).keys()),
                 actor_id=actor_id,
             )
-            # Attach snapshot_id onto the new safe revision.
-            self._attach_snapshot_id_cas(persona_id, new_safe_rev["revision_id"], snapshot["snapshot_id"], actor_id)
+            snapshot_id_out = str(snapshot["snapshot_id"])
+            self._attach_revision_sync_cas(
+                persona_id,
+                new_safe_rev["revision_id"],
+                snapshot_id=snapshot_id_out,
+                actor_id=actor_id,
+            )
+            sync_target_rev = new_safe_rev
+        else:
+            cur_gs = (
+                cur_active_rev.get("gateway_sync")
+                if isinstance(cur_active_rev, Mapping) and isinstance(cur_active_rev.get("gateway_sync"), Mapping)
+                else None
+            )
+            if cur_active_rev is not None and _is_revision_gateway_verified(cur_active_rev):
+                snapshot_id_out = cur_active_rev.get("snapshot_id")
+                gateway_status = "synced"
+            elif cur_active_rev is not None and (
+                (cur_gs is not None and cur_gs.get("pending_retry") is True)
+                or str(cur_active_rev.get("revocation_reason") or "").startswith("revoked_decision:")
+            ):
+                existing_snap = str(cur_active_rev.get("snapshot_id") or "").strip()
+                if existing_snap:
+                    snapshot_id_out = existing_snap
+                else:
+                    snapshot = self._issue_capability_snapshot(
+                        persona=persona,
+                        tenant_id=tenant_id,
+                        revision=cur_active_rev,
+                        revoked_decisions=set((st.get("revoked_decisions") or {}).keys()),
+                        actor_id=actor_id,
+                    )
+                    snapshot_id_out = str(snapshot["snapshot_id"])
+                    self._attach_revision_sync_cas(
+                        persona_id,
+                        cur_active_rev["revision_id"],
+                        snapshot_id=snapshot_id_out,
+                        actor_id=actor_id,
+                    )
+                sync_target_rev = dict(cur_active_rev)
+            else:
+                snapshot_id_out = cur_active_rev.get("snapshot_id") if isinstance(cur_active_rev, Mapping) else None
+                gateway_status = "not_needed"
+
+        if sync_target_rev is not None:
             if self._gateway_syncer is not None:
                 safe_profile = {
-                    "allow": list(new_safe_rev["allowed_tools"]),
-                    "deny": list(new_safe_rev["denied_tools"]),
-                    "exec": dict(new_safe_rev["exec_policy"]),
-                    **({"toolSearch": dict(new_safe_rev["tool_search"])} if isinstance(new_safe_rev.get("tool_search"), Mapping) else {}),
+                    "allow": list(sync_target_rev["allowed_tools"]),
+                    "deny": list(sync_target_rev["denied_tools"]),
+                    "exec": dict(sync_target_rev["exec_policy"]),
+                    **(
+                        {"toolSearch": dict(sync_target_rev["tool_search"])}
+                        if isinstance(sync_target_rev.get("tool_search"), Mapping)
+                        else {}
+                    ),
                 }
+                rev_removed = [
+                    str(t).strip()
+                    for t in ((sync_target_rev.get("approved_delta") or {}).get("removed_tools") or [])
+                    if str(t).strip()
+                ]
+                err_msg = ""
+                sync_receipt: Any = None
                 try:
-                    rev_removed = [
-                        str(t).strip()
-                        for t in ((new_safe_rev.get("approved_delta") or {}).get("removed_tools") or [])
-                        if str(t).strip()
-                    ]
-                    self._invoke_gateway_syncer(
+                    sync_receipt = self._invoke_gateway_syncer(
                         persona.model_dump(mode="json"),
                         tool_profile=safe_profile,
-                        expected_revision=new_safe_rev["revision_id"],
+                        expected_revision=sync_target_rev["revision_id"],
                         tenant_id=tenant_id,
-                        tool_grants=new_safe_rev.get("active_grants") or {},
+                        tool_grants=sync_target_rev.get("active_grants") or {},
                         must_exclude_tools=rev_removed or None,
                     )
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}:{exc}"
+
+                readback_ok = False
+                if not err_msg:
+                    if (
+                        isinstance(sync_receipt, Mapping)
+                        and sync_receipt.get("verified") is True
+                        and str(sync_receipt.get("profile_revision") or "") == str(sync_target_rev["revision_id"])
+                        and str(sync_receipt.get("config_digest") or "") == str(sync_target_rev.get("config_digest") or "")
+                    ):
+                        receipt_tools = sync_receipt.get("allowed_tools")
+                        if rev_removed and isinstance(receipt_tools, list):
+                            readback_ok = not any(t in receipt_tools for t in rev_removed)
+                        else:
+                            readback_ok = True
+                    if not readback_ok:
+                        err_msg = "gateway_readback_mismatch"
+
+                if readback_ok:
+                    self._attach_revision_sync_cas(
+                        persona_id,
+                        sync_target_rev["revision_id"],
+                        gateway_sync={
+                            "synced_at": _utc_now(self.now),
+                            "verified": True,
+                            "pending_retry": False,
+                            "config_digest": str(sync_receipt["config_digest"]),
+                            "verified_revision": str(sync_receipt["profile_revision"]),
+                            "verified_tools": list(sync_receipt.get("allowed_tools") or sync_target_rev["allowed_tools"]),
+                            "excluded_tools_verified": list(sync_receipt.get("excluded_tools_verified") or rev_removed),
+                        },
+                        actor_id=actor_id,
+                    )
                     gateway_status = "synced"
-                except Exception:
+                else:
+                    self._attach_revision_sync_cas(
+                        persona_id,
+                        sync_target_rev["revision_id"],
+                        gateway_sync={
+                            "attempted_at": _utc_now(self.now),
+                            "verified": False,
+                            "pending_retry": True,
+                            "last_error": err_msg[:180],
+                        },
+                        actor_id=actor_id,
+                    )
                     gateway_status = "deferred_owner_already_revoked"
             else:
                 gateway_status = "unconfigured_owner_already_revoked"
@@ -1907,12 +2021,20 @@ class PersistentToolProfileRevisionOwner:
             "governance_state": governance_state,
             "active_revision": st["active_revision"],
             "pending_revision": st.get("pending_revision"),
-            "snapshot_id": snapshot["snapshot_id"] if snapshot else None,
+            "snapshot_id": snapshot_id_out,
             "gateway_sync_status": gateway_status,
             "revoked_decisions": sorted((st.get("revoked_decisions") or {}).keys()),
         }
 
-    def _attach_snapshot_id_cas(self, persona_id: str, revision_id: str, snapshot_id: str, actor_id: str) -> None:
+    def _attach_revision_sync_cas(
+        self,
+        persona_id: str,
+        revision_id: str,
+        *,
+        snapshot_id: str | None = None,
+        gateway_sync: Mapping[str, Any] | None = None,
+        actor_id: str,
+    ) -> None:
         from services.persona.write_owner import PersonaConcurrentUpdate
 
         for _ in range(5):
@@ -1920,7 +2042,15 @@ class PersistentToolProfileRevisionOwner:
                 st = self._ensure_state_dict(cur)
                 for row in st.get("revisions") or []:
                     if isinstance(row, dict) and row.get("revision_id") == revision_id:
-                        row["snapshot_id"] = snapshot_id
+                        if snapshot_id is not None:
+                            row["snapshot_id"] = snapshot_id
+                        if gateway_sync is not None:
+                            incoming_verified = (
+                                gateway_sync.get("verified") is True
+                                and gateway_sync.get("pending_retry") is not True
+                            )
+                            if incoming_verified or not _is_revision_gateway_verified(row):
+                                row["gateway_sync"] = dict(gateway_sync)
                 return {PROFILE_STATE_KEY: st}
 
             try:
@@ -1931,6 +2061,9 @@ class PersistentToolProfileRevisionOwner:
                     return
             except PersonaConcurrentUpdate:
                 continue
+
+    def _attach_snapshot_id_cas(self, persona_id: str, revision_id: str, snapshot_id: str, actor_id: str) -> None:
+        self._attach_revision_sync_cas(persona_id, revision_id, snapshot_id=snapshot_id, actor_id=actor_id)
 
     def reconcile_revocation(
         self,
