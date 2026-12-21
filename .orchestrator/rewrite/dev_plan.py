@@ -27,8 +27,9 @@ _SERVICE_CONTROLS = {
 }
 _BFF = Path("services/control-plane/bff")
 _SENSITIVE_NAMES = ("auth", "token", "credential", "secret", "permission", "rbac", "signing")
+_CONTROL_NAMES = ("broker", "capital", "execution", "governance", "deploy", "live_order")
 _SCRIPT_CONTROLS = (
-    "ai_status", "disposable_container", "deploy", "compensat", "release", "dev_environment_lease",
+    "ai_status", "disposable_container", "compensat", "release", "dev_environment_lease",
     "supervisor", "bridge", "grant", "dispatch", "task_state", "dev_task_packet", "auto_integrator",
     "command_runtime", "dev_remote", "dev_paper_principal", "identity_set_roles", "jwt",
 )
@@ -205,17 +206,17 @@ def _check_new_file(path, *, scope_request=False):
              and not path.match("package*.json") and path.name != "pnpm-lock.yaml",
              "cannot expand sensitive files or package controls")
     if parts[0] == "scripts":
-        _require(scope_request and len(parts) == 2 and path.suffix == ".py"
-                 and not any(word in name for word in _SCRIPT_CONTROLS),
+        _require(scope_request is True and len(parts) == 2 and path.suffix == ".py"
+                 and not any(word in name for word in _SCRIPT_CONTROLS + _CONTROL_NAMES),
                  "cannot expand operational scripts or dispatch controls")
-    if parts[0] == "services":
+    if parts[0] == "services" and len(parts) > 1:
         _require(not _SERVICE_CONTROLS.intersection(name.split("/")),
                  "cannot expand sensitive service controls")
-        if parts[1:2] in (("control-plane",), ("control_plane",)):
-            _require(scope_request and path.is_relative_to(_BFF)
+        if parts[1] in {"control-plane", "control_plane"}:
+            _require(scope_request is True and path.is_relative_to(_BFF)
                      and path.suffix in {".py", ".json", ".md", ".sql"}
                      and "admin" not in name.split("/")
-                     and not any(word in name for word in ("broker", "capital", "execution", "governance", "deploy")),
+                     and not any(word in name for word in _CONTROL_NAMES),
                      "cannot expand control plane outside ordinary BFF work")
 
 
@@ -560,7 +561,13 @@ def _python_references(source):
     except (SyntaxError, UnicodeError, RecursionError):
         return set()
     refs = set()
-    for node in ast.walk(tree):
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        # A constant fragment of a computed path is not a literal reference.
+        if isinstance(node, (ast.JoinedStr, ast.BinOp)):
+            continue
+        pending.extend(ast.iter_child_nodes(node))
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py"):
             refs.add(node.value)
         elif isinstance(node, ast.Import):
@@ -572,7 +579,7 @@ def _python_references(source):
     return refs
 
 
-def _script_related(path, task, original, checkout):
+def _script_related(path, task, original, references):
     if path.match("test_*.py") and path.with_name(path.name[5:]) in original:
         return True
     # A later plan supplement, next step or blocker cannot grant ownership.
@@ -581,9 +588,8 @@ def _script_related(path, task, original, checkout):
                          + r"(?![\w/\\-]|\.\w)")
     if any(literal.search(text) for text in texts):
         return True
-    refs = _python_references(checkout / path)
-    return any(old.as_posix() in refs or path.as_posix() in _python_references(checkout / old)
-               for old in original)
+    refs = references(path)
+    return any(old.as_posix() in refs or path.as_posix() in references(old) for old in original)
 
 
 def _scope_request(api, live, state, task, added, runtime):
@@ -606,7 +612,7 @@ def _scope_request(api, live, state, task, added, runtime):
              and not any(issue.get(k) for k in _RESERVED), "not the current owner's scope request")
     requested = issue.get("requested_artifacts")
     if requested is not None:
-        _require(issue.get("task_generation") == gen
+        _require(type(issue.get("task_generation")) is int and issue["task_generation"] == gen
                  and set(_strings(requested, "requested artifacts")) == added,
                  "scope differs from worker request")
     else:
@@ -616,6 +622,14 @@ def _scope_request(api, live, state, task, added, runtime):
                  "missing original file request")
     checkout = api.repository_local_path(live, "pantheon")
     original = set(_original_files(api, live, task, checkout))
+    # Parse each file at most once under the board locks, never across revisions.
+    parsed = {}
+
+    def references(path):
+        if path not in parsed:
+            parsed[path] = _python_references(checkout / path)
+        return parsed[path]
+
     for p in added:
         path = Path(p)
         _require((checkout / path).is_file() and (checkout / path).resolve() == checkout / path,
@@ -625,7 +639,7 @@ def _scope_request(api, live, state, task, added, runtime):
                      (path.match("test_*.py") or old.parent == path.parent) for old in original),
                      "requested BFF test or same-directory sibling required")
         elif path.parts[0] == "scripts":
-            _require(requested and _script_related(path, task, original, checkout),
+            _require(requested and _script_related(path, task, original, references),
                      "requested script needs an original task reference")
         else:
             _require(path.match("test_*.py") or p == "docs/operations/storage-manifest.json",

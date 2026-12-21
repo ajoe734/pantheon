@@ -1536,6 +1536,112 @@ def test_scoped_engineering_examples(sandbox, monkeypatch, original, additions, 
     assert saved["blockers"][0]["status"] == "resolved"
 
 
+@pytest.mark.parametrize("path", [
+    f"{BFF}/auth/router.py", f"{BFF}/governance/policy.py", f"{BFF}/admin/test_users.py",
+    f"{BFF}/capital/test_reader.py", f"{BFF}/deployment/test_config.py",
+    f"{TRADING}/test_AUTH.py", f"{TRADING}/test_signing.py", f"{BFF}/oauth/test_read.py",
+    f"{BFF}/tests/test_token.py", f"{BFF}/credentials/test_reader.py", f"{BFF}/test_rbac.py",
+    f"{BFF}/test_permissions.py", f"{TRADING}/package.json", f"{TRADING}/conftest.py",
+    f"{TRADING}/deploy.py", f"{TRADING}/Dockerfile", f"{TRADING}/setup.sh",
+    f"{BFF}/agora/trading_room/router.py", "services/control-plane/persona/test_main.py",
+    "services/control_plane/bff/test_read.py", "services/broker/test_main.py",
+    "services/capital/test_main.py", "services/execution/test_main.py", "services/governance/test_main.py",
+    "services/deployment/test_main.py", "services/dev-paper-principal-issuer/test_main.py",
+    "services/runtime-manager/test_main.py", "services/paper_fleet_reconciler/test_main.py",
+    "services/runtime_auth.py", "services/runtime_auth_extra.py", "services/service_token_file.py",
+    "scripts/ai_status.py", "scripts/ai-status.sh", "scripts/human-ops-status.sh",
+    "scripts/canonical-task-state-binding.sh", "scripts/git/task_start.sh", "scripts/git/test_files.py",
+    "scripts/deploy_nonprod_vm.sh", "scripts/deploy_dev.py", "scripts/compensate_missing.py",
+    "scripts/cross_repo_release_controller.py", "scripts/auto_deploy_dev_pair.py",
+    "scripts/dev_environment_lease.py", "scripts/run_with_dev_environment_lease.sh",
+    "scripts/disposable_container.py", "scripts/test_supervisor.py", "scripts/probe_bridge.py",
+    "scripts/some_grant.py", "scripts/test_Secret.py", "scripts/test_dispatch.py",
+    "scripts/seed_task_state_v2.py", "scripts/run.sh", "scripts/nested/cleanup.py",
+    "scripts/run_ibkr_live_order_cancel.py", "scripts/run_broker_sandbox_order_smoke.py",
+    "services/broker/main.py", "services/control-plane/persona/main.py",
+])
+def test_scoped_controls_are_never_granted(sandbox, monkeypatch, path):
+    task, issue, changes = engineering_request(monkeypatch, [f"{TRADING}/factor_executor.py"], [path])
+    task["acceptance"] = [path]
+    journal = sandbox(task, blockers=[issue])
+    refused(journal, changes, resolve_scope=True)
+    refused(journal, changes)
+
+
+@pytest.mark.parametrize("path", [f"{BFF}/tests/test_reader.py", f"{TRADING}/router.py", CLEANUP, CLEANUP_TEST])
+@pytest.mark.parametrize("case", ["background", "prose", "stale", "duplicate", "missing", "symlink"])
+def test_expansion_needs_current_exact_request(sandbox, monkeypatch, case, path):
+    task, issue, changes = engineering_request(monkeypatch, [f"{TRADING}/factor_executor.py"], [path])
+    task["brief"] = issue["message"] = path
+    if case == "prose":
+        issue.pop("requested_artifacts")
+    elif case == "stale":
+        issue["task_generation"] = 2
+    elif case == "duplicate":
+        issue["requested_artifacts"] = [path, path]
+    elif case in {"missing", "symlink"}:
+        Path(path).unlink()
+        if case == "symlink":
+            Path(path).symlink_to(api.STATUS_ROOT / task["artifacts"][0])
+    refused(sandbox(task, blockers=[issue]), changes, resolve_scope=case != "background")
+
+
+@pytest.mark.parametrize("case", ["module", "acceptance", "import", "from", "reverse", "literal"])
+def test_script_ownership(sandbox, monkeypatch, case):
+    original, path = (CLEANUP, CLEANUP_TEST) if case == "module" else ("src/reader.py", CLEANUP)
+    task, issue, changes = engineering_request(monkeypatch, ["pantheon:" + original], [path])
+    if case == "acceptance":
+        task["acceptance"] = [f"檢查「pantheon:{path}」"]
+    elif case == "import":
+        Path(original).write_text("import scripts.cleanup_market_run_files as cleanup")
+    elif case == "from":
+        Path(original).write_text("from scripts import cleanup_market_run_files as cleanup")
+    elif case == "reverse":
+        Path(path).write_text("from src.reader import run\nraise AssertionError('must not execute')")
+    elif case == "literal":
+        Path(original).write_text(f"tool = {path!r}")
+    sandbox(task, blockers=[issue])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert state["tasks"][0]["artifacts"] == changes["artifacts"] and len(events) == 1
+
+
+@pytest.mark.parametrize("case", ["foreign", "unrelated", "substring", "supplement", "comment", "dynamic",
+                                  "symlink_source", "batch", "cross_directory", "audit"])
+def test_unproven_scope_is_atomic(sandbox, monkeypatch, case):
+    original = "src/reader.py"
+    additions = ["scripts/unrelated_tool.py"]
+    if case == "foreign":
+        additions = [f"{BFF}/test_read.py"]
+    elif case == "batch":
+        additions = [CLEANUP, CLEANUP_TEST]
+    elif case == "cross_directory":
+        original = f"{BFF}/agora/trading_room/reader.py"
+        additions = [f"{TRADING}/test_read.py", f"{TRADING}/router.py"]
+    path = additions[0]
+    task, issue, changes = engineering_request(monkeypatch, [original], additions)
+    task["next"] = issue["message"] = path
+    if case == "substring":
+        task["brief"] = f"other/{path} {path}.bak execute-plans:{path}"
+    elif case == "supplement":
+        task["brief"] += "\n\n[Dev engineering supplement]\n" + path
+    elif case == "comment":
+        Path(original).write_text(f"# import scripts.unrelated_tool\n# {path}")
+    elif case == "dynamic":
+        Path(original).write_text(f"tool = f'{{prefix}}{path}'")
+    elif case == "symlink_source":
+        Path(original).unlink()
+        Path("other.py").write_text(f"tool = {path!r}")
+        Path(original).symlink_to(api.STATUS_ROOT / "other.py")
+    elif case in {"batch", "audit"}:
+        task["brief"] = path
+    if case == "audit":
+        def unavailable(event):
+            raise OSError("fixture audit failure")
+        monkeypatch.setattr(api, "append_log", unavailable)
+    refused(sandbox(task, blockers=[issue]), changes, resolve_scope=True)
+
+
 def config(tmp_path):
     return dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
                 live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
@@ -1602,15 +1708,22 @@ def test_scope_refuses_other_decisions(sandbox, monkeypatch, change):
     assert store.load_snapshot(journal) == before and not events
 
 
-def test_manager_resumes_owner_request(sandbox, monkeypatch, tmp_path):
+@pytest.mark.parametrize("original,path", [
+    ("src/import.py", "tests/test_previous.py"),
+    (f"{TRADING}/factor_executor.py", f"{TRADING}/router.py"),
+    (CLEANUP_TEST, CLEANUP),
+])
+def test_manager_resumes_owner_request(sandbox, monkeypatch, tmp_path, original, path):
     board = manager(monkeypatch)
     from plan import digest, revision
-    task = row("consumer", status="in_progress")
-    path = "tests/test_previous.py"
+    task = row("consumer", status="in_progress", artifacts=[original])
     journal = sandbox(task, awaiting_hosted())
     monkeypatch.setattr(api, "repository_local_path", lambda *a: api.STATUS_ROOT)
-    (api.STATUS_ROOT / "tests").mkdir()
-    (api.STATUS_ROOT / path).touch()
+    for relative in (original, path):
+        Path(relative).parent.mkdir(parents=True, exist_ok=True)
+        Path(relative).touch()
+    if original == CLEANUP_TEST:
+        Path(original).write_text("from scripts import cleanup_market_run_files as cl")
     with monkeypatch.context() as owner, transaction() as (state, _):
         owner.setenv("AI_NAME", "Codex")
         api.command_blocker(state, ["consumer", "test missing", "Human/Ops", "artifact-contract", path])
@@ -1620,6 +1733,7 @@ def test_manager_resumes_owner_request(sandbox, monkeypatch, tmp_path):
                 cleared={"1-"+digest(before["blockers"][0])[:12]: "test scope verified"})
     board.commit(config(tmp_path), {"consumer":revision(before, "consumer")}, [plan])
     saved = store.load_snapshot(journal)["state"]
+    assert saved["tasks"][0]["artifacts"] == [original, path]
     assert saved["tasks"][0]["status"] == "in_progress" and saved["blockers"][0]["status"] == "resolved"
 
 
