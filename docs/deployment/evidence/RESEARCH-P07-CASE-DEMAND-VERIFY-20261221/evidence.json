@@ -1,10 +1,18 @@
 {
   "task_id": "RESEARCH-P07-CASE-DEMAND-VERIFY-20261221",
   "owner": "Codex",
-  "reviewer": "Claude",
+  "reviewer": "Antigravity",
   "scope": "RC4 / P07. Read-only acceptance probes and deterministic offline replay. No hosted acceptance claim.",
-  "base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
-  "tested_code": "2cec4fbcc43d3adc0464e77c02b198e224bd3d54",
+  "base": "0785d434fc484dfcdbdc3a9e3234918fc41787d0",
+  "tested_code": "e8b26a035370be2599b1a3a740510c4e8bfee81a",
+  "ci_return": {
+    "previous_head": "71ab4bd860fce3f5f82c144dee41222cda1ddc1d",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50701648388/job/156457082962",
+    "result": "Shard 1 had 468 passing files and one timeout. The ten-file batch and isolated scripts/test_dev_acceptance_stage.py each exceeded 600 s. CI reported no individual failed assertion or last running test.",
+    "comparison": "https://github.com/ajoe734/pantheon/actions/runs/50699658121/job/156448770168",
+    "timing": "On PR #9106 the same 453-test file took 539.1 s in a 596.4 s batch. The timing margin varies. The CI logs cannot attribute the timeout to one test.",
+    "resubmission": "Merged current dev and verified the production source filter with the registered Research reader. No change to the sweep, timeout, acceptance threshold or product access. A new independent review and CI run are required."
+  },
   "hosted_observation": {
     "evidenceRun": {
       "runAttempt": "1",
@@ -118,15 +126,30 @@
   "offline_cohort": {
     "relevance": "Fixed Search responses through the real composer, OODA projection, meeting projection and probe. Separate name-only 台積電, code-only 2330 and mixed hits pass. Repeated pages, duplicate normalized text, unrelated pages and missing text fail. The packet projection with a different tenant discloses no case. Historical rows are excluded from this test input.",
     "demand": "A fixed-time local Research store, reload, duplicate open and real BFF cited reader reproduce two pairs (strategy_pool and removed_member) and zero visible. These types are fixture facts only. Timeout, denial, no question, no results, candidate rejection, legacy unknown, removed inline ID and missing readback row are distinct. A viewer gets a redacted count for an actual saved hit. A different tenant gets no citation. Broken aliases, tenant, digest or detail reads cannot explain or pass the demand.",
+    "disclosure_control": "For the same persisted Search hit, the local viewer gets redacted=1, the same-tenant operator gets visible=1 with that exact reference and the other-tenant operator sees zero rows. The comparison uses the BFF cited_source filter without replacing DEFAULT_SOURCE_READERS. The deployed probe always uses its configured viewer.",
     "baseline_comparison": "Replayed the blank third excerpt and a string in place of a term list with the origin/dev and task probes. Both passed before and now fail with insufficient_excerpts and insufficient_term_matches respectively."
   },
   "validation": [
     {
-      "command": "timeout 240 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short acceptance/test_case_file_research_evidence.py services/research/tests/test_research_demand_case_citations.py services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py services/control-plane/bff/tests/test_cited_evidence_list.py services/control-plane/bff/tests/test_case_file_views.py services/control-plane/bff/tests/test_persona_pool_views.py services/search/tests/test_case_file_collector_grant.py scripts/test_dev_acceptance_stage.py -k 'case_file_research or research_demand or retrieval_influence_case_file or cited_evidence_list or case_file_views or persona_pool_views or case_file_collector_grant or rd_case_file_probe'",
+      "command": "timeout 240 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short acceptance/test_case_file_research_evidence.py services/research/tests/test_research_demand_case_citations.py services/research/tests/test_retrieval_influence_case_file.py services/research/tests/test_research_demand.py services/research/test_research_demand_case_file_search.py services/control-plane/bff/tests/test_cited_evidence_list.py services/control-plane/bff/tests/test_case_file_views.py services/control-plane/bff/tests/test_persona_pool_views.py services/search/tests/test_case_file_collector_grant.py scripts/test_dev_acceptance_stage.py -k 'case_file_research or research_demand or retrieval_influence_case_file or cited_evidence_list or case_file_views or persona_pool_views or case_file_collector_grant or rd_case_file_probe' --durations=10",
       "environment": "Task-local Python from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR",
       "passed": 258,
       "deselected": 435,
       "warnings": 483,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 50 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short --durations=5 scripts/test_dev_acceptance_stage.py -k 'case_file_research or rd_case_file_probe or test_case_file_probe_main'",
+      "passed": 19,
+      "deselected": 434,
+      "seconds": 4.61,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 python3 -m pytest -q -p no:cacheprovider --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'receipt or owner_gaps or failed_or_partial_runs or exhausted_family or missing_or_stale_store'",
+      "passed": 9,
+      "deselected": 78,
+      "warnings": 89,
       "exit_code": 0
     },
     {
@@ -140,6 +163,7 @@
   ],
   "runtime_budget": "Existing state workflow cadence (deploy, weekday, manual). No new jobs, persistent writers or stored objects. Demand probe retains 50 pages of 100, BFF cap 500, and adds at most one persona GET per run (one of three hosted personas, 60 s request timeout). The detail response is processed in memory and released on return. Fixed categories and one reason only. Relevance keeps 40 examples and the existing 2000-character artifact detail cap. No additional files per day, existing verdict artifact retention 30 days.",
   "residual_findings": [
+    "CI sweep timing. The stage file has very little batch headroom on some runners. Refer the batch scheduling and ledger replay cost to the CI and ledger owners if the timeout recurs. The focused case-file run does not replace CI.",
     "RC4 / P07. The historical producer outcome cannot be uniquely recovered from the run aggregate. An authorized read of the existing open snapshot can distinguish an unavailable or empty group from an inline or readback gap. Closed records and reasonless old snapshots may require owner records. This is independent of future natural events.",
     "The existing viewer policy withholds real artifact.read Search rows when present. This was reproduced offline and is distinct from the observed zero redacted rows. No permission change or alternate acceptance path is proposed."
   ]
