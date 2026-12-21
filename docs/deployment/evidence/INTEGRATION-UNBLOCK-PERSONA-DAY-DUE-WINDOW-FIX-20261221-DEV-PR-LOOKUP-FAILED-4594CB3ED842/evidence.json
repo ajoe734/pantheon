@@ -1,0 +1,70 @@
+{
+  "task_id": "INTEGRATION-UNBLOCK-PERSONA-DAY-DUE-WINDOW-FIX-20261221-DEV-PR-LOOKUP-FAILED-4594CB3ED842",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "root_cause": {
+    "reason": "pr-lookup-failed",
+    "error": "HTTP 502: 502 Bad Gateway (https://api.github.com/graphql)",
+    "command_runtime_sha": "161b693b065ed9dd2e04114235eb14be74a482bd",
+    "request_sha256": "71458276597aa6d888536eff3f05c62b3d814f45ac53e274c29c5a2e3ed080c6",
+    "mechanism": "GitHub GraphQL returned a transient 502 on the PR detail read after branch discovery. fetch_pr_for_task propagated CommandFailure and integrate_candidate published the unblock request before evaluating CI. The source approval remained intact."
+  },
+  "live_recheck": {
+    "observed_at": "2026-12-21T00:44:03+00:00",
+    "source_task": "PERSONA-DAY-DUE-WINDOW-FIX-20261221-DEV",
+    "generation": 1,
+    "status": "review_approved",
+    "pr": {
+      "url": "https://github.com/ajoe734/pantheon/pull/9102",
+      "number": 9102,
+      "headRefName": "task/PERSONA-DAY-DUE-WINDOW-FIX-20261221-DEV",
+      "headRefOid": "fcd1bb034e4762cb91d0403f5173966821d6d9df",
+      "baseRefName": "dev",
+      "state": "OPEN",
+      "isDraft": false,
+      "mergeStateStatus": "BLOCKED",
+      "autoMergeRequest": null
+    },
+    "matches_delivery_and_review_bindings": true,
+    "canonical_review_gate": "SUCCESS",
+    "rollup": {
+      "state": "pending",
+      "total": 15,
+      "failing": [],
+      "pending": [
+        "Smoke acceptance",
+        "Service suites (heavy installs)",
+        "Service suites (runtime)",
+        "Service suites (misc)",
+        "Test sweep (shard 0)",
+        "Test sweep (shard 1)",
+        "Research suite",
+        "Service suites"
+      ],
+      "ignored_diagnostic": []
+    },
+    "required_contexts": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "Smoke acceptance",
+      "Service suites",
+      "Pantheon canonical review gate"
+    ],
+    "failed_operation_replayed": "gh pr view 9102 --json number,title,url,headRefName,headRefOid,baseRefName,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup,state,mergeCommit,mergedAt,commits,autoMergeRequest"
+  },
+  "scheduled_recovery": {
+    "source": ".orchestrator/logs/auto-integrator-cron.log",
+    "read_at": "2026-12-21T00:45:22+00:00",
+    "subsequent_non_dry_run": "- PERSONA-DAY-DUE-WINDOW-FIX-20261221-DEV: waiting PR #9102 - PR #9102 checks are pending; not merging."
+  },
+  "resolution": "The scheduled integrator found the approved PR again and resumed normal CI evaluation. Leave #9102 open for the supervisor to merge after checks pass. This repair PR carries only the incident evidence. No source branch, review, integration policy or runtime changes.",
+  "verification": [
+    "Governed show for the repair and source tasks as Codex2 confirmed the active request and approved source generation.",
+    "Read-only integration_candidates, fetch_pr_for_task, validate_pr and integration_status_rollup succeeded. The PR number, branch, head SHA and base matched both frozen bindings. The isRequired enrichment returned required checks.",
+    "timeout 60 $D/venv/bin/python3 -m unittest scripts/git/test_auto_integrator.py exited 0 with 191 tests passing."
+  ],
+  "residual_findings": [
+    "Development tooling coordinator (RC5 WP5.1/WP5.2) to group single-read GitHub 5xx repair requests with prior #7840 and #7892 lookup incidents. Retry policy remains unchanged."
+  ],
+  "runtime_budget": "One static evidence file in Git. No recurring jobs, emitters, persistent runtime writers or hosted growth. The supervisor removes temporary validation data after the run."
+}
