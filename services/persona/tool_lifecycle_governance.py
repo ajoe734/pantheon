@@ -599,18 +599,192 @@ def _is_simulated_replay_receipt(replay: Mapping[str, Any]) -> bool:
     return False
 
 
+def _replay_ref_keys(replay: Mapping[str, Any]) -> set[str]:
+    """Return canonical lookup keys for a replay receipt reference or ID."""
+    keys: set[str] = set()
+    rp_ref = str(replay.get("replay_receipt_ref") or "").strip()
+    rp_id = str(replay.get("replay_receipt_id") or "").strip()
+    if rp_ref:
+        keys.add(rp_ref)
+    if rp_id:
+        keys.add(rp_id)
+        keys.add(f"replay_receipt:{rp_id}")
+    return keys
+
+
+def _index_replays_by_ref(replays: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    """Index replay receipts by all canonical reference keys."""
+    index: dict[str, list[Mapping[str, Any]]] = {}
+    for rp in replays:
+        if not isinstance(rp, Mapping):
+            continue
+        for key in _replay_ref_keys(rp):
+            index.setdefault(key, []).append(rp)
+    return index
+
+
+def _collect_simulated_receipt_keys(
+    receipts: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    persona_id: str,
+) -> tuple[set[tuple[str, str, str, str]], set[tuple[str, str, str, str, str]]]:
+    """Collect (tenant, persona, work_ref, attempt_id[, source_event_id]) keys for simulated receipts."""
+    clean_tid = str(tenant_id or "").strip()
+    clean_pid = str(persona_id or "").strip()
+    sim_attempt_keys: set[tuple[str, str, str, str]] = set()
+    sim_event_keys: set[tuple[str, str, str, str, str]] = set()
+    if not clean_tid or not clean_pid:
+        return sim_attempt_keys, sim_event_keys
+    for rec in receipts:
+        if not isinstance(rec, Mapping) or not _is_simulated_receipt(rec):
+            continue
+        if str(rec.get("tenant_id") or "").strip() != clean_tid:
+            continue
+        if str(rec.get("persona_id") or "").strip() != clean_pid:
+            continue
+        wref = str(rec.get("work_ref") or "").strip()
+        att = str(rec.get("attempt_id") or "").strip()
+        ev = str(rec.get("source_event_id") or "").strip()
+        if wref and att:
+            sim_attempt_keys.add((clean_tid, clean_pid, wref, att))
+            if ev:
+                sim_event_keys.add((clean_tid, clean_pid, wref, att, ev))
+    return sim_attempt_keys, sim_event_keys
+
+
+def _replay_matches_real_receipt(
+    replay: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    tenant_id: str,
+    persona_id: str,
+    expected_work_ref: str | None = None,
+    sim_attempt_keys: set[tuple[str, str, str, str]] | None = None,
+    sim_event_keys: set[tuple[str, str, str, str, str]] | None = None,
+) -> bool:
+    """Strictly verify a non-simulated replay attributes to a specific non-simulated receipt."""
+    if not isinstance(replay, Mapping) or not isinstance(receipt, Mapping):
+        return False
+    if _is_simulated_replay_receipt(replay) or _is_simulated_receipt(receipt):
+        return False
+    clean_tid = str(tenant_id or "").strip()
+    clean_pid = str(persona_id or "").strip()
+    if not clean_tid or not clean_pid:
+        return False
+    if (
+        str(replay.get("tenant_id") or "").strip() != clean_tid
+        or str(replay.get("persona_id") or "").strip() != clean_pid
+        or str(receipt.get("tenant_id") or "").strip() != clean_tid
+        or str(receipt.get("persona_id") or "").strip() != clean_pid
+    ):
+        return False
+    rp_wref = str(replay.get("work_ref") or "").strip()
+    rec_wref = str(receipt.get("work_ref") or "").strip()
+    if not rp_wref or rp_wref != rec_wref:
+        return False
+    if expected_work_ref is not None:
+        clean_ew = str(expected_work_ref or "").strip()
+        if not clean_ew or rp_wref != clean_ew:
+            return False
+    rp_att = str(replay.get("original_attempt_id") or "").strip()
+    rec_att = str(receipt.get("attempt_id") or "").strip()
+    if not rp_att or rp_att != rec_att:
+        return False
+    rp_ev = str(replay.get("original_source_event_id") or "").strip()
+    if rp_ev:
+        rec_ev = str(receipt.get("source_event_id") or "").strip()
+        if not rec_ev or rp_ev != rec_ev:
+            return False
+        if sim_event_keys and (clean_tid, clean_pid, rp_wref, rp_att, rp_ev) in sim_event_keys:
+            return False
+    else:
+        if sim_attempt_keys and (clean_tid, clean_pid, rp_wref, rp_att) in sim_attempt_keys:
+            return False
+    return True
+
+
 def _sanitize_receipt_embedded_reproducibility(
     receipt: Mapping[str, Any],
     *,
-    simulated_replay_refs: set[str],
+    replays: Sequence[Mapping[str, Any]] = (),
+    replays_by_ref: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    tenant_id: str | None = None,
+    persona_id: str | None = None,
+    expected_work_ref: str | None = None,
+    sim_attempt_keys: set[tuple[str, str, str, str]] | None = None,
+    sim_event_keys: set[tuple[str, str, str, str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Strip simulated replay verdicts backfilled onto receipt.reproducibility without mutating caller data."""
+    """Strip simulated, misplaced, or unattributable replay verdicts backfilled onto receipt.reproducibility."""
     r_copy = dict(receipt)
     repro = r_copy.get("reproducibility")
     if not isinstance(repro, Mapping):
         return r_copy
     repro_ref = str(repro.get("replay_receipt_ref") or "").strip()
-    if _is_simulated_replay_receipt(repro) or (repro_ref and repro_ref in simulated_replay_refs):
+    repro_verifier = str(repro.get("verifier") or "").strip()
+    repro_replayed_at = str(repro.get("replayed_at") or "").strip()
+    repro_orig_attempt = str(repro.get("original_attempt_id") or "").strip()
+    repro_status = str(repro.get("status") or "").strip().lower()
+    eff_tid = str(tenant_id if tenant_id is not None else receipt.get("tenant_id") or "").strip()
+    eff_pid = str(persona_id if persona_id is not None else receipt.get("persona_id") or "").strip()
+    eff_wref = str(expected_work_ref if expected_work_ref is not None else receipt.get("work_ref") or "").strip()
+
+    should_strip = False
+    if _is_simulated_replay_receipt(repro):
+        should_strip = True
+    elif repro_ref:
+        ref_index = replays_by_ref if replays_by_ref is not None else _index_replays_by_ref(replays)
+        candidates = ref_index.get(repro_ref, ())
+        matched = any(
+            _replay_matches_real_receipt(
+                rp,
+                receipt,
+                tenant_id=eff_tid,
+                persona_id=eff_pid,
+                expected_work_ref=eff_wref,
+                sim_attempt_keys=sim_attempt_keys,
+                sim_event_keys=sim_event_keys,
+            )
+            for rp in candidates
+        )
+        if not matched:
+            should_strip = True
+    elif (
+        repro_orig_attempt
+        or repro_replayed_at
+        or (repro_verifier and repro_verifier.lower() != "unknown")
+        or repro_status in {"diverged", "verified"}
+    ):
+        rec_att = str(receipt.get("attempt_id") or "").strip()
+        if repro_orig_attempt and repro_orig_attempt != rec_att:
+            should_strip = True
+        else:
+            matched = any(
+                _replay_matches_real_receipt(
+                    rp,
+                    receipt,
+                    tenant_id=eff_tid,
+                    persona_id=eff_pid,
+                    expected_work_ref=eff_wref,
+                    sim_attempt_keys=sim_attempt_keys,
+                    sim_event_keys=sim_event_keys,
+                )
+                and (
+                    not repro_verifier
+                    or repro_verifier.lower() == "unknown"
+                    or str(rp.get("verifier") or "").strip() == repro_verifier
+                )
+                and (not repro_replayed_at or str(rp.get("replayed_at") or "").strip() == repro_replayed_at)
+                and (
+                    repro_status not in {"diverged", "verified"}
+                    or str(rp.get("status") or "").strip().lower() == repro_status
+                )
+                for rp in replays
+            )
+            if not matched:
+                should_strip = True
+
+    if should_strip:
         has_any_digest = any(
             str(repro.get(k) or "").strip().lower() not in {"", "unknown", "none"}
             for k in ("input_digest", "result_digest", "code_digest", "env_digest")
@@ -620,6 +794,7 @@ def _sanitize_receipt_embedded_reproducibility(
         sanitized_repro["verifier"] = "unknown"
         sanitized_repro["replayed_at"] = None
         sanitized_repro["replay_receipt_ref"] = None
+        sanitized_repro["original_attempt_id"] = None
         r_copy["reproducibility"] = sanitized_repro
     return r_copy
 
@@ -665,44 +840,59 @@ def _derive_real_work_summary(
     persona_id: str,
 ) -> dict[str, Any] | None:
     """Recompute a P3-A work summary strictly from real (non-simulated) tenant/persona receipts and replays."""
+    clean_wref = str(work_ref or "").strip()
+    clean_tid = str(tenant_id or "").strip()
+    clean_pid = str(persona_id or "").strip()
+    if not clean_wref or not clean_tid or not clean_pid:
+        return None
     real_receipts = [
         r
         for r in receipts
         if isinstance(r, Mapping)
-        and str(r.get("tenant_id") or "") == tenant_id
-        and str(r.get("persona_id") or "") == persona_id
+        and str(r.get("tenant_id") or "").strip() == clean_tid
+        and str(r.get("persona_id") or "").strip() == clean_pid
+        and str(r.get("work_ref") or "").strip() == clean_wref
         and not _is_simulated_receipt(r)
     ]
     if not real_receipts:
         return None
-    real_attempt_ids = {
-        str(r.get("attempt_id") or "").strip()
-        for r in real_receipts
-        if str(r.get("attempt_id") or "").strip()
-    }
-    simulated_replay_refs: set[str] = set()
-    for rp in replays:
-        if isinstance(rp, Mapping) and _is_simulated_replay_receipt(rp):
-            rp_ref = str(rp.get("replay_receipt_ref") or "").strip()
-            rp_id = str(rp.get("replay_receipt_id") or "").strip()
-            if rp_ref:
-                simulated_replay_refs.add(rp_ref)
-            if rp_id:
-                simulated_replay_refs.add(f"replay_receipt:{rp_id}")
+    sim_attempt_keys, sim_event_keys = _collect_simulated_receipt_keys(
+        receipts,
+        tenant_id=clean_tid,
+        persona_id=clean_pid,
+    )
+    replays_by_ref = _index_replays_by_ref(replays)
     sanitized_real_receipts = [
-        _sanitize_receipt_embedded_reproducibility(r, simulated_replay_refs=simulated_replay_refs)
+        _sanitize_receipt_embedded_reproducibility(
+            r,
+            replays=replays,
+            replays_by_ref=replays_by_ref,
+            tenant_id=clean_tid,
+            persona_id=clean_pid,
+            expected_work_ref=clean_wref,
+            sim_attempt_keys=sim_attempt_keys,
+            sim_event_keys=sim_event_keys,
+        )
         for r in real_receipts
     ]
     linked_real_replays = [
         rp
         for rp in replays
         if isinstance(rp, Mapping)
-        and str(rp.get("tenant_id") or "") == tenant_id
-        and str(rp.get("persona_id") or "") == persona_id
-        and not _is_simulated_replay_receipt(rp)
-        and str(rp.get("original_attempt_id") or "").strip() in real_attempt_ids
+        and any(
+            _replay_matches_real_receipt(
+                rp,
+                r,
+                tenant_id=clean_tid,
+                persona_id=clean_pid,
+                expected_work_ref=clean_wref,
+                sim_attempt_keys=sim_attempt_keys,
+                sim_event_keys=sim_event_keys,
+            )
+            for r in real_receipts
+        )
     ]
-    summary = _recompute_work_summary(work_ref, sanitized_real_receipts, linked_real_replays)
+    summary = _recompute_work_summary(clean_wref, sanitized_real_receipts, linked_real_replays)
     deciding_attempt = _select_deciding_attempt(sanitized_real_receipts)
     deciding_version = _normalize_tool_version_sentinel(deciding_attempt.get("tool_version"))
     summary["effective_tool_version"] = deciding_version
@@ -4731,35 +4921,43 @@ def _derive_real_effective_tools_for_replay(
     tenant_id: str,
     persona_id: str,
 ) -> set[str]:
-    """Derive deciding real effective tools affected by a replay receipt using persisted measurements."""
+    """Derive deciding real effective tools strictly matched to a replay receipt using persisted measurements."""
     if not isinstance(replay_receipt, Mapping) or _is_simulated_replay_receipt(replay_receipt):
         return set()
-    rp_tenant = str(replay_receipt.get("tenant_id") or "").strip()
-    rp_persona = str(replay_receipt.get("persona_id") or "").strip()
-    if (rp_tenant and rp_tenant != tenant_id) or (rp_persona and rp_persona != persona_id):
+    clean_tid = str(tenant_id or "").strip()
+    clean_pid = str(persona_id or "").strip()
+    if not clean_tid or not clean_pid:
         return set()
-    candidate_wrefs: set[str] = set()
-    rp_wref = str(replay_receipt.get("work_ref") or "").strip()
-    if rp_wref:
-        candidate_wrefs.add(rp_wref)
-    orig_attempt_id = str(replay_receipt.get("original_attempt_id") or "").strip()
-    if orig_attempt_id:
-        for rec in measurement_state.get("receipts") or []:
-            if not isinstance(rec, Mapping) or _is_simulated_receipt(rec):
-                continue
-            if (
-                str(rec.get("tenant_id") or "").strip() == tenant_id
-                and str(rec.get("persona_id") or "").strip() == persona_id
-                and str(rec.get("attempt_id") or "").strip() == orig_attempt_id
-            ):
-                rec_wref = str(rec.get("work_ref") or "").strip()
-                if rec_wref:
-                    candidate_wrefs.add(rec_wref)
+    all_receipts = [
+        rec
+        for rec in (measurement_state.get("receipts") or [])
+        if isinstance(rec, Mapping)
+    ]
+    sim_attempt_keys, sim_event_keys = _collect_simulated_receipt_keys(
+        all_receipts,
+        tenant_id=clean_tid,
+        persona_id=clean_pid,
+    )
+    matched_wrefs = {
+        str(rec.get("work_ref") or "").strip()
+        for rec in all_receipts
+        if _replay_matches_real_receipt(
+            replay_receipt,
+            rec,
+            tenant_id=clean_tid,
+            persona_id=clean_pid,
+            sim_attempt_keys=sim_attempt_keys,
+            sim_event_keys=sim_event_keys,
+        )
+        and str(rec.get("work_ref") or "").strip()
+    }
+    if not matched_wrefs:
+        return set()
     return _derive_real_effective_tools_for_work_refs(
-        work_refs=sorted(candidate_wrefs),
+        work_refs=sorted(matched_wrefs),
         measurement_state=measurement_state,
-        tenant_id=tenant_id,
-        persona_id=persona_id,
+        tenant_id=clean_tid,
+        persona_id=clean_pid,
     )
 
 
@@ -4806,9 +5004,17 @@ def _extract_affected_tools_from_measurement_commit(
     if not isinstance(new_m, Mapping):
         return []
     old_m = prev_meta.get(TOOL_MEASUREMENTS_METADATA_KEY) if isinstance(prev_meta, Mapping) else None
+    def _rec_dedup_key(rec: Mapping[str, Any]) -> tuple[str, str, str, str]:
+        return (
+            str(rec.get("source_event_id") or ""),
+            str(rec.get("attempt_id") or ""),
+            str(rec.get("producer") or ""),
+            str(rec.get("producer_revision") or "unknown"),
+        )
+
     old_receipts = (
         {
-            str(r.get("source_event_id") or ""): str(r.get("receipt_digest") or "")
+            _rec_dedup_key(r): str(r.get("receipt_digest") or "")
             for r in (old_m.get("receipts") or [])
             if isinstance(r, Mapping) and str(r.get("source_event_id") or "")
         }
@@ -4826,7 +5032,6 @@ def _extract_affected_tools_from_measurement_commit(
     )
     affected: set[str] = set()
     touched_receipt_wrefs: set[str] = set()
-    work_summaries = new_m.get("work_summaries") if isinstance(new_m.get("work_summaries"), Mapping) else {}
     for rec in new_m.get("receipts") or []:
         if not isinstance(rec, Mapping) or _is_simulated_receipt(rec):
             continue
@@ -4840,7 +5045,7 @@ def _extract_affected_tools_from_measurement_commit(
                 continue
         ev_id = str(rec.get("source_event_id") or "")
         digest = str(rec.get("receipt_digest") or "")
-        if ev_id and old_receipts.get(ev_id) == digest:
+        if ev_id and old_receipts.get(_rec_dedup_key(rec)) == digest:
             continue
         tool_name = str(rec.get("effective_tool") or rec.get("tool") or "").strip()
         if tool_name:
@@ -4857,7 +5062,6 @@ def _extract_affected_tools_from_measurement_commit(
                 persona_id=persona_id,
             )
         )
-    has_receipts = bool(new_m.get("receipts") or [])
     for rep in new_m.get("replay_receipts") or []:
         if not isinstance(rep, Mapping) or _is_simulated_replay_receipt(rep):
             continue
@@ -4874,13 +5078,6 @@ def _extract_affected_tools_from_measurement_commit(
         )
         if derived_tools:
             affected.update(derived_tools)
-        elif not has_receipts:
-            wref = str(rep.get("work_ref") or "")
-            ws = work_summaries.get(wref) if isinstance(work_summaries, Mapping) else None
-            if isinstance(ws, Mapping):
-                tool_name = str(ws.get("effective_tool") or "").strip()
-                if tool_name:
-                    affected.add(tool_name)
     return sorted(affected)
 
 
@@ -5355,9 +5552,23 @@ def wire_measurement_lifecycle_producer(
                 target_tools = []
             else:
                 ws = result.get("work_summary") if isinstance(result.get("work_summary"), Mapping) else {}
+                rp_tid = str(replay_obj.get("tenant_id") or "").strip()
+                rp_pid = str(replay_obj.get("persona_id") or "").strip()
+                rp_att = str(replay_obj.get("original_attempt_id") or "").strip()
+                rp_wref = str(replay_obj.get("work_ref") or "").strip()
+                ws_wref = str(ws.get("work_ref") or "").strip()
                 eff_tool = str(ws.get("effective_tool") or "").strip()
-                combined_tools = sorted(deferred_tools | ({eff_tool} if eff_tool else set()))
-                target_tools = combined_tools or None
+                if (
+                    eff_tool
+                    and rp_tid == str(tenant_id or "").strip()
+                    and rp_pid == str(persona_id or "").strip()
+                    and rp_att
+                    and rp_wref
+                    and rp_wref == ws_wref
+                ):
+                    target_tools = sorted(deferred_tools | {eff_tool})
+                else:
+                    target_tools = sorted(deferred_tools)
             _run_measurement_producer_and_reconcile(
                 lifecycle_owner,
                 persona_id=persona_id,
