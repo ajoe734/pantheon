@@ -1630,6 +1630,41 @@ def test_unchanged_extraction_input_reuses_the_answer_without_a_call(tmp_path):
     assert ledger.summary()["calls_per_source"] == 1.0
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_refetch_during_extraction_waits_for_answer_without_blocking_other_sources(tmp_path, changed):
+    # Interleave two real queue/ledger connections inside the first adapter call,
+    # after its reservation and before it can publish a reusable answer.
+    transport = _Transport(ABSTAIN)
+    peer, queue, ledger, clock = _queue_worker(tmp_path, transport)
+    observed = []
+
+    def during_call(payload):
+        reply = transport(payload)
+        clock[0] += 1
+        body = BODY + " Analysts revised the forecast." if changed else BODY
+        refetch = _refetch(2, body=body)
+        newer = peer.enqueue_from_source_record(refetch)
+        duplicate = peer.enqueue_from_source_record(refetch)
+        clock[0] += 1
+        peer.enqueue_from_source_record(_source("other"))
+        peer.run_pending(limit=1)
+        waiting = queue.get(newer.source_id, newer.source_digest)
+        observed.append((newer.job_id == duplicate.job_id, waiting.status, waiting.attempts,
+                         queue.get("other").status, ledger.record_attempts("src-1")["today"]))
+        return reply
+
+    first, _, _, _ = _queue_worker(tmp_path, during_call, clock=clock)
+    first.enqueue_from_source_record(_refetch(1))
+    assert first.run_pending(limit=1).skipped == 1
+    assert observed == [(True, "pending", 0, "skipped", 1)]
+
+    restarted, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    assert restarted.run_pending().skipped == 1
+    assert queue.get("src-1").skip_reason.startswith("no_hypothesis: reused L2 event") is (not changed)
+    assert len(transport.calls) == ledger.calls_today() == 2 + int(changed)
+    assert ledger.summary()["distinct_sources"] == 2
+
+
 def test_reused_card_creates_no_second_draft(tmp_path):
     transport = _Transport()
     worker, queue, ledger, _ = _queue_worker(tmp_path, transport)

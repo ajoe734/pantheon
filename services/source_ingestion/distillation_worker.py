@@ -1708,6 +1708,23 @@ class DistillationJobQueue:
                     placeholders = ",".join("?" for _ in exclude_job_ids)
                     tenant_clause += f" AND job_id NOT IN ({placeholders})"
                     tenant_params += tuple(exclude_job_ids)
+                # A refetch can arrive while the previous version is still
+                # extracting. Let its started lease finish (or be recovered)
+                # before checking the answer cache in another worker. Filter
+                # before LIMIT so even a one-job claim can serve other sources.
+                # Placeholder claims are fenced by begin_job. Registry replays
+                # already have a committed seed and remain independent.
+                tenant_clause += """
+                    AND (seed_id IS NOT NULL OR source_digest = '' OR source_type = 'market'
+                         OR NOT EXISTS (
+                             SELECT 1 FROM distillation_outbox AS active
+                                 INDEXED BY distillation_outbox_lease_idx
+                              WHERE active.status = 'leased' AND active.lease_started = 1
+                                AND active.seed_id IS NULL AND active.source_digest <> ''
+                                AND active.source_id = distillation_outbox.source_id
+                                AND active.tenant_id IS distillation_outbox.tenant_id
+                         ))
+                """
                 selected: dict[str, sqlite3.Row] = {}
                 if job_ids is not None:
                     explicit_ids = [str(jid) for jid in job_ids if str(jid)]
