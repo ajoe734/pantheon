@@ -4,8 +4,8 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "branch": "task/AGORA-PNL-LEDGER-FACTS-READERS-20261221",
-  "base_commit": "9141763a8735943d3af6b66bf5fc57485a4e29b7",
-  "merge_origin_dev_commit": "700d0876efc3d62563fece00361cc9fb7b149872",
+  "base_commit": "e8bdca6f636d08388c761d63294bdee7cd6c0e8f",
+  "merge_origin_dev_commit": "397b713da5a6fcd9cf24722760f56c2e9ba857f7",
   "anchor_commit": "b118a4e98c",
   "prior_fix_commit": "a9a4d5124f",
   "prior_evidence_commit": "6f68c52282d4e026d22f0e77a95536ff37f44133",
@@ -13,8 +13,9 @@
   "prior_r3_fix_commit": "610e259ae88285c643baabf46f57a7ad9ffdb9d3",
   "prior_r4_fix_commit": "e53b8662f7ffd7ce68bb812c9faac8f4a1ae5ff8",
   "prior_r5_fix_commit": "baebe56508acb481f716f73e2d7e2b43d3800254",
-  "r6_fix_commit": "181b36f244eba45c9880dba096b7041fa0d80a83",
-  "review_round_addressed": "PR #9103 head 8e8fdbe8c34a0a86c13a1d24fd7b3602c9fee8d7 reopened by Codex (Round-6 Findings 1-3, AC2-AC3)",
+  "prior_r6_fix_commit": "181b36f244eba45c9880dba096b7041fa0d80a83",
+  "r7_fix_commit": "4ac2eea80c871fb22650419ae0a02a021a6d14cf",
+  "review_round_addressed": "PR #9103 head dc266fe9fb2e81018c95b22b197820619f1a28d6 reopened by Codex (Round-7 Findings 1-4, AC2-AC3)",
   "root_cause_class": "RC4 WP4.4 (the paper book is calculated twice) Agora residual (L02)",
   "changed_files": [
     "services/control-plane/bff/agora/performance/service.py",
@@ -52,6 +53,7 @@
       "services.control-plane.bff.agora.performance.service._mark_matches_scope_and_cutoff",
       "services.control-plane.bff.agora.performance.service._agora_mark_valuation_identity",
       "services.control-plane.bff.agora.performance.service._extract_agora_known_ledger_observations",
+      "services.control-plane.bff.agora.performance.service._ledger_positions_have_open",
       "services.control-plane.bff.agora.performance.service.explicit_binding_ids_of",
       "services.control-plane.bff.agora.performance.service.collect_expected_account_currencies",
       "services.control-plane.bff.agora.performance.service.select_telemetry_position_records",
@@ -78,9 +80,12 @@
       "pre-telemetry cross-check of expected_tenant_ids/expected_runtime_ids/expected_capital_pool_ids/expected_persona_ids/expected_binding_ids (provisioned_book vs embedded runtime_binding + metadata, including pool_id alias) so conflicting or stale account/binding IDs fail closed before empty-telemetry checks",
       "required ledger_book.binding_id, complete paper_account with deployment_mode=='paper', and non-bool int >= 0 book.revision == account_facts.ledger_revision",
       "resolve_ledger_position_pnl_detail and _extract_telemetry_positions enforce per-position tenant/runtime/pool/persona/binding scope and currency parity against ledger_pnl and matched account_facts row, rejecting mismatched records without relabeling",
-      "currency resolution filters quarter_equity_observations, observation mark_refs (including latest_obs.mark_refs), last_fill, _marks_by_symbol, and mark_refs by account/runtime/binding scope, authoritative ledger binding_lineage (pinning paper_account_lineage_binding_ids so summary declarations cannot widen it), and snapshot_dt cutoff via _mark_matches_scope_and_cutoff before delegating to resolve_ledger_pnl_currency, reusing the filtered collections in local currency scans; scans every currency field across collect_all_telemetry_position_records (including ledger_book.account_facts.positions, instrument_positions, performance_telemetry.positions, positions_by_underlying), raw, metrics, summary, filtered marks, ledgers, scoped cutoff-filtered observations, latest_obs, facts, paper_account, and ledger_book without `or` short-circuiting",
+      "currency resolution filters quarter_equity_observations, observation mark_refs (including latest_obs.mark_refs), last_fill, _marks_by_symbol, and mark_refs by account/runtime/binding scope, authoritative ledger binding_lineage (pinning paper_account_lineage_binding_ids so summary declarations cannot widen it), and snapshot_dt cutoff via _mark_matches_scope_and_cutoff, and strips future top-level pnl_currency/pnl_at/pnl and metrics currency/pnl fields before delegating to resolve_ledger_pnl_currency, reusing the filtered collections in local currency scans; scans every currency field across collect_all_telemetry_position_records (including ledger_book.account_facts.positions, instrument_positions, performance_telemetry.positions, positions_by_underlying), filtered_raw, metrics, summary, filtered marks, ledgers, scoped cutoff-filtered observations, latest_obs, facts, paper_account, and ledger_book without `or` short-circuiting",
       "same-timestamp conflicting quarter_equity_observations are detected before deduplication via provenance-free valuation identity (ignoring event_id and mark source_ref provenance) using fully orderable tagged currency keys in _agora_mark_valuation_identity; conflicts fail closed in both arrival orders with conflicting_valuation_observation and null amounts without falling back to raw.pnl, while preserving equal replays and valid binding lineage",
+      "rejected quarter_equity_observations (unknown/invalid_or_cash_flow_adjusted_equity/missing_marks) are tracked by event_id/timestamp in _extract_agora_known_ledger_observations and suppress raw.pnl fallback while preserving valid realized_pnl and cash with null unrealized/total/equity and exact reason; a subsequent matching valid snapshot recovers cleanly",
       "incompatible valuation vs ledger fill_count (using _non_negative_int) rejects stale/ahead valuation_obs with valuation_fill_count_mismatch, suppresses raw.pnl backfill and stale latest_obs cash override, and returns null unrealized/total/equity while preserving latest_obs for currency and valid realized_pnl",
+      "ledger_book.event_time is checked against snapshot_dt before exposing account/position facts; missing, invalid, or post-cutoff ledger books fail closed with unavailable, ledger_book_after_cutoff=True, exact reason (ledger_book_after_snapshot_cutoff / ledger_book_event_time_missing / ledger_book_event_time_invalid), and null PnL/cash/equity/revision/trades/positions across all three Agora readers",
+      "valuation initial_cash, cash, and flat-book equity (via _ledger_positions_have_open) are reconciled against ledger_book.account_facts before combining in both observation and raw.pnl paths; mismatches fail closed with valuation_initial_cash_mismatch / valuation_cash_mismatch / invalid_or_cash_flow_adjusted_equity while preserving valid realized_pnl and authoritative account_facts.cash",
       "expected account currencies collected across binding, plan, persona_binding, capital_pool, persona/starting_capital, and provisioned_book; conflicts or mismatches return unavailable, currency=None, PnL=None, and currency_mismatch across all three Agora readers",
       "pm12_performance_attribution_facts, interaction/provider.py, and trading_room/paper_book_readback.py uniformly cross-check explicit binding metadata.runtime_binding_id, metadata.binding_id, metadata.runtime_id, and metadata.persona_id/servant_persona_id; pm12_performance_attribution_facts prefers runtime_capital_pool_id before position pool fallback so a conflicting position pool never attributes whole-account PnL to another pool"
     ],
@@ -118,6 +123,23 @@
     "Finding 2 (orderable _agora_mark_valuation_identity keys): replaced raw Optional[str] curr_key with fully orderable tagged tuple (0, curr_val) if curr_val is not None else (1, '') so mixed mark_refs with and without quote_currency sort without TypeError and yield identical deterministic typed results in both orders.",
     "Finding 3 (incompatible valuation vs ledger fill_count rejected): added _non_negative_int and decoupled valuation_obs from currency-only latest_obs in read_agora_ledger_pnl_facts. When valuation_obs.fill_count (or raw pnl_fill_count/metrics.fill_count) disagrees with effective ledger fill_count, reject with valuation_fill_count_mismatch, suppress raw.pnl backfill and stale latest_obs cash override, return null unrealized/total/equity, and preserve valid realized_pnl, currency, cash, and matching-count controls."
   ],
+  "round_7_fixes": [
+    "Finding 1 (rejected valuation suppresses raw.pnl fallback): _extract_agora_known_ledger_observations returns a 4-tuple tracking in-window rejected observations (status!='known', invalid method/period/equity) by event_id/timestamp, and read_agora_ledger_pnl_facts suppresses raw.pnl fallback for rejected events (both invalid_or_cash_flow_adjusted_equity and missing_marks, including after rev6 fills=4 net=195) while preserving valid realized_pnl and authoritative account_facts.cash with null unrealized/total/equity and exact reason; a subsequent matching valid 02:03Z snapshot recovers to available.",
+    "Finding 2 (future full pnl_snapshot top-level pnl_currency cutoff): _resolve_raw_telemetry_currency strips post-cutoff top-level pnl_currency/pnl_currency_status/pnl_at/pnl_as_of/pnl/pnl_binding_id/pnl_event_id/initial_cash/pnl_period_start_at and metrics currency/pnl fields (restoring in-window latest_obs pnl_at/pnl) before delegating to resolve_ledger_pnl_currency and before local scans, reading metrics_obj/filtered_raw/pnl_at from filtered_raw so 04:00Z full pnl_snapshots neither flip 02:01Z no_currency_fact to available nor poison 02:01Z TWD to mixed.",
+    "Finding 3 (ledger_book.event_time cutoff before exposing facts): read_agora_ledger_pnl_facts validates ledger_book.event_time against snapshot_dt before calling ledger_facts, returning unavailable with ledger_book_after_cutoff=True and reason ledger_book_after_snapshot_cutoff (or ledger_book_event_time_missing/invalid) and null PnL/cash/equity/revision; pm12_performance_attribution_facts, interaction/provider.py, and trading_room/paper_book_readback.py suppress future positions, total_trades, and last_fill when ledger_book_after_cutoff is True.",
+    "Finding 4 (reconcile valuation funding against account_facts): added _ledger_positions_have_open and reconciled valuation initial_cash, cash, and flat-book equity against account_facts in both observation and raw.pnl fallback paths, rejecting mismatched initial_cash (valuation_initial_cash_mismatch), cash/flat-equity (valuation_cash_mismatch), and equity!=initial_cash+pnl (invalid_or_cash_flow_adjusted_equity) while preferring authoritative account_facts.cash and preserving valid realized_pnl."
+  ],
+  "round_7_prefix_failures": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r7_\" --tb=short",
+    "exit_code": 1,
+    "summary": "4 failed, 67 deselected, 3 warnings in 6.07s",
+    "failures": [
+      "test_review_r7_rejected_valuation_suppresses_raw_pnl_fallback_and_recovers: AssertionError: invalid_equity_0201/pm12: status=available (assert 'available' == 'unavailable')",
+      "test_review_r7_future_pnl_snapshot_top_level_currency_respects_cutoff: AssertionError: 2a_future_0400_twd/pm12: status=available (assert 'available' == 'unavailable')",
+      "test_review_r7_future_ledger_book_event_time_respects_cutoff: AssertionError: 3a/pm12: reason=valuation_fill_count_mismatch (assert 'valuation_fill_count_mismatch' == 'ledger_book_after_snapshot_cutoff')",
+      "test_review_r7_valuation_funding_reconciled_against_account_facts: AssertionError: 4a_init_200k_pnl_95/pm12: status=available (assert 'available' == 'unavailable')"
+    ]
+  },
   "round_6_prefix_failures": {
     "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r6_\" --tb=short",
     "exit_code": 1,
@@ -194,23 +216,27 @@
     "r5_binding_metadata_explicit_identity_conflicts_fail_closed_all_readers",
     "r6_marks_currency_respects_scope_and_cutoff",
     "r6_mark_refs_mixed_currency_presence_orderable_both_orders",
-    "r6_stale_valuation_incompatible_fill_count_rejected"
+    "r6_stale_valuation_incompatible_fill_count_rejected",
+    "r7_rejected_valuation_suppresses_raw_pnl_fallback_and_recovers",
+    "r7_future_pnl_snapshot_top_level_currency_respects_cutoff",
+    "r7_future_ledger_book_event_time_respects_cutoff",
+    "r7_valuation_funding_reconciled_against_account_facts"
   ],
   "verification": {
-    "r6_regressions": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r6_\" --tb=short",
+    "r7_regressions": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r7_\" --tb=short",
       "exit_code": 0,
-      "result": "3 passed, 64 deselected, 3 warnings in 6.41s"
+      "result": "4 passed, 67 deselected, 3 warnings in 5.34s"
     },
     "primary_7_file_batch": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py services/control-plane/bff/agora/interaction/test_worker.py services/control-plane/bff/agora/trading_room/test_trading_room.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_agora_persona_interactions.py services/control-plane/bff/tests/test_trading_performance_ledger_book.py services/control-plane/bff/tests/test_strategy_paper_results.py",
       "exit_code": 0,
-      "result": "328 passed, 3 warnings in 120.39s (0:02:00)"
+      "result": "332 passed, 3 warnings in 107.28s (0:01:47) pre-merge; 332 passed, 3 warnings in 107.64s (0:01:47) post-merge on 397b713da5a6fcd9cf24722760f56c2e9ba857f7"
     },
     "pm12_architecture_and_tenant_audit": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_pm12_attribution_period_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_retired_runtime_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_strategy_labels.py services/control-plane/bff/tests/test_management_non_trading_read_scope.py services/control-plane/bff/tests/test_remaining_main_seam_composition.py services/control-plane/bff/test_bff_mgmt_common_filters.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
       "exit_code": 0,
-      "result": "285 passed, 1 skipped, 3 warnings in 156.28s (0:02:36)"
+      "result": "285 passed, 1 skipped, 3 warnings in 138.81s (0:02:18)"
     },
     "py_compile_and_diff_check": {
       "command": ".venv-pantheon/bin/python3 -m py_compile services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/agora/performance/test_performance.py && git diff --check",
@@ -220,17 +246,17 @@
     "static_audit_legacy_reads": {
       "command": "git grep -n \"realized_pnl\\|unrealized_pnl\" services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py | grep -E \"raw\\.get|raw_telem\\.get|telemetry\\.get|telemetry_summary\\.get|position\\.get|pos\\.get|item\\.get|summary\\.get\"",
       "exit_code": 0,
-      "result": "Only mark-gated position.get('unrealized_pnl') at performance/service.py:2164 in resolve_ledger_position_pnl_detail"
+      "result": "Only mark-gated position.get('unrealized_pnl') at performance/service.py:2388 in resolve_ledger_position_pnl_detail"
     },
     "static_audit_no_writers": {
       "command": "git diff origin/dev -- services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py | grep -nE \"sqlite|open\\(|write_text|write_bytes|persist|threading|Timer|asyncio\\.create_task\"",
       "exit_code": 0,
-      "result": "NO_WRITERS_OR_JOBS_ADDED"
+      "result": "NO_WRITERS_OR_JOBS_ADDED (only helper name _ledger_positions_have_open matched open\\()"
     },
     "diff_budget": {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +2579/-142 (net +2437), test +3729/-2 (net +3727), docs/evidence +230/-0 (net +230) prior to r6 evidence.json update"
+      "result": "production +2817/-142 (net +2675), test +4435/-2 (net +4433), docs/evidence +253/-0 (net +253) prior to r7 evidence.json update"
     }
   },
   "residual_findings": [
@@ -246,8 +272,8 @@
     },
     {
       "path": "services/control-plane/bff/management_read_models/trading_performance.py",
-      "lines": "255-279, 508-553",
-      "summary": "Shared Management helpers overwrite same-timestamp conflicting quarter_equity_observations by arrival order (L508-553), do not filter quarter_equity_observations by runtime_id/account scope or authoritative ledger binding_lineage during currency resolution (L255-279), and extract_binding_ledger_performance combines stale valuation (fill_count=2, pnl=95) with newer rev-6 fills (fill_count=4, net=195) reporting realized=195/unrealized=-100/total=95 (Codex R6 Finding 3). Outside this task's 8 scoped Agora files; track separately under RC4 WP4.4."
+      "lines": "154-307, 508-553, 758-815",
+      "summary": "Shared Management helpers overwrite same-timestamp conflicting quarter_equity_observations by arrival order (L508-553), do not filter quarter_equity_observations by runtime_id/account scope or authoritative ledger binding_lineage or cutoff top-level pnl_currency/pnl_at during currency resolution (L154-307), combine stale valuation (fill_count=2, pnl=95) with newer rev-6 fills (fill_count=4, net=195) reporting realized=195/unrealized=-100/total=95 (Codex R6 Finding 3), and in Codex R7 replays also consume rejected raw.pnl scalars, future pnl_currency/ledger_book, and mismatched initial capital in extract_binding_ledger_performance (L758-815). Outside this task's 8 scoped Agora files; track separately under RC4 WP4.4."
     }
   ]
 }
