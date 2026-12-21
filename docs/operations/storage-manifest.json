@@ -3108,23 +3108,30 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unbounded",
-   "cap": "none",
-   "cleanup": "none",
-   "growth_driver": "state file on the /data volume of the compose service",
-   "growth_per_day": "unmeasured; 9 to 10 GB/hour while the worker fails",
+   "bound_proof": {
+    "contains": "QUEUE_CAP_BYTES = 100_000_000",
+    "file": "services/source_ingestion/distillation_worker.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Event-driven SQLite admissions plus the existing controller tick every 60 s by default, up to 1440 maintenance passes/day before work time.",
+   "cap": "100000000 bytes for the main file when reclaimable. Retained jobs, snapshots within retention, unresolved letters, indexes and permanent deduplication identities can exceed it. Report the compacted size and keep the daily exceeded_size alert active.",
+   "cleanup": "Per tick prune up to 500 done/skipped/failed payloads and terminal inbox receipts after 7 days and inspect up to 500 resolved letters after 30 days, protecting active redrive counters. SQLite VACUUM on size pressure or 64 MiB reclaimed, then TRUNCATE checkpoint. Requires 15 s remaining, including on partial ticks. Retry from durable counters and page state after restart. Never unlink WAL or evict active jobs.",
+   "growth_driver": "One snapshot and outbox identity per admitted version, inbox on claim, letter on exhaustion. Controller catch-up admits up to 100 per tick plus independent ingest. Variable payload sizes. Scale replay reclaimed 500 x 184332 = 92166000 payload bytes per tick for 10 ticks, then packed 925646848 to 1503232 bytes. WAL and VACUUM scratch are transient and additional.",
+   "growth_per_day": "Hosted report 50606980900 measured +1346596 bytes/day before repair. Daily growth budget 50000000 bytes. Up to 720000 terminal payloads and 720000 resolved candidates per day at default cadence. Protected identities accumulate with unique versions.",
    "kind": "compose_path",
    "measured": {
-    "size": "158 MB; the failing distillation worker wrote 9 to 10 GB per hour",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2)"
+    "size": "158 MB at audit, 923766784 bytes in the 2026-12-20 report",
+    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and storage run 50606980900 artifact 17358581925"
    },
    "name": "/data/source-ingest/distill_job_queue.jsonl",
    "owner": "compose:source-ingest",
    "readers": [
-    "docker-compose.yml"
+    "docker-compose.yml",
+    "services/source_ingestion/distillation_worker.py",
+    "services/source_ingestion/distillation_controller.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221"
   },
   {
    "bound_status": "unreviewed",
@@ -3449,6 +3456,25 @@
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "singleton INTEGER PRIMARY KEY CHECK (singleton = 1)",
+    "file": "services/source_ingestion/distillation_worker.py"
+   },
+   "bound_status": "bounded",
+   "cap": "One row, one 4096-byte B-tree page at the replay page size inside the existing queue.",
+   "cleanup": "Update in place. Reset prune counters after VACUUM and wrap the resolved-letter cursor at the end of each pass.",
+   "growth_driver": "One row at queue bootstrap. The existing 60 s controller tick updates at most one row per prune transaction and one row after compaction.",
+   "growth_per_day": "0 additional rows or retained pages after bootstrap. At most 1440 maintenance ticks per day by default.",
+   "kind": "table",
+   "name": "distillation_compaction",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/distillation_worker.py"
+   ],
+   "register_class": "RC3",
+   "task": "RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221"
   },
   {
    "bound_status": "unreviewed",
