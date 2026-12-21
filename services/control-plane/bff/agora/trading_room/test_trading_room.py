@@ -3462,6 +3462,48 @@ def test_paper_book_readback_ledger_facts_parity_and_bounds():
     )
     assert bid_mm["available"] is False and bid_mm["unavailable_reason"] == "telemetry_binding_mismatch"
 
+    # Conflicting binding_id vs runtime_binding_id rejected by both client and readback
+    class _ConflictBindingRS:
+        def get_telemetry_summary(self, _rid):
+            return {**flat_raw, "binding_id": "rb-conflict"}
+
+    conflict_resp = BindingTelemetryReadClient(get_read_store=lambda: _ConflictBindingRS()).get_binding_telemetry(
+        tenant_id=tenant_id, runtime_id=runtime_id, runtime_binding_id=binding_id, capital_pool_id=pool_id
+    )
+    assert conflict_resp["available"] is False and conflict_resp["unavailable_reason"] == "telemetry_binding_mismatch"
+
+    # Missing account valuation + one unmarked position -> explicit unavailable status & reasons
+    partial_val_raw = {
+        **flat_raw,
+        "quarter_equity_observations": [],
+        "_currency_by_symbol": {"2330.TW": "TWD", "2317.TW": "TWD"},
+        "ledger_book": {
+            **flat_raw["ledger_book"],
+            "account_facts": {
+                **flat_raw["ledger_book"]["account_facts"],
+                "positions": [
+                    {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "realized_pnl": 0.0, "costs": 30.495},
+                    {"instrument_id": "eq:2317", "symbol": "2317.TW", "kind": "cash_share", "quantity": 5.0, "realized_pnl": 0.0, "costs": 9.505},
+                ],
+            },
+        },
+        "positions": [
+            {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "unrealized_pnl": 100.0, "currency": "TWD"},
+            {"instrument_id": "eq:2317", "symbol": "2317.TW", "kind": "cash_share", "quantity": 5.0, "unrealized_pnl": None, "mark_unavailable_reason": "missing_mark", "currency": "TWD"},
+        ],
+    }
+    rb_pv = _readback(partial_val_raw)
+    assert rb_pv["binding_telemetry"]["ledger_pnl_status"] == "unavailable"
+    assert rb_pv["binding_telemetry"]["ledger_pnl_unavailable_reason"] == "missing_pnl"
+    assert rb_pv["binding_telemetry"]["unrealized_pnl"] is None
+    pos_map = {p["symbol"]: p for p in rb_pv["positions"]}
+    assert pos_map["2330.TW"]["pnl_status"] == "available"
+    assert pos_map["2330.TW"]["unrealized_pnl"] == 100.0
+    assert pos_map["2317.TW"]["pnl_status"] == "unavailable"
+    assert pos_map["2317.TW"]["unrealized_pnl"] is None
+    assert pos_map["2317.TW"]["pnl_unavailable_reason"] == "missing_mark"
+    assert pos_map["2317.TW"]["realized_pnl"] == pytest.approx(-9.505, abs=1e-6)
+
     # Broker-fill-only fallback never fabricates 0.0 unrealized_pnl
     derived = _derive_positions_from_fills(
         [{"symbol": "2330.TW", "side": "Buy", "fill_qty": 100.0, "fill_price": 980.0, "filled_at": snap, "fill_id": "f1"}],

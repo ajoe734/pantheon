@@ -1572,3 +1572,41 @@ def test_grounding_packet_ledger_facts_parity_and_bounds():
     ti_leg = _grounding(legacy_only)
     assert ti_leg["realized_pnl"] is None and ti_leg["unrealized_pnl"] is None
     assert ti_leg["ledger_pnl_unavailable_reason"] == "ledger_book_unavailable"
+
+    # Unmarked position stays unavailable with reason; invalid/conflicting book identity never leaks valuation_pnl
+    import copy
+
+    unmarked = _summary(
+        positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "quantity": 10.0, "unrealized_pnl": 100.0, "currency": "TWD"},
+            {"symbol": "2317.TW", "instrument_id": "eq:2317", "quantity": 5.0, "unrealized_pnl": None, "mark_unavailable_reason": "missing_mark", "currency": "TWD"},
+        ],
+        af_positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "quantity": 10.0, "realized_pnl": 0.0, "costs": 30.495},
+            {"symbol": "2317.TW", "instrument_id": "eq:2317", "quantity": 5.0, "realized_pnl": 0.0, "costs": 9.505},
+        ],
+    )
+    ti_um = _grounding(unmarked)
+    pos_by_sym = {p["symbol"]: p for p in ti_um["positions"]}
+    assert pos_by_sym["2330.TW"]["pnl_status"] == "available"
+    assert pos_by_sym["2317.TW"]["pnl_status"] == "unavailable"
+    assert pos_by_sym["2317.TW"]["pnl_unavailable_reason"] == "missing_mark"
+
+    no_pa = copy.deepcopy(open_raw)
+    no_pa["ledger_book"].pop("paper_account", None)
+    live_pa = copy.deepcopy(open_raw)
+    live_pa["ledger_book"]["paper_account"]["deployment_mode"] = "live"
+    no_rev = copy.deepcopy(open_raw)
+    no_rev["ledger_book"]["account_facts"].pop("ledger_revision", None)
+    conflict_bid = copy.deepcopy(open_raw)
+    conflict_bid["binding_id"] = "rb-conflict"
+    for bad_raw, reason in (
+        (no_pa, "ledger_book_paper_account_missing"),
+        (live_pa, "paper_account_deployment_mode_mismatch"),
+        (no_rev, "ledger_book_revision_missing"),
+        (conflict_bid, "binding_mismatch"),
+    ):
+        ti_bad = _grounding(bad_raw)
+        assert ti_bad["ledger_pnl_status"] == "unavailable"
+        assert ti_bad["ledger_pnl_unavailable_reason"] == reason
+        assert ti_bad["pnl"] is None and ti_bad["realized_pnl"] is None and ti_bad["unrealized_pnl"] is None

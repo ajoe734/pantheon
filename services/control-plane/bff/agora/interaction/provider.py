@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from services.control_plane.bff.agora.performance.service import (
     read_agora_ledger_pnl_facts,
-    resolve_ledger_position_pnl,
+    resolve_ledger_position_pnl_detail,
 )
 
 
@@ -761,7 +761,10 @@ def hydrate_persona_operating_context(
                     for pos in raw_positions[:10]:
                         if not isinstance(pos, dict):
                             continue
-                        pos_realized, pos_unrealized = resolve_ledger_position_pnl(pos, ledger_pnl)
+                        pos_realized, pos_unrealized, pos_realized_reason, pos_unrealized_reason = (
+                            resolve_ledger_position_pnl_detail(pos, ledger_pnl)
+                        )
+                        pos_pnl_reason = pos_realized_reason or pos_unrealized_reason
                         bounded_positions.append({
                             "symbol": pos.get("symbol") or pos.get("instrument"),
                             "side": pos.get("side"),
@@ -771,6 +774,8 @@ def hydrate_persona_operating_context(
                             "mark_as_of": pos.get("mark_as_of") or raw_telem.get("mark_as_of") or raw_telem.get("updated_at"),
                             "unrealized_pnl": pos_unrealized,
                             "realized_pnl": pos_realized,
+                            "pnl_status": "available" if pos_pnl_reason is None else "unavailable",
+                            "pnl_unavailable_reason": pos_pnl_reason,
                             "snapshot_ref": pos.get("snapshot_ref") or pos.get("position_snapshot_ref"),
                         })
                         snap_ref = str(pos.get("snapshot_ref") or pos.get("position_snapshot_ref") or "").strip()
@@ -787,11 +792,7 @@ def hydrate_persona_operating_context(
 
                 resolved_realized = ledger_pnl["realized_pnl"]
                 resolved_unrealized = ledger_pnl["unrealized_pnl"]
-                resolved_pnl = (
-                    ledger_pnl["pnl"]
-                    if ledger_pnl["available"]
-                    else (None if positions_unavailable else ledger_pnl["valuation_pnl"])
-                )
+                resolved_pnl = ledger_pnl["pnl"] if ledger_pnl["available"] else None
                 resolved_total_trades = (
                     ledger_pnl["fill_count"]
                     if ledger_pnl["fill_count"] is not None

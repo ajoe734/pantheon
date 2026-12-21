@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from services.agora.shadow_mode import DEFAULT_CONFIDENCE, DISPLAY_LABELS
 from services.control_plane.bff.agora.performance.service import (
     read_agora_ledger_pnl_facts,
-    resolve_ledger_position_pnl,
+    resolve_ledger_position_pnl_detail,
 )
 from services.control_plane.bff.agora.servant.router import _stable_servant_persona_id
 from services.control_plane.bff.personas.trader_paper_book import (
@@ -291,8 +291,15 @@ class BindingTelemetryReadClient:
                                 "unavailable_reason": "telemetry_pool_mismatch",
                                 "summary": None,
                             }
-                        summary_binding = _clean(summary.get("runtime_binding_id") or summary.get("binding_id"))
-                        if summary_binding and _clean(runtime_binding_id) and summary_binding != _clean(runtime_binding_id):
+                        summary_runtime_binding = _clean(summary.get("runtime_binding_id"))
+                        summary_legacy_binding = _clean(summary.get("binding_id"))
+                        expected_binding = _clean(runtime_binding_id)
+                        binding_ids = {
+                            val
+                            for val in (expected_binding, summary_runtime_binding, summary_legacy_binding)
+                            if val
+                        }
+                        if len(binding_ids) > 1:
                             return {
                                 "available": False,
                                 "source": "read_surface",
@@ -389,8 +396,15 @@ class BindingTelemetryReadClient:
                 "unavailable_reason": "telemetry_pool_mismatch",
                 "summary": None,
             }
-        summary_binding = _clean(summary_obj.get("runtime_binding_id") or summary_obj.get("binding_id"))
-        if summary_binding and _clean(runtime_binding_id) and summary_binding != _clean(runtime_binding_id):
+        summary_runtime_binding = _clean(summary_obj.get("runtime_binding_id"))
+        summary_legacy_binding = _clean(summary_obj.get("binding_id"))
+        expected_binding = _clean(runtime_binding_id)
+        binding_ids = {
+            val
+            for val in (expected_binding, summary_runtime_binding, summary_legacy_binding)
+            if val
+        }
+        if len(binding_ids) > 1:
             return {
                 "available": False,
                 "source": "telemetry_service",
@@ -485,9 +499,12 @@ def _extract_telemetry_positions(
             if item.get("mark_price") is not None
             else (item.get("last_price") if item.get("last_price") is not None else item.get("market_price"))
         )
-        realized_pnl, unrealized_pnl = resolve_ledger_position_pnl(item, resolved_ledger)
-        pnl_status = "available" if resolved_ledger.get("available") else "unavailable"
-        pnl_unavailable_reason = resolved_ledger.get("reason")
+        realized_pnl, unrealized_pnl, realized_reason, unrealized_reason = resolve_ledger_position_pnl_detail(
+            item, resolved_ledger
+        )
+        pos_unavail_reason = realized_reason or unrealized_reason
+        pnl_status = "available" if pos_unavail_reason is None else "unavailable"
+        pnl_unavailable_reason = pos_unavail_reason
         direction = _clean(item.get("direction") or item.get("side")).lower()
         if not direction:
             direction = "long" if qty > 0 else ("short" if qty < 0 else "flat")
