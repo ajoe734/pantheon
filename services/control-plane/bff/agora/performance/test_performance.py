@@ -4974,7 +4974,12 @@ def test_review_r6_stale_valuation_incompatible_fill_count_rejected() -> None:
     assert raw_stale["ledger_book"]["account_facts"]["fill_count"] == 4
 
     def _assert_rejected(label: str, raw: dict) -> None:
-        _mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, snap=snap)
+        mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw, snap=snap)
+        assert mgmt["currency"] == "TWD"
+        assert mgmt["realized_pnl"] == 195.0
+        assert mgmt["unrealized_pnl"] is None and mgmt["pnl"] is None
+        assert mgmt["unavailable_reasons"]["pnl"] == "ledger_valuation_fill_count_mismatch"
+        assert mgmt["unavailable_reasons"]["unrealized_pnl"] == "ledger_valuation_fill_count_mismatch"
         pm_sum = pm12_resp["data"]["summary"]
         bt = readback["binding_telemetry"]
         for reader_label, status, reason, curr, rp, up, tp in (
@@ -4983,11 +4988,11 @@ def test_review_r6_stale_valuation_incompatible_fill_count_rejected() -> None:
             ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
         ):
             assert status == "unavailable", f"{label}/{reader_label}: status={status}"
-            assert reason == "valuation_fill_count_mismatch", f"{label}/{reader_label}: reason={reason}"
+            assert reason == "ledger_valuation_fill_count_mismatch", f"{label}/{reader_label}: reason={reason}"
             assert curr == "TWD", f"{label}/{reader_label}: curr={curr}"
             assert rp == 195.0, f"{label}/{reader_label}: realized_pnl={rp}"
             assert up is None and tp is None, f"{label}/{reader_label}: leaked up/tp=({up}, {tp})"
-        assert bt["unavailable_reason"] == "valuation_fill_count_mismatch"
+        assert bt["unavailable_reason"] == "ledger_valuation_fill_count_mismatch"
         assert bt["cash"] == 100_195.0
         assert bt["equity"] is None
 
@@ -7289,4 +7294,257 @@ def test_review_r11_same_symbol_cross_cutoff_fill_currency_provenance_both_order
             ti_7_05,
             rb_7_05,
             expected_reason="mixed_currency_without_fx",
+        )
+
+
+def test_review_r12_versioned_ledger_requires_valid_valuation_and_book_fill_count() -> None:
+    """PR #9103 R12: versioned ledger requires valid matching book & valuation fill counts (no summary fallback or raw.pnl)."""
+    import copy
+    from services.control_plane.bff.tests.test_trading_performance_ledger_book import (
+        _binding as ledger_book_binding,
+        _replay_flat_book,
+    )
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
+
+    snap = "2026-12-12T03:00:00Z"
+
+    def _assert_rejected(
+        label: str,
+        mgmt: dict,
+        pm12_resp: dict,
+        ti: dict,
+        readback: dict,
+        *,
+        expected_reason: str,
+        expected_cash: float = 1_000_195.0,
+        expect_total_trades_none: bool = False,
+    ) -> None:
+        assert mgmt["currency"] == "TWD", f"{label}/mgmt: curr={mgmt['currency']}"
+        assert mgmt["realized_pnl"] == 195.0, f"{label}/mgmt: rp={mgmt['realized_pnl']}"
+        assert mgmt["unrealized_pnl"] is None and mgmt["pnl"] is None, f"{label}/mgmt: leaked ({mgmt['unrealized_pnl']}, {mgmt['pnl']})"
+        assert mgmt["unavailable_reasons"]["pnl"] == expected_reason, f"{label}/mgmt: pnl reason={mgmt['unavailable_reasons']}"
+        assert mgmt["unavailable_reasons"]["unrealized_pnl"] == expected_reason, f"{label}/mgmt: up reason={mgmt['unavailable_reasons']}"
+
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, reason, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "unavailable", f"{label}/{reader_label}: status={status}"
+            assert reason == expected_reason, f"{label}/{reader_label}: reason={reason}"
+            assert curr == "TWD", f"{label}/{reader_label}: curr={curr}"
+            assert rp == 195.0, f"{label}/{reader_label}: rp={rp}"
+            assert up is None and tp is None, f"{label}/{reader_label}: leaked ({up}, {tp})"
+        assert bt["unavailable_reason"] == expected_reason, f"{label}/readback: unavailable_reason={bt['unavailable_reason']}"
+        assert bt["cash"] == expected_cash, f"{label}/readback: cash={bt['cash']}"
+        assert bt["equity"] is None, f"{label}/readback: equity={bt['equity']}"
+        if expect_total_trades_none:
+            assert pm_sum["total_trades"] is None, f"{label}/pm12: total_trades={pm_sum['total_trades']}"
+            assert ti["total_trades"] is None, f"{label}/provider: total_trades={ti['total_trades']}"
+
+    def _assert_recovered(
+        label: str,
+        mgmt: dict,
+        pm12_resp: dict,
+        ti: dict,
+        readback: dict,
+        *,
+        expected_cash: float = 1_000_195.0,
+    ) -> None:
+        assert mgmt["currency"] == "TWD", f"{label}/mgmt: curr={mgmt['currency']}"
+        assert mgmt["realized_pnl"] == 195.0, f"{label}/mgmt: rp={mgmt['realized_pnl']}"
+        assert mgmt["unrealized_pnl"] == 0.0, f"{label}/mgmt: up={mgmt['unrealized_pnl']}"
+        assert mgmt["pnl"] == 195.0, f"{label}/mgmt: pnl={mgmt['pnl']}"
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = readback["binding_telemetry"]
+        for reader_label, status, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "available", f"{label}/{reader_label}: status={status}"
+            assert curr == "TWD", f"{label}/{reader_label}: curr={curr}"
+            assert rp == 195.0 and up == 0.0 and tp == 195.0, f"{label}/{reader_label}: ({rp}, {up}, {tp})"
+        assert bt["cash"] == expected_cash, f"{label}/readback: cash={bt['cash']}"
+        assert bt["equity"] == expected_cash, f"{label}/readback: equity={bt['equity']}"
+
+    # 1 & 2: drawdown_snapshot and runtime_state_snapshot carrying scalar pnl=95 without pnl_snapshot
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    for ev_type in ("drawdown_snapshot", "runtime_state_snapshot"):
+        store = RuntimeSummaryProjectionStore(None)
+        published = facts(6, cash=1_000_195.0, rows=(), binding_lineage=(binding_id,))
+        published.update(initial_cash=1_000_000.0, fill_count=4, realized_pnl=200.0, total_costs=5.0)
+        hb = heartbeat(published, n=6, binding=binding_id, at="2026-12-12T02:00:00Z")
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+        store.project_event(
+            {
+                "event_id": f"ev-r12-{ev_type}",
+                "event_type": ev_type,
+                "created_at": "2026-12-12T02:01:00Z",
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {"pnl": 95.0, "pnl_currency": "TWD"},
+                "metadata": {},
+            }
+        )
+        raw_scalar = store.get(runtime_id, tenant_id=tenant_id)
+        assert raw_scalar is not None
+        mgmt, pm12_resp, ti, readback = _r2_run_all_readers(binding, raw_scalar, snap=snap)
+        _assert_rejected(
+            f"{ev_type}_scalar_only",
+            mgmt,
+            pm12_resp,
+            ti,
+            readback,
+            expected_reason="ledger_valuation_fill_count_unavailable",
+        )
+
+        # Matching 02:03Z pnl_snapshot recovers cleanly across Management and all 3 Agora readers.
+        store.project_event(
+            {
+                "event_id": f"ev-r12-{ev_type}-recover",
+                "event_type": "pnl_snapshot",
+                "created_at": "2026-12-12T02:03:00Z",
+                "pnl_as_of": "2026-12-12T02:03:00Z",
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": {
+                    "pnl": 195.0,
+                    "portfolio_value": 1_000_195.0,
+                    "cash": 1_000_195.0,
+                    "initial_cash": 1_000_000.0,
+                    "fill_count": 4,
+                    "pnl_currency": "TWD",
+                    "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                    "valuation_mark_count": 0,
+                },
+                "metadata": {
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "mark_refs": [],
+                },
+            }
+        )
+        raw_rec = store.get(runtime_id, tenant_id=tenant_id)
+        assert raw_rec is not None
+        mgmt_r, pm12_r, ti_r, rb_r = _r2_run_all_readers(binding, raw_rec, snap=snap)
+        _assert_recovered(f"{ev_type}_recovered", mgmt_r, pm12_r, ti_r, rb_r)
+
+    # 3: _replay_flat_book(revalued=True/False, reverse=False/True) parity with Management
+    rb_id = "rt-ad81501b"
+    rb_binding = {**ledger_book_binding(rb_id), "tenant_id": "default"}
+    rb_kwargs = {
+        "snap": snap,
+        "tenant_id": "default",
+        "persona_id": rb_binding["persona_id"],
+        "pool_id": rb_binding["capital_pool_id"],
+        "runtime_id": rb_id,
+    }
+
+    for reverse in (False, True):
+        raw_ok = _replay_flat_book(revalued=True, reverse=reverse)
+        assert raw_ok["ledger_fill_count"] == 4
+        mgmt_ok, pm12_ok, ti_ok, rb_ok = _r2_run_all_readers(rb_binding, raw_ok, **rb_kwargs)
+        _assert_recovered(f"replay_ok_rev_{reverse}", mgmt_ok, pm12_ok, ti_ok, rb_ok)
+
+        # Delete quarter_equity_observations -> raw.pnl cannot substitute
+        raw_no_obs = copy.deepcopy(raw_ok)
+        del raw_no_obs["quarter_equity_observations"]
+        mgmt_no, pm12_no, ti_no, rb_no = _r2_run_all_readers(rb_binding, raw_no_obs, **rb_kwargs)
+        _assert_rejected(
+            f"replay_no_obs_rev_{reverse}",
+            mgmt_no,
+            pm12_no,
+            ti_no,
+            rb_no,
+            expected_reason="ledger_valuation_fill_count_unavailable",
+        )
+
+        # Missing or unusable account_facts.fill_count must NOT fall back to summary ledger_fill_count
+        for label_val, mutate in (
+            ("deleted", lambda af: af.pop("fill_count", None)),
+            ("none", lambda af: af.__setitem__("fill_count", None)),
+            ("true", lambda af: af.__setitem__("fill_count", True)),
+            ("false", lambda af: af.__setitem__("fill_count", False)),
+            ("neg", lambda af: af.__setitem__("fill_count", -1)),
+            ("float", lambda af: af.__setitem__("fill_count", 4.0)),
+            ("str", lambda af: af.__setitem__("fill_count", "4")),
+        ):
+            raw_bad_book = copy.deepcopy(raw_ok)
+            assert raw_bad_book["ledger_fill_count"] == 4
+            mutate(raw_bad_book["ledger_book"]["account_facts"])
+            mgmt_b, pm12_b, ti_b, rb_b = _r2_run_all_readers(rb_binding, raw_bad_book, **rb_kwargs)
+            _assert_rejected(
+                f"replay_book_fc_{label_val}_rev_{reverse}",
+                mgmt_b,
+                pm12_b,
+                ti_b,
+                rb_b,
+                expected_reason="ledger_valuation_fill_count_unavailable",
+                expect_total_trades_none=True,
+            )
+
+        # Missing or unusable valuation observation fill_count must be rejected
+        for label_val, mutate in (
+            ("deleted", lambda obs: obs.pop("fill_count", None)),
+            ("none", lambda obs: obs.__setitem__("fill_count", None)),
+            ("true", lambda obs: obs.__setitem__("fill_count", True)),
+            ("neg", lambda obs: obs.__setitem__("fill_count", -1)),
+            ("float", lambda obs: obs.__setitem__("fill_count", 4.0)),
+            ("str", lambda obs: obs.__setitem__("fill_count", "4")),
+        ):
+            raw_bad_obs = copy.deepcopy(raw_ok)
+            mutate(raw_bad_obs["quarter_equity_observations"][-1])
+            mgmt_o, pm12_o, ti_o, rb_o = _r2_run_all_readers(rb_binding, raw_bad_obs, **rb_kwargs)
+            _assert_rejected(
+                f"replay_obs_fc_{label_val}_rev_{reverse}",
+                mgmt_o,
+                pm12_o,
+                ti_o,
+                rb_o,
+                expected_reason="ledger_valuation_fill_count_unavailable",
+            )
+
+        # Stale valuation (fill_count=2 vs book fill_count=4) -> ledger_valuation_fill_count_mismatch
+        raw_stale = _replay_flat_book(revalued=False, reverse=reverse)
+        mgmt_s, pm12_s, ti_s, rb_s = _r2_run_all_readers(rb_binding, raw_stale, **rb_kwargs)
+        _assert_rejected(
+            f"replay_stale_rev_{reverse}",
+            mgmt_s,
+            pm12_s,
+            ti_s,
+            rb_s,
+            expected_reason="ledger_valuation_fill_count_mismatch",
         )

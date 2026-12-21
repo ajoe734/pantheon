@@ -2327,6 +2327,34 @@ def _resolve_raw_telemetry_currency(
     return None, currency_status, currency_reason
 
 
+def _agora_ledger_valuation_fill_reason(
+    raw: Mapping[str, Any],
+    latest_obs: Optional[Mapping[str, Any]],
+    *,
+    raw_pnl_after_cutoff: bool = False,
+) -> Optional[str]:
+    """Require valid matching fill counts between a published ledger book and its valuation sample."""
+    book = raw.get("ledger_book")
+    if raw.get("positions_source") != "ledger_book" or not isinstance(book, Mapping):
+        return None
+    facts = book.get("account_facts")
+    if not isinstance(facts, Mapping):
+        return None
+    in_window_raw_pnl = raw.get("pnl") if not raw_pnl_after_cutoff else None
+    if latest_obs is None and in_window_raw_pnl is None:
+        return None
+    book_fills = facts.get("fill_count", book.get("fill_count"))
+    if "fill_count" not in facts and "fill_count" not in book and "revision" not in book:
+        # Compact, unversioned summaries expose only a summary-level count.
+        book_fills = raw.get("ledger_fill_count")
+    sample_fills = latest_obs.get("fill_count") if latest_obs else None
+    if any(type(count) is not int or count < 0 for count in (book_fills, sample_fills)):
+        return "ledger_valuation_fill_count_unavailable"
+    if book_fills != sample_fills:
+        return "ledger_valuation_fill_count_mismatch"
+    return None
+
+
 def read_agora_ledger_pnl_facts(
     raw: Optional[Mapping[str, Any]],
     *,
@@ -2708,11 +2736,6 @@ def read_agora_ledger_pnl_facts(
     valuation_obs: Optional[Dict[str, Any]] = latest_obs
     valuation_fill_count_reason: Optional[str] = None
     valuation_funding_reason: Optional[str] = None
-    raw_facts_fill_count = (
-        _non_negative_int(raw_facts.get("fill_count"))
-        if isinstance(raw_facts, Mapping)
-        else None
-    )
     raw_facts_initial = (
         finite_number(raw_facts.get("initial_cash"))
         if isinstance(raw_facts, Mapping)
@@ -2728,16 +2751,14 @@ def read_agora_ledger_pnl_facts(
         if isinstance(raw_facts, Mapping)
         else None
     )
-    effective_ledger_fill_count = (
-        raw_facts_fill_count
-        if raw_facts_fill_count is not None
-        else _non_negative_int(raw.get("ledger_fill_count"))
-    )
-    if valuation_obs is not None and effective_ledger_fill_count is not None:
-        obs_fc = _non_negative_int(valuation_obs.get("fill_count"))
-        if obs_fc is None or obs_fc != effective_ledger_fill_count:
+    if valuation_obs is not None or not rejected_valuation_reason:
+        valuation_fill_count_reason = _agora_ledger_valuation_fill_reason(
+            raw,
+            valuation_obs,
+            raw_pnl_after_cutoff=raw_pnl_after_cutoff,
+        )
+        if valuation_fill_count_reason is not None:
             valuation_obs = None
-            valuation_fill_count_reason = "valuation_fill_count_mismatch"
     if valuation_obs is not None:
         if raw_facts_initial is not None:
             obs_initial = finite_number(valuation_obs.get("initial_cash"))
@@ -2775,68 +2796,55 @@ def read_agora_ledger_pnl_facts(
         and not valuation_funding_reason
         and not rejected_valuation_reason
     ):
-        raw_metrics = raw.get("metrics") if isinstance(raw.get("metrics"), Mapping) else {}
-        raw_pnl_fc_val = (
-            raw.get("pnl_fill_count")
-            if "pnl_fill_count" in raw
-            else raw_metrics.get("fill_count")
-        )
-        raw_pnl_fc_mismatch = False
-        if effective_ledger_fill_count is not None and raw_pnl_fc_val is not None:
-            norm_raw_pnl_fc = _non_negative_int(raw_pnl_fc_val)
-            if norm_raw_pnl_fc is None or norm_raw_pnl_fc != effective_ledger_fill_count:
-                raw_pnl_fc_mismatch = True
-                valuation_fill_count_reason = "valuation_fill_count_mismatch"
-        if not raw_pnl_fc_mismatch:
-            if snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
-                valuation_pnl_num = finite_number(raw.get("pnl"))
-                if valuation_pnl_num is not None:
-                    initial_cash = finite_number(raw.get("initial_cash"))
-                    raw_pv = raw.get("portfolio_value") if raw.get("portfolio_value") is not None else raw.get("equity")
-                    equity_num = finite_number(raw_pv)
-                    if equity_num is None and initial_cash is not None and initial_cash > 0:
-                        equity_num = round(initial_cash + valuation_pnl_num, 6)
-                    if raw_facts_initial is not None and (
-                        raw_facts_initial <= 0
-                        or (
-                            initial_cash is not None
-                            and (
-                                initial_cash <= 0
-                                or not math.isclose(initial_cash, raw_facts_initial, rel_tol=1e-9, abs_tol=1e-6)
-                            )
-                        )
-                    ):
-                        valuation_pnl_num = None
-                        initial_cash = None
-                        equity_num = None
-                        valuation_funding_reason = "valuation_initial_cash_mismatch"
-                    elif (
+        if snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
+            valuation_pnl_num = finite_number(raw.get("pnl"))
+            if valuation_pnl_num is not None:
+                initial_cash = finite_number(raw.get("initial_cash"))
+                raw_pv = raw.get("portfolio_value") if raw.get("portfolio_value") is not None else raw.get("equity")
+                equity_num = finite_number(raw_pv)
+                if equity_num is None and initial_cash is not None and initial_cash > 0:
+                    equity_num = round(initial_cash + valuation_pnl_num, 6)
+                if raw_facts_initial is not None and (
+                    raw_facts_initial <= 0
+                    or (
                         initial_cash is not None
-                        and initial_cash > 0
+                        and (
+                            initial_cash <= 0
+                            or not math.isclose(initial_cash, raw_facts_initial, rel_tol=1e-9, abs_tol=1e-6)
+                        )
+                    )
+                ):
+                    valuation_pnl_num = None
+                    initial_cash = None
+                    equity_num = None
+                    valuation_funding_reason = "valuation_initial_cash_mismatch"
+                elif (
+                    initial_cash is not None
+                    and initial_cash > 0
+                    and equity_num is not None
+                    and not math.isclose(equity_num, initial_cash + valuation_pnl_num, rel_tol=1e-9, abs_tol=1e-6)
+                ):
+                    valuation_pnl_num = None
+                    initial_cash = None
+                    equity_num = None
+                    valuation_funding_reason = "invalid_or_cash_flow_adjusted_equity"
+                elif raw_facts_cash is not None:
+                    raw_cash = finite_number(raw.get("cash"))
+                    if raw_cash is not None and not math.isclose(raw_cash, raw_facts_cash, rel_tol=1e-9, abs_tol=1e-6):
+                        valuation_pnl_num = None
+                        initial_cash = None
+                        equity_num = None
+                        valuation_funding_reason = "valuation_cash_mismatch"
+                    elif (
+                        isinstance(raw_facts_positions, list)
+                        and not _ledger_positions_have_open(raw_facts_positions)
                         and equity_num is not None
-                        and not math.isclose(equity_num, initial_cash + valuation_pnl_num, rel_tol=1e-9, abs_tol=1e-6)
+                        and not math.isclose(equity_num, raw_facts_cash, rel_tol=1e-9, abs_tol=1e-6)
                     ):
                         valuation_pnl_num = None
                         initial_cash = None
                         equity_num = None
-                        valuation_funding_reason = "invalid_or_cash_flow_adjusted_equity"
-                    elif raw_facts_cash is not None:
-                        raw_cash = finite_number(raw.get("cash"))
-                        if raw_cash is not None and not math.isclose(raw_cash, raw_facts_cash, rel_tol=1e-9, abs_tol=1e-6):
-                            valuation_pnl_num = None
-                            initial_cash = None
-                            equity_num = None
-                            valuation_funding_reason = "valuation_cash_mismatch"
-                        elif (
-                            isinstance(raw_facts_positions, list)
-                            and not _ledger_positions_have_open(raw_facts_positions)
-                            and equity_num is not None
-                            and not math.isclose(equity_num, raw_facts_cash, rel_tol=1e-9, abs_tol=1e-6)
-                        ):
-                            valuation_pnl_num = None
-                            initial_cash = None
-                            equity_num = None
-                            valuation_funding_reason = "valuation_cash_mismatch"
+                        valuation_funding_reason = "valuation_cash_mismatch"
     if initial_cash is not None and initial_cash <= 0:
         initial_cash = None
     valuation_pnl = (
@@ -3126,6 +3134,7 @@ def read_agora_ledger_pnl_facts(
         initial_cash = facts_initial
     if (
         initial_cash is None
+        and not valuation_fill_count_reason
         and not valuation_funding_reason
         and not rejected_valuation_reason
         and (snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt)

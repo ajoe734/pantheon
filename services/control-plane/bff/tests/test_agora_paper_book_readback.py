@@ -513,6 +513,22 @@ def test_trader_decision_executed_in_paper_book_reads_back_fills_positions_and_i
                         "unrealized_pnl": 15_000.0,
                     }
                 ],
+                "quarter_equity_observations": [
+                    {
+                        "runtime_id": book["runtime_id"],
+                        "binding_id": book["runtime_binding_id"],
+                        "status": "known",
+                        "valuation_method": "fill_cash_ledger_mark_to_market",
+                        "as_of": "2026-11-27T02:01:35Z",
+                        "initial_cash": 10_000_000.0,
+                        "equity": 10_015_000.0,
+                        "pnl": 15_000.0,
+                        "cash": 9_030_000.0,
+                        "fill_count": 1,
+                        "currency": "TWD",
+                        "period_start_at": "2026-10-01T00:00:00Z",
+                    }
+                ],
             }
             return signal
 
