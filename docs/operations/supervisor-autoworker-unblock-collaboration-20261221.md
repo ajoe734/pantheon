@@ -3,7 +3,8 @@
 > **狀態：** `REMEDIATION_SPECIFICATION`（開發工具與協作流程修正規格；本文件本身不修改產品執行期或任何保護護欄）  
 > **適用範圍：** `ajoe734/pantheon`（`.orchestrator/rewrite/dev_plan.py`、`scripts/ai_status.py`、auto-worker skills）與本機上層 `development-supervisor`（`~/.local/share/development-supervisor/active/{board.py,plan.py,quota_transfer.py,management.py}`）  
 > **關聯設計文件：** [supervisor-dev-plan.md](supervisor-dev-plan.md)、[management-ai-openclaw-dev-bridge.md](management-ai-openclaw-dev-bridge.md)、[problem-register.md](problem-register.md)  
-> **查證基準：** `origin/dev` `91c02819b1a15953c3b1315bf2b0374ae409a529`（含 `PR #9100` 合併），live supervisor PID `949878`（command runtime `161b693b065ed9dd2e04114235eb14be74a482bd`），`development-supervisor` release `f24c5cba35b7`
+> **查證基準：** `origin/dev` `91c02819b1a15953c3b1315bf2b0374ae409a529`（含 `PR #9100` 合併），live supervisor PID `949878`（command runtime `161b693b065ed9dd2e04114235eb14be74a482bd`），`development-supervisor` release `f24c5cba35b7`  
+> **納入重核基準：** `origin/dev` `e8bdca6f636d08388c761d63294bdee7cd6c0e8f`（來源 `PR #9113`、branch `docs/supervisor-autoworker-unblock-collaboration-20261221`、commit `2ec759b77ff3a984dba75b64249c9b3827580754`）。`91c02819b1` 至 `e8bdca6f63` 間 `.orchestrator/rewrite/dev_plan.py` 與 `scripts/ai_status.py` 無異動；現行 `origin/dev` 已另含 `PR #9108`（G03）與 `PR #9118`（`WORKER-UNBLOCK-PROTOCOL-U6-20261221`，WP-U6，待 supervisor runtime promotion），`execute-plans` `PR #1247` 已合併（`7f026ba826`），本機 `development-supervisor/active` 已切換至 `20261221-u3u4u5`（`f24c5cba35b7` 仍保留於磁碟供行號對照）。
 
 ---
 
@@ -13,7 +14,7 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 
 | 層級 | 元件與執行身分 | 職責與權限邊界 |
 |---|---|---|
-| **第一層：Pantheon 派工 supervisor** | `.orchestrator/supervisor.py`（PID `949878`）＋權威 `scripts/ai_status.py` | 負責 TaskStore 投影、worker 租約、review/finalize 派工與 `auto_integrator_unblock`（僅處理 CI / behind-base 合併問題）。`command_artifact_contract`（`scripts/ai_status.py:6431`）硬性限制只有 `Human/Ops` 可增減檔案契約。 |
+| **第一層：Pantheon 派工 supervisor** | `.orchestrator/supervisor.py`（PID `949878`）＋權威 `scripts/ai_status.py` | 負責 TaskStore 投影、worker 租約、review/finalize 派工與 `auto_integrator_unblock`（僅處理 CI / behind-base 合併問題）。`command_artifact_contract`（`scripts/ai_status.py:6410, 6431`；定義於 L6410，`Human/Ops` 硬性檢查於 L6431）硬性限制只有 `Human/Ops` 可增減檔案契約。 |
 | **第二層：上層 `development-supervisor`** | `~/.local/share/development-supervisor/active/{supervisor.py,board.py,plan.py}`（`actor="Orchestrator"`） | 監看阻塞任務與容量，透過原生交易層 `.orchestrator/rewrite/dev_plan.py`（`apply_dev_plan`）修訂工程計畫、補充 `artifacts` 並解除範圍阻塞（設計見 [supervisor-dev-plan.md](supervisor-dev-plan.md)）。 |
 
 ### 問題摘要
@@ -36,17 +37,19 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 
 以下紀錄直接來自 live TaskStore（`ai-status.json`）、`ai-activity-log.jsonl` 與 `~/.local/state/development-supervisor/decisions.json`。
 
+> **快照註記：** 下表所列 PR head SHA 與狀態為 2026-12-20/21 實測當時快照；納入重核時 `PR #9108` 已合併至 `origin/dev`（`e8bdca6f63`）、`execute-plans` `PR #1247` 已合併（`7f026ba826`），其餘開啟中 PR（`#9101`、`#9103`、`#9104`、`#9107`、`execute-plans#1248`）後續亦已推進 head。
+
 | Task-ID | PR / 分支狀態 | 阻塞原因／所需檔案 | `development-supervisor` 實測錯誤或處置 | 對應程式位置 |
 |---|---|---|---|---|
 | `SURVIVORSHIP-TEST-BRANCH-CLEANUP-P10-20261221` | PR #9100（`cbcd754de7`，已合併 `91c02819b1`） | 缺 `scripts/cleanup_market_run_files.py`、`scripts/test_cleanup_market_run_files.py` | `cannot expand operational scripts or dispatch controls` | `.orchestrator/rewrite/dev_plan.py:195-197` |
 | `AGORA-PNL-LEDGER-FACTS-READERS-20261221` | PR #9103（`a8887b34ae`） | 缺測試檔 `services/control-plane/bff/tests/test_agora_paper_book_readback.py` | `cannot expand sensitive service controls` | `.orchestrator/rewrite/dev_plan.py:23-27, 198-199` |
 | `FACTOR-CANCEL-UNIFICATION-G03-20261221` | PR #9108（`d3809069f2`） | 缺同目錄 `services/control-plane/bff/agora/trading_data/router.py`、`test_trading_data.py` | `cannot expand sensitive service controls` | `.orchestrator/rewrite/dev_plan.py:23-27, 198-199` |
-| `BE-PLUGIN-120-REGISTRY-RELEASE-20261221` | `todo`（等 F01-FE） | `services/control-plane/**` 範圍調整 | `cannot expand sensitive service controls`、`dispatcher still reserving a launch, retry after handoff` | `.orchestrator/rewrite/dev_plan.py:23-27, 198-199` |
-| `FE-RETIRED-WORKFLOW-OBLIGATIONS-F04-20261221` | `execute-plans` PR #1248（`2e287394da`） | 缺 10 個 FE 檔（PFG workflows、E2E、Vitest、`crawl_final.mjs`） | `wrong actor or project` | `board.py:320-322`、`dev_plan.py:72-76, 158-163, 226` |
-| `FE-PLUGIN-120-RELEASE-CATALOG-20261221` | `execute-plans` PR #1247（`080f61948b`） | 缺 `src/agora/plugins/PluginRuntime.ts`、`catalog.ts` | 跨倉庫無法自動擴充（硬要求 `pantheon`） | `board.py:320-322`、`dev_plan.py:158-163` |
-| `FE-STRATEGY-HEALTH-STATUS-MAP-20261221` | `todo`（`execute-plans`） | FE 計畫修訂 | `wrong actor or project` | `board.py:320-322` |
-| `FUNDAMENTALS-GATE-RESIDUALS-P09-20261221` | PR #9107（`6535ee766a`） | Phase 2 需補 `services/source_ingestion/candidate_pool_market_feed.py` 與對應測試 | `need a verified scope correction on returned work` | `board.py:229-235, 266`、`dev_plan.py:28-40` |
-| `PERSONA-TOOL-P01-RECEIPT-WIRING-20261221` | PR #9101（`21edf50e90`） | 審查退修要求補 `services/persona/test_tool_capability_requests.py` | `stale plan PERSONA-TOOL-P01-RECEIPT-WIRING-20261221` | `board.py` / `dev_plan.py` CAS 競態 |
+| `BE-PLUGIN-120-REGISTRY-RELEASE-20261221` | `todo`（等 F01-FE） | `services/control-plane/**` 範圍調整 | `cannot expand sensitive service controls`、`dispatcher still reserving a launch, retry after handoff` | `.orchestrator/rewrite/dev_plan.py:23-27, 198-199`、`board.py:350-360`（`f24c5cba35b7`；現行 `20261221-u3u4u5` L384-394 `taskstore_window`） |
+| `FE-RETIRED-WORKFLOW-OBLIGATIONS-F04-20261221` | `execute-plans` PR #1248（`2e287394da`） | 缺 10 個 FE 檔（PFG workflows、E2E、Vitest、`crawl_final.mjs`） | `wrong actor or project` | `board.py:320-322`（`f24c5cba35b7`；現行 `20261221-u3u4u5` L19-24, 348-356）、`dev_plan.py:74-79, 158-163, 208, 215-216, 234-235`（原稿 L226 實為副檔名檢查） |
+| `FE-PLUGIN-120-RELEASE-CATALOG-20261221` | `execute-plans` PR #1247（`080f61948b`） | 缺 `src/agora/plugins/PluginRuntime.ts`、`catalog.ts` | 跨倉庫無法自動擴充（硬要求 `pantheon`） | `board.py:320-322`（`f24c5cba35b7`；現行 `20261221-u3u4u5` L19-24, 348-356）、`dev_plan.py:158-163, 208, 215-216, 234-235` |
+| `FE-STRATEGY-HEALTH-STATUS-MAP-20261221` | `todo`（`execute-plans`） | FE 計畫修訂 | `wrong actor or project` | `board.py:320-322`（`f24c5cba35b7`；現行 `20261221-u3u4u5` L19-24, 348-356） |
+| `FUNDAMENTALS-GATE-RESIDUALS-P09-20261221` | PR #9107（`6535ee766a`） | Phase 2 需補 `services/source_ingestion/candidate_pool_market_feed.py` 與對應測試 | `need a verified scope correction on returned work` | `board.py:229-234, 262-264, 269-270`（`f24c5cba35b7`；現行 `20261221-u3u4u5` L240-247, 296-299, 304-305）、`dev_plan.py:28-40`（原稿 L266 實為 `if not fields: return`） |
+| `PERSONA-TOOL-P01-RECEIPT-WIRING-20261221` | PR #9101（`21edf50e90`） | 審查退修要求補 `services/persona/test_tool_capability_requests.py` | `stale plan PERSONA-TOOL-P01-RECEIPT-WIRING-20261221` | `dev_plan.py:571`（`stale plan` CAS 檢查）與 `board.py` 交易層 |
 | `AGORA-PLATFORM-SOURCES-LOADER-20261221` | PR #9104（`3491620dd9`） | 需補 `runtime.py`、`routers/ingest_operations.py`、`persona_source_reconciler.py`、`configured.py`；共用 `storage-manifest.json` | 主動 `wait`（共用清單寫入者未釋放） | 多卡宣告同一個 `docs/operations/storage-manifest.json` |
 | `P02`、`P03`、`ACCEPTANCE-NO-NATURAL-WAIT-PROBES`、`L09`、`P08` | 派工／改派階段 | supervisor 嘗試把 owner 改派給 `Codex2`（原 reviewer 為 `Codex`） | `reviewer independence` | `development-supervisor` 改派篩選未濾除同模型家族 |
 
@@ -60,14 +63,14 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 
 - **歸屬層：** `ajoe734/pantheon`
 - **修改檔案與函式：**
-  - `.orchestrator/rewrite/dev_plan.py`：`_SERVICE_CONTROLS`（L23–27）、`_check_new_file`（L183–200）、`_artifacts`（L202–228）
+  - `.orchestrator/rewrite/dev_plan.py`：`_SERVICE_CONTROLS`（L23–27）、`_check_new_file`（L183–199）、`_artifacts`（L202–236）
   - `.orchestrator/rewrite/test_dev_plan.py`
 - **具體改法：**
   1. 移除 `_SERVICE_CONTROLS` 頂層一刀切的 `"control-plane"` / `"control_plane"`，改採「**敏感控制面精細黑名單 ＋ 非敏感子樹同領域白名單**」。
   2. **永久禁止自動擴充（安全控制面黑名單）**：
      - `services/broker/**`、`services/capital/**`、`services/execution/**`、`services/governance/**`、`services/deployment/**`、`services/dev-paper-principal-issuer/**`、`services/runtime-manager/**`、`services/paper_fleet_reconciler/**`
      - `services/runtime_auth.py`、`services/runtime_auth_inbound.py`、`services/service_token_file.py`
-     - `services/control-plane/bff/auth/**`、`services/control-plane/bff/governance/**`、`services/control-plane/bff/admin/**`
+     - `services/control-plane/bff/auth/**`、`services/control-plane/bff/governance/**`、`services/control-plane/bff/admin/**`（目前 `origin/dev` 尚未建立，作為防禦性前綴黑名單）
      - 任一層級路徑名稱或檔名含有 `auth`、`token`、`credential`、`secret`、`permission`、`rbac`、`oauth`、`signing` 之檔案（例如 `test_auth*.py` 亦須維持人工授權）。
   3. **僅在 `scope_request=True`（owner 主動求助且為一般 Dev 任務）時允許自動擴充**：
      - **BFF 單元測試放行**：當任務既有 `artifacts` 已包含 `services/control-plane/bff/**` 下的任一檔案，允許補入該服務的單元測試（`services/control-plane/bff/**/test_*.py` 或 `services/control-plane/bff/**/tests/test_*.py`，排除上述敏感檔名）。
@@ -77,7 +80,7 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
   - 凡涉及資金、下單、治理、授權、憑證、簽章或部署控制面，一律維持 `Human/Ops` 審核。
 - **確定性驗收測試（正反案例）：**
   - 正例：L02 情境（既有 `bff/agora/trading_room/paper_book_readback.py` → 補 `bff/tests/test_agora_paper_book_readback.py`）通過；G03 情境（既有 `bff/agora/trading_data/factor_executor.py` → 補同目錄 `router.py`、`test_trading_data.py`）通過。
-  - 反例：嘗試補 `services/control-plane/bff/auth/router.py`、`services/control-plane/bff/governance/policy.py`、`services/broker/main.py`、`services/runtime_auth.py` 或跨子服務補 `services/control-plane/persona/main.py`（原卡僅有 `bff/agora/**`）全數拒絕。
+  - 反例：嘗試補 `services/control-plane/bff/auth/router.py`、`services/control-plane/bff/governance/router.py`、`services/broker/main.py`、`services/runtime_auth.py` 或跨子服務補 `services/control-plane/persona/main.py`（原卡僅有 `bff/agora/**`）全數拒絕。
 
 ---
 
@@ -85,7 +88,7 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 
 - **歸屬層：** `ajoe734/pantheon`
 - **修改檔案與函式：**
-  - `.orchestrator/rewrite/dev_plan.py`：`_check_new_file`（L195–197）、`_artifacts`（L202–228）
+  - `.orchestrator/rewrite/dev_plan.py`：`_check_new_file`（L195–197）、`_artifacts`（L202–236）
   - `.orchestrator/rewrite/test_dev_plan.py`
 - **具體改法：**
   1. 保留硬黑名單（**永禁自動擴充**）：
@@ -109,12 +112,12 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 
 - **歸屬層：** `ajoe734/pantheon`（`dev_plan.py`）＋ 本機 `development-supervisor`（`board.py`）
 - **修改檔案與函式：**
-  - `pantheon:.orchestrator/rewrite/dev_plan.py`：`_authority`（L72–76）、`_editable`（L158–163）、`_artifacts`（L202–228）、`_dependencies`（L231–252）、新增 `_check_new_file_execute_plans(path, *, task, scope_request)`
+  - `pantheon:.orchestrator/rewrite/dev_plan.py`：`_authority`（L48–96，Pantheon 限制在 L74–79）、`_editable`（L158–172，Pantheon 限制在 L160–163）、`_artifacts`（L202–236，Pantheon 限制在 L208, 215–216, 234–235）、`_dependencies`（L239–261，Pantheon 限制在 L253–255）、新增 `_check_new_file_execute_plans(path, *, task, scope_request)`
   - `pantheon:.orchestrator/rewrite/test_dev_plan.py`
-  - `development-supervisor/active/board.py`：`extend_returned_scope`（L238–242）、`validate_pantheon` → 建議保留相容別名並擴充為 `validate_registered_dev_repo`（L314–325）
+  - `development-supervisor/active/board.py`：`extend_returned_scope`（`f24c5cba35b7` L229–255，倉庫檢查在 L238–241；現行 `20261221-u3u4u5` L240–290）、`validate_pantheon` → 建議保留相容別名並擴充為 `validate_registered_dev_repo`（`f24c5cba35b7` L313–347，倉庫檢查在 L320–322；現行 `20261221-u3u4u5` `_task_repo_scope` L19–24 與 `validate_pantheon` L348–380）
   - `development-supervisor/active/test_native.py`
 - **具體改法：**
-  1. 取消 `"pantheon"` 單一倉庫硬編碼，改讀 `.orchestrator/config.json` 中 `coordination.repositories` 已註冊清單，白名單限於 `{"pantheon", "execute-plans"}`。
+  1. 取消 `"pantheon"` 單一倉庫硬編碼，改讀 `.orchestrator/config.json` 中 `coordination.repositories` 已註冊清單，白名單限於 canonical repo ID `{"pantheon", "execute_plans"}`（對應 `.orchestrator/config.json` `coordination.repositories` 與 `.orchestrator/multi_repo_registry.py:28, 446-495` 之 `validate_task_repository_scope` 回傳值，其 `display_name` 與 artifact 前綴為 `execute-plans`，repo slug 為 `ajoe734/execute-plans`）。
   2. **維持單一任務單一倉庫**：同一任務的所有 `artifacts`（既有與新增）與 `target_repo` 必須解析為**同一個** repository；嚴禁單一任務同時涵蓋 `pantheon:` 與 `execute-plans:`。
   3. 維持環境鎖定：`environment == "dev"`、`target_branch == "dev"`。
   4. 新增 `execute-plans` 專屬 `_check_new_file_execute_plans`：
@@ -132,8 +135,8 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 
 - **歸屬層：** 本機 `development-supervisor`（`board.py`、`supervisor.py`）＋ `ajoe734/pantheon`（`dev_plan.py`）
 - **修改檔案與函式：**
-  - `development-supervisor/active/board.py`：`extend_returned_scope`（L229–256）、`apply_contract`（L259–312）
-  - `pantheon:.orchestrator/rewrite/dev_plan.py`：`_editable`（L158–172）、`_RESERVED`（L28–40）
+  - `development-supervisor/active/board.py`：`extend_returned_scope`（`f24c5cba35b7` L229–255；現行 `20261221-u3u4u5` L240–290）、`apply_contract`（`f24c5cba35b7` L258–310；現行 `20261221-u3u4u5` L292–345）
+  - `pantheon:.orchestrator/rewrite/dev_plan.py`：`_editable`（L158–172）、`_RESERVED`（L28–40）、`_prepare` CAS 檢查（L571）
   - 對應測試：`development-supervisor/active/test_native.py`、`pantheon:.orchestrator/rewrite/test_dev_plan.py`
 - **具體改法：**
   1. 在 `board.py:apply_contract` 區分兩種情境：
@@ -184,7 +187,7 @@ Pantheon 的開發任務調度由**兩層 supervisor** 協作：
 - **具體改法：**
   1. **Auto-Worker 側 — Preflight diff 與結構化求助**：
      - 在大量寫碼前與 `handoff` 前，執行 `git diff --name-only origin/dev` 並與當前 `task["artifacts"]` 比對。
-     - 一旦確認需要修改契約外的檔案，**立即**以結構化 `requested_artifacts`（精確倉庫相對路徑清單）＋理由回報 blocker（對應 `board.py:260` 既有的機械解析欄位），不要等到完整開發與 CI 跑完才被 handoff gate 擋下。
+     - 一旦確認需要修改契約外的檔案，**立即**以結構化 `requested_artifacts`（精確倉庫相對路徑清單）＋理由回報 blocker（對應 `board.py:260`（`f24c5cba35b7`；現行 `20261221-u3u4u5` L294）既有的機械解析欄位），不要等到完整開發與 CI 跑完才被 handoff gate 擋下。`scripts/ai_status.py`（`command_blocker`）與已合併之 `PR #9118`（`WORKER-UNBLOCK-PROTOCOL-U6-20261221`，`.orchestrator/skills/worker-artifact-scope-preflight.md`）現行指令語法為 `blocker <task-id> <reason> Human/Ops artifact-contract <exact-paths...>`。
   2. **Auto-Worker 側 — `docs/operations/storage-manifest.json` 去爭用**：
      - 平行開發任務若初始契約**未**包含 `docs/operations/storage-manifest.json`，**嚴禁**自行修改該檔案。
      - 改將完整 runtime budget（`cadence`、hosted 規模筆數與 bytes、每日成長、上限、清理方式、對應建議 manifest entry）寫入該任務專屬的 `docs/deployment/evidence/<TASK-ID>/evidence.json`（並標記 `manifest_sync_required: true`）。
@@ -237,7 +240,7 @@ AI_NAME=Codex DEV_PLAN_BOARD_DIR="$adapter" timeout 90 \
 python3 -m unittest discover -s "$HOME/.local/share/development-supervisor/active" -p 'test_*.py'
 ```
 
-所有修改完成後仍須分別完成獨立跨模型審查、Branch CI 與既有 runtime promotion 流程，**本文件不代表任何修正已實作或已上線**。
+> **交付狀態註記：** 原快照後 `WP-U6` 已透過 `PR #9118` 合併至 `origin/dev`（待 runtime promotion），本機 `development-supervisor/active` 亦已切換至 `20261221-u3u4u5`；**本文件本身不修改任何程式碼或護欄**，各工作包仍須分別完成獨立跨模型審查、Branch CI 與既有 runtime promotion 流程。
 
 ---
 
