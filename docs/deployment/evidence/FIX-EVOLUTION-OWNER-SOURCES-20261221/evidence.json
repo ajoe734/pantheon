@@ -1,0 +1,85 @@
+{
+  "task_id": "FIX-EVOLUTION-OWNER-SOURCES-20261221",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register": "RC2 Evolution / Research",
+  "parent": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+  "base_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
+  "tested_source_sha": "b0aa9d78171a930f55c1fe87bde6527e0c62af2a",
+  "source_blobs": {
+    "scripts/test_build_research_alpha_owner_export.py": "bc742a5856fcf826acf8411f51218737c30a0072"
+  },
+  "decision": "Tests and evidence only. No complete same-tenant owner source was established for either group under the existing permissions. Keep DEV-3, DEV-4, DEV-5 and #9086 intact. No hosted access, deployment, secret inspection, new grants, shared data changes or hosted acceptance claim.",
+  "baseline": {
+    "reported_run": "https://github.com/ajoe734/pantheon/actions/runs/50673380577",
+    "origin": "The task supplied the run symptom and the available inputs. The following results are local reproductions.",
+    "before_edits": "On origin/dev containing #9086 (64286e6a31), run_state with prepare_owner_inputs, a matching loopback pair and tenant, no capture, no inherited export and neither URL returned failed, owner_capture_unconfigured, probe exit 1 and zero SSH calls. All five items were missing. The report named research_export, evolution_owner and postmortem_owner.",
+    "focused": "27 passed, 607 deselected, exit 0 for scripts/test_dev_acceptance_stage.py scripts/test_evolution_research_owner_readback.py scripts/test_build_research_alpha_owner_export.py -k 'workflow_owner_inputs or viewer_alone or unbound_inputs or one_missing_owner or pinned_state_reads_capture'."
+  },
+  "transport": {
+    "references": [
+      ".github/workflows/dev-state-probes-acceptance.yml (state step)",
+      "scripts/dev_acceptance_stage.py (run_state, _state_inputs, _research_export)",
+      "docker-compose.yml (operator-bff, evolution, postmortems, research-orchestrator-svc)",
+      "services/control-plane/bff/Dockerfile",
+      "scripts/build_research_alpha_owner_export.py (main, build_export)"
+    ],
+    "binding": "The stage pins the served source using deployment.json and /bff/version, checks the pair around owner preparation, and rechecks after probes. The operator-bff image copies the checkout and bakes GIT_SHA. The protected capture path uses the existing SSH transport to run the image builder with the pair and viewer-matched tenant. The image SHA and capture envelope must match. SSH proves reachability only. It grants no unfiltered read or authority to reuse a service credential.",
+    "boundary": "The existing explicit file path reduces raw reads on the VM and passes a minimal export to the runner. No additional rows, endpoint, credentials or transport are introduced. No private data was collected. No internal URL was treated as runner-reachable."
+  },
+  "owner_sources": {
+    "AC1_AC2": {
+      "tasks": "services/research/main.py list_tasks returns an unscoped array combining the task store with collector query plans. GET /health task_count counts only the former. Neither supplies the independent full and tenant totals for this population.",
+      "runs": "list_runs without pagination is unscoped. Its authenticated page includes only tenant-stamped runs. The page count excludes legacy runs resolved via their parent task and counts only returned items. The health run_count is global. No independent tenant export_total over the required population was found.",
+      "entries": "list_alpha_replication_entries binds a tenant but returns an array with no independent total. Counting these same rows would conceal omissions.",
+      "personas": "When lineage needs the directory, DEV-5 requires authorized tenant records and an independent count. services/control-plane/bff/personas/service.py _get_persona_directory_snapshot has records_by_id and separate defaults, with no independent count. Neither a viewer list nor defaults can stand in.",
+      "minimum": "An already authorized fresh DEV-5 capture on the pinned VM via RESEARCH_ALPHA_OWNER_CAPTURE and RESEARCH_ALPHA_OWNER_TENANT_ID. Bind both SHAs and tenant, successful unfiltered reads and original timestamps in the shared 300-second window. Supply independent total for every section and export_total for tasks and runs before visibility filtering. A tenant setting alone cannot authorize unscoped collection."
+    },
+    "AC3_AC4_AC6": {
+      "evolution": "services/evolution/main.py authenticate_tenant, list_proposals and program_qualification_report plus services/evolution/program_router.py list_programs support tenant-scoped GETs in token mode. Qualification returns total, limit and offset. Proposals and programs expose complete collections for the existing recount. BFF core/owner_reads.py requires caller authorization and a service credential. No independent runner grant or reachable owner base was supplied.",
+      "postmortems": "GET /api/postmortems?status=draft&page_size=200 in services/postmortems/main.py list_postmortems provides an exact filtered total and pagination with the existing infrastructure exclusions. Neither services/incident/incident.py nor services/incident/pg_store.py list_postmortem_page scopes by tenant. services/postmortems/models.py PostmortemResponse lacks a tenant stamp. No tenant-exclusive store guarantee was provided. Sending X-Tenant-Id cannot establish one.",
+      "minimum": "Both approved reachable EVOLUTION_RECOUNT_OWNER_URL and EVOLUTION_RECOUNT_POSTMORTEMS_URL with matching read authorization where required, same release and tenant, including independently scoped draft pages and totals. Preserve all three Evolution GETs and draft pagination from scripts/verify_evolution_owner_recount.py verify_http. A missing owner withholds all three items under DEV-4. AC4 covers counts only."
+    }
+  },
+  "local_checks": {
+    "route_observation": "FastAPI TestClient with empty mocked stores under mktemp, using services.postmortems.conftest and the Research test loader. Two different fixture X-Tenant-Id headers led to identical draft store filters, no tenant argument and HTTP 200. Tasks and runs called their stores without scope, returned bare lists and no X-Total-Count. /health called the task store without the plan reader. Exit 0. The first standalone import stopped before requests because it omitted the Postmortems test environment. Repeated with that suite's conftest.",
+    "pinned": "13 pinned_state tests passed including seven new cases. The stage discards an inherited runner export. With no capture it performs no SSH read and names the missing owner(s) for each combination of absent URLs. With only a valid capture AC1/2 pass and AC3/4/6 remain missing. With both loopback owners but missing entries.total, missing runs.export_total, denied entries, wrong tenant, stale pair or 301-second-old reads, AC1/2 remain missing while AC3/4/6 pass. Complete authorized fixtures pass all five. Data differences fail AC1 and AC3.",
+    "runtime_budget": "Zero new scheduled runs, remote requests, files, retained bytes per day, writers or artifacts at hosted scale. Offline test data is ephemeral in the worker temporary directory."
+  },
+  "residual_findings": [
+    {
+      "owner_chain": "RC2 Evolution / Research, EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
+      "finding": "The authorized DEV-5 capture with independent totals and reachable same-tenant owner reads are still missing. In particular the current Postmortems total cannot prove tenant isolation. Retain the parent hosted verification obligation. No natural event is needed to reproduce these gaps."
+    }
+  ],
+  "validation_context": "Checkout interpreter py provisioned by scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d in TMPDIR. PYTHONDONTWRITEBYTECODE=1. Bash test_flags=(-m pytest -q -p no:cacheprovider --tb=short --disable-warnings). Focused and baseline repetitions excluded from totals.",
+  "validations": [
+    {
+      "command": "timeout -k 10 360 \"$py\" \"${test_flags[@]}\" scripts/test_build_research_alpha_owner_export.py scripts/test_evolution_research_owner_readback.py scripts/test_verify_evolution_owner_recount.py scripts/test_verify_research_alpha_owner_reads.py",
+      "passed": 353,
+      "exit": 0,
+      "warnings": 3,
+      "deselected": 0
+    },
+    {
+      "command": "timeout -k 10 300 \"$py\" \"${test_flags[@]}\" scripts/test_dev_acceptance_stage.py scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_state_probe_shallow_ancestry.py -k 'not paper_ledger_replacement_continuity'",
+      "passed": 224,
+      "exit": 0,
+      "warnings": 1,
+      "deselected": 294
+    },
+    {
+      "command": "d=\"$(mktemp -d)\" && export POSTMORTEMS_DATA_DIR=\"$d/pm\" INCIDENT_DATA_DIR=\"$d/inc\" INCIDENTS_DATA_DIR=\"$d/incs\" EVOLUTION_DATA_DIR=\"$d/evo\" RESEARCH_DATA_DIR=\"$d/research\" BFF_DATA_DIR=\"$d/bff\" POSTMORTEM_STORE_BACKEND=json INCIDENT_STORE_BACKEND=json && timeout -k 10 150 \"$py\" \"${test_flags[@]}\" services/research/tests/test_research_runs_page.py services/research/alpha_replication/test_replication_entries_read.py services/postmortems/test_main_routes.py::test_list_postmortems_bounded_paging_status_search_newest_first_and_total services/postmortems/test_main_routes.py::test_list_hides_infra_drafts_with_count_and_paging services/evolution/test_dispatch_worker.py::test_token_auth_scopes_reads_and_rejects_body_tenant_spoofing services/evolution/test_program_qualification.py::test_sweep_runs_the_qualifier_and_report_endpoint_pages_every_decision",
+      "passed": 11,
+      "exit": 0,
+      "warnings": 89,
+      "deselected": 0
+    }
+  ],
+  "validation_summary": {
+    "distinct_passed": 588,
+    "failed": 0,
+    "skipped": 0,
+    "excluded": "294 unrelated paper ledger replacement continuity cases"
+  }
+}
