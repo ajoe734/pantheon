@@ -1,0 +1,95 @@
+{
+  "task_id": "PANTHEON-AUDIT-DOCS-20261220",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "pr": 9091,
+  "branch": "task/PANTHEON-AUDIT-DOCS-20261220",
+  "base_sha": "9dc10d434080966a4714e828a3810659685c4a7a",
+  "previous_pr_head_sha": "4c60fc614702bfb474785cab38df0de7e9cb6d82",
+  "scope": "Docs-only audit correction (A1-A8) and post-15:25Z state synchronization (B) for existing PR #9091",
+  "corrections": {
+    "A1": "Fixed P01 broker path to services/openclaw-gateway-adapter/persona_tool_broker.py (L5692, L5990 already attach measurement; persona_cycle_controller.py L1861, L1887 already read it). True P01 gap is zero production callers invoking measurement_owner.record_receipts (tool_usage_measurements.py:1297) or POST /api/personas/{persona_id}/tool-measurements/receipts (:1643). True P03 gap is zero production callers invoking POST /api/personas/{persona_id}/tool-lifecycle/recommendations (tool_lifecycle_governance.py:1294).",
+    "A2": "Split P02 reader vs writer: observe_tool_experiences (persona_cycle_controller.py L2516-L2571) already has read_canonical_tool_experiences_http fallback; only write_tool_experiences (L2616-L2625) returns None because services/control-plane/persona/main.py:336 omits tool_experience_writer. Also POST /api/personas/{persona_id}/tool-experiences/synthesize (tool_experience.py:1444) has zero production callers.",
+    "A3": "Documented existing services/source_ingestion/connectors/agora_owner.py:1073 load_agora_platform_source_desired_state() for P06 reuse in controller_worker.py.",
+    "A4": "Recorded probe:agora-viz-v22-hosted-acceptance owner mismatch: probe reports AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207 while checking docs/deployment/evidence/AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208/evidence.json and live blocked task is AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208.",
+    "A5": "Corrected PR #9080 attribution from INTRADAY-KBAR-CONNECTOR-20261111 to DEV-FIX-69A8F96939B2BDAD (head 909392cc29, review_approved 2026-12-20T23:47:20Z, open awaiting merge). Noted INTRADAY-DAILY-RECONCILE-20261111 is review_approved and INTRADAY-HOSTED-ACCEPTANCE-20261111 is todo.",
+    "A6": "Added all 61 warnings from storage artifact 17358581925 (50 unknown_state_file incl. /data/runtime/paper-performance 529,149,579 bytes / 61 files; 5 unbounded incl. /data/search/search-materialize.jsonl 60,847,439 bytes; 2 memory_limit_missing; 2 memory_peak_near_limit; 1 memory_limit_reached; 1 collection_stage_incomplete) alongside the 12 red findings, and updated TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 to review_approved.",
+    "A7": "Aligned 07 F04 to problem-register.md RC4 rows 'WP4.6 replaced code and retired entry points stay in the repository' and 'Hosted write-proof path pins two different hosts', and F05 to RC6 row 'The Agora strategy performance page shows an unavailable source in green'. Updated 01/02/03 top callouts to explicitly supersede preserved 12/15 '需要新任務', archived/old blocked statuses, and natural-event waiting descriptions.",
+    "A8": "Added explicit ASCII <a id=\"...\"></a> anchors in 06 and 07, updated 00_README.md and 07 cross-document links to use those anchors, and verified all 36 indices resolve cleanly without relying on Chinese heading slugs.",
+    "B": {
+      "snapshot_time_utc": "2026-12-20T23:58Z",
+      "backend_origin_dev": "9dc10d434080966a4714e828a3810659685c4a7a",
+      "frontend_dev": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd",
+      "new_dev_deploys": [
+        {"run_id": 50648033371, "backend_sha": "161b693b065ed9dd2e04114235eb14be74a482bd", "frontend_sha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd", "conclusion": "success"},
+        {"run_id": 50657500134, "backend_sha": "b561beb637b97deffce722c1dbd08fa1ea0a0338", "frontend_sha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd", "conclusion": "success"},
+        {"run_id": 50667061333, "backend_sha": "b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065", "frontend_sha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd", "conclusion": "success"}
+      ],
+      "new_merged_prs": [
+        {"pr": 9092, "merge_sha": "b561beb637b97deffce722c1dbd08fa1ea0a0338", "merged_at": "2026-12-20T16:50:22Z", "title": "FIX-DISCOVERY-COMPILE-OUTCOMES-20261220: commit rule outcomes atomically"},
+        {"pr": 9093, "merge_sha": "3441152deb3d915ffd2540c0ecc61869a9e18dfc", "merged_at": "2026-12-20T17:10:15Z", "title": "FIX-RD-CITED-TRUNCATION-20261220: scope cited reads before pagination"},
+        {"pr": 9094, "merge_sha": "fe61a7665c14f8c0eb3e72f8a54597004445b25f", "merged_at": "2026-12-20T17:05:18Z", "title": "FIX-POOL-TICKET-FOLLOWTHROUGH-20261220: validate ticket receipts"},
+        {"pr": 9095, "merge_sha": "34fc2287cf1cfde1a10f7d86b30d65424b10a644", "merged_at": "2026-12-20T18:25:14Z", "title": "FIX-CASE-EMPTY-SOURCE-20261220: preserve empty Search outcomes"},
+        {"pr": 9096, "merge_sha": "b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065", "merged_at": "2026-12-20T17:35:14Z", "title": "FIX-ISOLATED-PROFILE-INPUT-20261221: Add optional isolated Persona inputs"},
+        {"pr": 9097, "merge_sha": "9dc10d434080966a4714e828a3810659685c4a7a", "merged_at": "2026-12-20T18:45:15Z", "title": "DEV-FIX-F6D54DC003C97F26: bind TWSE for readmitted day projection"}
+      ],
+      "latest_state_run": {
+        "run_id": 50673380577,
+        "artifact_id": 17385710078,
+        "artifact_sha256": "6a63a91323e16ddeedcc98614fc337953ab4e290a738aa0db500f307fac9451e",
+        "served_pair": {"backendSha": "b6f50fa84b7e6f2e4d63cf5e618f6032b06a3065", "frontendSha": "35dba1958d7e6d89ce339e0319f6aabd23fdd7dd"},
+        "checkout_revision": "9dc10d434080966a4714e828a3810659685c4a7a",
+        "counts": {"passed": 7, "failed": 5, "skipped": 6},
+        "acceptance": "failed",
+        "highlights": {
+          "discovery_pipeline_template_search": "PASSED (last_search_answered)",
+          "case_file_research_demand_evidence": "citation_counts={non_search:2,redacted:0,test:0,unresolved:0,visible:0}, counts_complete=true, references_truncated=false",
+          "persona_pool_refill": "only persona-6507750312870d03a241 failed (stalled:search_only); persona-ee7112a829d38b9135ac pending (search_only, candidate_count_0)"
+        }
+      },
+      "storage_artifact": {
+        "run_id": 50606980900,
+        "artifact_id": 17358581925,
+        "artifact_sha256": "b8f5753347cc567bded14a802704b0c2ae2597b18d3f29e79dd3440209a8fba9",
+        "total_findings": 73,
+        "red_count": 12,
+        "warning_count": 61
+      },
+      "taskstore_snapshot": {
+        "review": ["FIX-EVOLUTION-OWNER-SOURCES-20261221 (PR #9099)"],
+        "review_approved": [
+          "INTRADAY-DAILY-RECONCILE-20261111",
+          "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202",
+          "CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203",
+          "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+          "DEV-FIX-69A8F96939B2BDAD (PR #9080)"
+        ],
+        "blocked": [
+          "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+          "SURVIVORSHIP-TEST-BRANCH-CLEANUP-P10-20261221"
+        ],
+        "total_20261221_tasks": 22
+      }
+    }
+  },
+  "files_changed": [
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/00_README.md",
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/01_PERSONA_RESEARCH_TASKS.md",
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/02_AGORA_FRONTEND_TASKS.md",
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/03_LEDGER_MEMORY_OPS_TASKS.md",
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/04_ENTRYPOINT_AND_DELETION_REGISTER.md",
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/05_EXECUTION_ORDER_AND_ACCEPTANCE.md",
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/06_PROGRESS_REPORT_2026-12-20.md",
+    "docs/04/pantheon_delivery_work_packages_2026-12-15/07_REMEDIATION_TASKS_2026-12-20.md",
+    "docs/deployment/evidence/PANTHEON-AUDIT-DOCS-20261220/evidence.json"
+  ],
+  "verification": {
+    "doc_integrity_check": "PASS (8 markdown files, all relative links and explicit <a id> anchors valid, all reference-style links defined, balanced code fences, 36 unique indices P01-P10/R01/G01-G04/F01-F06/L01-L15 verified)",
+    "diff_whitespace_check": "PASS (git diff --check origin/dev exit 0)",
+    "commit_trailer_check": "Enforced via scripts/git/worker_commit.py and verified post-commit with check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto"
+  },
+  "residual_findings": [
+    "probe:agora-viz-v22-hosted-acceptance reports owner=AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207 while checking AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208/evidence.json (live blocked task is AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208); documented in 00/06/07 under F03/RC4."
+  ],
+  "boundaries": "Docs-only update. No product code, workflow, TaskStore state, or hosted environment was modified. No hosted acceptance was fabricated."
+}
