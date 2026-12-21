@@ -553,21 +553,45 @@ def _extract_known_ledger_observations(
     return ordered, post_close_failure
 
 
+def _ledger_book_mismatch(raw: Mapping[str, Any], binding: Mapping[str, Any]) -> Optional[str]:
+    """Reject explicit contradictions in a published book before using its net or valuation."""
+    book = raw.get("ledger_book")
+    if raw.get("positions_source") != "ledger_book" or not isinstance(book, Mapping):
+        return None
+    bid = binding_id_of(binding)
+    book_bid = str(book.get("binding_id") or "").strip()
+    if bid and book_bid and book_bid != bid and book_bid not in record_lineage_binding_ids(raw):
+        return "binding_mismatch"
+    account = book.get("paper_account")
+    if isinstance(account, Mapping):
+        for key in ("tenant_id", "runtime_id", "capital_pool_id"):
+            if account.get(key) and any(row.get(key) and row[key] != account[key] for row in (binding, raw)):
+                return "ledger_book_account_mismatch"
+    facts = book.get("account_facts")
+    if isinstance(facts, Mapping) and ("revision" in book or "ledger_revision" in facts):
+        revision = book.get("revision")
+        published = facts.get("ledger_revision")
+        if type(revision) is not int or type(published) is not int or revision != published:
+            return "ledger_book_revision_mismatch"
+    return None
+
+
 def _ledger_valuation_fill_reason(
     raw: Mapping[str, Any], latest_obs: Optional[Mapping[str, Any]],
 ) -> Optional[str]:
-    """Compare the selected sample with the published book, never with a later summary counter."""
+    """Use the published fill count, independent of when the book was last refreshed."""
     book = raw.get("ledger_book")
     if raw.get("positions_source") != "ledger_book" or not isinstance(book, Mapping):
         return None
     facts = book.get("account_facts")
     if not isinstance(facts, Mapping):
         return None
-    if "fill_count" not in facts and "revision" not in book:
-        # Older summaries only exposed the book count on the summary or book envelope.
-        book_fills = book.get("fill_count", raw.get("ledger_fill_count"))
-    else:
-        book_fills = facts.get("fill_count")
+    if latest_obs is None and raw.get("pnl") is None:
+        return None
+    book_fills = facts.get("fill_count", book.get("fill_count"))
+    if "fill_count" not in facts and "fill_count" not in book and "revision" not in book:
+        # Compact, unversioned summaries expose only a summary-level count.
+        book_fills = raw.get("ledger_fill_count")
     sample_fills = latest_obs.get("fill_count") if latest_obs else None
     if any(type(count) is not int or count < 0 for count in (book_fills, sample_fills)):
         return "ledger_valuation_fill_count_unavailable"
@@ -690,7 +714,8 @@ def _flat_book_has_no_session_activity(
     event_dt = parse_rfc3339(book.get("event_time"))
     if event_dt is None or not (event_dt >= session_open_dt or snapshot_dt - event_dt <= _FLAT_BOOK_MAX_EVENT_AGE):
         return False
-    if _ledger_valuation_fill_reason(raw, latest_obs):
+    # The caller already matched the counts. A summary counter alone cannot prove inactivity.
+    if "fill_count" not in facts and "fill_count" not in book:
         return False
     book_cash = finite_number(facts.get("cash"))
     sample_equity = finite_number(latest_obs.get("equity"))
@@ -755,17 +780,15 @@ def extract_binding_ledger_performance(
 
     # Check binding ownership on the telemetry summary
     raw_bid = str(raw.get("runtime_binding_id") or raw.get("binding_id") or "").strip()
-    if bid and raw_bid and raw_bid != bid:
-        for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today"):
-            reasons[field] = "binding_mismatch"
-        base["valuation_status"] = "binding_mismatch"
-        return base
-
     pnl_binding = str(raw.get("pnl_binding_id") or "").strip()
-    if bid and pnl_binding and pnl_binding != bid:
+    mismatch = _ledger_book_mismatch(raw, binding)
+    if bid and any(value and value != bid for value in (raw_bid, pnl_binding)):
+        mismatch = "binding_mismatch"
+    if mismatch:
         for field in ("pnl", "nav", "cash", "gross_exposure", "return", "realized_pnl", "unrealized_pnl", "pnl_today"):
-            reasons[field] = "binding_mismatch"
-        base["valuation_status"] = "binding_mismatch"
+            reasons[field] = mismatch
+        base["valuation_status"] = "binding_mismatch" if mismatch == "binding_mismatch" else "unavailable"
+        base["valuation_failure_reason"] = mismatch
         return base
 
     explicit_stale = _telemetry_is_explicitly_stale(raw)
@@ -787,12 +810,20 @@ def extract_binding_ledger_performance(
     if known_obs:
         latest_at, latest_obs = known_obs[-1]
 
+    currency, currency_status, currency_reason = resolve_ledger_pnl_currency(raw, binding_id=bid or None)
+    if currency is None and latest_obs is not None:
+        obs_curr = normalize_iso_currency(latest_obs.get("currency") or latest_obs.get("pnl_currency"))
+        if obs_curr and currency_status != "mixed":
+            currency, currency_status, currency_reason = obs_curr, "single_currency", None
+
     # A summary's pnl can echo the same rejected sample. Only a reconciled
     # valuation covering this book can supply its total and derived returns.
-    fill_reason = _ledger_valuation_fill_reason(raw, latest_obs)
-    if fill_reason:
-        reasons["pnl"] = fill_reason
-        valuation_failure_code = fill_reason
+    rejected = _ledger_valuation_fill_reason(raw, latest_obs)
+    if not rejected and raw.get("positions_source") == "ledger_book" and currency_status == "mixed":
+        rejected = currency_reason
+    if rejected:
+        reasons["pnl"] = rejected
+        valuation_failure_code = rejected
         latest_obs = None
 
     # Prefer reconciled quarter_equity_observations; fall back to top-level binding-owned ledger fields
@@ -803,7 +834,7 @@ def extract_binding_ledger_performance(
     period_start_at = latest_obs.get("period_start_at") if latest_obs else None
     valuation_method = latest_obs.get("valuation_method") if latest_obs else None
 
-    if pnl is None and not fill_reason:
+    if pnl is None and not rejected:
         raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
         if raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
             pnl = finite_number(raw.get("pnl"))
@@ -830,12 +861,6 @@ def extract_binding_ledger_performance(
     if fill_count_num is None:
         fill_count_num = finite_number(raw.get("total_trades"))
     fill_count = int(fill_count_num) if fill_count_num is not None and fill_count_num.is_integer() and fill_count_num >= 0 else None
-
-    currency, currency_status, currency_reason = resolve_ledger_pnl_currency(raw, binding_id=bid or None)
-    if currency is None and latest_obs is not None:
-        obs_curr = normalize_iso_currency(latest_obs.get("currency") or latest_obs.get("pnl_currency"))
-        if obs_curr and currency_status != "mixed":
-            currency, currency_status, currency_reason = obs_curr, "single_currency", None
 
     cash, cash_reason = _extract_ledger_cash(raw, latest_obs, portfolio_value, initial_cash)
     gross_exposure: Optional[float] = None
@@ -864,16 +889,16 @@ def extract_binding_ledger_performance(
     if pnl is not None and realized_pnl is not None:
         unrealized_pnl = normalize_zero(round(pnl - realized_pnl, 6))
     else:
-        reasons["unrealized_pnl"] = fill_reason or realized_reason or "missing_pnl"
+        reasons["unrealized_pnl"] = rejected or realized_reason or "missing_pnl"
 
     # Today's PnL: latest valued sample minus the last valued sample before the current Taipei session.
     pnl_today: Optional[float] = None
     session = taiwan_session_state(snapshot_dt)
     session_open_dt = parse_rfc3339(session["session_open_utc"])
     expected_gap = _expected_session_gap(session)
-    if fill_reason:
+    if rejected:
         reasons["pnl_today"] = expected_gap or (
-            "no_current_session_valuation" if latest_at and session_open_dt and latest_at < session_open_dt else fill_reason
+            "no_current_session_valuation" if latest_at and session_open_dt and latest_at < session_open_dt else rejected
         )
     elif known_obs and latest_at is not None and latest_obs is not None and session_open_dt is not None:
         if expected_gap:

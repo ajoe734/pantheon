@@ -40,14 +40,14 @@ def _binding(runtime_id):
 
 
 def _summary(runtime_id, book_facts=None):
-    _pool, pnl, _net, gross, costs, rows = ACCOUNTS[runtime_id]
+    pool, pnl, _net, gross, costs, rows = ACCOUNTS[runtime_id]
     binding_id = "rb-" + runtime_id
     if book_facts is None:
         book_facts = {**facts(5, rows=rows, binding_lineage=(binding_id,)), "realized_pnl": gross,
                       "total_costs": costs}
     store = RuntimeSummaryProjectionStore(None)
     event = heartbeat(book_facts, binding=binding_id, at="2026-12-12T02:00:00Z")
-    event.update(runtime_id=runtime_id, capital_pool_id=_pool)
+    event.update(runtime_id=runtime_id, capital_pool_id=pool)
     store.project_event(event)
     raw = copy.deepcopy(next(iter(store._summaries.values())))
     raw["quarter_equity_observations"] = [{
@@ -120,6 +120,43 @@ def test_valuation_must_cover_the_published_book_fills(reverse, revalued):
             for key in keys:
                 assert result[key] is None
                 assert result["unavailable_reasons"][key] == "ledger_valuation_fill_count_mismatch"
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("tenant_id", "ledger_book_account_mismatch"),
+    ("runtime_id", "ledger_book_account_mismatch"),
+    ("capital_pool_id", "ledger_book_account_mismatch"),
+    ("binding_id", "binding_mismatch"),
+    ("revision", "ledger_book_revision_mismatch"),
+])
+def test_matching_count_does_not_admit_a_conflicting_book(field, reason):
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    book = raw["ledger_book"]
+    if field in book["paper_account"]:
+        book["paper_account"][field] = "other"
+    else:
+        book[field] = 5 if field == "revision" else "other"
+    row = _perf("rt-ad81501b", raw)
+    for key in ("realized_pnl", "pnl", "unrealized_pnl"):
+        assert row[key] is None
+        assert row["unavailable_reasons"][key] == reason
+
+
+def test_matching_fills_cannot_reconcile_conflicting_currencies():
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    raw["pnl_currency"] = "USD"
+    row = _perf("rt-ad81501b", raw)
+    assert row["currency_status"] == "mixed"
+    assert row["pnl"] is row["unrealized_pnl"] is None
+    assert row["unavailable_reasons"]["pnl"] == "mixed_currency_without_fx"
+
+
+def test_only_a_matching_predecessor_in_the_verified_lineage_can_supply_the_valuation():
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    raw["quarter_equity_observations"][-1]["binding_id"] = "rb-prev"
+    assert _perf("rt-ad81501b", raw)["pnl"] is None
+    raw["paper_account_lineage_binding_ids"].insert(0, "rb-prev")
+    assert _perf("rt-ad81501b", raw)["pnl"] == 195.0
 
 
 @pytest.mark.parametrize("count", [None, True, -1, 4.0, "4"])
