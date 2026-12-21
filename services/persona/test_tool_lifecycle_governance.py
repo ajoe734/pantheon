@@ -7455,3 +7455,286 @@ def test_p03_round8_ac2_snapshot_timeout_repair_and_rollback_live_gov_reverify(
     assert ctx_c["stack"]["profile_owner"].requests.get(
         persona_id=ctx_c["pid"], tenant_id="tenant-alpha", request_id=ctx_c["req_a"]
     )["status"] == "revoked"
+
+
+def test_p03_round9_stale_revoke_and_rollback_interleaving_snapshot_and_gateway_repair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #9114 round-9 AC2 regression: stale outer revoke/rollback interleaving must not poison snapshot or Gateway."""
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+
+    def _setup_r9_case(sub_name: str) -> dict[str, Any]:
+        sub_dir = tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        stack = _build_stack(sub_dir, monkeypatch)
+        pid = f"persona-r9-{sub_name}".replace("_", "-")
+        stack["seed_persona"](pid)
+        mut_tok = _mint_jwt(sub="persona-admin-r9", roles=["persona.admin"], tenant_id="tenant-alpha")
+        approver_tok = _mint_jwt(
+            sub="gov-approver-r9",
+            roles=["risk_owner", "governance_committee"],
+            tenant_id="tenant-alpha",
+        )
+        mut_hdr = {"Authorization": f"Bearer {mut_tok}", "X-Tenant-Id": "tenant-alpha"}
+
+        g_a = stack["grant_tool_e2e"](
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            tool_name="market_data_get_snapshot",
+            tool_version="1.0.0",
+            schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+            server_id=MARKET_DATA_MCP_SERVER_ID,
+            idem_suffix=f"r9-a-{sub_name}",
+        )
+        base_r2 = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")["active_revision"]
+        g_b = stack["grant_tool_e2e"](
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            tool_name="pricing_run_analytics",
+            tool_version="1.0.0",
+            schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+            server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+            idem_suffix=f"r9-b-{sub_name}",
+        )
+
+        def _revoke_live(dec_id: str, idem: str) -> None:
+            dec_obj = stack["gov_store"].get(dec_id)
+            r = stack["gov_client"].post(
+                f"/api/governance/approvals/{dec_id}/revoke",
+                headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": idem},
+                json={"expected_version": dec_obj.version, "actor_id": "gov-approver-r9", "actor_role": "risk_owner"},
+            )
+            assert r.status_code == 200, r.text
+
+        def _assert_converged_r5(ctx_label: str, *, expected_r5: str, expect_b_revoked: bool) -> None:
+            st = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
+            assert st["active_revision"] == expected_r5, f"{ctx_label}: owner rev {st['active_revision']} != {expected_r5}"
+            assert st["active_grants"] == {}, f"{ctx_label}: active_grants={st['active_grants']}"
+            act_row = next(r for r in st["revisions"] if r["revision_id"] == expected_r5)
+            assert act_row["gateway_sync"]["verified"] is True, f"{ctx_label}: {act_row['gateway_sync']}"
+            assert act_row["gateway_sync"]["pending_retry"] is False, f"{ctx_label}: {act_row['gateway_sync']}"
+            assert act_row["gateway_sync"].get("snapshot_pending") is not True, f"{ctx_label}: {act_row['gateway_sync']}"
+
+            snap = stack["cap_owner"].get_for_persona(pid, "daily_cycle").model_dump(mode="json")
+            snap_meta = snap.get("metadata") if isinstance(snap.get("metadata"), dict) else {}
+            assert snap_meta.get("profile_revision") == expected_r5, f"{ctx_label}: snap_rev={snap_meta.get('profile_revision')}"
+            assert "market_data_get_snapshot" not in set(snap.get("effective_tools") or []), f"{ctx_label}: snap effective_tools"
+            assert "pricing_run_analytics" not in set(snap.get("effective_tools") or []), f"{ctx_label}: snap effective_tools"
+            assert set((snap_meta.get("granted_tools") or {}).keys()) == set(), f"{ctx_label}: snap granted_tools"
+            assert "market_data_get_snapshot" not in set((snap_meta.get("tool_pins") or {}).keys()), f"{ctx_label}: snap tool_pins"
+            assert "pricing_run_analytics" not in set((snap_meta.get("tool_pins") or {}).keys()), f"{ctx_label}: snap tool_pins"
+
+            gw_rb = readback_agent_tool_profile(_make_gateway_cli_runner(stack["agents_state"]), pid)
+            assert gw_rb.get("profile_revision") == expected_r5, f"{ctx_label}: gw_rev={gw_rb.get('profile_revision')}"
+            gw_allow = set((gw_rb.get("tools") or {}).get("allow") or [])
+            gw_grants = set((gw_rb.get("pantheon_tool_grants") or {}).keys())
+            assert "market_data_get_snapshot" not in gw_allow, f"{ctx_label}: gw allow={gw_allow}"
+            assert "pricing_run_analytics" not in gw_allow, f"{ctx_label}: gw allow={gw_allow}"
+            assert gw_grants == set(), f"{ctx_label}: gw grants={gw_grants}"
+
+            assert stack["profile_owner"].requests.get(
+                persona_id=pid, tenant_id="tenant-alpha", request_id=g_a["request_id"]
+            )["status"] == "revoked", f"{ctx_label}: req_a not revoked"
+            if expect_b_revoked:
+                assert stack["profile_owner"].requests.get(
+                    persona_id=pid, tenant_id="tenant-alpha", request_id=g_b["request_id"]
+                )["status"] == "revoked", f"{ctx_label}: req_b not revoked"
+
+        return {
+            "stack": stack,
+            "pid": pid,
+            "mut_hdr": mut_hdr,
+            "base_r2": base_r2,
+            "r3_id": g_b["revision_id"],
+            "req_a": g_a["request_id"],
+            "dec_a": g_a["decision_id"],
+            "req_b": g_b["request_id"],
+            "dec_b": g_b["decision_id"],
+            "revoke_live": _revoke_live,
+            "assert_converged_r5": _assert_converged_r5,
+        }
+
+    # 1. Exact 2x2 Codex replay matrix:
+    #    outer in ("revoke_b_retry_pending", "rollback_to_r2")
+    #    inject in ("snap_impl_entry", "gw_syncer_write_then_timeout")
+    for outer_mode in ("revoke_b_retry_pending", "rollback_to_r2"):
+        for inject_mode in ("snap_impl_entry", "gw_syncer_write_then_timeout"):
+            case_id = f"{outer_mode}__{inject_mode}"
+            ctx = _setup_r9_case(case_id)
+            interleaved: dict[str, Any] = {"done": False, "r5_id": None}
+
+            def _interleave_revoke_a() -> None:
+                ctx["revoke_live"](ctx["dec_a"], f"r9-rev-a-{case_id}")
+                rp_inner = ctx["stack"]["persona_client"].post(
+                    f"/api/personas/{ctx['pid']}/tool-capability-requests/retry-pending",
+                    headers=ctx["mut_hdr"],
+                )
+                assert rp_inner.status_code == 200, rp_inner.text
+                st_inner = ctx["stack"]["profile_owner"].get_profile_state(persona_id=ctx["pid"], tenant_id="tenant-alpha")
+                assert st_inner["active_grants"] == {}, f"{case_id}: inner r5 still has grants: {st_inner['active_grants']}"
+                interleaved["r5_id"] = st_inner["active_revision"]
+
+            if inject_mode == "snap_impl_entry":
+                orig_impl = ctx["stack"]["profile_owner"]._issue_capability_snapshot_impl
+
+                def _wrap_snap_impl(*args: Any, **kwargs: Any) -> Any:
+                    if not interleaved["done"]:
+                        interleaved["done"] = True
+                        ctx["stack"]["profile_owner"]._issue_capability_snapshot_impl = orig_impl
+                        _interleave_revoke_a()
+                    return orig_impl(*args, **kwargs)
+
+                ctx["stack"]["profile_owner"]._issue_capability_snapshot_impl = _wrap_snap_impl
+            else:
+                orig_syncer = ctx["stack"]["profile_owner"]._gateway_syncer
+
+                def _wrap_syncer(*args: Any, **kwargs: Any) -> Any:
+                    if not interleaved["done"]:
+                        interleaved["done"] = True
+                        ctx["stack"]["profile_owner"]._gateway_syncer = orig_syncer
+                        _interleave_revoke_a()
+                        # Outer stale r4 writes to Gateway and loses its response.
+                        orig_syncer(*args, **kwargs)
+                        raise TimeoutError(f"simulated_r4_lost_response_{case_id}")
+                    return orig_syncer(*args, **kwargs)
+
+                ctx["stack"]["profile_owner"]._gateway_syncer = _wrap_syncer
+
+            if outer_mode == "revoke_b_retry_pending":
+                ctx["revoke_live"](ctx["dec_b"], f"r9-rev-b-{case_id}")
+                outer_resp = ctx["stack"]["persona_client"].post(
+                    f"/api/personas/{ctx['pid']}/tool-capability-requests/retry-pending",
+                    headers=ctx["mut_hdr"],
+                )
+                assert outer_resp.status_code == 200, outer_resp.text
+            else:
+                outer_resp = ctx["stack"]["persona_client"].post(
+                    f"/api/personas/{ctx['pid']}/tool-profile/rollback",
+                    headers=ctx["mut_hdr"],
+                    json={"target_revision_id": ctx["base_r2"], "reason": f"r9_rb_{case_id}"},
+                )
+                assert outer_resp.status_code == 200, outer_resp.text
+
+            assert interleaved["done"] is True
+            r5_id = str(interleaved["r5_id"])
+            b_revoked = outer_mode == "revoke_b_retry_pending"
+            ctx["assert_converged_r5"](f"{case_id}:immediate", expected_r5=r5_id, expect_b_revoked=b_revoked)
+
+            # Follow-up retry-pending + recommendations/reconcile {} keep all three planes strictly at r5.
+            assert ctx["stack"]["persona_client"].post(
+                f"/api/personas/{ctx['pid']}/tool-capability-requests/retry-pending",
+                headers=ctx["mut_hdr"],
+            ).status_code == 200
+            assert ctx["stack"]["persona_client"].post(
+                f"/api/personas/{ctx['pid']}/tool-lifecycle/recommendations/reconcile",
+                headers=ctx["mut_hdr"],
+                json={},
+            ).status_code == 200
+            ctx["assert_converged_r5"](f"{case_id}:post_replay", expected_r5=r5_id, expect_b_revoked=b_revoked)
+
+    # 2. Persistent Gateway outage during immediate repair of stale r4 lost-response marks r5 pending_retry and heals later.
+    ctx_out = _setup_r9_case("gw_repair_outage")
+    orig_syncer_out = ctx_out["stack"]["profile_owner"]._gateway_syncer
+    out_state: dict[str, Any] = {"interleaved": False, "fail_repair": False, "r5_id": None}
+
+    def _wrap_syncer_outage(*args: Any, **kwargs: Any) -> Any:
+        if not out_state["interleaved"]:
+            out_state["interleaved"] = True
+            ctx_out["revoke_live"](ctx_out["dec_a"], "r9-rev-a-gw-outage")
+            rp_in = ctx_out["stack"]["persona_client"].post(
+                f"/api/personas/{ctx_out['pid']}/tool-capability-requests/retry-pending",
+                headers=ctx_out["mut_hdr"],
+            )
+            assert rp_in.status_code == 200, rp_in.text
+            st_in = ctx_out["stack"]["profile_owner"].get_profile_state(
+                persona_id=ctx_out["pid"], tenant_id="tenant-alpha"
+            )
+            out_state["r5_id"] = st_in["active_revision"]
+            # Stale r4 writes to Gateway, then fails response; immediate repair also hits Gateway outage.
+            out_state["fail_repair"] = True
+            orig_syncer_out(*args, **kwargs)
+            raise TimeoutError("simulated_r4_lost_response_outage")
+        if out_state["fail_repair"]:
+            raise TimeoutError("simulated_r5_repair_outage")
+        return orig_syncer_out(*args, **kwargs)
+
+    ctx_out["stack"]["profile_owner"]._gateway_syncer = _wrap_syncer_outage
+    ctx_out["revoke_live"](ctx_out["dec_b"], "r9-rev-b-gw-outage")
+    assert ctx_out["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_out['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx_out["mut_hdr"],
+    ).status_code == 200
+    r5_out = str(out_state["r5_id"])
+    st_out_mid = ctx_out["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_out["pid"], tenant_id="tenant-alpha"
+    )
+    assert st_out_mid["active_revision"] == r5_out
+    r5_mid_row = next(r for r in st_out_mid["revisions"] if r["revision_id"] == r5_out)
+    assert r5_mid_row["gateway_sync"]["verified"] is False
+    assert r5_mid_row["gateway_sync"]["pending_retry"] is True
+    assert "market_data_get_snapshot" in r5_mid_row["gateway_sync"].get("must_exclude_tools", [])
+
+    # Restore Gateway and heal via retry-pending.
+    out_state["fail_repair"] = False
+    ctx_out["stack"]["profile_owner"]._gateway_syncer = orig_syncer_out
+    assert ctx_out["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_out['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx_out["mut_hdr"],
+    ).status_code == 200
+    ctx_out["assert_converged_r5"]("gw_repair_outage:healed", expected_r5=r5_out, expect_b_revoked=True)
+
+    # 3. Late capabilities.upsert writes r4 AFTER r5 snapshot; outage during repair marks snapshot_pending and heals via retry-pending.
+    ctx_up = _setup_r9_case("late_cap_upsert_repair_outage")
+    orig_upsert_up = ctx_up["stack"]["cap_owner"].upsert
+    up_state: dict[str, Any] = {"interleaved": False, "fail_repair": False, "r5_id": None}
+
+    def _wrap_upsert_late(*args: Any, **kwargs: Any) -> Any:
+        if not up_state["interleaved"]:
+            up_state["interleaved"] = True
+            ctx_up["revoke_live"](ctx_up["dec_a"], "r9-rev-a-late-upsert")
+            rp_in = ctx_up["stack"]["persona_client"].post(
+                f"/api/personas/{ctx_up['pid']}/tool-capability-requests/retry-pending",
+                headers=ctx_up["mut_hdr"],
+            )
+            assert rp_in.status_code == 200, rp_in.text
+            st_in = ctx_up["stack"]["profile_owner"].get_profile_state(
+                persona_id=ctx_up["pid"], tenant_id="tenant-alpha"
+            )
+            up_state["r5_id"] = st_in["active_revision"]
+            # Commit stale r4 snapshot after r5 snapshot, then fail immediate repair upsert.
+            up_state["fail_repair"] = True
+            r5_snap = ctx_up["stack"]["cap_owner"].get_for_persona(ctx_up["pid"], "daily_cycle")
+            req_arg = args[0]
+            bumped_ts = (
+                datetime.fromisoformat(r5_snap.generated_at.replace("Z", "+00:00")) + timedelta(seconds=1)
+            ).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            return orig_upsert_up(req_arg.model_copy(update={"generated_at": bumped_ts}))
+        if up_state["fail_repair"]:
+            raise TimeoutError("simulated_snapshot_repair_outage")
+        return orig_upsert_up(*args, **kwargs)
+
+    ctx_up["stack"]["cap_owner"].upsert = _wrap_upsert_late
+    rb_up = ctx_up["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_up['pid']}/tool-profile/rollback",
+        headers=ctx_up["mut_hdr"],
+        json={"target_revision_id": ctx_up["base_r2"], "reason": "r9_late_upsert"},
+    )
+    assert rb_up.status_code == 200, rb_up.text
+    r5_up = str(up_state["r5_id"])
+    st_up_mid = ctx_up["stack"]["profile_owner"].get_profile_state(
+        persona_id=ctx_up["pid"], tenant_id="tenant-alpha"
+    )
+    r5_up_mid_row = next(r for r in st_up_mid["revisions"] if r["revision_id"] == r5_up)
+    assert r5_up_mid_row["gateway_sync"]["verified"] is False
+    assert r5_up_mid_row["gateway_sync"]["pending_retry"] is True
+    assert r5_up_mid_row["gateway_sync"]["snapshot_pending"] is True
+
+    # Restore snapshot store and heal via retry-pending.
+    up_state["fail_repair"] = False
+    ctx_up["stack"]["cap_owner"].upsert = orig_upsert_up
+    assert ctx_up["stack"]["persona_client"].post(
+        f"/api/personas/{ctx_up['pid']}/tool-capability-requests/retry-pending",
+        headers=ctx_up["mut_hdr"],
+    ).status_code == 200
+    ctx_up["assert_converged_r5"]("late_cap_upsert_repair_outage:healed", expected_r5=r5_up, expect_b_revoked=False)

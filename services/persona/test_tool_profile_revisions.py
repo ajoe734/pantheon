@@ -4460,3 +4460,168 @@ def test_p03_mark_revoked_snapshot_timeout_and_rollback_mid_sync_revoke(
     assert env_2["profile_owner"].requests.get(
         persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a2
     )["status"] == "revoked"
+
+
+def test_p03_stale_writer_snapshot_and_gateway_cas_failure_repair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct unit/integration checks for snapshot drift detection, stale CAS failure repair, and active pending_retry."""
+    from datetime import timedelta, timezone
+
+    def _create_approve_apply(
+        env_i: dict[str, Any],
+        admin_hdr: dict[str, str],
+        tool_name: str,
+        tool_ver: str,
+        ttl_h: int,
+        base_rev: str,
+        tag: str,
+    ) -> tuple[str, str, str]:
+        body = _valid_tcr_body(
+            gap_type="existing_tool_permission",
+            requested_op=tool_name,
+            snapshot_id="snap-base-1",
+            data_classes=["market_daily"],
+        )
+        body["run_ref"] = f"ptr-r9p-{tag}"
+        tcr = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            headers={**admin_hdr, "Idempotency-Key": f"tcr-r9p-{tag}"},
+            json=body,
+        )
+        assert tcr.status_code == 201, tcr.text
+        tcr_doc = tcr.json()
+        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs["data_classes"] = ["market_daily"]
+        assert _approve_in_governance(env_i, tcr_doc, grant_scope=gs, expires_delta_hours=ttl_h).status_code == 200
+        ap = env_i["persona_client"].post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            headers={**admin_hdr, "Idempotency-Key": f"ap-r9p-{tag}"},
+            json={
+                "request_id": tcr_doc["request_id"],
+                "decision_id": tcr_doc["governance_decision_id"],
+                "expected_base_revision": base_rev,
+            },
+        )
+        assert ap.status_code == 201, ap.text
+        return tcr_doc["request_id"], tcr_doc["governance_decision_id"], ap.json()["revision_id"]
+
+    env = _build_stack(tmp_path, monkeypatch)
+    hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    po = env["profile_owner"]
+    req_a, dec_a, rev_a = _create_approve_apply(
+        env, hdr, "market_data_get_snapshot", "1.0.9", 24, env["base_rev"], "r9p-a"
+    )
+    assert env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr,
+        json={"revision_id": rev_a, "decision_id": dec_a},
+    ).status_code == 200
+    req_b, dec_b, rev_b = _create_approve_apply(
+        env, hdr, "pricing_run_analytics", "1.0.0", 24, rev_a, "r9p-b"
+    )
+    assert env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        headers=hdr,
+        json={"revision_id": rev_b, "decision_id": dec_b},
+    ).status_code == 200
+
+    # Revoke B -> r4 (keeps A), then revoke A -> r5 (empty grants).
+    assert env["gov_client"].post(
+        f"/api/governance/approvals/{dec_b}/revoke",
+        json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+        headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "r9p-rev-b"},
+    ).status_code == 200
+    po.reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", actor_id="system:test", force=True
+    )
+    st_r4 = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    r4_id = st_r4["active_revision"]
+    r4_row = next(r for r in st_r4["revisions"] if r["revision_id"] == r4_id)
+    assert set(st_r4["active_grants"].keys()) == {"market_data_get_snapshot"}
+
+    assert env["gov_client"].post(
+        f"/api/governance/approvals/{dec_a}/revoke",
+        json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+        headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "r9p-rev-a"},
+    ).status_code == 200
+    po.reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", actor_id="system:test", force=True
+    )
+    st_r5 = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    r5_id = st_r5["active_revision"]
+    assert r5_id != r4_id and st_r5["active_grants"] == {}
+    r5_row = next(r for r in st_r5["revisions"] if r["revision_id"] == r5_id)
+    assert po._capability_snapshot_matches_revision(persona_id="persona-alpha", revision=r5_row) is True
+
+    # Simulate out-of-band snapshot drift: newer timestamped snapshot claiming stale r4 with A still enabled.
+    r5_snap = env["cap_owner"].get_for_persona("persona-alpha", "daily_cycle")
+    poison_ts = (
+        datetime.fromisoformat(r5_snap.generated_at.replace("Z", "+00:00")) + timedelta(seconds=5)
+    ).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    env["cap_owner"].upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="stale-writer",
+            snapshot_id=f"snap-persona-alpha-poison-{r4_id}",
+            persona_id="persona-alpha",
+            capabilities=["research_note"],
+            effective_tools=list(r4_row["allowed_tools"]),
+            effective_workflows=["persona_daily_cycle"],
+            generated_at=poison_ts,
+            source_refs=[f"tool_profile_revision:{r4_id}"],
+            metadata={
+                "tenant_id": "tenant-alpha",
+                "scope": "daily_cycle",
+                "profile_revision": r4_id,
+                "granted_tools": dict(r4_row["active_grants"]),
+                "tool_pins": {"market_data_get_snapshot": {"tool_version": "1.0.9"}},
+            },
+        )
+    )
+    assert po._capability_snapshot_matches_revision(persona_id="persona-alpha", revision=r5_row) is False
+    assert po._active_revision_needs_sync_repair(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", state=st_r5, revision=r5_row
+    ) is True
+
+    # reconcile_pending_active_gateway_sync heals without force=True.
+    heal_res = po.reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", actor_id="system:test"
+    )
+    assert heal_res["gateway_sync_status"] == "synced"
+    healed_snap = env["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+    assert healed_snap["metadata"]["profile_revision"] == r5_id
+    assert "market_data_get_snapshot" not in healed_snap["effective_tools"]
+    assert healed_snap["metadata"]["granted_tools"] == {}
+
+    # _mark_current_active_pending_retry_cas durably marks live active revision pending_retry with excluded tools.
+    assert po._mark_current_active_pending_retry_cas(
+        persona_id="persona-alpha",
+        actor_id="system:test",
+        last_error="simulated_cas_exhausted",
+        snapshot_pending=True,
+        extra_exclude_tools=["market_data_get_snapshot"],
+    ) is True
+    st_marked = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    r5_marked = next(r for r in st_marked["revisions"] if r["revision_id"] == r5_id)
+    assert r5_marked["gateway_sync"]["verified"] is False
+    assert r5_marked["gateway_sync"]["pending_retry"] is True
+    assert r5_marked["gateway_sync"]["snapshot_pending"] is True
+    assert "market_data_get_snapshot" in r5_marked["gateway_sync"]["must_exclude_tools"]
+    assert env["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_a
+    )["status"] == "revoked"
+    assert env["profile_owner"].requests.get(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=req_b
+    )["status"] == "revoked"
+
+    # Re-heal back to clean verified state.
+    heal_2 = po.reconcile_pending_active_gateway_sync(
+        persona_id="persona-alpha", tenant_id="tenant-alpha", actor_id="system:test"
+    )
+    assert heal_2["gateway_sync_status"] == "synced"
+    st_final = po.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    r5_final = next(r for r in st_final["revisions"] if r["revision_id"] == r5_id)
+    assert r5_final["gateway_sync"]["verified"] is True
+    assert r5_final["gateway_sync"]["pending_retry"] is False
+    assert r5_final["gateway_sync"]["snapshot_pending"] is False
