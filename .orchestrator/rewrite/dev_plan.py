@@ -32,6 +32,7 @@ _SCRIPT_CONTROLS = (
     "ai_status", "disposable_container", "compensat", "release", "dev_environment_lease",
     "supervisor", "bridge", "grant", "dispatch", "task_state", "dev_task_packet", "auto_integrator",
     "command_runtime", "dev_remote", "dev_paper_principal", "identity_set_roles", "jwt",
+    "dev_acceptance_stage", "dev_candidate_receipt", "dev_steady_state_rows", "fetch_dev_artifact_evidence",
 )
 _SUPPLEMENT = "\n\n[Dev engineering supplement]\n"
 _RESERVED = {
@@ -207,6 +208,7 @@ def _check_new_file(path, *, scope_request=False):
              "cannot expand sensitive files or package controls")
     if parts[0] == "scripts":
         _require(scope_request is True and len(parts) == 2 and path.suffix == ".py"
+                 and not path.name.casefold().startswith("ci_")
                  and not any(word in name for word in _SCRIPT_CONTROLS + _CONTROL_NAMES),
                  "cannot expand operational scripts or dispatch controls")
     if parts[0] == "services" and len(parts) > 1:
@@ -568,7 +570,7 @@ def _python_references(source):
         if isinstance(node, (ast.JoinedStr, ast.BinOp)):
             continue
         pending.extend(ast.iter_child_nodes(node))
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py"):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
             refs.add(node.value)
         elif isinstance(node, ast.Import):
             refs.update(alias.name.replace(".", "/") + ".py" for alias in node.names)

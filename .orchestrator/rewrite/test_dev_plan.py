@@ -1558,6 +1558,7 @@ def test_scoped_engineering_examples(sandbox, monkeypatch, original, additions, 
     "scripts/some_grant.py", "scripts/test_Secret.py", "scripts/test_dispatch.py",
     "scripts/seed_task_state_v2.py", "scripts/run.sh", "scripts/nested/cleanup.py",
     "scripts/run_ibkr_live_order_cancel.py", "scripts/run_broker_sandbox_order_smoke.py",
+    "scripts/ci_docs_only_change.py", "scripts/dev_candidate_receipt.py", "scripts/dev_acceptance_stage.py",
     "services/broker/main.py", "services/control-plane/persona/main.py",
 ])
 def test_scoped_controls_are_never_granted(sandbox, monkeypatch, path):
@@ -1586,9 +1587,11 @@ def test_expansion_needs_current_exact_request(sandbox, monkeypatch, case, path)
     refused(sandbox(task, blockers=[issue]), changes, resolve_scope=case != "background")
 
 
-@pytest.mark.parametrize("case", ["module", "acceptance", "import", "from", "reverse", "literal"])
+@pytest.mark.parametrize("case", ["module", "acceptance", "import", "from", "reverse", "literal", "data"])
 def test_script_ownership(sandbox, monkeypatch, case):
     original, path = (CLEANUP, CLEANUP_TEST) if case == "module" else ("src/reader.py", CLEANUP)
+    if case == "data":
+        original = "src/inputs.json"
     task, issue, changes = engineering_request(monkeypatch, ["pantheon:" + original], [path])
     if case == "acceptance":
         task["acceptance"] = [f"檢查「pantheon:{path}」"]
@@ -1600,6 +1603,8 @@ def test_script_ownership(sandbox, monkeypatch, case):
         Path(path).write_text("from src.reader import run\nraise AssertionError('must not execute')")
     elif case == "literal":
         Path(original).write_text(f"tool = {path!r}")
+    elif case == "data":
+        Path(path).write_text(f"inputs = {original!r}")
     sandbox(task, blockers=[issue])
     with transaction() as (state, events):
         revise(state, changes, resolve_scope=True)
