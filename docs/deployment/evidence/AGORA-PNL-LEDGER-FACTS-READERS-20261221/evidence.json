@@ -1,0 +1,199 @@
+{
+  "task_id": "AGORA-PNL-LEDGER-FACTS-READERS-20261221",
+  "title": "遷移三處 Agora PnL reader 改讀 runtime ledger account_facts",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "branch": "task/AGORA-PNL-LEDGER-FACTS-READERS-20261221",
+  "base_commit": "17e7a85ed2da9240a1b2e3ca2d88eb852d215d37",
+  "merge_origin_dev_commit": "3b0f4f15e48d762c35923eb83dadf9339e5b3df5",
+  "review_round_addressed": "PR #9103 head 346c04fa551ac299fa22f1fe7783542f035eb1ed reopened by Codex (AC4: diff_budget.py >400-line cap on evidence.json; Runtime mirror guard job 156856013424). Zero production or test .py changes vs 346c04fa551ac299fa22f1fe7783542f035eb1ed; zero production changes vs Codex-approved 517b9140fb376d2434583aed92631ac0ba5f7da8.",
+  "root_cause_class": "RC4 WP4.4 (the paper book is calculated twice) Agora residual (L02)",
+  "changed_files": [
+    "services/control-plane/bff/agora/performance/service.py",
+    "services/control-plane/bff/agora/interaction/provider.py",
+    "services/control-plane/bff/agora/trading_room/paper_book_readback.py",
+    "services/control-plane/bff/agora/performance/test_performance.py",
+    "services/control-plane/bff/agora/interaction/test_worker.py",
+    "services/control-plane/bff/agora/trading_room/test_trading_room.py",
+    "services/control-plane/bff/tests/test_agora_paper_book_readback.py",
+    "docs/deployment/evidence/AGORA-PNL-LEDGER-FACTS-READERS-20261221/evidence.json",
+    "services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py"
+  ],
+  "prior_evidence_digests": {
+    "r16_approved": {
+      "commit": "517b9140fb376d2434583aed92631ac0ba5f7da8",
+      "blob_sha": "43772a58c5895b24c172eab0629c22965601d4e9",
+      "sha256": "a93f5f55f5b852b40d48e44671f7bddecd618f4cd452e6fe40596ef4a3788ac8",
+      "lines": 112,
+      "contains": "Compact R1-R16 evidence approved by Codex on PR #9103 prior to PM12 CI test fix."
+    },
+    "r17_pre_compact": {
+      "commit": "346c04fa551ac299fa22f1fe7783542f035eb1ed",
+      "blob_sha": "0b271091c0e0ca57b242ab4022cd57827d5c3090",
+      "sha256": "7d6d25130c72fbd12bf2d4b8d480ed50868d59dce01891dc7154cb50ec611181",
+      "lines": 552,
+      "contains": "Full R1-R16 per-round fix notes, 37-helper list, prefix failure logs, and per-round regression outputs."
+    }
+  },
+  "acceptance_criteria": {
+    "ac1_account_facts_alignment": "interaction/provider.py, performance/service.py, and trading_room/paper_book_readback.py read runtime ledger_book.account_facts net PnL aligned with Management (trading_performance.py / paper_results.py).",
+    "ac2_fail_closed_validation": "Verifies account (tenant/runtime/capital_pool/persona), binding/lineage, revision, currency, event_time/snapshot_at cutoff, mark_observed_at, and fill_count; missing/refused/mismatched data returns unavailable with reason and null amounts (never 0).",
+    "ac3_parity_tests": "49 deterministic parity scenarios across R1-R16 (flat, open, fees, refused, stale, binding replacement, currency, cutoff, mark_observed_at, replay, unpaired scalar) plus PM12 contract tests.",
+    "ac4_cleanup_and_budget": "Legacy top-level realized_pnl/unrealized_pnl fallbacks removed; 0 new stores, writers, or recurring jobs; compacted evidence.json to 199 lines (<=400 cap) for diff_budget.py exit 0."
+  },
+  "runtime_budget": {
+    "cadence": "none (request-scoped pure read functions)",
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_stores": 0,
+    "growth_per_day": 0,
+    "cap_and_cleanup": "none required; no persisted state or cross-request caches added",
+    "bounds_preserved": [
+      "interaction/provider.py positions[:10] slice preserved",
+      "performance/service.py _pm12_page_slice pagination and lazy strategy label loader preserved",
+      "trading_room/paper_book_readback.py BrokerPaperBookOrderClient limit<=500 and timeout_seconds preserved",
+      "trading_room/paper_book_readback.py BindingTelemetryReadClient timeout_seconds preserved"
+    ]
+  },
+  "alignment_rules": {
+    "realized_pnl_rule": "Only when positions_source == 'ledger_book', no active refusal (including pre-book refusal), required ledger_book.binding_id, complete ledger_book.paper_account (tenant_id, runtime_id, capital_pool_id, deployment_mode=='paper'), non-bool int >= 0 book.revision == account_facts.ledger_revision, valid binding/account/lineage/position scope (cross-checking explicit provisioned_book and embedded runtime_binding IDs, plus position tenant/runtime/pool/persona/binding IDs), and verified single ISO currency under snapshot_at cutoff matching expected account currencies: normalize_zero(round(account_facts.realized_pnl - account_facts.total_costs, 6)); otherwise None with reason.",
+    "unrealized_pnl_rule": "normalize_zero(round(valuation_pnl - realized_pnl, 6)) using snapshot_at cutoff so future observations after snapshot_at are excluded from both valuation and currency resolution, with zero fallback to legacy top-level realized_pnl/unrealized_pnl; None with reason when unavailable.",
+    "position_pnl_rule": "Per-position realized_pnl read strictly from matched ledger_book.account_facts.positions row (instrument_id match first, cash_share symbol match second); unrealized_pnl requires a verifiable mark at or before snapshot_at (via resolve_position_mark_cutoff_reason), positive finite mark_price on the position, mark_stale is not True, and mark_unavailable_reason is None. Post-cutoff projected marks fail closed with mark_after_snapshot_cutoff, clearing future mark_price, mark_as_of, market_value, notional, exposure, unrealized_pnl, and total_pnl while preserving verifiable net realized_pnl. Preserves instrument_id/kind/instrument_kind/contract_month/multiplier across all three readers.",
+    "management_delegates": [
+      "services.control-plane.bff.management_read_models.trading_performance.binding_id_of",
+      "services.control-plane.bff.management_read_models.trading_performance.record_lineage_binding_ids",
+      "services.control-plane.bff.management_read_models.trading_performance._extract_fill_ledger_realized_pnl",
+      "services.control-plane.bff.management_read_models.trading_performance._extract_ledger_cash",
+      "services.control-plane.bff.management_read_models.trading_performance._telemetry_is_explicitly_stale",
+      "services.control-plane.bff.management_read_models.trading_performance.iso_z",
+      "services.control-plane.bff.management_read_models.trading_performance.resolve_ledger_pnl_currency",
+      "services.control-plane.bff.strategies.paper_results.current_ledger_refusal",
+      "services.control-plane.bff.strategies.paper_results.ledger_facts"
+    ],
+    "legacy_top_level_reads_removed": [
+      "services/control-plane/bff/agora/interaction/provider.py: raw_telem.get('realized_pnl'/'unrealized_pnl') and pos.get('realized_pnl'/'unrealized_pnl')",
+      "services/control-plane/bff/agora/performance/service.py: telemetry/summary/position top-level realized_pnl and unrealized_pnl reads (only mark-gated position.get('unrealized_pnl') remains in resolve_ledger_position_pnl_detail)",
+      "services/control-plane/bff/agora/trading_room/paper_book_readback.py: telemetry_summary realized_pnl/unrealized_pnl/equity/cash direct reads and broker-fill-only unrealized_pnl=0.0 fabrication"
+    ],
+    "validation_summary": "Enforces account/binding/lineage/position scope, required paper_account/binding_id/revision parity, cutoff-filtered currency & expected account currency matching, provenance-free same-timestamp conflict detection, rejected-observation suppression, versioned valuation/book fill_count parity, ledger_book.event_time cutoff, funding reconciliation, future mark/fill-currency isolation, mark_observed_at/pnl_observed_at cutoffs, replayed distinct pnl_event_id handling, and unpaired scalar mark-only isolation. Full 37-helper list and 18 detailed checks: commit 346c04fa551ac299fa22f1fe7783542f035eb1ed blob 0b271091c0e0ca57b242ab4022cd57827d5c3090."
+  },
+  "review_rounds_summary": [
+    "R0 (b118a4e98c): anchor three Agora readers onto shared account_facts helper.",
+    "R1 (a9a4d5124f / 6f68c52282): initial review PnL defects and evidence manifest.",
+    "R2 (3ba3004db2): binding_id_of, snapshot_at cutoff, currency conflicts, stock/future identity, mark_price required.",
+    "R3 (610e259ae8): position pool conflict, readback binding cross-check, currency cutoff, expected account currency.",
+    "R4 (e53b8662f7): performance_telemetry.positions scope/no relabeling, embedded binding & pool_id alias, account_facts currency scan.",
+    "R5 (baebe56508): same-timestamp conflict fail-closed both orders, external obs/lineage filter, binding metadata identity.",
+    "R6 (181b36f244): marks currency scope/cutoff, orderable mark_refs keys, valuation fill_count mismatch rejected.",
+    "R7 (4ac2eea80c): rejected valuation suppresses raw.pnl fallback, future pnl_snapshot currency cutoff, ledger_book.event_time cutoff, funding reconciliation.",
+    "R8 (834556abad): open-position future mark stripped and sanitized across all three readers.",
+    "R9 (80648773c9): future fill currency isolation and resolve_cutoff_last_fill.",
+    "R10 (ddd8b67d87): unnumbered fill cutoff provenance (both orders) and refused ledger never leaks raw total_trades.",
+    "R11 (072e5fe823): same-symbol cross-cutoff fill currency provenance hardening (E3 before E2).",
+    "R12 (01fa99be91): versioned ledger requires valid valuation and book fill_count (aligned with Management).",
+    "R13 (7de0c77257): mark observed_at / pnl_observed_at enforced against snapshot_at cutoff.",
+    "R14 (6de6b1a85e): replayed late top-level PnL with distinct pnl_event_id respects cutoff.",
+    "R15 (73187774fb): unpaired scalar preceding late mark respects cutoff.",
+    "R16 (67fc133128 / 517b9140fb): later mark-only update isolates uncorroborated unpaired scalar currency; Codex approved 517b9140fb.",
+    "PM12-CI (35988119cd): fixed test_bff_pm12_portfolio_book_contract.py fixture currencies and fail-closed None assertions (no prod changes).",
+    "R17 (current): compacted evidence.json from 552 to 199 lines (<=400 cap); full history digest 0b271091c0e0ca57b242ab4022cd57827d5c3090."
+  ],
+  "parity_scenarios_count": 49,
+  "parity_scenarios_summary": "All 49 scenarios from R1-R16 verified (flat/open/fees/zero-norm, refused/stale/binding/account/revision/currency, partial mark/missing valuation/broker-fill-only/pagination-timeout, and r2-r16 targeted regressions). Full list: commit 346c04fa551ac299fa22f1fe7783542f035eb1ed blob 0b271091c0e0ca57b242ab4022cd57827d5c3090.",
+  "pm12_contract_ci_evidence": {
+    "fix_commit": "35988119cd9db12d90c011b44864689cc265f53c",
+    "prefix_failures": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py --tb=short",
+      "exit_code": 1,
+      "summary": "5 failed, 79 passed, 3 warnings in 26.08s on 517b9140fb376d2434583aed92631ac0ba5f7da8 (CI job 156613711679: 5 failed, 79 passed, 3 warnings in 31.03s)",
+      "failures": [
+        "test_performance_attribution_groups_requested_dimension: assert None == 10.0",
+        "test_attribution_by_strategy_route_contract: assert None == 10.0",
+        "test_performance_attribution_supports_all_pm12_dimensions: assert None == 10.0",
+        "test_performance_attribution_by_persona_route: assert None == 10.0",
+        "test_performance_attribution_by_pool_route: assert None == 8.0"
+      ]
+    },
+    "changes": [
+      "Aligned _portfolio_store fixture currencies in services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py: changed pos-alpha-txf currency from TWD to USD (line 212) and added currency='USD' to runtime-alpha-live (line 230) to match pool-alpha's USD so single-currency rollups (pool-alpha=8.0, broker-alpha=8.0, TXF=10.0, persona-alpha=10.0, strategy-alpha=10.0) stay verified.",
+      "Updated summary.total_pnl (lines 1029, 1175, 1224) and persona unassigned.metrics.total_pnl (line 1173) assertions to verify fail-closed None with total_pnl_unavailable_reason=='telemetry_unavailable' when member runtime-beta intentionally has no telemetry, instead of silently treating missing telemetry as 0.",
+      "Zero production code changes relative to Codex-approved 517b9140fb376d2434583aed92631ac0ba5f7da8."
+    ],
+    "zero_production_changes_vs_517b9140fb": true,
+    "post_fix_verification": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py --tb=short",
+      "exit_code": 0,
+      "result": "95 passed, 3 warnings in 29.89s (84 test_bff_pm12_portfolio_book_contract.py + 11 test_bff_pm12_positions_unavailable.py)"
+    }
+  },
+  "verification": {
+    "primary_7_file_batch": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q <4 bounded batches covering all 7 files> --tb=short",
+      "exit_code": 0,
+      "result": "364/364 unique tests passed across 7 files on post-PM12-fix working tree (merge 3b0f4f15e4 + test_bff_pm12_portfolio_book_contract.py): test_performance+test_strategy_paper_results (137 passed, 3 warnings, 22.61s), test_worker+test_agora_persona_interactions (73 passed, 3 warnings, 13.76s), test_trading_room+test_agora_paper_book_readback (97 passed, 3 warnings, 58.59s), test_trading_performance_ledger_book (57 passed, 2 warnings, 5.88s)."
+    },
+    "pm12_portfolio_book_contract_and_positions_unavailable": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py --tb=short",
+      "exit_code": 0,
+      "result": "95 passed, 3 warnings in 29.89s (84 test_bff_pm12_portfolio_book_contract.py + 11 test_bff_pm12_positions_unavailable.py)"
+    },
+    "pm12_architecture_and_tenant_audit": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_pm12_attribution_period_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_retired_runtime_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_strategy_labels.py services/control-plane/bff/tests/test_management_non_trading_read_scope.py services/control-plane/bff/tests/test_remaining_main_seam_composition.py services/control-plane/bff/test_bff_mgmt_common_filters.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py --tb=short",
+      "exit_code": 0,
+      "result": "285 passed, 1 skipped, 3 warnings in 199.07s (0:03:19)"
+    },
+    "py_compile_and_diff_check": {
+      "command": ".venv-pantheon/bin/python3 -m py_compile services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/trading_room/paper_book_readback.py services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py && git diff --check",
+      "exit_code": 0,
+      "result": "OK"
+    },
+    "static_audit_legacy_reads": {
+      "command": "git grep -n \"realized_pnl\\|unrealized_pnl\" services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py | grep -E \"raw\\.get|raw_telem\\.get|telemetry\\.get|telemetry_summary\\.get|position\\.get|pos\\.get|item\\.get|summary\\.get\"",
+      "exit_code": 0,
+      "result": "Only mark-gated position.get('unrealized_pnl') at performance/service.py:3884 in resolve_ledger_position_pnl_detail"
+    },
+    "static_audit_no_writers": {
+      "command": "git diff origin/dev -- services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py | grep -nE \"sqlite|open\\(|write_text|write_bytes|persist|threading|Timer|asyncio\\.create_task\"",
+      "exit_code": 0,
+      "result": "NO_WRITERS_OR_JOBS_ADDED (only helper name _ledger_positions_have_open matched open\\())"
+    },
+    "prior_per_round_regressions": "R8 (1/1), R9 (1/1), R10-R8 (4/4), R11-R8 (5/5), R12-R6 (13/13), R13-R6 (14/14), R14-R6 (15/15), R15-R6 (16/16), R16-R6 (17/17) all passed. Full commands/timings: 346c04fa551ac299fa22f1fe7783542f035eb1ed blob 0b271091c0e0ca57b242ab4022cd57827d5c3090.",
+    "codex_independent_verification_on_346c04fa55": "Confirmed 9 scoped files, production identical to 517b9140fb, and independent pytest 289+8 passed (PM12, three-reader/Management parity, temporal cutoffs, pagination bounds). Reopened solely for evidence.json 552>400.",
+    "diff_budget": {
+      "command": "python3 scripts/git/diff_budget.py --base 17e7a85ed2da9240a1b2e3ca2d88eb852d215d37 --head HEAD",
+      "cap_evidence_added_lines": 400,
+      "manifest_lines": 199,
+      "production": "+4482/-182 (net +4300)",
+      "test": "+8261/-7 (net +8254)",
+      "docs_evidence": "+199/-0 (net +199)",
+      "note": "Exact-HEAD exit 0 verification of `python3 scripts/git/diff_budget.py --base 17e7a85ed2da9240a1b2e3ca2d88eb852d215d37 --head <FINAL_HEAD>` is executed post-commit and reported in the PR #9103 handoff message (superseding prior stale 35988119cd entry)."
+    }
+  },
+  "residual_findings": [
+    {
+      "path": "services/control-plane/bff/agora/servant/reports.py",
+      "lines": "415-424",
+      "summary": "Coerces missing/unavailable paper_book realized_pnl and unrealized_pnl to 0.0 via `or 0.0` instead of surfacing unavailable when binding_telemetry returns None. Outside this task's 3 scoped Agora reader files; attach to RC4 WP4.4 (L02)."
+    },
+    {
+      "path": "services/control-plane/bff/agora/performance/attribution.py",
+      "lines": "370-420, 473-474",
+      "summary": "Accumulates unrealized_pnl/realized_pnl from trade-journey event `metrics` starting from 0.0 rather than runtime ledger_book.account_facts. Outside this task's 3 scoped Agora reader files; attach to RC4 WP4.4 (L02) for review."
+    },
+    {
+      "path": "services/control-plane/bff/management_read_models/trading_performance.py",
+      "lines": "154-307, 508-553, 758-815",
+      "summary": "Shared Management helpers overwrite same-timestamp conflicting quarter_equity_observations by arrival order (L508-553), do not filter quarter_equity_observations by runtime_id/account scope or authoritative ledger binding_lineage or cutoff top-level pnl_currency/pnl_at or future-marked position currencies during currency resolution (L154-307), in Codex R7 replays consume rejected raw.pnl scalars, future pnl_currency/ledger_book, and mismatched initial capital in extract_binding_ledger_performance (L758-815), in Codex R8 replays pull in future USD from projected open positions in mixed-currency replay (trading_performance.py:154-307,794), and in Codex R9 replays read unfiltered _currency_by_symbol directly (trading_performance.py:180-185), and in Codex R13 replays take late USD (as_of=02:20Z, observed_at=04:00Z) for 03:00Z (trading_performance.py:180-307). Note: the prior Codex R6 fill-count discrepancy is resolved on origin/dev where Management enforces _ledger_valuation_fill_reason (L579-600, L821-840: ledger_valuation_fill_count_unavailable / ledger_valuation_fill_count_mismatch), and Agora R12 now aligns with it. Outside this task's 8 scoped Agora files; track remaining items separately under RC4 WP4.4."
+    },
+    {
+      "path": "services/control-plane/bff/agora/performance/service.py",
+      "lines": "4131, 4310, 4362 (4082, 4261, 4313 on R11 head d8b5c257f7)",
+      "summary": "Pre-existing PM12 pm12_metric_or_split divides total_trades evenly across holdings and truncates to int in pm12_attribution_metrics (3 positions with fill_count 4/7 yield provider 4/7 vs PM12 summary 3/6). Flagged by Codex R11 as non-blocking residual finding; track under RC4 WP4.4."
+    },
+    {
+      "path": "services/telemetry/runtime_summary.py",
+      "lines": "1906-1949",
+      "summary": "Unpaired scalar events (e.g. drawdown_snapshot / runtime_state_snapshot) overwrite top-level pnl/pnl_at/pnl_currency without retaining scalar observation time (pnl_observed_at), so once a later same-symbol mark overwrites _marks_by_symbol, readers cannot distinguish a valid earlier unpaired scalar from a backdated post-cutoff scalar. Track as RC4 WP4.4 residual (no new writer); outside this task's 8 declared Agora artifacts."
+    }
+  ]
+}

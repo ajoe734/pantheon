@@ -3290,3 +3290,423 @@ def test_decision_and_shadow_handoff_not_blocked_by_library_quota_and_replay_wit
     wd2 = client.post("/bff/agora/trading-intents/int-wd/withdraw", headers=_write_headers("k-wd-1"))
     assert wd2.status_code == 200, wd2.text
     assert wd2.json()["data"] == wd1.json()["data"]
+
+
+def test_paper_book_readback_ledger_facts_parity_and_bounds():
+    """AGORA-PNL-LEDGER-FACTS-READERS-20261221: paper_book_readback reads account_facts."""
+    from services.control_plane.bff.agora.trading_room.paper_book_readback import (
+        BindingTelemetryReadClient,
+        BrokerPaperBookOrderClient,
+        _derive_positions_from_fills,
+        build_trader_paper_book_readback,
+    )
+    from services.control_plane.bff.management_read_models.trading_performance import (
+        extract_binding_ledger_performance,
+    )
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-pb"
+    user_id = "user-pb"
+    persona_id = "persona-pb"
+    pool_id = "pool-pb"
+    runtime_id = "rt-pb-1"
+    binding_id = "rb-pb-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+    book_record = {
+        "tenant_id": tenant_id,
+        "agora_user_id": user_id,
+        "servant_persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "persona_capital_binding_id": "pcb-pb",
+        "runtime_binding_id": binding_id,
+        "runtime_id": runtime_id,
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": binding,
+    }
+
+    class _EmptyStore:
+        def list_intents_for_trader(self, **_kw):
+            return []
+
+        def list_handoffs_for_trader(self, **_kw):
+            return []
+
+        def list_intents(self, **_kw):
+            return []
+
+        def list_handoffs(self, **_kw):
+            return []
+
+    class _NoLockOwner:
+        def list_decision_locks(self, **_kw):
+            return []
+
+    class _StubBroker(BrokerPaperBookOrderClient):
+        def list_paper_orders(self, *, capital_pool_id, limit=200):
+            return {"status": "ok", "orders": [], "source": "stub", "unavailable_reason": None}
+
+    def _readback(raw):
+        class _RS:
+            def get_telemetry_summary(self, rid):
+                return raw if rid == runtime_id else None
+
+        return build_trader_paper_book_readback(
+            store=_EmptyStore(),
+            decision_lock_owner=_NoLockOwner(),
+            tenant_id=tenant_id,
+            user_id=user_id,
+            broker_order_client=_StubBroker(),
+            binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _RS()),
+            paper_book_reader=lambda *_a, **_kw: book_record,
+            utc_now=lambda: snap,
+        )
+
+    # Flat + fees + legacy decoys ignored, matches Management exactly
+    flat_raw = {
+        "tenant_id": tenant_id,
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "capital_pool_id": pool_id,
+        "persona_id": persona_id,
+        "positions_source": "ledger_book",
+        "realized_pnl": 99999.0,
+        "unrealized_pnl": 88888.0,
+        "positions": [],
+        "ledger_book": {
+            "revision": 7,
+            "event_time": "2026-12-12T02:00:00Z",
+            "binding_id": binding_id,
+            "paper_account": {
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "deployment_mode": "paper",
+            },
+            "account_facts": {
+                "initial_cash": 100_000.0,
+                "cash": 101_905.277125,
+                "fill_count": 3,
+                "ledger_revision": 7,
+                "realized_pnl": 2000.0,
+                "total_costs": 94.722875,
+                "positions": [],
+                "binding_lineage": [binding_id],
+                "unavailable_reason": None,
+            },
+            "refusal": None,
+        },
+        "quarter_equity_observations": [
+            {
+                "runtime_id": runtime_id,
+                "binding_id": binding_id,
+                "status": "known",
+                "valuation_method": "fill_cash_ledger_mark_to_market",
+                "as_of": "2026-12-12T02:00:00Z",
+                "initial_cash": 100_000.0,
+                "equity": 101_905.277125,
+                "pnl": 1905.277125,
+                "cash": 101_905.277125,
+                "fill_count": 3,
+                "currency": "TWD",
+                "period_start_at": "2026-10-01T00:00:00Z",
+            }
+        ],
+    }
+    bt = _readback(flat_raw)["binding_telemetry"]
+    mgmt = extract_binding_ledger_performance(binding, flat_raw, snapshot_at=snap)
+    assert bt["realized_pnl"] == mgmt["realized_pnl"] == pytest.approx(1905.277125, abs=1e-6)
+    assert bt["unrealized_pnl"] == mgmt["unrealized_pnl"] == 0.0
+    assert bt["currency"] == "TWD" and bt["ledger_revision"] == 7
+
+    # Refused book -> unavailable
+    refused_raw = {
+        **flat_raw,
+        "positions_source": "ledger_book_unavailable",
+        "ledger_book": {
+            **flat_raw["ledger_book"],
+            "refusal": {"code": "paper_ledger_persist_error", "at": "2026-12-12T02:05:00Z"},
+        },
+    }
+    rb_ref = _readback(refused_raw)
+    assert rb_ref["binding_telemetry"]["realized_pnl"] is None
+    assert rb_ref["binding_telemetry"]["unrealized_pnl"] is None
+    assert rb_ref["binding_telemetry"]["ledger_pnl_unavailable_reason"] == "paper_ledger_persist_error"
+    assert rb_ref["positions"] == []
+
+    # read_surface enforces pool & binding scope mismatch
+    class _MismatchRS:
+        def get_telemetry_summary(self, _rid):
+            return {**flat_raw, "capital_pool_id": "other-pool"}
+
+    client = BindingTelemetryReadClient(get_read_store=lambda: _MismatchRS())
+    pool_mm = client.get_binding_telemetry(
+        tenant_id=tenant_id, runtime_id=runtime_id, runtime_binding_id=binding_id, capital_pool_id=pool_id
+    )
+    assert pool_mm["available"] is False and pool_mm["unavailable_reason"] == "telemetry_pool_mismatch"
+
+    class _BindingMismatchRS:
+        def get_telemetry_summary(self, _rid):
+            return {**flat_raw, "runtime_binding_id": "rb-other"}
+
+    client_b = BindingTelemetryReadClient(get_read_store=lambda: _BindingMismatchRS())
+    bid_mm = client_b.get_binding_telemetry(
+        tenant_id=tenant_id, runtime_id=runtime_id, runtime_binding_id=binding_id, capital_pool_id=pool_id
+    )
+    assert bid_mm["available"] is False and bid_mm["unavailable_reason"] == "telemetry_binding_mismatch"
+
+    # Conflicting binding_id vs runtime_binding_id rejected by both client and readback
+    class _ConflictBindingRS:
+        def get_telemetry_summary(self, _rid):
+            return {**flat_raw, "binding_id": "rb-conflict"}
+
+    conflict_resp = BindingTelemetryReadClient(get_read_store=lambda: _ConflictBindingRS()).get_binding_telemetry(
+        tenant_id=tenant_id, runtime_id=runtime_id, runtime_binding_id=binding_id, capital_pool_id=pool_id
+    )
+    assert conflict_resp["available"] is False and conflict_resp["unavailable_reason"] == "telemetry_binding_mismatch"
+
+    # Missing account valuation + one unmarked position -> explicit unavailable status & reasons
+    partial_val_raw = {
+        **flat_raw,
+        "quarter_equity_observations": [],
+        "_currency_by_symbol": {"2330.TW": "TWD", "2317.TW": "TWD"},
+        "ledger_book": {
+            **flat_raw["ledger_book"],
+            "account_facts": {
+                **flat_raw["ledger_book"]["account_facts"],
+                "positions": [
+                    {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "realized_pnl": 0.0, "costs": 30.495},
+                    {"instrument_id": "eq:2317", "symbol": "2317.TW", "kind": "cash_share", "quantity": 5.0, "realized_pnl": 0.0, "costs": 9.505},
+                ],
+            },
+        },
+        "positions": [
+            {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "mark_price": 110.0, "unrealized_pnl": 100.0, "currency": "TWD"},
+            {"instrument_id": "eq:2317", "symbol": "2317.TW", "kind": "cash_share", "quantity": 5.0, "unrealized_pnl": None, "mark_unavailable_reason": "missing_mark", "currency": "TWD"},
+        ],
+    }
+    rb_pv = _readback(partial_val_raw)
+    assert rb_pv["binding_telemetry"]["ledger_pnl_status"] == "unavailable"
+    assert rb_pv["binding_telemetry"]["ledger_pnl_unavailable_reason"] == "missing_pnl"
+    assert rb_pv["binding_telemetry"]["unrealized_pnl"] is None
+    pos_map = {p["symbol"]: p for p in rb_pv["positions"]}
+    assert pos_map["2330.TW"]["pnl_status"] == "available"
+    assert pos_map["2330.TW"]["unrealized_pnl"] == 100.0
+    assert pos_map["2317.TW"]["pnl_status"] == "unavailable"
+    assert pos_map["2317.TW"]["unrealized_pnl"] is None
+    assert pos_map["2317.TW"]["pnl_unavailable_reason"] == "missing_mark"
+    assert pos_map["2317.TW"]["realized_pnl"] == pytest.approx(-9.505, abs=1e-6)
+
+    # Broker-fill-only fallback never fabricates 0.0 unrealized_pnl
+    derived = _derive_positions_from_fills(
+        [{"symbol": "2330.TW", "side": "Buy", "fill_qty": 100.0, "fill_price": 980.0, "filled_at": snap, "fill_id": "f1"}],
+        telemetry_positions={},
+        capital_pool_id=pool_id,
+        runtime_binding_id=binding_id,
+        runtime_id=runtime_id,
+        servant_persona_id=persona_id,
+        ledger_pnl_unavailable_reason="ledger_book_missing",
+    )
+    assert len(derived) == 1
+    assert derived[0]["unrealized_pnl"] is None
+    assert derived[0]["realized_pnl"] is None
+    assert derived[0]["pnl_status"] == "unavailable"
+    assert derived[0]["pnl_unavailable_reason"] == "ledger_book_missing"
+
+    # BrokerPaperBookOrderClient clamps limit <= 500
+    seen_urls = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self):
+            return b'{"orders": []}'
+
+    order_client = BrokerPaperBookOrderClient(
+        base_url="http://broker.local",
+        timeout_seconds=1.5,
+        urlopen=lambda req, timeout: (seen_urls.append((req.full_url, timeout)), _Resp())[1],
+    )
+    order_client.list_paper_orders(capital_pool_id=pool_id, limit=5000)
+    assert len(seen_urls) == 1
+    assert "limit=500" in seen_urls[0][0]
+    assert seen_urls[0][1] == 1.5
+
+    # R2: same-symbol eq:2330 (net 10) and ssf:QFF:202612 (net -9) stay separate; cash fill only merges into eq:2330;
+    # missing mark_price rejects unrealized_pnl=777; runtime_binding.id rejects old ledger; obs currency conflict rejected.
+    dual_inst_raw = {
+        **flat_raw,
+        "_currency_by_symbol": {"2330.TW": "TWD"},
+        "ledger_book": {
+            **flat_raw["ledger_book"],
+            "account_facts": {
+                **flat_raw["ledger_book"]["account_facts"],
+                "positions": [
+                    {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "realized_pnl": 15.0, "costs": 5.0},
+                    {"instrument_id": "ssf:QFF:202612", "symbol": "2330.TW", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "realized_pnl": 0.0, "costs": 9.0},
+                ],
+            },
+        },
+        "positions": [
+            {"instrument_id": "eq:2330", "symbol": "2330.TW", "kind": "cash_share", "quantity": 10.0, "unrealized_pnl": 777.0, "currency": "TWD"},
+            {"instrument_id": "ssf:QFF:202612", "symbol": "2330.TW", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "mark_price": 100.0, "unrealized_pnl": 0.0, "currency": "TWD"},
+        ],
+    }
+
+    class _DualFillBroker(BrokerPaperBookOrderClient):
+        def list_paper_orders(self, *, capital_pool_id, limit=200):
+            return {
+                "status": "ok",
+                "orders": [{
+                    "order_id": "ord-eq-only",
+                    "client_order_id": "sig-eq-only",
+                    "capital_pool_id": capital_pool_id,
+                    "symbol": "2330.TW",
+                    "side": "Buy",
+                    "qty": 10.0,
+                    "fill_qty": 10.0,
+                    "fill_price": 100.0,
+                    "status": "filled",
+                    "filled_at": "2026-12-12T01:30:00Z",
+                }],
+                "source": "stub",
+                "unavailable_reason": None,
+            }
+
+    class _DualRS:
+        def get_telemetry_summary(self, rid):
+            return dual_inst_raw if rid == runtime_id else None
+
+    rb_dual = build_trader_paper_book_readback(
+        store=_EmptyStore(),
+        decision_lock_owner=_NoLockOwner(),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        broker_order_client=_DualFillBroker(),
+        binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _DualRS()),
+        paper_book_reader=lambda *_a, **_kw: book_record,
+        utc_now=lambda: snap,
+    )
+    by_inst = {p["instrument_id"]: p for p in rb_dual["positions"]}
+    assert set(by_inst) == {"eq:2330", "ssf:QFF:202612"}
+    assert by_inst["eq:2330"]["realized_pnl"] == 10.0
+    assert by_inst["eq:2330"]["unrealized_pnl"] is None
+    assert by_inst["eq:2330"]["pnl_status"] == "unavailable"
+    assert by_inst["eq:2330"]["pnl_unavailable_reason"] == "mark_price_unavailable"
+    assert "ord-eq-only" in by_inst["eq:2330"]["broker_order_ids"]
+    assert by_inst["ssf:QFF:202612"]["realized_pnl"] == -9.0
+    assert by_inst["ssf:QFF:202612"]["kind"] == "stock_future"
+    assert "ord-eq-only" not in by_inst["ssf:QFF:202612"]["broker_order_ids"]
+
+    new_id_book = {
+        "tenant_id": tenant_id,
+        "agora_user_id": user_id,
+        "servant_persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "persona_capital_binding_id": "pcb-pb",
+        "runtime_id": runtime_id,
+        "starting_capital": {"amount": 100_000.0, "currency": "TWD"},
+        "runtime_binding": {
+            "runtime_id": runtime_id,
+            "id": "rb-NEW",
+            "persona_id": persona_id,
+            "capital_pool_id": pool_id,
+            "deployment_stage": "paper",
+            "status": "active",
+            "tenant_id": tenant_id,
+        },
+    }
+
+    class _FlatRS:
+        def get_telemetry_summary(self, rid):
+            return flat_raw if rid == runtime_id else None
+
+    rb_new_id = build_trader_paper_book_readback(
+        store=_EmptyStore(),
+        decision_lock_owner=_NoLockOwner(),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        broker_order_client=_StubBroker(),
+        binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _FlatRS()),
+        paper_book_reader=lambda *_a, **_kw: new_id_book,
+        utc_now=lambda: snap,
+    )
+    assert rb_new_id["binding_telemetry"]["available"] is False
+    assert rb_new_id["binding_telemetry"]["unavailable_reason"] == "telemetry_binding_mismatch"
+    assert rb_new_id["binding_telemetry"]["realized_pnl"] is None
+
+    obs_conflict_raw = {
+        **flat_raw,
+        "pnl_at": "2026-12-12T01:00:00Z",
+        "pnl_currency": "TWD",
+        "quarter_equity_observations": [
+            {**flat_raw["quarter_equity_observations"][0], "currency": "USD"}
+        ],
+    }
+    bt_oc = _readback(obs_conflict_raw)["binding_telemetry"]
+    assert bt_oc["ledger_pnl_status"] == "unavailable"
+    assert bt_oc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert bt_oc["realized_pnl"] is None and bt_oc["currency"] is None
+
+    # R3: stale provisioned_book.runtime_binding_id vs embedded runtime_binding.runtime_binding_id="rb-new"
+    stale_book_conflict = {
+        **book_record,
+        "runtime_binding_id": binding_id,
+        "runtime_binding": {**binding, "runtime_binding_id": "rb-new"},
+    }
+    rb_conflict_book = build_trader_paper_book_readback(
+        store=_EmptyStore(),
+        decision_lock_owner=_NoLockOwner(),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        broker_order_client=_StubBroker(),
+        binding_telemetry_client=BindingTelemetryReadClient(get_read_store=lambda: _FlatRS()),
+        paper_book_reader=lambda *_a, **_kw: stale_book_conflict,
+        utc_now=lambda: snap,
+    )["binding_telemetry"]
+    assert rb_conflict_book["available"] is False
+    assert rb_conflict_book["ledger_pnl_status"] == "unavailable"
+    assert rb_conflict_book["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert rb_conflict_book["realized_pnl"] is None and rb_conflict_book["pnl"] is None
+
+    # R3: raw currency conflict, obs self-conflict, and future obs cutoff
+    raw_curr_conflict = {**flat_raw, "currency": "USD", "pnl_currency": "TWD"}
+    bt_rc = _readback(raw_curr_conflict)["binding_telemetry"]
+    assert bt_rc["ledger_pnl_status"] == "unavailable"
+    assert bt_rc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert bt_rc["realized_pnl"] is None and bt_rc["currency"] is None
+
+    obs_self_conflict = {
+        **flat_raw,
+        "quarter_equity_observations": [
+            {**flat_raw["quarter_equity_observations"][0], "currency": "TWD", "pnl_currency": "USD"}
+        ],
+    }
+    bt_osc = _readback(obs_self_conflict)["binding_telemetry"]
+    assert bt_osc["ledger_pnl_status"] == "unavailable"
+    assert bt_osc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert bt_osc["realized_pnl"] is None and bt_osc["currency"] is None
+
+    no_curr_obs = {
+        k: v for k, v in flat_raw.items() if k not in ("_currency_by_symbol", "currency", "pnl_currency", "pnl_at", "pnl_as_of")
+    }
+    no_curr_obs["ledger_fill_count"] = 3
+    no_curr_obs["quarter_equity_observations"] = [
+        {k: v for k, v in flat_raw["quarter_equity_observations"][0].items() if k != "currency"},
+        {**flat_raw["quarter_equity_observations"][0], "as_of": "2026-12-12T04:00:00Z", "currency": "TWD"},
+    ]
+    bt_fc = _readback(no_curr_obs)["binding_telemetry"]
+    assert bt_fc["ledger_pnl_status"] == "unavailable"
+    assert bt_fc["ledger_pnl_unavailable_reason"] == "no_currency_fact"
+    assert bt_fc["realized_pnl"] is None and bt_fc["currency"] is None

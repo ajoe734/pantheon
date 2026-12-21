@@ -26,6 +26,16 @@ import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from services.agora.shadow_mode import DEFAULT_CONFIDENCE, DISPLAY_LABELS
+from services.control_plane.bff.agora.performance.service import (
+    collect_expected_account_currencies,
+    read_agora_ledger_pnl_facts,
+    resolve_ledger_position_pnl_detail,
+    resolve_position_mark_cutoff_reason,
+    select_telemetry_position_records,
+)
+from services.control_plane.bff.management_read_models.trading_performance import (
+    binding_id_of,
+)
 from services.control_plane.bff.agora.servant.router import _stable_servant_persona_id
 from services.control_plane.bff.personas.trader_paper_book import (
     DEFAULT_TRADER_PAPER_STARTING_CAPITAL,
@@ -272,13 +282,50 @@ class BindingTelemetryReadClient:
                     summary = read_store.get_telemetry_summary(clean_runtime_id)
                     if isinstance(summary, Mapping) and summary:
                         summary_tenant = _clean(summary.get("tenant_id"))
-                        if not summary_tenant or summary_tenant == clean_tenant:
+                        if summary_tenant and summary_tenant != clean_tenant:
                             return {
-                                "available": True,
+                                "available": False,
                                 "source": "read_surface",
-                                "unavailable_reason": None,
-                                "summary": dict(summary),
+                                "unavailable_reason": "telemetry_scope_mismatch",
+                                "summary": None,
                             }
+                        summary_pool_ids = {
+                            val
+                            for val in (
+                                _clean(capital_pool_id),
+                                _clean(summary.get("capital_pool_id")),
+                                _clean(summary.get("pool_id")),
+                            )
+                            if val
+                        }
+                        if len(summary_pool_ids) > 1:
+                            return {
+                                "available": False,
+                                "source": "read_surface",
+                                "unavailable_reason": "telemetry_pool_mismatch",
+                                "summary": None,
+                            }
+                        summary_runtime_binding = _clean(summary.get("runtime_binding_id"))
+                        summary_legacy_binding = _clean(summary.get("binding_id"))
+                        expected_binding = _clean(runtime_binding_id)
+                        binding_ids = {
+                            val
+                            for val in (expected_binding, summary_runtime_binding, summary_legacy_binding)
+                            if val
+                        }
+                        if len(binding_ids) > 1:
+                            return {
+                                "available": False,
+                                "source": "read_surface",
+                                "unavailable_reason": "telemetry_binding_mismatch",
+                                "summary": None,
+                            }
+                        return {
+                            "available": True,
+                            "source": "read_surface",
+                            "unavailable_reason": None,
+                            "summary": dict(summary),
+                        }
             except Exception as exc:
                 _logger.warning(
                     "BindingTelemetryReadClient read_surface lookup failed for runtime_id=%s: %s",
@@ -355,16 +402,31 @@ class BindingTelemetryReadClient:
                 "unavailable_reason": "telemetry_scope_mismatch",
                 "summary": None,
             }
-        summary_pool = _clean(summary_obj.get("capital_pool_id"))
-        if summary_pool and _clean(capital_pool_id) and summary_pool != _clean(capital_pool_id):
+        summary_pool_ids = {
+            val
+            for val in (
+                _clean(capital_pool_id),
+                _clean(summary_obj.get("capital_pool_id")),
+                _clean(summary_obj.get("pool_id")),
+            )
+            if val
+        }
+        if len(summary_pool_ids) > 1:
             return {
                 "available": False,
                 "source": "telemetry_service",
                 "unavailable_reason": "telemetry_pool_mismatch",
                 "summary": None,
             }
-        summary_binding = _clean(summary_obj.get("runtime_binding_id") or summary_obj.get("binding_id"))
-        if summary_binding and _clean(runtime_binding_id) and summary_binding != _clean(runtime_binding_id):
+        summary_runtime_binding = _clean(summary_obj.get("runtime_binding_id"))
+        summary_legacy_binding = _clean(summary_obj.get("binding_id"))
+        expected_binding = _clean(runtime_binding_id)
+        binding_ids = {
+            val
+            for val in (expected_binding, summary_runtime_binding, summary_legacy_binding)
+            if val
+        }
+        if len(binding_ids) > 1:
             return {
                 "available": False,
                 "source": "telemetry_service",
@@ -379,6 +441,21 @@ class BindingTelemetryReadClient:
         }
 
 
+def _position_identity_key(item: Mapping[str, Any]) -> str:
+    """Return a collision-free identity key separating cash shares from derivatives on the same symbol."""
+    instrument_id = _clean(item.get("instrument_id"))
+    if instrument_id:
+        return instrument_id
+    symbol = _clean(item.get("symbol") or item.get("instrument") or item.get("ticker"))
+    kind = _clean(item.get("kind") or item.get("instrument_kind")).lower()
+    contract_month = _clean(item.get("contract_month"))
+    if kind and kind != "cash_share":
+        if contract_month:
+            return f"{kind}:{symbol}:{contract_month}"
+        return f"{kind}:{symbol}"
+    return symbol
+
+
 def _extract_telemetry_positions(
     telemetry_summary: Optional[Mapping[str, Any]],
     *,
@@ -386,40 +463,63 @@ def _extract_telemetry_positions(
     runtime_binding_id: str,
     runtime_id: str,
     servant_persona_id: str,
+    tenant_id: str = "",
+    ledger_pnl: Optional[Mapping[str, Any]] = None,
+    snapshot_at: Optional[str] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Extract per-symbol position records from a binding telemetry summary payload."""
     if not isinstance(telemetry_summary, Mapping):
         return {}
-    perf = (
-        telemetry_summary.get("performance_telemetry")
-        if isinstance(telemetry_summary.get("performance_telemetry"), Mapping)
-        else {}
+    resolved_ledger = (
+        ledger_pnl
+        if isinstance(ledger_pnl, Mapping)
+        else read_agora_ledger_pnl_facts(
+            telemetry_summary,
+            expected_tenant_id=tenant_id or None,
+            expected_runtime_id=runtime_id or None,
+            expected_binding_id=runtime_binding_id or None,
+            expected_capital_pool_id=capital_pool_id or None,
+            expected_persona_id=servant_persona_id or None,
+            snapshot_at=snapshot_at,
+        )
     )
-    candidates: Any = (
-        telemetry_summary.get("positions")
-        or telemetry_summary.get("instrument_positions")
-        or telemetry_summary.get("holdings")
-        or perf.get("instrument_positions")
-        or perf.get("positions")
-        or []
+    if (
+        resolved_ledger.get("scope_mismatch")
+        or resolved_ledger.get("ledger_book_refused")
+        or resolved_ledger.get("ledger_book_after_cutoff")
+        or telemetry_summary.get("positions_source") == "ledger_book_unavailable"
+    ):
+        return {}
+    raw_items = select_telemetry_position_records(
+        telemetry_summary, preserve_map_symbol=True
     )
-    raw_items: List[Mapping[str, Any]] = []
-    if isinstance(candidates, Mapping):
-        for sym_key, val in candidates.items():
-            if isinstance(val, Mapping):
-                raw_items.append({"symbol": sym_key, **dict(val)})
-            elif _opt_float(val) is not None:
-                raw_items.append({"symbol": sym_key, "quantity": _opt_float(val)})
-    elif isinstance(candidates, Sequence) and not isinstance(candidates, (str, bytes)):
-        for item in candidates:
-            if isinstance(item, Mapping):
-                raw_items.append(item)
 
-    by_symbol: Dict[str, Dict[str, Any]] = {}
+    by_key: Dict[str, Dict[str, Any]] = {}
     for item in raw_items:
+        item_scope_conflict = False
+        for item_keys, expected_val in (
+            (("tenant_id",), _clean(tenant_id)),
+            (("runtime_id",), _clean(runtime_id)),
+            (("capital_pool_id", "pool_id"), _clean(capital_pool_id)),
+            (("persona_id", "servant_persona_id"), _clean(servant_persona_id)),
+            (("runtime_binding_id", "binding_id"), _clean(runtime_binding_id)),
+        ):
+            vals = {_clean(item.get(k)) for k in item_keys if _clean(item.get(k))}
+            if expected_val:
+                vals.add(expected_val)
+            if len(vals) > 1:
+                item_scope_conflict = True
+                break
+        if item_scope_conflict:
+            continue
         symbol = _clean(item.get("symbol") or item.get("instrument") or item.get("ticker"))
         if not symbol:
             continue
+        pos_key = _position_identity_key(item)
+        instrument_id = _clean(item.get("instrument_id")) or None
+        kind = _clean(item.get("kind") or item.get("instrument_kind")) or None
+        contract_month = _clean(item.get("contract_month")) or None
+        multiplier = _opt_float(item.get("multiplier"))
         qty = _opt_float(
             item.get("quantity")
             if item.get("quantity") is not None
@@ -436,18 +536,31 @@ def _extract_telemetry_positions(
             if item.get("avg_entry_price") is not None
             else (item.get("avg_price") if item.get("avg_price") is not None else item.get("entry_price"))
         )
-        mark_price = _opt_float(
-            item.get("mark_price")
-            if item.get("mark_price") is not None
-            else (item.get("last_price") if item.get("last_price") is not None else item.get("market_price"))
+        mark_cutoff_reason = resolve_position_mark_cutoff_reason(item, resolved_ledger)
+        if mark_cutoff_reason is not None:
+            mark_price = None
+        else:
+            mark_price = _opt_float(
+                item.get("mark_price")
+                if item.get("mark_price") is not None
+                else (item.get("last_price") if item.get("last_price") is not None else item.get("market_price"))
+            )
+        realized_pnl, unrealized_pnl, realized_reason, unrealized_reason = resolve_ledger_position_pnl_detail(
+            item, resolved_ledger
         )
-        unrealized_pnl = _opt_float(item.get("unrealized_pnl"))
-        realized_pnl = _opt_float(item.get("realized_pnl"))
+        pos_unavail_reason = realized_reason or unrealized_reason
+        pnl_status = "available" if pos_unavail_reason is None else "unavailable"
+        pnl_unavailable_reason = pos_unavail_reason
         direction = _clean(item.get("direction") or item.get("side")).lower()
         if not direction:
             direction = "long" if qty > 0 else ("short" if qty < 0 else "flat")
-        by_symbol[symbol] = {
+        by_key[pos_key] = {
             "symbol": symbol,
+            "instrument_id": instrument_id,
+            "kind": kind,
+            "instrument_kind": kind,
+            "contract_month": contract_month,
+            "multiplier": multiplier,
             "quantity": qty,
             "net_quantity": qty,
             "direction": direction,
@@ -455,6 +568,8 @@ def _extract_telemetry_positions(
             "mark_price": mark_price,
             "unrealized_pnl": unrealized_pnl,
             "realized_pnl": realized_pnl,
+            "pnl_status": pnl_status,
+            "pnl_unavailable_reason": pnl_unavailable_reason,
             "fill_count": int(item.get("fill_count") or 0),
             "last_fill_price": _opt_float(item.get("last_fill_price")) or avg_price,
             "last_filled_at": _clean(item.get("last_filled_at") or item.get("updated_at")) or None,
@@ -475,7 +590,7 @@ def _extract_telemetry_positions(
             "broker_order_ids": list(item.get("broker_order_ids") or []),
             "intent_ids": list(item.get("intent_ids") or []),
         }
-    return by_symbol
+    return by_key
 
 
 def _derive_positions_from_fills(
@@ -486,10 +601,11 @@ def _derive_positions_from_fills(
     runtime_binding_id: str,
     runtime_id: str,
     servant_persona_id: str,
+    ledger_pnl_unavailable_reason: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Combine binding telemetry positions with the trader's paper fills."""
     merged: Dict[str, Dict[str, Any]] = {
-        sym: dict(pos) for sym, pos in telemetry_positions.items()
+        key: dict(pos) for key, pos in telemetry_positions.items()
     }
     fill_accum: Dict[str, Dict[str, Any]] = {}
     for fill in sorted(
@@ -500,11 +616,19 @@ def _derive_positions_from_fills(
         fill_qty = _opt_float(fill.get("fill_qty"))
         if not symbol or fill_qty is None or fill_qty <= 0:
             continue
+        fill_key = _position_identity_key(fill)
+        fill_instrument_id = _clean(fill.get("instrument_id")) or None
+        fill_kind = _clean(fill.get("kind") or fill.get("instrument_kind")) or None
+        fill_contract_month = _clean(fill.get("contract_month")) or None
         fill_price = _opt_float(fill.get("fill_price"))
         delta = _signed_position_delta(fill.get("side"), fill_qty)
         acc = fill_accum.setdefault(
-            symbol,
+            fill_key,
             {
+                "symbol": symbol,
+                "instrument_id": fill_instrument_id,
+                "kind": fill_kind,
+                "contract_month": fill_contract_month,
                 "net_quantity": 0.0,
                 "cost_basis_qty": 0.0,
                 "cost_basis_notional": 0.0,
@@ -542,7 +666,11 @@ def _derive_positions_from_fills(
             if val and val not in acc[list_key]:
                 acc[list_key].append(val)
 
-    for symbol, acc in fill_accum.items():
+    for fill_key, acc in fill_accum.items():
+        symbol = acc["symbol"]
+        fill_instrument_id = acc["instrument_id"]
+        fill_kind = acc["kind"]
+        fill_kind_norm = (fill_kind or "").lower()
         avg_entry = (
             round(float(acc["cost_basis_notional"]) / float(acc["cost_basis_qty"]), 6)
             if float(acc["cost_basis_qty"]) > 0
@@ -550,8 +678,20 @@ def _derive_positions_from_fills(
         )
         net_qty = float(acc["net_quantity"])
         direction = "long" if net_qty > 0 else ("short" if net_qty < 0 else "flat")
-        if symbol in merged:
-            existing = merged[symbol]
+        target_key: Optional[str] = None
+        if fill_key in merged:
+            target_key = fill_key
+        elif not fill_instrument_id and fill_kind_norm in ("", "cash_share"):
+            cash_matches = [
+                mk
+                for mk, mv in merged.items()
+                if _clean(mv.get("symbol")) == symbol
+                and _clean(mv.get("kind") or mv.get("instrument_kind")).lower() in ("", "cash_share")
+            ]
+            if len(cash_matches) == 1:
+                target_key = cash_matches[0]
+        if target_key is not None:
+            existing = merged[target_key]
             if not existing.get("avg_entry_price") and avg_entry is not None:
                 existing["avg_entry_price"] = avg_entry
             if not existing.get("last_fill_price") and acc["last_fill_price"] is not None:
@@ -567,15 +707,21 @@ def _derive_positions_from_fills(
                 existing[list_key] = cur_list
             existing["source"] = "binding_telemetry+broker_paper_fills"
         else:
-            merged[symbol] = {
+            merged[fill_key] = {
                 "symbol": symbol,
+                "instrument_id": fill_instrument_id,
+                "kind": fill_kind,
+                "instrument_kind": fill_kind,
+                "contract_month": acc["contract_month"],
                 "quantity": net_qty,
                 "net_quantity": net_qty,
                 "direction": direction,
                 "avg_entry_price": avg_entry,
                 "mark_price": acc["last_fill_price"],
-                "unrealized_pnl": 0.0 if acc["last_fill_price"] is not None else None,
+                "unrealized_pnl": None,
                 "realized_pnl": None,
+                "pnl_status": "unavailable",
+                "pnl_unavailable_reason": ledger_pnl_unavailable_reason or "ledger_book_unavailable",
                 "fill_count": int(acc["fill_count"]),
                 "last_fill_price": acc["last_fill_price"],
                 "last_filled_at": acc["last_filled_at"],
@@ -597,7 +743,14 @@ def _derive_positions_from_fills(
                 "intent_ids": list(acc["intent_ids"]),
             }
 
-    return [merged[sym] for sym in sorted(merged.keys())]
+    return sorted(
+        merged.values(),
+        key=lambda p: (
+            _clean(p.get("symbol")),
+            _clean(p.get("instrument_id")),
+            _clean(p.get("kind") or p.get("instrument_kind")),
+        ),
+    )
 
 
 def _intent_owned_by_trader(
@@ -886,8 +1039,90 @@ def build_trader_paper_book_readback(
     active_servant_persona_id = _clean(
         (provisioned_book or {}).get("servant_persona_id") or expected_servant_persona_id
     )
-    active_capital_pool_id = _clean((provisioned_book or {}).get("capital_pool_id"))
-    active_runtime_binding_id = _clean((provisioned_book or {}).get("runtime_binding_id"))
+    provisioned_binding = (
+        (provisioned_book or {}).get("runtime_binding")
+        if isinstance((provisioned_book or {}).get("runtime_binding"), Mapping)
+        else {}
+    )
+    provisioned_binding_meta = (
+        provisioned_binding.get("metadata")
+        if isinstance(provisioned_binding.get("metadata"), Mapping)
+        else {}
+    )
+    active_capital_pool_id = _clean(
+        (provisioned_book or {}).get("capital_pool_id")
+        or (provisioned_book or {}).get("pool_id")
+        or provisioned_binding.get("capital_pool_id")
+        or provisioned_binding.get("pool_id")
+        or provisioned_binding_meta.get("capital_pool_id")
+        or provisioned_binding_meta.get("pool_id")
+    )
+    book_runtime_bid = _clean((provisioned_book or {}).get("runtime_binding_id"))
+    book_legacy_bid = _clean((provisioned_book or {}).get("binding_id"))
+    embedded_runtime_bid = _clean(provisioned_binding.get("runtime_binding_id"))
+    embedded_legacy_bid = _clean(provisioned_binding.get("binding_id"))
+    embedded_meta_runtime_bid = _clean(provisioned_binding_meta.get("runtime_binding_id"))
+    embedded_meta_legacy_bid = _clean(provisioned_binding_meta.get("binding_id"))
+    embedded_bid = binding_id_of(provisioned_binding)
+    explicit_provisioned_tenant_ids = {
+        val
+        for val in (
+            clean_tenant,
+            _clean((provisioned_book or {}).get("tenant_id")),
+            _clean(provisioned_binding.get("tenant_id")),
+            _clean(provisioned_binding_meta.get("tenant_id")),
+        )
+        if val
+    }
+    explicit_provisioned_runtime_ids = {
+        val
+        for val in (
+            _clean((provisioned_book or {}).get("runtime_id")),
+            _clean(provisioned_binding.get("runtime_id")),
+            _clean(provisioned_binding_meta.get("runtime_id")),
+        )
+        if val
+    }
+    explicit_provisioned_pool_ids = {
+        val
+        for val in (
+            _clean((provisioned_book or {}).get("capital_pool_id")),
+            _clean((provisioned_book or {}).get("pool_id")),
+            _clean(provisioned_binding.get("capital_pool_id")),
+            _clean(provisioned_binding.get("pool_id")),
+            _clean(provisioned_binding_meta.get("capital_pool_id")),
+            _clean(provisioned_binding_meta.get("pool_id")),
+        )
+        if val
+    }
+    explicit_provisioned_persona_ids = {
+        val
+        for val in (
+            _clean((provisioned_book or {}).get("servant_persona_id")),
+            _clean((provisioned_book or {}).get("persona_id")),
+            _clean(provisioned_binding.get("persona_id")),
+            _clean(provisioned_binding.get("servant_persona_id")),
+            _clean(provisioned_binding_meta.get("persona_id")),
+            _clean(provisioned_binding_meta.get("servant_persona_id")),
+        )
+        if val
+    }
+    explicit_provisioned_binding_ids = {
+        val
+        for val in (
+            book_runtime_bid,
+            book_legacy_bid,
+            embedded_runtime_bid,
+            embedded_legacy_bid,
+            embedded_meta_runtime_bid,
+            embedded_meta_legacy_bid,
+            embedded_bid,
+        )
+        if val
+    }
+    active_runtime_binding_id = _clean(
+        embedded_bid or book_runtime_bid or book_legacy_bid
+    )
     active_runtime_id = _clean((provisioned_book or {}).get("runtime_id"))
     active_persona_capital_binding_id = _clean(
         (provisioned_book or {}).get("persona_capital_binding_id")
@@ -1225,6 +1460,10 @@ def build_trader_paper_book_readback(
                 "servant_persona_id": active_servant_persona_id,
                 "strategy_id": strategy_id,
                 "symbol": symbol,
+                "instrument_id": _clean(pe_order.get("instrument_id") or proposal.get("instrument_id") or (matched_order or {}).get("instrument_id") or subject.get("instrument_id")) or None,
+                "kind": _clean(pe_order.get("kind") or pe_order.get("instrument_kind") or proposal.get("kind") or proposal.get("instrument_kind") or (matched_order or {}).get("kind") or (matched_order or {}).get("instrument_kind") or subject.get("kind") or subject.get("instrument_kind")) or None,
+                "instrument_kind": _clean(pe_order.get("kind") or pe_order.get("instrument_kind") or proposal.get("kind") or proposal.get("instrument_kind") or (matched_order or {}).get("kind") or (matched_order or {}).get("instrument_kind") or subject.get("kind") or subject.get("instrument_kind")) or None,
+                "contract_month": _clean(pe_order.get("contract_month") or proposal.get("contract_month") or (matched_order or {}).get("contract_month") or subject.get("contract_month")) or None,
                 "action": action,
                 "side": side,
                 "direction": direction,
@@ -1407,6 +1646,10 @@ def build_trader_paper_book_readback(
                     "servant_persona_id": active_servant_persona_id,
                     "strategy_id": _clean(order.get("strategy_id")) or None,
                     "symbol": symbol,
+                    "instrument_id": _clean(order.get("instrument_id")) or None,
+                    "kind": _clean(order.get("kind") or order.get("instrument_kind")) or None,
+                    "instrument_kind": _clean(order.get("kind") or order.get("instrument_kind")) or None,
+                    "contract_month": _clean(order.get("contract_month")) or None,
                     "action": "exit" if side.lower() in {"sell", "short"} else "enter",
                     "side": side,
                     "direction": direction,
@@ -1430,12 +1673,51 @@ def build_trader_paper_book_readback(
                 }
             )
 
+    starting_capital = (provisioned_book or {}).get("starting_capital")
+    starting_receipt = starting_capital if isinstance(starting_capital, Mapping) else {}
+    binding = (provisioned_book or {}).get("runtime_binding")
+    binding = binding if isinstance(binding, Mapping) else {}
+    explicit_expected_currencies = collect_expected_account_currencies(
+        starting_receipt,
+        provisioned_book,
+        binding,
+        binding.get("metadata") if isinstance(binding.get("metadata"), Mapping) else None,
+        (provisioned_book or {}).get("capital_pool") if isinstance((provisioned_book or {}).get("capital_pool"), Mapping) else None,
+        (provisioned_book or {}).get("persona_capital_binding") if isinstance((provisioned_book or {}).get("persona_capital_binding"), Mapping) else None,
+    )
+    if len(explicit_expected_currencies) == 1:
+        expected_currency: Optional[str] = next(iter(explicit_expected_currencies))
+    elif len(explicit_expected_currencies) > 1:
+        expected_currency = None
+    else:
+        expected_currency = _clean(starting_receipt.get("currency") or (provisioned_book or {}).get("currency")) or "TWD"
+
+    ledger_pnl = read_agora_ledger_pnl_facts(
+        telemetry_summary,
+        expected_tenant_id=clean_tenant,
+        expected_tenant_ids=explicit_provisioned_tenant_ids or None,
+        expected_runtime_id=active_runtime_id,
+        expected_runtime_ids=explicit_provisioned_runtime_ids or None,
+        expected_binding_id=active_runtime_binding_id,
+        expected_binding_ids=explicit_provisioned_binding_ids or None,
+        expected_capital_pool_id=active_capital_pool_id,
+        expected_capital_pool_ids=explicit_provisioned_pool_ids or None,
+        expected_persona_id=active_servant_persona_id,
+        expected_persona_ids=explicit_provisioned_persona_ids or None,
+        expected_currency=expected_currency,
+        expected_currencies=explicit_expected_currencies or ([expected_currency] if expected_currency else None),
+        snapshot_at=now_iso,
+    )
+
     telemetry_positions = _extract_telemetry_positions(
         telemetry_summary,
         capital_pool_id=active_capital_pool_id,
         runtime_binding_id=active_runtime_binding_id,
         runtime_id=active_runtime_id,
         servant_persona_id=active_servant_persona_id,
+        tenant_id=clean_tenant,
+        ledger_pnl=ledger_pnl,
+        snapshot_at=now_iso,
     )
     positions = _derive_positions_from_fills(
         fills,
@@ -1444,35 +1726,53 @@ def build_trader_paper_book_readback(
         runtime_binding_id=active_runtime_binding_id,
         runtime_id=active_runtime_id,
         servant_persona_id=active_servant_persona_id,
+        ledger_pnl_unavailable_reason=ledger_pnl.get("reason"),
     )
 
+    telem_available = bool(telemetry_resp.get("available")) and not ledger_pnl["scope_mismatch"]
+    telem_unavailable_reason = (
+        ledger_pnl["reason"]
+        if ledger_pnl["scope_mismatch"]
+        else (
+            telemetry_resp.get("unavailable_reason")
+            or (ledger_pnl["reason"] if telemetry_resp.get("available") and not ledger_pnl["available"] else None)
+        )
+    )
+    telem_status = (
+        "unavailable"
+        if ledger_pnl["scope_mismatch"]
+        else (
+            _clean((telemetry_summary or {}).get("status") or (telemetry_summary or {}).get("state"))
+            or ("active" if telemetry_resp.get("available") else "paper_book_bound")
+        )
+    )
     telemetry_block: Dict[str, Any] = {
         "runtime_id": active_runtime_id,
         "runtime_binding_id": active_runtime_binding_id,
         "capital_pool_id": active_capital_pool_id,
-        "available": bool(telemetry_resp.get("available")),
+        "available": telem_available,
         "source": _clean(telemetry_resp.get("source")) or "unconfigured",
-        "unavailable_reason": telemetry_resp.get("unavailable_reason"),
+        "unavailable_reason": telem_unavailable_reason,
         "last_event_at": (
             _clean((telemetry_summary or {}).get("last_event_at"))
             or _clean((telemetry_summary or {}).get("updated_at"))
             or None
         ),
         "last_heartbeat_at": _clean((telemetry_summary or {}).get("last_heartbeat_at")) or None,
-        "status": _clean((telemetry_summary or {}).get("status") or (telemetry_summary or {}).get("state"))
-        or ("active" if telemetry_resp.get("available") else "paper_book_bound"),
-        "equity": _opt_float((telemetry_summary or {}).get("equity")),
-        "cash": _opt_float((telemetry_summary or {}).get("cash")),
-        "realized_pnl": _opt_float((telemetry_summary or {}).get("realized_pnl")),
-        "unrealized_pnl": _opt_float((telemetry_summary or {}).get("unrealized_pnl")),
+        "status": telem_status,
+        "equity": ledger_pnl["equity"],
+        "cash": ledger_pnl["cash"],
+        "pnl": ledger_pnl["pnl"],
+        "realized_pnl": ledger_pnl["realized_pnl"],
+        "unrealized_pnl": ledger_pnl["unrealized_pnl"],
+        "currency": ledger_pnl["currency"],
+        "ledger_revision": ledger_pnl["ledger_revision"],
+        "ledger_pnl_status": ledger_pnl["status"],
+        "ledger_pnl_unavailable_reason": ledger_pnl["reason"],
+        "unavailable_reasons": dict(ledger_pnl["unavailable_reasons"]),
         "position_count": len(positions),
         "fill_count": len(fills),
     }
-
-    starting_capital = (provisioned_book or {}).get("starting_capital")
-    starting_receipt = starting_capital if isinstance(starting_capital, Mapping) else {}
-    binding = (provisioned_book or {}).get("runtime_binding")
-    binding = binding if isinstance(binding, Mapping) else {}
 
     paper_book_summary: Dict[str, Any] = {
         "tenant_id": clean_tenant,
@@ -1488,7 +1788,7 @@ def build_trader_paper_book_readback(
             (starting_receipt.get("amount") if starting_receipt else starting_capital)
             or DEFAULT_TRADER_PAPER_STARTING_CAPITAL
         ),
-        "currency": _clean(starting_receipt.get("currency") or (provisioned_book or {}).get("currency")) or "TWD",
+        "currency": expected_currency,
         **trader_paper_book_binding_state(binding),
         "execution_observation_kind": PAPER_PROXY_OBSERVATION_KIND,
         "execution_display_label": PAPER_PROXY_DISPLAY_LABEL,

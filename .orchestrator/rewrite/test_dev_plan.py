@@ -2072,6 +2072,9 @@ def _anchor_bridge(task_id="anchor-task", *, repo="ajoe734/pantheon", decision="
 
 
 @pytest.mark.parametrize("original, additions, requested", [
+    (["execute-plans:src/widgets/view.ts"], ["execute-plans:docs/contracts/widget.json"], None),
+    (["execute-plans:src/a.ts"], ["execute-plans:src/widgets/catalog.ts"], None),
+    (["execute-plans:src/a.ts"], ["execute-plans:e2e/nested/view.spec.ts"], None),
     (
         ["execute-plans:src/agora/plugins/loaderMap.generated.ts"],
         ["execute-plans:src/agora/plugins/PluginRuntime.ts", "execute-plans:src/agora/plugins/catalog.ts"],
@@ -2092,7 +2095,7 @@ def _anchor_bridge(task_id="anchor-task", *, repo="ajoe734/pantheon", decision="
         ["execute-plans:e2e/agora-winner-branch-hosted.spec.ts"],
         None,
     ),
-], ids=["plugins-prefixed", "tests-bare-request", "bare-add-prefixed-request", "e2e-existing"])
+], ids=["contract","same-repo-source","nested-e2e","plugins-prefixed", "tests-bare-request", "bare-add-prefixed-request", "e2e-existing"])
 def test_execute_plans_scope_request_positive(sandbox, tmp_path, original, additions, requested):
     sandbox()
     _, task, issue, changes = _fe_scope_fixture(tmp_path, original, additions, requested=requested)
@@ -2211,13 +2214,10 @@ def test_execute_plans_admitted_bridge_plan(sandbox, monkeypatch, tmp_path):
     "e2e/auth.spec.ts",
     "Dockerfile",
     "crawl_final.mjs",
-    "src/agora/trading-room/Foo.tsx",
-    "src/management/pages/Users.tsx",
-    "src/agora/plugins/styles.css",
-    "e2e/nested/smoke.spec.ts",
-    "e2e/unrelated.spec.ts",
+    "ops/release.sh",
+    "docs/.internal/build.json",
 ])
-def test_execute_plans_blocked_and_out_of_subtree_paths(sandbox, tmp_path, path):
+def test_execute_plans_protected_paths(sandbox, tmp_path, path):
     sandbox()
     _, task, issue, changes = _fe_scope_fixture(
         tmp_path,
@@ -2227,17 +2227,6 @@ def test_execute_plans_blocked_and_out_of_subtree_paths(sandbox, tmp_path, path)
     journal = sandbox(task, blockers=[issue])
     refused(journal, changes, resolve_scope=True)
     refused(journal, changes)
-
-
-def test_execute_plans_top_level_src_cannot_enter_subdir(sandbox, tmp_path):
-    sandbox()
-    _, task, issue, changes = _fe_scope_fixture(
-        tmp_path,
-        ["execute-plans:src/a.ts"],
-        ["execute-plans:src/agora/plugins/catalog.ts"],
-    )
-    journal = sandbox(task, blockers=[issue])
-    refused(journal, changes, resolve_scope=True)
 
 
 @pytest.mark.parametrize("case", [

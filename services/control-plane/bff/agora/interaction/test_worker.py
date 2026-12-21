@@ -1403,3 +1403,321 @@ def test_operation_timestamps_follow_actual_clock_not_admission_time(bff_client,
         interaction_id=interaction_id, attempt=1, lifecycle_store=interaction_lifecycle, lease_owner="w2",
     )
     assert adopted == synth1 and adopted["created_at"] == synth1["created_at"]
+
+
+def test_grounding_packet_ledger_facts_parity_and_bounds():
+    """AGORA-PNL-LEDGER-FACTS-READERS-20261221: interaction/provider.py reads account_facts."""
+    from services.control_plane.bff.agora.interaction.provider import hydrate_persona_operating_context
+    from services.control_plane.bff.management_read_models.trading_performance import (
+        extract_binding_ledger_performance,
+    )
+
+    snap = "2026-12-12T03:00:00Z"
+    tenant_id = "tenant-ip"
+    persona_id = "persona-ip"
+    pool_id = "pool-ip"
+    runtime_id = "rt-ip-1"
+    binding_id = "rb-ip-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    def _grounding(raw):
+        class _Store:
+            def list_runtime_bindings(self):
+                return [binding]
+
+            def get_telemetry_summary(self, rid):
+                return raw if rid == runtime_id else None
+
+            def read_persona_operating_episodes(self, *_a, **_kw):
+                return {"status": "empty", "episodes": [], "episode_count": 0, "open_episode_count": 0}
+
+        return hydrate_persona_operating_context(
+            persona={"persona_id": persona_id, "tenant_id": tenant_id, "lifecycle_state": "paper_running"},
+            read_store=_Store(),
+            tenant_id=tenant_id,
+            captured_at=snap,
+            evidence_cutoff=snap,
+            authorization=None,
+        )["telemetry_and_positions"]
+
+    def _summary(
+        *,
+        gross=200.0,
+        costs=30.495,
+        pnl=269.505,
+        positions=None,
+        af_positions=None,
+        revision=5,
+        currency="TWD",
+        refusal=None,
+        bid=binding_id,
+        lineage=None,
+    ):
+        pos_list = positions if positions is not None else []
+        af_list = af_positions if af_positions is not None else []
+        raw = {
+            "tenant_id": tenant_id,
+            "runtime_id": runtime_id,
+            "runtime_binding_id": bid,
+            "capital_pool_id": pool_id,
+            "persona_id": persona_id,
+            "positions_source": "ledger_book" if refusal is None else "ledger_book_unavailable",
+            "positions_unavailable_reason": None if refusal is None else refusal["code"],
+            "realized_pnl": 999999.0,  # legacy decoy
+            "unrealized_pnl": 888888.0,  # legacy decoy
+            "positions": pos_list,
+            "ledger_book": {
+                "revision": revision,
+                "event_time": "2026-12-12T02:00:00Z",
+                "binding_id": bid,
+                "paper_account": {
+                    "tenant_id": tenant_id,
+                    "runtime_id": runtime_id,
+                    "capital_pool_id": pool_id,
+                    "deployment_mode": "paper",
+                },
+                "account_facts": {
+                    "initial_cash": 100_000.0,
+                    "cash": 100_000.0 + (gross - costs),
+                    "fill_count": 2,
+                    "ledger_revision": revision,
+                    "realized_pnl": gross,
+                    "total_costs": costs,
+                    "positions": af_list,
+                    "binding_lineage": lineage if lineage is not None else [bid],
+                    "unavailable_reason": None,
+                },
+                "refusal": refusal,
+            },
+            "quarter_equity_observations": [
+                {
+                    "runtime_id": runtime_id,
+                    "binding_id": bid,
+                    "status": "known",
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "as_of": "2026-12-12T02:00:00Z",
+                    "initial_cash": 100_000.0,
+                    "equity": 100_000.0 + pnl,
+                    "pnl": pnl,
+                    "cash": 100_000.0 + (gross - costs),
+                    "fill_count": 2,
+                    "currency": currency,
+                    "period_start_at": "2026-10-01T00:00:00Z",
+                }
+            ],
+        }
+        if currency is None:
+            raw["quarter_equity_observations"][0].pop("currency", None)
+        return raw
+
+    # Open position with fees + 12 rows verifies positions[:10] pagination bound is preserved
+    pos_rows = [
+        {"symbol": f"{2300 + i}.TW", "quantity": 10.0, "avg_entry_price": 100.0, "mark_price": 110.0, "unrealized_pnl": 100.0, "realized_pnl": 777.0, "currency": "TWD"}
+        for i in range(12)
+    ]
+    af_rows = [
+        {"symbol": f"{2300 + i}.TW", "quantity": 10.0, "average_entry_price": 100.0, "realized_pnl": 10.0, "costs": 1.0}
+        for i in range(12)
+    ]
+    open_raw = _summary(positions=pos_rows, af_positions=af_rows)
+    ti = _grounding(open_raw)
+    mgmt = extract_binding_ledger_performance(binding, open_raw, snapshot_at=snap)
+    assert len(ti["positions"]) == 10
+    assert ti["realized_pnl"] == mgmt["realized_pnl"] == pytest.approx(169.505, abs=1e-6)
+    assert ti["unrealized_pnl"] == mgmt["unrealized_pnl"] == pytest.approx(100.0, abs=1e-6)
+    assert ti["positions"][0]["realized_pnl"] == 9.0  # 10.0 - 1.0 net from account_facts, never 777.0
+    assert ti["positions"][0]["unrealized_pnl"] == 100.0
+
+    # Refused book -> unavailable, never 0 or legacy decoy
+    refused_raw = _summary(refusal={"code": "paper_ledger_persist_error", "at": "2026-12-12T02:05:00Z"})
+    ti_ref = _grounding(refused_raw)
+    assert ti_ref["positions"] is None
+    assert ti_ref["realized_pnl"] is None and ti_ref["unrealized_pnl"] is None
+    assert ti_ref["ledger_pnl_status"] == "unavailable"
+    assert ti_ref["ledger_pnl_unavailable_reason"] == "paper_ledger_persist_error"
+    assert "realized_pnl" in ti_ref["not_provided_fields"]
+
+    # Missing currency -> unavailable
+    no_curr = _summary(currency=None)
+    ti_curr = _grounding(no_curr)
+    assert ti_curr["realized_pnl"] is None and ti_curr["currency"] is None
+    assert ti_curr["ledger_pnl_status"] == "unavailable"
+
+    # Binding mismatch -> unavailable with scope_mismatch
+    mismatch = _summary(bid="rb-other", lineage=["rb-other"])
+    ti_mm = _grounding(mismatch)
+    assert ti_mm["status"] == "unavailable"
+    assert ti_mm["reason"] == "binding_mismatch"
+    assert ti_mm["realized_pnl"] is None and ti_mm["positions"] is None
+
+    # Stale/legacy summary without ledger_book -> never falls back to top-level realized/unrealized
+    legacy_only = {
+        "tenant_id": tenant_id,
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "capital_pool_id": pool_id,
+        "persona_id": persona_id,
+        "realized_pnl": 555.0,
+        "unrealized_pnl": 444.0,
+        "positions": [],
+    }
+    ti_leg = _grounding(legacy_only)
+    assert ti_leg["realized_pnl"] is None and ti_leg["unrealized_pnl"] is None
+    assert ti_leg["ledger_pnl_unavailable_reason"] == "ledger_book_unavailable"
+
+    # Unmarked position stays unavailable with reason; invalid/conflicting book identity never leaks valuation_pnl
+    import copy
+
+    unmarked = _summary(
+        positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "quantity": 10.0, "mark_price": 110.0, "unrealized_pnl": 100.0, "currency": "TWD"},
+            {"symbol": "2317.TW", "instrument_id": "eq:2317", "quantity": 5.0, "unrealized_pnl": None, "mark_unavailable_reason": "missing_mark", "currency": "TWD"},
+        ],
+        af_positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "quantity": 10.0, "realized_pnl": 0.0, "costs": 30.495},
+            {"symbol": "2317.TW", "instrument_id": "eq:2317", "quantity": 5.0, "realized_pnl": 0.0, "costs": 9.505},
+        ],
+    )
+    ti_um = _grounding(unmarked)
+    pos_by_sym = {p["symbol"]: p for p in ti_um["positions"]}
+    assert pos_by_sym["2330.TW"]["pnl_status"] == "available"
+    assert pos_by_sym["2317.TW"]["pnl_status"] == "unavailable"
+    assert pos_by_sym["2317.TW"]["pnl_unavailable_reason"] == "missing_mark"
+
+    no_pa = copy.deepcopy(open_raw)
+    no_pa["ledger_book"].pop("paper_account", None)
+    live_pa = copy.deepcopy(open_raw)
+    live_pa["ledger_book"]["paper_account"]["deployment_mode"] = "live"
+    no_rev = copy.deepcopy(open_raw)
+    no_rev["ledger_book"]["account_facts"].pop("ledger_revision", None)
+    conflict_bid = copy.deepcopy(open_raw)
+    conflict_bid["binding_id"] = "rb-conflict"
+    for bad_raw, reason in (
+        (no_pa, "ledger_book_paper_account_missing"),
+        (live_pa, "paper_account_deployment_mode_mismatch"),
+        (no_rev, "ledger_book_revision_missing"),
+        (conflict_bid, "binding_mismatch"),
+    ):
+        ti_bad = _grounding(bad_raw)
+        assert ti_bad["ledger_pnl_status"] == "unavailable"
+        assert ti_bad["ledger_pnl_unavailable_reason"] == reason
+        assert ti_bad["pnl"] is None and ti_bad["realized_pnl"] is None and ti_bad["unrealized_pnl"] is None
+
+    # R2: runtime_id + id=rb-NEW rejects old ledger; same-symbol eq/ssf preserved; missing mark_price rejects 777; obs currency conflict rejected
+    new_id_binding = {
+        "runtime_id": runtime_id,
+        "id": "rb-NEW",
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+
+    class _NewIdStore:
+        def list_runtime_bindings(self):
+            return [new_id_binding]
+
+        def get_telemetry_summary(self, rid):
+            return open_raw if rid == runtime_id else None
+
+        def read_persona_operating_episodes(self, *_a, **_kw):
+            return {"status": "empty", "episodes": [], "episode_count": 0, "open_episode_count": 0}
+
+    ti_new_id = hydrate_persona_operating_context(
+        persona={"persona_id": persona_id, "tenant_id": tenant_id, "lifecycle_state": "paper_running"},
+        read_store=_NewIdStore(),
+        tenant_id=tenant_id,
+        captured_at=snap,
+        evidence_cutoff=snap,
+        authorization=None,
+    )["telemetry_and_positions"]
+    assert ti_new_id["status"] == "unavailable"
+    assert ti_new_id["ledger_pnl_unavailable_reason"] == "binding_mismatch"
+    assert ti_new_id["realized_pnl"] is None and ti_new_id["pnl"] is None
+
+    no_mark_raw = _summary(
+        positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "kind": "cash_share", "quantity": 10.0, "unrealized_pnl": 777.0, "currency": "TWD"},
+            {"symbol": "2330.TW", "instrument_id": "ssf:QFF:202612", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "mark_price": 100.0, "unrealized_pnl": 0.0, "currency": "TWD"},
+        ],
+        af_positions=[
+            {"symbol": "2330.TW", "instrument_id": "eq:2330", "kind": "cash_share", "quantity": 10.0, "realized_pnl": 15.0, "costs": 5.0},
+            {"symbol": "2330.TW", "instrument_id": "ssf:QFF:202612", "kind": "stock_future", "contract_month": "202612", "multiplier": 2000.0, "quantity": 1.0, "realized_pnl": 0.0, "costs": 9.0},
+        ],
+    )
+    ti_nomark = _grounding(no_mark_raw)
+    ti_by_inst = {p["instrument_id"]: p for p in ti_nomark["positions"]}
+    assert set(ti_by_inst) == {"eq:2330", "ssf:QFF:202612"}
+    assert ti_by_inst["eq:2330"]["realized_pnl"] == 10.0
+    assert ti_by_inst["eq:2330"]["unrealized_pnl"] is None
+    assert ti_by_inst["eq:2330"]["pnl_status"] == "unavailable"
+    assert ti_by_inst["eq:2330"]["pnl_unavailable_reason"] == "mark_price_unavailable"
+    assert ti_by_inst["ssf:QFF:202612"]["kind"] == "stock_future"
+    assert ti_by_inst["ssf:QFF:202612"]["realized_pnl"] == -9.0
+
+    obs_conflict = copy.deepcopy(open_raw)
+    obs_conflict["pnl_at"] = "2026-12-12T01:00:00Z"
+    obs_conflict["pnl_currency"] = "TWD"
+    obs_conflict["quarter_equity_observations"][0]["currency"] = "USD"
+    ti_oc = _grounding(obs_conflict)
+    assert ti_oc["ledger_pnl_status"] == "unavailable"
+    assert ti_oc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert ti_oc["realized_pnl"] is None and ti_oc["currency"] is None
+
+    # R3: raw currency vs pnl_currency, obs currency vs pnl_currency, future obs cutoff, expected binding/pool currency mismatch
+    raw_curr_conflict = copy.deepcopy(open_raw)
+    raw_curr_conflict["currency"] = "USD"
+    raw_curr_conflict["pnl_currency"] = "TWD"
+    ti_rc = _grounding(raw_curr_conflict)
+    assert ti_rc["ledger_pnl_status"] == "unavailable"
+    assert ti_rc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert ti_rc["realized_pnl"] is None and ti_rc["currency"] is None
+
+    obs_self_conflict = copy.deepcopy(open_raw)
+    obs_self_conflict["quarter_equity_observations"][0]["pnl_currency"] = "USD"
+    ti_osc = _grounding(obs_self_conflict)
+    assert ti_osc["ledger_pnl_status"] == "unavailable"
+    assert ti_osc["ledger_pnl_unavailable_reason"] == "mixed_currency_without_fx"
+    assert ti_osc["realized_pnl"] is None and ti_osc["currency"] is None
+
+    future_curr_raw = _summary(currency=None)
+    future_curr_raw["ledger_fill_count"] = 2
+    future_curr_raw.pop("pnl_at", None)
+    future_curr_raw.pop("pnl_as_of", None)
+    future_curr_raw["quarter_equity_observations"].append({
+        **future_curr_raw["quarter_equity_observations"][0],
+        "as_of": "2026-12-12T04:00:00Z",
+        "currency": "TWD",
+    })
+    ti_fc = _grounding(future_curr_raw)
+    assert ti_fc["ledger_pnl_status"] == "unavailable"
+    assert ti_fc["ledger_pnl_unavailable_reason"] == "no_currency_fact"
+    assert ti_fc["realized_pnl"] is None and ti_fc["currency"] is None
+
+    usd_raw = _summary(currency="USD")
+    pool_twd_store_cls = type("_PoolTwdStore", (), {
+        "list_runtime_bindings": lambda self: [{**binding, "currency": "TWD"}],
+        "get_telemetry_summary": lambda self, rid: usd_raw if rid == runtime_id else None,
+        "get_capital_pool": lambda self, pid: {"pool_id": pool_id, "currency": "TWD"} if pid == pool_id else None,
+        "read_persona_operating_episodes": lambda self, *_a, **_kw: {"status": "empty", "episodes": [], "episode_count": 0, "open_episode_count": 0},
+    })
+    ti_exp = hydrate_persona_operating_context(
+        persona={"persona_id": persona_id, "tenant_id": tenant_id, "lifecycle_state": "paper_running"},
+        read_store=pool_twd_store_cls(),
+        tenant_id=tenant_id,
+        captured_at=snap,
+        evidence_cutoff=snap,
+        authorization=None,
+    )["telemetry_and_positions"]
+    assert ti_exp["ledger_pnl_status"] == "unavailable"
+    assert ti_exp["ledger_pnl_unavailable_reason"] == "currency_mismatch"
+    assert ti_exp["realized_pnl"] is None and ti_exp["pnl"] is None and ti_exp["currency"] is None

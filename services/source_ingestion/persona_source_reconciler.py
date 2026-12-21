@@ -18,6 +18,13 @@ from jsonschema import Draft7Validator
 
 from .configured import JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
 from .connectors import SourceConnector, SourceConnectorProvider, SourceEvidenceError
+from .connectors.agora_owner import (
+    AGORA_PLATFORM_HOLDER_ID,
+    AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
+    AGORA_PLATFORM_SOURCE_DATASET,
+    AgoraOwnerAdapter,
+    load_agora_platform_source_desired_state,
+)
 from .connectors.finmind_taiwan import (
     FINMIND_TAIWAN_DATASETS,
     FinMindLiveFetcher,
@@ -336,6 +343,7 @@ class SourceProvisioningReconciler:
         self.schedule_store = schedule_store
         self.controller_name = controller_name
         self.provider_factories: dict[str, ProviderFactory] = {
+            AGORA_PLATFORM_SOURCE_CONNECTOR_ID: lambda connector_id: AgoraOwnerAdapter(connector_id=connector_id),
             "tw-finmind-datasets": lambda connector_id: FinMindTaiwanDatasetAdapter(connector_id=connector_id),
             # Code-reviewed FinMind Sponsor Pro broker report connector: allowlisted by exact
             # connector id here (never by provider name alone) so the reconciler stays the
@@ -400,7 +408,7 @@ class SourceProvisioningReconciler:
 
     def reconcile_persona(self, persona: Mapping[str, Any] | Any, *, dry_run: bool = False) -> SourceProvisioningResult:
         persona_id = _persona_id(persona)
-        actions = tuple(self._reconcile_requirement(requirement, dry_run=dry_run) for requirement in _requirements(persona))
+        actions = tuple(self._reconcile_requirement(requirement, dry_run=dry_run) for requirement in _admitted_requirements(persona))
         return SourceProvisioningResult(
             controller=self.controller_name,
             persona_id=persona_id,
@@ -416,8 +424,10 @@ class SourceProvisioningReconciler:
     ) -> tuple[SourceProvisioningResult, ...]:
         persona_items = tuple(personas)
         connector_bindings: dict[str, str] = {}
+        if sum(_persona_id(p) == AGORA_PLATFORM_HOLDER_ID for p in persona_items) > 1:
+            raise SourceEvidenceError("duplicate Agora platform holder")
         for persona in persona_items:
-            for requirement in _requirements(persona):
+            for requirement in _admitted_requirements(persona):
                 if not requirement.is_live_binding:
                     continue
                 connector_id = self._select_connector_id(requirement)
@@ -714,6 +724,8 @@ class SourceProvisioningReconciler:
         requirement: PersonaDataSourceRequirement,
     ) -> dict[str, Any]:
         payload = dict(fetch)
+        if connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
+            return payload
         if collector_definition(connector_id) is not None:
             # The Collector adapter pulls real bundles; an empty pull must not be masked.
             return payload
@@ -947,6 +959,21 @@ def _persona_id(persona: Mapping[str, Any] | Any) -> str:
     if not persona_id:
         raise SourceEvidenceError("persona_id is required for source provisioning")
     return persona_id
+
+
+def _admitted_requirements(persona: Mapping[str, Any] | Any) -> tuple[PersonaDataSourceRequirement, ...]:
+    """Validate the whole binding before a direct snapshot can mutate either store."""
+    if _persona_id(persona) == AGORA_PLATFORM_HOLDER_ID:
+        admitted = load_agora_platform_source_desired_state(payload={"platform_sources": [persona]})
+        if not admitted:
+            raise SourceEvidenceError("disabled Agora holder must be omitted from the active snapshot")
+        return _requirements(admitted[0])
+    requirements = _requirements(persona)
+    for req in requirements:
+        if (req.dataset.lower() == AGORA_PLATFORM_SOURCE_DATASET
+                or AGORA_PLATFORM_SOURCE_CONNECTOR_ID in req.connector_candidates):
+            raise SourceEvidenceError("Agora platform binding is deployment-only")
+    return requirements
 
 
 def _requirements(persona: Mapping[str, Any] | Any) -> tuple[PersonaDataSourceRequirement, ...]:

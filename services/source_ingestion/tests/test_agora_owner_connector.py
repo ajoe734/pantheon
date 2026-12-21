@@ -824,6 +824,7 @@ def test_configured_connector_fetcher_live_http_pull_and_shadow_mode_c4_compatib
     try:
         live_url = f"http://127.0.0.1:{port}/internal/agora/platform-source/records"
         monkeypatch.setenv("AGORA_PLATFORM_SOURCE_URL", live_url)
+        monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-alpha")
 
         connector_store = JsonlConfiguredConnectorStore(tmp_path / "live_connectors.jsonl")
         schedule_store = JsonlConnectorScheduleStore(tmp_path / "live_schedules.jsonl")
@@ -919,3 +920,46 @@ def test_agora_fetch_refuses_redirect_to_external_host_without_forwarding_token(
         server.shutdown()
         server.server_close()
     assert seen == []
+
+
+def test_agora_replay_keeps_event_version_and_rejects_tenant_drift(tmp_path, monkeypatch):
+    from services.source_ingestion.distillation_worker import source_version_digest
+
+    _, owner, client = _build_test_owner_app(tmp_path, monkeypatch)
+    _seed_recorded_agora_rows(owner)
+    adapter = AgoraOwnerAdapter(tenant_id="tenant-alpha", transport=_make_testclient_transport(client))
+    page = adapter.fetch_payload()
+    first = adapter.records_from_payload(page, ingest_time="2026-11-17T00:00:00Z")
+    replay = adapter.records_from_payload(page, ingest_time="2026-11-20T00:00:00Z")
+    assert len(first) == 5
+    assert [source_version_digest(r) for r in first] == [source_version_digest(r) for r in replay]
+    assert first[0].metadata["ingest_time"] != replay[0].metadata["ingest_time"]
+    row = page["items"][0]
+    assert source_version_digest(adapter.records_from_payload([{**row, "raw_text": "revision"}])[0]) != (
+        source_version_digest(first[0])
+    )
+    with pytest.raises(SourceEvidenceError, match="tenant mismatch"):
+        adapter.pull(tenant_id="tenant-beta")
+    with pytest.raises(SourceEvidenceError, match="tenant mismatch"):
+        adapter.records_from_payload({**page, "tenant_id": "tenant-beta"})
+    for override in ({"tenant_id": "tenant-beta"}, {"trader_identity": {"tenant_id": "tenant-beta"}}):
+        with pytest.raises(SourceEvidenceError, match="tenant mismatch"):
+            adapter.records_from_payload([{**row, **override}])
+    monkeypatch.setenv("AGORA_PLATFORM_SOURCE_SERVICE_TENANTS", "tenant-beta")
+    with pytest.raises(SourceEvidenceError, match="403"):
+        adapter.pull()
+    assert adapter.load_resume_cursor() is None
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "unavailable"}, {"tenant_id": "tenant-beta"}, {"items": [None], "count": 1},
+    {"count": 1}, {"provenance": "public"}, {"next_cursor": "unverified"},
+])
+def test_agora_malformed_page_cannot_advance_cursor(tmp_path, change):
+    page = {"status": "ok", "tenant_id": "tenant-alpha", "provenance": "agora",
+            "items": [], "count": 0, "next_cursor": None, **change}
+    adapter = AgoraOwnerAdapter(tenant_id="tenant-alpha", cursor_state_path=str(tmp_path / "cursor.json"),
+                                transport=lambda **kwargs: page)
+    with pytest.raises(SourceEvidenceError, match="invalid Agora owner page"):
+        adapter.pull()
+    assert adapter.load_resume_cursor() is None
