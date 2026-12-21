@@ -89,5 +89,31 @@
     "sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b",
     "state": "active",
     "created_at": "2026-12-21T00:00:00Z"
-  }
+  },
+  "verification": {
+    "frontend_checkout": "Isolated checkout of execute-plans merge 7f026ba82688f979f13ee1602fe02a24e888c009. Verified the same evidence blob at the PR head and merge. The canonical FE task records Antigravity after reassignment from Claude.",
+    "frontend_commands": [
+      "timeout 150 npm ci --no-audit --no-fund --prefer-offline",
+      "timeout 180 npm test -- src/agora/plugins",
+      "VITE_BFF_MODE=live VITE_BFF_BASE_URL=https://api.dev.mvl-cap.tw VITE_BFF_FALLBACK=strict VITE_BFF_REAL_WRITES=false timeout 360 npm run build -- --outDir \"$out\"",
+      "timeout 30 node scripts/generate-plugin-manifest.mjs --check \"$out\""
+    ],
+    "frontend_result": "68 passed across six files. All seven source inputs match emission and merge. Recomputed source inventory, emitted JS, canonical graph and complete build manifest digests match #1247. Checked all three catalog pins via approved_plugin_release.",
+    "focused_command": "python -m pytest -q services/control-plane/bff/agora/trading_room/test_library_entitlement.py scripts/test_run_agora_viz_v23_hosted_proof.py -k 'v5 or plugin_120' --tb=short --disable-warnings",
+    "focused_result": "9 passed. The real v5 file and #1247 graph passed local preflight. Library and runtime tests use an isolated memory store. Fresh install, reload, upgrade from v4 or v5, rollback, stale workspace revision, revocation, wrong version, ABI and digest tested. Historical source-only pins remain unavailable without a matching active graph record.",
+    "registry": "Verified v1 through v4 rows against the base, verified all exact file hashes, schema and regenerated manifest. The default for unpinned adapter records stays v4. No hosted state was changed.",
+    "bundle_commands": [
+      "python -m pytest -q tests/contracts/test_agora_registry_v3_bundle.py scripts/test_run_agora_viz_v23_hosted_proof.py::test_v5_fixture_matches_the_complete_plugin_120_build --tb=short --disable-warnings",
+      "python3 scripts/agora_schema_bundle.py --verify"
+    ],
+    "bundle_result": "17 passed and 2 failed. test_manifest_and_drift_clean expects exactly v1-v4. test_bundle_v1_16_complete_and_verified and the bundle verifier require a successor to pin the republished manifest. No historical bundle was edited.",
+    "suite_command": "python -m pytest -q services/control-plane/bff/agora/trading_room/test_library_entitlement.py services/control-plane/bff/agora/test_widget_runtime_status.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py scripts/test_run_agora_viz_v23_hosted_proof.py --tb=short --disable-warnings -rs",
+    "suite_result": "464 passed, 1 failed, 0 skipped using disposable PostgreSQL 16.16 and AGORA_VIZ_FE_REPO at the exact #1247 merge. test_candidate_fixtures_pass_against_real_checkouts_with_zero_unproven_keys failed on openclaw-and-registry-bundle-tests (2 failed, 30 passed) and registry-release-be-fe (4 FE releases vs 5 BE). Registry v4 bytes agree. The second build produced the same plugin manifest. No check was disabled."
+  },
+  "runtime_budget": "No new or changed writer, recurring job, storage, queue, cache or container in the product. Zero recurring writes and zero daily growth. Build and test files are isolated under the worker temporary directory.",
+  "open_items": [
+    "Extend the task contract for services/control-plane/specs/agora/bundle_index.v1_18.json and tests/contracts/test_agora_registry_v3_bundle.py. Preserve v1.16 and v1.17 bytes.",
+    "Residual RC4 finding for the frontend owner. execute-plans #1247 and dev still mirror Registry v4. The exact release-manifest check rejects this pair until v5 is synchronized in execute-plans. No hosted acceptance inferred.",
+    "Independent review and required CI remain pending."
+  ]
 }
