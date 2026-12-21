@@ -80,13 +80,13 @@ def _filing(dataset, symbol="2330.TWSE", event=EVENT, **fields):
 def test_latest_filing_per_symbol_field_and_event(tmp_path, dataset, storage, field, other):
     # This timestamp sorts after INGEST as text, but represents an earlier instant.
     old = _filing(storage, ingest_time="2026-05-20T16:00:00+08:00",
-                  available_time="2026-05-17T10:00:00Z", **{field: 1, other: 3})
+                  available_time="2026-05-16T18:00:00+08:00", **{field: 1, other: 3})
     old["source_id"] = "prior"
     latest = _filing(storage, **{field: 2})
     rows = [latest, _filing(storage, event="2025-12-31", **{field: 4}),
             _filing(storage, symbol="2317.TWSE", **{field: 5})]
     prior_field = _filing(storage, ingest_time="2026-05-20T16:00:00+08:00",
-                          available_time="2026-05-17T10:00:00Z", **{other: 3})
+                          available_time="2026-05-16T18:00:00+08:00", **{other: 3})
     prior_field["source_id"] = "prior"
     replacement = _write(tmp_path / "replacement", storage, "2026-05-20", *rows, prior_field)
     daily = tmp_path / "daily"

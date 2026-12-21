@@ -2396,43 +2396,89 @@ def test_attach_market_fundamentals_revision_limitation_disclosure(
 
 
 def test_attach_market_fundamentals_read_error_and_restatement_preservation(tmp_path, monkeypatch):
+    from datetime import date
+    from services.registry import candidate_pool as cp
+    from services.registry import factor_rule as fr
     from services.research import template_demand_search as tds
     from services.source_ingestion import candidate_pool_market_feed as feed
 
     symbols = {"2330.TW": {"dataset": "tw_price_daily", "bars": []}}
-    sessions = ["2026-06-01", "2026-06-02"]
+    sessions = ["2026-06-01", "2026-06-16"]
 
-    # Read error case fails closed with explicit limitation.
-    monkeypatch.setattr(feed, "_partitions", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
-    meta_err, _ = tds._attach_market_fundamentals(symbols, sessions, tmp_path, ["2330.TW"])
+    # Read error case fails closed with explicit limitation (mock scoped strictly to this block).
+    with monkeypatch.context() as mp:
+        mp.setattr(feed, "_partitions", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
+        meta_err, _ = tds._attach_market_fundamentals(symbols, sessions, tmp_path, ["2330.TW"])
     assert meta_err["tw_monthly_revenue"]["first_release_attested"] is False
     assert meta_err["tw_monthly_revenue"]["availability_basis"] == "unavailable_read_error"
     assert meta_err["tw_monthly_revenue"]["revision_limitation"] == "read_error"
 
-    # Distinct (event_time, available_time) restatements for the same symbol are preserved chronologically.
-    fake_obs = {
-        "yoy\x002330.TWSE": [
-            {
-                "event_time": "2026-04-30",
-                "available_time": "2026-05-10T10:00:00Z",
-                "value": 10.0,
-                "value_revision": "provider_latest_revision_not_first_release",
-            },
-            {
-                "event_time": "2026-04-30",
-                "available_time": "2026-06-15T10:00:00Z",
-                "value": 25.0,
-                "value_revision": "provider_latest_revision_not_first_release",
-            },
-        ]
-    }
-    monkeypatch.setattr(feed, "_partitions", lambda root, ds: [tmp_path / "dummy"] if ds == "tw_monthly_revenue" else [])
-    monkeypatch.setattr(feed, "_read_observations", lambda paths, ds: fake_obs if ds == "tw_monthly_revenue" else {})
+    # Unmocked two-partition normalized gzip regression:
+    # - 05-10 partition has initial 10.0 (11Z ingest) plus earlier-ingest duplicate (99.0, +08:00 same UTC instant, 2330.TW alias)
+    # - 06-15 partition has restatement 25.0 (11Z ingest)
+    rev = "provider_latest_revision_not_first_release"
+    _write_fund_row(tmp_path, "tw_monthly_revenue", "2026-05-10", [
+        {
+            "dataset": "tw_monthly_revenue",
+            "symbol_canonical": "2330.TW",
+            "event_time": "2026-04-30",
+            "available_time": "2026-05-10T18:00:00+08:00",
+            "ingest_time": "2026-05-10T10:30:00Z",
+            "yoy": 99.0,
+            "value_revision": rev,
+        },
+        {
+            "dataset": "tw_monthly_revenue",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-04-30",
+            "available_time": "2026-05-10T10:00:00Z",
+            "ingest_time": "2026-05-10T11:00:00Z",
+            "yoy": 10.0,
+            "value_revision": rev,
+        },
+    ])
+    _write_fund_row(tmp_path, "tw_monthly_revenue", "2026-06-15", [
+        {
+            "dataset": "tw_monthly_revenue",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-04-30",
+            "available_time": "2026-06-15T10:00:00Z",
+            "ingest_time": "2026-06-15T11:00:00Z",
+            "yoy": 25.0,
+            "value_revision": rev,
+        },
+    ])
+
     symbols2 = {"2330.TW": {"dataset": "tw_price_daily", "bars": []}}
     meta_ok, _ = tds._attach_market_fundamentals(symbols2, sessions, tmp_path, ["2330.TW"])
-    series = symbols2["2330.TW"]["features"]["tw_monthly_revenue.yoy"]
+    features = symbols2["2330.TW"]["features"]
+    series = features["tw_monthly_revenue.yoy"]
     assert [(o["available_time"], o["value"]) for o in series] == [
         ("2026-05-10T10:00:00Z", 10.0),
         ("2026-06-15T10:00:00Z", 25.0),
     ]
+    assert meta_ok["tw_monthly_revenue"]["fields"]["yoy"]["coverage"] == "1/1"
+    assert meta_ok["tw_monthly_revenue"]["fields"]["yoy"]["covered_symbols"] == 1
+    assert meta_ok["tw_monthly_revenue"]["fields"]["yoy"]["first_available_time"] == "2026-05-10T10:00:00Z"
     assert meta_ok["tw_monthly_revenue"]["first_release_attested"] is False
+
+    # Verify PIT resolution across both factor_rule and candidate_pool paths (fast _FeatureIndex + _dated_input_features).
+    rev_inputs = [{"name": "rev_yoy", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10}]
+    env_0601 = fr.resolve_point_in_time_inputs({"inputs": rev_inputs}, None, features=features, decision_time="2026-06-01")
+    env_0616 = fr.resolve_point_in_time_inputs({"inputs": rev_inputs}, None, features=features, decision_time="2026-06-16")
+    assert env_0601["rev_yoy"] == (10.0,)
+    assert env_0616["rev_yoy"] == (25.0,)
+
+    cutoff_0601 = cp._cutoff(date(2026, 6, 1))
+    cutoff_0616 = cp._cutoff(date(2026, 6, 16))
+    dated_0601 = cp._dated_input_features(rev_inputs, features, cutoff_0601)
+    dated_0616 = cp._dated_input_features(rev_inputs, features, cutoff_0616)
+    assert [r["value"] for r in dated_0601["rev_yoy"]] == [10.0]
+    assert [r["value"] for r in dated_0616["rev_yoy"]] == [25.0]
+
+    idx = cp._FeatureIndex(series, 10, "days")
+    assert not idx.fallback
+    pref_0601 = idx.at(cutoff_0601)
+    assert tuple(pref_0601.values[: pref_0601.size]) == (10.0,)
+    pref_0616 = idx.at(cutoff_0616)
+    assert tuple(pref_0616.values[: pref_0616.size]) == (25.0,)
