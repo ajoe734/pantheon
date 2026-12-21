@@ -1,0 +1,56 @@
+{
+  "task_id": "FACTOR-CANCEL-UNIFICATION-G03-20261221",
+  "work_package": "RC4 Agora v2.3 G03",
+  "base": "58852c429ea4d16c2a5a4e80b5ffee3312e7d833",
+  "scope": "Executor and direct async checkpoint. HTTP migration still requires the router and its test in the artifact contract.",
+  "caller_inventory": {
+    "root": "services/control-plane/bff/agora/trading_data/",
+    "method": "Searched Python sources for CancellationToken, _RequestCancellationToken, cancel_token, supports_cancel, on_cancel, .execute_async( and .query_async(. Checked the service tree for callers outside trading_data.",
+    "http": [
+      "POST /bff/agora/trading-data/query in router.py uses _run_cancellable. Its receive watcher signals http.disconnect. The task cancellation handler currently shields and drains run_in_threadpool separately. The allowlist GET has no token.",
+      "router._handle runs identity and role checks and binds factor_identity. _query passes the same token into TradingDataService.query_widget_data_v2 or the legacy query_widget_data in service.py.",
+      "Both service methods pass the token into WidgetAdapterRegistry.query in adapters.py. Only FactorSeriesWidgetAdapter declares supports_cancel. Other widgets do not receive the keyword.",
+      "factor_series.py query checks cancellation before work and after execution. It propagates the token to run_provider_call for entitlement, rule, metadata and data reads, to execute with the remaining total deadline and to _cache_put for its under-lock publication check. Cancelled compute maps to COMPUTE_BUSY at the widget boundary."
+    ],
+    "direct": [
+      "BoundedFactorExecutor.execute_async delegates to execute. No production Python callers were found. New tests exercise this entry point.",
+      "FactorSeriesWidgetAdapter.query_async delegates to query. Only test_factor_series.py calls this wrapper. Both wrappers preserve an explicit token or create a request-local one.",
+      "Direct synchronous tests also supply tokens to query, execute and run_provider_call. Executor internals check the same token at admission, queue pruning, dispatch, startup and pipe I/O."
+    ],
+    "http_subclass": "Only router._run_cancellable constructs _RequestCancellationToken. test_trading_data.py subclasses and substitutes it in test_v2_http_cancel_during_cache_publication_writes_nothing. No independent contract was found. The executor no longer registers on_cancel callbacks, so the old override is redundant.",
+    "remaining_migration": "Add router.py and test_trading_data.py to the canonical artifact list. Use CancellationToken and await_cancellable around the existing request threadpool work, retain ASGI receive and watcher cleanup, migrate the cache publication spy and rerun the suite."
+  },
+  "changes": [
+    "Keep both direct APIs. Shield their work before the first await and signal the shared token on task cancellation. Repeated cancellation cannot reset the drain budget. Consume late exceptions and propagate CancelledError.",
+    "Use the existing bounded waits for provider and queue cancellation. No executor callback can re-enter admission or retain completed executors and provider events on a caller token.",
+    "Bound child input writes and output reads by the execution deadline and close signal. The in-flight owner reaps before releasing permits. Shutdown takes idle workers and signals active owners, avoiding concurrent pipe closes and duplicate PID accounting."
+  ],
+  "verification": [
+    {
+      "source": "0784447773d79a676a683dd00843e17e8ef63320",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 180 \"$PY\" -m pytest -q -p no:cacheprovider services/control-plane/bff/agora/trading_data",
+      "environment": "Python 3.12.3 provisioned by scripts/dev/provision_python_distribution.py with --venv-dir under TMPDIR and PANTHEON_DEPENDENCY_PYTHON",
+      "exit": 0,
+      "result": "98 passed in 95.80 s. Three deprecation warnings from jsonschema and Starlette."
+    },
+    {
+      "source": "ad8078b5ecb8022a1c73752598412a6a512a9643",
+      "experiment": "Isolated pytest collection hook assigned router._RequestCancellationToken = router.CancellationToken in memory for test_trading_data.py. The HTTP cancellation wrapper was unchanged.",
+      "exit": 0,
+      "result": "18 passed in 21.27 s. This experiment only checks base token compatibility."
+    }
+  ],
+  "regressions": [
+    "Already cancelled token and cancellation after fairness acquisition release all queue counters and allow subsequent execution.",
+    "A stalled child ignores SIGTERM. Both async entry points stay pending across two task cancellations while reaping is held. After release, waitpid raises ChildProcessError, the PID appears once, no permit or queued cost remains and the cache is empty.",
+    "Cancellation before the worker banner, an oversized pipe write to a stalled reader, queued and running cancellation, shutdown and a bounded wait for late failing work have explicit terminal assertions.",
+    "Eight completed provider and execute pairs leave the reused token callback list empty and allow collection of the executor via weak reference. This checks object retention and does not measure hosted RSS."
+  ],
+  "runtime_budget": {
+    "cadence": "Per request. No new recurring jobs, persistent writers, events or queues. Persistent growth 0 bytes/day.",
+    "caps_per_replica": "Default 2 workers at 512 MiB each, 16 queued requests up to 8 MiB total, 4 provider threads. Provider and queue limits 2 s each, execution 5 s and total 8 s. Fairness limits unchanged.",
+    "cleanup": "Provider and pipe waits check cancellation within 10 ms per wait, queue waits within 20 ms. Termination uses SIGTERM, default 50 ms grace, SIGKILL if needed and wait. Worker recycling remains 256 tasks. Direct caller drain is bounded by total plus grace after cancellation. Existing in-flight and PID stats track cleanup if the caller reaches that bound. A running provider retains its bounded thread until the call exits."
+  },
+  "residual_findings": [],
+  "pending": ["HTTP source migration", "Antigravity independent review", "Required CI and supervisor integration"]
+}
