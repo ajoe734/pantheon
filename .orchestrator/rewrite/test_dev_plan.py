@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1725,6 +1726,44 @@ def test_returned_scope_transaction(returned_scope, monkeypatch):
     assert not queued.get("review_requeue_intent_id") and queued["event_key"] != receipt["event_key"]
 
 
+@pytest.mark.parametrize("deny", [
+    "pending", "review_decision_intent", "operator_pause", "lease", "partial", "prose",
+    "wrong_owner", "wrong_generation", "handoff", "second_blocker", "writer",
+])
+def test_returned_scope_refuses_unsafe_resume(returned_scope, sandbox, deny):
+    _, before, files = returned_scope
+    task, = before["tasks"]
+    issue, = before["blockers"]
+    receipt = task["review_requeue_intent"]
+    runtime = {}
+    if deny == "pending":
+        receipt["status"] = "pending"
+        for field in ("queue_event_id", "event_key", "materialized_at"):
+            del receipt[field]
+    elif deny == "review_decision_intent":
+        task[deny] = {"nonce": "pending"}
+    elif deny == "operator_pause":
+        task[deny] = True
+    elif deny == "lease":
+        runtime["worker_worktrees"] = {"leases": {task["id"]: dict(task_id=task["id"], active=True)}}
+    elif deny == "partial":
+        files = files[:1]
+    elif deny == "prose":
+        issue["message"] = " ".join(issue.pop("requested_artifacts"))
+    elif deny == "wrong_owner":
+        receipt["owner"] = "Codex2"
+    elif deny == "wrong_generation":
+        issue["task_generation"] = 2
+    elif deny == "handoff":
+        before["handoffs"][0]["status"] = "pending"
+    elif deny == "second_blocker":
+        before["blockers"].append(dict(issue, message="Separate decision"))
+    elif deny == "writer":
+        before["tasks"].append(row("peer", status="in_progress", artifacts=[files[-1]]))
+    journal = sandbox(*before["tasks"], blockers=before["blockers"], handoffs=before["handoffs"], runtime=runtime)
+    refused(journal, dict(artifacts=task["artifacts"] + files, next="Repair both tests"), resolve_scope=True)
+
+
 def test_external_board_returned_scope(returned_scope, monkeypatch, tmp_path):
     board = manager(monkeypatch)
     from plan import digest, revision
@@ -1736,16 +1775,18 @@ def test_external_board_returned_scope(returned_scope, monkeypatch, tmp_path):
     assert recovery_evidence.historical(api, before, source)
     plan = dict(id=key, include=files, resume=True, next="Repair both tests", reason="Admit omitted tests",
                 cleared={"1-" + digest(before["blockers"][0])[:12]: "Both requested tests verified"})
-    history = api.load_logs()
-    try:
-        result = board.commit(config(tmp_path), {key: revision(before, key)}, [plan])
-    except ValueError as exc:
-        # The separately installed adapter currently rejects any nonempty include.
-        frames = [frame.name for frame in pytest.ExceptionInfo.from_exception(exc).traceback]
-        assert "retain active or unverified return" in str(exc)
+    expected = {key: revision(before, key)}
+    # Only the observed external adapter is expected to refuse nonempty include.
+    adapter = hashlib.sha256(Path(recovery_evidence.__file__).read_bytes()).hexdigest()
+    if adapter == "7c981622bb916875dcfb1d1a8521dc6ea8bdc8bbbc7ba215456a27a981553ea6":
+        history = api.load_logs()
+        with pytest.raises(ValueError, match="retain active or unverified return") as denial:
+            board.commit(config(tmp_path), expected, [plan])
+        frames = [frame.name for frame in denial.traceback]
         assert "bind_return" in frames and "apply_dev_plan" not in frames
         assert store.load_snapshot(journal)["state"] == before and api.load_logs() == history
         return
+    result = board.commit(config(tmp_path), expected, [plan])
     saved = store.load_snapshot(journal)["state"]
     assert saved["tasks"] == [result[key]] and result[key]["artifacts"] == source["artifacts"] + files
     assert result[key]["generation"] == 2 and result[key]["status"] == "in_progress"
