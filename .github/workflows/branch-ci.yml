@@ -286,20 +286,6 @@ jobs:
     needs:
       - trailers
       - generated-files
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:16
-        env:
-          POSTGRES_USER: pantheon
-          POSTGRES_PASSWORD: pantheon
-          POSTGRES_DB: source_ingest_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U pantheon -d source_ingest_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@v6
         with:
@@ -348,6 +334,7 @@ jobs:
         if: steps.docs_only.outputs.docs_only != 'true'
         run: |
           python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision
+          python3 -m pytest -q scripts/test_branch_ci_postgres_images.py
 
       # CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202 (operator decision 2026-12-02):
       # the build-input reader guard runs unconditionally on every pull request
@@ -402,6 +389,32 @@ jobs:
           python3 -m pytest -q scripts/test_check_market_data_budget.py
           python3 scripts/check_market_data_budget.py --output /tmp/market-data-budget-report.json
 
+      # Service pulls run before checkout, even for docs-only PRs. Use the
+      # runner's PostgreSQL 16 binaries without starting its system cluster.
+      - name: Start isolated Smoke PostgreSQL
+        id: smoke_pg
+        if: steps.docs_only.outputs.docs_only != 'true'
+        timeout-minutes: 2
+        env:
+          PGUSER: pantheon
+          PGPASSWORD: pantheon
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGCONNECT_TIMEOUT: "5"
+        run: |
+          set -euo pipefail
+          bin=/usr/lib/postgresql/16/bin
+          dir=$(mktemp -d "$RUNNER_TEMP/smoke-pg.XXXXXXXX")
+          "$bin/initdb" -D "$dir/data" -U "$PGUSER" --encoding=UTF8 --locale=C.UTF-8 \
+            --auth=scram-sha-256 --pwfile=<(printf '%s\n' "$PGPASSWORD")
+          "$bin/pg_ctl" -D "$dir/data" -l "$dir/server.log" -w -t 45 \
+            -o "-h $PGHOST -p $PGPORT -k ''" start
+          "$bin/createdb" source_ingest_test
+          "$bin/pg_isready" -d source_ingest_test -t 5
+          "$bin/psql" -XAt -v ON_ERROR_STOP=1 -d source_ingest_test \
+            -c "SELECT current_setting('server_version_num')::int / 10000" | grep -x 16
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
       - name: Run source ingestion tests
         if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 25
@@ -429,6 +442,18 @@ jobs:
             services/paper_fleet_reconciler/test_paper_fleet_reconciler.py::TestPaperPerformanceComposeWiring \
             services/trade_journey/test_lifecycle_projector_compose.py \
             tests/integration/test_product_functional_compose_contract.py
+
+      # Failed or cancelled jobs also lose the whole disposable runner.
+      - name: Stop isolated Smoke PostgreSQL
+        if: steps.docs_only.outputs.docs_only != 'true'
+        timeout-minutes: 1
+        env:
+          DIR: ${{ steps.smoke_pg.outputs.dir }}
+        run: |
+          set -euo pipefail
+          [[ "$DIR" == "$RUNNER_TEMP"/smoke-pg.???????? ]]
+          /usr/lib/postgresql/16/bin/pg_ctl -D "$DIR/data" -m fast -w -t 30 stop
+          rm -rf -- "$DIR"
 
       # Unconditional (except docs-only PRs): install service test dependencies
       # before running the lean runtime, reconciliation-drift, and 18 standalone

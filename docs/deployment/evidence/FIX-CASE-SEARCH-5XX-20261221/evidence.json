@@ -1,0 +1,85 @@
+{
+  "task_id": "FIX-CASE-SEARCH-5XX-20261221",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "class": "RC4 case-file research evidence / P07",
+  "base": "9141763a8735943d3af6b66bf5fc57485a4e29b7",
+  "hosted_acceptance_claimed": false,
+  "decision": "Tests and evidence only. Normal requests succeeded on current dev. Controlled cancellations reproduce an HTTP 500 at two distinct stages. Neither the original stage nor a current request defect follows from the twelve stored 5xx outcomes. No runtime change, new writer, retry, grant, sampling change, probe change or backfill.",
+  "historical": {
+    "method": "Compared the case-file-research-evidence probe detail in both existing acceptance-state-verdict-<run>-1 artifacts. Both 2000-character tails retain diagnostics. No hosted queries or individual records.",
+    "before": {
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/50646719829",
+      "probe_revision": "6db7a371a04b82b6962c41cb53f0f67a8041f6c4",
+      "detail_sha256": "f22b7be01786be05a6a0fb7bdff3fcfb6177203ecc93d24c21a92a008a987b95",
+      "unknown": 12
+    },
+    "after": {
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/50715244078",
+      "probe_and_backend": "9dc10d434080966a4714e828a3810659685c4a7a",
+      "frontend": "7f026ba82688f979f13ee1602fe02a24e888c009",
+      "detail_sha256": "1d10f6781c4c379f6244750d4dfea1fdb81f2738f98db61f373cf231e24faff0",
+      "passed": false,
+      "empty_search_http_5xx": {"daily_cycle": 11, "meeting": 1},
+      "search_timeout": 0,
+      "truncated_groups": 0
+    },
+    "same_membership": {
+      "selected": 22,
+      "relevant": 10,
+      "rejected": 12,
+      "unknown_composer_release": 22,
+      "sample_sha256": "ac2997f89d84fcb564ec65f2c5734d83ae1ce7e9689c0dce4c8d320f61d30dc4",
+      "rejected_sample_sha256": "0cab5c702a204d8fa2f750d525f2eb35c962a9bf7314fdc057a9d12b03254705"
+    },
+    "interpretation": "#9095 identified a failure class for the same rejected sample. These are stored outcomes. The probe revision cannot date the original compositions. An opaque 500 can hide a database cancellation even with zero explicit owner timeouts.",
+    "known_incident": "https://github.com/ajoe734/pantheon/pull/8950 is a register note. It reports one 2026-12-14 10:02:03Z daily HTTP 500 at the 6 s retrieval limit. Its separate replay using a news vector cost 14.0 s cold, including 12.7 s lexical over 7161 matches and 1.1 s semantic, then 3.2 s warm. No authorized join to this sample. The raw HTML observation concerns source ingestion."
+  },
+  "code_path": {
+    "comparison": "48d262526 and the 2026-12-14 source reference 3f3aba83ce agree on case_file.py and Search main, gateway, pg_retrieval and pg_store. These are reference revisions only. To 9dc10d434080 the latter four files change only served request and log receipt handling (#9006). The composer later improved question construction, excerpt selection and error retention. git diff --exit-code 9dc10d434080 9141763a87 -- services/knowledge/case_file.py services/search services/persona/persona_cycle_controller.py services/consultation/meetings.py returned 0.",
+    "requests": "persona_cycle_controller._cycle_decision selects weight_change or research_demand. CycleOwners.case_file uses the packet as session and event. consultation/meetings.py uses consult with a meeting-prefixed session and the meeting event. _evidence builds the query, keyword terms, tenant, reader grants, hybrid top 8, citations and the six research types for POST /api/search/v2/query. The tests bridge urllib to TestClient with offline issuer claims and assert one POST.",
+    "query": "Schema middleware precedes authentication. _query_search refreshes the streaming view and resolves context. SearchGateway uses PostgresRetrievalBackend.search directly for hybrid, with eligibility before lexical and semantic ranking, then tenant-scoped validation of object, item and bundle. Streaming refresh does no scan. Each scoped read and the ranking SQL use a 6000 ms statement limit. The composer default is 8 s per HTTP call. _record_served_query follows response construction, including for zero hits.",
+    "controls": {
+      "200": "Cited hits yield ok. A complete empty response yields empty / search_no_results.",
+      "403": "A different tenant is refused before retrieval and evidence point reads.",
+      "500": "Uncaught QueryCanceled on retrieval or a streaming point read yields unavailable / search_gateway:http_500. Other unhandled server errors can share this status.",
+      "501": "SearchCapabilityUnavailableError covers activation, missing capabilities and served query log failures. Verified unavailable embedding and failed log controls.",
+      "503": "Schema readiness middleware closes the route. A simulated schema timeout retains the timeout marker. The separate citation resolve route's repository 503 handler does not wrap query."
+    }
+  },
+  "isolated_experiments": {
+    "database": "Disposable PostgreSQL 16 with pgvector 0.8.0, real retrieval schema and RLS, offline deterministic 1024-dimensional vectors. No model quality or hosted latency inference.",
+    "point_reads": "test_case_search_with_pgvector_and_streaming_evidence uses a disposable source_evidence fixture and four indexed research documents. Each of three decisions logged zero hits before indexing and four served hits after. The committed test uses fixed lexical input independent of the image dictionary.",
+    "cancellation": "Additional isolated run using jieba 0.42.1 bundled dictionary plus TW terms and a test-only replay key. After the positive control for each decision, hold ACCESS EXCLUSIVE on search_retrieval_index and then separately source_ingest.source_evidence in a second transaction, with a 12 s idle transaction ceiling. Call _case_query with raise_server_exceptions=False, observe psycopg SQLSTATE and release each lock. Six cancellations at the unchanged read limit (6.03 to 6.06 s), all 57014 and 500 unavailable. Six logged responses with receipts (three empty and three nonempty), zero extra rows. Locks simulate expiry only. No evidence of historical lock contention.",
+    "cardinality": "Separate offline SQL fixture on 6a5b518e42 with unchanged backend, 11770 news index rows, 7080 name matches plus 81 code-only matches, first 3611 padded with 1700 seven-character tokens, 100 non-null vectors. Query from the 2330 weight_change subject returned 8 hits twice in 1.35 and 0.24 s including first tokenizer initialization. EXPLAIN ANALYZE showed 7161 lexical rows before the top 60 and an HNSW semantic scan. Shared buffers were warm. This tests fan-out only and cannot reproduce original content, vector distribution, disk latency or cache state."
+  },
+  "verification": {
+    "environment": "Checkout provisioner with --venv-dir below mktemp in TMPDIR. DSNs only for disposable fixtures. No deployment or shared data writes.",
+    "batches": [
+      {
+        "command": "python -m pytest -q --tb=short -rs services/search/tests/test_query_path_statements.py services/search/tests/test_governed_search_v2.py services/search/test_postgres_store.py services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_retrieval_activation.py services/search/tests/test_case_file_collector_grant.py",
+        "result": "117 passed, 2 skipped. Repeated after rebase. SOURCE_INGEST_TEST_POSTGRES_DSN and PANTHEON_RETRIEVAL_INTEGRATION_DSN set to disposable PG. Initial subset without activation fixture or DSN returned 501 in legacy test_http_api_v2_search_and_capabilities. test_retrieval_activation supplies the suite's explicit JSONL default and checks missing DSN fails closed.",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q services/search/tests/test_pg_retrieval.py --tb=short -rs",
+        "result": "15 passed, 9 skipped. Disposable retrieval and integration DSNs, initialized schema, jieba bundled dictionary, local production model unavailable.",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest.main for TestPostgresRetrievalBackend and test_e2e_eligibility_before_rank.py::{test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes,test_pg_incremental_pipeline_refreshes_bundle_correction_and_probe_verdicts} with pg_retrieval.LocalEmbeddingEngine replaced by _CountingEmbedder inside pytest.MonkeyPatch.context on disposable PG",
+        "result": "11 passed with fixture vectors. Covers the preceding 9 and 2 skips under simulation only.",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py acceptance/test_case_file_research_evidence.py --tb=short -rs",
+        "result": "81 passed, 45 subtests passed, 1 optional external Hindsight integration skipped.",
+        "exit_code": 0
+      }
+    ]
+  },
+  "residual_findings": [
+    "RC4 Search should retain the #8950 cold lexical cost risk. Minimum attribution evidence is an authorized aggregate over the same rejected membership joined by the owner to existing request records, grouped by original service revision, exact HTTP code, failing stage, exception category or SQLSTATE and cancellation reason, elapsed time and unmatched count. No raw IDs, queries, claims or excerpts needed. Successful query logs alone cannot identify cancellations.",
+    "To assess the slow plan, use a sanitized original plan with per-leg buffer reads and I/O timing, eligible and matched cardinalities and payload size distribution. No new business event is required. No change to #9109 demand classification."
+  ]
+}

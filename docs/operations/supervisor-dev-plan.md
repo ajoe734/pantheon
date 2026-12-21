@@ -1,6 +1,6 @@
 # Pantheon Dev 原卡工程計畫
 
-RC4 WP4.3 P1 授權本機共用 development-supervisor 在派工前修訂普通 Pantheon Dev 工程卡。模型提出工程決策，受信任的共用層持有原卡版本、選定交易和身分。原生模組只驗證及套用工程欄位。沒有新增 CLI、背景工作、派工器或 Human/Ops 權限。
+RC4 WP4.3 P1 授權本機共用 development-supervisor 在派工前修訂普通已註冊 Dev 工程卡（`pantheon` 與 `execute_plans`）。模型提出工程決策，受信任的共用層持有原卡版本、選定交易和身分。原生模組只驗證及套用工程欄位。沒有新增 CLI、背景工作、派工器或 Human/Ops 權限。
 
 ## 呼叫順序
 
@@ -26,8 +26,8 @@ apply_dev_plan(
 
 | 欄位 | 語意與限制 |
 | --- | --- |
-| `artifacts` | 完整無重複路徑清單。保留 required_artifacts 與既有部署證據。新增項為確切的 Pantheon 檔案，允許尚未建立的檔案。排除路徑指令、萬用字元、目錄、符號連結、受保護狀態及其他任務的證據。既有授權路徑可原樣保留。 |
-| `depends_on` | 完整清單，最多 256 筆。沿用既有 track，新邊預設須 terminal 完成，依原生格式省略 track 覆寫。僅可移除原生 resolver 在指定 track 已判定滿足的邊。缺失、撤回或尚未滿足的義務不可推定完成。 |
+| `artifacts` | 完整無重複路徑清單。保留 required_artifacts 與既有部署證據。維持單卡單倉，新增項為該倉庫的確切檔案，允許尚未建立的檔案（`scope_request=True` 僅放行 checkout 既有實體檔）。排除路徑指令、萬用字元、目錄、符號連結、受保護狀態、倉庫別名及其他任務的證據。既有授權路徑可原樣保留。 |
+| `depends_on` | 完整清單，最多 256 筆。沿用既有 track，新邊須屬於已註冊 Dev 倉庫（`pantheon`／`execute_plans`，`environment=dev`、`target_branch=dev`），預設須 terminal 完成，依原生格式省略 track 覆寫。僅可移除原生 resolver 在指定 track 已判定滿足的邊。缺失、撤回或尚未滿足的義務不可推定完成。 |
 | `brief` | 新增工程補述，完整保留原文與歷次補述，合計最多 16 KiB UTF-8。 |
 | `next` | 下一個工程步驟，最多 6000 字元，沿用原生文字大小限制。保留人工暫停的 todo 指示。 |
 
@@ -52,9 +52,43 @@ apply_dev_plan(
 
 一般 Dev 來源保留 dev_bridge 全部欄位、原始路由、目標、驗收與執行資源。已治理的角色調整不會改寫原始簽署身分。允許修訂頂層工程範圍及相依。受治理的工具授權不允許超出已簽署路徑。paper、live、資金、外部及敏感類別不得透過本介面變更。原生 worker 仍按現有身分、等待與執行規則派工。
 
-新增檔案不能取得倉庫管理、工作流、派工、儲存、部署及敏感服務控制權。scripts 下只開放直屬或 tests 下的一般 Python 測試。禁止以倉庫別名繞過路徑檢查。路徑檢查無法判斷任意程式內容或文字的實際作用，仍須經範圍檢查、獨審及 CI。
+新增檔案不能取得倉庫管理、工作流、派工、儲存、部署及敏感服務控制權。禁止以倉庫別名繞過路徑檢查。路徑檢查無法判斷任意程式內容或文字的實際作用，仍須經範圍檢查、獨審及 CI。
 
 原始封包的 `read_dev_bridge_materialized_batch` 會逐項比對頂層 artifacts 和 depends_on。工程修訂後重播原封包可能報 immutable task-spec mismatch。這項原生驗證保持嚴格，回讀計畫須使用 V2 和修訂稽核，不得藉重播覆寫原卡。此相容性問題交由協調端追蹤。
+
+## 原卡請求補列 BFF 與腳本（WP-U1、WP-U2）
+
+只有一般 Pantheon Dev 任務的現任 owner 可透過既有 `blocker <task-id> <reason> Human/Ops artifact-contract <paths...>` 提出請求。共用層驗證解除依據後，在原交易呼叫 `apply_dev_plan(..., resolve_scope=True)`。原生層要求單一開放 blocker、同一世代、無重複的 `requested_artifacts` 與新增集合完全一致。只可保留原契約並補列 checkout 中既有的實體檔案，可同時更新 `next`。一般背景修訂、文字求助或退修補件都不能藉此增加控制面或腳本檔案。
+
+| 新增路徑 | 每個檔案須分別提出的依據 |
+| --- | --- |
+| `services/control-plane/bff/**/test_*.py` | 原契約已有 BFF 檔案。L02 的 `agora/trading_room/paper_book_readback.py` 可補列 BFF 的 `tests/test_agora_paper_book_readback.py`。 |
+| BFF 其他非敏感檔案 | 與原檔同一父目錄，限現有的 Python、JSON、Markdown、SQL 類型。G03 的 `agora/trading_data/factor_executor.py` 可補同目錄的 `router.py`，不能擴至其他子領域或服務。 |
+| `scripts/*.py` 直屬檔案 | `test_x.py` 對應原契約的 `scripts/x.py`，或原始 `brief`／`acceptance` 明列完整路徑，或原檔和新增檔之間有任一方向的靜態直接引用。P10 同批新增清理腳本與測試時，兩者均須有原卡依據。 |
+
+原檔必須是修訂前已授權的實體檔案。目錄、萬用字元、符號連結、同批新增檔、工程補述、`next` 及 blocker 文字均不提供歸屬證明。每筆交易只讀取一次各個需要分析的 Python 檔案，單檔上限 1 MiB。以語法樹辨識絕對 import 和完整字串路徑，不載入或執行任務程式。動態組合、註解或無法解析的原始碼不提供證明。
+
+下列排除條件優先於上述歸屬證明。
+
+- 任一層路徑含 `auth`（含 `oauth`）、`token`、`credential`、`secret`、`permission`、`rbac`、`signing`，不分大小寫，含測試。倉庫控制檔、套件清單及部署檔仍受保護。
+- 保留 broker、capital、execution、governance、deployment、dev-paper-principal-issuer、runtime-manager、paper_fleet_reconciler 及 runtime 認證檔的限制。BFF 的 auth、governance、admin 與資金、下單及部署控制檔也不能自動補列。
+- 排除 shell、子目錄（含 `scripts/git/`）、`ai_status.py`、`disposable_container.py`、部署、補償、發布、租約、派工、CI 控制、任務狀態及含 supervisor、bridge、grant 的腳本。
+
+通過原有 CAS、簽署範圍、相依、寫入衝突及 runtime 檢查後，原生層在同一筆修訂中恢復 `in_progress`、解除該 blocker 並將世代加一。任一新增檔被拒絕或稽核緩衝失敗，整批不生效。此變更沒有修改現役 supervisor 設定、安裝版本或使用者權限。
+
+## 已註冊 execute-plans Dev 倉庫與 Anchor PR 補範圍（WP-U3、WP-U4）
+
+原生 `dev_plan.py` 已將硬編碼的 `pantheon` 檢查改為讀取 live config 中 `coordination.repositories` 已註冊且滿足 `default_branch="dev"` 與 `environment="dev"`、`target_branch="dev"` 的白名單倉庫（`pantheon` → `ajoe734/pantheon`、`execute_plans` → `ajoe734/execute-plans`）。未明確宣告 `coordination.repositories` 時維持僅 `pantheon` 可用，確保既有設定相容。
+
+- **單卡單倉不變量**：每一筆既有 `artifacts`、擬議 `artifacts` 與新增 `depends_on` 來源任務，均須嚴格解析為同一已註冊 Dev 倉庫（`pantheon` 或 `execute_plans`），拒絕省略 `target_repo` 時混用 `execute-plans:` 與 `pantheon:`／裸路徑，亦拒絕省略頂層 `target_repo` 之非 Pantheon 任務補列未加前綴的裸路徑，並拒絕重複的倉庫相對路徑。`_validate_writers` 依規範 registry 倉庫 ID 與相對路徑正規化所有未終結任務，涵蓋冒號、斜線、舊別名（`execute_plans:`、`frontend-checkout:`）與裸路徑形式，並正規化舊式 `target_repo` 別名（`frontend-checkout`、`execute_plans`、`ajoe734/execute-plans` 與 `+`／`,` 多倉字串），遇到歸屬不明或無法辨識的倉庫則採 fail-closed 拒絕重疊寫入。跨倉相依僅允許已註冊且目標分支為 `dev` 的任務。
+- **`execute-plans` 專屬路徑護欄（`_check_new_file_execute_plans`）**：
+  - 永久禁止自動擴充（不論是否為 `scope_request`）：所有隱藏檔與目錄（含 `.github/**`、`.env*`、`.git/**`）、`bin`/`config`/`deploy`/`env`/`ops`/`dependencies`/`tools`/`scripts`/`public` 目錄、`package*.json`、`pnpm-lock.yaml`、`yarn.lock`、`bun.lock*`、`npm-shrinkwrap.json`、`vite.config.*`、`tsconfig*.json`、`playwright.config.*`、`vitest.config.*`、`eslint.config.*`、`Dockerfile*`、`docker-compose*`、`AGENTS.md`、`CODEOWNERS`、`cloudbuild.yaml`，以及路徑任一層含 `auth`（含 `oauth`）、`token`、`credential`、`secret`、`permission`、`rbac`、`signing`、`broker`、`capital`、`execution`、`governance`、`deploy`、`live_order`／`live-order`（不分大小寫）。
+  - 僅在 `scope_request=True` 且具有結構化 `requested_artifacts` 時，允許補列 checkout 既有實體檔：與既有 `artifacts` 同功能子樹下的 `src/**/*.ts`／`src/**/*.tsx`（`__tests__` 自動歸屬其父目錄，頂層 `src/*` 不得擴入子目錄），或 `e2e/*.spec.ts`（原契約已含 `e2e/` 檔案，或原始 `brief`／`acceptance` 已明列完整路徑）。
+- **Anchor／WIP PR 補範圍（WP-U4）**：當任務處於 `blocked`、`waiting_for == "Human/Ops"`、具 `github_review_bridge` 且僅在 `resolve_scope=True` 時，若符合以下條件，可於單一原子交易補列檔案、解除 blocker、恢復 `in_progress` 並遞增 `generation`：
+  - 無進行中 `review_decision_intent`、無 `integration_receipt`，亦無 `review_binding`、`delivery_binding`、`approved_head`、`review_file`、`manual_hold`、`operator_hold` 等保留綁定。
+  - `github_review_bridge` 必須為未審查的 anchor／WIP PR：`mode != "pull_request_review"`、`decision` 為空／`anchor`／`wip`、無 `github_review_id`／`review_proof_ref`／`intent_nonce`、倉庫與 `base="dev"` 相符、`head_branch` 匹配任務分支、選填 `head_sha` 為 40 位十六進位小寫，且 `pr` 或 `pr_number` 為正整數。
+  - 交易全程嚴格保留 `github_review_bridge` 不可變性；若修訂後值改變或出現於 `dev_plan_revised` diff，立即拒絕。
+- **跨層追蹤**：外部 `~/.local/share/development-supervisor/active/board.py` 對應調整（含其 `REGISTERED_DEV_REPOS` 與 Pantheon 回傳的 `execute_plans` 規範鍵名對齊）不屬於 Pantheon repo 變更範圍，另外追蹤。
 
 ## 稽核、回讀與回滾
 
@@ -66,11 +100,11 @@ apply_dev_plan(
 
 ```sh
 adapter=$(mktemp -d)
-cp "$HOME/.local/share/development-supervisor/active/"{board,plan}.py "$adapter/"
-AI_NAME=Codex DEV_PLAN_BOARD_DIR="$adapter" timeout 90 \
-  .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_dev_plan.py
+cp "$HOME/.local/share/development-supervisor/active/"*.py "$adapter/"
+AI_NAME=Codex2 DEV_PLAN_BOARD_DIR="$adapter" timeout 150 \
+  .venv-pantheon/bin/python3 -m pytest -q -rs .orchestrator/rewrite/test_dev_plan.py
 ```
 
-外部測試從隔離副本載入既有 board.py，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。受阻案例新增三個檔案，第三個檔案落在已合併卡的目錄內。缺少 blocker 處理證據、對方缺合併收據或仍有排隊事件時交易失敗，不留下修訂或恢復紀錄。條件滿足時，共用層處理恢復，原生與共用層分別記錄工程修訂和狀態轉移，世代只增加一次。未指定目錄時略過五項共用層整合測試。CI、獨審與原生安裝仍須分別確認。
+外部測試從隔離副本載入既有 board.py 與相依模組，以暫存 Git 根目錄、獨立設定、V2 journal、runtime 和日誌執行 callback 及已派送簽署卡的完整 board.commit。受阻案例新增三個檔案，第三個檔案落在已合併卡的目錄內。缺少 blocker 處理證據、對方缺合併收據或仍有排隊事件時交易失敗，不留下修訂或恢復紀錄。條件滿足時，共用層處理恢復，世代只增加一次。未指定目錄時略過共用層整合測試。歷史重現需在暫存副本加入 #9057 前的 `pre_9057.py`，舊版 board 測試須另開程序，僅設定 `DEV_PLAN_LEGACY_BOARD_DIR`。CI、獨審與原生安裝仍須分別確認。
 
 無定時執行，無產品主機寫入。開發端每次成功操作新增一筆既有活動事件，事件內容上限 1 MiB，另有既有封裝與 V2 差異紀錄。每日 N 次即 N 筆，內容最多 N MiB，零次為零。沒有新增檔案類型或保留副本。既有活動日誌預設 5 MiB 觸發輪替、保留最近 1000 行，歸檔和 V2 journal 仍由既有保留流程管理，沒有新增自動刪除或總量硬上限。隔離資料由測試暫存目錄管理。

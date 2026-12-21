@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("research-orchestrator")
@@ -1340,12 +1340,37 @@ def _build_alpha_replication_entry(
     }
 
 
+def _approved_template_receipts(demands):
+    for demand in demands:
+        attempts = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
+        for receipt in attempts.values():
+            if not isinstance(receipt, dict):
+                continue
+            reg = receipt.get("registration")
+            artifact = receipt.get("artifact")
+            if not isinstance(reg, dict) or reg.get("status") != "approved" or not isinstance(artifact, dict):
+                continue
+            spec_id = str(reg.get("source_strategy_spec_id") or (artifact.get("lineage") or {}).get("source_strategy_spec_id") or "").strip()
+            if spec_id:
+                yield spec_id, demand, reg, artifact
+
+
 @app.get("/api/research-orchestrator/alpha-replication/entries")
 def list_alpha_replication_entries(
     tenant_id: str = Depends(_authenticated_alpha_replication_tenant),
+    response: Response = None,
 ) -> List[Dict[str, Any]]:
     """Return every replication admission of the authenticated tenant joined with its queue entry."""
-    admissions = list(alpha_replication_admission_store.list_admissions(tenant_id=tenant_id))
+    active_dir = Path(ALPHA_REPLICATION_DATA_DIR)
+    include_active = active_dir != alpha_replication_admission_store._data_dir
+    try:
+        expected_specs, admissions = alpha_replication_admission_store.tenant_snapshot(tenant_id)
+        if include_active:
+            specs, extra = ReplicationAdmissionStore(active_dir).tenant_snapshot(tenant_id)
+            expected_specs.update(specs)
+            admissions.extend(extra)
+    except ValueError as exc:
+        raise _incomplete_source() from exc
     queue_store = (
         alpha_replication_queue
         if getattr(alpha_replication_queue, "_data_dir", None)
@@ -1353,10 +1378,11 @@ def list_alpha_replication_entries(
         else AlphaReplicationQueue(alpha_replication_admission_store._data_dir)
     )
     queue_entries = list(queue_store.list_all())
-    active_dir = Path(ALPHA_REPLICATION_DATA_DIR)
-    if active_dir != getattr(alpha_replication_admission_store, "_data_dir", None):
-        admissions.extend(ReplicationAdmissionStore(active_dir).list_admissions(tenant_id=tenant_id))
+    if include_active:
         queue_entries.extend(AlphaReplicationQueue(active_dir).list_all())
+
+    demands = research_demand_store.list(tenant_id)
+    expected_specs.update(spec for spec, *_ in _approved_template_receipts(demands))
 
     queue_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
     for entry in queue_entries:
@@ -1382,42 +1408,88 @@ def list_alpha_replication_entries(
         queue_entry = queue_by_key.get((adm_tenant, spec_id))
         results.append(_build_alpha_replication_entry(admission, queue_entry))
 
-    for demand in research_demand_store.list(tenant_id):
-        attempts = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
-        for receipt in attempts.values():
-            if not isinstance(receipt, dict):
-                continue
-            reg = receipt.get("registration")
-            artifact = receipt.get("artifact")
-            if not isinstance(reg, dict) or reg.get("status") != "approved" or not isinstance(artifact, dict):
-                continue
-            spec_id = str(reg.get("source_strategy_spec_id") or (artifact.get("lineage") or {}).get("source_strategy_spec_id") or "").strip()
-            if not spec_id or spec_id in seen_specs:
-                continue
-            seen_specs.add(spec_id)
-            adm = {
-                "admission_id": reg.get("admission_id") or f"adm-tpl-{spec_id}",
-                "tenant_id": tenant_id,
-                "persona_id": demand.get("persona_id"),
-                "demand_ref": demand.get("demand_id"),
-                "strategy_spec_id": spec_id,
-                "strategy_id": artifact.get("strategy_id"),
-                "spec_version": artifact.get("version"),
-                "checksum": reg.get("checksum"),
-                "approval_decision_id": reg.get("approval_decision_id"),
-                "requested_by": "persona-pool-cycle",
-                "review_ref": f"review://{reg.get('approval_decision_id')}",
-                "mode": "initial",
-                "status": "admitted",
-            }
-            results.append(_build_alpha_replication_entry(adm, {**adm, "status": "completed"}))
+    for spec_id, demand, reg, artifact in _approved_template_receipts(demands):
+        if spec_id in seen_specs:
+            continue
+        seen_specs.add(spec_id)
+        adm = {
+            "admission_id": reg.get("admission_id") or f"adm-tpl-{spec_id}",
+            "tenant_id": tenant_id,
+            "persona_id": demand.get("persona_id"),
+            "demand_ref": demand.get("demand_id"),
+            "strategy_spec_id": spec_id,
+            "strategy_id": artifact.get("strategy_id"),
+            "spec_version": artifact.get("version"),
+            "checksum": reg.get("checksum"),
+            "approval_decision_id": reg.get("approval_decision_id"),
+            "requested_by": "persona-pool-cycle",
+            "review_ref": f"review://{reg.get('approval_decision_id')}",
+            "mode": "initial",
+            "status": "admitted",
+        }
+        results.append(_build_alpha_replication_entry(adm, {**adm, "status": "completed"}))
+
+    if (len(results) != len(expected_specs)
+            or {row["strategy_spec_id"] for row in results} != expected_specs
+            or any(row["tenant_id"] != tenant_id for row in results)):
+        raise _incomplete_source()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(len(expected_specs))
     return results
+
+
+def _incomplete_source() -> HTTPException:
+    return HTTPException(status_code=503, detail="Incomplete research source read")
+
+
+def _ownership(row: Dict[str, Any], id_field: str) -> tuple:
+    # Preserve raw stamps for comparison, including absent ownership. Resolving
+    # a legacy run's tenant requires the separately authorized joint capture.
+    nested = row.get("constraints" if id_field == "task_id" else "parameters")
+    stamps = tuple((part.get("tenant_id"), part.get("tenantId")) if isinstance(part, dict) else None
+                   for part in (row, nested, row.get("metadata")))
+    return (row.get("task_id") if id_field == "run_id" else None, stamps)
+
+
+def _source_index(id_field: str, *sources: Mapping[str, Any]) -> Dict[str, tuple]:
+    """Freeze source identities before filtering or projecting any records."""
+    index = {}
+    for records in sources:
+        for key, row in records.items():
+            if key in index or not isinstance(row, dict):
+                raise _incomplete_source()
+            index[key] = _ownership(row, id_field)
+    return index
+
+
+def _check_source_rows(index: Dict[str, tuple], rows: List[Dict[str, Any]], id_field: str) -> None:
+    if len(rows) != len(index):
+        raise _incomplete_source()
+    for row in rows:
+        key = row.get(id_field, row.get("id"))
+        if not isinstance(key, str) or index.pop(key, None) != _ownership(row, id_field):
+            raise _incomplete_source()
+
+
+def _source_rows(records: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    return [row for row in records.values() if isinstance(row, dict)]
 
 
 @app.get("/api/research-orchestrator/tasks")
 def list_tasks(status: Optional[str] = Query(default=None)) -> List[Dict[str, Any]]:
-    tasks = store.list_tasks() + _list_collector_query_plan_tasks()
-    return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()] if status else tasks
+    try:
+        records = store.task_snapshot()
+        plans = query_plan_store.task_snapshot()
+    except ValueError as exc:
+        raise _incomplete_source() from exc
+    # No authenticated export tenant on this route. Only consume totals
+    # internally, never expose the combined count in response headers.
+    expected = _source_index("task_id", records, plans) if not status else None
+    tasks = _source_rows(records) + _list_collector_query_plan_tasks(_source_rows(plans))
+    if expected is not None:
+        _check_source_rows(expected, tasks, "task_id")
+        return tasks
+    return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()]
 
 
 # --- PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: governed market snapshot owner read ---
@@ -4177,9 +4249,9 @@ def _project_collector_query_plan_task(
         return dict(task)
 
 
-def _list_collector_query_plan_tasks() -> List[Dict[str, Any]]:
+def _list_collector_query_plan_tasks(plans: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     demands_by_tenant: Dict[str, List[Dict[str, Any]]] = {}
-    return [_project_collector_query_plan_task(task, demands_by_tenant) for task in query_plan_store.list_tasks()]
+    return [_project_collector_query_plan_task(task, demands_by_tenant) for task in plans]
 
 
 def _get_collector_query_plan_task(task_id: str) -> Optional[Dict[str, Any]]:
@@ -4340,6 +4412,15 @@ def list_runs(
     (verified bearer bound to ``X-Tenant-Id``), newest first by (created_at, run_id), as
     ``{items, count, limit, order, next_cursor}``; only runs stamped with the tenant.
     """
+    if limit is None and not cursor and not task_id and not status:
+        try:
+            records = store.run_snapshot()
+        except ValueError as exc:
+            raise _incomplete_source() from exc
+        expected = _source_index("run_id", records)
+        rows = _source_rows(records)
+        _check_source_rows(expected, rows, "run_id")
+        return rows
     matches = (
         r for r in store.list_runs()
         if (not task_id or r.get("task_id") == task_id)

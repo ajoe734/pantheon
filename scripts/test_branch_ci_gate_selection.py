@@ -29,7 +29,8 @@ STEP_NAMES = (
 
 WORKFLOW_CONTRACT_STEP_NAME = "Verify workflow contract"
 EXPECTED_CONTRACT_TEST_COMMAND = (
-    "python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision"
+    "python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision\n"
+    "python3 -m pytest -q scripts/test_branch_ci_postgres_images.py"
 )
 TENANT_FALLBACK_AUDIT_STEP_NAME = "BFF tenant fallback audit gate"
 EXPECTED_TENANT_FALLBACK_AUDIT_COMMAND = (
@@ -268,11 +269,27 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         for flag in ("--deselect", "--ignore", " -k ", " -m ", "--lf"):
             self.assertNotIn(flag, pytest_args)
 
-    def test_smoke_job_has_healthchecked_postgres_service(self) -> None:
-        postgres = self.smoke_job.get("services", {}).get("postgres")
-        self.assertIsNotNone(postgres, "smoke job must define a postgres service")
-        self.assertIn("--health-cmd", postgres.get("options", ""))
-        self.assertIn("5432:5432", [str(p) for p in postgres.get("ports", [])])
+    def test_smoke_database_steps_share_the_same_docs_gate_after_reader_guard(self) -> None:
+        self.assertNotIn("services", self.smoke_job)
+        self.assertEqual(self.smoke_job["runs-on"], "ubuntu-24.04")
+        names = [s.get("name") for s in self.smoke_steps]
+        reader = names.index("Build-input reader inventory guard")
+        self.assertNotIn("if", self.smoke_steps[reader])
+        self.assertTrue(self.smoke_steps[reader]["continue-on-error"])
+        self.assertLess(names.index("Classify docs-only change"), reader)
+        previous = reader
+        for name in ("Start isolated Smoke PostgreSQL", SOURCE_INGESTION_STEP_NAME,
+                     COMPOSE_CONTRACT_STEP_NAME, "Stop isolated Smoke PostgreSQL"):
+            index = names.index(name)
+            self.assertGreater(index, previous)
+            previous = index
+            step = self.smoke_steps[index]
+            self.assertEqual(step["if"], DOCS_ONLY_GATE)
+            self.assertNotIn("continue-on-error", step)
+        dsn = "postgresql://pantheon:pantheon@localhost:5432/source_ingest_test"
+        for name, key in ((SOURCE_INGESTION_STEP_NAME, "SOURCE_INGEST_TEST_POSTGRES_DSN"),
+                          (COMPOSE_CONTRACT_STEP_NAME, "DATABASE_URL")):
+            self.assertEqual(self.smoke_steps[names.index(name)]["env"][key], dsn)
 
     def test_root_requirements_include_psycopg(self) -> None:
         text = (WORKFLOW_PATH.parents[2] / "requirements.txt").read_text(encoding="utf-8")

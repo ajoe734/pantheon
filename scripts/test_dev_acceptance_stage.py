@@ -2712,7 +2712,14 @@ def test_state_reasons_survive_real_subprocess_clipping(tmp_path, name, exit_cod
     assert row["detail"] == output.replace(secret, "[redacted]")[-2000:]
     assert "private" not in json.dumps(verdict)
     if exit_code == 77:
-        assert row["status"] == "skipped" and verdict["acceptance"] == "passed" and not verdict["failed"]
+        assert (
+            row["status"] == "skipped"
+            and verdict["acceptance"] == "pending"
+            and verdict["pendingReason"] == "all_probes_skipped"
+            and verdict["pendingDetail"]
+            and verdict["skipped"] == [{"id": row["id"], "owner": row["owner"], "exit_code": 77}]
+            and not verdict["failed"]
+        )
     else:
         assert row["status"] == verdict["acceptance"] == "failed" and verdict["failed"] == [row]
 

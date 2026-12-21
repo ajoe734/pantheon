@@ -127,3 +127,74 @@ def test_concurrent_writers_are_never_broken(tmp_path):
         assert not errors, errors
         json.loads(path.read_text())
         assert not [n for n in _files(tmp_path) if n.startswith(path.name) and n.endswith(".tmp")]
+
+
+def test_local_sweep_requires_exact_owner_age_and_exclusive_writer_lock(tmp_path, monkeypatch):
+    import fcntl
+    import time
+    from scripts.measure_hosted_storage import sweep_local_temp
+
+    now = 1_797_811_200 * 10**9
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    day = 86400 * 10**9
+    ledger = "rb-d16978f8faaa402090d9f8d3fb04936d-05e2ae7da5a3.json"
+    book = ledger + ".lifecycle-outbox.json.member-books.json"
+    for directory, name, lock, token in (
+        ("paper-performance", book, book + ".lock", HEX),
+        ("incidents", "incidents.json", ".incidents.json.lock", HEX),
+        ("reconciliation-drift", "work_claims.json", ".work_claims.json.lock", "w1_r3t5y"),
+        ("evolution", "decisions.json", ".decisions.json.lock", "v7_4rt63"),
+        ("governance", "freeze_orders.json", ".freeze_orders.json.flock", HEX),
+    ):
+        root = tmp_path / directory
+        root.mkdir()
+        target = root / name
+        target.write_text("{}")
+        temp = root / f".{name}.{token}.tmp"
+        temp.write_text("partial")
+        os.utime(temp, ns=(now - 2 * day,) * 2)
+        os.utime(target, ns=(now - day,) * 2)
+
+        def check():
+            return sweep_local_temp(target, temp.name, apply=True)
+
+        assert check() == "busy_or_unavailable"  # no owner lock
+        with (root / lock).open("w") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            assert check() == "busy_or_unavailable"
+        os.utime(temp, ns=(now - day,) * 2)
+        assert check() == "recent"
+        os.utime(temp, ns=(now - 2 * day,) * 2)
+        os.utime(target, ns=(now - 3 * day,) * 2)
+        assert check() == "possible_recovery"
+        os.utime(target, ns=(now - day,) * 2)
+        assert sweep_local_temp(target, temp.name) == "eligible"
+        assert temp.read_text() == "partial"
+        assert sweep_local_temp(target, "../" + temp.name, apply=True) == "unknown_sibling"
+        assert sweep_local_temp(root / "unknown.json", temp.name, apply=True) == "unknown_owner"
+        with temp.open("r") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            assert check() == "busy_or_unavailable"
+        assert check() == "removed"
+        assert not temp.exists() and target.read_text() == "{}"
+        temp.symlink_to(target)
+        assert check() == "unsafe_identity" and temp.is_symlink()
+    for name in (ledger, ledger + ".lifecycle-outbox.json", "paper-account-123.json"):
+        target = tmp_path / "paper-performance" / name
+        assert sweep_local_temp(target, name + ".tmp", apply=True) == "unknown_owner"
+
+
+def test_reconciliation_writer_never_truncates_a_retained_temp_or_link(tmp_path):
+    store = store_mod.ReconciliationDriftStore(tmp_path)
+    target = store.work_claims_path
+    temp = target.with_name(target.name + ".tmp")
+    temp.write_text("possible recovery")
+    with store._locked(target):
+        store._write_map_locked(target, {"a": {}})
+    assert temp.read_text() == "possible recovery"
+    temp.unlink()
+    temp.symlink_to(target)
+    with store._locked(target):
+        store._write_map_locked(target, {"b": {}})
+    assert temp.is_symlink()
+    assert json.loads(target.read_text()) == {"b": {}}

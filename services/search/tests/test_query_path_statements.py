@@ -11,17 +11,24 @@ injected clock; the hosted-shape rows are the research rows the case files actua
 """
 from __future__ import annotations
 
+import io
+import json
 from typing import Any, Sequence
+from unittest.mock import Mock
+from urllib.error import HTTPError
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from services.knowledge import case_file as cf
 from services.knowledge.evidence import InMemoryEvidenceRepository
-from services.search import pg_store
+from services.search import pg_retrieval, pg_store
 from services.search.filters import (
     INDEX_WRITE_STATEMENT_TIMEOUT_MS,
     QUERY_READ_STATEMENT_TIMEOUT_MS,
     SearchAccessContext,
+    SearchCapabilityUnavailableError,
     SearchFilters,
     SearchRequest,
 )
@@ -29,6 +36,8 @@ from services.search.gateway import SearchGateway
 from services.search.main import JsonlMaterializedIndexStore, create_app
 from services.search.pg_retrieval import RetrievalHitItem
 from services.search.tests.test_e2e_eligibility_before_rank import _seed_doc
+from services.search.tests.test_index_one_active_row_per_page import _CountingEmbedder
+from services.search.tests.test_index_one_active_row_per_page import dsn as pgvector_dsn  # noqa: F401 - fixture
 
 TENANT = "tenant-dev"
 LICENSE_BODY = {"redistribution_allowed": False, "attribution_required": True, "attribution": "public web collector"}
@@ -167,12 +176,12 @@ def stack(tmp_path, monkeypatch):
     backend = _Backend([ko_id for ko_id, *_ in ROWS])
     materialize_path = tmp_path / "m.jsonl"
 
-    def build(*, clock=None) -> TestClient:
+    def build(*, clock=None, raise_server_exceptions=True) -> TestClient:
         return TestClient(create_app(
             index_store_path=tmp_path / "i.jsonl", evidence_store_path=tmp_path / "e.jsonl",
             materialize_store_path=materialize_path, pipeline_store_path=tmp_path / "p.jsonl",
             durable_index_only=True, retrieval_backend=backend, evidence_repository=repo, clock=clock,
-        ))
+        ), raise_server_exceptions=raise_server_exceptions)
 
     return table, backend, build, materialize_path
 
@@ -187,6 +196,153 @@ def _only_point_reads(table: _EvidenceTable) -> None:
             continue
         assert flat == point_read, f"query path ran a statement that is not a point read by record id: {flat}"
         assert params in {key for key in table.rows}, f"point read of an unknown id: {params}"
+
+
+@pytest.fixture()
+def case_reader(monkeypatch):
+    """Exercise the shared persona Search reader with isolated test claims."""
+    from services.search.tests.test_case_file_collector_grant import SECRET, _issued
+
+    monkeypatch.setenv("PANTHEON_SEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_SECRET", SECRET)
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_ISSUER", "dev-issuer")
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_AUDIENCE", "dev-aud")
+    token, _ = _issued()
+    return cf.Owners(search=cf.OwnerEndpoint("http://search.invalid", token))
+
+
+def _case_query(client, monkeypatch, case_reader, decision, *, tenant=TENANT):
+    """Bridge only urllib transport so the composer and the route own both wire formats."""
+    if decision == "consult":
+        subject = cf.Subject(decision, "p1", tenant, "MT-2", question="鴻海 2317 近期營收如何?")
+        caller = cf.Caller("consultation-svc", ("consultation_session",), "meeting-mtg-1", source_event_id="mtg-1")
+        terms = ["鴻海", "2317"]
+    else:
+        subject = cf.Subject(decision, "p1", tenant, "daily_learning_paper_momentum",
+                             underlyings=("2330",), member_artifact_refs=("reg-1",) if decision == "weight_change" else ())
+        caller = cf.Caller("persona_cycle_controller", ("persona_session",), "packet-1",
+                           persona_id="p1", source_event_id="packet-1")
+        terms = ["台積電", "2330"]
+
+    statuses = []
+
+    def send(request, timeout):
+        assert request.method == "POST" and request.selector == "/api/search/v2/query"
+        assert request.get_header("X-tenant-id") == tenant
+        assert timeout == cf.search_timeout_seconds()
+        body = json.loads(request.data)
+        assert body["caller_decision_type"] == decision and body["source_event_id"] == caller.source_event_id
+        assert body["request_id"] == body["trace_id"] == f"case-file-{caller.session_id}"
+        assert body["keyword_terms"] == terms
+        assert body["query"] == (f"Recent news, filings and research about {terms[0]} ({terms[1]})"
+                                 + (f": {subject.question}" if subject.question else ""))
+        assert body["retrieval_mode"] == "hybrid" and body["purpose"] == "decision_case_file"
+        assert body["top_k"] == 8 and body["require_citations"] is True
+        assert body["source_types"] == list(cf.CASE_FILE_SEARCH_SOURCE_TYPES)
+        assert body["access_context"]["tenant_id"] == body["workspace_id"] == tenant
+        response = client.post(request.selector, content=request.data, headers=dict(request.header_items()))
+        statuses.append(response.status_code)
+        stream = io.BytesIO(response.content)
+        if response.is_error:
+            raise HTTPError(request.full_url, response.status_code, response.reason_phrase, response.headers, stream)
+        return stream
+
+    monkeypatch.setattr(cf.urllib.request, "urlopen", send)
+    group = cf._Group("evidence")
+    budgets = cf.Budgets()
+    cf._evidence(subject, caller, case_reader, budgets, group)
+    (status,) = statuses  # exactly one POST even on failure
+    return status, group.render(budgets, with_search=decision == "consult")
+
+
+@pytest.mark.parametrize("decision", ["weight_change", "research_demand", "consult"])
+@pytest.mark.parametrize("outcome", ["hit", "empty", "foreign", "retrieval", "evidence", "capability", "log", "schema"])
+def test_case_search_outcomes(stack, case_reader, monkeypatch, decision, outcome):
+    table, backend, build, _ = stack
+    target = "news-2317-1" if decision == "consult" else "news-2330-1"
+    backend.ordered_ids = [] if outcome == "empty" else [target]
+    failure = Mock(side_effect=psycopg.errors.QueryCanceled("canceling statement due to statement timeout"))
+    if outcome in ("retrieval", "capability"):
+        if outcome == "capability":
+            failure.side_effect = SearchCapabilityUnavailableError("Local embedding engine is unavailable")
+        monkeypatch.setattr(backend, "search", failure)
+    elif outcome == "evidence":
+        monkeypatch.setattr(pg_store.PostgresStreamingEvidenceRepository, "_query", failure)
+    elif outcome == "log":
+        monkeypatch.setattr(backend, "record_query", failure)
+    elif outcome == "schema":
+        monkeypatch.setattr(backend, "setup_schema", failure, raising=False)
+
+    with build(raise_server_exceptions=False) as client:
+        table.statements.clear()
+        status, group = _case_query(client, monkeypatch, case_reader, decision,
+                                    tenant="other" if outcome == "foreign" else TENANT)
+    if outcome in ("hit", "empty"):
+        assert status == 200 and not group["unavailable"]
+        (logged,) = backend.recorded
+        assert logged["caller_decision_type"] == decision
+        assert [h.id for h in logged["hits"]] == backend.ordered_ids
+        if outcome == "hit":
+            _only_point_reads(table)
+            assert group["status"] == "ok" and group["items"][0]["citations"]
+        else:
+            assert not table.statements
+            assert group["status"] == "empty" and group["reason"] == "search_no_results"
+        return
+
+    assert not backend.recorded
+    if outcome == "foreign":
+        assert not backend.search_calls and not table.statements
+    else:
+        failure.assert_called_once()
+    assert status == {"foreign": 403, "capability": 501, "log": 501, "schema": 503}.get(outcome, 500)
+    assert group["status"] == "unavailable" and not group["items"]
+    reason = "http_503:timeout" if outcome == "schema" else f"http_{status}"
+    assert group["unavailable"] == [{"owner": "search_gateway", "reason": reason}]
+
+
+def test_case_search_with_pgvector_and_streaming_evidence(pgvector_dsn, tmp_path, monkeypatch, case_reader):
+    """Replay both consumers on one disposable database, including served-only query logging."""
+    from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+    from services.search.tests.test_retrieval_replay_streaming import _setup_pg_source_evidence
+
+    monkeypatch.setenv("SEARCH_INDEX_STORE_BACKEND", "jsonl")
+    # Keep this test independent of the service image's offline jieba dictionary.
+    monkeypatch.setattr(pg_retrieval, "lexical_text", str)
+    repo = _seeded_repository()
+    objects = repo.list_knowledge_objects(tenant_id=TENANT)
+    records = [
+        (repo.get_source_record(ko.source_id, tenant_id=TENANT),
+         repo.get_evidence_item(ko.evidence_item_id, tenant_id=TENANT),
+         repo.get_bundle(ko.evidence_bundle_id, tenant_id=TENANT), ko)
+        for ko in objects
+    ]
+    table = _setup_pg_source_evidence(pgvector_dsn, "source_ingest", records)
+    evidence = pg_store.PostgresStreamingEvidenceRepository(pgvector_dsn, table)
+    backend = pg_retrieval.PostgresRetrievalBackend(pgvector_dsn, embedding_engine=_CountingEmbedder())
+    app = create_app(
+        index_store_path=tmp_path / "i.jsonl", materialize_store_path=tmp_path / "m.jsonl",
+        pipeline_store_path=tmp_path / "p.jsonl", durable_index_only=True,
+        retrieval_backend=backend, evidence_repository=evidence,
+    )
+    decisions = ("weight_change", "research_demand", "consult")
+    with TestClient(app) as client, psycopg.connect(pgvector_dsn, autocommit=True) as conn:
+        for decision in decisions:
+            status, group = _case_query(client, monkeypatch, case_reader, decision)
+            assert status == 200 and group["reason"] == "search_no_results"
+        assert backend.index_documents([_knowledge_object_to_retrieval_record(ko, repo) for ko in objects]) == len(ROWS)
+        for decision in decisions:
+            status, group = _case_query(client, monkeypatch, case_reader, decision)
+            assert status == 200 and group["status"] == "ok"
+            assert any(group["question"]["keyword_terms"][0] in item["excerpt"] for item in group["items"])
+        logged = conn.execute(
+            "SELECT caller_decision_type, source_event_id, cardinality(returned_ids) "
+            "FROM retrieval_query_log WHERE tenant_id = %s", (TENANT,),
+        ).fetchall()
+        assert sorted(logged) == sorted(
+            (decision, "mtg-1" if decision == "consult" else "packet-1", count)
+            for count in (0, len(ROWS)) for decision in decisions
+        )
 
 
 @pytest.mark.parametrize("path", ["/api/search/query", "/api/search/v2/query"])

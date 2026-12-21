@@ -493,3 +493,141 @@ def test_auxiliary_writers_keep_existing_file_layout_without_new_file_family(tmp
     assert len(windows["TWSE"]) == 2
     assert {("2314.TWSE", "2026-11-10", "2026-11-12"), ("2454.TWSE", "2026-11-10", None)} == events["TWSE"]
     assert "2026-11-11" in closed
+
+
+def _write_fund_gz(root, storage_dataset, day, filename, rows):
+    import gzip
+
+    path = root / "normalized" / storage_dataset / f"date={day}" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps({"source_id": row.get("_source_id", "filing"), "metadata": {"normalized_row": {
+                k: v for k, v in row.items() if k != "_source_id"
+            }}}) + "\n")
+    return path
+
+
+def test_fundamentals_reader_preserves_distinct_available_time_revisions_and_dedups_same_available_time(tmp_path):
+    rev = "provider_latest_revision_not_first_release"
+    # Partition 1: initial release (10.0) plus earlier-ingest duplicate with UTC-equivalent TZ offset and symbol alias (99.0).
+    _write_fund_gz(tmp_path, "tw_monthly_revenue", "2026-05-10", "run-1.jsonl.gz", [
+        {
+            "dataset": "tw_monthly_revenue",
+            "symbol_canonical": "2330.TW",
+            "event_time": "2026-04-30",
+            "available_time": "2026-05-10T18:00:00+08:00",
+            "ingest_time": "2026-05-10T10:30:00Z",
+            "yoy": 99.0,
+            "value_revision": rev,
+        },
+        {
+            "dataset": "tw_monthly_revenue",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-04-30",
+            "available_time": "2026-05-10T10:00:00Z",
+            "ingest_time": "2026-05-10T11:00:00Z",
+            "yoy": 10.0,
+            "value_revision": rev,
+        },
+    ])
+    # Partition 2: later restatement (25.0) at a distinct available_time.
+    _write_fund_gz(tmp_path, "tw_monthly_revenue", "2026-06-15", "run-1.jsonl.gz", [
+        {
+            "dataset": "tw_monthly_revenue",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-04-30",
+            "available_time": "2026-06-15T10:00:00Z",
+            "ingest_time": "2026-06-15T11:00:00Z",
+            "yoy": 25.0,
+            "value_revision": rev,
+        },
+    ])
+
+    paths = feed._partitions(tmp_path, "tw_monthly_revenue")
+    assert len(paths) == 2
+    observed = feed._read_observations(paths, "tw_monthly_revenue")
+    assert observed == feed._read_observations(paths[::-1], "tw_monthly_revenue")
+    assert [(o["available_time"], o["value"]) for o in observed["yoy\x002330.TWSE"]] == [
+        ("2026-05-10T10:00:00Z", 10.0),
+        ("2026-06-15T10:00:00Z", 25.0),
+    ]
+
+    # A later ingest at the exact same available_time replaces only that instant without dropping the 06-15 revision.
+    _write_fund_gz(tmp_path, "tw_monthly_revenue", "2026-05-11", "run-2.jsonl.gz", [
+        {
+            "dataset": "tw_monthly_revenue",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-04-30",
+            "available_time": "2026-05-10T10:00:00Z",
+            "ingest_time": "2026-05-11T09:00:00Z",
+            "yoy": 12.0,
+            "value_revision": rev,
+        },
+    ])
+    paths_updated = feed._partitions(tmp_path, "tw_monthly_revenue")
+    observed_updated = feed._read_observations(paths_updated, "tw_monthly_revenue")
+    assert observed_updated == feed._read_observations(paths_updated[::-1], "tw_monthly_revenue")
+    assert [(o["available_time"], o["value"]) for o in observed_updated["yoy\x002330.TWSE"]] == [
+        ("2026-05-10T10:00:00Z", 12.0),
+        ("2026-06-15T10:00:00Z", 25.0),
+    ]
+
+    # build_candidate_pool_market forwards both revisions in chronological order.
+    _write(tmp_path, [_row("2330.TW", "2026-06-01", 100), _row("2330.TW", "2026-06-16", 101)])
+    market = feed.build_candidate_pool_market(
+        tmp_path,
+        [
+            {"name": "price", "dataset": "tw_price_daily", "field": "close"},
+            {"name": "rev_yoy", "dataset": "tw_monthly_revenue", "field": "yoy"},
+        ],
+    )
+    assert [(o["available_time"], o["value"]) for o in market["symbols"]["2330.TW"]["features"]["rev_yoy"]] == [
+        ("2026-05-10T10:00:00Z", 12.0),
+        ("2026-06-15T10:00:00Z", 25.0),
+    ]
+
+    # Quarterly statements: distinct available_time revisions kept; exact-ingest tie keeps first sorted path.
+    _write_fund_gz(tmp_path, "tw_financial_statement", "2026-05-16", "a.jsonl.gz", [
+        {
+            "_source_id": "first-path",
+            "dataset": "tw_financial_statement",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-03-31",
+            "available_time": "2026-05-16T10:00:00Z",
+            "ingest_time": "2026-05-16T11:00:00Z",
+            "eps": 2.0,
+            "value_revision": rev,
+        },
+    ])
+    _write_fund_gz(tmp_path, "tw_financial_statement", "2026-05-16", "b.jsonl.gz", [
+        {
+            "_source_id": "second-path",
+            "dataset": "tw_financial_statement",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-03-31",
+            "available_time": "2026-05-16T18:00:00+08:00",
+            "ingest_time": "2026-05-16T11:00:00Z",
+            "eps": 9.0,
+            "value_revision": rev,
+        },
+    ])
+    _write_fund_gz(tmp_path, "tw_financial_statement", "2026-06-20", "run-1.jsonl.gz", [
+        {
+            "_source_id": "restated",
+            "dataset": "tw_financial_statement",
+            "symbol_canonical": "2330.TWSE",
+            "event_time": "2026-03-31",
+            "available_time": "2026-06-20T10:00:00Z",
+            "ingest_time": "2026-06-20T11:00:00Z",
+            "eps": 3.5,
+            "value_revision": rev,
+        },
+    ])
+    qpaths = feed._partitions(tmp_path, "tw_quarterly_statements")
+    qobs = feed._read_observations(qpaths, "tw_quarterly_statements")
+    assert qobs == feed._read_observations(qpaths[::-1], "tw_quarterly_statements")
+    assert [(o["available_time"], o["value"], o["source_id"]) for o in qobs["eps\x002330.TWSE"]] == [
+        ("2026-05-16T10:00:00Z", 2.0, "first-path"),
+        ("2026-06-20T10:00:00Z", 3.5, "restated"),
+    ]

@@ -150,17 +150,72 @@ jobs:
           # The stage binds ACCEPTANCE_BACKEND_SHA / ACCEPTANCE_FRONTEND_SHA to
           # the served pair and creates RESEARCH_ALPHA_OWNER_EXPORT only for its probe.
           # Advisory: the stage exits 0 on every outcome; the verdict file carries the result.
+          stage_rc=0
           python3 scripts/dev_acceptance_stage.py state \
             --pin-served-source "${GITHUB_WORKSPACE}" --prepare-owner-inputs \
-            --fe-url "${DEV_FE_URL}" --bff-url "${DEV_BFF_URL}" --verdict-out "${STATE_VERDICT_FILE}" || true
+            --fe-url "${DEV_FE_URL}" --bff-url "${DEV_BFF_URL}" --verdict-out "${STATE_VERDICT_FILE}" || stage_rc=$?
+          verdict_present="false"
+          if [[ -s "${STATE_VERDICT_FILE}" ]]; then
+            verdict_present="true"
+          fi
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            {
+              echo "stage_exit_code=${stage_rc}"
+              echo "verdict_present=${verdict_present}"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" && ( "${stage_rc}" -ne 0 || "${verdict_present}" != "true" ) ]]; then
+            {
+              echo "## Dev state probes execution error"
+              echo "- state verdict (\`acceptance\`): \`unavailable\` (verdict file missing or stage exited non-zero; advisory \`exit 0\` is not a pass)"
+              echo "- stage command exit code: \`${stage_rc}\`"
+              echo "- verdict file present: \`${verdict_present}\`"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
           exit 0
-      - uses: actions/upload-artifact@v4
+      - name: Upload state verdict artifact
+        id: upload
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: acceptance-state-verdict-${{ github.run_id }}-${{ github.run_attempt }}
           path: acceptance-state-verdict.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Record artifact upload and execution posture separately from verdict
+        if: always()
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        env:
+          STAGE_EXIT_CODE: ${{ steps.state.outputs.stage_exit_code || 'unknown' }}
+          VERDICT_PRESENT: ${{ steps.state.outputs.verdict_present || 'false' }}
+          STATE_VERDICT: ${{ steps.state.outputs.acceptance || 'unavailable' }}
+          PENDING_REASON: ${{ steps.state.outputs.pending_reason || '' }}
+          PASSED_COUNT: ${{ steps.state.outputs.passed_count || '0' }}
+          FAILED_COUNT: ${{ steps.state.outputs.failed_count || '0' }}
+          SKIPPED_COUNT: ${{ steps.state.outputs.skipped_count || '0' }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            effective_verdict="${STATE_VERDICT}"
+            effective_reason="${PENDING_REASON}"
+            if [[ "${STAGE_EXIT_CODE}" != "0" || "${VERDICT_PRESENT}" != "true" ]]; then
+              effective_verdict="unavailable"
+              effective_reason=""
+            elif [[ "${effective_verdict}" == "passed" && "${PASSED_COUNT}" == "0" && "${FAILED_COUNT}" == "0" && "${SKIPPED_COUNT}" != "0" ]]; then
+              effective_verdict="pending"
+              effective_reason="${effective_reason:-all_probes_skipped}"
+            fi
+            reason_suffix=""
+            if [[ -n "${effective_reason}" ]]; then
+              reason_suffix=" (\`${effective_reason}\`)"
+            fi
+            {
+              echo "### Workflow execution vs. state verdict"
+              echo "- artifact upload outcome: \`${UPLOAD_OUTCOME}\` (separate from state verdict)"
+              echo "- stage process exit code: \`${STAGE_EXIT_CODE}\`, verdict artifact present: \`${VERDICT_PRESENT}\` (job exits 0 advisory)"
+              echo "- state verdict: \`${effective_verdict}\`${reason_suffix} (passed=\`${PASSED_COUNT}\`, failed=\`${FAILED_COUNT}\`, skipped=\`${SKIPPED_COUNT}\`)"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
       - name: Remove SSH credentials and trusted command path
         if: always()
         shell: /bin/bash --noprofile --norc -uo pipefail {0}

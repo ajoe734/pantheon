@@ -27,6 +27,13 @@
       "sha256": "sha256:6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc",
       "state": "active",
       "created_at": "2026-12-09T00:00:00Z"
+    },
+    {
+      "registry_version": "widget_registry.v5",
+      "file": "widget_registry.v5.json",
+      "sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b",
+      "state": "active",
+      "created_at": "2026-12-21T00:00:00Z"
     }
   ]
 }

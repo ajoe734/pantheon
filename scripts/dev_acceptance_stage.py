@@ -1122,6 +1122,16 @@ def verdict_status(results: list[dict]) -> str:
     return "passed"
 
 
+def state_verdict_status(results: list[dict]) -> tuple[str, str, str]:
+    status = verdict_status(results)
+    if status != "passed":
+        return status, "", ""
+    probe_rows = [item for item in results if item["id"] != "check:deployed-pair-identity"]
+    if probe_rows and all(item["status"] == "skipped" for item in probe_rows):
+        return "pending", "all_probes_skipped", "all state probes skipped; no probe passed"
+    return status, "", ""
+
+
 def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict,
                   state_probes: list[dict] | None = None) -> dict:
     failed = [{"id": item["id"], "kind": item["kind"], "owner": item["owner"], "detail": item["detail"]}
@@ -1361,7 +1371,8 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
     if after is None or after != before:
         return {"status": "pending", "served": before, "after": after, "reason": "identity_changed",
                 "detail": detail or "served pair changed while the state probes ran", "results": results, **pinned}
-    return {"status": verdict_status(results), "served": before, "reason": "", "detail": "", "results": results,
+    status, reason, status_detail = state_verdict_status(results)
+    return {"status": status, "served": before, "reason": reason, "detail": status_detail, "results": results,
             **pinned}
 
 
@@ -1373,19 +1384,43 @@ def build_state_verdict(outcome: dict, *, state: dict[str, dict], run: dict) -> 
              **({"reasonCodes": item["reasonCodes"]} if item.get("reasonCodes") else {}),
              **({"reason": item["reason"]} if item.get("reason") else {})}
             for item in outcome["results"] if item["id"] != "check:deployed-pair-identity"]
+    passed_count = sum(1 for row in rows if row["status"] == "passed")
+    failed_count = sum(1 for row in rows if row["status"] == "failed")
+    skipped_count = sum(1 for row in rows if row["status"] == "skipped")
+    other_count = len(rows) - passed_count - failed_count - skipped_count
+    counts = {
+        "passed": passed_count,
+        "failed": failed_count,
+        "skipped": skipped_count,
+        **({"other": other_count} if other_count else {}),
+        "total": len(rows),
+    }
+    skipped = [
+        {"id": row["id"], "owner": row["owner"], "exit_code": row["exit_code"]}
+        for row in rows if row["status"] == "skipped"
+    ]
+    acceptance = outcome["status"]
+    pending_reason = outcome.get("reason", "")
+    pending_detail = outcome.get("detail", "")
+    if acceptance == "passed" and rows and skipped_count == len(rows):
+        acceptance = "pending"
+        pending_reason = pending_reason or "all_probes_skipped"
+        pending_detail = pending_detail or "all state probes skipped; no probe passed"
     return {
         "schemaVersion": STATE_SCHEMA,
         "mode": "state",
-        "acceptance": outcome["status"],
+        "acceptance": acceptance,
         "generatedAt": _now(),
         "servedPair": {"backendSha": served.get("backend_sha", ""), "frontendSha": served.get("frontend_sha", "")},
-        "pendingReason": outcome.get("reason", ""),
-        "pendingDetail": outcome.get("detail", ""),
+        "pendingReason": pending_reason,
+        "pendingDetail": pending_detail,
         "probeRevision": outcome.get("probeRevision", ""),
         "probeSource": outcome.get("probeSource", ""),
         "checkoutRevision": os.environ.get("GITHUB_SHA", ""),
         "evidenceRun": run,
+        "counts": counts,
         "failed": [row for row in rows if row["status"] == "failed"],
+        "skipped": skipped,
         "probes": rows,
         "stateProbes": state_probes_field(state),
     }
@@ -1433,6 +1468,48 @@ def summary_markdown(verdict: dict, deployed: str) -> str:
                      + (f" ({crawl['reason']})" if crawl.get("reason") else "")
                      + (f" failed routes: {routes}" if routes else ""))
     lines.append("- a release is `accepted` only when acceptance is `passed`; acceptance never rolls back a deploy")
+    return "\n".join(lines) + "\n"
+
+
+def state_summary_markdown(verdict: dict) -> str:
+    rows = verdict.get("probes") or []
+    counts = verdict.get("counts")
+    if not isinstance(counts, dict):
+        passed_count = sum(1 for row in rows if row.get("status") == "passed")
+        failed_count = sum(1 for row in rows if row.get("status") == "failed")
+        skipped_count = sum(1 for row in rows if row.get("status") == "skipped")
+        counts = {"passed": passed_count, "failed": failed_count, "skipped": skipped_count, "total": len(rows)}
+    served = verdict.get("servedPair") or {}
+    backend_sha = served.get("backendSha") or "unknown"
+    frontend_sha = served.get("frontendSha") or "unknown"
+    probe_revision = verdict.get("probeRevision") or "checkout"
+    probe_source = verdict.get("probeSource") or "checkout"
+    checkout_revision = verdict.get("checkoutRevision") or ""
+    pending_reason = verdict.get("pendingReason") or ""
+    acceptance = verdict.get("acceptance") or "unknown"
+    verdict_line = f"- state verdict (`acceptance`): `{acceptance}`" + (f" (`{pending_reason}`)" if pending_reason else "")
+    lines = [
+        "## Dev state probes result",
+        verdict_line,
+        f"- probe counts: passed=`{counts.get('passed', 0)}`, failed=`{counts.get('failed', 0)}`, "
+        f"skipped=`{counts.get('skipped', 0)}` (total=`{counts.get('total', len(rows))}`)",
+        f"- served pair: backend=`{backend_sha}`, frontend=`{frontend_sha}`",
+        f"- probe source: revision=`{probe_revision}` (`{probe_source}`)",
+    ]
+    if checkout_revision:
+        lines.append(f"- workflow checkout revision: `{checkout_revision}`")
+    for item in verdict.get("failed") or []:
+        lines.append(f"  - FAILED `{item['id']}` (owner `{item['owner']}`)")
+    skipped_items = verdict.get("skipped")
+    if skipped_items is None:
+        skipped_items = [row for row in rows if row.get("status") == "skipped"]
+    if skipped_items:
+        names = ", ".join(f"`{item['id']}`" for item in skipped_items)
+        lines.append(f"- skipped (not passed): {names}")
+    lines.append(
+        "- execution posture: advisory `exit 0` "
+        "(workflow/upload success does not mean the state verdict passed; skipped probes are reported separately from passed)"
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -1514,7 +1591,16 @@ def main(argv=None) -> int:
         document = build_state_verdict(outcome, state=state, run=_run_info())
         _write(args.verdict_out, document)
         _output("acceptance", document["acceptance"])
+        _output("pending_reason", document["pendingReason"])
+        _output("passed_count", str(document["counts"]["passed"]))
+        _output("failed_count", str(document["counts"]["failed"]))
+        _output("skipped_count", str(document["counts"]["skipped"]))
+        markdown = state_summary_markdown(document)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+                handle.write(markdown)
         print(json.dumps({"acceptance": document["acceptance"], "servedPair": document["servedPair"],
+                          "probeRevision": document["probeRevision"], "counts": document["counts"],
                           "probes": {row["id"]: row["status"] for row in document["probes"]}}, indent=2))
         return 0  # advisory: the verdict artifact carries the result
     identity = _identity_from(args)

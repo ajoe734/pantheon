@@ -324,6 +324,8 @@ def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
 # plus the fundamental datasets attached below; no second hand-written dataset list. Add a dataset here
 # only together with the code in ``market_from_dataset`` that attaches it.
 GATE_MARKET_SERVED_DATASETS: frozenset[str] = _DAILY_PRICE_LIKE_DATASETS | GATE_MARKET_FUNDAMENTAL_DATASETS
+FIRST_RELEASE_VALUE_REVISION = "first_release"
+PROVIDER_LATEST_VALUE_REVISION = "provider_latest_revision_not_first_release"
 
 
 def unserved_gate_market_datasets(
@@ -433,6 +435,8 @@ def _attach_market_fundamentals(
         }
         revisions: set[str] = set()
         fallback_revisions: set[str] = set()
+        missing_revision_seen = False
+        fallback_missing_revision_seen = False
         ds_stored_covered: set[str] = set()
         ds_in_sample_covered: set[str] = set()
         ds_first_avail: tuple[datetime, str] | None = None
@@ -444,8 +448,11 @@ def _attach_market_fundamentals(
             symbol = _canonical(entity)
             for obs in series:
                 rev = obs.get("value_revision")
-                if isinstance(rev, str) and rev.strip():
-                    fallback_revisions.add(rev.strip())
+                rev_clean = rev.strip() if isinstance(rev, str) and rev.strip() else None
+                if rev_clean:
+                    fallback_revisions.add(rev_clean)
+                else:
+                    fallback_missing_revision_seen = True
                 if symbol not in eligible or symbol not in symbols:
                     continue
                 val = obs.get("value")
@@ -462,8 +469,10 @@ def _attach_market_fundamentals(
                     event_dt = _parse_timestamp_utc(event_raw, is_decision_time=False)
                 except FactorRuleValidationError:
                     continue
-                if isinstance(rev, str) and rev.strip():
-                    revisions.add(rev.strip())
+                if rev_clean:
+                    revisions.add(rev_clean)
+                else:
+                    missing_revision_seen = True
                 by_field_symbol[field].setdefault(symbol, []).append(
                     (avail_dt, event_dt, {"event_time": event_raw, "available_time": avail_raw, "value": float(val)})
                 )
@@ -479,11 +488,12 @@ def _attach_market_fundamentals(
             field_first_avail: tuple[datetime, str] | None = None
             for symbol in sorted(sym_entries):
                 items = sym_entries[symbol]
-                # Deduplicate if multiple raw entity aliases collapsed onto the same canonical symbol.
-                dedup: dict[str, tuple[datetime, datetime, dict[str, Any]]] = {}
+                # Deduplicate identical (event_dt, avail_dt) alias copies while keeping
+                # distinct available_time restatements so later revisions never overwrite earlier PIT releases.
+                dedup: dict[tuple[datetime, datetime], tuple[datetime, datetime, dict[str, Any]]] = {}
                 for avail_dt, event_dt, item in items:
-                    dedup[item["event_time"]] = (avail_dt, event_dt, item)
-                ordered_items = sorted(dedup.values(), key=lambda triple: (triple[2]["event_time"], triple[0]))
+                    dedup[(event_dt, avail_dt)] = (avail_dt, event_dt, item)
+                ordered_items = sorted(dedup.values(), key=lambda triple: (triple[1], triple[0]))
                 if not ordered_items:
                     continue
                 stored_covered.append(symbol)
@@ -509,12 +519,39 @@ def _attach_market_fundamentals(
             }
 
         rev_set = revisions or fallback_revisions
+        any_missing_rev = (
+            missing_revision_seen if (revisions or missing_revision_seen) else fallback_missing_revision_seen
+        )
         if len(rev_set) == 1:
             value_revision: Any = next(iter(rev_set))
         elif len(rev_set) > 1:
             value_revision = sorted(rev_set)
         else:
             value_revision = None
+
+        if read_error is not None:
+            first_release_attested = False
+            availability_basis = "unavailable_read_error"
+            revision_limitation: str | None = "read_error"
+        elif not ds_stored_covered:
+            first_release_attested = False
+            availability_basis = "no_observations"
+            revision_limitation = "no_fundamental_observations"
+        elif rev_set == {FIRST_RELEASE_VALUE_REVISION} and not any_missing_rev:
+            first_release_attested = True
+            availability_basis = "first_release_timestamp"
+            revision_limitation = None
+        else:
+            first_release_attested = False
+            availability_basis = "statutory_or_stored_availability_not_first_release"
+            if PROVIDER_LATEST_VALUE_REVISION in rev_set:
+                revision_limitation = (
+                    "provider_latest_revision_not_first_release:restated_values_may_introduce_look_ahead_bias"
+                )
+            elif any_missing_rev or not rev_set:
+                revision_limitation = "missing_value_revision:first_release_not_attested"
+            else:
+                revision_limitation = "unattested_value_revision:first_release_not_attested"
 
         fundamentals_meta[dataset] = {
             "dataset": dataset,
@@ -530,6 +567,9 @@ def _attach_market_fundamentals(
             "first_available_time": ds_first_avail[1] if ds_first_avail else None,
             "source_refs": ds_source_refs,
             "value_revision": value_revision,
+            "first_release_attested": first_release_attested,
+            "availability_basis": availability_basis,
+            "revision_limitation": revision_limitation,
             "fields": fields_meta,
         }
 
