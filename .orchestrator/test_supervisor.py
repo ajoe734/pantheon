@@ -3546,6 +3546,54 @@ class SharedPlannerContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.config = config_fixture()
 
+    def test_owner_scope_preflight_reaches_worker_from_queue(self) -> None:
+        for status in ("todo", "in_progress"):
+            with self.subTest(status=status):
+                state = runtime_state.default_state()
+                state["delivery_health"] = healthy_delivery_health(self.config)
+                snapshot = {"tasks": [task_fixture(status=status)]}
+                plan = supervisor.build_dispatch_plan(
+                    self.config, state, snapshot, [], live_total=0, activity_events=[]
+                )
+                with (
+                    mock.patch.object(supervisor, "load_status", return_value=snapshot),
+                    mock.patch("watch_events.write_activity_log"),
+                ):
+                    reserved = supervisor.reserve_dispatch_plan(
+                        self.config, state, plan, activity_events=[]
+                    )
+                self.assertTrue(reserved)
+                (event,) = runtime_state.queue_events(state)
+                request = supervisor.build_request(self.config, event, agent_id_override="codex2")
+                for skill in (
+                    "worker-artifact-scope-preflight",
+                    "worker-anchor-commit",
+                    "task-closeout-finalization",
+                ):
+                    path = f".orchestrator/skills/{skill}.md"
+                    self.assertIn(path, request.context_files)
+                    self.assertIn(f"- {path}", request.message)
+                self.assertIn("大量寫碼前與 handoff 前", request.message)
+                self.assertIn("git diff --name-only origin/dev", request.message)
+                self.assertIn("requested_artifacts", request.message)
+                self.assertIn(
+                    'AI_NAME=Codex "$PANTHEON_COMMAND_ROOT/scripts/ai-status.sh" '
+                    'blocker "$TASK" "<reason>" Human/Ops artifact-contract "<path>"',
+                    request.message,
+                )
+                self.assertIn("docs/operations/storage-manifest.json", request.message)
+                self.assertIn("manifest_sync_required=true", request.message)
+                self.assertIn("docs/deployment/evidence/<TASK-ID>/evidence.json", request.message)
+
+    def test_scope_request_instructions_exclude_review_and_finalize(self) -> None:
+        for reason in (supervisor.REASON_REVIEW_READY, supervisor.REASON_OWNED_FINALIZE):
+            with self.subTest(reason=reason):
+                request = supervisor.build_request(self.config, {
+                    "task_id": "TASK-1", "target_agent": "Codex", "reason": reason,
+                    "message": "Frozen delivery",
+                })
+                self.assertEqual(request.message, "Frozen delivery")
+
     def test_owner_todo_is_dispatchable(self) -> None:
         decision = planner_decision(self.config, task_fixture())
         self.assertTrue(decision["eligible"])
