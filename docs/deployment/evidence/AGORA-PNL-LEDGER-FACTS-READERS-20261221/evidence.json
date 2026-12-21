@@ -4,8 +4,8 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "branch": "task/AGORA-PNL-LEDGER-FACTS-READERS-20261221",
-  "base_commit": "80d18df9c6f85fe5f36cf0d60235cf3fdf71bc9a",
-  "merge_origin_dev_commit": "cdbadf2bba0b56219ebcad9eda63292fd857cf8b",
+  "base_commit": "c84978b9749816c095c54c4d02f724ef2cc13543",
+  "merge_origin_dev_commit": "3056be4dfc61f4a374b14a2139464b532879ad42",
   "anchor_commit": "b118a4e98c",
   "prior_fix_commit": "a9a4d5124f",
   "prior_evidence_commit": "6f68c52282d4e026d22f0e77a95536ff37f44133",
@@ -14,7 +14,7 @@
   "prior_r4_fix_commit": "e53b8662f7ffd7ce68bb812c9faac8f4a1ae5ff8",
   "prior_r5_fix_commit": "baebe56508acb481f716f73e2d7e2b43d3800254",
   "prior_r6_fix_commit": "181b36f244eba45c9880dba096b7041fa0d80a83",
-  "review_round_addressed": "PR #9103 head b09bc6de01d5eecb90c36fc079702d6d03ed4137 reopened by Codex (Round-10, AC2-AC3)",
+  "review_round_addressed": "PR #9103 head d8b5c257f71551fe2b4e51d5357d19a8abb0561d reopened by Codex (Round-11, AC2-AC3)",
   "root_cause_class": "RC4 WP4.4 (the paper book is calculated twice) Agora residual (L02)",
   "changed_files": [
     "services/control-plane/bff/agora/performance/service.py",
@@ -239,7 +239,8 @@
     "r8_open_position_future_mark_respects_snapshot_at_cutoff",
     "r9_future_fill_currency_and_last_fill_respect_snapshot_at_cutoff",
     "r10_unnumbered_fill_cutoff_provenance_both_orders",
-    "r10_refused_ledger_never_leaks_raw_total_trades"
+    "r10_refused_ledger_never_leaks_raw_total_trades",
+    "r11_same_symbol_cross_cutoff_fill_currency_provenance_both_orders"
   ],
   "verification": {
     "r9_regressions": {
@@ -255,7 +256,7 @@
     "primary_7_file_batch": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q <4 bounded batches covering all 7 files> --tb=short",
       "exit_code": 0,
-      "result": "336/336 unique tests passed across 7 files on R10 fix (ddd8b67d875bcfc3d9b62c10275ee9263571845a): test_performance+test_strategy_paper_results (131 passed, 30.70s), test_worker+test_agora_persona_interactions (73 passed, 22.82s), test_trading_room+test_agora_paper_book_readback (97 passed, 112.74s), test_trading_performance_ledger_book (35 passed, 6.32s)."
+      "result": "359/359 unique tests passed across 7 files post-merge on 3056be4dfc61f4a374b14a2139464b532879ad42: test_performance+test_strategy_paper_results (132 passed, 23.09s), test_worker+test_agora_persona_interactions (73 passed, 16.28s), test_trading_room+test_agora_paper_book_readback (97 passed, 70.71s), test_trading_performance_ledger_book (57 passed, 5.59s)."
     },
     "pm12_architecture_and_tenant_audit": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_pm12_attribution_period_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_retired_runtime_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_strategy_labels.py services/control-plane/bff/tests/test_management_non_trading_read_scope.py services/control-plane/bff/tests/test_remaining_main_seam_composition.py services/control-plane/bff/test_bff_mgmt_common_filters.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py --tb=short",
@@ -270,7 +271,7 @@
     "static_audit_legacy_reads": {
       "command": "git grep -n \"realized_pnl\\|unrealized_pnl\" services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py | grep -E \"raw\\.get|raw_telem\\.get|telemetry\\.get|telemetry_summary\\.get|position\\.get|pos\\.get|item\\.get|summary\\.get\"",
       "exit_code": 0,
-      "result": "Only mark-gated position.get('unrealized_pnl') at performance/service.py:3313 in resolve_ledger_position_pnl_detail"
+      "result": "Only mark-gated position.get('unrealized_pnl') at performance/service.py:3362 in resolve_ledger_position_pnl_detail"
     },
     "static_audit_no_writers": {
       "command": "git diff origin/dev -- services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py | grep -nE \"sqlite|open\\(|write_text|write_bytes|persist|threading|Timer|asyncio\\.create_task\"",
@@ -280,12 +281,17 @@
     "diff_budget": {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +3871/-182 (net +3689), test +5662/-2 (net +5660), docs/evidence +334/-0 (net +334) prior to r10 evidence.json update"
+      "result": "production +3920/-182 (net +3738), test +6002/-2 (net +6000), docs/evidence +360/-0 (net +360) prior to r11 evidence.json update"
     },
     "r10_r9_r8_regressions": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r8_ or test_review_r9_ or test_review_r10_\" --tb=short",
       "exit_code": 0,
       "result": "4 passed, 71 deselected, 3 warnings in 5.92s pre-merge; 4 passed, 71 deselected, 3 warnings in 6.19s post-merge on cdbadf2bba0b56219ebcad9eda63292fd857cf8b"
+    },
+    "r11_r10_r9_r8_regressions": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r8_ or test_review_r9_ or test_review_r10_ or test_review_r11_\" --tb=short",
+      "exit_code": 0,
+      "result": "5 passed, 71 deselected, 3 warnings in 5.70s pre-merge (072e5fe823fdcda868091a960f5c7b14f722b3ee); 5 passed, 71 deselected, 3 warnings in 5.87s post-merge (3056be4dfc61f4a374b14a2139464b532879ad42)"
     }
   },
   "residual_findings": [
@@ -303,6 +309,11 @@
       "path": "services/control-plane/bff/management_read_models/trading_performance.py",
       "lines": "154-307, 508-553, 758-815",
       "summary": "Shared Management helpers overwrite same-timestamp conflicting quarter_equity_observations by arrival order (L508-553), do not filter quarter_equity_observations by runtime_id/account scope or authoritative ledger binding_lineage or cutoff top-level pnl_currency/pnl_at or future-marked position currencies during currency resolution (L154-307), combine stale valuation (fill_count=2, pnl=95) with newer rev-6 fills (fill_count=4, net=195) reporting realized=195/unrealized=-100/total=95 (Codex R6 Finding 3), in Codex R7 replays consume rejected raw.pnl scalars, future pnl_currency/ledger_book, and mismatched initial capital in extract_binding_ledger_performance (L758-815), in Codex R8 replays pull in future USD from projected open positions in mixed-currency replay (trading_performance.py:154-307,794), and in Codex R9 replays read unfiltered _currency_by_symbol directly (trading_performance.py:180-185). Outside this task's 8 scoped Agora files; track separately under RC4 WP4.4."
+    },
+    {
+      "path": "services/control-plane/bff/agora/performance/service.py",
+      "lines": "4131, 4310, 4362 (4082, 4261, 4313 on R11 head d8b5c257f7)",
+      "summary": "Pre-existing PM12 pm12_metric_or_split divides total_trades evenly across holdings and truncates to int in pm12_attribution_metrics (3 positions with fill_count 4/7 yield provider 4/7 vs PM12 summary 3/6). Flagged by Codex R11 as non-blocking residual finding; track under RC4 WP4.4."
     }
   ],
   "prior_r7_fix_commit": "4ac2eea80c871fb22650419ae0a02a021a6d14cf",
@@ -340,7 +351,6 @@
     ]
   },
   "prior_r9_fix_commit": "80648773c91d59349656a7570a5ead7725f7ff75",
-  "r10_fix_commit": "ddd8b67d875bcfc3d9b62c10275ee9263571845a",
   "round_10_prefix_failures": {
     "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r10_\" --tb=short",
     "exit_code": 1,
@@ -356,5 +366,20 @@
     "Add resolve_cutoff_total_trades in agora/performance/service.py returning None on scope_mismatch, ledger_book_after_cutoff, ledger_book_refused, or ledger-contract telemetry lacking verified ledger_pnl.fill_count, and applying cutoff/scope guards on legacy non-ledger telemetry.",
     "Update pm12_performance_attribution_facts (runtime_trades, unavailable_reasons['total_trades'], position trade count masking on scope_mismatch/refused/after_cutoff) and pm12_attribution_metrics (propagate total_trades=None and unavailable_reasons['total_trades'] when any ledger-contract/refused/scope-mismatch fact lacks total_trades), and update agora/interaction/provider.py to call resolve_cutoff_total_trades and expose total_trades=None in scope_mismatch responses and not_provided_fields.",
     "Add test_review_r10_unnumbered_fill_cutoff_provenance_both_orders (Cases 1A, 1B, 1C, 1D_same_sym_rev, 1D_multi_future_unnumbered, 1D_pre_book_plus_unnumbered_future_rev in both arrival orders with 05:00Z controls) and test_review_r10_refused_ledger_never_leaks_raw_total_trades (pre-future, 04:02 lfc=2, 04:03 lfc=3, 05:00Z refused control, and 04:05 rev=6 recovery control) using unmodified RuntimeSummaryProjectionStore(None).get() output."
+  ],
+  "prior_r10_fix_commit": "ddd8b67d875bcfc3d9b62c10275ee9263571845a",
+  "r11_fix_commit": "072e5fe823fdcda868091a960f5c7b14f722b3ee",
+  "round_11_prefix_failures": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"test_review_r11_\" --tb=short",
+    "exit_code": 1,
+    "summary": "1 failed, 75 deselected, 3 warnings in 5.70s",
+    "failures": [
+      "test_review_r11_same_symbol_cross_cutoff_fill_currency_provenance_both_orders: AssertionError: case1_num_2_3_usd_usd_chrono_0300/pm12: status=available (assert 'available' == 'unavailable')"
+    ]
+  },
+  "round_11_fixes": [
+    "Evaluate E3 (all post-book fills uniquely numbered in _fills_since_book) before E2 in _collect_future_fill_currency_isolation (agora/performance/service.py), require counts_consistent and valid_since_book, and flag fill_currency_cutoff_provenance_unresolved when future_curr_keys overlap pre-book or between-book fills.",
+    "Harden E2 so last_fill alone never resolves a single future fill when pre-cutoff fills could also have written the same currency key (including unnumbered fills or blank posterior currency); require proven_no_pre_overlap or return fill_currency_cutoff_provenance_unresolved with null amounts.",
+    "Add test_review_r11_same_symbol_cross_cutoff_fill_currency_provenance_both_orders covering baseline pre-append mixed_currency_without_fx, numbered 2/3, posterior blank currency, both unnumbered, mixed numbering, pre-book same-symbol conflict, and future-only XYZ/USD controls (03:00Z available TWD, 05:00Z mixed) in both arrival orders across pm12, provider, and readback; update R9 Case 5 expected_reason to fill_currency_cutoff_provenance_unresolved."
   ]
 }
