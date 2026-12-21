@@ -29,7 +29,6 @@ from .connectors.agora_owner import (
     AGORA_PLATFORM_SOURCE_DATASET,
     AGORA_PLATFORM_SOURCE_SCHEMA_HASH,
     AGORA_PLATFORM_SOURCE_TOKEN_ENV,
-    register_agora_provider_adapter,
 )
 from .connectors.collector_bundle import (
     COLLECTOR_BUNDLE_ADAPTER_TOKEN,
@@ -43,8 +42,6 @@ from .source_management_models import (
     SourceManagementContractError,
     assert_no_raw_secrets,
 )
-
-register_agora_provider_adapter()
 
 CONNECTOR_DEFINITION_SCHEMA_VERSION = "connector_definition.v1"
 DEFAULT_DEPLOYMENT_SHA = os.environ.get("PANTHEON_DEPLOYMENT_SHA", "40de8fcb1c69fad0bf5e54d4c0bd6e508c9162e0")

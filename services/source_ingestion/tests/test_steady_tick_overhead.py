@@ -314,7 +314,8 @@ def _reconcile(hosted, *, dry_run: bool, personas=None):
     personas = hosted.personas if personas is None else personas
     runtime = hosted.runtime
     request = PersonaSourceProvisioningRequest(
-        personas=list(personas), authoritative_snapshot=not dry_run, dry_run=dry_run,
+        # Both planning and applying use the full deployment snapshot, including Agora.
+        personas=list(personas), authoritative_snapshot=True, dry_run=dry_run,
         desired_state_sha256=runtime._desired_state_digest(list(personas)), source_authority="steady-tick-test",
     )
     return runtime.reconcile_persona_source_provisioning(request, authorization="Bearer " + runtime.controller_token)
@@ -379,7 +380,7 @@ def test_changed_reconcile_still_repairs_and_payloads_match_a_full_replay(hosted
     monkeypatch.setattr(runtime_module, "datetime", _FixedDatetime)
     _reconcile(hosted, dry_run=False)
     drifted = next(s for s in runtime.schedule_config_store.list_schedules() if s.connector_id.startswith("collector-"))
-    runtime.schedule_config_store.upsert_schedule(
+    before_plan = runtime.schedule_config_store.upsert_schedule(
         drifted.connector_id, interval_seconds=drifted.interval_seconds + 7, enabled=True
     )
     planned_fast = _reconcile(hosted, dry_run=True)
@@ -387,6 +388,8 @@ def test_changed_reconcile_still_repairs_and_payloads_match_a_full_replay(hosted
         _ReplayCounter(scoped, full=True)
         planned_slow = _reconcile(hosted, dry_run=True)
     assert _strip_time(planned_fast) == _strip_time(planned_slow)
+    assert planned_fast["accepted_requirement_snapshot"] is None
+    assert runtime.schedule_config_store.get_schedule(drifted.connector_id) == before_plan
     assert any(a["schedule_action"] == "would_repair" for r in planned_fast["results"] for a in r["actions"])
 
     applied = _reconcile(hosted, dry_run=False)

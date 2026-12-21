@@ -39,6 +39,13 @@ from .connectors.collector_bundle import (
     COLLECTOR_REQUEST_READ_BUDGET_SECONDS,
     LATEST_CLOSE_PERSISTED_ROWS_PER_PULL,
 )
+from .connectors.agora_owner import (
+    AGORA_PLATFORM_HOLDER_ID,
+    AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
+    AGORA_PLATFORM_SOURCE_DATASET,
+    load_agora_platform_source_desired_state,
+)
+from .connectors.base import SourceEvidenceError
 
 
 DEFAULT_DESIRED_STATE_PATH = Path(__file__).with_name("default_desired_state.json")
@@ -302,6 +309,16 @@ def _personas_from_payload(payload: Any) -> tuple[dict[str, Any], ...]:
             )
         persona = _normalize_persona(item)
         persona_id = str(persona["persona_id"])
+        # Only the deployment's platform_sources may bind the internal owner adapter.
+        if persona_id.strip() == AGORA_PLATFORM_HOLDER_ID:
+            raise ControllerTickError("desired_state_validate", "reserved Agora platform holder")
+        for req in persona["required_data_sources"]:
+            candidates = req.get("connector_candidates", [])
+            if not isinstance(candidates, list):
+                raise ControllerTickError("desired_state_validate", "connector_candidates must be a list")
+            if (str(req.get("dataset")).strip().lower() == AGORA_PLATFORM_SOURCE_DATASET
+                    or any(str(c).strip() == AGORA_PLATFORM_SOURCE_CONNECTOR_ID for c in candidates)):
+                raise ControllerTickError("desired_state_validate", "Agora platform binding is deployment-only")
         if persona_id in seen_persona_ids:
             raise ControllerTickError("desired_state_validate", f"duplicate persona_id in desired state: {persona_id}")
         seen_persona_ids.add(persona_id)
@@ -348,6 +365,14 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
     except (OSError, json.JSONDecodeError) as exc:
         raise ControllerTickError("desired_state_read", f"desired-state file is unreadable: {path}") from exc
     static_authority = str(static_payload.get("authority") or f"file://{path}") if isinstance(static_payload, Mapping) else f"file://{path}"
+    platform_sources = ()
+    if isinstance(static_payload, Mapping) and "platform_sources" in static_payload:
+        try:
+            platform_sources = tuple(load_agora_platform_source_desired_state(payload=static_payload))
+        except SourceEvidenceError as exc:
+            raise ControllerTickError("desired_state_validate", "invalid platform_sources declaration") from exc
+        if not any(key in static_payload for key in ("personas", "data", "items")):
+            static_payload = []
     default_personas = _personas_from_payload(static_payload)
 
     url = str(os.getenv("SOURCE_INGEST_DESIRED_STATE_URL") or "").strip()
@@ -359,6 +384,8 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
                 timeout_seconds=timeout_seconds,
                 allow_list=True,
             )
+            if isinstance(owner_payload, Mapping) and "platform_sources" in owner_payload:
+                raise ControllerTickError("desired_state_validate", "platform_sources is deployment-only")
             owner_personas = _personas_from_payload(owner_payload)
         except ControllerTickError as exc:
             raise ControllerTickError("persona_owner_read", f"persona owner read failed: {exc}") from exc
@@ -367,6 +394,11 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
 
         active_personas = [p for p in owner_personas if _is_active_persona(p)]
         combined: list[dict[str, Any]] = [dict(p) for p in default_personas]
+        if not combined and any(
+            str(req.get("source_class")).strip().lower() == "live_pull"
+            for p in active_personas for req in p["required_data_sources"]
+        ):
+            combined.append({"persona_id": DEPLOYMENT_REQUIREMENT_HOLDER_ID, "required_data_sources": []})
         holder_idx = next(
             (i for i, p in enumerate(combined) if str(p.get("persona_id")) == DEPLOYMENT_REQUIREMENT_HOLDER_ID),
             0 if combined else None,
@@ -392,11 +424,13 @@ def load_desired_state(*, timeout_seconds: float = 30.0) -> tuple[tuple[dict[str
         authority = static_authority
         transport = "deployment_file"
 
-    normalized = [persona for persona in personas]
+    # Append only after the owner merge. The platform holder must never be
+    # selected as a fallback for a public requirement, even in a platform-only file.
+    personas += platform_sources
     return personas, {
         "authority": authority,
         "transport": transport,
-        "sha256": _digest(normalized),
+        "sha256": _digest(list(personas)),
         "persona_count": len(personas),
         "requirement_count": sum(len(persona.get("required_data_sources") or []) for persona in personas),
         "read_at": utc_now(),
@@ -914,6 +948,25 @@ def preexisting_dlq_backlog(
     return {"count": sum(item["unresolved_count"] for item in by_connector.values()), "by_connector": by_connector}
 
 
+def _agora_pull_completed(freshness: Mapping[str, Any]) -> bool:
+    """An hourly poll of an event stream can succeed without a recent event."""
+    run = freshness.get("latest_run")
+    receipt = freshness.get("latest_receipt")
+    return (
+        isinstance(run, Mapping) and isinstance(receipt, Mapping)
+        and receipt.get("connector_id") == AGORA_PLATFORM_SOURCE_CONNECTOR_ID
+        and receipt.get("status") == run.get("status") == "completed"
+        and bool(run.get("ingest_run_id"))
+        and receipt.get("ingest_run_id") == run["ingest_run_id"]
+        and receipt.get("finished_at") == freshness.get("last_success_at")
+        and bool(receipt.get("finished_at"))
+        and receipt.get("rejected_count") == run.get("rejected_count") == 0
+        and receipt.get("normalized_count") == run.get("normalized_count")
+        and receipt.get("raw_count") == run.get("raw_count") == run.get("normalized_count")
+        and type(run.get("raw_count")) is int and run["raw_count"] >= 0
+    )
+
+
 def _validate_terminal_readback(
     *,
     reconcile: Mapping[str, Any],
@@ -1266,6 +1319,14 @@ def _validate_terminal_readback(
                 and now_dt >= _collector_cover_session_close(collector_close_cover["trade_date"])
             )
             accepted_freshness = {"fresh", "not_yet_published"} if connector_id in CHIP_PUBLICATION_SCHEDULES else {"fresh"}
+            is_agora = connector_id == AGORA_PLATFORM_SOURCE_CONNECTOR_ID
+            empty_poll = False
+            if is_agora:
+                if not _agora_pull_completed(freshness):
+                    invalid.append(f"{connector_id}:unverified_poll")
+                else:
+                    accepted_freshness.add("stale")  # Run cadence is checked below, independent of event age.
+                    empty_poll = freshness["latest_receipt"]["raw_count"] == 0
             if freshness.get("status") not in accepted_freshness and not is_collector and not collector_cover_applies:
                 invalid.append(f"{connector_id}:freshness_not_accepted")
             staleness_seconds = freshness.get("staleness_seconds")
@@ -1300,7 +1361,9 @@ def _validate_terminal_readback(
                         staleness_seconds = 0
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
-            if not isinstance(record, Mapping) or record.get("status") != "normalized":
+            if empty_poll and record is None:
+                pass  # A completed zero-row poll has no source ID to attest.
+            elif not isinstance(record, Mapping) or record.get("status") != "normalized":
                 invalid.append(f"{connector_id}:normalized_record_missing")
             else:
                 if record.get("connector_id") != connector_id:
@@ -1325,7 +1388,17 @@ def _validate_terminal_readback(
                 missing_provenance = sorted(key for key in required_provenance if provenance.get(key) in (None, "", []))
                 if missing_provenance:
                     invalid.append(f"{connector_id}:provenance_missing[{','.join(missing_provenance)}]")
-                if is_collector:
+                if is_agora:
+                    tenant = controller_state.get("tenant_id")
+                    receipt = item.get("latest_source_record_receipt")
+                    if (not tenant or provenance.get("tenant_id") != tenant
+                            or not str(record.get("source_id")).startswith(f"agora:{tenant}:")
+                            or provenance.get("dataset") != AGORA_PLATFORM_SOURCE_DATASET
+                            or not isinstance(receipt, Mapping) or receipt.get("status") != "completed"
+                            or receipt.get("connector_id") != connector_id
+                            or receipt.get("ingest_run_id") != provenance.get("source_ingest_run_id")):
+                        invalid.append(f"{connector_id}:unverified_agora_record")
+                elif is_collector:
                     connector_meta = (
                         item.get("connector", {}).get("metadata")
                         if isinstance(item.get("connector"), Mapping)
@@ -1374,7 +1447,10 @@ def _validate_terminal_readback(
                     else CADENCE_SOURCE_AGE_LIMIT_SECONDS.get(cadence)
                 )
                 is_tw = connector_id == "tw-twse-tpex-official-market"
-                if is_collector:
+                if is_agora:
+                    if available_at is None or (available_at - now_dt).total_seconds() > 300:
+                        invalid.append(f"{connector_id}:invalid_event_availability")
+                elif is_collector:
                     # PIT: availability must be valid and not in the future; run freshness is
                     # enforced by the cadence/run/health checks (bundle age is host-defined).
                     if available_at is None or (available_at - now_dt).total_seconds() > 300:
@@ -1497,7 +1573,7 @@ def _validate_terminal_readback(
                                 for entry in collector_close_cover["lineage"]
                             )
                         )
-                        if not retained_close_attested:
+                        if not retained_close_attested and not empty_poll:
                             invalid.append(f"{connector_id}:record_run_mismatch")
     if invalid:
         raise ControllerTickError(

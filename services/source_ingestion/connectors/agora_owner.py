@@ -48,6 +48,7 @@ from .base import (
 from .bounded_reader import read_bounded_response
 
 AGORA_PLATFORM_SOURCE_CONNECTOR_ID = "agora-platform-source"
+AGORA_PLATFORM_HOLDER_ID = "persona-source-ingest-agora-platform"
 AGORA_OWNER_ADAPTER_TOKEN = "AgoraOwnerAdapter.records_from_payload"
 AGORA_PLATFORM_SOURCE_DATASET = "agora_platform_records"
 AGORA_PLATFORM_SOURCE_SCHEMA_HASH = "agora_platform_record.v1"
@@ -117,8 +118,12 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
     connector_id: str = AGORA_PLATFORM_SOURCE_CONNECTOR_ID
     api_url: Optional[str] = None
     secret_ref_id: str = f"env://{AGORA_PLATFORM_SOURCE_TOKEN_ENV}"
-    service_actor: str = "source-ingest"
-    tenant_id: str = "default"
+    service_actor: str = field(default_factory=lambda: (
+        _clean(os.getenv("AGORA_PLATFORM_SOURCE_SERVICE_ACTOR")) or "source-ingest"
+    ))
+    tenant_id: str = field(default_factory=lambda: (
+        _clean(os.getenv("PANTHEON_TENANT_ID")) or _clean(os.getenv("PANTHEON_BFF_TENANT_ID")) or "default"
+    ))
     max_records: int = 200
     timeout_seconds: float = 15.0
     cursor_state_path: Optional[str] = None
@@ -167,7 +172,10 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        cursor = _clean(data.get("cursor")) if isinstance(data, Mapping) else ""
+        if (not isinstance(data, Mapping) or data.get("connector_id") != self.connector_id
+                or data.get("tenant_id", "default") != self.tenant_id):
+            return None
+        cursor = _clean(data.get("cursor"))
         return cursor or None
 
     def save_resume_cursor(self, cursor: Optional[str]) -> None:
@@ -180,6 +188,7 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             json.dumps(
                 {
                     "connector_id": self.connector_id,
+                    "tenant_id": self.tenant_id,
                     "cursor": clean_cursor,
                     "updated_at": _utc_now(),
                 },
@@ -234,6 +243,7 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             ),
             metadata={
                 "definition_id": AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
+                "tenant_id": self.tenant_id,
                 "provenance": "agora",
                 "dataset": AGORA_PLATFORM_SOURCE_DATASET,
                 "dataset_schema_hash": AGORA_PLATFORM_SOURCE_SCHEMA_HASH,
@@ -296,13 +306,9 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
         timeout_seconds: Optional[float] = None,
     ) -> Mapping[str, Any]:
         """Fetch incremental Agora records from the Agora owner internal route."""
-        resolved_tenant = (
-            _clean(tenant_id)
-            or _clean(self.tenant_id)
-            or _clean(os.getenv("PANTHEON_TENANT_ID"))
-            or _clean(os.getenv("PANTHEON_BFF_TENANT_ID"))
-            or "default"
-        )
+        resolved_tenant = _clean(self.tenant_id)
+        if not resolved_tenant or (tenant_id is not None and _clean(tenant_id) != resolved_tenant):
+            raise SourceEvidenceError("Agora request tenant mismatch")
         resolved_limit = max(1, min(int(limit or self.max_records or 200), 1000))
         token = self.resolve_service_token()
 
@@ -388,13 +394,23 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
         ingest_time: Optional[str] = None,
         persist_cursor: bool = True,
     ) -> AgoraOwnerPullResult:
-        effective_cursor = _clean(cursor) or self.load_resume_cursor()
+        # Scheduled calls use only the last committed pipeline watermark.
+        effective_cursor = _clean(cursor) or (self.load_resume_cursor() if persist_cursor else None)
         payload = self.fetch_payload(
             cursor=effective_cursor,
             limit=limit,
             kind=kind,
             tenant_id=tenant_id,
         )
+        # Only the owner's successful page contract can attest an empty poll.
+        items = payload.get("items")
+        if (payload.get("status") != "ok" or payload.get("provenance") != "agora"
+                or payload.get("tenant_id") != self.tenant_id
+                or not isinstance(items, list) or not all(isinstance(row, Mapping) for row in items)
+                or payload.get("count") != len(items) or len(items) > (limit or self.max_records)
+                or (items and not _clean(payload.get("next_cursor")))
+                or (not items and _clean(payload.get("next_cursor")) != _clean(effective_cursor))):
+            raise SourceEvidenceError("invalid Agora owner page or tenant mismatch")
         records = self.records_from_payload(
             payload,
             tenant_id=tenant_id,
@@ -403,18 +419,15 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             ingest_time=ingest_time,
         )
         next_cursor = _clean(payload.get("next_cursor")) or effective_cursor
+        if records and next_cursor != records[-1].metadata["cursor"]:
+            raise SourceEvidenceError("invalid Agora owner page cursor")
         if persist_cursor and next_cursor:
             self.save_resume_cursor(next_cursor)
-        raw_items = tuple(
-            dict(item)
-            for item in (payload.get("items") or payload.get("records") or ())
-            if isinstance(item, Mapping)
-        )
         return AgoraOwnerPullResult(
             records=records,
             next_cursor=next_cursor,
             has_more=bool(payload.get("has_more", False)),
-            raw_items=raw_items,
+            raw_items=tuple(dict(item) for item in items),
         )
 
     def records_from_payload(
@@ -431,16 +444,11 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             ingest_time or _utc_now(),
             "ingest_time",
         )
-        default_tenant = (
-            _clean(tenant_id)
-            or (
-                _clean(payload.get("tenant_id"))
-                if isinstance(payload, Mapping)
-                else ""
-            )
-            or _clean(self.tenant_id)
-            or "default"
-        )
+        default_tenant = _clean(self.tenant_id)
+        if tenant_id is not None and _clean(tenant_id) != default_tenant:
+            raise SourceEvidenceError("Agora request tenant mismatch")
+        if isinstance(payload, Mapping) and _clean(payload.get("tenant_id", default_tenant)) != default_tenant:
+            raise SourceEvidenceError("Agora response tenant mismatch")
 
         if isinstance(payload, Mapping):
             raw_items: List[Mapping[str, Any]] = []
@@ -525,13 +533,10 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             if isinstance(item.get("trader_identity"), Mapping)
             else {}
         )
-        rec_tenant = (
-            _clean(item.get("tenant_id"))
-            or _clean(trader_identity.get("tenant_id"))
-            or default_tenant
-        )
-        if not rec_tenant:
-            raise SourceEvidenceError(f"Agora {record_kind} {record_id} is missing tenant_id")
+        rec_tenant = _clean(item.get("tenant_id")) or _clean(trader_identity.get("tenant_id"))
+        if (not rec_tenant or rec_tenant != default_tenant
+                or _clean(trader_identity.get("tenant_id", rec_tenant)) != rec_tenant):
+            raise SourceEvidenceError("Agora record tenant mismatch")
 
         agora_user_id = (
             _clean(item.get("agora_user_id"))
@@ -618,9 +623,10 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             "raw_text": raw_text,
             "event_time": event_iso,
             "available_time": avail_iso,
-            "ingest_time": effective_ingest_iso,
             "provenance": "agora",
         }
+        # Ingest time is run-local. Keep it on the SourceRecord, outside the event version.
+        normalized_item.pop("ingest_time", None)
         chash = _content_hash(normalized_item)
         source_id = f"agora:{rec_tenant}:{record_kind}:{record_id}"
         parsed_base = urllib.parse.urlsplit(base_url)
@@ -632,6 +638,8 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
 
         target_symbol = _clean(item.get("target_instrument") or item.get("symbol")) or "TW_EQUITY"
         metadata: Dict[str, Any] = {
+            "provider": "Agora Owner",
+            "api_endpoint": base_no_query,
             "provenance": "agora",
             "dataset": AGORA_PLATFORM_SOURCE_DATASET,
             "schema_hash": AGORA_PLATFORM_SOURCE_SCHEMA_HASH,
@@ -671,7 +679,6 @@ class AgoraOwnerAdapter(SourceConnectorProvider):
             "pit": {
                 "event_time": event_iso,
                 "available_time": avail_iso,
-                "ingest_time": effective_ingest_iso,
                 "data_cutoff": item.get("data_cutoff") or item.get("available_data_cutoff"),
                 "validated": True,
             },
@@ -1049,6 +1056,8 @@ def _agora_owner_handler(
     payload = request.get("payload")
     max_records = int(request.get("_effective_max_records") or request.get("max_records") or adapter.max_records)
     tenant_id = _clean(request.get("tenant_id")) or adapter.tenant_id
+    if tenant_id != adapter.tenant_id:
+        raise SourceEvidenceError("Agora request tenant mismatch")
     if payload is not None:
         return adapter.records_from_payload(
             payload,
@@ -1065,28 +1074,65 @@ def _agora_owner_handler(
         tenant_id=tenant_id,
         trace_id=trace_id,
         ingest_time=request.get("ingest_time"),
-        persist_cursor=cursor is None,
+        persist_cursor="watermark" not in request and cursor is None,
     )
     return result.records
 
 
 def load_agora_platform_source_desired_state(
     desired_state_path: Optional[Path | str] = None,
+    *,
+    payload: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Load the governed Agora platform source desired-state declaration from default_desired_state.json."""
-    register_agora_provider_adapter()
-    target_path = (
-        Path(desired_state_path)
-        if desired_state_path is not None
-        else Path(__file__).resolve().parent.parent / "default_desired_state.json"
-    )
-    payload = json.loads(target_path.read_text(encoding="utf-8"))
-    platform_sources = payload.get("platform_sources") or []
-    return [dict(item) for item in platform_sources if isinstance(item, Mapping)]
+    """Admit one deployment-owned, research-only binding from the controller's file snapshot."""
+    from ..persona_source_reconciler import _requirements
+
+    if payload is None:
+        path = (Path(desired_state_path) if desired_state_path is not None
+                else Path(__file__).resolve().parent.parent / "default_desired_state.json")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("platform_sources", []), list):
+        raise SourceEvidenceError("platform_sources must be a list")
+
+    fields = {"persona_id", "name", "created_at", "mandate", "provenance", "lifecycle_state",
+              "status", "enabled", "required_data_sources"}
+    gates = ("require_connector_approved", "require_schedule_active", "require_source_health_ok", "no_live_capital")
+    bindings: dict[str, dict[str, Any]] = {}
+    active = None
+    for item in payload.get("platform_sources", []):
+        if (not isinstance(item, Mapping) or set(item) - fields
+                or item.get("persona_id") != AGORA_PLATFORM_HOLDER_ID or item.get("provenance") != "agora"):
+            raise SourceEvidenceError("invalid Agora platform source authority")
+        lifecycle = item.get("lifecycle_state")
+        status = item.get("status", "active")
+        enabled = item.get("enabled", True)
+        if (not isinstance(enabled, bool) or lifecycle not in ("research_only", "disabled", "retired", "archived")
+                or status not in ("active", "enabled", "disabled", "retired", "archived")):
+            raise SourceEvidenceError("invalid Agora platform source lifecycle")
+        current = enabled and lifecycle == "research_only" and status in ("active", "enabled")
+        if active is not None and active != current:
+            raise SourceEvidenceError("conflicting Agora platform source enablement")
+        active = current
+        if not active:
+            continue
+        requirements = _requirements(item)
+        if not requirements:
+            raise SourceEvidenceError("missing Agora platform source requirement")
+        for req in requirements:
+            if (req.connector_candidates != (AGORA_PLATFORM_SOURCE_CONNECTOR_ID,)
+                    or req.dataset != AGORA_PLATFORM_SOURCE_DATASET or req.market != "GLOBAL"
+                    or req.source_class != "live_pull" or req.cadence != "hourly"
+                    or sorted(req.policy_gates) != sorted(gates)):
+                raise SourceEvidenceError("invalid Agora platform source binding or policy gates")
+            # Use the reconciler's normalized identity, independent of display text and gate order.
+            requirement = req.to_dict()
+            del requirement["persona_id"], requirement["idempotency_key"]
+            requirement["policy_gates"] = list(gates)
+            bindings.setdefault(req.idempotency_key, {**item, "required_data_sources": [requirement]})
+    return list(bindings.values())
 
 
-def register_agora_provider_adapter() -> None:
-    """Idempotently register AgoraOwnerAdapter in provider_adapters and SourceProvisioningReconciler."""
+def _register_adapter_spec() -> None:
     from .. import provider_adapters as pa
 
     if AGORA_OWNER_ADAPTER_TOKEN not in pa.ALLOWED_PROVIDER_ADAPTERS:
@@ -1107,29 +1153,17 @@ def register_agora_provider_adapter() -> None:
         )
     pa.PROVIDER_ADAPTER_ALIASES.setdefault("AgoraOwnerAdapter", AGORA_OWNER_ADAPTER_TOKEN)
 
-    try:
-        from .. import persona_source_reconciler as psr
 
-        orig_init = psr.SourceProvisioningReconciler.__init__
-        if not getattr(orig_init, "_agora_owner_registered", False):
-
-            def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
-                orig_init(self, *args, **kwargs)
-                self.provider_factories.setdefault(
-                    AGORA_PLATFORM_SOURCE_CONNECTOR_ID,
-                    lambda cid: AgoraOwnerAdapter(connector_id=cid),
-                )
-
-            setattr(_wrapped_init, "_agora_owner_registered", True)
-            psr.SourceProvisioningReconciler.__init__ = _wrapped_init  # type: ignore[method-assign]
-    except Exception:
-        pass
+def register_agora_provider_adapter() -> None:
+    """Register the adapter token independently of reconciler import order."""
+    _register_adapter_spec()
 
 
 register_agora_provider_adapter()
 
 __all__ = [
     "AGORA_OWNER_ADAPTER_TOKEN",
+    "AGORA_PLATFORM_HOLDER_ID",
     "AGORA_PLATFORM_SOURCE_CONNECTOR_ID",
     "AGORA_PLATFORM_SOURCE_DATASET",
     "AGORA_PLATFORM_SOURCE_SCHEMA_HASH",

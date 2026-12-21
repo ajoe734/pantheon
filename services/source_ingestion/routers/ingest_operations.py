@@ -27,7 +27,8 @@ from ..api_models import (
     SourceRecordIngestRequest,
     TriggerIngestJobRequest,
 )
-from ..connectors import SourceEvidenceError
+from ..connectors import SourceEvidenceError, SourceRecord
+from ..connectors.agora_owner import AGORA_PLATFORM_SOURCE_CONNECTOR_ID, check_record_access
 from ..pg_store import SOURCE_RECORD_PAGE_MAX, read_source_records_page
 from ..daily_bars_reader import (
     MAX_WINDOW_CLOSES, SNAPSHOT_CLOSES, DailyBarsReader, DailyBarsReadLimit, join_snapshot_with_daily_bars,
@@ -57,6 +58,13 @@ def _source_read_tenant(
     authorization: str | None, requested: str | None, *,
     required_roles: Sequence[str] = _SOURCE_INGEST_READ_ROLES, required_source: str | None = None,
 ) -> str:
+    return _source_read_scope(authorization, requested, required_roles=required_roles, required_source=required_source)[0]
+
+
+def _source_read_scope(
+    authorization: str | None, requested: str | None, *,
+    required_roles: Sequence[str] = _SOURCE_INGEST_READ_ROLES, required_source: str | None = None,
+) -> tuple[str, AuthContext]:
     try:
         context: AuthContext = validate_request_auth(
             authorization=authorization,
@@ -90,7 +98,7 @@ def _source_read_tenant(
     if not tenant and len(scoped or allowed) == 1: tenant = (scoped or allowed)[0]
     if not tenant or tenant == "*" or ("*" not in allowed and tenant not in allowed):
         raise HTTPException(status_code=403, detail={"code": "TENANT_SCOPE_DENIED", "message": "An explicitly admitted tenant is required"})
-    return tenant
+    return tenant, context
 
 
 def _require_connector_tenant(authorization: str | None, connector: Any) -> str:
@@ -149,17 +157,36 @@ _EVIDENCE_PAGE_DEFAULT = 200
 _EVIDENCE_PAGE_MAX = 500
 
 
-def _owned_evidence_read(repository: Any, method: str, tenant: str, record_id: str | None = None, not_found_msg: str | None = None):
+def _owned_evidence_read(repository: Any, method: str, tenant: str, record_id: str | None = None):
     try:
         reader = getattr(repository, method)
-        result = reader(tenant_id=tenant) if record_id is None else reader(record_id, tenant_id=tenant)
-        if record_id is not None and result is None and not_found_msg:
-            raise HTTPException(status_code=404, detail=not_found_msg)
-        return result
+        return reader(tenant_id=tenant) if record_id is None else reader(record_id, tenant_id=tenant)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Source evidence owner unavailable") from exc
+
+
+def _can_read_evidence(repository: Any, tenant: str, context: AuthContext, row: Any) -> bool:
+    """Authorize derived rows against each private source, including mixed-owner bundles."""
+    source_ids = row.source_ids if hasattr(row, "source_ids") else (row.source_id,)
+    private = (getattr(row, "connector_id", None) == AGORA_PLATFORM_SOURCE_CONNECTOR_ID
+               or row.metadata.get("connector_id") == AGORA_PLATFORM_SOURCE_CONNECTOR_ID)
+    for source_id in source_ids:
+        if not private and not source_id.startswith("agora:"):
+            continue
+        if not source_id.startswith(f"agora:{tenant}:"):
+            return False
+        source = row if isinstance(row, SourceRecord) else _owned_evidence_read(
+            repository, "get_source_record", tenant, source_id,
+        )
+        if source is None or source.connector_id != AGORA_PLATFORM_SOURCE_CONNECTOR_ID:
+            return False
+        # A default actor assigned to a subject-less token cannot prove ownership.
+        owner = str(context.claims.get("sub") or context.claims.get("actor_id") or "").strip()
+        if not check_record_access(source, tenant_id=tenant, user_id=owner, roles=context.roles):
+            return False
+    return True
 
 
 MAX_HISTORY_AVAILABILITY_SYMBOLS = 100
@@ -667,7 +694,10 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
         if connector_id is None:
             if page_size is not None or page_token is not None:
                 raise HTTPException(status_code=400, detail="page_size/page_token require connector_id")
-            return {"source_records": [r.to_dict() for r in _owned_evidence_read(runtime.evidence_repository, "list_source_records", _source_read_tenant(authorization, tenant_id))]}
+            tenant, context = _source_read_scope(authorization, tenant_id)
+            records = _owned_evidence_read(runtime.evidence_repository, "list_source_records", tenant)
+            return {"source_records": [r.to_dict() for r in records
+                                       if _can_read_evidence(runtime.evidence_repository, tenant, context, r)]}
         connector = connector_id.strip()
         if not connector:
             raise HTTPException(status_code=400, detail="connector_id must be non-empty")
@@ -677,7 +707,7 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
             raise HTTPException(status_code=400, detail="invalid page_token") from None
         if cursor is not None and cursor < 0:
             raise HTTPException(status_code=400, detail="invalid page_token")
-        tenant = _source_read_tenant(authorization, tenant_id)
+        tenant, context = _source_read_scope(authorization, tenant_id)
         size = page_size or _SOURCE_RECORD_PAGE_DEFAULT
         try:
             records, next_cursor = read_source_records_page(
@@ -686,7 +716,8 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Source evidence owner unavailable") from exc
         return {
-            "source_records": [r.to_dict() for r in records],
+            "source_records": [r.to_dict() for r in records
+                               if _can_read_evidence(runtime.evidence_repository, tenant, context, r)],
             "connector_id": connector,
             "page_size": size,
             "next_page_token": str(next_cursor) if next_cursor is not None else None,
@@ -694,14 +725,14 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
 
     @router.get("/api/source-ingest/source-records/{source_id}")
     def get_source_record(source_id: str, authorization: str | None = Header(default=None), tenant_id: str | None = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
-        tenant = _source_read_tenant(authorization, tenant_id)
+        tenant, context = _source_read_scope(authorization, tenant_id)
         source = _owned_evidence_read(runtime.evidence_repository, "get_source_record", tenant, source_id)
         if source is None:
             try:
                 source = runtime.collector_market_record_from_partition(source_id, tenant)
             except Exception as exc:
                 raise HTTPException(status_code=503, detail="Source normalized partition unavailable") from exc
-        if source is None:
+        if source is None or not _can_read_evidence(runtime.evidence_repository, tenant, context, source):
             raise HTTPException(status_code=404, detail="source record not found")
         return {"source_record": source.to_dict()}
 
@@ -726,7 +757,7 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
             offset = max(int(page_token), 0) if page_token else 0
         except ValueError:
             raise HTTPException(status_code=400, detail="invalid page_token") from None
-        tenant = _source_read_tenant(authorization, tenant_id)
+        tenant, context = _source_read_scope(authorization, tenant_id)
         entity_types = tuple(sorted({v.strip().lower() for v in linked_entity_types.split(",") if v.strip()})) if linked_entity_types is not None else None
         try:
             window_kwargs = {"captured_from": captured_from, "captured_before": captured_before} if windowed else {}
@@ -749,7 +780,9 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
                 summary = None
         next_offset = offset + page_size
         return {
-            "items": [r.to_dict() for r in items],
+            # Advance by the repository window even for a completely hidden page.
+            "items": [r.to_dict() for r in items
+                      if _can_read_evidence(runtime.evidence_repository, tenant, context, r)],
             "total": total,
             "page_size": page_size,
             "next_page_token": str(next_offset) if next_offset < total else None,
@@ -766,25 +799,40 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
 
     @router.get("/api/source-ingest/evidence/items/{evidence_item_id}")
     def get_evidence_item(evidence_item_id: str, authorization: str | None = Header(default=None), tenant_id: str | None = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
-        item = _owned_evidence_read(runtime.evidence_repository, "get_evidence_item", _source_read_tenant(authorization, tenant_id), evidence_item_id, "evidence item not found")
+        tenant, context = _source_read_scope(authorization, tenant_id)
+        item = _owned_evidence_read(runtime.evidence_repository, "get_evidence_item", tenant, evidence_item_id)
+        if item is None or not _can_read_evidence(runtime.evidence_repository, tenant, context, item):
+            raise HTTPException(status_code=404, detail="evidence item not found")
         return {"item": item.to_dict()}
 
     @router.get("/api/source-ingest/evidence/bundles")
     def list_evidence_bundles(authorization: str | None = Header(default=None), tenant_id: str | None = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
-        return {"bundles": [r.to_dict() for r in _owned_evidence_read(runtime.evidence_repository, "list_bundles", _source_read_tenant(authorization, tenant_id))]}
+        tenant, context = _source_read_scope(authorization, tenant_id)
+        records = _owned_evidence_read(runtime.evidence_repository, "list_bundles", tenant)
+        return {"bundles": [r.to_dict() for r in records
+                            if _can_read_evidence(runtime.evidence_repository, tenant, context, r)]}
 
     @router.get("/api/source-ingest/evidence/bundles/{evidence_bundle_id}")
     def get_evidence_bundle(evidence_bundle_id: str, authorization: str | None = Header(default=None), tenant_id: str | None = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
-        bundle = _owned_evidence_read(runtime.evidence_repository, "get_bundle", _source_read_tenant(authorization, tenant_id), evidence_bundle_id, "evidence bundle not found")
+        tenant, context = _source_read_scope(authorization, tenant_id)
+        bundle = _owned_evidence_read(runtime.evidence_repository, "get_bundle", tenant, evidence_bundle_id)
+        if bundle is None or not _can_read_evidence(runtime.evidence_repository, tenant, context, bundle):
+            raise HTTPException(status_code=404, detail="evidence bundle not found")
         return {"bundle": bundle.to_dict()}
 
     @router.get("/api/source-ingest/evidence/knowledge-objects")
     def list_knowledge_objects(authorization: str | None = Header(default=None), tenant_id: str | None = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
-        return {"knowledge_objects": [r.to_dict() for r in _owned_evidence_read(runtime.evidence_repository, "list_knowledge_objects", _source_read_tenant(authorization, tenant_id))]}
+        tenant, context = _source_read_scope(authorization, tenant_id)
+        records = _owned_evidence_read(runtime.evidence_repository, "list_knowledge_objects", tenant)
+        return {"knowledge_objects": [r.to_dict() for r in records
+                                      if _can_read_evidence(runtime.evidence_repository, tenant, context, r)]}
 
     @router.get("/api/source-ingest/evidence/knowledge-objects/{knowledge_object_id}")
     def get_knowledge_object(knowledge_object_id: str, authorization: str | None = Header(default=None), tenant_id: str | None = Header(default=None, alias="X-Tenant-Id")) -> dict[str, Any]:
-        knowledge_object = _owned_evidence_read(runtime.evidence_repository, "get_knowledge_object", _source_read_tenant(authorization, tenant_id), knowledge_object_id, "knowledge object not found")
+        tenant, context = _source_read_scope(authorization, tenant_id)
+        knowledge_object = _owned_evidence_read(runtime.evidence_repository, "get_knowledge_object", tenant, knowledge_object_id)
+        if knowledge_object is None or not _can_read_evidence(runtime.evidence_repository, tenant, context, knowledge_object):
+            raise HTTPException(status_code=404, detail="knowledge object not found")
         return {"knowledge_object": knowledge_object.to_dict()}
 
     @router.get("/api/source-ingest/dlq")
