@@ -60,6 +60,7 @@ from services.persona.tool_capability_requests import (
     http_tool_capability_governance_sender,
     validate_tool_capability_proposal_parameters,
 )
+from services.persona.tool_usage_measurements import TOOL_MEASUREMENTS_METADATA_KEY
 from services.persona.write_owner import (
     CreatePersonaRequest,
     PersistentCapabilitySnapshotOwner,
@@ -618,7 +619,24 @@ def test_real_ooda_broker_controller_owner_and_independent_governance_readback(t
         after_persona = owner.get(PERSONA_ID).model_dump(mode="json")
         after_snapshot = cap_owner.get("snap-alpha-1").model_dump(mode="json")
         assert after_persona["tool_profile_id"] == before_persona["tool_profile_id"]
-        assert after_persona["metadata"] == before_persona["metadata"]
+        # The turn records usage while the requested capability is still under review.
+        metadata = after_persona["metadata"].copy()
+        receipts = metadata.pop(TOOL_MEASUREMENTS_METADATA_KEY)["receipts"]
+        assert metadata == before_persona["metadata"]
+        delivery = cycle["tool_use"]["measurement_delivery"]
+        assert delivery["added"] == len(receipts) == 3
+        assert {r["tool_call_id"]: r["effective_tool"] for r in receipts} == {
+            "tc-1": PERSONA_MEMORY_RECALL_TOOL,
+            "tc-2": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+            "tc-3": PERSONA_PROPOSAL_TOOL,
+        }
+        for receipt in receipts:
+            assert receipt["tenant_id"] == TENANT_A
+            assert receipt["persona_id"] == PERSONA_ID
+            assert receipt["profile_revision"] == PROFILE_REV
+            assert receipt["run_ref"] == delivery["run_ref"]
+            assert receipt["source_event_id"] == f"broker:{delivery['run_ref']}:{receipt['tool_call_id']}"
+            assert receipt["outcome_category"] == "success"
         assert after_snapshot["effective_tools"] == before_snapshot["effective_tools"]
         assert after_snapshot["metadata"] == before_snapshot["metadata"]
         assert len(gov_store.rows) == 1

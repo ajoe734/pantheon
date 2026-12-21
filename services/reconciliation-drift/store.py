@@ -7,6 +7,7 @@ import json
 import math
 import os
 import tempfile
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +23,23 @@ DEFAULT_SCHEDULED_RECONCILE_CLAIM_RETENTION_SECONDS = 24 * 3600.0
 DEFAULT_TELEMETRY_CONSUME_CLAIM_RETENTION_SECONDS = 7 * 86400.0
 DEFAULT_WORK_CLAIM_PRUNE_BATCH_SIZE = 500
 DEFAULT_WORK_CLAIM_PRUNE_MAX_BATCHES = 10
+WORK_CLAIM_MAX_BYTES = 50_000_000
+WORK_CLAIM_HIGH_WATER = 45_000_000
+# Completed receipts need identity, completion time and the exact replay result.
+# Lease bookkeeping is only used to fence or retry unfinished work.
+_COMPLETED_OVERHEAD = (
+    "id", "lease_token", "lease_expires_at", "lease_acquired_at", "failed_at",
+    "last_error", "updated_at", "created_at", "owner_id", "attempt_count",
+)
+
+
+def _compact_receipt(claim: dict) -> dict:
+    if (claim.get("status") == "completed" and claim.get("completed_at")
+            and claim.get("claim_id") and isinstance(claim.get("result"), dict)
+            and not claim.get("lease_token") and not claim.get("lease_expires_at")
+            and claim.get("work_type") in ("scheduled_reconcile", "telemetry_consume")):
+        return {k: v for k, v in claim.items() if k not in _COMPLETED_OVERHEAD}
+    return claim
 
 SCHEDULED_CLAIM_RETENTION_SECONDS_ENV = (
     "RECONCILIATION_DRIFT_SCHEDULED_CLAIM_RETENTION_SECONDS"
@@ -238,9 +256,20 @@ class ReconciliationDriftStore:
             sweep_stale_temp_siblings(path, keep_newer=True)
         tmp_name = ""
         try:
-            tmp_name = str(atomic_temp_path(path))
-            with open(tmp_name, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, indent=2, ensure_ascii=True, allow_nan=False)
+            # A retained newer sibling may hold recovery data. Do not truncate
+            # it or follow a symlink through the deterministic name.
+            candidate = atomic_temp_path(path)
+            try:
+                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            except FileExistsError:
+                candidate = path.with_name(f".{path.name}.tmp")
+                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            tmp_name = str(candidate)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                if path == self.work_claims_path:
+                    json.dump(payload, handle, separators=(",", ":"), allow_nan=False)
+                else:
+                    json.dump(payload, handle, indent=2, ensure_ascii=True, allow_nan=False)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -587,21 +616,34 @@ class ReconciliationDriftStore:
     def count_work_claims(self) -> int:
         return self._count_records(self.work_claims_path)
 
-    def _delete_work_claim_if_matches(
-        self,
-        claim_id: str,
-        expected: Dict[str, Any],
-    ) -> bool:
-        if not claim_id or not isinstance(expected, dict):
-            return False
+    def _delete_claim_batch(self, snapshots: dict[str, dict]) -> set[str]:
         with self._locked(self.work_claims_path):
             records = self._read_map_locked(self.work_claims_path)
-            current = records.get(claim_id)
-            if current is None or current != expected:
-                return False
-            del records[claim_id]
-            self._write_map_locked(self.work_claims_path, records)
-            return True
+            matched = {key for key, snapshot in snapshots.items() if records.get(key) == snapshot}
+            if matched:
+                for key in matched:
+                    del records[key]
+                self._write_map_locked(self.work_claims_path, records)
+            return matched
+
+    def _reclaim_claim_space(self, limit: int) -> dict:
+        path = self.work_claims_path
+        with self._locked(path):
+            size = path.stat().st_size if path.exists() else 0
+            compacted = 0
+            if size >= WORK_CLAIM_HIGH_WATER:
+                records = self._read_map_locked(path)
+                for key, claim in records.items():
+                    receipt = _compact_receipt(claim)
+                    if receipt != claim:
+                        records[key] = receipt
+                        compacted += 1
+                        if compacted >= limit:
+                            break
+                if compacted:
+                    self._write_map_locked(path, records)
+                    size = path.stat().st_size
+            return {"storage_bytes": size, "compacted_count": compacted}
 
     def _list_candidate_work_claims(
         self,
@@ -878,11 +920,14 @@ class ReconciliationDriftStore:
         if not claim_id:
             return None
         status = str(claim.get("status") or "").strip()
-        if status not in {"completed", "failed"}:
-            return None
-        if claim.get("lease_token"):
+        if status not in {"completed", "failed", "in_progress"}:
             return None
         raw_lease_expires_at = claim.get("lease_expires_at")
+        if status == "in_progress":
+            if not claim.get("lease_token") or not raw_lease_expires_at:
+                return None
+        elif claim.get("lease_token"):
+            return None
         if raw_lease_expires_at:
             try:
                 lease_expires_at = self._as_utc(raw_lease_expires_at)
@@ -910,7 +955,10 @@ class ReconciliationDriftStore:
             if result_event_id and result_event_id in protected_window_ids:
                 return None
 
-        if status == "completed":
+        if status == "in_progress":
+            # Leave the entire recovery horizon after expiry, not acquisition.
+            raw_finished = raw_lease_expires_at
+        elif status == "completed":
             raw_finished = (
                 claim.get("completed_at")
                 or claim.get("updated_at")
@@ -950,7 +998,7 @@ class ReconciliationDriftStore:
         include_scheduled_reconcile: bool = True,
         include_telemetry_consume: bool = True,
     ) -> Dict[str, Any]:
-        """Delete expired completed/failed work claims in bounded CAS batches."""
+        """Reclaim terminal receipts and abandoned leases in bounded CAS batches."""
         observed_at = self._as_utc(now)
         scheduled_retention_s = self._resolve_scheduled_claim_retention_seconds(
             seconds=(
@@ -977,7 +1025,7 @@ class ReconciliationDriftStore:
         effective_max_batches = self._resolve_positive_int(
             max_batches,
             env_name=WORK_CLAIM_PRUNE_MAX_BATCHES_ENV,
-            default=None,
+            default=DEFAULT_WORK_CLAIM_PRUNE_MAX_BATCHES,
         )
 
         protected_ids = self._extract_protected_window_ids(
@@ -995,11 +1043,8 @@ class ReconciliationDriftStore:
             if include_telemetry_consume
             else None
         )
-        candidate_limit = (
-            effective_batch_size * effective_max_batches
-            if effective_max_batches is not None
-            else None
-        )
+        assert effective_max_batches is not None
+        candidate_limit = effective_batch_size * effective_max_batches
         raw_candidates = self._list_candidate_work_claims(
             scheduled_cutoff_iso=(
                 self._utc_iso(scheduled_cutoff)
@@ -1048,8 +1093,9 @@ class ReconciliationDriftStore:
             if not batch:
                 break
             batches_executed += 1
+            deleted = self._delete_claim_batch({key: row for _, key, row in batch})
             for _finished_at, claim_id, snapshot in batch:
-                if self._delete_work_claim_if_matches(claim_id, snapshot):
+                if claim_id in deleted:
                     deleted_count += 1
                     deleted_claim_ids.append(claim_id)
                     wtype = str(snapshot.get("work_type") or "")
@@ -1058,8 +1104,12 @@ class ReconciliationDriftStore:
                 else:
                     cas_conflict_count += 1
 
+        storage = self._reclaim_claim_space(candidate_limit)
+        over_budget = (storage.get("storage_bytes") or 0) > WORK_CLAIM_MAX_BYTES
         return {
-            "status": "ok",
+            **storage,
+            "max_bytes": WORK_CLAIM_MAX_BYTES,
+            "status": "over_budget" if over_budget else "ok",
             "observed_at": self._utc_iso(observed_at),
             "scheduled_reconcile_cutoff_at": (
                 self._utc_iso(scheduled_cutoff)
@@ -1273,7 +1323,7 @@ class ReconciliationDriftStore:
         changed, canonical = self._compare_and_set_work_claim(
             claim_id,
             current,
-            replacement,
+            _compact_receipt(replacement),
         )
         if not changed or canonical is None:
             raise ReconciliationStoreError(
@@ -1631,14 +1681,68 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
     def count_work_claims(self) -> int:
         return self._work_claim_records.count()
 
-    def _delete_work_claim_if_matches(
-        self,
-        claim_id: str,
-        expected: Dict[str, Any],
-    ) -> bool:
-        if not claim_id or not isinstance(expected, dict):
-            return False
-        return self._work_claim_records.delete_if_matches(claim_id, expected)
+    def _delete_claim_batch(self, snapshots: dict[str, dict]) -> set[str]:
+        owner = self._work_claim_records
+        if not hasattr(owner, "_use_conn"):
+            return {k for k, v in snapshots.items() if owner.delete_if_matches(k, v)}
+        # One transaction per batch, still fenced by the full payload snapshot.
+        with owner._use_conn(None) as conn:
+            rows = conn.execute(
+                f"DELETE FROM {owner.table} AS t USING jsonb_each(%s::jsonb) AS old "
+                "WHERE t.record_id = old.key AND t.payload = old.value RETURNING t.record_id",
+                (json.dumps(snapshots),),
+            ).fetchall()
+        return {row[0] for row in rows}
+
+    def _reclaim_claim_space(self, limit: int) -> dict:
+        owner = self._work_claim_records
+        if not hasattr(owner, "_connect"):
+            return {}
+        table = owner.table
+        with owner._connect() as conn:
+            conn.autocommit = True
+            conn.execute("SET lock_timeout = '100ms'")
+            conn.execute("SET statement_timeout = '5s'")
+
+            def size() -> int:
+                return conn.execute("SELECT pg_total_relation_size(%s::regclass)", (table,)).fetchone()[0]
+
+            info = {"storage_bytes": size(), "compacted_count": 0}
+            if info["storage_bytes"] < WORK_CLAIM_HIGH_WATER:
+                return info
+            # Session lock also covers VACUUM, which cannot run in a transaction.
+            if not conn.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (table,)).fetchone()[0]:
+                return info
+            compacted = conn.execute(
+                f"""WITH candidates AS (
+                    SELECT record_id FROM {table}
+                    WHERE payload->>'status' = 'completed'
+                      AND payload->>'work_type' IN ('scheduled_reconcile','telemetry_consume')
+                      AND payload->>'claim_id' = record_id
+                      AND payload->>'completed_at' IS NOT NULL
+                      AND jsonb_typeof(payload->'result') = 'object'
+                      AND payload->>'lease_token' IS NULL AND payload->>'lease_expires_at' IS NULL
+                      AND payload ?| %s::text[]
+                    ORDER BY record_id LIMIT %s FOR UPDATE SKIP LOCKED
+                )
+                UPDATE {table} AS t SET payload = t.payload - %s::text[]
+                FROM candidates WHERE t.record_id = candidates.record_id""",
+                (list(_COMPLETED_OVERHEAD), limit, list(_COMPLETED_OVERHEAD)),
+            ).rowcount
+            info.update(compacted_count=compacted, storage_bytes=size())
+            if compacted == limit or time.monotonic() < getattr(self, "_next_claim_rewrite", 0):
+                return info
+            # DELETE alone leaves allocated pages and indexes in the daily
+            # measurement. Never discard valid receipts to force a green budget.
+            live_bytes = conn.execute(
+                f"SELECT coalesce(sum(pg_column_size(t)), 0) FROM {table} t"
+            ).fetchone()[0]
+            info["live_row_bytes"] = live_bytes
+            if live_bytes < WORK_CLAIM_HIGH_WATER and info["storage_bytes"] > live_bytes * 1.25:
+                self._next_claim_rewrite = time.monotonic() + 3600
+                conn.execute(f"VACUUM (FULL, ANALYZE) {table}")
+                info["storage_bytes"] = size()
+            return info
 
     def _list_candidate_work_claims(
         self,
@@ -1656,8 +1760,9 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
             "THEN (payload #>> '{}')::jsonb ELSE payload END)"
         )
         finished_expr = (
-            f"COALESCE({doc} ->> 'completed_at', {doc} ->> 'failed_at', "
-            f"{doc} ->> 'updated_at', {doc} ->> 'created_at')"
+            f"CASE WHEN {doc} ->> 'status' = 'in_progress' THEN {doc} ->> 'lease_expires_at' "
+            f"ELSE COALESCE({doc} ->> 'completed_at', {doc} ->> 'failed_at', "
+            f"{doc} ->> 'updated_at', {doc} ->> 'created_at') END"
         )
         type_clauses: List[str] = []
         params: List[Any] = []
@@ -1677,15 +1782,16 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
             return []
         clauses = [
             f"jsonb_typeof({doc}) = 'object'",
-            f"({doc} ->> 'status') IN ('completed', 'failed')",
-            f"COALESCE({doc} ->> 'lease_token', '') = ''",
+            f"((({doc} ->> 'status') IN ('completed', 'failed') AND COALESCE({doc} ->> 'lease_token', '') = '') "
+            f"OR (({doc} ->> 'status') = 'in_progress' AND COALESCE({doc} ->> 'lease_token', '') <> ''))",
             f"({' OR '.join(type_clauses)})",
         ]
         if protected_window_ids:
             clauses.append(
                 f"NOT (COALESCE({doc} ->> 'window_id', '') = ANY(%s::text[]))"
             )
-            params.append(sorted(protected_window_ids))
+            clauses.append(f"NOT (COALESCE({doc} #>> '{{result,event_id}}', '') = ANY(%s::text[]))")
+            params.extend([sorted(protected_window_ids)] * 2)
         sql = (
             f"SELECT payload FROM {owner.table} "
             f"WHERE {' AND '.join(clauses)} "

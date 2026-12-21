@@ -1,0 +1,55 @@
+{
+  "task_id": "FACTOR-CANCEL-UNIFICATION-G03-20261221",
+  "work_package": "RC4 Agora v2.3 G03",
+  "base": "249dc0b4f9970e341475c5f4cab7af54068427d9",
+  "scope": "PR #9108 unifies cancellation for Factor HTTP requests and both direct async APIs. Child lifecycle and bounded cancellation waits belong to factor_executor.py.",
+  "caller_inventory": {
+    "root": "services/control-plane/bff/agora/trading_data/",
+    "method": "Searched repository Python sources for CancellationToken, _RequestCancellationToken, cancel_token, supports_cancel, on_cancel, await_cancellable, .execute_async( and .query_async(. The Factor call sites are confined to the seven files below.",
+    "http": [
+      "POST /bff/agora/trading-data/query in router.py uses _run_cancellable for V2 and legacy requests. The ASGI watcher translates http.disconnect into token.cancel() and exits on handler cleanup. await_cancellable shields run_in_threadpool and handles task cancellation using the registered Factor executor profile for factor_series, with default bounds for other widgets or no Factor adapter. The allowlist GET has no token.",
+      "router._handle runs identity and role checks and binds factor_identity. _query passes the same token into TradingDataService.query_widget_data_v2 or the legacy query_widget_data in service.py.",
+      "Both service methods pass the token into WidgetAdapterRegistry.query in adapters.py. Only FactorSeriesWidgetAdapter declares supports_cancel. Other widgets do not receive the keyword.",
+      "factor_series.py query checks cancellation before work and after execution. It propagates the token to run_provider_call for entitlement, rule, metadata and data reads, to execute with the remaining total deadline and to _cache_put for its under-lock publication check. Cancelled compute maps to COMPUTE_BUSY at the widget boundary."
+    ],
+    "direct": [
+      "factor_executor.py BoundedFactorExecutor.execute_async passes the token to execute via asyncio.to_thread and awaits the result via await_cancellable with the executor profile. Only test_factor_series.py calls execute_async.",
+      "FactorSeriesWidgetAdapter.query_async uses the same helper and profile around asyncio.to_thread(query). Only test_factor_series.py calls query_async. Both direct wrappers accept a caller token or create a local one.",
+      "Direct synchronous tests also supply tokens to query, execute and run_provider_call. Executor internals check the same token at admission, queue pruning, dispatch, startup and pipe I/O."
+    ],
+    "http_subclass": "Removed _RequestCancellationToken. Its sole production constructor was router._run_cancellable. The only other reference was the cache publication spy in test_trading_data.py, which now observes the actual token passed to _cache_put. No executor wait registers callbacks under the admission lock. The base on_cancel API remains available."
+  },
+  "changes": [
+    "Direct calls and HTTP requests share await_cancellable. Task cancellation signals the token and propagates CancelledError after a bounded wait. Further cancellation cannot reset that budget. A completion callback retrieves late exceptions. A disconnect alone signals the token and preserves the sync handler result.",
+    "Use the existing bounded waits for provider and queue cancellation. No executor callback can re-enter admission or retain completed executors and provider events on a caller token.",
+    "Bound child input writes and output reads by the execution deadline and close signal. The in-flight owner reaps before releasing permits. Shutdown takes idle workers and signals active owners, avoiding concurrent pipe closes and duplicate PID accounting."
+  ],
+  "verification": [
+    {
+      "source": "fa49724399b0857d2d1094a993d4ae2480bcda90",
+      "command": "PYTHONDONTWRITEBYTECODE=1 timeout 240 \"$PY\" -m pytest -q -p no:cacheprovider services/control-plane/bff/agora/trading_data services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py::test_ac1_trading_data_http_query_incl_factor_series_never_touches_openclaw",
+      "environment": "Python 3.12.3 provisioned by scripts/dev/provision_python_distribution.py with --venv-dir under TMPDIR and PANTHEON_DEPENDENCY_PYTHON",
+      "exit": 0,
+      "result": "102 passed in 71.72 s, including 101 trading_data cases and the BFF OpenClaw boundary test. Three deprecation warnings from jsonschema and Starlette."
+    }
+  ],
+  "regressions": [
+    "Already cancelled token and cancellation after fairness acquisition release all queue counters and allow subsequent execution.",
+    "A stalled child ignores SIGTERM. Both async entry points stay pending across two task cancellations while reaping is held. After release, waitpid raises ChildProcessError, the PID appears once, no permit or queued cost remains and the cache is empty.",
+    "Cancellation before the worker banner, an oversized pipe write to a stalled reader, queued and running cancellation, shutdown and a bounded wait for late failing work have explicit terminal assertions.",
+    "Eight completed provider and execute pairs leave the reused token callback list empty and allow collection of the executor via weak reference. This checks object retention and does not measure hosted RSS.",
+    "test_v2_http_waits_for_single_reap_before_releasing_capacity holds reaping during repeated task cancellation and http.disconnect. Both paths keep the permit until release, reap once, leave no cache entries or pending watcher, and preserve distinct task and HTTP outcomes.",
+    "test_v2_http_drain_uses_factor_profile_when_request_thread_stalls holds identity extraction past the configured drain budget. Only the shielded threadpool work remains after cancellation. It exits without starting a child or publishing after release.",
+    "test_v2_http_cancel_during_cache_publication_writes_nothing checks the base token at publication, cancellation during cache lock acquisition, absence of late writes, and the uncancelled control."
+  ],
+  "runtime_budget": {
+    "cadence": "Per request. No new recurring jobs, persistent writers, events or queues. Persistent growth 0 bytes/day.",
+    "caps_per_replica": "Default 2 workers at 512 MiB each, 16 queued requests up to 8 MiB total, 4 provider threads. Provider and queue limits 2 s each, execution 5 s and total 8 s. Fairness limits unchanged.",
+    "cleanup": "Provider and pipe waits check cancellation within 10 ms per wait, queue waits within 20 ms. Termination uses SIGTERM, default 50 ms grace, SIGKILL if needed and wait. Worker recycling remains 256 tasks. HTTP and direct task cancellation drain is bounded by total plus grace after cancellation. Existing in-flight and PID stats track cleanup if the caller reaches that bound. A running provider retains its bounded thread until the call exits."
+  },
+  "residual_findings": [],
+  "pending": [
+    "Antigravity independent review",
+    "Required CI and supervisor integration"
+  ]
+}

@@ -35,6 +35,15 @@ merge alone do not prove live activation. Do not patch command runtimes in place
 
 ## Review Evidence Manifest Rule
 
+Before substantial coding and again before handoff, follow the owner
+[artifact scope preflight](worker-artifact-scope-preflight.md). Compare
+`git diff --name-only origin/dev` and new files with canonical artifacts.
+Request missing paths immediately via `requested_artifacts`. Parallel tasks
+whose initial scope omits `docs/operations/storage-manifest.json` must leave
+it untouched. For writer changes, commit the full runtime budget, proposed
+entry and `manifest_sync_required=true` in task evidence before review.
+Identify the outstanding serialized registration in the handoff.
+
 Product-level and loop tasks fail closed at `done` unless the canonical task
 row records a task-scoped review evidence manifest in `review_file`. Chat
 feedback, a green PR, and a reviewer approval message do not replace this

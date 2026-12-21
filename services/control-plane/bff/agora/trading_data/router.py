@@ -11,35 +11,18 @@ from ..identity.scope import AgoraScopeResolutionError, resolve_agora_user_scope
 from ..models import AgoraEnvelope, AgoraMeta
 from pydantic import ValidationError
 
-from .factor_executor import CancellationToken
+from .factor_executor import CancellationToken, FactorExecutionProfile, await_cancellable
 from .factor_providers import factor_identity
+from .factor_series import FactorSeriesWidgetAdapter
 from .models import WidgetDataQueryRequest, WidgetDataQueryRequestV2, WidgetDataQueryResponse
 from .service import DataV2RequestError, TradingDataService
 
 
-class _RequestCancellationToken(CancellationToken):
-    """``on_cancel`` never calls back on the registering thread.
-
-    ``BoundedFactorExecutor.execute`` registers its wake-up callback while holding its
-    non-reentrant admission lock, so the base class's run-now on an already cancelled
-    token retakes that lock and wedges the shared executor. Both executor waiters check
-    ``cancelled`` before blocking, so a skipped callback loses nothing.
-    """
-
-    def on_cancel(self, callback: Callable[[], None]) -> None:
-        with self._lock:
-            if not self.cancelled:
-                self._callbacks.append(callback)
-
-
-async def _run_cancellable(request: Request, fn: Callable[[CancellationToken], Any]) -> Any:
-    """Run the sync handler in the request threadpool under one CancellationToken.
-
-    Client disconnect and ASGI task cancellation both cancel the token, which the existing
-    bounded Factor executor honours. The body is already consumed, so the watcher waits on
-    ``receive`` for ``http.disconnect``; it is always reaped on exit.
-    """
-    token = _RequestCancellationToken()
+async def _run_cancellable(
+    request: Request, fn: Callable[[CancellationToken], Any], *, profile: FactorExecutionProfile
+) -> Any:
+    """Translate ASGI disconnects into the same token used by direct async callers."""
+    token = CancellationToken()
 
     async def _watch() -> None:
         while (await request.receive())["type"] != "http.disconnect":
@@ -49,18 +32,10 @@ async def _run_cancellable(request: Request, fn: Callable[[CancellationToken], A
     watcher = asyncio.ensure_future(_watch())
     try:
         await asyncio.sleep(0)  # an already-queued disconnect cancels before dispatch
-        work = asyncio.ensure_future(run_in_threadpool(fn, token))
-        try:
-            return await asyncio.shield(work)
-        except asyncio.CancelledError:
-            token.cancel()
-            await asyncio.wait([work])
-            if not work.cancelled():
-                work.exception()  # retrieved: the request is already cancelled
-            raise
+        return await await_cancellable(run_in_threadpool(fn, token), token, profile=profile)
     finally:
         watcher.cancel()
-        await asyncio.wait([watcher])
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 def create_trading_data_router(
@@ -81,6 +56,8 @@ def create_trading_data_router(
         factor_rule_provider=factor_rule_provider,
         factor_dataset_provider=factor_dataset_provider,
     )
+
+    default_profile = FactorExecutionProfile()
 
     @router.post("/bff/agora/trading-data/query")
     async def query_trading_data(
@@ -152,7 +129,12 @@ def create_trading_data_router(
             )
             return envelope.model_dump()
 
-        return await _run_cancellable(http_request, _handle)
+        profile = default_profile
+        if body.get("widget_type") == "factor_series":
+            adapter = data_service.registry.get("factor_series")
+            if isinstance(adapter, FactorSeriesWidgetAdapter):
+                profile = adapter.executor.profile
+        return await _run_cancellable(http_request, _handle, profile=profile)
 
     @router.get("/bff/agora/trading-data/allowlist")
     def list_allowlist(

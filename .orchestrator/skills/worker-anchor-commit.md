@@ -33,6 +33,13 @@ intermediate state and any of these are true:
 
 ## How To Anchor
 
+Follow [artifact scope preflight](worker-artifact-scope-preflight.md) before
+substantial coding and again before handoff. Anchor only declared paths.
+Request missing files immediately through the structured blocker. Parallel
+tasks without initial `docs/operations/storage-manifest.json` ownership must
+leave it untouched and record writer budgets and `manifest_sync_required=true`
+in task evidence.
+
 1. Stay on the current task branch. In the normal Pantheon workflow this
    is `task/<TASK-ID>` created from `dev` by `scripts/git/task_start.sh`.
 2. Check the worktree:
