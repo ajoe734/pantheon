@@ -1,0 +1,83 @@
+{
+  "task_id": "DEV-FIX-A26DF30482A67495",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "issue": "trading-pulse-ledger-valuation-consistency",
+  "work_package": "RC4 WP4.4",
+  "base": "9b042dd39ebf904ac3209369e4c0eed49b66734f",
+  "source_commit": "d9184374d9d9618eca29138107ed94bb424600b0",
+  "scope": "BFF read projection and tests only. No changes to ledger extraction, telemetry, Agora #9103 or hosted services.",
+  "integration": {
+    "original_task": "DEV-FIX-3026601DFF8940FF",
+    "pr": 9129,
+    "candidate_head": "e8c300bca64d50994df257a2b1ee311f60808b8b",
+    "join": "management_read_models/service.py _pulse_performance consumes extract_binding_ledger_performance after _project_runtime_state_telemetry_summary. Both read_strategy_runtime_truth and ManagementService.get_trading_pulse consume the corrected metrics.",
+    "responsibility": "Original task retains extractor delivery and external acceptance. After #9129 merges, sync dev, repeat the replay with the merged extractor, record results here and hand off this PR to Antigravity."
+  },
+  "pre_fix": {
+    "fixture": "_OperatorStore with pnl=95 and ledger_fill_count=4. Inject has_valued_sample=false, pnl=null, realized_pnl=195 and unavailable_reasons.pnl=ledger_valuation_fill_count_mismatch.",
+    "observed": "Runtime metrics, strategy, group and total each retained 95. Both metric reasons were absent.",
+    "assertion_exit": 1,
+    "after": "All four totals null with matching Pulse and strategy reasons. Raw telemetry remains unchanged. A valid peer contributes only its own 7, including when a marks failure is also present.",
+    "after_exit": 0
+  },
+  "candidate_replay": {
+    "phase": "Pre-merge verification in an isolated Python process. The candidate extractor and fixture were loaded read-only. This does not establish a merged dev result.",
+    "fixture": "services.control_plane.bff.tests.test_trading_performance_ledger_book._replay_flat_book(revalued=..., reverse=...) using that module's SNAP. Set _OperatorStore to one active paper binding and persona under the summary tenant with matching runtime, binding and pool. Read get_trading_pulse, get_trading_pulse_rankings and read_strategy_runtime_truth for the same snapshot.",
+    "orders": [
+      "forward",
+      "reverse"
+    ],
+    "before": "The candidate's original service.py matched the base blob fa339dadd1c30238a0efb4420d9ab5740b0af704. Both orders leaked 95 to runtime, strategy, group and total. Both matching controls reported 195.",
+    "before_exit": 1,
+    "before_failed": 2,
+    "before_passed": 2,
+    "after_exit": 0,
+    "after_passed": 4,
+    "mismatched": {
+      "book_fills": 4,
+      "valuation_fills": 2,
+      "raw_pnl": 95,
+      "realized_pnl": 195,
+      "runtime_pnl": null,
+      "strategy_pnl": null,
+      "strategy_metrics_as_of": null,
+      "group_coverage": 0,
+      "card_pnl": null,
+      "total_pnl": null,
+      "pnl_ranked": false,
+      "reason": "ledger_valuation_fill_count_mismatch"
+    },
+    "matched": {
+      "book_fills": 4,
+      "valuation_fills": 4,
+      "realized_pnl": 195,
+      "runtime_pnl": 195,
+      "strategy_pnl": 195,
+      "strategy_metrics_as_of": "2026-12-12T02:03:00Z",
+      "card_pnl": 195,
+      "total_pnl": 195,
+      "pnl_ranked": true
+    }
+  },
+  "validation": {
+    "environment": "scripts/dev/provision_python_distribution.py --venv-dir in a disposable mktemp directory",
+    "controls": "Legacy scalar with unavailable valuation, last_valued_sample, no fills, missing telemetry, foreign tenants and conflicting binding claims.",
+    "focused": {
+      "command": "python -m pytest -q services/control-plane/bff/tests/test_bff_b3_trading_pulse.py -k 'rejected_ledger_pnl or keeps_legacy_scalar' --tb=short --disable-warnings",
+      "passed": 5,
+      "exit": 0
+    },
+    "regression": {
+      "command": "timeout 300 python -m pytest -q services/control-plane/bff/tests/test_{bff_b3_trading_pulse,strategy_metrics_truth,strategy_paper_results,trading_performance_ledger_book,trading_performance_account_lineage,cockpit_pnl_today_reasons,cockpit_trading_overview,cockpit_tenant_read_model}.py services/telemetry/test_runtime_summary_ledger_book.py -k 'not test_cockpit_tenant_read_model or keys_never_mix or x_tenant or last_fill_at' --tb=short --disable-warnings --durations=5",
+      "passed": 279,
+      "subtests_passed": 4,
+      "deselected": 40,
+      "warnings": 3,
+      "exit": 0
+    }
+  },
+  "runtime_impact": "Request-scoped projection only. No new reads, recurring jobs, emitters or persistent writers.",
+  "manifest_sync_required": false,
+  "residual_findings": []
+}
