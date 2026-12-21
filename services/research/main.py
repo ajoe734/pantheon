@@ -19,7 +19,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -1372,9 +1371,6 @@ def list_alpha_replication_entries(
             admissions.extend(extra)
     except ValueError as exc:
         raise _incomplete_source() from exc
-    demands = research_demand_store.list(tenant_id)
-    expected_specs.update(spec for spec, *_ in _approved_template_receipts(demands))
-
     queue_store = (
         alpha_replication_queue
         if getattr(alpha_replication_queue, "_data_dir", None)
@@ -1384,6 +1380,9 @@ def list_alpha_replication_entries(
     queue_entries = list(queue_store.list_all())
     if include_active:
         queue_entries.extend(AlphaReplicationQueue(active_dir).list_all())
+
+    demands = research_demand_store.list(tenant_id)
+    expected_specs.update(spec for spec, *_ in _approved_template_receipts(demands))
 
     queue_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
     for entry in queue_entries:
@@ -1443,6 +1442,35 @@ def _incomplete_source() -> HTTPException:
     return HTTPException(status_code=503, detail="Incomplete research source read")
 
 
+def _ownership(row: Dict[str, Any], id_field: str) -> tuple:
+    # Preserve raw stamps for comparison, including absent ownership. Resolving
+    # a legacy run's tenant requires the separately authorized joint capture.
+    nested = row.get("constraints" if id_field == "task_id" else "parameters")
+    stamps = tuple((part.get("tenant_id"), part.get("tenantId")) if isinstance(part, dict) else None
+                   for part in (row, nested, row.get("metadata")))
+    return (row.get("task_id") if id_field == "run_id" else None, stamps)
+
+
+def _source_index(id_field: str, *sources: Mapping[str, Any]) -> Dict[str, tuple]:
+    """Freeze source identities before filtering or projecting any records."""
+    index = {}
+    for records in sources:
+        for key, row in records.items():
+            if key in index or not isinstance(row, dict):
+                raise _incomplete_source()
+            index[key] = _ownership(row, id_field)
+    return index
+
+
+def _check_source_rows(index: Dict[str, tuple], rows: List[Dict[str, Any]], id_field: str) -> None:
+    if len(rows) != len(index):
+        raise _incomplete_source()
+    for row in rows:
+        key = row.get(id_field, row.get("id"))
+        if not isinstance(key, str) or index.pop(key, None) != _ownership(row, id_field):
+            raise _incomplete_source()
+
+
 def _source_rows(records: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return [row for row in records.values() if isinstance(row, dict)]
 
@@ -1454,17 +1482,14 @@ def list_tasks(status: Optional[str] = Query(default=None)) -> List[Dict[str, An
         plans = query_plan_store.task_snapshot()
     except ValueError as exc:
         raise _incomplete_source() from exc
+    # No authenticated export tenant on this route. Only consume totals
+    # internally, never expose the combined count in response headers.
+    expected = _source_index("task_id", records, plans) if not status else None
     tasks = _source_rows(records) + _list_collector_query_plan_tasks(_source_rows(plans))
-    if status:
-        return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()]
-    # Neither this route nor the legacy run list authenticates an export
-    # tenant. Consume the source totals here, never in public response headers.
-    expected = records.keys() | plans.keys()
-    if len(tasks) != len(records) + len(plans) or len(expected) != len(tasks) or {
-        task.get("task_id", task.get("id")) for task in tasks
-    } != expected:
-        raise _incomplete_source()
-    return tasks
+    if expected is not None:
+        _check_source_rows(expected, tasks, "task_id")
+        return tasks
+    return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()]
 
 
 # --- PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: governed market snapshot owner read ---
@@ -4392,14 +4417,9 @@ def list_runs(
             records = store.run_snapshot()
         except ValueError as exc:
             raise _incomplete_source() from exc
-        # Count by parent before projection, including historical null/absent
-        # stamps. Only the authorized joint capture can resolve tenant ownership.
-        parents = Counter(r.get("task_id") for r in records.values() if isinstance(r, dict))
+        expected = _source_index("run_id", records)
         rows = _source_rows(records)
-        if (len(rows) != len(records)
-                or {r.get("run_id", r.get("id")) for r in rows} != records.keys()
-                or Counter(r.get("task_id") for r in rows) != parents):
-            raise _incomplete_source()
+        _check_source_rows(expected, rows, "run_id")
         return rows
     matches = (
         r for r in store.list_runs()

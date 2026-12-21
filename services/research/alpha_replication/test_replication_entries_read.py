@@ -563,3 +563,26 @@ def test_entries_missing_spec_cannot_silently_shrink_source_total(tmp_path, monk
     assert response.json() == {"detail": "Incomplete research source read"}
     assert "x-total-count" not in response.headers
     assert client.get(route, headers=_tenant_headers("b")).headers["x-total-count"] == "1"
+
+
+def test_entries_compare_against_original_keys_even_if_store_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", JWT_SECRET)
+    module, client = _load_research_app(tmp_path, "changed_cut")
+    route = "/api/research-orchestrator/alpha-replication/entries"
+    store = module.alpha_replication_admission_store
+    rows = [{"tenant_id": "a", "strategy_spec_id": spec} for spec in ("one", "two")]
+    store._path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    snapshot = store.tenant_snapshot
+
+    def omit_one(tenant):
+        keys, admissions = snapshot(tenant)
+        store._path.write_text(json.dumps(rows[0]) + "\n")
+        return keys, admissions[:1]
+
+    with mock.patch.object(store, "tenant_snapshot", omit_one):
+        response = client.get(route, headers=_tenant_headers("a"))
+    assert response.status_code == 503
+    assert "x-total-count" not in response.headers
+    next_read = client.get(route, headers=_tenant_headers("a"))
+    assert next_read.status_code == 200 and next_read.headers["x-total-count"] == "1"
