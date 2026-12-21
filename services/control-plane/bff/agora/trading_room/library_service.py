@@ -47,6 +47,8 @@ from .library_repository import (
     AuthenticatedScope,
     LibraryRepository,
     LibrarySearchQuery,
+    SearchChanges,
+    projection_bytes,
 )
 from .library_store import _iso, _norm, _parse
 from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity
@@ -282,9 +284,11 @@ class LibraryService:
         now: str,
         outcome: str,
         fields: Dict[str, Any],
+        changes: SearchChanges,
     ) -> Dict[str, Any]:
         summary = copy.deepcopy(fields.get("summary") or {})
-        while json_bytes(summary) > 1536 and summary:
+        measurements = {"search_changed_rows": changes.rows, "search_changed_bytes": changes.size}
+        while json_bytes({**summary, **measurements}) > 1536 and summary:
             summary.popitem()
         return {
             "audit_id": f"libaud_{uuid.uuid4().hex[:12]}",
@@ -303,7 +307,7 @@ class LibraryService:
             "error_category": fields.get("error_category"),
             "metadata_bytes_delta": int(fields.get("metadata_bytes_delta") or 0),
             "payload_bytes_delta": int(fields.get("payload_bytes_delta") or 0),
-            "summary_json": summary,
+            "summary_json": {**summary, **measurements},
             "created_at": now,
             "expires_at": _iso_after(now, B.AUDIT_RETENTION_SECONDS),
         }
@@ -336,7 +340,7 @@ class LibraryService:
         op: str,
         op_type: str,
         idem: Optional[IdempotencyContext],
-        fn: Callable[[], _OpResult],
+        fn: Callable[[SearchChanges], _OpResult],
         replay_auth: Optional[Callable[[], None]] = None,
         payload_write: bool = False,
         metadata_bytes: int = 0,
@@ -361,12 +365,13 @@ class LibraryService:
                     caller["tenant_id"], caller["user_id"],
                     now=now, payload_write=payload_write, metadata_bytes=metadata_bytes,
                 )
-                result = fn()
+                changes = SearchChanges()
+                result = fn(changes)
                 self.repo.append_audit(
                     self._build_audit_row(
                         tenant_id=caller["tenant_id"], actor=caller["user_id"], operation_id=op,
                         operation_type=op_type, correlation_id=corr, now=now, outcome=result.outcome,
-                        fields=result.audit,
+                        fields=result.audit, changes=changes,
                     )
                 )
                 self._admit_receipt_quota(
@@ -765,28 +770,24 @@ class LibraryService:
     # search projection (synchronous, <= 2 KiB per row, zero per-recipient duplication)
     # ------------------------------------------------------------------
 
-    def _reindex_asset(self, asset: Dict[str, Any], now: str) -> None:
-        priv_key = f"priv:{asset['asset_id']}"
-        if asset["status"] != "deleted_tombstone":
-            self.repo.put_search_row(
-                self._search_row(
-                    key=priv_key, entry_kind="private_asset", asset=asset, release=None,
-                    owner_scope=asset["owner_user_id"], visibility="private", now=now,
-                )
-            )
-        else:
-            self.repo.delete_search_row(priv_key)
-        for rel in self.repo.list_releases_for_asset(asset["asset_id"]):
-            key = f"rel:{rel['release_id']}"
-            if rel["publication_state"] in ("published", "deprecated"):
-                self.repo.put_search_row(
-                    self._search_row(
-                        key=key, entry_kind="shared_release", asset=asset, release=rel,
-                        owner_scope=None, visibility=rel["visibility"], now=now,
-                    )
-                )
-            else:
-                self.repo.delete_search_row(key)
+    def _index_private(self, asset: Dict[str, Any], now: str, changes: SearchChanges) -> None:
+        row = self._search_row(
+            key=f"priv:{asset['asset_id']}", entry_kind="private_asset", asset=asset, release=None,
+            owner_scope=asset["owner_user_id"], visibility="private", now=now,
+        )
+        self.repo.put_search_row(row, changes)
+
+    def _index_release(self, asset: Optional[Dict[str, Any]], rel: Dict[str, Any], now: str,
+                       changes: SearchChanges) -> None:
+        key = f"rel:{rel['release_id']}"
+        if asset is None or rel["publication_state"] not in ("published", "deprecated"):
+            self.repo.delete_search_row(key, changes)
+            return
+        row = self._search_row(
+            key=key, entry_kind="shared_release", asset=asset, release=rel,
+            owner_scope=None, visibility=rel["visibility"], now=now,
+        )
+        self.repo.put_search_row(row, changes)
 
     def _search_row(self, *, key: str, entry_kind: str, asset: Dict[str, Any], release: Optional[Dict[str, Any]],
                     owner_scope: Optional[str], visibility: str, now: str) -> Dict[str, Any]:
@@ -806,7 +807,7 @@ class LibraryService:
             "categories": categories[:8], "tags": tags[:16], "sensitivity": asset["sensitivity"],
             "compatibilityStatus": status, "releaseVersion": (release or {}).get("release_version"),
         }
-        while json_bytes(projection) > B.LIBRARY_MAX_SEARCH_ROW_BYTES:
+        while projection_bytes(projection) > B.LIBRARY_MAX_SEARCH_ROW_BYTES:
             projection["summary"] = projection["summary"][: max(0, len(projection["summary"]) // 2)]
             if not projection["summary"]:
                 projection["tags"] = projection["tags"][:2]
@@ -925,7 +926,7 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.assets.create", resource=caller["user_id"], method="POST",
                           path="/bff/agora/library/assets", if_match=None, body=body)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             if self.repo.count_user_assets(caller["tenant_id"], caller["user_id"]) >= B.LIBRARY_MAX_ASSETS_PER_USER:
                 raise quota_error("library_quota_reached", "Saved asset limit (50 per user) reached")
@@ -946,7 +947,7 @@ class LibraryService:
             asset["current_draft_revision_id"] = rev["revision_id"]
             asset["etag"] = self._asset_etag(asset)
             self.repo.put_asset(asset)
-            self._reindex_asset(asset, now)
+            self._index_private(asset, now, changes)
             view = self._asset_view(asset, caller, owner_view=True)
             return _OpResult(
                 status=201, etag=asset["etag"], body={"asset": view}, ref={"assetId": asset_id},
@@ -974,7 +975,7 @@ class LibraryService:
         if not (has_payload or meta_keys & set(body)):
             raise validation("library_metadata_invalid", "nothing to update")
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             asset = self._load_asset(asset_id, caller, owner_only=True, for_update=True)
             self._require_if_match(if_match, asset["etag"])
@@ -1000,7 +1001,7 @@ class LibraryService:
                 delta = rev["payload_bytes"]
             self._touch_asset(asset, now)
             self.repo.put_asset(asset)
-            self._reindex_asset(asset, now)
+            self._index_private(asset, now, changes)
             return _OpResult(
                 etag=asset["etag"], body={"asset": self._asset_view(asset, caller, owner_view=True)},
                 ref={"assetId": asset_id},
@@ -1021,14 +1022,14 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.assets.delete", resource=asset_id, method="DELETE",
                           path=f"/bff/agora/library/assets/{asset_id}", if_match=if_match, body=None)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             asset = self._load_asset(asset_id, caller, owner_only=True, for_update=True)
             self._require_if_match(if_match, asset["etag"])
             releases = self.repo.list_releases_for_asset(asset_id)
             has_installs = self.repo.has_installations_for_asset(asset_id)
             if not releases and not has_installs:
-                self.repo.delete_search_rows_for_asset(asset_id)
+                self.repo.delete_search_rows_for_asset(asset_id, changes)
                 self.repo.delete_collections_for_asset(asset_id)
                 self.repo.delete_grants_for_asset(asset_id)
                 for rev in self.repo.list_revisions_for_asset(asset_id):
@@ -1043,7 +1044,7 @@ class LibraryService:
                 asset.update(status="deleted_tombstone", current_draft_revision_id=None, deleted_at=now)
                 self._touch_asset(asset, now)
                 self.repo.put_asset(asset)
-                self._reindex_asset(asset, now)
+                self.repo.delete_search_row(f"priv:{asset_id}", changes)
                 outcome = "tombstoned"
             return _OpResult(
                 status=200, etag=None, body={"assetId": asset_id, "result": outcome}, ref={"assetId": asset_id},
@@ -1138,7 +1139,7 @@ class LibraryService:
                           path=f"/bff/agora/library/assets/{asset_id}/releases", if_match=if_match, body=body)
         listing = {k: body.get(k) for k in ("listingTitle", "listingSummary", "categories", "tags", "releaseVersion")}
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             asset = self._load_asset(asset_id, caller, owner_only=True, for_update=True)
             self._require_if_match(if_match, asset["etag"])
@@ -1205,7 +1206,7 @@ class LibraryService:
                 self._upsert_grant(asset, caller, g, now)
             self._touch_asset(asset, now)
             self.repo.put_asset(asset)
-            self._reindex_asset(asset, now)
+            self._index_release(asset, rel, now, changes)
             return _OpResult(
                 status=201, etag=asset["etag"], body={"release": self._release_view(rel)}, ref={"releaseId": rel_id},
                 audit={"asset_id": asset_id, "release_id": rel_id, "revision_id": rev["revision_id"],
@@ -1332,7 +1333,7 @@ class LibraryService:
         idem = self._idem(idempotency_key, op=f"library.releases.{action}", resource=release_id, method="POST",
                           path=f"/bff/agora/library/releases/{release_id}/{action}", if_match=None, body=body)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             # Lock parent asset first (SD §1.1 step 4: library_assets -> library_releases)
             pre = self.repo.get_release(release_id)
@@ -1366,9 +1367,7 @@ class LibraryService:
             if asset is not None:
                 self._touch_asset(asset, now)
                 self.repo.put_asset(asset)
-                self._reindex_asset(asset, now)
-            else:
-                self.repo.delete_search_row(f"rel:{release_id}")
+            self._index_release(asset, rel, now, changes)
             return _OpResult(
                 body={"release": self._release_view(rel)}, ref={"releaseId": release_id},
                 audit={"asset_id": rel["asset_id"], "release_id": release_id,
@@ -1423,14 +1422,13 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.grants.put", resource=asset_id, method="PUT",
                           path=f"/bff/agora/library/assets/{asset_id}/grants", if_match=if_match, body=body)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             asset = self._load_asset(asset_id, caller, owner_only=True, for_update=True)
             self._require_if_match(if_match, asset["etag"])
             grant = self._upsert_grant(asset, caller, body, now)
             self._touch_asset(asset, now)
             self.repo.put_asset(asset)
-            self._reindex_asset(asset, now)
             return _OpResult(
                 etag=asset["etag"], body={"grant": self._grant_view(grant)}, ref={"assetId": asset_id},
                 audit={"asset_id": asset_id, "summary": {"principalType": grant["principal_type"],
@@ -1448,7 +1446,7 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.grants.delete", resource=grant_id, method="DELETE",
                           path=f"/bff/agora/library/assets/{asset_id}/grants/{grant_id}", if_match=None, body=None)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             asset = self._load_asset(asset_id, caller, owner_only=True, for_update=True)
             grant = self.repo.get_grant(grant_id)
@@ -1459,7 +1457,6 @@ class LibraryService:
                 self.repo.put_grant(grant)
             self._touch_asset(asset, now)
             self.repo.put_asset(asset)
-            self._reindex_asset(asset, now)
             return _OpResult(
                 etag=asset["etag"], body={"grant": self._grant_view(grant)}, ref={"assetId": asset_id},
                 audit={"asset_id": asset_id, "summary": {"grantId": grant_id}},
@@ -1508,18 +1505,18 @@ class LibraryService:
         return {"folder_name": folder, "personal_tags": self._clean_list(
             body.get("personalTags", cur.get("personal_tags")), limit=16, field="personalTags"), "follow_updates": follow}
 
-    def _index_collection(self, col: Dict[str, Any], now: str) -> None:
+    def _index_collection(self, col: Dict[str, Any], now: str, changes: SearchChanges) -> None:
         asset = self.repo.get_asset(col["asset_id"])
         key = f"col:{col['tenant_id']}:{col['user_id']}:{col['asset_id']}"
         if asset is None:
-            self.repo.delete_search_row(key)
+            self.repo.delete_search_row(key, changes)
             return
         pinned = self.repo.get_release(col.get("pinned_release_id") or "")
         self.repo.put_search_row(
             self._search_row(
                 key=key, entry_kind="collection_entry", asset=asset, release=pinned,
                 owner_scope=col["user_id"], visibility="private", now=now,
-            )
+            ), changes,
         )
 
     def add_collection_entry(self, body: Dict[str, Any], identity: Any, idempotency_key: Optional[str] = None) -> AtomicCommitResult:
@@ -1529,7 +1526,7 @@ class LibraryService:
         fields = self._col_fields(body)
         target_asset_id = str(body.get("assetId") or "")
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             asset = self._load_asset(target_asset_id, caller)
             pinned = body.get("releaseId")
@@ -1546,7 +1543,7 @@ class LibraryService:
             if col["record_bytes"] > B.LIBRARY_MAX_ROW_BYTES:
                 raise validation("library_metadata_invalid", "collection entry exceeds 4 KiB")
             self.repo.put_collection(col)
-            self._index_collection(col, now)
+            self._index_collection(col, now, changes)
             return _OpResult(
                 status=201, body={"entry": self._collection_view(col, caller)},
                 ref={"entryId": col["collection_entry_id"]},
@@ -1571,14 +1568,14 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.collections.update", resource=entry_id, method="PATCH",
                           path=f"/bff/agora/library/collections/{entry_id}", if_match=None, body=body)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             col = self._own_collection(entry_id, caller)
             col.update(self._col_fields(body, col))
             col["updated_at"] = now
             col["record_bytes"] = json_bytes({k: v for k, v in col.items() if k != "record_bytes"})
             self.repo.put_collection(col)
-            self._index_collection(col, now)
+            self._index_collection(col, now, changes)
             return _OpResult(
                 body={"entry": self._collection_view(col, caller)}, ref={"entryId": entry_id},
                 audit={"asset_id": col["asset_id"]},
@@ -1595,10 +1592,10 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.collections.delete", resource=entry_id, method="DELETE",
                           path=f"/bff/agora/library/collections/{entry_id}", if_match=None, body=None)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             col = self._own_collection(entry_id, caller)
             self.repo.delete_collection(entry_id)
-            self.repo.delete_search_row(f"col:{col['tenant_id']}:{col['user_id']}:{col['asset_id']}")
+            self.repo.delete_search_row(f"col:{col['tenant_id']}:{col['user_id']}:{col['asset_id']}", changes)
             return _OpResult(
                 body={"entryId": entry_id, "removed": True}, ref={"entryId": entry_id},
                 audit={"asset_id": col["asset_id"]},
@@ -1693,7 +1690,7 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.export", resource=resource, method="POST", path=path,
                           if_match=None, body=None)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             built = self._build_package(caller, asset_id=asset_id, release_id=release_id)
             return _OpResult(
                 body=built, ref={"exportOf": {"assetId": asset_id, "releaseId": release_id}},
@@ -1753,7 +1750,7 @@ class LibraryService:
         idem = self._idem(idempotency_key, op="library.import", resource=caller["user_id"], method="POST",
                           path="/bff/agora/library/import", if_match=None, body={"package_sha256": pkg["package_sha256"]})
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             origin_id = pkg.get("origin_release_id")
             origin = self.repo.get_release(str(origin_id)) if origin_id else None
@@ -1786,7 +1783,7 @@ class LibraryService:
             asset["current_draft_revision_id"] = rev["revision_id"]
             asset["etag"] = self._asset_etag(asset)
             self.repo.put_asset(asset)
-            self._reindex_asset(asset, now)
+            self._index_private(asset, now, changes)
             view = self._asset_view(asset, caller, owner_view=True)
             return _OpResult(
                 status=201, etag=asset["etag"], body={"asset": view}, ref={"assetId": asset_id},
@@ -1980,7 +1977,7 @@ class LibraryService:
                 raise LibraryError(403, "FORBIDDEN", "library_install_permission_required",
                                    "Install permission is required for this release")
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             rel = self._check_installable(release_id, caller, ack=bool(body.get("acknowledgeDeprecation")))
             rev = self.repo.get_revision(rel["revision_id"])
@@ -2003,7 +2000,7 @@ class LibraryService:
             can_activate = not missing
             draft_id = None
             if not can_activate and body.get("saveUnavailableDraft"):
-                draft_id = self._save_unavailable_draft(caller, rel, rev, missing, now)
+                draft_id = self._save_unavailable_draft(caller, rel, rev, missing, now, changes)
             reg_ver = (rel["dependency_lock"].get("registry") or {}).get("registry_version")
             proposal_views = None
             if can_activate:
@@ -2039,12 +2036,12 @@ class LibraryService:
         )
 
     def _save_unavailable_draft(self, caller: Dict[str, Any], rel: Dict[str, Any], rev: Dict[str, Any],
-                                missing: List[Dict[str, Any]], now: str) -> str:
-        return self._save_copied_draft(caller, rel, rev, rev["canonical_payload"], now,
+                                missing: List[Dict[str, Any]], now: str, changes: SearchChanges) -> str:
+        return self._save_copied_draft(caller, rel, rev, rev["canonical_payload"], now, changes,
                                        import_report={"missingDependencies": missing, "unavailableSources": []})
 
     def _save_copied_draft(self, caller: Dict[str, Any], rel: Dict[str, Any], rev: Dict[str, Any],
-                           payload: Dict[str, Any], now: str, *, import_report: Dict[str, Any]) -> str:
+                           payload: Dict[str, Any], now: str, changes: SearchChanges, *, import_report: Dict[str, Any]) -> str:
         if self.repo.count_user_assets(caller["tenant_id"], caller["user_id"]) >= B.LIBRARY_MAX_ASSETS_PER_USER:
             raise quota_error("library_quota_reached", "Saved asset limit (50 per user) reached")
         src = self.repo.get_asset(rel["asset_id"])
@@ -2068,7 +2065,7 @@ class LibraryService:
         asset["current_draft_revision_id"] = draft["revision_id"]
         asset["etag"] = self._asset_etag(asset)
         self.repo.put_asset(asset)
-        self._reindex_asset(asset, now)
+        self._index_private(asset, now, changes)
         return asset_id
 
     def _apply_ws(
@@ -2084,7 +2081,7 @@ class LibraryService:
         resource: str,
         path: str,
         preview_id: str,
-        build: Callable[[Any, Dict[str, Any]], Dict[str, Any]],
+        build: Callable[[Any, Dict[str, Any], SearchChanges], Dict[str, Any]],
     ) -> AtomicCommitResult:
         """One shared UoW spanning WorkspaceRevisionPort + LibraryRepository in SD §1.1 lock order."""
         idem = self._idem(key, op=op, resource=resource, method="POST", path=path, if_match=if_match, body=body)
@@ -2113,10 +2110,11 @@ class LibraryService:
                 if prev is None or prev["tenant_id"] != caller["tenant_id"] or prev["user_id"] != caller["user_id"]:
                     raise not_found("install preview")
                 workspace_id = str(prev["workspace_id"])
+                changes = SearchChanges()
                 captured: Dict[str, Any] = {}
 
                 def wrapped_build(ws_tx: Any, current_ws: Dict[str, Any]) -> Dict[str, Any]:
-                    built = build(ws_tx, current_ws)
+                    built = build(ws_tx, current_ws, changes)
                     captured["audit"] = built.get("audit") or {}
                     captured["ref"] = built.get("ref") or {}
                     captured["payload_written"] = bool((built.get("body") or {}).get("mode") == "copied")
@@ -2138,7 +2136,7 @@ class LibraryService:
                     self._build_audit_row(
                         tenant_id=caller["tenant_id"], actor=caller["user_id"], operation_id=op,
                         operation_type=op_type, correlation_id=corr, now=now, outcome="succeeded",
-                        fields=audit_fields,
+                        fields=audit_fields, changes=changes,
                     )
                 )
                 self._admit_receipt_quota(
@@ -2208,7 +2206,7 @@ class LibraryService:
         self._require_ws_if_match(if_match)
         preview_id = str(body.get("previewId") or "")
 
-        def build(ws_tx: Any, ws: Dict[str, Any]) -> Dict[str, Any]:
+        def build(ws_tx: Any, ws: Dict[str, Any], changes: SearchChanges) -> Dict[str, Any]:
             now = self._now()
             prev = ws_tx.previews.get(preview_id)
             if prev is None or prev["tenant_id"] != caller["tenant_id"] or prev["user_id"] != caller["user_id"] or prev["kind"] != "install":
@@ -2235,7 +2233,7 @@ class LibraryService:
                 payload = copy.deepcopy(rev["canonical_payload"])
                 for v in payload.get("views") or []:
                     v["widgets"] = [w for w in v.get("widgets") or [] if str(w.get("id")) not in desel]
-                draft_id = self._save_copied_draft(caller, rel, rev, payload, now,
+                draft_id = self._save_copied_draft(caller, rel, rev, payload, now, changes,
                                                    import_report={"missingDependencies": [], "unavailableSources": [],
                                                                   "deselectedWidgetIds": sorted(desel)})
                 prev["status"] = "applied"
@@ -2355,7 +2353,7 @@ class LibraryService:
             ins = self._own_installation(installation_id, caller)
             self._load_workspace(ins["workspace_id"], identity)
 
-        def fn() -> _OpResult:
+        def fn(changes: SearchChanges) -> _OpResult:
             now = self._now()
             ins = self._effective_installation(self._own_installation(installation_id, caller))
             if ins["workspace_id"] != ws["id"]:
@@ -2435,7 +2433,7 @@ class LibraryService:
         self._require_ws_if_match(if_match)
         preview_id = str(body.get("previewId") or "")
 
-        def build(ws_tx: Any, ws: Dict[str, Any]) -> Dict[str, Any]:
+        def build(ws_tx: Any, ws: Dict[str, Any], changes: SearchChanges) -> Dict[str, Any]:
             now = self._now()
             prev = ws_tx.previews.get(preview_id)
             if (prev is None or prev["tenant_id"] != caller["tenant_id"] or prev["user_id"] != caller["user_id"]
