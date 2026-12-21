@@ -768,3 +768,242 @@ def test_corporate_action_probe_replay_cli_missing_pending_invalid_and_valid(tmp
     assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
     assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
     assert out_ok["verification_boundary"]["blocking"] is False
+
+
+def test_corporate_action_probe_requires_pinned_valid_as_of_for_deterministic_replay(
+    tmp_path, monkeypatch, capsys
+):
+    """Regression: --snapshot deterministic replay must pin & validate cutoff date (no wall-clock drift)."""
+    from datetime import datetime as real_datetime, timezone as real_tz
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm,
+        paper_account_identity,
+        paper_account_state_filename,
+    )
+    from services.source_ingestion.corporate_action_reader import (
+        DATASET,
+        action_id,
+        persist_verified_actions,
+    )
+
+    ca_probe_path = ROOT / "probes/paper-corporate-action-quantity"
+    loader = SourceFileLoader("paper_ca_probe_asof_regression", str(ca_probe_path))
+    spec = spec_from_loader(loader.name, loader)
+    ca_mod = module_from_spec(spec)
+    loader.exec_module(ca_mod)
+
+    ca_root = tmp_path / "market_data_store"
+    state_root = tmp_path / "ledgers"
+    state_root.mkdir(parents=True, exist_ok=True)
+    persona_id = "persona-2448c7053e33ea48da47"
+    binding = {
+        "binding_id": "rb-ca-pin",
+        "runtime_binding_id": "rb-ca-pin",
+        "runtime_id": "rt-ca-pin",
+        "capital_pool_id": "pool-ca-pin",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "deployment_stage": "paper",
+        "status": "active",
+        "persona_id": persona_id,
+        "metadata": {"tenant_id": "default", "persona_id": persona_id},
+    }
+    identity = paper_account_identity(binding)
+    ledger_path = state_root / paper_account_state_filename(binding)
+    algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=str(ledger_path))
+    algo._paper_account = identity
+    algo._binding_lineage = [binding["binding_id"]]
+    algo.BindPerformanceBinding(binding["binding_id"])
+    algo._commit_fill(
+        "0050.TW",
+        next_quantity=1000.0,
+        next_cash=1_000_000.0 - 188_650.0,
+        execution_price=188.65,
+        price_as_of="2025-06-10T01:05:00Z",
+        filled_at="2025-06-10T01:05:00Z",
+    )
+    algo._ledger_started_at = "2025-06-10T01:00:00Z"
+    algo._first_fill_at = "2025-06-10T01:05:00Z"
+    algo._last_fill_at = "2025-06-10T01:05:00Z"
+    algo._persist_state()
+
+    split_0050 = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "0050", "split", "2025-06-18"),
+        "venue": "TWSE",
+        "symbol": "0050",
+        "action_type": "split",
+        "effective_date": "2025-06-18",
+        "previous_close": 188.65,
+        "reference_price": 47.16,
+        "quantity_factor": 4.0,
+        "price_factor": 47.16 / 188.65,
+        "capital_return": None,
+        "cash_dividend": None,
+        "halt_start": "2025-06-11",
+        "resume_date": "2025-06-18",
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+    persist_verified_actions(ca_root, [split_0050])
+    algo.ApplyCorporateAction(split_0050, as_of_session="2025-06-18", applied_at="2025-06-18T01:00:00Z")
+
+    snapshot = {
+        "bindings": [binding],
+        "histories": {
+            binding["runtime_id"]: {
+                "complete": True,
+                "initial_cash": 1_000_000.0,
+                "events": [{
+                    "event_id": "f-ca-pin-1",
+                    "event_type": "paper_fill_simulated",
+                    "created_at": "2025-06-10T01:05:00Z",
+                    "tenant_id": "default",
+                    "runtime_id": binding["runtime_id"],
+                    "capital_pool_id": binding["capital_pool_id"],
+                    "binding_id": binding["binding_id"],
+                    "runtime_binding_id": binding["binding_id"],
+                    "deployment_stage": "paper",
+                    "metrics": {
+                        "fill_quantity": 1000.0,
+                        "fill_price": 188.65,
+                        "action": "BUY",
+                        "submitted_to_broker": False,
+                    },
+                    "metadata": {
+                        "symbol": "0050.TW",
+                        "kind": "cash_share",
+                        "ledger_committed": True,
+                        "ledger_fill_count": 1,
+                        "fee": 0.0,
+                        "tax": 0.0,
+                        "paper_account": identity,
+                    },
+                }],
+            }
+        },
+        "parked_decisions": {
+            binding["binding_id"]: [{
+                "decision_id": "dec-ca-pin-1",
+                "pending": {
+                    "symbol": "0050.TW",
+                    "plan": {"decision_day": "2025-06-10", "target_day": "2025-06-18"},
+                    "decision_out": {"action": "BUY", "quantity": 1000},
+                },
+                "settled": {
+                    "status": "released",
+                    "original_quantity": 1000,
+                    "converted_quantity": 4000,
+                },
+            }]
+        },
+    }
+    unpinned_path = tmp_path / "ca_unpinned.json"
+    unpinned_path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    pinned_snapshot = dict(snapshot, as_of_session="2025-06-18")
+    pinned_path = tmp_path / "ca_pinned.json"
+    pinned_path.write_text(json.dumps(pinned_snapshot), encoding="utf-8")
+
+    clock = {"now": real_datetime(2026, 12, 21, 0, 0, 0, tzinfo=real_tz.utc)}
+
+    class _FakeDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"] if tz is None else clock["now"].astimezone(tz)
+
+    monkeypatch.setattr(ca_mod, "datetime", _FakeDatetime)
+
+    def call_main(*extra):
+        rc = ca_mod.main([
+            "--state-root", str(state_root),
+            "--corporate-action-root", str(ca_root),
+            *extra,
+        ])
+        out = json.loads(capsys.readouterr().out)
+        return rc, out
+
+    # Unpinned --snapshot (no --as-of, no snapshot.as_of_session) must fail closed on BOTH clocks
+    # and never claim deterministic_replay.
+    for fake_now in (
+        real_datetime(2026, 12, 21, 0, 0, 0, tzinfo=real_tz.utc),
+        real_datetime(2027, 9, 1, 0, 0, 0, tzinfo=real_tz.utc),
+    ):
+        clock["now"] = fake_now
+        rc, out = call_main("--snapshot", str(unpinned_path))
+        assert rc == 1, (fake_now, out)
+        assert out["status"] == "failed"
+        assert out["code"] == "paper_corporate_action_probe_as_of_required"
+        assert out["input_source"] == "offline_snapshot_replay"
+        assert out["verification_boundary"]["evidence_mode"] == "unpinned_snapshot"
+        assert out["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out["verification_boundary"]["blocking"] is True
+
+    # Invalid --as-of values and invalid snapshot.as_of_session must fail closed.
+    for bad_as_of in ("2025-6-18", "2025-06-99", "not-a-date", "2025-06-18extra"):
+        rc, out = call_main("--snapshot", str(unpinned_path), "--as-of", bad_as_of)
+        assert rc == 1, (bad_as_of, out)
+        assert out["status"] == "failed"
+        assert out["code"] == "paper_corporate_action_probe_invalid_as_of"
+        assert out["input_source"] == "offline_snapshot_replay"
+        assert out["verification_boundary"]["evidence_mode"] == "unpinned_snapshot"
+        assert out["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out["verification_boundary"]["blocking"] is True
+
+        bad_snap_path = tmp_path / "ca_bad_asof.json"
+        bad_snap_path.write_text(json.dumps(dict(snapshot, as_of_session=bad_as_of)), encoding="utf-8")
+        rc_s, out_s = call_main("--snapshot", str(bad_snap_path))
+        assert rc_s == 1, (bad_as_of, out_s)
+        assert out_s["status"] == "failed"
+        assert out_s["code"] == "paper_corporate_action_probe_invalid_as_of"
+        assert out_s["input_source"] == "offline_snapshot_replay"
+        assert out_s["verification_boundary"]["evidence_mode"] == "unpinned_snapshot"
+        assert out_s["verification_boundary"]["hosted_acceptance_claim"] is False
+        assert out_s["verification_boundary"]["blocking"] is True
+
+    # Explicit --as-of 2025-06-18 and snapshot-pinned as_of_session=2025-06-18 are clock-invariant.
+    for fake_now in (
+        real_datetime(2026, 12, 21, 0, 0, 0, tzinfo=real_tz.utc),
+        real_datetime(2027, 9, 1, 0, 0, 0, tzinfo=real_tz.utc),
+    ):
+        clock["now"] = fake_now
+        rc_cli, out_cli = call_main("--snapshot", str(unpinned_path), "--as-of", "2025-06-18")
+        assert rc_cli == 0, (fake_now, out_cli)
+        assert out_cli["status"] == "passed"
+        assert out_cli["as_of_session"] == "2025-06-18"
+        assert out_cli["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+        assert out_cli["verification_boundary"]["hosted_acceptance_claim"] is False
+
+        rc_snap, out_snap = call_main("--snapshot", str(pinned_path))
+        assert rc_snap == 0, (fake_now, out_snap)
+        assert out_snap["status"] == "passed"
+        assert out_snap["as_of_session"] == "2025-06-18"
+        assert out_snap["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+        assert out_snap["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Direct audit(..., evidence_mode="deterministic_replay") without cutoff also fails closed.
+    rc_direct, out_direct = ca_mod.audit(
+        snapshot, state_root, ca_root, evidence_mode="deterministic_replay"
+    )
+    assert rc_direct == 1
+    assert out_direct["status"] == "failed"
+    assert out_direct["code"] == "paper_corporate_action_probe_as_of_required"
+    assert out_direct["verification_boundary"]["evidence_mode"] == "unpinned_snapshot"
+    assert out_direct["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert out_direct["verification_boundary"]["blocking"] is True
+
+    # Hosted mode keeps existing wall-clock behavior when --as-of is omitted.
+    monkeypatch.setattr(ca_mod, "_owner_snapshot", lambda *a, **kw: snapshot)
+    clock["now"] = real_datetime(2026, 12, 21, 0, 0, 0, tzinfo=real_tz.utc)
+    rc_h1, out_h1 = call_main("--runtime-manager-url", "https://rm.invalid", "--telemetry-url", "https://tel.invalid")
+    assert rc_h1 == 0 and out_h1["status"] == "passed"
+    assert out_h1["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert out_h1["verification_boundary"]["hosted_acceptance_claim"] is True
+
+    clock["now"] = real_datetime(2027, 9, 1, 0, 0, 0, tzinfo=real_tz.utc)
+    rc_h2, out_h2 = call_main("--runtime-manager-url", "https://rm.invalid", "--telemetry-url", "https://tel.invalid")
+    assert rc_h2 == 77 and out_h2["status"] == "pending"
+    assert out_h2["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert out_h2["verification_boundary"]["hosted_acceptance_claim"] is False

@@ -13,8 +13,11 @@ Under AGENTS 2026-12-20 No Natural-Event Waiting Gates:
   as non-blocking operational monitoring and is never rewritten to passed.
 - Deterministic offline L15 replay: ``--snapshot <path> --state-root <dir>
   --corporate-action-root <dir> [--as-of YYYY-MM-DD] [--persona-ids <csv>]``
-  runs with zero network calls and sets ``evidence_mode="deterministic_replay"``
-  with ``hosted_acceptance_claim=false``.
+  requires a pinned, valid ``YYYY-MM-DD`` cutoff date via ``--as-of`` or
+  ``snapshot.as_of_session`` (failing closed with exit 1 and
+  ``evidence_mode="unpinned_snapshot"`` when omitted or invalid), runs with
+  zero network calls, and sets ``evidence_mode="deterministic_replay"`` with
+  ``hosted_acceptance_claim=false`` only when pinned.
 
 Exit codes:
   77 - Read-only inputs unavailable, corporate-action store not yet ingested,
@@ -33,6 +36,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import urllib.request
 from urllib.parse import quote, urlencode
@@ -46,7 +50,39 @@ TARGET_PERSONAS = (
 )
 TARGET_PERSONA_IDS = frozenset(pid for _name, pid in TARGET_PERSONAS)
 MAX_INPUT_BYTES = 32 * 1024 * 1024
-VALID_EVIDENCE_MODES = frozenset({"hosted_live", "deterministic_replay"})
+VALID_EVIDENCE_MODES = frozenset({"hosted_live", "deterministic_replay", "unpinned_snapshot"})
+_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
+def _parse_iso_date(value: object) -> date | None:
+    if not isinstance(value, str) or not _ISO_DATE_RE.match(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _resolve_as_of_day(
+    as_of_session: object,
+    snapshot: object,
+    *,
+    evidence_mode: str,
+) -> tuple[date | None, str | None]:
+    if as_of_session is not None:
+        parsed = _parse_iso_date(as_of_session)
+        if parsed is None:
+            return None, "paper_corporate_action_probe_invalid_as_of"
+        return parsed, None
+    if evidence_mode == "deterministic_replay":
+        snap_as_of = snapshot.get("as_of_session") if isinstance(snapshot, dict) else None
+        if snap_as_of is None or (isinstance(snap_as_of, str) and not snap_as_of.strip()):
+            return None, "paper_corporate_action_probe_as_of_required"
+        parsed = _parse_iso_date(snap_as_of)
+        if parsed is None:
+            return None, "paper_corporate_action_probe_invalid_as_of"
+        return parsed, None
+    return (datetime.now(timezone.utc) + timedelta(hours=8)).date(), None
 NATURAL_WAIT_CODES = frozenset({
     "no_target_persona_active_paper_binding",
     "no_held_or_parked_taiwan_symbol_yet",
@@ -201,12 +237,26 @@ def audit(
     target_personas: tuple[tuple[str, str], ...] | None = None,
     evidence_mode: str = "hosted_live",
 ) -> tuple[int, dict]:
-    if evidence_mode not in VALID_EVIDENCE_MODES:
+    if evidence_mode not in {"hosted_live", "deterministic_replay"}:
         raise ValueError("invalid_evidence_mode")
     personas = TARGET_PERSONAS if target_personas is None else target_personas
 
+    end_day, as_of_err = _resolve_as_of_day(as_of_session, snapshot, evidence_mode=evidence_mode)
+    if as_of_err is not None:
+        err_mode = "unpinned_snapshot" if evidence_mode == "deterministic_replay" else evidence_mode
+        return 1, {
+            "status": "failed",
+            "code": as_of_err,
+            "verification_boundary": _verification_boundary(
+                "failed",
+                as_of_err,
+                evidence_mode=err_mode,
+            ),
+        }
+
     def finish(code: int, payload: dict) -> tuple[int, dict]:
         result = dict(payload)
+        result["as_of_session"] = end_day.isoformat()
         result["verification_boundary"] = _verification_boundary(
             str(result.get("status") or ""),
             str(result.get("code") or ""),
@@ -259,12 +309,6 @@ def audit(
             "code": "no_target_persona_active_paper_binding",
             "personas_checked": [pid for _n, pid in personas],
         })
-
-    end_day = (
-        date.fromisoformat(as_of_session[:10])
-        if as_of_session
-        else (datetime.now(timezone.utc) + timedelta(hours=8)).date()
-    )
 
     account_contexts = []
     all_tw_symbols: set[str] = set()
@@ -583,7 +627,11 @@ def main(argv: list[str] | None = None) -> int:
         "--corporate-action-root",
         default=str(resolve_corporate_action_store_root()),
     )
-    parser.add_argument("--as-of", default=None, help="Optional ISO date cutoff for read-only audit")
+    parser.add_argument(
+        "--as-of",
+        default=None,
+        help="Strict YYYY-MM-DD cutoff (required in --snapshot mode unless snapshot.as_of_session is set)",
+    )
     args = parser.parse_args(argv)
 
     raw_argv = sys.argv[1:] if argv is None else argv
@@ -608,32 +656,59 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("choose one owner input mode")
 
     mode = "deterministic_replay" if args.snapshot else "hosted_live"
+    if args.as_of is not None and _parse_iso_date(args.as_of) is None:
+        invalid_mode = "unpinned_snapshot" if args.snapshot else "hosted_live"
+        error_payload = {
+            "status": "failed",
+            "code": "paper_corporate_action_probe_invalid_as_of",
+            "verification_boundary": _verification_boundary(
+                "failed",
+                "paper_corporate_action_probe_invalid_as_of",
+                evidence_mode=invalid_mode,
+            ),
+        }
+        if args.snapshot:
+            error_payload["input_source"] = "offline_snapshot_replay"
+        print(json.dumps(error_payload))
+        return 1
+
+    error_mode = (
+        ("deterministic_replay" if args.as_of is not None else "unpinned_snapshot")
+        if args.snapshot
+        else "hosted_live"
+    )
     target_personas = None
     if args.persona_ids is not None:
         ids = [item.strip() for item in args.persona_ids.split(",")]
         if not ids or not all(ids) or len(set(ids)) != len(ids):
-            print(json.dumps({
+            error_payload = {
                 "status": "failed",
                 "code": "paper_corporate_action_probe_invalid_persona_ids",
                 "verification_boundary": _verification_boundary(
                     "failed",
                     "paper_corporate_action_probe_invalid_persona_ids",
-                    evidence_mode=mode,
+                    evidence_mode=error_mode,
                 ),
-            }))
+            }
+            if args.snapshot:
+                error_payload["input_source"] = "offline_snapshot_replay"
+            print(json.dumps(error_payload))
             return 1
         target_personas = tuple((pid, pid) for pid in ids)
 
     try:
-        snapshot = (
-            _read_json(args.snapshot)
-            if args.snapshot
-            else _owner_snapshot(
+        if args.snapshot:
+            snapshot = _read_json(args.snapshot)
+            if not isinstance(snapshot, dict):
+                raise ValueError("snapshot_not_object")
+            if args.as_of is None and _parse_iso_date(snapshot.get("as_of_session")) is not None:
+                error_mode = "deterministic_replay"
+        else:
+            snapshot = _owner_snapshot(
                 args.runtime_manager_url,
                 args.telemetry_url,
                 signal_store_url=args.signal_store_url,
             )
-        )
         code, payload = audit(
             snapshot,
             args.state_root,
@@ -651,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
             "verification_boundary": _verification_boundary(
                 "failed",
                 "paper_corporate_action_probe_audit_failed",
-                evidence_mode=mode,
+                evidence_mode=error_mode,
             ),
         }
         if args.snapshot:

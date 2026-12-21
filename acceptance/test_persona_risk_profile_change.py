@@ -559,3 +559,170 @@ def test_member_book_official_open_replay_cli_missing_empty_invalid_and_valid(tm
     assert res_big.returncode == 1 and out_big["failed"] == {"_replay": ["replay_bundle_invalid:unreadable"]}
     assert out_big["verification_boundary"]["hosted_acceptance_claim"] is False
     assert out_big["verification_boundary"]["blocking"] is True
+
+
+def test_member_book_official_open_rejects_invalid_latest_official_bar(tmp_path):
+    """Regression: malformed latest_official_bar must fail closed in both --replay and hosted_live run()."""
+    from datetime import datetime
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    import subprocess
+    import sys
+
+    oo_path = Path(__file__).parent / "probes/persona-member-book-official-open"
+    loader = SourceFileLoader("persona_member_book_official_open_regression", str(oo_path))
+    spec = spec_from_loader(loader.name, loader)
+    oo_mod = module_from_spec(spec)
+    loader.exec_module(oo_mod)
+
+    pid = "persona-6507750312870d03a241"
+    ref = "artifact-persona-paper-6507750312870d03a241-v1"
+    observed_at = "2026-12-03T11:00:00Z"
+    probe_now = "2026-12-03T12:00:00Z"
+    now_dt = datetime.fromisoformat(probe_now.replace("Z", "+00:00"))
+
+    def make_responses(latest_bar, fill_price=217.5):
+        return {
+            "/bff/personas?page_size=200": {"data": {"items": [{"id": pid, "lifecycle_state": "paper_running"}]}},
+            f"/bff/personas/{pid}": {
+                "meta": {"surfaces": {"strategy_pool": {"status": "ok"}, "member_virtual_books": {"status": "ok", "observed_at": observed_at}}},
+                "data": {
+                    "ownerLifecycleState": "paper_running",
+                    "strategyPool": {
+                        "current": {"members": [{"artifact_ref": ref, "stage": "active"}]},
+                        "memberVirtualBooks": [{
+                            "artifact_ref": ref,
+                            "status": "ok",
+                            "book": {
+                                "official_open": {
+                                    "completed": 1,
+                                    "no_official_open": [],
+                                    "latest_official_bar": latest_bar,
+                                    "unresolved": [],
+                                    "observations": [{"symbol": "2317.TW", "count": 1, "first_session": "2026-12-03"}],
+                                },
+                                "open_mismatch": [],
+                                "fills": [{
+                                    "symbol": "2317.TW",
+                                    "decision_time": "2026-12-02T05:30:00Z",
+                                    "fill_time": "2026-12-03T05:30:00Z",
+                                    "price": fill_price,
+                                    "filled": True,
+                                    "reason": None,
+                                    "decided_exposure": 1.0,
+                                    "exposure_after": 1.0,
+                                }],
+                            },
+                        }],
+                    },
+                },
+            },
+            f"/bff/management/trade-journeys?tenant_id=tenant-dev&environment=paper&include_probe=true&page_size=200&persona_id={pid}&from=2026-11-26T00%3A00%3A00%2B08%3A00": {
+                "data": {"items": [{"journey_id": "tj-replay-1", "symbol": "2317.TW", "filled_quantity": 10}]},
+                "page_info": {"next_page_token": None},
+                "meta": {"read_state": "formal"},
+            },
+            "/bff/management/trade-journeys/tj-replay-1?tenant_id=tenant-dev&environment=paper": {
+                "data": {
+                    "symbol": "2317.TW",
+                    "read_state": "formal",
+                    "stage_events": {
+                        "trade_decision": {"execution_target_bar_start": "2026-12-03T09:00:00+08:00"},
+                        "fill_management": {
+                            "event_type": "paper_fill_simulated",
+                            "stage_status": "succeeded",
+                            "symbol": "2317.TW",
+                            "side": "buy",
+                            "price": 217.5,
+                            "fill_quantity": 10,
+                        },
+                    },
+                },
+                "meta": {"read_state": "formal"},
+            },
+        }
+
+    def run_cli(bundle_path):
+        return subprocess.run(
+            [sys.executable, "-I", str(oo_path), "--replay", str(bundle_path)],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    for idx, bad_latest in enumerate((
+        "2026-12-2",
+        "2026-12-99",
+        "2026-02-29",
+        "not-a-date",
+        "2026-12-03T00:00:00Z",
+        20261203,
+    )):
+        responses = make_responses(bad_latest)
+        bundle_path = tmp_path / f"oo_bad_latest_{idx}.json"
+        bundle_path.write_text(json.dumps({
+            "input_source": f"synthetic_invalid_latest_{idx}",
+            "now": probe_now,
+            "responses": responses,
+        }), encoding="utf-8")
+        res = run_cli(bundle_path)
+        out = json.loads(res.stdout)
+        assert res.returncode == 1, (bad_latest, out)
+        assert out["passed"] is False and out["skipped"] is False
+        assert out["books_checked"] == 0
+        assert "reason" not in out
+        assert out["latest_official_bar"] is None
+        assert out["failed"][pid] == [f"official_open_latest_bar_invalid:{ref}"]
+        assert out["input_source"] == f"synthetic_invalid_latest_{idx}"
+        assert out["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+        assert out["verification_boundary"]["blocking"] is True
+        assert out["verification_boundary"]["hosted_acceptance_claim"] is False
+
+        hosted_out = oo_mod.run(lambda p, _r=responses: _r[p], now=now_dt)
+        assert hosted_out["passed"] is False and hosted_out["skipped"] is False
+        assert hosted_out["books_checked"] == 0
+        assert "reason" not in hosted_out
+        assert hosted_out["latest_official_bar"] is None
+        assert hosted_out["failed"][pid] == [f"official_open_latest_bar_invalid:{ref}"]
+        assert hosted_out["verification_boundary"]["evidence_mode"] == "hosted_live"
+        assert hosted_out["verification_boundary"]["blocking"] is True
+        assert hosted_out["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Missing ("") and pre-floor ("2026-12-02") stay pending/77 with books_checked=0
+    for pending_val, shown in (("", "missing"), ("2026-12-02", "2026-12-02")):
+        responses = make_responses(pending_val)
+        bundle_path = tmp_path / f"oo_pending_{shown}.json"
+        bundle_path.write_text(json.dumps({
+            "input_source": f"synthetic_pending_{shown}",
+            "now": probe_now,
+            "responses": responses,
+        }), encoding="utf-8")
+        res = run_cli(bundle_path)
+        out = json.loads(res.stdout)
+        assert res.returncode == 77, (pending_val, out)
+        assert out["skipped"] is True and out["passed"] is False
+        assert out["books_checked"] == 0
+        assert out["pending"][pid] == [
+            f"{ref}:official_watermark_stale:latest_official_bar={shown}:minimum=2026-12-03"
+        ]
+        assert out["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Valid "2026-12-03" passes with books_checked=1; hosted_live claims hosted acceptance, replay does not
+    valid_responses = make_responses("2026-12-03")
+    valid_path = tmp_path / "oo_valid_regression.json"
+    valid_path.write_text(json.dumps({
+        "input_source": "synthetic_valid_2026_12_03",
+        "now": probe_now,
+        "responses": valid_responses,
+    }), encoding="utf-8")
+    res_ok = run_cli(valid_path)
+    out_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0 and out_ok["passed"] is True and out_ok["books_checked"] == 1
+    assert out_ok["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_ok["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    hosted_ok = oo_mod.run(lambda p: valid_responses[p], now=now_dt)
+    assert hosted_ok["passed"] is True and hosted_ok["books_checked"] == 1
+    assert hosted_ok["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert hosted_ok["verification_boundary"]["hosted_acceptance_claim"] is True
