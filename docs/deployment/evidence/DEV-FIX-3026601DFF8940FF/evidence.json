@@ -1,0 +1,107 @@
+{
+  "task_id": "DEV-FIX-3026601DFF8940FF",
+  "common_issue": "ledger-valuation-fill-consistency",
+  "origin_task": "AGORA-PNL-LEDGER-FACTS-READERS-20261221",
+  "origin_pr": 9103,
+  "origin_finding_head": "8e8fdbe8c34a0a86c13a1d24fd7b3602c9fee8d7",
+  "reintegration": "RC4 WP4.4, R6 finding 3. Compare the Management readback and the three Agora readers on the same dev version after integration. Return the merged SHA, review binding and CI results to the original owner. The original task retains its own candidate and external acceptance.",
+  "owner": "Codex2",
+  "assigned_reviewer": "Antigravity",
+  "hosted_evidence": false,
+  "dev_base": "e8bdca6f636d08388c761d63294bdee7cd6c0e8f",
+  "reproduction_commit": "827402002a1a5df30db805c73b68f6d56f50a9ea",
+  "tested_source_commit": "716eeb31c4aab5795417638e765f318c27bbd8f8",
+  "tested_blobs": {
+    "services/control-plane/bff/management_read_models/trading_performance.py": "5d347e32116e66f2fd0739ed85564f9736595f51",
+    "services/control-plane/bff/tests/test_trading_performance_ledger_book.py": "4ec50828f1e49d0cf811886098360e12ad74981f"
+  },
+  "entry_point": "extract_binding_ledger_performance",
+  "replay": {
+    "projection": "RuntimeSummaryProjectionStore(None) with heartbeat and pnl_snapshot events, both chronological and reverse arrival",
+    "runtime": "rt-ad81501b",
+    "tenant": "default",
+    "capital_pool_id": "pool-a",
+    "binding": "rb-rt-ad81501b",
+    "currency": "TWD",
+    "snapshot_at": "2026-12-12T03:00:00Z",
+    "events_utc": [
+      "02:00 rev5, 2 fills, gross 100, costs 5",
+      "02:01 valuation 95, 2 fills",
+      "02:02 rev6, 4 fills, gross 200, costs 5",
+      "02:03 valuation 195, 4 fills (matching control only)"
+    ],
+    "before": {
+      "realized_pnl": 195,
+      "pnl": 95,
+      "unrealized_pnl": -100
+    },
+    "after": {
+      "realized_pnl": 195,
+      "pnl": null,
+      "unrealized_pnl": null,
+      "valuation_status": "unavailable",
+      "reason_for_both_nulls": "ledger_valuation_fill_count_mismatch"
+    },
+    "matching_control": {
+      "realized_pnl": 195,
+      "pnl": 195,
+      "unrealized_pnl": 0,
+      "valuation_status": "current"
+    },
+    "coverage": [
+      "Unusable counts or only a top-level PnL cannot verify a valuation. The legacy unrealized field cannot fill a missing split.",
+      "Published count takes precedence. Compact unversioned summaries without book counts retain support for ledger_fill_count. A summary count alone cannot establish flat-book inactivity.",
+      "Explicit account, binding, revision and currency conflicts, verified predecessor, source refusals, flat and open positions, fees, and portfolio totals.",
+      "With both valuations already projected, either event order gave (195, null, null) for realized, total and unrealized at 02:02:30Z, then (195, 195, 0) at 02:03:00Z."
+    ]
+  },
+  "validation": {
+    "environment": "Checkout-scoped Python from scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d",
+    "reproduction": {
+      "command": "python3 -m pytest -q services/control-plane/bff/tests/test_trading_performance_ledger_book.py -k valuation_must_cover --tb=short",
+      "exit": 1,
+      "failed": 2,
+      "passed": 2
+    },
+    "combined_attempt": {
+      "timeout_seconds": 240,
+      "exit": 124,
+      "disposition": "Excluded. Repeated all twelve files in two bounded batches."
+    },
+    "core": {
+      "command": "timeout 300 python3 -m pytest -q services/control-plane/bff/tests/test_{trading_performance_ledger_book,trading_performance_account_lineage,cockpit_pnl_today_reasons,portfolio_book_flat_exposure,cockpit_trading_overview,quarterly_rank_ledger_gaps,bff_b3_trading_pulse,bff_pm12_persona_league,strategy_paper_results}.py services/telemetry/test_runtime_summary_ledger_book.py --tb=short --disable-warnings --durations=5",
+      "exit": 0,
+      "passed": 362,
+      "subtests_passed": 4,
+      "warnings": 6,
+      "scope": "Passed both before and after rebase."
+    },
+    "adjacent": {
+      "command": "timeout 600 python3 -m pytest -q services/control-plane/bff/tests/test_{cockpit_tenant_read_model,control_room_slim_views}.py --tb=short --disable-warnings --durations=5",
+      "exit": 0,
+      "passed": 64,
+      "skipped": 1,
+      "warnings": 3,
+      "scope": "First source commit. Opt-in paired measurement skipped by default. Both tested blobs unchanged after rebase."
+    },
+    "opt_in": {
+      "command": "CONTROL_ROOM_SLIM_VIEWS_OUTPUT=\"$D/paired.json\" timeout 180 python3 -m pytest -q services/control-plane/bff/tests/test_control_room_slim_views.py::test_opt_in_paired_six_to_four_reads --tb=short --disable-warnings",
+      "scope": "After rebase with a disposable output directory",
+      "exit": 0,
+      "passed": 1,
+      "warnings": 3
+    }
+  },
+  "runtime_impact": "Request-scoped reads only. No new or changed writer, job, emitter, cache or persistence.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    {
+      "work_package": "RC4 WP4.4",
+      "path": "services/control-plane/bff/management_read_models/service.py",
+      "reproduction": "Use _replay_flat_book(revalued=False, reverse=False). Build the binding row with telemetry_summary from _project_runtime_state_telemetry_summary(raw), then call _pulse_performance(row, raw, SNAP).",
+      "observed": "The Pulse adapter retains telemetry_summary.metrics.pnl = 95 from raw.pnl while performance_context.valuation_status is unavailable. The shared extractor returns null total. Track the separate adapter and its consumers with the coordinator."
+    }
+  ],
+  "first_base": "9141763a8735943d3af6b66bf5fc57485a4e29b7",
+  "first_source_commit": "75d4ca0b7df4d2323319a171803290e76edf8aa9"
+}
