@@ -47,14 +47,14 @@ def _summary(runtime_id, book_facts=None):
                       "total_costs": costs}
     store = RuntimeSummaryProjectionStore(None)
     event = heartbeat(book_facts, binding=binding_id, at="2026-12-12T02:00:00Z")
-    event["runtime_id"] = runtime_id
+    event.update(runtime_id=runtime_id, capital_pool_id=_pool)
     store.project_event(event)
     raw = copy.deepcopy(next(iter(store._summaries.values())))
     raw["quarter_equity_observations"] = [{
         "runtime_id": runtime_id, "binding_id": binding_id, "status": "known",
         "valuation_method": "fill_cash_ledger_mark_to_market", "as_of": "2026-12-12T02:00:00Z",
         "initial_cash": 100000.0, "equity": 100000.0 + pnl, "pnl": pnl, "cash": 100000.0 + pnl,
-        "period_start_at": "2026-10-01T00:00:00Z", "currency": "TWD",
+        "period_start_at": "2026-10-01T00:00:00Z", "currency": "TWD", "fill_count": book_facts["fill_count"],
     }]
     return raw
 
@@ -120,6 +120,30 @@ def test_valuation_must_cover_the_published_book_fills(reverse, revalued):
             for key in keys:
                 assert result[key] is None
                 assert result["unavailable_reasons"][key] == "ledger_valuation_fill_count_mismatch"
+
+
+@pytest.mark.parametrize("count", [None, True, -1, 4.0, "4"])
+@pytest.mark.parametrize("side", ["book", "valuation"])
+def test_unusable_fill_count_cannot_be_replaced_by_summary_count(side, count):
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    source = raw["ledger_book"]["account_facts"] if side == "book" else raw["quarter_equity_observations"][-1]
+    source["fill_count"] = count
+    raw["unrealized_pnl"] = 888.0
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] == 195.0
+    for field in ("pnl", "unrealized_pnl"):
+        assert row[field] is None
+        assert row["unavailable_reasons"][field] == "ledger_valuation_fill_count_unavailable"
+
+
+def test_summary_pnl_alone_cannot_prove_which_fills_it_values():
+    raw = _replay_flat_book(revalued=False, reverse=False)
+    del raw["quarter_equity_observations"]
+    raw["unrealized_pnl"] = -100.0
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] == 195.0
+    assert row["pnl"] is row["unrealized_pnl"] is None
+    assert row["unavailable_reasons"]["pnl"] == "ledger_valuation_fill_count_unavailable"
 
 
 @pytest.mark.parametrize("legacy_data", [False, True])
@@ -196,7 +220,7 @@ def test_refused_or_null_positions_book_gives_no_realized_pnl_and_names_the_book
                                               binding="rb-rt-ad81501b"))
             refused = next(iter(store._summaries.values()))
             raw.update(positions_source=refused["positions_source"], ledger_book=refused["ledger_book"])
-        raw["realized_pnl"] = 999.0  # a summary value never stands in for an unavailable book
+        raw.update(realized_pnl=999.0, unrealized_pnl=888.0)
         assert raw["positions_source"] == "ledger_book_unavailable"
         row = _perf("rt-ad81501b", raw)
         assert row["realized_pnl"] is None
