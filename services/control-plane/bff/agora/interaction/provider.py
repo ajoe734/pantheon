@@ -17,6 +17,7 @@ from services.control_plane.bff.agora.performance.service import (
     collect_expected_account_currencies,
     explicit_binding_ids_of,
     read_agora_ledger_pnl_facts,
+    resolve_cutoff_last_fill,
     resolve_ledger_position_pnl_detail,
     resolve_position_mark_cutoff_reason,
 )
@@ -934,7 +935,7 @@ def hydrate_persona_operating_context(
                         else raw_telem.get("total_trades")
                     )
                 )
-                resolved_last_fill = None if book_after_cutoff else raw_telem.get("last_fill")
+                resolved_last_fill = resolve_cutoff_last_fill(raw_telem, ledger_pnl)
                 cutoff_dt = parse_rfc3339(cutoff) if cutoff else None
                 raw_top_mark_as_of = raw_telem.get("mark_as_of")
                 top_mark_after_cutoff = bool(book_after_cutoff)
