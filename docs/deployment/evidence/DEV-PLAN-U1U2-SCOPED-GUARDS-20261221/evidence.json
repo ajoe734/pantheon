@@ -9,8 +9,8 @@
     "commit": "2ec759b77ff3a984dba75b64249c9b3827580754",
     "path": "docs/operations/supervisor-autoworker-unblock-collaboration-20261221.md"
   },
-  "base": "44c5bf7ed6001abafd5d6139559ecccbeef46153",
-  "base_check": "No changes to the three scoped source and documentation paths between 2863ee7968daeceb76d8fc4ff9af13f569810c6f and the tested base.",
+  "base": "302d4fc3029a12cc7fbd28f6492f5cf6a5f1bb96",
+  "base_check": "Merged dev at cd66236fb1f4ff71ee1ff0f75b3e3b06d1706ffa and repeated both isolated suites. The three scoped source and documentation blobs match the previous PR head.",
   "tested_source_blobs": {
     ".orchestrator/rewrite/dev_plan.py": "bebf046d79a5b2ace8e6b3767d40cf894dc2c2c5",
     ".orchestrator/rewrite/test_dev_plan.py": "2d61ffeb5b97c4e97622ecd4c2d2b093e9a54c48",
@@ -52,5 +52,18 @@
     "Rejection and failed audit preserve task, blockers, buffered events, V2 journal and head, status projection, activity and runtime bytes. Board commit resumes the owner on permitted additions."
   ],
   "runtime_budget": "No new jobs, product-host writes, persistent writers or file types. Each successful edit retains one existing dev_plan_revised event up to 1 MiB plus existing V2 records. N edits per day produce N events up to N MiB payload. Existing 5 MiB rotation keeps the latest 1000 lines and existing archive and journal retention applies. Static analysis reads up to 1 MiB per Python source once per transaction. Temporary test data is under worker TMPDIR.",
-  "residual_findings": []
+  "ci_return": {
+    "pr": 9119,
+    "previous_head": "5fd93765b656f25836587aacd90708b06e679dae",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/50707305727/job/156480483619",
+    "shard_1": "test_dev_plan.py passed 395 tests and skipped 32. Only scripts/test_dev_remote_watchdog.py failed on the individual rerun.",
+    "comparison": "git diff --exit-code origin/dev -- scripts/test_dev_remote_watchdog.py scripts/dev_remote_guarded_exec.py scripts/dev_remote_watchdog.py",
+    "comparison_exit": 0,
+    "watchdog_command": "From the same disposable archive before the plan tests, run timeout 40 \"$py\" -m pytest -q -p no:cacheprovider --tb=short scripts/test_dev_remote_watchdog.py three times.",
+    "watchdog_passed_per_run": [5, 5, 5],
+    "watchdog_exit_per_run": [0, 0, 0]
+  },
+  "residual_findings": [
+    "PR #9119 shard 1 reported exit 75 instead of 0 at scripts/test_dev_remote_watchdog.py:251 in test_runtime_pause_still_triggers_at_pause_after_launch. Local reruns did not reproduce it. The cause remains unconfirmed. Route to the RC1 required-check timing work tracked under TEST-WALL-CLOCK-SWEEP-TOOLING-20261209. No watchdog or CI changes in WP-U1/U2."
+  ]
 }
