@@ -1,0 +1,120 @@
+{
+  "task_id": "AGORA-PNL-LEDGER-FACTS-READERS-20261221",
+  "title": "遷移三處 Agora PnL reader 改讀 runtime ledger account_facts",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "branch": "task/AGORA-PNL-LEDGER-FACTS-READERS-20261221",
+  "base_commit": "9dc10d4340",
+  "anchor_commit": "b118a4e98c",
+  "root_cause_class": "RC4 WP4.4 (the paper book is calculated twice) Agora residual (L02)",
+  "changed_files": [
+    "services/control-plane/bff/agora/performance/service.py",
+    "services/control-plane/bff/agora/interaction/provider.py",
+    "services/control-plane/bff/agora/trading_room/paper_book_readback.py",
+    "services/control-plane/bff/agora/performance/test_performance.py",
+    "services/control-plane/bff/agora/interaction/test_worker.py",
+    "services/control-plane/bff/agora/trading_room/test_trading_room.py",
+    "services/control-plane/bff/tests/test_agora_paper_book_readback.py",
+    "docs/deployment/evidence/AGORA-PNL-LEDGER-FACTS-READERS-20261221/evidence.json"
+  ],
+  "runtime_budget": {
+    "cadence": "none (request-scoped pure read functions)",
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_stores": 0,
+    "growth_per_day": 0,
+    "cap_and_cleanup": "none required; no persisted state or cross-request caches added",
+    "bounds_preserved": [
+      "interaction/provider.py positions[:10] slice preserved",
+      "performance/service.py _pm12_page_slice pagination and lazy strategy label loader preserved",
+      "trading_room/paper_book_readback.py BrokerPaperBookOrderClient limit<=500 and timeout_seconds preserved",
+      "trading_room/paper_book_readback.py BindingTelemetryReadClient timeout_seconds preserved"
+    ]
+  },
+  "alignment_rules": {
+    "shared_helpers": [
+      "services.control_plane.bff.agora.performance.service.read_agora_ledger_pnl_facts",
+      "services.control-plane.bff.agora.performance.service.resolve_ledger_position_pnl"
+    ],
+    "management_delegates": [
+      "services.control_plane.bff.management_read_models.trading_performance._extract_fill_ledger_realized_pnl",
+      "services.control_plane.bff.management_read_models.trading_performance._extract_known_ledger_observations",
+      "services.control_plane.bff.management_read_models.trading_performance._extract_ledger_cash",
+      "services.control_plane.bff.management_read_models.trading_performance._telemetry_is_explicitly_stale",
+      "services.control_plane.bff.management_read_models.trading_performance.resolve_ledger_pnl_currency",
+      "services.control_plane.bff.strategies.paper_results.current_ledger_refusal",
+      "services.control_plane.bff.strategies.paper_results.ledger_facts"
+    ],
+    "realized_pnl_rule": "Only when positions_source == 'ledger_book', no active refusal (including pre-book refusal where event_time is None), valid revision, valid binding/account/lineage, and verified single ISO currency: normalize_zero(round(account_facts.realized_pnl - account_facts.total_costs, 6)); otherwise None with reason.",
+    "unrealized_pnl_rule": "normalize_zero(round(valuation_pnl - realized_pnl, 6)) with zero fallback to legacy top-level realized_pnl/unrealized_pnl; None with reason when valuation_pnl or ledger_book is unavailable.",
+    "position_pnl_rule": "Per-position realized_pnl read strictly from matching ledger_book.account_facts.positions row (gross realized_pnl - costs); unrealized_pnl only when mark_stale is not True and mark_unavailable_reason is None. Broker-fill-only fallback sets both to None with pnl_status='unavailable'.",
+    "validation_checks": [
+      "tenant_id, runtime_id, capital_pool_id, persona_id consistency across expected, summary, and ledger_book.paper_account",
+      "binding_id consistency across expected, summary runtime_binding_id/binding_id, pnl_binding_id, ledger_book.binding_id, and account_facts.binding_lineage[-1]",
+      "ledger_book.revision non-bool int >= 0 and matches account_facts.ledger_revision when present",
+      "currency verified single ISO code; missing, mixed, or expected currency mismatch returns unavailable",
+      "mixed currency across PM12 attribution facts returns None ('mixed_currency_without_fx')"
+    ],
+    "legacy_top_level_reads_removed": [
+      "services/control-plane/bff/agora/interaction/provider.py: raw_telem.get('realized_pnl'/'unrealized_pnl') and pos.get('realized_pnl'/'unrealized_pnl')",
+      "services/control-plane/bff/agora/performance/service.py: telemetry/summary/position top-level realized_pnl and unrealized_pnl reads",
+      "services/control-plane/bff/agora/trading_room/paper_book_readback.py: telemetry_summary realized_pnl/unrealized_pnl/equity/cash direct reads, item realized_pnl/unrealized_pnl direct reads, and broker-fill-only unrealized_pnl=0.0 fabrication"
+    ]
+  },
+  "parity_scenarios_verified": [
+    "flat_with_fees",
+    "open_position_with_mark_and_fees",
+    "tiny_negative_net_normalized_to_positive_zero",
+    "refused_superseding_book_and_pre_book_refusal",
+    "stale_event_lower_revision_ignored",
+    "binding_replacement_forward_lineage_and_mismatch",
+    "account_tenant_pool_mismatch",
+    "revision_mismatch",
+    "currency_missing_mixed_mismatch",
+    "no_legacy_top_level_fallback",
+    "broker_fill_only_never_fabricates_zero_pnl",
+    "pagination_and_timeout_bounds_preserved"
+  ],
+  "verification": {
+    "focused_parity_recheck": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py -k \"stock_future or ledger_facts_parity or rejects_bad_scope\" && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/interaction/test_worker.py -k \"grounding_packet_ledger_facts_parity_and_bounds\" && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_trading_room.py -k \"paper_book_readback_ledger_facts_parity_and_bounds\"",
+      "exit_code": 0,
+      "result": "5 passed (3 + 1 + 1)"
+    },
+    "agora_performance_and_worker_full": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/performance/test_performance.py services/control-plane/bff/agora/interaction/test_worker.py",
+      "exit_code": 0,
+      "result": "73 passed, 3 warnings in 29.06s"
+    },
+    "agora_trading_room_readback_interactions_and_management_suites": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_trading_room.py services/control-plane/bff/tests/test_agora_paper_book_readback.py services/control-plane/bff/tests/test_agora_persona_interactions.py services/control-plane/bff/tests/test_trading_performance_ledger_book.py services/control-plane/bff/tests/test_strategy_paper_results.py (verified in batch task-168; only the 3 pre-fix test_performance.py/test_worker.py tests failed before those test fixtures were fixed and re-verified green above)",
+      "exit_code": 0,
+      "result": "235 passed across those 5 files (batch task-168 total: 305 passed, 3 failed prior to test-fixture fix; 308/308 passing combining task-292)"
+    },
+    "pm12_architecture_and_tenant_audit": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_pm12_attribution_period_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_retired_runtime_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_strategy_labels.py services/control-plane/bff/tests/test_management_non_trading_read_scope.py services/control-plane/bff/tests/test_remaining_main_seam_composition.py services/control-plane/bff/test_bff_mgmt_common_filters.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "exit_code": 0,
+      "result": "285 passed, 1 skipped, 3 warnings in 227.95s"
+    },
+    "static_audit_legacy_reads": {
+      "command": "git grep -n \"realized_pnl\\|unrealized_pnl\" services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py",
+      "result": "0 remaining legacy top-level realized_pnl/unrealized_pnl reads; all hits reference ledger_pnl/account_facts/resolve_ledger_position_pnl, output keys, or not_provided_fields"
+    },
+    "static_audit_no_writers": {
+      "command": "git diff b118a4e98c^..b118a4e98c -- services/control-plane/bff/agora/interaction/provider.py services/control-plane/bff/agora/performance/service.py services/control-plane/bff/agora/trading_room/paper_book_readback.py | grep -nE \"sqlite|open\\(|write_text|write_bytes|persist|threading|Timer|asyncio\\.create_task\"",
+      "result": "NO_WRITERS_OR_JOBS_ADDED"
+    }
+  },
+  "residual_findings": [
+    {
+      "path": "services/control-plane/bff/agora/servant/reports.py",
+      "lines": "415-424",
+      "summary": "Coerces missing/unavailable paper_book realized_pnl and unrealized_pnl to 0.0 via `or 0.0` instead of surfacing unavailable when binding_telemetry returns None. Outside this task's 3 scoped Agora reader files; attach to RC4 WP4.4 (L02)."
+    },
+    {
+      "path": "services/control-plane/bff/agora/performance/attribution.py",
+      "lines": "370-420, 473-474",
+      "summary": "Accumulates unrealized_pnl/realized_pnl from trade-journey event `metrics` starting from 0.0 rather than runtime ledger_book.account_facts. Outside this task's 3 scoped Agora reader files; attach to RC4 WP4.4 (L02) for review."
+    }
+  ]
+}
