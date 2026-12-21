@@ -1,0 +1,253 @@
+{
+  "schema_version": "task_evidence_manifest.v1",
+  "task_id": "PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221",
+  "title": "接通 Persona 工具治理 recommendation producer 與 profile revision 回件",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "review_independence": {
+    "independent": true,
+    "owner_family": "Antigravity",
+    "reviewer_family": "Codex",
+    "note": "Cross-family independent review: owner=Antigravity and reviewer=Codex belong to distinct model families."
+  },
+  "base_branch": "dev",
+  "initial_branch_base_sha": "91c02819b1a15953c3b1315bf2b0374ae409a529",
+  "base_dev_sha": "aee40dde1deef57e1ba1149c6e133d8446f182b2",
+  "manifest_sync_required": true,
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "scope_guardrails": {
+    "modified_artifacts": [
+      "services/persona/tool_lifecycle_governance.py",
+      "services/persona/tool_profile_revisions.py",
+      "services/persona/write_owner.py",
+      "services/persona/test_tool_lifecycle_governance.py",
+      "services/persona/test_tool_profile_revisions.py",
+      "docs/deployment/evidence/PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221/evidence.json"
+    ],
+    "explicitly_untouched": [
+      "services/persona/persona_cycle_controller.py",
+      "docs/operations/storage-manifest.json",
+      "services/persona/tool_usage_measurements.py",
+      "services/persona/tool_experience.py"
+    ],
+    "reason": "Parallel execution with P01/P02 without colliding on persona_cycle_controller.py or docs/operations/storage-manifest.json."
+  },
+  "changed_files_and_symbols": {
+    "services/persona/tool_profile_revisions.py": [
+      "Bounded compaction & pending-sync protection (rounds 1-16): _EVICTABLE_RECOMMENDATION_STATUSES, _PROTECTED_PENDING_SYNC_RECOMMENDATION_STATUSES, _is_protected_pending_sync_recommendation, _is_evictable_recommendation, and 3-pass _prune_bounded_state (strictly <= 50, evicting terminal entries before non-protected pending_p1_request while protecting applied_pending_sync, revoked_pending_sync, and pending_revision-bound entries); _is_revision_gateway_verified (rejects snapshot_pending=True), _attach_revision_sync_cas (require_active + allow_downgrade_verified).",
+      "Live verification & quarantine fallback (round 15 AC2): _verify_surviving_grants_live returns strictly live-verified grants (omitting unverifiable pins); _sync_quarantined_verified_subset_to_gateway pushes only live-verified grants under :quarantine: revision while stripping pending/removed/unverifiable tools; _reconcile_gateway_to_owner_active and _mark_decision_revoked_local handle unverifiable_decisions without resending unverified grants, without marking verified=True/pending_retry=False, and without permanently revoking transiently unreachable grants.",
+      "Revocation, rollback & expiry convergence (rounds 1-14): reconcile_revocation (fail-closed pending/rejected + tool_revoke), _find_invalid_inherited_grant, _abort_for_invalid_inherited_grant, _is_own_revision_expired, _find_locally_expired_pending_revision, has_locally_expired_pending_revisions, reconcile_expired_pending_revisions_local, reconcile_pending_active_gateway_sync, _reconcile_revoked_p1_requests, _active_revision_needs_sync_repair, _reconcile_capability_snapshot_to_owner_active, _StaleActiveRevisionSnapshotError, _check_applied_decision_for_reapply, rollback_to_safe_revision sealing, and atomic P1 CAS transitions (_record_request_apply_transition_guarded)."
+    ],
+    "services/persona/tool_lifecycle_governance.py": [
+      "Producer & capacity handling (rounds 1-17 AC1): evaluate_measurement_recommendations, produce_recommendations_from_measurements (catches lifecycle_recommendation_capacity_exhausted and reports status=capacity_exhausted, produced_count=0, replayed_count=0, skipped_capacity_count, skipped_capacity without aborting remaining candidates), submit_recommendation (409 lifecycle_recommendation_capacity_exhausted after idempotency checks when 50 non-evictable entries exist; evicts oldest evictable item before append; defense-in-depth tenant+persona check on linked_req), _PRODUCER_NONBLOCKING_REASONS includes lifecycle_recommendation_capacity_exhausted; SubmitLifecycleRecommendationRequest, ReconcileLifecycleDecisionsRequest, register_tool_lifecycle_routes (POST /recommendations/reconcile).",
+      "Wiring & hooks (rounds 18-20 AC1): _derive_real_effective_tools_for_work_refs, _derive_real_effective_tools_for_replay (strictly matches work's deciding receipt tool & version via _replay_matches_work_deciding_scope without trusting replay work_ref or non-deciding receipts), _load_persisted_measurement_state, _extract_affected_tools_from_measurement_commit (full P3-A dedup key tuple, removes unverified empty-receipts work_summaries fallback), _extract_affected_tools_from_receipts_result, _run_measurement_producer_and_reconcile, wire_measurement_lifecycle_producer, _ensure_measurement_owner_class_wired, wire_capability_request_lifecycle_reconciler, _trigger_owner_reconcile; _on_measurement_delivery fails closed when meas_state is absent unless replay identity matches a single-attempt/single-version work_summary.",
+      "Replay attribution isolation (rounds 19-20 AC1): _replay_ref_keys, _index_replays_by_ref, _collect_simulated_receipt_keys, _replay_matches_real_receipt, _receipt_tool_and_version, _receipt_identity_tuple, _replay_matches_work_deciding_scope, and _replay_unambiguously_matches_receipt enforce tenant/persona + work_ref + attempt_id + optional original_source_event_id + unambiguous tool/version match to the work's deciding receipt (rejecting unknown-version ambiguity across distinct receipts) across _derive_real_work_summary, _sanitize_receipt_embedded_reproducibility (strips simulated, misplaced, cross-tool/version, ambiguous, evicted, cross-tenant/persona, and unbacked embedded verdicts), and _derive_real_effective_tools_for_replay.",
+      "Governance guards, ref isolation & P1 binding resolution (rounds 1-17 AC1/AC2): _TYPED_EVIDENCE_REF_PREFIXES + _parse_evidence_ref + _verify_evidence_refs_belong_to_scope (separates raw and typed-prefixed refs across works_by_raw_ref, receipts_by_field, exp_by_memory_id, and exp_by_source_event_id with sorted iteration and single prefix parse while preserving cross-tool/version/tenant/persona mismatch rejection), record_canary_result (4096 B compact ASCII cap + identity validation), _validate_replace_alignment, execute_governance_decision (defense-in-depth tenant+persona check on req_record), reconcile_governance_decisions (resolves omitted governance_decision_id from same-tenant same-persona P1 canonical_req_dec for propose_new_tool/replace while preserving mismatch refusal, scope validation, and Governance decision checks; zero self-approval, P1 terminal guard, per-item error isolation, _should_enforce_rec_expected_revision, _inspect_local_decision_consumption, _try_reconcile_locally_expired_pending_recommendation)."
+    ],
+    "services/persona/write_owner.py": [
+      "PersistentPersonaOwner.__init__, register_metadata_commit_hook, register_measurement_delivery_hook, try_metadata_cas (invokes registered post-commit hooks).",
+      "create_app (calls wire_measurement_lifecycle_producer and wire_capability_request_lifecycle_reconciler after register_tool_lifecycle_routes)."
+    ],
+    "services/persona/test_tool_lifecycle_governance.py": [
+      "Deterministic replay & producer/consumer suites through round 20 including test_p03_round16_capacity_protects_pending_sync_and_reports_truthfully, test_p03_round16_propose_and_replace_resolve_p1_decision_id_safely, test_p03_round17_prefixed_work_ref_isolation_across_orders_and_hash_seeds, test_p03_round18_mixed_tool_replay_targeting_new_and_dedup_retry, test_p03_round19_replay_attribution_isolation_across_works_sources_and_orders, and test_p03_round20_replay_tool_and_version_attribution_matches_deciding_receipt."
+    ],
+    "services/persona/test_tool_profile_revisions.py": [
+      "Direct profile owner suites through round 16 including test_p03_round16_prune_protects_pending_sync_recommendations."
+    ]
+  },
+  "governance_boundary_and_replay_verification": {
+    "zero_self_approval_or_self_grant": true,
+    "single_governance_entrypoint": "PersistentToolLifecycleOwner mounted on existing services/persona/write_owner.py FastAPI app; zero new service, API family, or recommendation store.",
+    "recommendation_store": "Existing metadata.tool_profile_state.lifecycle_recommendations inside persona.personas (bounded by MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50).",
+    "cases_verified": [
+      "Producer & boundaries: single failure -> risk_clue_recorded (422 non-emergency execute); healthy strategy_no_alpha -> retain; simulation receipts & simulated replay backfills excluded; cross-tool/version mismatches -> 422 evidence_scope_mismatch; unknown version sentinels normalized; rollback switch PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false skips safely; consultable persona denied HTTP 403.",
+      "CycleOwners & batching (rounds 8, 11-13): post-commit metadata & measurement delivery hooks run producer automatically on new, pure-dedup, and mixed batches with single eval under MAX_AUTO_RECOMMENDATIONS_PER_EVAL=10, risk-prioritized ranking, and content_digest dedup; bounded auto idempotency_key <= 134 chars.",
+      "Decision lifecycle & replay: pending/rejected/expired propose_new_tool, replace, and tool_revoke fail closed with grant_mutated=False; stale expected_profile_revision blocked (409 stale_profile_revision) while safe retries & revocations succeed; canary summaries capped at 4096 B compact ASCII (130 KB payload -> 422 canary_payload_too_large); bounded 50-rec compaction evicts oldest terminal records including expired.",
+      "Concurrency, rollback & snapshot safety (rounds 2-10, 14): atomic P1 CAS protects terminal request statuses across Gateway exceptions/timeouts; rollback seals effective/superseded/inherited grants and blocks reactivation (409 decision_already_consumed / approval_revoked); snapshot drift & timeout repaired atomically via pending_retry/snapshot_pending; lost-response recovery & offline-Governance pending expiry cleanup verified.",
+      "Round 15 AC2 multi-grant quarantine replay: (1) r2(A 24h) + pending r3(B 1h) lost response where Governance /revoke A returns 200 then raises ApprovalUnavailable+TimeoutError -> Gateway quarantined (neither A nor B allowed, :quarantine: revision, pantheon_tool_grants={}), r2 stays active with verified=False/pending_retry=True/quarantine_synced=True and dec_A unrevoked; recovery converges to r4 with empty grants and req_a revoked (readable control also converges to r4; non-revoked transient outage recovers to r3 with A+B). (2) r3 rollback failure -> Gateway recovers -> +2h B expired -> Governance still offline -> 2x reconcile {} keep Gateway quarantined (neither B nor A, not r3), expire B/r3/req_B, preserve A unrevoked on r2 with pending_retry=True; recovery converges to r2 (A valid) or r4 empty (A revoked). (3) Direct /sync with {A unverifiable, C live-verified} + pending B keeps C on Gateway while stripping A and B, then restores {A,C} or converges to {C}.",
+      "Round 16 AC1 & AC2 replay: (1) _prune_bounded_state enforces <= 50 via 3-pass eviction protecting applied_pending_sync/revoked_pending_sync/pending_revision-bound entries ahead of pending_p1_request; with r2(market_data) + oldest applied_pending_sync r3(pricing) + 49 pending_p1_request (50 total), refused market_data receipts never evict r3 while pending and both recover-first and down-first sequences plus 48-rec control converge to active=r3, pending=None. (2) With 50 non-terminal recs + 2 ok persona_memory_recall receipts (original + dedup retry), producer reports status=capacity_exhausted/produced=0/replayed=0/skipped_capacity=1, auto=0 persisted, 51st POST returns 409 lifecycle_recommendation_capacity_exhausted, existing replay returns 200. (3) propose_new_tool/replace with valid request_id only (governance_decision_id omitted) resolves same-tenant same-persona P1 canonical_req_dec during reconcile: approved -> executed/r2, rejected -> rejected/r1, identical to both-IDs controls; re-POST replays 200; late P1 binding converges after retry-pending; cross-persona 404, spoofed tenant ignored, mismatched explicit/stored dec_id rejected (422 / decision_request_binding_mismatch), and replace respects blocked_canary before cutover.",
+      "Round 17 AC1 typed/raw evidence_ref isolation replay: ordinary persona batch of 4 ok receipts (persona_memory_recall work_ref wa/wb; persona_mental_model_read work_ref work_ref:wa/work_ref:wb) across forward/reverse/interleaved orderings and PYTHONHASHSEED=1/10 subprocesses -> initial POST 201 (4 receipts, 2 retain recs with exact refs [work_ref:wa, work_ref:wb] and [work_ref:work_ref:wa, work_ref:work_ref:wb]), identical retry 200 (unchanged rec IDs, no duplicates), direct producer replay (produced=0, replayed=2); cross-tool (wa, work_ref:wa, work_ref:work_ref:wa), cross-version (market_data 1.0.0 wv1 vs 2.0.0 work_ref:wv1), and source_event_id:/attempt_id: prefixed IDs all fail closed with 422 evidence_scope_mismatch on mismatch and 201 on exact match.",
+      "Round 18 AC1 mixed-tool replay targeting replay: for w1/w2 with ok persona_tool_broker market_data_get_snapshot@1.0.0 (completed_at 00:00:01Z) and ok sim-harness persona_memory_recall@1.0.0 (completed_at 00:00:02Z) sharing work_ref (P3-A unfiltered works[w1/w2].effective_tool == persona_memory_recall), forward, reversed, and without_sim_control all run 1 bounded eval targeting [market_data_get_snapshot] per delivery: initial batch -> 1 retain; independent-replay-verifier diverged rp1 (201/200) -> deprioritise; rp2 (201/200) -> 1 submitted revoke (refs [work_ref:w1, work_ref:w2], observed_work_count=2, grant_mutated=False, decision_id unchanged, grants unchanged across profile/Gateway/snapshot); direct untargeted replay returns produced=0, replayed=1. Dedup retry recovery after one-shot concurrent_lifecycle_update (409) on rp2 recovers the 1 submitted revoke on 200 deduplicated=True retry. Simulated diverged replay (201/200) triggers zero producer evals.",
+      "Round 19 AC1 replay attribution isolation: (A) forward sim w3/ev3/attempt-1 + diverged replay (201/200, produce_calls=[]) then real market_data w1/w2 sharing attempt-1 -> retain only (grants unchanged, direct produced=0/replayed=1); (B) reverse real w1/w2 then sim w3/ev3 + w3/ev3 diverged replay -> P3-A backfills w1/w2 embedded status=diverged yet produce_calls=[] and recs stay retain only; (C) single real w1/ev1 diverged replay with shared attempt-1 (P3-A backfills both w1/w2) -> retain + deprioritise 1/2 matching distinct-attempt control (no revoke 2/2); (D) same work_ref w1 with sim+real sharing attempt-1 (both orders) excludes ev-sim-w1, omitted original_source_event_id, and mismatched ev-nonexistent (produce_calls=[]), while ev-real-w1 attributes to deprioritise 1/2 (201/200); direct eval sanitizes evicted ref, cross-tenant, cross-persona, and unbacked embedded diverged verdicts to retain.",
+      "Round 20 AC1 replay tool/version attribution: (1) cross-tool (persona_memory_recall@1.0.0 t1 + market_data_get_snapshot@1.0.0 t2, distinct attempt_id/source_event_id, forward & reverse orders) with independent-replay-verifier diverged targeting ONLY first receipt (201/200) -> produce_calls=[], retain only, grant_mutated=False, grants unchanged, direct produce produced=0/replayed=1, direct eval with stripped or misplaced embedded verdict -> retain only; (2) cross-version (market_data_get_snapshot@2.0.0 t1 + 1.0.0 t2, forward & reverse orders) with diverged targeting ONLY first receipt (201/200) -> retain only across HTTP, direct produce, stripped embedded, and misplaced embedded; (3) indistinguishable cross-tool/cross-version sources (shared attempt_id with omitted original_source_event_id backfilled by P3-A, plus direct eval distinct producers sharing work_ref+attempt_id+source_event_id across tool/version/unknown-version) -> produce_calls=[], retain only with/without embedded verdict; (4) positive controls targeting SECOND (deciding) receipt on both cross-tool and cross-version w1/w2 (201/200) -> produce_calls=[[market_data_get_snapshot]], emits deprioritise 1/2 then submitted revoke 2/2 (refs [work_ref:w1, work_ref:w2], grant_mutated=False, grants unchanged, direct produced=0/replayed=1)."
+    ]
+  },
+  "grep_proofs": {
+    "dead_call_removed": {
+      "symbol": "list_receipts",
+      "command": "git grep -n \"list_receipts\" -- services/persona/",
+      "result": "ZERO_MATCHES (replaced with PersistentToolMeasurementOwner.get_measurements)"
+    },
+    "production_callers_after_wiring": {
+      "command": "git grep -n \"wire_measurement_lifecycle_producer\\|wire_capability_request_lifecycle_reconciler\\|_sync_quarantined_verified_subset_to_gateway\\|reconcile_expired_pending_revisions_local\\|POST.*tool-lifecycle/recommendations\" -- services/persona/ | grep -v \"test_\"",
+      "matches": [
+        "services/persona/tool_lifecycle_governance.py:4826:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
+        "services/persona/tool_lifecycle_governance.py:4886:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
+        "services/persona/tool_lifecycle_governance.py:5561:def wire_measurement_lifecycle_producer(",
+        "services/persona/tool_lifecycle_governance.py:5817:def wire_capability_request_lifecycle_reconciler(",
+        "services/persona/tool_profile_revisions.py:1993:    def _sync_quarantined_verified_subset_to_gateway(",
+        "services/persona/tool_profile_revisions.py:2796:    def reconcile_expired_pending_revisions_local(",
+        "services/persona/write_owner.py:2337:    wire_measurement_lifecycle_producer(",
+        "services/persona/write_owner.py:2341:    wire_capability_request_lifecycle_reconciler("
+      ]
+    },
+    "controller_caller_for_reconcile_trigger": {
+      "command": "git grep -n \"tool-capability-requests/retry-pending\\|retry_pending_tool_capability_requests\" -- services/persona/ | grep -v \"test_\"",
+      "matches": [
+        "services/persona/persona_cycle_controller.py:2215:retrier = getattr(self.owners, \"retry_pending_tool_capability_requests\", None)",
+        "services/persona/persona_cycle_controller.py:2977:def retry_pending_tool_capability_requests(",
+        "services/persona/persona_cycle_controller.py:3014:url = f\"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests/retry-pending?limit={bounded}\"",
+        "services/persona/tool_capability_requests.py:1460:@app.post(\"/api/personas/{persona_id}/tool-capability-requests/retry-pending\")"
+      ]
+    }
+  },
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "store_location": "persona.personas metadata.tool_profile_state.lifecycle_recommendations (in-place JSON key; zero new tables, files, queues, caches, or recurring jobs)",
+    "cadence": "Event-driven on P3-A receipts (record_receipts with added > 0 or deduplicated > 0) and replay receipts (record_replay_receipt, including deduplicated retries), plus owner-triggered reconciliation via _trigger_owner_reconcile from record_receipts, record_replay_receipt, retry_pending_governance_deliveries (persona_cycle_controller.py:2916), and transition_terminal_status, plus explicit on-demand POST /tool-lifecycle/recommendations/reconcile. Zero recurring polling jobs or full-table scans.",
+    "measured_sample_sizes_bytes": {
+      "typical_auto_retain_2_ascii_works": { "ensure_ascii_true": 1679, "ensure_ascii_false_utf8": 1679 },
+      "replace_with_passing_canary_ascii": { "ensure_ascii_true": 2578, "ensure_ascii_false_utf8": 2578, "canary_summary_only_ascii": 1157 },
+      "codex_cjk_auto_retain_16x200_bmp": { "ensure_ascii_true": 20950, "ensure_ascii_false_utf8": 11446 },
+      "nonbmp_auto_retain_16x200_surrogate": { "ensure_ascii_true": 39976, "ensure_ascii_false_utf8": 14632 },
+      "manual_schema_char_cap_without_optional_objects": {
+        "ascii": { "ensure_ascii_true": 11765, "ensure_ascii_false_utf8": 11765 },
+        "bmp_cjk": { "ensure_ascii_true": 63145, "ensure_ascii_false_utf8": 32317 },
+        "nonbmp_surrogate": { "ensure_ascii_true": 124801, "ensure_ascii_false_utf8": 42593 },
+        "scope_note": "Submission fields only; excludes optional canary (capped at 4096 B compact ASCII), revocation_timing, and caller-supplied work_reconciliation dicts."
+      },
+      "oversized_canary_block_reasons_130k_test": { "http_status": 422, "reason": "canary_payload_too_large", "persisted_bytes": 0 },
+      "measurement_method": "Scoped sample measurements in compact JSON (sort_keys=True, separators=(',', ':')) via _build_stack + TestClient; ensure_ascii=True matches AtomicJsonRecordStore and ensure_ascii=False UTF-8 matches Postgres JSONB. NOT universal hard per-record byte ceilings."
+    },
+    "hard_cap_vs_sample_distinction": "Code enforces hard count/char caps plus a hard 4,096 B compact ASCII cap on canary summaries. No global per-record byte cap exists across combined Unicode expansion + optional fields; work_reconciliation from an external broker_reconciler remains unbounded in this module.",
+    "hosted_scale_sample_projections": {
+      "note": "Projections multiply scoped sample sizes by MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50 and 3 trading personas; they are NOT universal hard byte ceilings.",
+      "enrolled_trading_personas": 3,
+      "estimated_recommendations_per_persona_per_day": "1-6 (typical; bounded per evaluation by MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10)",
+      "steady_state_per_persona_typical_sample_bytes": 83950,
+      "steady_state_per_persona_replace_canary_sample_bytes": 128900,
+      "steady_state_per_persona_cjk_auto_retain_sample_bytes": { "ensure_ascii_true": 1047500, "ensure_ascii_false_utf8": 572300 },
+      "steady_state_per_persona_nonbmp_auto_retain_sample_bytes": { "ensure_ascii_true": 1998800, "ensure_ascii_false_utf8": 731600 },
+      "steady_state_3_personas_typical_sample_bytes": 251850,
+      "steady_state_3_personas_replace_canary_sample_bytes": 386700,
+      "steady_state_3_personas_cjk_auto_retain_sample_bytes": { "ensure_ascii_true": 3142500, "ensure_ascii_false_utf8": 1716900 },
+      "steady_state_3_personas_nonbmp_auto_retain_sample_bytes": { "ensure_ascii_true": 5996400, "ensure_ascii_false_utf8": 2194800 }
+    },
+    "growth_per_day": {
+      "before_cap_typical_sample_bytes_per_day": "5,037 - 30,222 B/day across 3 trading personas (3 personas x 1-6 recs/day x 1,679 B/rec)",
+      "before_cap_cjk_auto_retain_sample_bytes_per_day": "62,850 - 377,100 B/day ensure_ascii=True (34,338 - 206,028 B/day UTF-8)",
+      "after_cap_steady_state_net_bytes_per_day": 0
+    },
+    "caps": {
+      "MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA": 50,
+      "MAX_EVIDENCE_REFS": 16,
+      "EVIDENCE_REF_ITEM_MAX_LENGTH": 256,
+      "MAX_ALTERNATIVES": 10,
+      "ALTERNATIVE_ITEM_MAX_LENGTH": 120,
+      "MAX_AFFECTED_WORKFLOWS": 10,
+      "AFFECTED_WORKFLOW_ITEM_MAX_LENGTH": 120,
+      "MAX_AUTO_RECOMMENDATIONS_PER_EVAL": 10,
+      "MAX_CANARY_REPEATS": 10,
+      "MAX_CANARY_REASON_ITEMS": 16,
+      "MAX_CANARY_REASON_LENGTH": 120,
+      "MAX_CANARY_SUMMARY_BYTES": 4096,
+      "MAX_IDEMPOTENCY_KEY_LENGTH": 200,
+      "AUTO_PRODUCER_IDEMPOTENCY_KEY_MAX_LENGTH": 134,
+      "MAX_DECISION_RATIONALE_LENGTH": 1000,
+      "PER_RECORD_GLOBAL_BYTE_CAP": "none",
+      "UNBOUNDED_OPTIONAL_FIELDS": [
+        "work_reconciliation (caller-supplied broker_reconciler payload on disable/revoke/replace when configured)"
+      ]
+    },
+    "cleanup": "Synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state (invoked by submit_recommendation and _persist_recommendation_update) enforces <= 50 using 3-pass priority eviction: evicts oldest evictable terminal recommendations (retained, deprioritised, executed, revoked, replaced, rejected, expired, blocked, risk_clue_recorded) first, then oldest non-protected entries while protecting applied_pending_sync, revoked_pending_sync, and pending_revision-bound recommendations. When 50 non-evictable entries occupy the queue, submit_recommendation fails closed with HTTP 409 lifecycle_recommendation_capacity_exhausted (after idempotency replay checks) and produce_recommendations_from_measurements reports status=capacity_exhausted without blocking receipts or reconciles. Emergency rollback switch PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false stops new recommendation intake/production while preserving readback and emergency revokes.",
+    "storage_manifest_followup": "NOT edited in this PR per parallel task scope guardrail (to avoid merge conflict with P01/P02). After P01/P02/P03 merge to dev, update the existing 'Persona versioned tool_profile_state' entry in docs/operations/storage-manifest.json (or append the proposed entry below) to register MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50, MAX_AUTO_RECOMMENDATIONS_PER_EVAL=10, item length caps (256/120/120), MAX_CANARY_SUMMARY_BYTES=4096 (16x120 reasons), MAX_IDEMPOTENCY_KEY_LENGTH=200, MAX_DECISION_RATIONALE_LENGTH=1000, unbounded work_reconciliation caveat, and scoped sample sizes.",
+    "proposed_storage_manifest_entries": [
+      {
+        "name": "Persona tool_profile_state.lifecycle_recommendations (in-place metadata.tool_profile_state key inside persona.personas)",
+        "owner": "persona (services/persona/tool_lifecycle_governance.py, services/persona/tool_profile_revisions.py)",
+        "kind": "in_place_jsonb_metadata_state",
+        "pattern": "persona.personas.metadata.tool_profile_state.lifecycle_recommendations",
+        "bound_proof": {
+          "file": "services/persona/tool_profile_revisions.py",
+          "contains": "MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50"
+        },
+        "secondary_bound_proof": {
+          "file": "services/persona/tool_lifecycle_governance.py",
+          "contains": "MAX_CANARY_SUMMARY_BYTES = 4096"
+        },
+        "writer": "PersistentToolLifecycleOwner writes metadata.tool_profile_state.lifecycle_recommendations in place on existing persona.personas rows via PersistentPersonaOwner.try_metadata_cas; no new table, file, queue, cache, or recurring job.",
+        "readers": [
+          "services/persona/tool_lifecycle_governance.py",
+          "services/persona/tool_profile_revisions.py",
+          "services/persona/write_owner.py"
+        ],
+        "cadence": "Event-driven on P3-A receipts (record_receipts with added > 0 or deduplicated > 0), replay receipts (record_replay_receipt), owner-triggered reconcile (_trigger_owner_reconcile from record_receipts, record_replay_receipt, retry_pending_governance_deliveries, and transition_terminal_status), and explicit POST /tool-lifecycle/recommendations/reconcile; 0 recurring jobs.",
+        "count_at_hosted_scale": "3 enrolled ordinary dev personas x up to 50 retained recommendations = <= 150 recommendation entries across 3 persona rows (1-6 new recs/persona/day typical; <= MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10 per eval).",
+        "size": "Scoped samples (compact JSON): 1,679 B typical ASCII auto-retain; 2,578 B replace with passing canary (1,157 B canary summary); 20,950 B CJK auto-retain (11,446 B UTF-8); 39,976 B non-BMP auto-retain (14,632 B UTF-8). Steady-state 3-persona projections: 251,850 B typical, 386,700 B replace+canary, 3,142,500 B CJK ensure_ascii=True (1,716,900 B UTF-8).",
+        "growth_per_day": "5,037 - 30,222 B/day typical (62,850 - 377,100 B/day CJK ensure_ascii=True; 34,338 - 206,028 B/day UTF-8) before 50-record cap; 0 B/day net once steady-state cap is reached.",
+        "cap": "MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50, MAX_AUTO_RECOMMENDATIONS_PER_EVAL = 10, MAX_EVIDENCE_REFS = 16 (item <= 256 chars), MAX_ALTERNATIVES = 10 (<= 120 chars), MAX_AFFECTED_WORKFLOWS = 10 (<= 120 chars), MAX_CANARY_REPEATS = 10, MAX_CANARY_REASON_ITEMS = 16 (<= 120 chars), MAX_CANARY_SUMMARY_BYTES = 4096 compact ASCII, MAX_IDEMPOTENCY_KEY_LENGTH = 200 (auto-producer <= 134), MAX_DECISION_RATIONALE_LENGTH = 1000. Caveat: no global per-record byte cap; caller-supplied work_reconciliation remains unbounded in this module.",
+        "retention": "In-place rolling window of 50 most recent/non-terminal recommendation entries per persona.",
+        "cleanup": "3-pass synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state drops oldest evictable terminal recommendations first, then oldest non-protected entries while protecting applied_pending_sync, revoked_pending_sync, and pending_revision-bound entries. At 50 non-evictable entries, submit_recommendation rejects new entries with HTTP 409 lifecycle_recommendation_capacity_exhausted (preserving idempotent replays) and producer reports status=capacity_exhausted without blocking receipts or reconciles.",
+        "task": "PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P03-001",
+      "severity": "medium",
+      "location": "services/persona/test_tool_usage_measurements.py::test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe",
+      "finding": "Pre-existing failure on earlier base e8bdca6f63 (outside P03 scope); resolved on merged base 9b042dd39e (after PR #9101), adjacent suite exits 0.",
+      "exit_code": 0,
+      "prior_base_exit_code": 1
+    },
+    {
+      "id": "RES-P03-002",
+      "severity": "info",
+      "location": "docs/operations/storage-manifest.json",
+      "finding": "Unified registration of lifecycle_recommendations producer budget (recorded in runtime_budget above) deferred until after parallel P01/P02/P03 PRs merge."
+    },
+    {
+      "id": "RES-P03-003",
+      "severity": "medium",
+      "location": "services/persona/tool_usage_measurements.py:1477-1503",
+      "finding": "Out-of-scope P3-A defect: record_replay_receipt matches and backfills reproducibility onto all stored receipts sharing original_attempt_id without checking work_ref, optional original_source_event_id, or source provenance. Mitigated inside P03 read/producer paths by _replay_matches_real_receipt and _sanitize_receipt_embedded_reproducibility; file left untouched in P03 and tracked for P3-A follow-up."
+    }
+  ],
+  "verification": {
+    "round20_hashseed_checks": {
+      "command": "PYTHONHASHSEED=1 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k round20 && PYTHONHASHSEED=10 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k round20",
+      "exit_code": 0,
+      "summary": "PYTHONHASHSEED=1: 1 passed, 41 deselected, 1 warning in 8.17s; PYTHONHASHSEED=10: 1 passed, 41 deselected, 1 warning in 8.38s"
+    },
+    "focused_suites": {
+      "command": "PYTHONHASHSEED=17 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py",
+      "exit_code": 0,
+      "summary": "69 passed, 5 warnings in 148.40s (0:02:28)"
+    },
+    "adjacent_suites": {
+      "command": "PYTHONHASHSEED=17 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py",
+      "exit_code": 0,
+      "summary": "43 passed, 15 warnings in 65.03s (0:01:05)"
+    },
+    "cycle_controller_tool_tests": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"cycle_tool_use or tool_dev_a or capability_requests\"",
+      "exit_code": 0,
+      "summary": "3 passed, 163 deselected in 5.88s"
+    },
+    "cli_probe_standalone": {
+      "command": "env -i PATH=/usr/bin:/bin \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe",
+      "exit_code": 77,
+      "output": "{\"schema_version\": \"p3c_tool_lifecycle_probe.v1\", \"status\": \"skipped\", \"missing_env\": [\"PANTHEON_PERSONA_API_URL\", \"PANTHEON_PROBE_PERSONA_ID\", \"PANTHEON_PROBE_TENANT_ID\", \"PANTHEON_PROBE_PERSONA_TOKEN\"]}"
+    },
+    "diff_budget": {
+      "command": "python3 scripts/git/diff_budget.py --base aee40dde1deef57e1ba1149c6e133d8446f182b2 --head HEAD",
+      "exit_code": 0,
+      "summary": "production +10561/-1271 (net +9290); test +15440/-4 (net +15436); docs/evidence +253/-0 (cap 400)"
+    }
+  }
+}

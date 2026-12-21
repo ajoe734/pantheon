@@ -1,0 +1,11 @@
+{
+  "task_id": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208-DEV-4",
+  "origin_task": "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208",
+  "scope": "development only; no hosted operation performed, no formal evidence modified",
+  "change": "verifier overall_status now 'accepted' (only when no problems and delivery_states.accepted=yes) or 'failed'; verifier.is_accepted is the single success predicate for verifier main and proof runner; legacy overall 'passed' removed",
+  "tests": {
+    "command": "pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_run_agora_viz_v23_hosted_proof.py",
+    "result": "432 passed, 1 skipped"
+  },
+  "return_to_origin": "after merge, origin card awaits formal pairing and hosted run"
+}

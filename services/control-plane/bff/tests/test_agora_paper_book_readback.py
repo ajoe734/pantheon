@@ -466,8 +466,42 @@ def test_trader_decision_executed_in_paper_book_reads_back_fills_positions_and_i
                 "last_heartbeat_at": "2026-11-27T02:01:35Z",
                 "equity": 10_015_000.0,
                 "cash": 9_030_000.0,
-                "unrealized_pnl": 15_000.0,
-                "realized_pnl": 0.0,
+                "pnl": 15_000.0,
+                "currency": "TWD",
+                "positions_source": "ledger_book",
+                "ledger_book": {
+                    "revision": 1,
+                    "event_time": "2026-11-27T02:01:35Z",
+                    "binding_id": book["runtime_binding_id"],
+                    "paper_account": {
+                        "tenant_id": "tenant-001",
+                        "runtime_id": book["runtime_id"],
+                        "capital_pool_id": book["capital_pool_id"],
+                        "deployment_mode": "paper",
+                    },
+                    "account_facts": {
+                        "initial_cash": 10_000_000.0,
+                        "cash": 9_030_000.0,
+                        "fill_count": 1,
+                        "ledger_revision": 1,
+                        "realized_pnl": 0.0,
+                        "total_costs": 0.0,
+                        "binding_lineage": [book["runtime_binding_id"]],
+                        "turnover_by_session": {"2026-11-27": 985_000.0},
+                        "unavailable_reason": None,
+                        "positions": [
+                            {
+                                "symbol": "2330.TW",
+                                "quantity": 1000.0,
+                                "average_entry_price": 985.0,
+                                "realized_pnl": 0.0,
+                                "costs": 0.0,
+                                "status": "open",
+                            }
+                        ],
+                    },
+                    "refusal": None,
+                },
                 "positions": [
                     {
                         "symbol": "2330.TW",
@@ -475,7 +509,24 @@ def test_trader_decision_executed_in_paper_book_reads_back_fills_positions_and_i
                         "direction": "long",
                         "avg_entry_price": 985.0,
                         "mark_price": 1000.0,
+                        "currency": "TWD",
                         "unrealized_pnl": 15_000.0,
+                    }
+                ],
+                "quarter_equity_observations": [
+                    {
+                        "runtime_id": book["runtime_id"],
+                        "binding_id": book["runtime_binding_id"],
+                        "status": "known",
+                        "valuation_method": "fill_cash_ledger_mark_to_market",
+                        "as_of": "2026-11-27T02:01:35Z",
+                        "initial_cash": 10_000_000.0,
+                        "equity": 10_015_000.0,
+                        "pnl": 15_000.0,
+                        "cash": 9_030_000.0,
+                        "fill_count": 1,
+                        "currency": "TWD",
+                        "period_start_at": "2026-10-01T00:00:00Z",
                     }
                 ],
             }
@@ -536,6 +587,11 @@ def test_trader_decision_executed_in_paper_book_reads_back_fills_positions_and_i
     assert payload["execution_verified"] is False
     assert payload["is_real_fill"] is False
     assert payload["no_order_route_proof"] == PAPER_BOOK_READBACK_PROOF
+    assert payload["binding_telemetry"]["realized_pnl"] == 0.0
+    assert payload["binding_telemetry"]["unrealized_pnl"] == 15_000.0
+    assert payload["binding_telemetry"]["ledger_pnl_status"] == "available"
+    assert payload["binding_telemetry"]["ledger_revision"] == 1
+    assert payload["binding_telemetry"]["currency"] == "TWD"
 
     # Verify fills from broker paper orders.
     assert len(payload["fills"]) == 1

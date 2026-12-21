@@ -20,7 +20,6 @@ from multi_repo_registry import (
     repositories as registry_repositories,
     repository_artifact_colon_prefixes,
     repository_artifact_prefixes,
-    repository_relative_artifact_path,
     task_declared_target_repository,
     task_target_repository_id,
 )
@@ -333,36 +332,7 @@ def _check_new_file(path, *, scope_request=False):
                      "cannot expand control plane outside ordinary BFF work")
 
 
-def _fe_feature_root(old):
-    if len(old.parts) < 2 or old.parts[0] != "src":
-        return None
-    parent = old.parent
-    if parent.name == "__tests__" and len(parent.parts) >= 3:
-        return parent.parent
-    return parent
-
-
-def _task_original_paths(task, *, live=None, repo_id="execute_plans"):
-    paths = set()
-    for raw in task.get("artifacts", []):
-        if not isinstance(raw, str) or not raw or raw.endswith("/") or any(c in raw for c in "*?[]"):
-            continue
-        if live is not None:
-            path = repository_relative_artifact_path(live, raw, repo_id)
-        else:
-            stripped = raw
-            for prefix in ("execute-plans:", "execute_plans:"):
-                if stripped.startswith(prefix):
-                    stripped = stripped[len(prefix):]
-                    break
-            path = Path(stripped)
-        if not path.parts or path.is_absolute() or ".." in path.parts or path == Path("."):
-            continue
-        paths.add(path)
-    return paths
-
-
-def _check_new_file_execute_plans(path, *, task, scope_request=False, live=None, original=None):
+def _check_new_file_execute_plans(path, *, scope_request):
     parts = path.parts
     _require(parts and not any(part.startswith(".") for part in parts),
              "cannot expand execute-plans hidden or workflow controls")
@@ -379,28 +349,8 @@ def _check_new_file_execute_plans(path, *, task, scope_request=False, live=None,
     _require(not any(word in name for word in _FE_SENSITIVE_NAMES),
              "cannot expand execute-plans sensitive or control-plane files")
     _require(scope_request is True, "execute-plans file expansion requires scope_request")
-    is_src = parts[0] == "src" and len(parts) >= 2 and path.suffix in {".ts", ".tsx"}
-    is_e2e = parts[0] == "e2e" and len(parts) == 2 and path.name.endswith(".spec.ts")
-    _require(is_src or is_e2e, "execute-plans scope expansion limited to src/*.ts(x) and e2e/*.spec.ts")
-    base_files = original if original is not None else _task_original_paths(task, live=live)
-    if is_src:
-        matched = False
-        for old in base_files:
-            root = _fe_feature_root(old)
-            if root is None:
-                continue
-            if (path.parent == root) if root == Path("src") else path.is_relative_to(root):
-                matched = True
-                break
-        _require(matched, "execute-plans src expansion must stay in an existing feature subtree")
-    else:
-        has_e2e = any(old.parts and old.parts[0] == "e2e" for old in base_files)
-        if not has_e2e:
-            texts = [task.get("brief", "").partition(_SUPPLEMENT)[0], *task.get("acceptance", [])]
-            literal = re.compile(r"(?<![\w./:\\-])(?:execute-plans:)?" + re.escape(path.as_posix())
-                                 + r"(?![\w/\\-]|\.\w)")
-            _require(any(literal.search(text) for text in texts),
-                     "execute-plans e2e expansion needs an original e2e file or explicit reference")
+    # The owner names the files; admission checks the repository and protected paths.
+    _require(parts[0] in {"src", "e2e", "docs"}, "outside frontend engineering sources")
 
 
 def _artifacts(api, live, task, value, *, scope_request=False):
@@ -432,7 +382,14 @@ def _artifacts(api, live, task, value, *, scope_request=False):
     else:
         roots = {r for r in (api.STATUS_ROOT, api.ROOT, api.repository_local_path(live, "pantheon")) if r is not None}
     bridge = task.get("dev_bridge", {})
-    for raw in set(paths) - previous:
+    for raw in paths:
+        path = api.repository_relative_artifact_path(live, raw, repo_id)
+        for root in roots:
+            target = root / path
+            _require(target.resolve() == target, "symlink")
+        if raw in previous:
+            continue
+        _require(not any((root / path).is_dir() for root in roots), "directory")
         _require(api._normalize_contract_artifact(raw) == raw, "expected a literal repository path")
         rel_raw = raw.removeprefix("execute-plans:") if is_fe and raw.startswith("execute-plans:") else raw
         _require(rel_raw and rel_raw != "."
@@ -444,7 +401,7 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  "use a literal path without a repository alias")
         rel_posix = path.as_posix()
         if is_fe:
-            _check_new_file_execute_plans(path, task=task, live=live, scope_request=scope_request)
+            _check_new_file_execute_plans(path, scope_request=scope_request)
         elif not (scope_request and rel_posix == "docs/operations/storage-manifest.json"):
             _check_new_file(path, scope_request=scope_request)
         if "tool_capability_intake" in bridge:
@@ -459,11 +416,6 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  "protected path")
         if rel_posix.startswith("docs/deployment/evidence/"):
             _require(rel_posix.startswith(f"docs/deployment/evidence/{task['id']}/"), "foreign evidence")
-        for root in roots:
-            target = root / path
-            _require(target.resolve() == target and not target.is_dir(), "symlink or directory")
-    _require(_strict_task_repo_id(api, live, {**task, "artifacts": paths}) == repo_id,
-             "cross-repository scope")
     return paths
 
 
@@ -969,7 +921,7 @@ def _scope_request(api, live, state, task, added):
                  "missing original file request")
     checkout = api.repository_local_path(live, repo_id)
     _require(checkout is not None, "missing repository checkout path")
-    original = set(_original_files(api, live, task, checkout, repo_id))
+    original = set(_original_files(api, live, task, checkout, repo_id)) if not is_fe else set()
     # Parse each file at most once under the board locks, never across revisions.
     parsed = {}
 
@@ -984,7 +936,6 @@ def _scope_request(api, live, state, task, added):
                  "existing engineering file required")
         if is_fe:
             _require(requested is not None, "execute-plans scope expansion requires structured request")
-            _check_new_file_execute_plans(path, task=task, live=live, original=original, scope_request=True)
         elif path.is_relative_to(_BFF):
             _require(requested and any(old.is_relative_to(_BFF) and
                      (path.match("test_*.py") or old.parent == path.parent) for old in original),

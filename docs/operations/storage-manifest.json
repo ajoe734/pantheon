@@ -6842,6 +6842,26 @@
  ],
  "runtime_budgets": [
   {
+   "name": "agora-platform-source scheduled evidence, cursor, run files and queue",
+   "kind": "existing ingestion stores",
+   "owner": "source_ingestion",
+   "task": "AGORA-PLATFORM-SOURCES-LOADER-20261221",
+   "register_class": "RC3",
+   "writer": "SourceProvisioningReconciler, AgoraOwnerAdapter and the shared ingestion pipeline. No separate timer or database.",
+   "cadence": "One hourly schedule per deployment, up to 24 ordinary due polls/day with a pull-capable caller. Reconcile-only and Collector-only modes do not pull Agora. Explicit forced runs and retries are additional.",
+   "count_at_hosted_scale": "One tenant-bound connector, schedule and current watermark. The shared journal appends one watermark per successful poll. Up to 200 records per default poll, 4800/day. Per nonempty poll one bundle, up to 200 source records, 200 items, 200 knowledge objects, 200 distillation jobs and raw/normalized files per event date.",
+   "size": "Local 200-record measurement with 195 extra 512-character insights and five mixed owner fixtures. HTTP body 1076577 B. Local growth of 8440685 B includes evidence JSONL 3791709, queue SQLite 1904640, raw 1379156, normalized 1352077 and journals 13103. The next empty poll added 9651 B. Unchanged reconcile added zero bytes. These are reference sizes, not measurements of hosted PostgreSQL.",
+   "growth_driver": "New event versions and their evidence, partitions and jobs. Health, run and fetch journals also update for polls.",
+   "growth_per_day": "24 full pages of this shape project to 202576440 B/day of local file growth. 24 empty polls at the sampled rate project to 231624 B/day. Excludes PostgreSQL storage overhead, downstream consumers, retries and forced runs.",
+   "cap": "Default page 200 records, 16 MiB response, 15 s timeout, definition maximum configurable 500 records. 384 MiB/day of responses for 24 polls at the byte ceiling. Receipt line budget 16384 B. The distillation queue uses 100000000 B as a compaction threshold. Retained job identities can outgrow it. RC3 WP3.1 still lacks a verified aggregate limit for evidence and run files.",
+   "cleanup": "Reconcile retires the controller-owned schedule on removal or disable. Scheduled pulls use the shared watermark journal without a standalone cursor file. Unpinned receipts expire after 30 days by default (SOURCE_INGEST_RECEIPT_RETENTION_DAYS). When tick time permits, the distillation controller prunes up to 500 rows per kind per pass. Terminal payloads and inbox rows expire after 7 days by default, eligible resolved dead letters after 30 days. Job identities remain for deduplication. No automatic purge verified for watermark history, Agora raw/normalized files or source_ingest.source_evidence. Disabling preserves history.",
+   "readers": [
+    "services/source_ingestion/runtime.py",
+    "services/source_ingestion/distillation_worker.py",
+    "services/search/pg_store.py"
+   ]
+  },
+  {
    "name": "/tmp/lifecycle-projector.health",
    "kind": "ephemeral_health_file",
    "owner": "trade_journey / RC3 WP3.4",

@@ -1,0 +1,100 @@
+{
+  "task_id": "AGORA-PLATFORM-SOURCES-LOADER-20261221",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register": "RC2 P06",
+  "base": "17e7a85ed2da9240a1b2e3ca2d88eb852d215d37",
+  "scope": "Local deterministic verification of the deployment loader, shared scheduler, evidence commit and read authorization. Independent review and CI are tracked separately on PR #9104. No hosted acceptance or deployment claimed.",
+  "contract": {
+    "authority": "The deployment file alone declares platform_sources. Persona API data can update active public requirements but cannot claim the reserved holder, dataset or connector. Invalid inputs abort before authoritative reconcile.",
+    "identity": "persona-source-ingest-agora-platform:GLOBAL:agora_platform_records:hourly:live_pull:agora-platform-source",
+    "default": {
+      "persona_count": 2,
+      "requirement_count": 36,
+      "sha256": "c6967adda9d0d6634b81a524160ef53a813692ce53054ec6ddccd0a9b7d0695e"
+    },
+    "modes": "The shared authoritative reconciler provisions a single 3600-second schedule. Removing or disabling the declaration retires the managed binding. An authorized run-scheduled pull consumes it. Reconcile-only and Collector-only modes retain their pull restrictions. Bounded reconcile_and_pull requires explicit selection. Registration alone does not demonstrate a steady hosted caller.",
+    "trace": "The isolated owner fixture produced 5 facts across 4 record kinds. The latest source agora:tenant-alpha:servant_insight:ins-20261116-002 is linked by source_ingest_run_id to its completed agora-platform-source receipt. Re-enable resumed at the cursor with zero new rows and five existing jobs.",
+    "admission": "The API requires a controller-authorized authoritative snapshot to mutate the platform binding. The reconciler validates the reserved holder through the same deployment helper before public writes. Operator connector configuration cannot alias the Agora adapter or claim the reserved ID.",
+    "access": "The configured tenant must match the controller and the deployment before fetching. Controller readback exposes only provenance and run identity. Strict tenant and source-reader checks precede the existing Agora operator or owner check on lists, bounded pages and individual reads. Derived objects are checked against their private sources. A bundle containing both Alice and Bob is withheld from either individual. Pagination and aggregate counts retain the whole-tenant window contract.",
+    "recovery": "The scheduled adapter ignores standalone cursor files. A forced evidence persistence exception left no watermark and the retry read the identical first page. Only the completed receipt advanced the shared watermark. An initially empty owner produced a completed zero-row receipt and no invented source ID.",
+    "rollback_and_planning": "Both e7ec353d6 and d88a1a86f read the 36 connectors and 36 bindings written by the current default, including exactly one Agora binding. Full-snapshot dry runs leave the drifted schedule unchanged with no accepted snapshot. The apply step repairs it and the next reconcile is stable."
+  },
+  "bridge_audit": {
+    "command": "git grep -nE 'extract_agora_seed|AgoraSeedBridge|agora_seed_bridge' -- '*.py'",
+    "callers": [
+      "services/source_ingestion/tests/test_agora_seed_bridge.py",
+      "services/source_ingestion/tests/test_ids_008_audit_lineage_e2e.py"
+    ],
+    "disposition": "Retain the bridge. The package __init__ re-exports it. Only tests invoke the wrapper. The bridge applies redaction, interaction guards and classification before saving a seed via its store. No production invocation was found.",
+    "bridge_inputs": [
+      "consult_memo",
+      "committee_verdict",
+      "red_team_memo",
+      "seed_proposal",
+      "postmortem",
+      "evolution_decision"
+    ],
+    "connector_inputs": [
+      "decision_lock",
+      "settled_arm",
+      "decision_journal",
+      "servant_insight"
+    ],
+    "downstream": "The shared pipeline writes SourceRecord, EvidenceItem, EvidenceBundle and KnowledgeObject and enqueues distillation. Existing tests explicitly create draft or needs-more-evidence seeds and exercise guarded promotion. Attribution, case file and imitation projections are tested separately. No live downstream delivery inferred."
+  },
+  "runtime_budget": {
+    "manifest": "docs/operations/storage-manifest.json runtime_budgets entry for AGORA-PLATFORM-SOURCES-LOADER-20261221",
+    "measurement": "Local test_controller_worker._build_agora_scheduler fixture, JSONL and SQLite. Seed the five mixed owner records plus 195 unique tenant-alpha servant insights with 512-character raw_text and available_time 2026-11-16T07:30:03Z. Compare logical bytes under the source data directory after a second reconcile-only tick, first pull and explicitly selected resumed pull. Verified 200 queue jobs.",
+    "cadence": "One hourly schedule per deployment, 24 ordinary due polls per day. Additional retries or forced pulls are separate.",
+    "count_at_hosted_scale": "200 per page by default, up to 4800 daily. One watermark journal append per successful pull. No separate timer or scheduled cursor file.",
+    "response_bytes": [
+      1076577,
+      747
+    ],
+    "local_growth_bytes": {
+      "unchanged_reconcile": 0,
+      "full": 8440685,
+      "empty": 9651
+    },
+    "projected_bytes_per_day": {
+      "24_full": 202576440,
+      "24_empty": 231624
+    },
+    "cap": "Default 200 records, definition allows 500, response 16 MiB and timeout 15 seconds. Daily projections depend on record size and exclude hosted PostgreSQL overhead.",
+    "cleanup": "The shared journal expires unpinned receipts after 30 days by default. Distillation controller maintenance prunes terminal payloads and inbox rows after 7 days and eligible resolved dead letters after 30 days by default, up to 500 per kind per pass subject to tick time. The 100000000 B compaction threshold permits retained job identities to grow. No verified automatic deletion of watermark history, Agora raw/normalized files or source evidence."
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_{controller_worker,agora_owner_connector,persona_source_reconciler,source_management_import,agora_seed_bridge,ids_008_audit_lineage_e2e,quarter_evidence_owner_read,evidence_read_cost,runtime_latest_source_record}.py -rs",
+      "result": "416 passed, 6 skipped (no PostgreSQL test DSN), 1 warning"
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_scheduled_connector.py -k 'desired_state or without_collector_host or one_failing_collector or runs_due_connector_and_persists_evidence'",
+      "result": "5 passed, 80 deselected, 1 warning"
+    },
+    {
+      "command": "python scripts/check_storage_manifest.py",
+      "result": "passed, 398 entries, 0 failures"
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_{reconcile_tolerates_newer_state,steady_tick_overhead}.py -rs",
+      "result": "21 passed, 1 warning. Corrected the dry-run check to compare persisted schedules because the summary counts proposed repairs."
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_distillation_queue_lifetime.py -k 'prune or compaction'",
+      "result": "4 passed, 26 deselected"
+    },
+    {
+      "command": "python -m pytest -q --tb=short scripts/test_auto_deploy_dev_pair.py -k 'repository_readers_are_covered_by_build_input_inventory or scope_edit_outside_delivery_paths_is_guarded_replay_20261201'",
+      "result": "2 failed, 260 deselected. Advisory in branch-ci.yml. All seven changed runtime files have identical reader keys to the base using _reader_sites and _reader_site_key, including the three runtime.py walks."
+    }
+  ],
+  "residual_findings": [
+    "RC3 WP3.1 still needs aggregate limits for retained queue identities and retention for watermark history, raw and normalized files and source evidence.",
+    "The default schedule needs a pull-capable caller. Collector-only and reconcile-only deployments do not execute this private connector. Verify the hosted caller separately.",
+    "P06 mentions gating seed materialization. The existing Agora connector test expressly permits drafts and guards promotion. No strategy policy change or seed bridge removal in this task.",
+    "The build-input reader inventory guard reports 29 unaudited reader sites inherited from dev. Refer these to the existing delivery tooling reader guard work package."
+  ],
+  "prior_validation_note": "An earlier all-scheduler batch timed out at 310 seconds (exit 124). The focused scheduler rerun above is the only scheduler suite result counted."
+}
