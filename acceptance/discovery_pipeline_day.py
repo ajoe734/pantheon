@@ -880,13 +880,96 @@ def check(fetch: Callable[[str], Any], now: Optional[datetime] = None) -> Dict[s
     return judge(results["board"], results["health"], moment)
 
 
+TAIL_DETAIL_LIMIT = 2000  # Matches scripts/dev_acceptance_stage.py DETAIL_LIMIT
+
+
+def _allocate_budgets(lengths: List[int], total_budget: int) -> List[int]:
+    """Water-fill ``total_budget`` across items of requested ``lengths`` without exceeding it."""
+    if total_budget <= 0 or not lengths:
+        return [0] * len(lengths)
+    alloc = [0] * len(lengths)
+    remaining = total_budget
+    order = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    for pos, idx in enumerate(order):
+        left = len(order) - pos
+        share = remaining // left
+        take = min(lengths[idx], share)
+        alloc[idx] = take
+        remaining -= take
+    return alloc
+
+
+def _compact_stage_values(stage: Dict[str, Any]) -> str:
+    """Compact JSON summary of a failed stage's values with heavy metadata omitted."""
+    values = _dict(stage.get("values"))
+    if not values:
+        return ""
+    compact = {
+        k: v
+        for k, v in values.items()
+        if k not in ("evaluation_context", "symbol_selection")
+    }
+    if not compact:
+        return ""
+    return json.dumps(compact, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _failed_stage_tail_values(stage: Dict[str, Any], budget: int) -> str:
+    """Compact JSON summary of a failed stage's values, bounded for the 2000-char tail."""
+    text = _compact_stage_values(stage)
+    if not text:
+        return ""
+    if len(text) <= budget:
+        return text
+    if budget < 4:
+        return ""
+    return text[: budget - 3] + "..."
+
+
 def render(report: Dict[str, Any]) -> str:
     lines = []
     for stage in report["stages"]:
         lines.append(f"{stage['status'].upper()} {stage['stage']} reason={stage['reason']} "
                      f"values={json.dumps(stage['values'], sort_keys=True, ensure_ascii=False)}")
-    lines.append(f"STRATEGIES {report['strategy_verdict']}")
-    lines.append(f"VERDICT {report['verdict']} failed={','.join(report['failed_stages']) or '-'}")
+    footer_lines = [
+        f"STRATEGIES {report['strategy_verdict']}",
+        f"VERDICT {report['verdict']} failed={','.join(report['failed_stages']) or '-'}",
+    ]
+    # State Probes stores only the final 2000 characters. Repeat failed stages
+    # immediately before STRATEGIES/VERDICT and allocate the remaining budget
+    # across the entire tail (markers, stage names, reasons, newlines, values,
+    # STRATEGIES, and VERDICT) so no failed stage can ever be clipped off.
+    failed_names = list(report.get("failed_stages") or [])
+    if failed_names:
+        stages_by_name = {s["stage"]: s for s in report["stages"] if isinstance(s, dict)}
+        failed_stages = [(name, stages_by_name[name]) for name in failed_names if name in stages_by_name]
+        if failed_stages:
+            footer_len = sum(len(line) for line in footer_lines) + (len(footer_lines) - 1)
+            failed_budget = max(0, TAIL_DETAIL_LIMIT - footer_len - len(failed_stages))
+            prefixes = [f"FAILED_STAGE {name} reason=" for name, _ in failed_stages]
+            raw_reasons = [str(stage.get("reason") or "")[:120] for _, stage in failed_stages]
+            reason_caps = _allocate_budgets(
+                [len(r) for r in raw_reasons],
+                max(0, failed_budget - sum(len(p) for p in prefixes)),
+            )
+            reasons = [
+                r if len(r) <= cap else (r[: cap - 3] + "..." if cap >= 4 else r[:cap])
+                for r, cap in zip(raw_reasons, reason_caps)
+            ]
+            base_lines = [p + r for p, r in zip(prefixes, reasons)]
+            values_budget = max(0, failed_budget - sum(len(b) for b in base_lines))
+            compact_texts = [_compact_stage_values(stage) for _, stage in failed_stages]
+            val_prefix = " values="
+            value_requests = [len(val_prefix) + len(text) if text else 0 for text in compact_texts]
+            value_allocs = _allocate_budgets(value_requests, values_budget)
+            for base, text, extra in zip(base_lines, compact_texts, value_allocs):
+                if text and extra >= len(val_prefix) + len(text):
+                    lines.append(f"{base}{val_prefix}{text}")
+                elif text and extra >= len(val_prefix) + 4:
+                    lines.append(f"{base}{val_prefix}{text[: extra - len(val_prefix) - 3]}...")
+                else:
+                    lines.append(base)
+    lines.extend(footer_lines)
     return "\n".join(lines)
 
 

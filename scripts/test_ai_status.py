@@ -11649,6 +11649,41 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
 
         self.assertEqual(task["status"], "blocked")
 
+    def test_scope_request_records_paths_and_generation_without_expanding_contract(self) -> None:
+        task = self.state["tasks"][0]
+        task.update(status="in_progress", generation=7, depends_on=["DEP-001"])
+        original = list(task["artifacts"])
+        paths = ["tests/test_reader.py", "tests/test_reader_api.py"]
+        with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}):
+            ai_status.command_blocker(
+                self.state, ["REG-002", "Update reader assertions", "Human/Ops", "artifact-contract", *paths]
+            )
+
+        (blocker,) = self.state["blockers"]
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Human/Ops")
+        self.assertEqual(blocker["requested_artifacts"], paths)
+        self.assertEqual(blocker["task_generation"], 7)
+        self.assertEqual(blocker["message"], "Update reader assertions")
+        self.assertNotIn("dependency_id", blocker)
+        self.assertEqual(task["artifacts"], original)
+
+    def test_scope_request_rejects_wrong_recipient_missing_or_duplicate_paths(self) -> None:
+        task = self.state["tasks"][0]
+        task["status"] = "in_progress"
+        path = "tests/test_reader.py"
+        for recipient, paths in (("Claude", [path]), ("Human/Ops", []), ("Human/Ops", [path, path])):
+            with (
+                self.subTest(recipient=recipient, paths=paths),
+                mock.patch.dict(os.environ, {"AI_NAME": "Codex"}),
+                self.assertRaisesRegex(SystemExit, "Human/Ops artifact-contract"),
+            ):
+                ai_status.command_blocker(
+                    self.state, ["REG-002", "Update reader assertions", recipient, "artifact-contract", *paths]
+                )
+        self.assertEqual(task["status"], "in_progress")
+        self.assertEqual(self.state["blockers"], [])
+
     def test_task_without_dependencies_keeps_plain_human_blocker(self) -> None:
         with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False):
             ai_status.command_blocker(

@@ -75,7 +75,7 @@ def run(evidence, observed=OBSERVED, ancestry=ANC):
 
 def test_complete_evidence_passes_with_separate_states():
     r = run(good())
-    assert r["problems"] == [] and r["overall_status"] == "passed"
+    assert r["problems"] == [] and r["overall_status"] == "accepted"
     assert r["delivery_states"] == {"merged": "yes", "deployed": "yes", "accepted": "yes"}
     assert set(r["areas"]) == set(v.AREAS) and len(v.AREAS) == 13
 
@@ -155,7 +155,7 @@ def test_ceiling_override_requires_evidence_ref():
     e["writer_budget"]["ceiling_override"] = {"saved_assets_per_user": {"ceiling": 80}}
     assert run(e)["overall_status"] == "failed"
     e["writer_budget"]["ceiling_override"]["saved_assets_per_user"]["evidence_ref"] = "run:9"
-    assert run(e)["overall_status"] == "passed"
+    assert run(e)["overall_status"] == "accepted"
 
 
 def test_unregistered_library_writer_fails(tmp_path):
@@ -218,7 +218,7 @@ def test_main_end_to_end_with_fetch(tmp_path, capsys):
     code = v.main(["--fe-url", "https://fe", "--bff-url", "https://bff", "--evidence", str(p)],
                   fetch=_healthy_fetch, raw=_healthy_raw, ancestry=ANC)
     out = json.loads(capsys.readouterr().out)
-    assert code == 0 and out["overall_status"] == "passed"
+    assert code == 0 and out["overall_status"] == "accepted"
     assert all(x["status"] == "passed" for x in out["live_assertions"].values()) and len(out["live_assertions"]) == 5
 
 
@@ -241,7 +241,7 @@ def test_one_sided_descendant_is_never_accepted_even_with_ancestry_true(side):
 
 def test_exact_same_pair_still_accepted():
     r = run(good())
-    assert r["overall_status"] == "passed" and r["delivery_states"] == {"merged": "yes", "deployed": "yes", "accepted": "yes"}
+    assert r["overall_status"] == "accepted" and r["delivery_states"] == {"merged": "yes", "deployed": "yes", "accepted": "yes"}
 
 
 @pytest.mark.parametrize("registry", [None, "", "  ", "reg-other", "reg-2.2.0 "])
@@ -628,3 +628,30 @@ def test_cli_non_list_served_plugin_list_is_not_silently_dropped(tmp_path, capsy
     assert _cli(tmp_path, good(), _fetch_with(bff={"plugin_artifacts": malformed})) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["delivery_states"]["accepted"] == "no" and any("not a list" in m for m in out["problems"])
+
+
+# --------------------------------------------------------------------------- unified success contract
+
+def test_is_accepted_requires_accepted_status_clean_problems_and_state():
+    ok = {"overall_status": "accepted", "problems": [], "delivery_states": {"accepted": "yes"}}
+    assert v.is_accepted(ok)
+    assert not v.is_accepted({**ok, "overall_status": "passed"})  # legacy string is no longer a success
+    assert not v.is_accepted({**ok, "problems": ["x"]})
+    assert not v.is_accepted({**ok, "delivery_states": {"accepted": "no"}})
+    assert not v.is_accepted({**ok, "delivery_states": None})
+    for held in ("pending", "blocked", "failed", "skipped"):
+        assert not v.is_accepted({**ok, "overall_status": held})
+
+
+def test_verify_never_emits_legacy_passed_and_accepted_matches_state():
+    r = run(good())
+    assert r["overall_status"] == "accepted" and r["delivery_states"]["accepted"] == "yes"
+    bad = run(good(), {**OBSERVED, "registry_release": "other"})
+    assert bad["overall_status"] == "failed" and bad["delivery_states"]["accepted"] == "no"
+    assert not v.is_accepted(bad)
+
+
+def test_state_contradiction_is_failed(monkeypatch):
+    monkeypatch.setattr(v, "delivery_states", lambda *a, **k: {"merged": "yes", "deployed": "yes", "accepted": "no"})
+    r = run(good())
+    assert r["overall_status"] == "failed" and r["problems"] and not v.is_accepted(r)

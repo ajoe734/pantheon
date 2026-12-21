@@ -40,27 +40,147 @@ def _binding(runtime_id):
 
 
 def _summary(runtime_id, book_facts=None):
-    _pool, pnl, _net, gross, costs, rows = ACCOUNTS[runtime_id]
+    pool, pnl, _net, gross, costs, rows = ACCOUNTS[runtime_id]
     binding_id = "rb-" + runtime_id
     if book_facts is None:
         book_facts = {**facts(5, rows=rows, binding_lineage=(binding_id,)), "realized_pnl": gross,
                       "total_costs": costs}
     store = RuntimeSummaryProjectionStore(None)
     event = heartbeat(book_facts, binding=binding_id, at="2026-12-12T02:00:00Z")
-    event["runtime_id"] = runtime_id
+    event.update(runtime_id=runtime_id, capital_pool_id=pool)
     store.project_event(event)
     raw = copy.deepcopy(next(iter(store._summaries.values())))
     raw["quarter_equity_observations"] = [{
         "runtime_id": runtime_id, "binding_id": binding_id, "status": "known",
         "valuation_method": "fill_cash_ledger_mark_to_market", "as_of": "2026-12-12T02:00:00Z",
         "initial_cash": 100000.0, "equity": 100000.0 + pnl, "pnl": pnl, "cash": 100000.0 + pnl,
-        "period_start_at": "2026-10-01T00:00:00Z", "currency": "TWD",
+        "period_start_at": "2026-10-01T00:00:00Z", "currency": "TWD", "fill_count": book_facts["fill_count"],
     }]
     return raw
 
 
 def _perf(runtime_id, raw):
     return extract_binding_ledger_performance(_binding(runtime_id), raw, snapshot_at=SNAP)
+
+
+def _replay_flat_book(*, revalued, reverse):
+    runtime_id = "rt-ad81501b"
+    binding = _binding(runtime_id)
+    bid = binding["runtime_binding_id"]
+    events = []
+    for revision, minute, count, net in ((5, 0, 2, 95.0), (6, 2, 4, 195.0)):
+        cash = 1_000_000.0 + net
+        published = facts(revision, cash=cash, rows=(), binding_lineage=(bid,))
+        published.update(fill_count=count, realized_pnl=net + 5.0, total_costs=5.0)
+        event = heartbeat(published, n=revision, binding=bid, at=f"2026-12-12T02:0{minute}:00Z")
+        event.update(runtime_id=runtime_id, capital_pool_id=binding["capital_pool_id"])
+        events.append(event)
+        if revision == 6 and not revalued:
+            break
+        at = f"2026-12-12T02:0{minute + 1}:00Z"
+        events.append({
+            **event, "event_id": f"valuation-{revision}", "event_type": "pnl_snapshot",
+            "created_at": at, "pnl_as_of": at,
+            "metrics": {"pnl": net, "pnl_currency": "TWD", "portfolio_value": cash, "cash": cash,
+                        "initial_cash": published["initial_cash"], "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                        "valuation_mark_count": 0, "fill_count": count},
+            "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": []},
+        })
+    store = RuntimeSummaryProjectionStore(None)
+    for event in reversed(events) if reverse else events:
+        store.project_event(event)
+    return store.get(runtime_id)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("revalued", [False, True])
+def test_valuation_must_cover_the_published_book_fills(reverse, revalued):
+    raw = _replay_flat_book(revalued=revalued, reverse=reverse)
+    book = raw["ledger_book"]
+    assert book["revision"] == book["account_facts"]["ledger_revision"] == 6
+    assert book["paper_account"]["capital_pool_id"] == "pool-a"
+    assert book["binding_id"] == "rb-rt-ad81501b"
+    assert book["account_facts"]["fill_count"] == 4
+    assert raw["quarter_equity_observations"][-1]["fill_count"] == (4 if revalued else 2)
+    assert raw["pnl"] == (195.0 if revalued else 95.0)
+    raw.update(realized_pnl=999.0, unrealized_pnl=888.0)
+    row = _perf("rt-ad81501b", raw)
+    assert row["currency"] == "TWD"
+    assert row["realized_pnl"] == 195.0
+    if revalued:
+        assert row["as_of"] == "2026-12-12T02:03:00Z"
+        assert row["valuation_status"] == "current"
+        assert (row["pnl"], row["unrealized_pnl"]) == (195.0, 0.0)
+    else:
+        assert (row["pnl"], row["unrealized_pnl"]) == (None, None)
+        assert row["valuation_status"] == "unavailable"
+        assert not row["has_valued_sample"]
+        totals = compute_trading_portfolio_totals([row])
+        for result, keys in ((row, ("pnl", "unrealized_pnl")), (totals, ("total_pnl", "unrealizedPnl"))):
+            for key in keys:
+                assert result[key] is None
+                assert result["unavailable_reasons"][key] == "ledger_valuation_fill_count_mismatch"
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("tenant_id", "ledger_book_account_mismatch"),
+    ("runtime_id", "ledger_book_account_mismatch"),
+    ("capital_pool_id", "ledger_book_account_mismatch"),
+    ("binding_id", "binding_mismatch"),
+    ("revision", "ledger_book_revision_mismatch"),
+])
+def test_matching_count_does_not_admit_a_conflicting_book(field, reason):
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    book = raw["ledger_book"]
+    if field in book["paper_account"]:
+        book["paper_account"][field] = "other"
+    else:
+        book[field] = 5 if field == "revision" else "other"
+    row = _perf("rt-ad81501b", raw)
+    for key in ("realized_pnl", "pnl", "unrealized_pnl"):
+        assert row[key] is None
+        assert row["unavailable_reasons"][key] == reason
+
+
+def test_matching_fills_cannot_reconcile_conflicting_currencies():
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    raw["pnl_currency"] = "USD"
+    row = _perf("rt-ad81501b", raw)
+    assert row["currency_status"] == "mixed"
+    assert row["pnl"] is row["unrealized_pnl"] is None
+    assert row["unavailable_reasons"]["pnl"] == "mixed_currency_without_fx"
+
+
+def test_only_a_matching_predecessor_in_the_verified_lineage_can_supply_the_valuation():
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    raw["quarter_equity_observations"][-1]["binding_id"] = "rb-prev"
+    assert _perf("rt-ad81501b", raw)["pnl"] is None
+    raw["paper_account_lineage_binding_ids"].insert(0, "rb-prev")
+    assert _perf("rt-ad81501b", raw)["pnl"] == 195.0
+
+
+@pytest.mark.parametrize("count", [None, True, -1, 4.0, "4"])
+@pytest.mark.parametrize("side", ["book", "valuation"])
+def test_unusable_fill_count_cannot_be_replaced_by_summary_count(side, count):
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    source = raw["ledger_book"]["account_facts"] if side == "book" else raw["quarter_equity_observations"][-1]
+    source["fill_count"] = count
+    raw["unrealized_pnl"] = 888.0
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] == 195.0
+    for field in ("pnl", "unrealized_pnl"):
+        assert row[field] is None
+        assert row["unavailable_reasons"][field] == "ledger_valuation_fill_count_unavailable"
+
+
+def test_summary_pnl_alone_cannot_prove_which_fills_it_values():
+    raw = _replay_flat_book(revalued=False, reverse=False)
+    del raw["quarter_equity_observations"]
+    raw["unrealized_pnl"] = -100.0
+    row = _perf("rt-ad81501b", raw)
+    assert row["realized_pnl"] == 195.0
+    assert row["pnl"] is row["unrealized_pnl"] is None
+    assert row["unavailable_reasons"]["pnl"] == "ledger_valuation_fill_count_unavailable"
 
 
 @pytest.mark.parametrize("legacy_data", [False, True])
@@ -137,7 +257,7 @@ def test_refused_or_null_positions_book_gives_no_realized_pnl_and_names_the_book
                                               binding="rb-rt-ad81501b"))
             refused = next(iter(store._summaries.values()))
             raw.update(positions_source=refused["positions_source"], ledger_book=refused["ledger_book"])
-        raw["realized_pnl"] = 999.0  # a summary value never stands in for an unavailable book
+        raw.update(realized_pnl=999.0, unrealized_pnl=888.0)
         assert raw["positions_source"] == "ledger_book_unavailable"
         row = _perf("rt-ad81501b", raw)
         assert row["realized_pnl"] is None

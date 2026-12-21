@@ -14,7 +14,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable, Mapping, Optional
 
 
@@ -118,28 +118,25 @@ PRECONDITIONS = (
     "cycle_health_completed",
 )
 UTC = timezone.utc
-# The persona daily cycle fires at 10:00 UTC (18:00 Taipei) every day; hosted last packets were
-# observed at 10:01Z and the deploy hold window ends 10:45Z. The BFF has no cron reader, so the
-# due time is this constant, stated in every report (cycle_due_at_utc) rather than assumed.
-CYCLE_DUE_UTC = (10, 0)
-CYCLE_SETTLE_MINUTES = 45  # the cycle window is over by 10:45Z; before that the day is not judged
+# PERSONA_DAILY_CYCLE_WORKFLOW (services/control-plane/cron/workflows.py) runs
+# at 10:00 UTC Monday through Friday, including weekday market holidays.
+# The probe can run at any time. Report the cron time once its window has settled.
+CYCLE_DUE_UTC = time(10, 0, tzinfo=UTC)
+CYCLE_SETTLE_MINUTES = 45
 CONSULT_WINDOW_DAYS = 7
 
 
 def cycle_day(now: datetime) -> str:
-    """UTC date of the cycle being judged: today once its window ended (10:45Z), else yesterday."""
+    """Latest scheduled weekday with a 10:45Z cutoff at or before now."""
     utc = now.astimezone(UTC)
-    ready = utc.replace(hour=CYCLE_DUE_UTC[0], minute=CYCLE_DUE_UTC[1], second=0, microsecond=0) \
-        + timedelta(minutes=CYCLE_SETTLE_MINUTES)
-    return (utc.date() if utc >= ready else utc.date() - timedelta(days=1)).isoformat()
+    due = datetime.combine(utc.date(), CYCLE_DUE_UTC)
+    while due.weekday() >= 5 or due + timedelta(minutes=CYCLE_SETTLE_MINUTES) > utc:
+        due -= timedelta(days=1)
+    return due.date().isoformat()
 
 
 def cycle_due_at(day: str) -> str:
-    return datetime.fromisoformat(day).replace(hour=CYCLE_DUE_UTC[0], minute=CYCLE_DUE_UTC[1],
-                                               tzinfo=UTC).isoformat()
-
-
-trading_day = cycle_day  # kept name for callers
+    return datetime.combine(date.fromisoformat(day), CYCLE_DUE_UTC).isoformat()
 
 
 def _packet_day(packet: Mapping[str, Any]) -> Optional[str]:
@@ -252,7 +249,7 @@ def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cro
                          consultations: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """Per-precondition verdict for one persona. ``cron_jobs`` None: not directly observable
     (the BFF has no cron reader); then a consumed cron run for the day is the evidence the job exists."""
-    day = trading_day(now)
+    day = cycle_day(now)
     mine = [p for p in packets if persona_id in (p.get("persona_ids") or [])]
     day_packets = [p for p in mine if _packet_day(p) == day]
     todays = [p for p in day_packets if (p.get("persona_cycle") or {}).get("phase") == "terminal"]
@@ -675,11 +672,11 @@ def classify_meeting_initiative(
 
 def aggregate(results: list[dict[str, Any]], left_out: Optional[list] = None) -> dict[str, Any]:
     ok = bool(results) and all(r["passed"] for r in results)
-    days = {r.get("cycle_day") for r in results if r.get("cycle_day")}
+    day = min((r["cycle_day"] for r in results if r.get("cycle_day")), default=None)
     return {"verdict": "passed" if ok else "failed", "personas": results,
             "capabilities_passed": bool(results) and all(r.get("capabilities_passed") is True for r in results),
-            "cycle_day": min(days) if days else None,
-            "cycle_due_at_utc": cycle_due_at(min(days)) if days else None,
+            "cycle_day": day,
+            "cycle_due_at_utc": cycle_due_at(day) if day else None,
             "reason": None if results else "no_active_trading_persona",
             "left_out_count": len(left_out or []), "left_out": list(left_out or [])}
 

@@ -1,0 +1,136 @@
+{
+  "task_id": "RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "register": "RC3 WP3.1 L11-distill",
+  "scope": "DistillationJobQueue and the existing distillation controller tick. SQLite WAL database despite its legacy .jsonl path.",
+  "hosted_baseline": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/50606980900",
+    "artifact_id": 17358581925,
+    "collected_at": "2026-12-20T09:21:57+00:00",
+    "path": "/data/source-ingest/distill_job_queue.jsonl",
+    "file_bytes": 923766784,
+    "growth_bytes_per_day": 1346596,
+    "limit_bytes": 100000000,
+    "source": "report.json measurements and exceeded_size finding. Rows and lines were null. Hosted status counts, freelist, indexes, WAL and the amount actually reclaimable cannot be inferred from that report."
+  },
+  "diagnosis": {
+    "base": "9dc10d434080966a4714e828a3810659685c4a7a",
+    "environment": "Local isolated SQLite, page size 4096. Synthetic population distinct from hosted data.",
+    "population": "5000 done, 1 each pending, leased, retry_wait and dead_letter. 184332 bytes per snapshot. Ten partial ticks with ample time. The first two ticks also reported registry_sync degradation from the retry fixture after prune. Subsequent ticks used a planned deferral.",
+    "before": {
+      "file_bytes": 926089216,
+      "page_count": 226096,
+      "freelist_count": 0,
+      "wal_bytes": 0,
+      "table_bytes": 925302784,
+      "index_bytes": 770048
+    },
+    "after_partial": {
+      "file_bytes": 926089216,
+      "page_count": 226096,
+      "freelist_count": 225005,
+      "wal_bytes": 0,
+      "table_bytes": 3764224,
+      "index_bytes": 688128
+    },
+    "after_restart": "Reopen with the process-local counter cleared, complete source read and no new expired payload. No compaction. Same file, free pages and WAL as after partial ticks.",
+    "forced_compact": {
+      "file_bytes": 1994752,
+      "page_count": 487,
+      "freelist_count": 0,
+      "wal_bytes": 0,
+      "table_bytes": 1335296,
+      "index_bytes": 643072
+    },
+    "finding": "The former partial-read veto and volatile 64 MiB counter strand free pages across restarts. Sparse leaves also require VACUUM even when few whole pages appear in the freelist. The experiment establishes a failure path, without attributing all hosted bytes to it."
+  },
+  "runtime_budget": {
+    "cadence": "No new scheduler. Existing event admissions plus the 60 s default controller interval. At most 1440 maintenance ticks per day before processing time. A default 210 s tick budget reserves the 60 s interval and 30 s health margin. Skip spent ticks and require 15 s remaining to compact. SQLite progress callbacks check the deadline every 1000 VM instructions and lock waits use a 250 ms busy timeout during maintenance. I/O and sync calls can outlast a callback interval.",
+    "count_and_bytes": "One version snapshot and outbox per unique admission, one inbox per claimed event, one letter per exhausted job. Controller catch-up up to 100 versions per tick (144000/day) plus independent ingest. Up to 500 terminal snapshots and their terminal inbox rows per tick plus a window of 500 resolved letters (720000/day per kind). Payload size varies. Measured large replay removes 92166000 logical payload bytes per batch. No payload truncation at admission.",
+    "growth_per_day": "Pre-change hosted +1346596 bytes/day. Existing daily growth budget 50000000 bytes. Retained size depends on admissions, live work, unexpired data and permanent identities. No extrapolation of the synthetic workload to hosted volume.",
+    "cap": "100000000 bytes for the main DB when reclaimable. Do not reject new work or remove protected rows to enforce a physical ceiling. Preserve the daily alarm on exceptions. WAL, SHM and SQLite temporary VACUUM copy use additional space. A large VACUUM can need up to twice the DB size in free space. SQLite owns temporary file cleanup and WAL recovery.",
+    "cleanup": "Retain done, skipped and failed payloads for 7 days, resolved letters for 30 days by default. Preserve terminal outbox identity and outcome, replace expired snapshots with the existing marker, remove terminal inbox receipts. Keep unresolved letters and active redrive counters. Commit debt and resolved-letter cursor with prune. Check page bytes, freelist and durable debt, including partial reads. Trigger on 64 MiB of pruning or free pages, or pressure above cap including an initial legacy sparse file. Coalesce full batches for up to 32 passes while occupied pages exceed cap. After an over-cap VACUUM, retry when reclaimable bytes reach the smaller of the previous excess or 8 MiB. Debits follow successful VACUUM, and a pinned reader may require a later checkpoint alone.",
+    "accounting": "One distillation_compaction row in the existing DB, one 4096-byte leaf at replay page size, zero steady retained rows/day. Reconcile reports eight scalar queue_storage fields (under 512 bytes per normal tick, under 737280 bytes/day at 1440 ticks if logged once). Existing state overwrite and log retention apply. No extra queue copy, cleaner, persistent file or recurring emitter."
+  },
+  "replay": {
+    "population": "5000 old done rows at 184332 bytes each plus one live pending, started lease, retry_wait and unresolved dead letter, using real queue operations. 4096-byte pages. dbstat counts below exclude SQLite catalog pages. WAL values are snapshots between operations and do not measure peak writes.",
+    "before": {
+      "file_bytes": 925646848,
+      "page_count": 225988,
+      "freelist_count": 0,
+      "wal_bytes": 0,
+      "table_bytes": 924663808,
+      "table_payload_bytes": 922182072,
+      "index_bytes": 962560,
+      "index_payload_bytes": 643466
+    },
+    "after_ten_partial_ticks_with_10s_remaining": {
+      "file_bytes": 925646848,
+      "page_count": 225988,
+      "freelist_count": 225007,
+      "free_bytes": 921628672,
+      "wal_bytes": 0,
+      "pruned_bytes": 921660000,
+      "table_bytes": 3117056,
+      "table_payload_bytes": 612077,
+      "index_bytes": 880640,
+      "index_payload_bytes": 588594
+    },
+    "after_restart_partial_tick_with_150s_remaining": {
+      "file_bytes": 1503232,
+      "page_count": 367,
+      "freelist_count": 0,
+      "wal_bytes": 0,
+      "pruned_bytes": 0,
+      "table_bytes": 696320,
+      "table_payload_bytes": 612075,
+      "index_bytes": 786432,
+      "index_payload_bytes": 588594
+    },
+    "protected_floor": {
+      "population": "1000 pending, 102412 bytes of JSON per snapshot. No terminal work to discard.",
+      "protected_payload_lower_bound_bytes": 102412000,
+      "packed_file_bytes": 103288832,
+      "page_count": 25217,
+      "freelist_count": 0,
+      "wal_bytes": 0,
+      "table_bytes": 103030784,
+      "table_payload_bytes": 102511241,
+      "index_bytes": 237568,
+      "index_payload_bytes": 128078,
+      "behavior": "All pending rows survived. A fresh queue instance skipped redundant VACUUM."
+    },
+    "faults": [
+      "Exit 73 from child process during SQLite VACUUM, reopen and verify original lease. Pin a reader across retry, detect checkpoint busy, release reader, retry checkpoint alone. integrity_check ok, foreign_key_check empty and original claim can acknowledge.",
+      "Inject transaction abort updating the singleton, verify prune rolls back. Verify redrive count after 31 days and bounded cursor advance through tied timestamps across restart.",
+      "6000 rows evenly divided between pending, leased, retry_wait, dead_letter, done and skipped. Four 500-row prunes. 1000 resolved letters removed, 1000 unresolved retained. Actual SQLite interruption followed by restart and successful VACUUM. Compared 4000 protected identities, attempts, fences, payloads and redrive metadata before and after."
+    ]
+  },
+  "residual_findings": [
+    "RC3 WP3.1 protected work and permanent deduplication identities can exceed the budget even after successful VACUUM. Hosted active bytes and the real post-maintenance result remain unmeasured. Preserve work and report any excess separately."
+  ],
+  "hosted_probe": {
+    "instructions": "After checking the deployed manifest and all expected steady services at the exact version, run the embedded Python in the worker using python3 -B - /data/source-ingest/distill_job_queue.jsonl with read_only_python on stdin. No queue constructor or writes. Exit 1 indicates excess bytes or absent migration. Redrives are [letters, sum of redrive_count, unresolved]. The distinct protected source snapshot sum is a lower bound excluding indexes, inbox and DLQ. An interrupted query is inconclusive.",
+    "execution": "Local isolated single-pending-row smoke only. No hosted acceptance claimed.",
+    "read_only_python": "import json, sqlite3, sys, time\nfrom pathlib import Path\nfrom contextlib import closing\npath = Path(sys.argv[1]).resolve()\nuntil = time.monotonic() + 45\nwith closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as c:\n    c.execute('PRAGMA query_only = ON')\n    c.set_progress_handler(lambda: int(time.monotonic() >= until), 10000)\n    c.execute('BEGIN')\n    out = {k:c.execute('PRAGMA ' + k).fetchone()[0] for k in ('page_size','page_count','freelist_count')}\n    out['file_bytes'] = path.stat().st_size\n    try:\n        out['wal_bytes'] = Path(str(path)+'-wal').stat().st_size\n    except FileNotFoundError:\n        out['wal_bytes'] = 0\n    out['status_counts'] = dict(c.execute('SELECT status,count(*) FROM distillation_outbox GROUP BY status'))\n    out['redrives'] = c.execute('SELECT count(*),coalesce(sum(redrive_count),0),count(*)-count(resolved_at) FROM distillation_dead_letters').fetchone()\n    out['protected_source_payload_bytes'] = c.execute(\"\"\"SELECT coalesce(sum(length(CAST(s.payload_json AS BLOB))),0)\n      FROM distillation_source_versions s WHERE EXISTS\n        (SELECT 1 FROM distillation_outbox o WHERE o.source_id=s.source_id AND o.source_digest=s.source_digest\n         AND status IN ('pending','leased','retry_wait','dead_letter'))\"\"\").fetchone()[0]\n    if c.execute(\"SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')\").fetchone()[0]:\n        out['allocated_and_payload_bytes'] = c.execute('SELECT type,sum(pgsize),sum(payload) FROM dbstat JOIN sqlite_master USING(name) GROUP BY type').fetchall()\n    if c.execute(\"SELECT 1 FROM sqlite_master WHERE name='distillation_compaction'\").fetchone():\n        out['pruned_and_last_packed_bytes'] = c.execute('SELECT pruned_bytes, packed_bytes FROM distillation_compaction WHERE singleton=1').fetchone()\n    print(json.dumps(out,sort_keys=True))\n    sys.exit(0 if out['file_bytes'] <= 100000000 and 'pruned_and_last_packed_bytes' in out else 1)\n"
+  },
+  "validation": [
+    {
+      "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 python -m pytest -s -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k queue_cap --tb=short",
+      "result": "6 passed, 24 deselected in 46.51 s"
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_distillation_{queue_lifetime,worker,controller}.py services/source_ingestion/tests/test_discovery_summary.py --tb=short --maxfail=3",
+      "result": "258 passed with 3 deprecation warnings in 202.38 s"
+    },
+    {
+      "command": "python scripts/check_storage_manifest.py",
+      "result": "398 entries, no failures"
+    },
+    {
+      "command": "python -m pytest -q scripts/test_check_storage_manifest.py scripts/test_measure_hosted_storage.py --tb=short",
+      "result": "63 passed, 15 subtests passed in 37.68 s"
+    }
+  ]
+}

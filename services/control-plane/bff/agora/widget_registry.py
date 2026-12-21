@@ -182,7 +182,7 @@ def _validate_widget_spec(widget: dict, registry_version: str = LEGACY_VALIDATIO
     }
 
 
-# ── Registry releases (v1 / v2) ─────────────────────────────────────────────
+# ── Registry releases ─────────────────────────────────────────────
 # WP-2: version-aware loader. A record pins its registry release; nothing reads
 # "latest". v1 loaders above stay untouched for WidgetSpec 2.0 readers.
 
@@ -193,12 +193,14 @@ REGISTRY_RELEASE_FILES: Dict[str, str] = {
     "widget_registry.v2": os.path.join(_SPECS_DIR, "widget_registry.v2.json"),
     "widget_registry.v3": os.path.join(_SPECS_DIR, "widget_registry.v3.json"),
     "widget_registry.v4": os.path.join(_SPECS_DIR, "widget_registry.v4.json"),
+    "widget_registry.v5": os.path.join(_SPECS_DIR, "widget_registry.v5.json"),
 }
 # Registry releases are immutable: each has its own schema; released bytes are never edited.
 REGISTRY_SCHEMA_KEY_BY_VERSION: Dict[str, str] = {
     "widget_registry.v2": "registry_v2",
     "widget_registry.v3": "registry_v3",
     "widget_registry.v4": "registry_v4",
+    "widget_registry.v5": "registry_v5",
 }
 _REGISTRY_VERSION_RE = re.compile(r"^widget_registry\.v[1-9][0-9]*$")
 _REGISTRY_CHECKSUM_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
@@ -231,6 +233,7 @@ _SUCCESSOR_SCHEMA_FILES = {
     "plugin_v1": os.path.join(_SPECS_DIR, "v3_1", "plugin_v1.schema.json"),
     "library_v1_1": os.path.join(_SPECS_DIR, "v3_1", "agora_library_v1_1.schema.json"),
     "registry_v4": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v4.schema.json"),
+    "registry_v5": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v5.schema.json"),
 }
 
 
@@ -270,7 +273,7 @@ def resolve_registry_pin(version: Any, checksum: Any) -> Tuple[Dict[str, Any], s
     """Resolve a prefixed exact-byte pin against the supported release manifest.
 
     Re-validates canonical ``sha256:`` + SHA-256(exact released file bytes) for any
-    retained release (v1/v2/v3). Unknown versions never fall back to latest.
+    retained release. Unknown versions never fall back to latest.
     """
     if not isinstance(version, str) or not _REGISTRY_VERSION_RE.match(version) or version not in REGISTRY_RELEASE_FILES:
         raise RegistryPinError("REGISTRY_VERSION_UNSUPPORTED", f"unsupported registry_version {version!r}")
@@ -740,6 +743,23 @@ def build_release_manifest() -> dict:
     return {"releases": releases}
 
 
+def _plugin_release_drift(desc: dict) -> List[str]:
+    """Every listed version must agree with the pin selected at admission and runtime."""
+    problems = []
+    if desc.get("source_digest") and desc["source_digest"] == desc.get("artifact_digest"):
+        problems.append("source_digest cannot substitute for artifact_digest")
+    approved = desc.get("approved_versions")
+    if isinstance(approved, list):
+        for row in approved:
+            if not isinstance(row, dict):  # Shape errors belong to the release schema.
+                continue
+            version = row.get("plugin_version")
+            selected = approved_plugin_release(desc, version)
+            if selected and any(row.get(k) != selected.get(k) for k in ("artifact_digest", "host_api_version", "source_digest")):
+                problems.append(f"conflicting pins for plugin version {version}")
+    return problems
+
+
 def check_registry_drift() -> List[str]:
     """Return drift problems (empty when manifest, files and descriptors agree)."""
     problems: List[str] = []
@@ -771,6 +791,8 @@ def check_registry_drift() -> List[str]:
                 problems.append(f"{ver} {wt}: plugin descriptor required iff renderer == 'plugin'")
             if has_plugin and e["plugin"].get("accepts_chart_spec") is False and e.get("allowed_chart_kinds"):
                 problems.append(f"{ver} {wt}: allowed_chart_kinds must be empty for plugin without accepts_chart_spec")
+            if has_plugin:
+                problems.extend(f"{ver} {wt}: {problem}" for problem in _plugin_release_drift(e["plugin"]))
             if e.get("phase") not in _V1_PHASES:
                 problems.append(f"{ver} {wt}: phase '{e.get('phase')}' not in v1 enum")
         errs = _schema_errors(schema_key, raw)

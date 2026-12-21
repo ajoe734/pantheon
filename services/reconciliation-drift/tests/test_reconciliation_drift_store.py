@@ -1497,7 +1497,7 @@ def test_hosted_shape_150k_existing_completed_claims_pruned_to_steady_state_boun
 
     assert store.count_work_claims() == 150_000
 
-    prune_result = store.prune_work_claims(now=now, batch_size=5000)
+    prune_result = store.prune_work_claims(now=now, batch_size=5000, max_batches=22)
     expected_sched_deleted = (days - 1) * scheduled_per_day       # 24 * 288 = 6,912
     expected_consume_deleted = (days - 7) * consume_per_day       # 18 * 5,712 = 102,816
     expected_total_deleted = expected_sched_deleted + expected_consume_deleted  # 109,728
@@ -1681,3 +1681,113 @@ def test_previous_release_store_works_against_pruned_work_claims_table(
         )
         assert completed_reclaimed["status"] == "completed"
 
+
+
+def test_claim_pressure_keeps_replay_and_unexpired_owners_after_restart(tmp_path, monkeypatch):
+    module = _load_store_module()
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    store = module.ReconciliationDriftStore(tmp_path)
+
+    def claim(window, stamp, seconds=60):
+        return store.claim_work(tenant_id="test", work_type="scheduled_reconcile",
+                                window_id=window, owner_id="scheduler", lease_seconds=seconds, now=stamp)
+
+    live = claim("live", now - timedelta(days=2), 3 * 86400)["claim"]
+    claim("abandoned", now - timedelta(days=2))
+    claim("recovery", now - timedelta(minutes=2))
+    claim("protected", now - timedelta(days=2))
+    done = claim("done", now)["claim"]
+    result = {"status": "ok", "evaluation_ids": ["ev-1"]}
+    store.complete_work(claim_id=done["claim_id"], lease_token=done["lease_token"], result=result, now=now)
+    monkeypatch.setattr(module, "WORK_CLAIM_MAX_BYTES", 100)
+    monkeypatch.setattr(module, "WORK_CLAIM_HIGH_WATER", 90)
+    info = store.prune_work_claims(now=now, protected_window_ids=["protected"])
+    assert info["deleted_count"] == 1
+    assert info["status"] == "over_budget"
+    assert info["storage_bytes"] == store.work_claims_path.stat().st_size
+    store = module.ReconciliationDriftStore(tmp_path)
+    assert claim("live", now)["claim"] == live
+    assert claim("done", now)["claim"]["result"] == result
+    assert claim("done", now)["reason"] == "completed"
+    assert claim("recovery", now)["reason"] == "recovered"
+    assert claim("protected", now)["reason"] == "recovered"
+    assert claim("abandoned", now)["reason"] == "acquired"
+
+
+def test_postgres_physical_claim_budget_and_replay(tmp_path):
+    import os
+    import uuid
+
+    dsn = os.getenv("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires disposable TEST_DATABASE_URL")
+    import psycopg
+
+    module = _load_store_module()
+    schema = f"claims_test_{uuid.uuid4().hex[:12]}"
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+    def restart():
+        return module.PostgresReconciliationDriftStore(
+            tmp_path, dsn=dsn, bootstrap=False, work_claims_table=f"{schema}.work_claims",
+        )
+
+    store = restart()
+    owner = store._work_claim_records
+    owner.bootstrap()
+    try:
+        args = dict(tenant_id="test", work_type="telemetry_consume", owner_id="consumer", lease_seconds=60)
+        active = store.claim_work(**args, window_id="live", now=now)["claim"]
+        store.claim_work(**args, window_id="abandoned", now=now - timedelta(days=8))
+        first = store.claim_work(**args, window_id="first", now=now)["claim"]
+        # Seed a week of full pre-compaction receipts and one day of dead tuples.
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f"""
+                INSERT INTO {owner.table} (record_id, payload)
+                SELECT cid, %s::jsonb || jsonb_build_object(
+                    'id',cid,'claim_id',cid,'window_id',evt,'status','completed',
+                    'lease_token',null,'lease_expires_at',null,'completed_at','2026-12-20T00:00:00Z',
+                    'result',jsonb_build_object('status','ok','event_id',evt,
+                        'drift_report_id','drift-'||md5(evt),'incident_id',null))
+                FROM (SELECT 'work-telemetry_consume-'||md5(i::text)||md5(i::text) cid,
+                             'evt-'||md5(i::text) evt FROM generate_series(1,46000) i) seed
+            """, (json.dumps(first),))
+            conn.execute(f"DELETE FROM {owner.table} WHERE record_id IN "
+                         f"(SELECT record_id FROM {owner.table} WHERE payload->>'status'='completed' LIMIT 6000)")
+            before = conn.execute("SELECT pg_total_relation_size(%s::regclass)", (owner.table,)).fetchone()[0]
+        assert before > 50_000_000
+        result = {"status": "ok", "event_id": "first", "drift_report_id": "report-id"}
+        # A real identity and result from the previous writer must survive migration.
+        legacy = dict(first, status="completed", result=result, completed_at=now.isoformat(),
+                      lease_token=None, lease_expires_at=None)
+        assert owner.compare_and_set(first["claim_id"], first, legacy)[0]
+        for index in range(9):
+            after = store.prune_work_claims(now=now)
+            assert after["deleted_count"] == (1 if index == 0 else 0)
+            assert after["compacted_count"] == (5000 if index < 8 else 1)
+        print("PostgreSQL claim bytes before/after/live", before, after["storage_bytes"], after["live_row_bytes"])
+        assert after["status"] == "ok"
+        assert 0 < after["storage_bytes"] <= 50_000_000
+        store = restart()
+        assert store.count_work_claims() == 40002
+        assert store.claim_work(**args, window_id="live", now=now)["claim"] == active
+        replay = store.claim_work(**args, window_id="first", now=now)
+        assert replay["reason"] == "completed" and replay["claim"]["result"] == result
+
+        # More than the entire budget in protected live rows. A rewrite cannot
+        # fix this case. Keep the leases, report the floor and remain over budget.
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f"""
+                INSERT INTO {owner.table} (record_id, payload)
+                SELECT cid, %s::jsonb || jsonb_build_object('id',cid,'claim_id',cid,'window_id',cid)
+                FROM (SELECT 'active-'||md5(i::text)||md5(i::text) cid FROM generate_series(1,60000) i) seed
+            """, (json.dumps(active),))
+        floor = store.prune_work_claims(now=now)
+        print("Protected rows/physical bytes", floor["live_row_bytes"], floor["storage_bytes"])
+        assert floor["live_row_bytes"] > 50_000_000
+        assert floor["status"] == "over_budget" and floor["deleted_count"] == 0
+        assert store.count_work_claims() == 100002
+        assert store.claim_work(**args, window_id="live", now=now)["claim"] == active
+    finally:
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")

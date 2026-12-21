@@ -743,15 +743,27 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
     if states["merged"] != "yes":
         rep.fail("delivery_truth", "evidence.merged lacks merged pull_requests with 40-hex merge_commit")
         failed = True
+    # Single formal success contract: "accepted" only when nothing failed AND delivery_states.accepted == "yes".
+    # A clean problem list with a non-accepted state is a contradiction and stays failed.
+    if not failed and states.get("accepted") != "yes":
+        rep.fail("delivery_truth", f"delivery_states.accepted={states.get('accepted')!r} contradicts a clean verification")
+        failed = True
     return {
         "schema_version": SCHEMA, "task_id": TASK_ID, "verified_at": _now().isoformat().replace("+00:00", "Z"),
-        "overall_status": "failed" if failed else "passed",
+        "overall_status": "failed" if failed else "accepted",
         "delivery_states": states,
         "observed": dict(observed),
         "live_assertions": dict(live or {}),
         "areas": rep.areas,
         "problems": rep.problems,
     }
+
+
+def is_accepted(report: Mapping[str, Any]) -> bool:
+    """The only success predicate shared by verifier and proof runner."""
+    states = report.get("delivery_states")
+    return (report.get("overall_status") == "accepted" and not report.get("problems")
+            and isinstance(states, Mapping) and states.get("accepted") == "yes")
 
 
 def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawFetch = _fetch_raw,
@@ -809,7 +821,7 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
     report = verify(evidence, observed, manifest_path=args.storage_manifest, live=live,
                     ancestry=ancestry or make_git_ancestry(REPO_ROOT, args.fe_repo))
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if report["overall_status"] == "passed" else 1
+    return 0 if is_accepted(report) else 1
 
 
 if __name__ == "__main__":
