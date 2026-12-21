@@ -286,19 +286,65 @@ def test_served_builder_rejects_unbound_capture(raw, tmp_path, overrides):
     assert "private" not in result.stderr
 
 
-@pytest.mark.parametrize("case", ["match", "missing", "different_tenant", "denied", "stale_pair", "disagree"])
+@pytest.mark.parametrize("evolution,postmortems,missing", [
+    (False, False, ["evolution_owner", "postmortem_owner"]),
+    (True, False, ["postmortem_owner"]),
+    (False, True, ["evolution_owner"]),
+])
+def test_pinned_state_without_capture_names_each_missing_owner(served, tmp_path, evolution, postmortems, missing):
+    """A tenant alone cannot authorize collection or bind an inherited runner export."""
+    from scripts import dev_acceptance_stage as stage
+
+    world, url = served
+    env = probe._env(url, world, tmp_path, evolution=evolution, postmortems=postmortems)
+    del env["ACCEPTANCE_BACKEND_SHA"], env["ACCEPTANCE_FRONTEND_SHA"]
+    env.update(RESEARCH_ALPHA_OWNER_TENANT_ID=world.tenant, RESEARCH_ALPHA_OWNER_CAPTURE="")
+    targets = [p for p in probe._state_entries()[1] if p["id"] == probe.PROBE_ID]
+    outcome = stage.run_state(
+        state_probes=[], fe_url=url, bff_url=url, base_env=env, prepare_owner_inputs=True,
+        resolve_probes=lambda sha: (targets, {}, {"probeRevision": sha}),
+        container_transport=lambda *a, **kw: pytest.fail("unexpected VM read"),
+    )
+    verdict = stage.build_state_verdict(outcome, state={}, run={})
+    row, = verdict["probes"]
+    assert (verdict["acceptance"], row["exit_code"], row["reason"]) == ("failed", 1, "owner_capture_unconfigured")
+    report = json.loads(row["detail"])
+    assert probe._statuses(report) == dict.fromkeys(probe.ITEMS, "missing")
+    for name in ("AC1", "AC2"):
+        assert report["items"][name]["needs"] == ["research_export"]
+    for name in ("AC3", "AC4", "AC6"):
+        assert report["items"][name]["needs"] == missing
+        assert "counts" not in report["items"][name]
+    paths = [path for _, path in world.calls]
+    assert not any(path.startswith("/bff/research-tasks/") for path in paths)
+    assert ("/evo/api/evolution/proposals" in paths) == evolution
+    assert ("/pm/api/postmortems" in paths) == postmortems
+    for private in (world.tenant, probe.OWNER_TOKEN, probe.SECRET, url, str(tmp_path)):
+        assert private not in json.dumps(verdict)
+
+
+@pytest.mark.parametrize("case", ["match", "missing", "different_tenant", "denied", "stale_pair", "disagree",
+                                  "stale_reads", "missing_raw_total", "missing_tenant_total", "capture_only"])
 def test_pinned_state_reads_capture_through_served_builder(served, tmp_path, case):
     """Run the real remote shell, converter and probe with a local docker shim and loopback owners."""
     import os
     from scripts import dev_acceptance_stage as stage
 
     world, url = served
-    env = probe._env(url, world, tmp_path, research=False)
+    urls = case != "capture_only"
+    env = probe._env(url, world, tmp_path, research=False, evolution=urls, postmortems=urls)
     del env["ACCEPTANCE_BACKEND_SHA"], env["ACCEPTANCE_FRONTEND_SHA"]
     capture = tmp_path / "private-capture.json"
     env.update(GITHUB_SHA="c" * 40, RESEARCH_ALPHA_OWNER_CAPTURE=str(capture),
                RESEARCH_ALPHA_OWNER_TENANT_ID=world.tenant)
     raw = _raw(world.research)
+    if case == "stale_reads":
+        for section in raw.values():
+            section["captured_at"] = probe._stamp(301)
+    if case == "missing_raw_total":
+        del raw["entries"]["total"]
+    if case == "missing_tenant_total":
+        del raw["runs"]["export_total"]
     if case == "different_tenant":
         env[stage.OWNER_TENANT] = "private-other"
     if case == "denied":
@@ -339,12 +385,19 @@ exec "$@"
     assert len(calls) == (0 if case == "different_tenant" else 1)
     for private in ("private", world.tenant, probe.OWNER_TOKEN, probe.SECRET, url, "run-z", "prog-auto-1"):
         assert private not in json.dumps(verdict)
-    statuses = probe._statuses(json.loads(row["detail"]))
+    report = json.loads(row["detail"])
+    statuses = probe._statuses(report)
     expected = dict.fromkeys(probe.ITEMS, "passed")
     if case == "disagree":
         expected.update(AC1="failed", AC3="failed")
+    elif case == "capture_only":
+        expected.update(AC3="missing", AC4="missing", AC6="missing")
+        assert row["reason"] == "owner_url_missing"
+        assert set(report["needs"]) == {"evolution_owner", "postmortem_owner"}
+        assert not any(path.startswith(("/evo/", "/pm/")) for _, path in world.calls)
     elif case != "match":
         expected.update(AC1="missing", AC2="missing")
+        assert set(report["needs"]) == {"research_export"}
         assert row["reason"] == ("owner_tenant_mismatch" if case == "different_tenant"
                                  else "owner_capture_unavailable")
     assert statuses == expected, row

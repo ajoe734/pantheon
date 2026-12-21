@@ -265,6 +265,9 @@ def test_attestation_and_other_unswitched_readers_block_the_real_cleanup(tmp_pat
     attestation = [r for r in cl.KNOWN_RUN_FILE_READERS if "survivorship attestation" in r.get("part", "")]
     assert len(attestation) == 1 and attestation[0]["switched"] is True
     assert attestation[0]["switched_marker"] == "_read_captures_from_daily_bars"
+    bars, = [r for r in cl.KNOWN_RUN_FILE_READERS if r.get("part") == "bars and sessions"]
+    assert bars["switched"] is True
+    assert bars["switched_marker"] == "price_adjustment = _read_bars_from_daily_bars_with_adjustment(root)"
     names = {_rid(r) for r in cl.KNOWN_RUN_FILE_READERS if not r["switched"] and r.get("blocks_cleanup", True)}
     assert names and not any("survivorship attestation" in n for n in names)
     assert any(n.startswith("services/source_ingestion/snapshot_universe.py") for n in names)
