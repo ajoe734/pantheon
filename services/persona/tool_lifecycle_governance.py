@@ -2310,6 +2310,18 @@ class PersistentToolLifecycleOwner:
         now_iso: str,
         actor_id: str,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, bool, dict[str, Any] | None]:
+        allowed_kinds = frozenset({"tool_replace"}) if action == "replace" else frozenset({"tool_use_grant"})
+        if request_id:
+            try:
+                self.profiles.verify_decision_for_request(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    request_id=request_id,
+                    decision_id=decision_id,
+                    allowed_decision_kinds=allowed_kinds,
+                )
+            except ToolProfileRevisionError as exc:
+                raise ToolLifecycleError(exc.reason, exc.status_code, exc.detail, exc.extra) from exc
         cur_dec_fact = (
             dict(decision_fact)
             if decision_fact.get("recorded") is True
