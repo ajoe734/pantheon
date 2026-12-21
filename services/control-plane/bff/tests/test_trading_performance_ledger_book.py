@@ -63,6 +63,65 @@ def _perf(runtime_id, raw):
     return extract_binding_ledger_performance(_binding(runtime_id), raw, snapshot_at=SNAP)
 
 
+def _replay_flat_book(*, revalued, reverse):
+    runtime_id = "rt-ad81501b"
+    binding = _binding(runtime_id)
+    bid = binding["runtime_binding_id"]
+    events = []
+    for revision, minute, count, net in ((5, 0, 2, 95.0), (6, 2, 4, 195.0)):
+        cash = 1_000_000.0 + net
+        published = facts(revision, cash=cash, rows=(), binding_lineage=(bid,))
+        published.update(fill_count=count, realized_pnl=net + 5.0, total_costs=5.0)
+        event = heartbeat(published, n=revision, binding=bid, at=f"2026-12-12T02:0{minute}:00Z")
+        event.update(runtime_id=runtime_id, capital_pool_id=binding["capital_pool_id"])
+        events.append(event)
+        if revision == 6 and not revalued:
+            break
+        at = f"2026-12-12T02:0{minute + 1}:00Z"
+        events.append({
+            **event, "event_id": f"valuation-{revision}", "event_type": "pnl_snapshot",
+            "created_at": at, "pnl_as_of": at,
+            "metrics": {"pnl": net, "pnl_currency": "TWD", "portfolio_value": cash, "cash": cash,
+                        "initial_cash": published["initial_cash"], "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                        "valuation_mark_count": 0, "fill_count": count},
+            "metadata": {"valuation_method": "fill_cash_ledger_mark_to_market", "mark_refs": []},
+        })
+    store = RuntimeSummaryProjectionStore(None)
+    for event in reversed(events) if reverse else events:
+        store.project_event(event)
+    return store.get(runtime_id)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("revalued", [False, True])
+def test_valuation_must_cover_the_published_book_fills(reverse, revalued):
+    raw = _replay_flat_book(revalued=revalued, reverse=reverse)
+    book = raw["ledger_book"]
+    assert book["revision"] == book["account_facts"]["ledger_revision"] == 6
+    assert book["paper_account"]["capital_pool_id"] == "pool-a"
+    assert book["binding_id"] == "rb-rt-ad81501b"
+    assert book["account_facts"]["fill_count"] == 4
+    assert raw["quarter_equity_observations"][-1]["fill_count"] == (4 if revalued else 2)
+    assert raw["pnl"] == (195.0 if revalued else 95.0)
+    raw.update(realized_pnl=999.0, unrealized_pnl=888.0)
+    row = _perf("rt-ad81501b", raw)
+    assert row["currency"] == "TWD"
+    assert row["realized_pnl"] == 195.0
+    if revalued:
+        assert row["as_of"] == "2026-12-12T02:03:00Z"
+        assert row["valuation_status"] == "current"
+        assert (row["pnl"], row["unrealized_pnl"]) == (195.0, 0.0)
+    else:
+        assert (row["pnl"], row["unrealized_pnl"]) == (None, None)
+        assert row["valuation_status"] == "unavailable"
+        assert not row["has_valued_sample"]
+        totals = compute_trading_portfolio_totals([row])
+        for result, keys in ((row, ("pnl", "unrealized_pnl")), (totals, ("total_pnl", "unrealizedPnl"))):
+            for key in keys:
+                assert result[key] is None
+                assert result["unavailable_reasons"][key] == "ledger_valuation_fill_count_mismatch"
+
+
 @pytest.mark.parametrize("legacy_data", [False, True])
 def test_four_hosted_accounts_and_their_sums_use_the_published_book(legacy_data):
     rows = []
