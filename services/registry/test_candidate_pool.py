@@ -574,3 +574,159 @@ def test_filer_boundary_precedes_industry_neutralization_and_preserves_legacy_po
         assert snapshot["steps"][0]["scores"] == {"2317.TW": -2, "2330.TW": 2}
         assert snapshot["members"] == ["2330.TW"]
         assert {"symbol": "0050.TW", "reason": "fundamentals_non_filer"} in snapshot["excluded"]
+
+
+def test_dated_input_features_strips_unfiltered_keys_and_malformed_future_or_lagged_rows():
+    from datetime import datetime, timezone
+    from services.registry.candidate_pool import _dated_input_features, _features
+
+    cutoff = datetime(2026, 5, 16, 10, tzinfo=timezone.utc)
+    bars = [{"event_time": "2026-05-15T13:30:00+08:00", "available_time": "2026-05-15T18:00:00+08:00", "close": 101.0}]
+    raw_features = {
+        "tw_quarterly_statements.eps": [
+            {"event_time": "2026-03-31", "available_time": "2026-05-16T09:00:00Z", "value": 2.5},
+            # Future malformed row under the qualified key must be hidden before numeric validation.
+            {"event_time": "2026-06-30", "available_time": "2026-08-15T09:00:00Z", "value": "bad"},
+        ],
+        "tw_monthly_revenue:yoy": [
+            {"event_time": "2026-04-30", "available_time": "2026-05-05T09:00:00Z", "value": 12.0},
+            # Lag-invisible malformed row: available_time <= cutoff, but event_time + 10d > cutoff.
+            {"event_time": "2026-05-10", "available_time": "2026-05-11T09:00:00Z", "value": None},
+        ],
+        "tw_industry_classification": {
+            "industry_code": [
+                {"event_time": "2026-04-30", "available_time": "2026-05-01T09:00:00Z", "value": 10.0},
+                {"event_time": "2026-06-01", "available_time": "2026-06-02T09:00:00Z", "value": None},
+            ],
+        },
+        "unrelated_raw_key": [{"event_time": "2026-03-31", "available_time": "2026-05-01T09:00:00Z", "value": 99.0}],
+    }
+    specs = [
+        {"name": "close", "dataset": "tw_quarterly_statements", "field": "eps", "availability_lag_days": 45},
+        {"name": "rev_yoy", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10},
+        {"name": "ind", "dataset": "tw_industry_classification", "field": "industry_code", "availability_lag_days": 0},
+    ]
+    features, closes = _features({"features": raw_features}, cutoff, bars)
+    dated = _dated_input_features(specs, features, cutoff)
+    # Raw unfiltered keys are never copied onto dated.
+    assert "tw_monthly_revenue:yoy" not in dated
+    assert "tw_industry_classification" not in dated
+    assert "unrelated_raw_key" not in dated
+    # Non-price input named "close" never overwrites the daily close bar series.
+    assert dated["close"] == [
+        {"event_time": "2026-05-15T13:30:00+08:00", "available_time": "2026-05-15T18:00:00+08:00", "value": 101.0}
+    ]
+    assert [r["value"] for r in dated["tw_quarterly_statements.eps"]] == [2.5]
+    assert [r["value"] for r in dated["tw_monthly_revenue.yoy"]] == [12.0]
+    assert [r["value"] for r in dated["tw_industry_classification.industry_code"]] == [10.0]
+    env = fr.resolve_point_in_time_inputs({"inputs": specs}, closes, features=dated, decision_time=cutoff)
+    assert env["close"] == (2.5,)
+    assert env["rev_yoy"] == (12.0,)
+    assert env["ind"] == (10.0,)
+
+
+def _fundamental_replay_fixture(variant: str, *, days: int = 140):
+    artifact = screen_artifact()
+    artifact["parameters"].update(pool_history=60, pool_window=20, pool_liquidity=10_000_000, pool_count=2)
+    logic = artifact["strategy_logic"]
+    logic["inputs"] = [
+        {"name": "price", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0},
+        {"name": "rev_yoy", "dataset": "tw_monthly_revenue", "field": "yoy", "availability_lag_days": 10},
+        {"name": "eps_val", "dataset": "tw_quarterly_statements", "field": "eps", "availability_lag_days": 45},
+    ]
+    if variant == "industry_neutralize":
+        logic["inputs"].append(
+            {"name": "industry", "dataset": "tw_industry_classification", "field": "industry_code", "availability_lag_days": 0}
+        )
+        logic["screen"]["steps"] = [{
+            "kind": "filter", "refresh": "monthly", "group_by": {"industry_input": "industry"},
+            "expression": {"op": "industry_neutralize", "args": [{"ref": "rev_yoy"}]},
+        }]
+    else:
+        logic["screen"]["steps"] = [
+            {"kind": "filter", "refresh": "monthly",
+             "expression": {"op": "gt", "args": [{"ref": "rev_yoy"}, {"const_param": "entry_z"}]}},
+        ]
+    logic["signal"] = {"op": "add", "args": [{"ref": "rev_yoy"}, {"ref": "eps_val"}]}
+    market = recorded_year_market(days=days, symbols=("2330", "2883"))
+    sessions = market["trading_sessions"]
+    months = sorted({d[:7] for d in sessions})
+    for idx, sym in enumerate(("2330.TW", "2883.TW")):
+        rev_rows = []
+        eps_rows = []
+        for m_idx, ym in enumerate(months):
+            yr, mo = map(int, ym.split("-"))
+            ev = f"{yr}-{mo:02d}-01"
+            av = f"{yr}-{mo:02d}-15T09:00:00Z"
+            val = float((m_idx + 1) * (1.0 if idx == 0 else -0.5))
+            if variant == "delayed" and sym == "2883.TW" and m_idx == 2:
+                av = f"{yr}-{mo:02d}-28T09:00:00Z"
+            rev_rows.append({"event_time": ev, "available_time": av, "value": val})
+            if variant == "revised" and m_idx == 1:
+                ny, nm = (yr + 1, 1) if mo == 12 else (yr, mo + 1)
+                rev_rows.append({
+                    "event_time": ev,
+                    "available_time": f"{ny}-{nm:02d}-05T09:00:00Z",
+                    "ingest_time": f"{ny}-{nm:02d}-05T10:00:00Z",
+                    "value": val + 50.0,
+                })
+            eps_rows.append({"event_time": ev, "available_time": av, "value": float(2.0 + m_idx * 0.25)})
+        if variant == "malformed_future":
+            rev_rows.append({"event_time": "2027-01-31", "available_time": "2027-02-10T09:00:00Z", "value": "bad"})
+        elif variant == "malformed_visible":
+            rev_rows.append({"event_time": sessions[5], "available_time": sessions[15] + "T09:00:00Z", "value": None})
+        feats = {
+            "tw_monthly_revenue.yoy": rev_rows,
+            "tw_quarterly_statements.eps": eps_rows,
+        }
+        if variant == "industry_neutralize":
+            feats["tw_industry_classification.industry_code"] = [
+                {"event_time": sessions[0], "available_time": sessions[0] + "T09:00:00Z", "value": 10.0}
+            ]
+        market["symbols"][sym]["features"] = feats
+    return artifact, market
+
+
+@pytest.mark.parametrize("variant", [
+    "clean", "revised", "delayed", "malformed_future", "malformed_visible", "industry_neutralize",
+])
+def test_replay_step_env_supports_fundamentals_and_matches_per_day(variant):
+    artifact, market = _fundamental_replay_fixture(variant)
+    replay = ScreenReplay(artifact, market)
+    sessions = market["trading_sessions"]
+    cutoff = fr._parse_timestamp_utc(sessions[-1], is_decision_time=True)
+    if variant != "malformed_visible":
+        env = replay.step_env(
+            replay.parsed_market()[1]["2330.TW"],
+            artifact["strategy_logic"]["inputs"],
+            cutoff,
+        )
+        assert env is not None
+        assert "rev_yoy" in env and "eps_val" in env
+    seen = assert_replay_matches_per_day(artifact, market, sessions[60:])
+    assert seen["days"] == len(sessions) - 60
+
+
+def test_fundamentals_replay_parse_calls_stay_linear(monkeypatch):
+    def count(days):
+        artifact, base = _fundamental_replay_fixture("clean", days=days)
+        calls = {"n": 0}
+        original = fr._parse_timestamp_utc
+
+        def counted_parse(*args, **kwargs):
+            calls["n"] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(fr, "_parse_timestamp_utc", counted_parse)
+        try:
+            replay_screened_views(artifact, base, base["trading_sessions"][60:], {})
+        finally:
+            monkeypatch.setattr(fr, "_parse_timestamp_utc", original)
+        return calls["n"], sum(len(p["bars"]) for p in base["symbols"].values())
+
+    # Compare 240 vs 480 sessions (evaluated days 180 -> 420 = 2.33x), matching existing replay scaling tests.
+    short, short_bars = count(240)
+    long, long_bars = count(480)
+    assert 1.9 * short_bars <= long_bars <= 2.1 * short_bars
+    assert long <= 2.5 * short, (short, long)
+    assert long < 12 * long_bars, (long, long_bars)

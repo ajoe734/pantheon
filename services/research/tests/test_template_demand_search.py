@@ -2307,3 +2307,132 @@ def test_new_and_reused_receipts_carry_this_runs_store_version_not_the_old_recei
         mod._reusable_attempts = real
     assert third and all('reused_from' in a for a in third.values())
     assert {a['store_version_id'] for a in third.values()} == {'v-third'}
+
+
+def _write_fund_row(root, dataset, day, rows):
+    import gzip
+    path = root / "normalized" / dataset / f"date={day}" / "run.jsonl.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps({"source_id": "filing", "metadata": {"normalized_row": row}}) + "\n")
+
+
+@pytest.mark.parametrize("case, revisions, expected_attested, expected_basis, expected_limitation", [
+    (
+        "provider_latest",
+        ["provider_latest_revision_not_first_release"],
+        False,
+        "statutory_or_stored_availability_not_first_release",
+        "provider_latest_revision_not_first_release:restated_values_may_introduce_look_ahead_bias",
+    ),
+    (
+        "missing_revision",
+        [None],
+        False,
+        "statutory_or_stored_availability_not_first_release",
+        "missing_value_revision:first_release_not_attested",
+    ),
+    (
+        "mixed_first_release_and_missing",
+        ["first_release", None],
+        False,
+        "statutory_or_stored_availability_not_first_release",
+        "missing_value_revision:first_release_not_attested",
+    ),
+    (
+        "first_release_only",
+        ["first_release"],
+        True,
+        "first_release_timestamp",
+        None,
+    ),
+    (
+        "unattested_custom_revision",
+        ["custom_vendor_snapshot"],
+        False,
+        "statutory_or_stored_availability_not_first_release",
+        "unattested_value_revision:first_release_not_attested",
+    ),
+    (
+        "empty",
+        [],
+        False,
+        "no_observations",
+        "no_fundamental_observations",
+    ),
+])
+def test_attach_market_fundamentals_revision_limitation_disclosure(
+    tmp_path, case, revisions, expected_attested, expected_basis, expected_limitation
+):
+    from services.research import template_demand_search as tds
+
+    symbols = {
+        "2330.TW": {"dataset": "tw_price_daily", "bars": []},
+        "2317.TW": {"dataset": "tw_price_daily", "bars": []},
+    }
+    sessions = ["2026-06-01", "2026-06-02"]
+    if revisions:
+        rows = []
+        for sym, rev in zip(("2330.TWSE", "2317.TWSE"), revisions + [revisions[0]] * (2 - len(revisions))):
+            row = {
+                "dataset": "tw_monthly_revenue",
+                "symbol_canonical": sym,
+                "event_time": "2026-04-30",
+                "available_time": "2026-05-10T10:00:00Z",
+                "ingest_time": "2026-05-15T08:00:00Z",
+                "yoy": 10.0,
+            }
+            if rev is not None:
+                row["value_revision"] = rev
+            rows.append(row)
+        _write_fund_row(tmp_path, "tw_monthly_revenue", "2026-05-15", rows)
+
+    meta, _ = tds._attach_market_fundamentals(symbols, sessions, tmp_path, sorted(symbols))
+    rev_meta = meta["tw_monthly_revenue"]
+    assert rev_meta["first_release_attested"] is expected_attested
+    assert rev_meta["availability_basis"] == expected_basis
+    assert rev_meta["revision_limitation"] == expected_limitation
+
+
+def test_attach_market_fundamentals_read_error_and_restatement_preservation(tmp_path, monkeypatch):
+    from services.research import template_demand_search as tds
+    from services.source_ingestion import candidate_pool_market_feed as feed
+
+    symbols = {"2330.TW": {"dataset": "tw_price_daily", "bars": []}}
+    sessions = ["2026-06-01", "2026-06-02"]
+
+    # Read error case fails closed with explicit limitation.
+    monkeypatch.setattr(feed, "_partitions", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
+    meta_err, _ = tds._attach_market_fundamentals(symbols, sessions, tmp_path, ["2330.TW"])
+    assert meta_err["tw_monthly_revenue"]["first_release_attested"] is False
+    assert meta_err["tw_monthly_revenue"]["availability_basis"] == "unavailable_read_error"
+    assert meta_err["tw_monthly_revenue"]["revision_limitation"] == "read_error"
+
+    # Distinct (event_time, available_time) restatements for the same symbol are preserved chronologically.
+    fake_obs = {
+        "yoy\x002330.TWSE": [
+            {
+                "event_time": "2026-04-30",
+                "available_time": "2026-05-10T10:00:00Z",
+                "value": 10.0,
+                "value_revision": "provider_latest_revision_not_first_release",
+            },
+            {
+                "event_time": "2026-04-30",
+                "available_time": "2026-06-15T10:00:00Z",
+                "value": 25.0,
+                "value_revision": "provider_latest_revision_not_first_release",
+            },
+        ]
+    }
+    monkeypatch.setattr(feed, "_partitions", lambda root, ds: [tmp_path / "dummy"] if ds == "tw_monthly_revenue" else [])
+    monkeypatch.setattr(feed, "_read_observations", lambda paths, ds: fake_obs if ds == "tw_monthly_revenue" else {})
+    symbols2 = {"2330.TW": {"dataset": "tw_price_daily", "bars": []}}
+    meta_ok, _ = tds._attach_market_fundamentals(symbols2, sessions, tmp_path, ["2330.TW"])
+    series = symbols2["2330.TW"]["features"]["tw_monthly_revenue.yoy"]
+    assert [(o["available_time"], o["value"]) for o in series] == [
+        ("2026-05-10T10:00:00Z", 10.0),
+        ("2026-06-15T10:00:00Z", 25.0),
+    ]
+    assert meta_ok["tw_monthly_revenue"]["first_release_attested"] is False
