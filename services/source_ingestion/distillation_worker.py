@@ -121,6 +121,9 @@ LEASE_RECOVER_BATCH = 200
 DEFERRED_CANDIDATE_WINDOW = 500
 NEW_CANDIDATE_WINDOW = 500
 PRUNED_PAYLOAD_JSON = '{"_pruned":true}'
+QUEUE_CAP_BYTES = 100_000_000
+PRUNE_BATCH = 500
+COMPACT_AFTER_PRUNED_BYTES = 64 * 1024 * 1024
 
 
 _FIX_HISTORY_PREFIX = "fixed_defect_reattempt_history:"
@@ -915,6 +918,17 @@ class DistillationJobQueue:
                     last_redrive_note   TEXT,
                     resolved_at         REAL
                 );
+
+                CREATE TABLE IF NOT EXISTS distillation_compaction (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    pruned_bytes INTEGER NOT NULL,
+                    batches INTEGER NOT NULL,
+                    packed_bytes INTEGER NOT NULL,
+                    dl_time REAL,
+                    dl_rowid INTEGER
+                );
+                INSERT OR IGNORE INTO distillation_compaction
+                    (singleton, pruned_bytes, batches, packed_bytes) VALUES (1, 0, 0, 0);
                 """
             )
             # Constructors can race across ingest/controller processes. Hold
@@ -3639,7 +3653,9 @@ class DistillationJobQueue:
         now: float | None = None,
         terminal_retention_seconds: float = DEFAULT_TERMINAL_RETENTION_SECONDS,
         dead_letter_retention_seconds: float = DEFAULT_DEAD_LETTER_RETENTION_SECONDS,
-        batch: int = 500,
+        batch: int = PRUNE_BATCH,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> dict[str, int]:
         """Bound queue growth. Idempotency survives; payload bulk does not.
 
@@ -3647,7 +3663,8 @@ class DistillationJobQueue:
           keep their row (job id, idempotency key, digest, outcome) so
           ``catch_up`` never re-enqueues them, but their source payload is
           replaced by a tiny marker and their inbox row is deleted;
-        * resolved dead letters older than their retention are deleted.
+        * resolved dead letters older than their retention are deleted once
+          the redriven job no longer needs its retry counter.
 
         Each call touches at most ``batch`` rows per kind through partial
         indexes, so a tick never scans total history.
@@ -3658,6 +3675,9 @@ class DistillationJobQueue:
         limit = max(1, int(batch))
         counts = {"payloads": 0, "inbox": 0, "dead_letters": 0, "bytes": 0}
         with self._connect() as connection:
+            if deadline is not None:
+                connection.execute("PRAGMA busy_timeout = 250")
+                connection.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
             connection.execute("BEGIN IMMEDIATE")
             try:
                 rows = connection.execute(
@@ -3670,7 +3690,7 @@ class DistillationJobQueue:
                 ).fetchall()
                 for row in rows:
                     size = connection.execute(
-                        """SELECT length(payload_json) FROM distillation_source_versions
+                        """SELECT length(CAST(payload_json AS BLOB)) FROM distillation_source_versions
                             WHERE source_id = ? AND source_digest = ? AND payload_json <> ?""",
                         (str(row["source_id"]), str(row["source_digest"]), PRUNED_PAYLOAD_JSON),
                     ).fetchone()
@@ -3692,31 +3712,120 @@ class DistillationJobQueue:
                         "UPDATE distillation_outbox SET pruned_at = ? WHERE job_id = ?",
                         (effective_now, str(row["job_id"])),
                     )
-                counts["dead_letters"] = connection.execute(
-                    """DELETE FROM distillation_dead_letters
-                        WHERE job_id IN (
-                            SELECT job_id FROM distillation_dead_letters
-                             WHERE resolved_at IS NOT NULL AND resolved_at < ?
-                             LIMIT ?)""",
-                    (dl_cutoff, limit),
-                ).rowcount
+                # Bound candidates *before* checking redrives. A long run of
+                # protected rows must neither force a scan nor starve later
+                # expirations. Wrap after the final window to revisit them.
+                cursor = connection.execute(
+                    "SELECT dl_time, dl_rowid FROM distillation_compaction"
+                ).fetchone()
+                candidates = connection.execute(
+                    """SELECT d.resolved_at, d.rowid, d.job_id,
+                              CASE WHEN NOT EXISTS (
+                                  SELECT 1 FROM distillation_outbox o WHERE o.job_id = d.job_id
+                                    AND o.status IN ('pending','leased','retry_wait','dead_letter'))
+                              THEN length(CAST(d.payload_json AS BLOB)) END AS expired_bytes
+                         FROM distillation_dead_letters d
+                        WHERE d.resolved_at IS NOT NULL AND d.resolved_at < ?
+                          AND (d.resolved_at, d.rowid) > (?, ?)
+                        ORDER BY d.resolved_at, d.rowid LIMIT ?""",
+                    (dl_cutoff, cursor[0] if cursor[0] is not None else float("-inf"),
+                     cursor[1] or 0, limit),
+                ).fetchall()
+                if len(candidates) == limit or cursor[0] is not None:
+                    connection.execute(
+                        "UPDATE distillation_compaction SET dl_time = ?, dl_rowid = ?",
+                        tuple(candidates[-1][:2]) if len(candidates) == limit else (None, None),
+                    )
+                expired = [row for row in candidates if row["expired_bytes"] is not None]
+                connection.executemany(
+                    "DELETE FROM distillation_dead_letters WHERE job_id = ?",
+                    ((row["job_id"],) for row in expired),
+                )
+                counts["dead_letters"] = len(expired)
+                counts["bytes"] += sum(row["expired_bytes"] for row in expired)
+                if rows or expired:
+                    # Commit the trigger with the prune, including when the tick
+                    # runs out of time or the process dies before VACUUM.
+                    connection.execute(
+                        """UPDATE distillation_compaction
+                              SET pruned_bytes = pruned_bytes + ?, batches = batches + 1""",
+                        (counts["bytes"],),
+                    )
                 connection.execute("COMMIT")
             except Exception:
-                connection.execute("ROLLBACK")
+                # SQLITE_INTERRUPT may already have rolled the transaction back.
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
         return counts
 
-    def compact(self) -> None:
-        """Return pruned space to the filesystem.
-
-        Replacing a payload with a marker leaves its leaf page sparse but
-        allocated, and rowid appends never refill it, so without compaction the
-        file would not shrink or stop growing. VACUUM rewrites the database;
-        callers invoke this only after a large amount of pruned payload.
-        """
+    def compaction_status(self) -> dict[str, int]:
+        """Constant-cost page accounting. Non-free pages may still be sparse."""
         with self._connect() as connection:
-            connection.execute("VACUUM")
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            connection.execute("BEGIN")
+            debt, batches, packed = connection.execute(
+                "SELECT pruned_bytes, batches, packed_bytes FROM distillation_compaction"
+            ).fetchone()
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            pages = connection.execute("PRAGMA page_count").fetchone()[0]
+            free = connection.execute("PRAGMA freelist_count").fetchone()[0]
+            try:
+                wal = Path(f"{self.path}-wal").stat().st_size
+            except FileNotFoundError:
+                wal = 0
+            return {
+                "file_bytes": self.path.stat().st_size, "wal_bytes": wal,
+                "page_bytes": pages * page_size, "free_bytes": free * page_size,
+                "pruned_bytes": debt, "batches": batches, "last_packed_bytes": packed,
+                "cap_bytes": QUEUE_CAP_BYTES,
+            }
+
+    @staticmethod
+    def vacuum_due(stats: Mapping[str, int], *, full_batch: bool) -> bool:
+        # Drain old backlogs before rewriting hundreds of MB of soon-to-expire
+        # payloads. A continuous stream of full batches cannot defer forever.
+        size, free = stats["page_bytes"], stats["free_bytes"]
+        if full_batch and size - free > QUEUE_CAP_BYTES and stats["batches"] < 32:
+            return False
+        reclaimed = max(free, stats["pruned_bytes"])
+        if reclaimed >= COMPACT_AFTER_PRUNED_BYTES:
+            return True
+        if size <= QUEUE_CAP_BYTES:
+            return False
+        # One attempt also covers legacy sparse leaves with zero freelist.
+        # Do not repeatedly rewrite a database made up of protected data.
+        packed = stats["last_packed_bytes"]
+        return packed <= QUEUE_CAP_BYTES or reclaimed >= min(
+            packed - QUEUE_CAP_BYTES, 8 * 1024 * 1024,
+        )
+
+    def compact(
+        self, *, checkpoint_only: bool = False,
+        deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """SQLite owns atomic replacement and crash recovery, including in WAL mode."""
+        with self._connect() as connection:
+            connection.execute("PRAGMA busy_timeout = 250")
+            if deadline is not None:
+                connection.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+            if not checkpoint_only:
+                debt, batches = connection.execute(
+                    "SELECT pruned_bytes, batches FROM distillation_compaction"
+                ).fetchone()
+                connection.execute("VACUUM")
+                # A concurrent prune must keep its credit. A crash before this
+                # update only causes an extra VACUUM. Never rename a live DB.
+                packed = (connection.execute("PRAGMA page_size").fetchone()[0]
+                          * connection.execute("PRAGMA page_count").fetchone()[0])
+                connection.execute(
+                    """UPDATE distillation_compaction SET pruned_bytes = pruned_bytes - ?,
+                              batches = batches - ?, packed_bytes = ?
+                        WHERE pruned_bytes >= ? AND batches >= ?""",
+                    (debt, batches, packed, debt, batches),
+                )
+            busy, _, _ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                raise sqlite3.OperationalError("distillation queue WAL checkpoint busy")
 
 
 def _evidence_metadata_without_recipe_authority(metadata: Mapping[str, Any]) -> dict[str, Any]:
