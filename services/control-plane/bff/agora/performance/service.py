@@ -10,7 +10,23 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from typing import Any, Callable, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from services.control_plane.bff.management_read_models.trading_performance import (
+    _extract_fill_ledger_realized_pnl,
+    _extract_known_ledger_observations,
+    _extract_ledger_cash,
+    _telemetry_is_explicitly_stale,
+    finite_number,
+    normalize_iso_currency,
+    normalize_zero,
+    parse_rfc3339,
+    resolve_ledger_pnl_currency,
+)
+from services.control_plane.bff.strategies.paper_results import (
+    current_ledger_refusal,
+    ledger_facts,
+)
 
 from pydantic import ValidationError
 
@@ -665,6 +681,499 @@ def _default_dataset_surface_status(
     )
 
 
+def _clean_ledger_id(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _unavailable_ledger_pnl(
+    reason: str,
+    *,
+    scope_mismatch: bool = False,
+    ledger_book_refused: bool = False,
+    stale: bool = False,
+    positions_source: Optional[str] = None,
+    binding_id: Optional[str] = None,
+    ledger_revision: Optional[int] = None,
+    currency: Optional[str] = None,
+    currency_status: str = "unknown",
+    currency_reason: Optional[str] = None,
+    valuation_pnl: Optional[float] = None,
+    initial_cash: Optional[float] = None,
+    fill_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    reasons = {
+        field: reason
+        for field in ("realized_pnl", "unrealized_pnl", "pnl", "cash", "equity")
+    }
+    if currency is None:
+        reasons["currency"] = currency_reason or reason
+    return {
+        "available": False,
+        "status": "unavailable",
+        "valuation_status": "stale" if stale else "unavailable",
+        "stale": stale,
+        "reason": reason,
+        "scope_mismatch": scope_mismatch,
+        "ledger_book_refused": ledger_book_refused,
+        "positions_source": positions_source,
+        "binding_id": binding_id,
+        "ledger_revision": ledger_revision,
+        "currency": currency,
+        "currency_status": currency_status,
+        "currency_reason": currency_reason if currency_reason is not None else reason,
+        "realized_pnl": None,
+        "unrealized_pnl": None,
+        "pnl": None,
+        "valuation_pnl": None if scope_mismatch else valuation_pnl,
+        "cash": None,
+        "initial_cash": None if scope_mismatch else initial_cash,
+        "equity": None,
+        "fill_count": None if scope_mismatch else fill_count,
+        "account_facts": None,
+        "unavailable_reasons": reasons,
+    }
+
+
+def read_agora_ledger_pnl_facts(
+    raw: Optional[Mapping[str, Any]],
+    *,
+    expected_tenant_id: Optional[str] = None,
+    expected_runtime_id: Optional[str] = None,
+    expected_binding_id: Optional[str] = None,
+    expected_capital_pool_id: Optional[str] = None,
+    expected_persona_id: Optional[str] = None,
+    expected_currency: Optional[str] = None,
+    snapshot_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read net PnL and account facts strictly from ``ledger_book.account_facts``.
+
+    Pure request-scoped helper aligned with Management ``trading_performance.py``
+    and ``strategies/paper_results.py``. Never reads legacy top-level
+    ``realized_pnl`` / ``unrealized_pnl`` fields and never coerces missing,
+    refused, or mismatched ledger data to ``0``.
+    """
+    if not isinstance(raw, Mapping) or not raw:
+        return _unavailable_ledger_pnl("telemetry_unavailable")
+
+    book = raw.get("ledger_book") if isinstance(raw.get("ledger_book"), Mapping) else None
+    pa = book.get("paper_account") if isinstance(book, Mapping) and isinstance(book.get("paper_account"), Mapping) else {}
+    raw_facts = (
+        book.get("account_facts")
+        if isinstance(book, Mapping) and isinstance(book.get("account_facts"), Mapping)
+        else None
+    )
+
+    exp_tenant = _clean_ledger_id(expected_tenant_id)
+    exp_runtime = _clean_ledger_id(expected_runtime_id)
+    exp_binding = _clean_ledger_id(expected_binding_id)
+    exp_pool = _clean_ledger_id(expected_capital_pool_id)
+    exp_persona = _clean_ledger_id(expected_persona_id)
+    exp_currency = normalize_iso_currency(expected_currency)
+
+    raw_tenant = _clean_ledger_id(raw.get("tenant_id"))
+    pa_tenant = _clean_ledger_id(pa.get("tenant_id"))
+    if (
+        (exp_tenant and raw_tenant and raw_tenant != exp_tenant)
+        or (exp_tenant and pa_tenant and pa_tenant != exp_tenant)
+        or (raw_tenant and pa_tenant and raw_tenant != pa_tenant)
+    ):
+        return _unavailable_ledger_pnl("account_tenant_mismatch", scope_mismatch=True)
+
+    raw_rt = _clean_ledger_id(raw.get("runtime_id"))
+    pa_rt = _clean_ledger_id(pa.get("runtime_id"))
+    if (
+        (exp_runtime and raw_rt and raw_rt != exp_runtime)
+        or (exp_runtime and pa_rt and pa_rt != exp_runtime)
+        or (raw_rt and pa_rt and raw_rt != pa_rt)
+    ):
+        return _unavailable_ledger_pnl("account_runtime_mismatch", scope_mismatch=True)
+
+    raw_pool = _clean_ledger_id(raw.get("capital_pool_id") or raw.get("pool_id"))
+    pa_pool = _clean_ledger_id(pa.get("capital_pool_id") or pa.get("pool_id"))
+    if (
+        (exp_pool and raw_pool and raw_pool != exp_pool)
+        or (exp_pool and pa_pool and pa_pool != exp_pool)
+        or (raw_pool and pa_pool and raw_pool != pa_pool)
+    ):
+        return _unavailable_ledger_pnl("account_pool_mismatch", scope_mismatch=True)
+
+    raw_persona = _clean_ledger_id(raw.get("persona_id"))
+    pa_persona = _clean_ledger_id(pa.get("persona_id"))
+    if (
+        (exp_persona and raw_persona and raw_persona != exp_persona)
+        or (exp_persona and pa_persona and pa_persona != exp_persona)
+        or (raw_persona and pa_persona and raw_persona != pa_persona)
+    ):
+        return _unavailable_ledger_pnl("account_persona_mismatch", scope_mismatch=True)
+
+    raw_bid = _clean_ledger_id(raw.get("runtime_binding_id") or raw.get("binding_id"))
+    pnl_bid = _clean_ledger_id(raw.get("pnl_binding_id"))
+    book_bid = _clean_ledger_id(book.get("binding_id")) if isinstance(book, Mapping) else ""
+    effective_bid = exp_binding or raw_bid or book_bid
+    if (
+        (exp_binding and any(val and val != exp_binding for val in (raw_bid, pnl_bid, book_bid)))
+        or (raw_bid and book_bid and raw_bid != book_bid)
+        or (raw_bid and pnl_bid and raw_bid != pnl_bid)
+    ):
+        return _unavailable_ledger_pnl(
+            "binding_mismatch",
+            scope_mismatch=True,
+            binding_id=effective_bid or None,
+        )
+
+    if isinstance(raw_facts, Mapping) and raw_facts.get("binding_lineage") is not None:
+        raw_lineage = raw_facts.get("binding_lineage")
+        if (
+            not isinstance(raw_lineage, list)
+            or any(not isinstance(item, str) or not item.strip() for item in raw_lineage)
+        ):
+            return _unavailable_ledger_pnl(
+                "binding_lineage_invalid",
+                scope_mismatch=True,
+                binding_id=effective_bid or None,
+            )
+        if raw_lineage and effective_bid and raw_lineage[-1].strip() != effective_bid:
+            return _unavailable_ledger_pnl(
+                "binding_mismatch",
+                scope_mismatch=True,
+                binding_id=effective_bid or None,
+            )
+
+    snapshot_dt = parse_rfc3339(snapshot_at) if snapshot_at else None
+    known_obs, _ = _extract_known_ledger_observations(
+        raw,
+        runtime_id=exp_runtime or raw_rt,
+        binding_id=effective_bid,
+        snapshot_dt=snapshot_dt,
+    )
+    latest_obs: Optional[Dict[str, Any]] = known_obs[-1][1] if known_obs else None
+
+    valuation_pnl_num = finite_number(latest_obs.get("pnl")) if latest_obs else None
+    initial_cash = finite_number(latest_obs.get("initial_cash")) if latest_obs else None
+    equity_num = finite_number(latest_obs.get("equity")) if latest_obs else None
+    if valuation_pnl_num is None:
+        raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
+        if snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
+            valuation_pnl_num = finite_number(raw.get("pnl"))
+            if valuation_pnl_num is not None:
+                initial_cash = finite_number(raw.get("initial_cash"))
+                equity_num = finite_number(raw.get("portfolio_value") or raw.get("equity"))
+                if equity_num is None and initial_cash is not None and initial_cash > 0:
+                    equity_num = round(initial_cash + valuation_pnl_num, 6)
+    if initial_cash is not None and initial_cash <= 0:
+        initial_cash = None
+    valuation_pnl = (
+        normalize_zero(round(valuation_pnl_num, 6)) if valuation_pnl_num is not None else None
+    )
+
+    explicit_stale = _telemetry_is_explicitly_stale(raw)
+    positions_source = _clean_ledger_id(raw.get("positions_source")) or None
+
+    raw_dict = dict(raw)
+    refusal_code = current_ledger_refusal(raw_dict)
+    if not refusal_code and isinstance(book, Mapping) and book.get("event_time") is None:
+        refusal = book.get("refusal")
+        if isinstance(refusal, Mapping) and _clean_ledger_id(refusal.get("code")):
+            refusal_code = _clean_ledger_id(refusal.get("code"))
+    if refusal_code:
+        return _unavailable_ledger_pnl(
+            refusal_code,
+            ledger_book_refused=True,
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    if positions_source != "ledger_book":
+        unavail_reason = _clean_ledger_id(raw.get("positions_unavailable_reason")) or "ledger_book_unavailable"
+        return _unavailable_ledger_pnl(
+            unavail_reason,
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    facts = ledger_facts(raw_dict)
+    if facts is None:
+        return _unavailable_ledger_pnl(
+            "ledger_book_realized_pnl_unavailable",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    facts_reason = facts.get("unavailable_reason")
+    if isinstance(facts_reason, str) and facts_reason.strip():
+        return _unavailable_ledger_pnl(
+            facts_reason.strip(),
+            ledger_book_refused=True,
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    if not isinstance(facts.get("positions"), list):
+        return _unavailable_ledger_pnl(
+            "paper_ledger_positions_unavailable",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    book_rev = book.get("revision") if isinstance(book, Mapping) else None
+    if isinstance(book_rev, bool) or not isinstance(book_rev, int) or book_rev < 0:
+        return _unavailable_ledger_pnl(
+            "ledger_book_revision_missing",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    facts_rev = facts.get("ledger_revision")
+    if facts_rev is not None and (
+        isinstance(facts_rev, bool) or not isinstance(facts_rev, int) or facts_rev != book_rev
+    ):
+        return _unavailable_ledger_pnl(
+            "ledger_book_revision_mismatch",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            ledger_revision=book_rev,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    currency, currency_status, currency_reason = resolve_ledger_pnl_currency(
+        raw, binding_id=effective_bid or None
+    )
+    if currency is None and latest_obs is not None and currency_status != "mixed":
+        obs_curr = normalize_iso_currency(latest_obs.get("currency") or latest_obs.get("pnl_currency"))
+        if obs_curr:
+            currency, currency_status, currency_reason = obs_curr, "single_currency", None
+    book_currency = normalize_iso_currency(facts.get("currency") or pa.get("currency"))
+    if book_currency:
+        if currency and book_currency != currency:
+            currency, currency_status, currency_reason = None, "mixed", "mixed_currency_without_fx"
+        elif currency is None and currency_status != "mixed":
+            currency, currency_status, currency_reason = book_currency, "single_currency", None
+
+    if currency_status == "mixed":
+        return _unavailable_ledger_pnl(
+            currency_reason or "mixed_currency_without_fx",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            ledger_revision=book_rev,
+            currency=None,
+            currency_status="mixed",
+            currency_reason=currency_reason or "mixed_currency_without_fx",
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+    if currency is None:
+        return _unavailable_ledger_pnl(
+            currency_reason or "missing_currency",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            ledger_revision=book_rev,
+            currency=None,
+            currency_status="unknown",
+            currency_reason=currency_reason or "missing_currency",
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+    if exp_currency and currency != exp_currency:
+        return _unavailable_ledger_pnl(
+            "currency_mismatch",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            ledger_revision=book_rev,
+            currency=None,
+            currency_status="mismatch",
+            currency_reason="currency_mismatch",
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+
+    net_realized, realized_reason = _extract_fill_ledger_realized_pnl(raw)
+    if realized_reason is not None or net_realized is None:
+        return _unavailable_ledger_pnl(
+            realized_reason or "ledger_book_realized_pnl_unavailable",
+            stale=explicit_stale,
+            positions_source=positions_source,
+            binding_id=effective_bid or None,
+            ledger_revision=book_rev,
+            currency=currency,
+            currency_status=currency_status,
+            currency_reason=currency_reason,
+            valuation_pnl=valuation_pnl,
+            initial_cash=round(initial_cash, 6) if initial_cash is not None else None,
+        )
+    realized_pnl = normalize_zero(net_realized)
+
+    unavailable_reasons: Dict[str, str] = {}
+    if valuation_pnl is not None:
+        unrealized_pnl: Optional[float] = normalize_zero(round(valuation_pnl - realized_pnl, 6))
+    else:
+        unrealized_pnl = None
+        unavailable_reasons["unrealized_pnl"] = "missing_pnl"
+        unavailable_reasons["pnl"] = "missing_pnl"
+
+    facts_initial = finite_number(facts.get("initial_cash"))
+    if initial_cash is None and facts_initial is not None and facts_initial > 0:
+        initial_cash = facts_initial
+    if initial_cash is None:
+        raw_initial = finite_number(raw.get("initial_cash"))
+        if raw_initial is not None and raw_initial > 0:
+            initial_cash = raw_initial
+
+    cash, cash_reason = _extract_ledger_cash(raw, latest_obs, equity_num, initial_cash)
+    if cash is None:
+        facts_cash = finite_number(facts.get("cash"))
+        if facts_cash is not None:
+            cash = facts_cash
+    if cash is None and cash_reason:
+        unavailable_reasons["cash"] = cash_reason
+
+    if equity_num is None:
+        unavailable_reasons["equity"] = "missing_portfolio_value"
+
+    raw_fill_count = facts.get("fill_count")
+    fill_count = (
+        raw_fill_count
+        if isinstance(raw_fill_count, int) and not isinstance(raw_fill_count, bool) and raw_fill_count >= 0
+        else None
+    )
+
+    return {
+        "available": True,
+        "status": "available",
+        "valuation_status": "stale" if explicit_stale else "available",
+        "stale": explicit_stale,
+        "reason": None,
+        "scope_mismatch": False,
+        "ledger_book_refused": False,
+        "positions_source": "ledger_book",
+        "binding_id": effective_bid or None,
+        "ledger_revision": book_rev,
+        "currency": currency,
+        "currency_status": currency_status,
+        "currency_reason": currency_reason,
+        "realized_pnl": realized_pnl,
+        "unrealized_pnl": unrealized_pnl,
+        "pnl": valuation_pnl,
+        "valuation_pnl": valuation_pnl,
+        "cash": normalize_zero(round(cash, 6)) if cash is not None else None,
+        "initial_cash": round(initial_cash, 6) if initial_cash is not None else None,
+        "equity": normalize_zero(round(equity_num, 6)) if equity_num is not None else None,
+        "fill_count": fill_count,
+        "account_facts": dict(facts),
+        "unavailable_reasons": unavailable_reasons,
+    }
+
+
+def resolve_ledger_position_pnl(
+    position: Mapping[str, Any],
+    ledger_pnl: Mapping[str, Any],
+) -> Tuple[Optional[float], Optional[float]]:
+    """Resolve per-position net realized and mark-backed unrealized PnL from ledger facts."""
+    if not isinstance(position, Mapping) or not isinstance(ledger_pnl, Mapping) or not ledger_pnl.get("available"):
+        return None, None
+    af = ledger_pnl.get("account_facts")
+    af_positions = af.get("positions") if isinstance(af, Mapping) else None
+    if not isinstance(af_positions, list):
+        return None, None
+
+    pos_inst = _clean_ledger_id(position.get("instrument_id"))
+    pos_sym = _clean_ledger_id(position.get("symbol") or position.get("instrument") or position.get("ticker"))
+
+    matched: Optional[Mapping[str, Any]] = None
+    for row in af_positions:
+        if not isinstance(row, Mapping):
+            continue
+        row_inst = _clean_ledger_id(row.get("instrument_id"))
+        row_sym = _clean_ledger_id(row.get("symbol"))
+        if pos_inst and row_inst:
+            if row_inst == pos_inst:
+                matched = row
+                break
+        elif pos_sym and row_sym and row_sym == pos_sym:
+            matched = row
+            break
+    if matched is None:
+        return None, None
+
+    gross = finite_number(matched.get("realized_pnl"))
+    costs = finite_number(matched.get("costs"))
+    pos_realized: Optional[float] = (
+        normalize_zero(round(gross - costs, 6)) if gross is not None and costs is not None else None
+    )
+
+    pos_unrealized: Optional[float] = None
+    if position.get("mark_stale") is not True and position.get("mark_unavailable_reason") is None:
+        raw_unrealized = finite_number(position.get("unrealized_pnl"))
+        if raw_unrealized is not None:
+            pos_unrealized = normalize_zero(round(raw_unrealized, 6))
+
+    return pos_realized, pos_unrealized
+
+
+def _pm12_split_exact(value: Optional[float], split_count: int) -> List[Optional[float]]:
+    count = max(int(split_count), 1)
+    if value is None:
+        return [None] * count
+    if count == 1:
+        return [normalize_zero(round(value, 6))]
+    share = round(value / count, 6)
+    shares = [normalize_zero(share) for _ in range(count - 1)]
+    remainder = round(value - sum(shares), 6)
+    shares.append(normalize_zero(remainder))
+    return shares
+
+
+def _pm12_ledger_metric_sum(
+    facts: List[Dict[str, Any]],
+    field: str,
+) -> Tuple[Optional[float], Optional[str]]:
+    if not facts:
+        return None, "no_facts"
+    currencies = {
+        norm
+        for fact in facts
+        for norm in [normalize_iso_currency(fact.get("currency"))]
+        if norm
+    }
+    if len(currencies) > 1:
+        return None, "mixed_currency_without_fx"
+    values: List[float] = []
+    for fact in facts:
+        val = finite_number(fact.get(field))
+        if val is None:
+            reasons = fact.get("unavailable_reasons") if isinstance(fact.get("unavailable_reasons"), Mapping) else {}
+            reason = (
+                _clean_ledger_id(reasons.get(field))
+                or _clean_ledger_id(fact.get("ledger_pnl_unavailable_reason"))
+                or f"missing_{field}"
+            )
+            return None, reason
+        values.append(val)
+    return normalize_zero(round(sum(values), 6)), None
+
+
 def pm12_metric_or_split(
     value: Any,
     fallback: Optional[float] = None,
@@ -850,6 +1359,7 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
     for runtime in sources["runtime_bindings"]:
         runtime_id = _pm12_management_record_id(runtime, "runtime_id", "id", "binding_id")
         runtime_binding_id = _pm12_management_record_id(runtime, "runtime_binding_id", "binding_id", "id")
+        explicit_runtime_binding_id = _pm12_management_record_id(runtime, "runtime_binding_id", "binding_id")
         plan_id = _pm12_management_record_id(runtime, "plan_id", "deployment_plan_id")
         plan = plans_by_id.get(plan_id, {})
         plan_binding_ids = [
@@ -862,23 +1372,54 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
             or (plan_binding_ids[0] if plan_binding_ids else "")
         )
         persona_binding = bindings_by_id.get(persona_binding_id, {})
+        runtime_capital_pool_id = str(
+            _pm12_management_first_non_empty(
+                _pm12_management_dict_value(runtime, "capital_pool_id", "pool_id"),
+                _pm12_management_dict_value(plan, "capital_pool_id", "target_pool_id", "pool_id"),
+                _pm12_management_dict_value(persona_binding, "capital_pool_id", "pool_id"),
+            )
+            or ""
+        )
+        canonical_runtime_persona_id = str(persona_binding.get("persona_id") or "").strip()
+        runtime_persona_id = canonical_runtime_persona_id or str(runtime.get("persona_id") or "").strip()
         telemetry = telemetry_by_runtime_id.get(runtime_id, {})
         summary = telemetry.get("summary") if isinstance(telemetry.get("summary"), dict) else {}
-        positions = _pm12_management_position_records(telemetry) or [{}]
+
+        ledger_pnl = read_agora_ledger_pnl_facts(
+            telemetry,
+            expected_tenant_id=scoped_tenant or None,
+            expected_runtime_id=runtime_id or None,
+            expected_binding_id=explicit_runtime_binding_id or None,
+            expected_capital_pool_id=runtime_capital_pool_id or None,
+            expected_persona_id=runtime_persona_id or None,
+        )
+        positions_unavailable = (
+            ledger_pnl["scope_mismatch"]
+            or ledger_pnl["ledger_book_refused"]
+            or telemetry.get("positions_source") == "ledger_book_unavailable"
+        )
+        positions = [{}] if positions_unavailable else (_pm12_management_position_records(telemetry) or [{}])
         split_count = len(positions)
 
-        runtime_pnl = _pm12_management_as_float(
-            _pm12_management_first_non_empty(telemetry.get("pnl"), summary.get("total_pnl"))
+        if ledger_pnl["scope_mismatch"]:
+            runtime_pnl: Optional[float] = None
+        elif ledger_pnl["valuation_pnl"] is not None:
+            runtime_pnl = ledger_pnl["valuation_pnl"]
+        else:
+            runtime_pnl = _pm12_management_as_float(
+                _pm12_management_first_non_empty(telemetry.get("pnl"), summary.get("total_pnl"))
+            )
+        runtime_unrealized_pnl = ledger_pnl["unrealized_pnl"]
+        runtime_realized_pnl = ledger_pnl["realized_pnl"]
+        runtime_trades = (
+            float(ledger_pnl["fill_count"])
+            if ledger_pnl["fill_count"] is not None
+            else _pm12_management_as_float(
+                _pm12_management_first_non_empty(telemetry.get("total_trades"), summary.get("total_trades"))
+            )
         )
-        runtime_unrealized_pnl = _pm12_management_as_float(
-            _pm12_management_first_non_empty(telemetry.get("unrealized_pnl"), summary.get("unrealized_pnl"))
-        )
-        runtime_realized_pnl = _pm12_management_as_float(
-            _pm12_management_first_non_empty(telemetry.get("realized_pnl"), summary.get("realized_pnl"))
-        )
-        runtime_trades = _pm12_management_as_float(
-            _pm12_management_first_non_empty(telemetry.get("total_trades"), summary.get("total_trades"))
-        )
+        realized_shares = _pm12_split_exact(runtime_realized_pnl, split_count)
+        unrealized_shares = _pm12_split_exact(runtime_unrealized_pnl, split_count)
 
         for index, position in enumerate(positions):
             instrument = _pm12_management_nested_dict(position, "instrument", "asset", "contract")
@@ -1017,16 +1558,12 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
                 runtime_pnl,
                 split_count,
             )
-            unrealized_pnl = pm12_metric_or_split(
-                _pm12_management_dict_value(position, "unrealized_pnl", "unrealized"),
-                runtime_unrealized_pnl,
-                split_count,
-            )
-            realized_pnl = pm12_metric_or_split(
-                _pm12_management_dict_value(position, "realized_pnl", "realized"),
-                runtime_realized_pnl,
-                split_count,
-            )
+            if ledger_pnl["available"]:
+                _, pos_unrealized = resolve_ledger_position_pnl(position, ledger_pnl)
+                unrealized_pnl = pos_unrealized if pos_unrealized is not None else unrealized_shares[index]
+            else:
+                unrealized_pnl = None
+            realized_pnl = realized_shares[index]
             drawdown = _pm12_management_as_float(
                 _pm12_management_first_non_empty(
                     _pm12_management_dict_value(position, "drawdown", "max_drawdown"),
@@ -1115,6 +1652,11 @@ def pm12_performance_attribution_facts(sources: Dict[str, Any]) -> List[Dict[str
                 "total_pnl": total_pnl,
                 "unrealized_pnl": unrealized_pnl,
                 "realized_pnl": realized_pnl,
+                "currency": ledger_pnl["currency"],
+                "ledger_revision": ledger_pnl["ledger_revision"],
+                "ledger_pnl_status": ledger_pnl["status"],
+                "ledger_pnl_unavailable_reason": ledger_pnl["reason"],
+                "unavailable_reasons": dict(ledger_pnl["unavailable_reasons"]),
                 "notional": notional,
                 "market_value": market_value,
                 "exposure": exposure,
@@ -1208,13 +1750,18 @@ def pm12_attribution_metrics(facts: List[Dict[str, Any]]) -> Dict[str, Any]:
         for fact in facts
         if str(fact.get("runtime_id") or "") and fact.get("telemetry_available")
     })
+    realized_sum, realized_reason = _pm12_ledger_metric_sum(facts, "realized_pnl")
+    unrealized_sum, unrealized_reason = _pm12_ledger_metric_sum(facts, "unrealized_pnl")
     return {
         "runtime_count": len(runtime_ids),
         "telemetry_runtime_count": len(telemetry_runtime_ids),
         "holding_count": len(facts),
         "total_pnl": pm12_metric_sum(facts, "total_pnl"),
-        "unrealized_pnl": pm12_metric_sum(facts, "unrealized_pnl"),
-        "realized_pnl": pm12_metric_sum(facts, "realized_pnl"),
+        "unrealized_pnl": unrealized_sum,
+        "realized_pnl": realized_sum,
+        "ledger_pnl_status": "available" if realized_reason is None else "unavailable",
+        "ledger_pnl_unavailable_reason": realized_reason,
+        "unrealized_pnl_unavailable_reason": unrealized_reason,
         "total_notional": pm12_metric_sum(facts, "notional"),
         "total_market_value": pm12_metric_sum(facts, "market_value"),
         "total_exposure": pm12_metric_sum(facts, "exposure"),
@@ -1694,6 +2241,10 @@ def pm12_performance_attribution_response(
         "telemetry_runtime_count": aggregate_metrics["telemetry_runtime_count"],
         "holding_count": aggregate_metrics["holding_count"],
         "total_pnl": aggregate_metrics["total_pnl"],
+        "realized_pnl": aggregate_metrics["realized_pnl"],
+        "unrealized_pnl": aggregate_metrics["unrealized_pnl"],
+        "ledger_pnl_status": aggregate_metrics["ledger_pnl_status"],
+        "ledger_pnl_unavailable_reason": aggregate_metrics["ledger_pnl_unavailable_reason"],
         "total_notional": aggregate_metrics["total_notional"],
         "total_exposure": aggregate_metrics["total_exposure"],
         "worst_drawdown": aggregate_metrics["worst_drawdown"],

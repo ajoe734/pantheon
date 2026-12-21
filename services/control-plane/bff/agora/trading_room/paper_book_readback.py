@@ -26,6 +26,10 @@ import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from services.agora.shadow_mode import DEFAULT_CONFIDENCE, DISPLAY_LABELS
+from services.control_plane.bff.agora.performance.service import (
+    read_agora_ledger_pnl_facts,
+    resolve_ledger_position_pnl,
+)
 from services.control_plane.bff.agora.servant.router import _stable_servant_persona_id
 from services.control_plane.bff.personas.trader_paper_book import (
     DEFAULT_TRADER_PAPER_STARTING_CAPITAL,
@@ -272,13 +276,35 @@ class BindingTelemetryReadClient:
                     summary = read_store.get_telemetry_summary(clean_runtime_id)
                     if isinstance(summary, Mapping) and summary:
                         summary_tenant = _clean(summary.get("tenant_id"))
-                        if not summary_tenant or summary_tenant == clean_tenant:
+                        if summary_tenant and summary_tenant != clean_tenant:
                             return {
-                                "available": True,
+                                "available": False,
                                 "source": "read_surface",
-                                "unavailable_reason": None,
-                                "summary": dict(summary),
+                                "unavailable_reason": "telemetry_scope_mismatch",
+                                "summary": None,
                             }
+                        summary_pool = _clean(summary.get("capital_pool_id"))
+                        if summary_pool and _clean(capital_pool_id) and summary_pool != _clean(capital_pool_id):
+                            return {
+                                "available": False,
+                                "source": "read_surface",
+                                "unavailable_reason": "telemetry_pool_mismatch",
+                                "summary": None,
+                            }
+                        summary_binding = _clean(summary.get("runtime_binding_id") or summary.get("binding_id"))
+                        if summary_binding and _clean(runtime_binding_id) and summary_binding != _clean(runtime_binding_id):
+                            return {
+                                "available": False,
+                                "source": "read_surface",
+                                "unavailable_reason": "telemetry_binding_mismatch",
+                                "summary": None,
+                            }
+                        return {
+                            "available": True,
+                            "source": "read_surface",
+                            "unavailable_reason": None,
+                            "summary": dict(summary),
+                        }
             except Exception as exc:
                 _logger.warning(
                     "BindingTelemetryReadClient read_surface lookup failed for runtime_id=%s: %s",
@@ -386,9 +412,27 @@ def _extract_telemetry_positions(
     runtime_binding_id: str,
     runtime_id: str,
     servant_persona_id: str,
+    ledger_pnl: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Extract per-symbol position records from a binding telemetry summary payload."""
     if not isinstance(telemetry_summary, Mapping):
+        return {}
+    resolved_ledger = (
+        ledger_pnl
+        if isinstance(ledger_pnl, Mapping)
+        else read_agora_ledger_pnl_facts(
+            telemetry_summary,
+            expected_runtime_id=runtime_id or None,
+            expected_binding_id=runtime_binding_id or None,
+            expected_capital_pool_id=capital_pool_id or None,
+            expected_persona_id=servant_persona_id or None,
+        )
+    )
+    if (
+        resolved_ledger.get("scope_mismatch")
+        or resolved_ledger.get("ledger_book_refused")
+        or telemetry_summary.get("positions_source") == "ledger_book_unavailable"
+    ):
         return {}
     perf = (
         telemetry_summary.get("performance_telemetry")
@@ -441,8 +485,9 @@ def _extract_telemetry_positions(
             if item.get("mark_price") is not None
             else (item.get("last_price") if item.get("last_price") is not None else item.get("market_price"))
         )
-        unrealized_pnl = _opt_float(item.get("unrealized_pnl"))
-        realized_pnl = _opt_float(item.get("realized_pnl"))
+        realized_pnl, unrealized_pnl = resolve_ledger_position_pnl(item, resolved_ledger)
+        pnl_status = "available" if resolved_ledger.get("available") else "unavailable"
+        pnl_unavailable_reason = resolved_ledger.get("reason")
         direction = _clean(item.get("direction") or item.get("side")).lower()
         if not direction:
             direction = "long" if qty > 0 else ("short" if qty < 0 else "flat")
@@ -455,6 +500,8 @@ def _extract_telemetry_positions(
             "mark_price": mark_price,
             "unrealized_pnl": unrealized_pnl,
             "realized_pnl": realized_pnl,
+            "pnl_status": pnl_status,
+            "pnl_unavailable_reason": pnl_unavailable_reason,
             "fill_count": int(item.get("fill_count") or 0),
             "last_fill_price": _opt_float(item.get("last_fill_price")) or avg_price,
             "last_filled_at": _clean(item.get("last_filled_at") or item.get("updated_at")) or None,
@@ -486,6 +533,7 @@ def _derive_positions_from_fills(
     runtime_binding_id: str,
     runtime_id: str,
     servant_persona_id: str,
+    ledger_pnl_unavailable_reason: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Combine binding telemetry positions with the trader's paper fills."""
     merged: Dict[str, Dict[str, Any]] = {
@@ -574,8 +622,10 @@ def _derive_positions_from_fills(
                 "direction": direction,
                 "avg_entry_price": avg_entry,
                 "mark_price": acc["last_fill_price"],
-                "unrealized_pnl": 0.0 if acc["last_fill_price"] is not None else None,
+                "unrealized_pnl": None,
                 "realized_pnl": None,
+                "pnl_status": "unavailable",
+                "pnl_unavailable_reason": ledger_pnl_unavailable_reason or "ledger_book_unavailable",
                 "fill_count": int(acc["fill_count"]),
                 "last_fill_price": acc["last_fill_price"],
                 "last_filled_at": acc["last_filled_at"],
@@ -1430,12 +1480,30 @@ def build_trader_paper_book_readback(
                 }
             )
 
+    starting_capital = (provisioned_book or {}).get("starting_capital")
+    starting_receipt = starting_capital if isinstance(starting_capital, Mapping) else {}
+    binding = (provisioned_book or {}).get("runtime_binding")
+    binding = binding if isinstance(binding, Mapping) else {}
+    expected_currency = _clean(starting_receipt.get("currency") or (provisioned_book or {}).get("currency")) or "TWD"
+
+    ledger_pnl = read_agora_ledger_pnl_facts(
+        telemetry_summary,
+        expected_tenant_id=clean_tenant,
+        expected_runtime_id=active_runtime_id,
+        expected_binding_id=active_runtime_binding_id,
+        expected_capital_pool_id=active_capital_pool_id,
+        expected_persona_id=active_servant_persona_id,
+        expected_currency=expected_currency,
+        snapshot_at=now_iso,
+    )
+
     telemetry_positions = _extract_telemetry_positions(
         telemetry_summary,
         capital_pool_id=active_capital_pool_id,
         runtime_binding_id=active_runtime_binding_id,
         runtime_id=active_runtime_id,
         servant_persona_id=active_servant_persona_id,
+        ledger_pnl=ledger_pnl,
     )
     positions = _derive_positions_from_fills(
         fills,
@@ -1444,35 +1512,53 @@ def build_trader_paper_book_readback(
         runtime_binding_id=active_runtime_binding_id,
         runtime_id=active_runtime_id,
         servant_persona_id=active_servant_persona_id,
+        ledger_pnl_unavailable_reason=ledger_pnl.get("reason"),
     )
 
+    telem_available = bool(telemetry_resp.get("available")) and not ledger_pnl["scope_mismatch"]
+    telem_unavailable_reason = (
+        ledger_pnl["reason"]
+        if ledger_pnl["scope_mismatch"]
+        else (
+            telemetry_resp.get("unavailable_reason")
+            or (ledger_pnl["reason"] if telemetry_resp.get("available") and not ledger_pnl["available"] else None)
+        )
+    )
+    telem_status = (
+        "unavailable"
+        if ledger_pnl["scope_mismatch"]
+        else (
+            _clean((telemetry_summary or {}).get("status") or (telemetry_summary or {}).get("state"))
+            or ("active" if telemetry_resp.get("available") else "paper_book_bound")
+        )
+    )
     telemetry_block: Dict[str, Any] = {
         "runtime_id": active_runtime_id,
         "runtime_binding_id": active_runtime_binding_id,
         "capital_pool_id": active_capital_pool_id,
-        "available": bool(telemetry_resp.get("available")),
+        "available": telem_available,
         "source": _clean(telemetry_resp.get("source")) or "unconfigured",
-        "unavailable_reason": telemetry_resp.get("unavailable_reason"),
+        "unavailable_reason": telem_unavailable_reason,
         "last_event_at": (
             _clean((telemetry_summary or {}).get("last_event_at"))
             or _clean((telemetry_summary or {}).get("updated_at"))
             or None
         ),
         "last_heartbeat_at": _clean((telemetry_summary or {}).get("last_heartbeat_at")) or None,
-        "status": _clean((telemetry_summary or {}).get("status") or (telemetry_summary or {}).get("state"))
-        or ("active" if telemetry_resp.get("available") else "paper_book_bound"),
-        "equity": _opt_float((telemetry_summary or {}).get("equity")),
-        "cash": _opt_float((telemetry_summary or {}).get("cash")),
-        "realized_pnl": _opt_float((telemetry_summary or {}).get("realized_pnl")),
-        "unrealized_pnl": _opt_float((telemetry_summary or {}).get("unrealized_pnl")),
+        "status": telem_status,
+        "equity": ledger_pnl["equity"],
+        "cash": ledger_pnl["cash"],
+        "pnl": ledger_pnl["pnl"],
+        "realized_pnl": ledger_pnl["realized_pnl"],
+        "unrealized_pnl": ledger_pnl["unrealized_pnl"],
+        "currency": ledger_pnl["currency"],
+        "ledger_revision": ledger_pnl["ledger_revision"],
+        "ledger_pnl_status": ledger_pnl["status"],
+        "ledger_pnl_unavailable_reason": ledger_pnl["reason"],
+        "unavailable_reasons": dict(ledger_pnl["unavailable_reasons"]),
         "position_count": len(positions),
         "fill_count": len(fills),
     }
-
-    starting_capital = (provisioned_book or {}).get("starting_capital")
-    starting_receipt = starting_capital if isinstance(starting_capital, Mapping) else {}
-    binding = (provisioned_book or {}).get("runtime_binding")
-    binding = binding if isinstance(binding, Mapping) else {}
 
     paper_book_summary: Dict[str, Any] = {
         "tenant_id": clean_tenant,
@@ -1488,7 +1574,7 @@ def build_trader_paper_book_readback(
             (starting_receipt.get("amount") if starting_receipt else starting_capital)
             or DEFAULT_TRADER_PAPER_STARTING_CAPITAL
         ),
-        "currency": _clean(starting_receipt.get("currency") or (provisioned_book or {}).get("currency")) or "TWD",
+        "currency": expected_currency,
         **trader_paper_book_binding_state(binding),
         "execution_observation_kind": PAPER_PROXY_OBSERVATION_KIND,
         "execution_display_label": PAPER_PROXY_DISPLAY_LABEL,
