@@ -959,6 +959,43 @@ def _observation_matches_account_scope(
     return True
 
 
+def _non_negative_int(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _mark_matches_scope_and_cutoff(
+    mark: Any,
+    *,
+    tenant_id: str = "",
+    runtime_id: str = "",
+    capital_pool_id: str = "",
+    persona_id: str = "",
+    binding_id: str = "",
+    allowed_binding_ids: Optional[Set[str]] = None,
+    snapshot_dt: Optional[datetime] = None,
+) -> bool:
+    """Return True iff a mark entry matches account scope and does not exceed snapshot_dt."""
+    if not _observation_matches_account_scope(
+        mark,
+        tenant_id=tenant_id,
+        runtime_id=runtime_id,
+        capital_pool_id=capital_pool_id,
+        persona_id=persona_id,
+        binding_id=binding_id,
+        allowed_binding_ids=allowed_binding_ids,
+    ):
+        return False
+    if snapshot_dt is not None:
+        raw_mark_at = mark.get("as_of") or mark.get("mark_as_of") or mark.get("at")
+        if raw_mark_at not in (None, ""):
+            mark_at = parse_rfc3339(raw_mark_at)
+            if mark_at is None or mark_at > snapshot_dt:
+                return False
+    return True
+
+
 def _agora_mark_valuation_identity(raw_marks: Any) -> Any:
     """Reduce mark_refs to a provenance-free valuation tuple."""
     if raw_marks is None or raw_marks == []:
@@ -975,7 +1012,8 @@ def _agora_mark_valuation_identity(raw_marks: Any) -> Any:
         price_key = (0, round(float(price_num), 6)) if price_num is not None else (1, repr(mark.get("price")))
         as_of_dt = parse_rfc3339(mark.get("as_of"))
         as_of_key = (0, iso_z(as_of_dt)) if as_of_dt is not None else (1, _clean_ledger_id(mark.get("as_of")))
-        curr_key = normalize_iso_currency(mark.get("quote_currency") or mark.get("currency"))
+        curr_val = normalize_iso_currency(mark.get("quote_currency") or mark.get("currency"))
+        curr_key = (0, curr_val) if curr_val is not None else (1, "")
         normalized.add((0, raw_symbol, price_key, as_of_key, curr_key))
     return tuple(sorted(normalized))
 
@@ -1111,6 +1149,15 @@ def _resolve_raw_telemetry_currency(
     )
 
     filtered_raw: Dict[str, Any] = dict(raw)
+    mark_scope_kwargs: Dict[str, Any] = {
+        "tenant_id": clean_tenant,
+        "runtime_id": clean_runtime,
+        "capital_pool_id": clean_pool,
+        "persona_id": clean_persona,
+        "binding_id": clean_bid,
+        "allowed_binding_ids": effective_allowed_bindings,
+        "snapshot_dt": snapshot_dt,
+    }
     raw_obs = raw.get("quarter_equity_observations")
     if isinstance(raw_obs, list):
         filtered_obs: List[Any] = []
@@ -1129,8 +1176,38 @@ def _resolve_raw_telemetry_currency(
                 obs_at = parse_rfc3339(obs.get("as_of"))
                 if obs_at is None or obs_at > snapshot_dt:
                     continue
+            if isinstance(obs.get("mark_refs"), list):
+                obs = {
+                    **obs,
+                    "mark_refs": [
+                        ref
+                        for ref in obs["mark_refs"]
+                        if _mark_matches_scope_and_cutoff(ref, **mark_scope_kwargs)
+                    ],
+                }
             filtered_obs.append(obs)
         filtered_raw["quarter_equity_observations"] = filtered_obs
+
+    filtered_marks_map: Dict[Any, Any] = {}
+    raw_marks_map = raw.get("_marks_by_symbol")
+    if isinstance(raw_marks_map, Mapping):
+        filtered_marks_map = {
+            sym: mark
+            for sym, mark in raw_marks_map.items()
+            if _mark_matches_scope_and_cutoff(mark, **mark_scope_kwargs)
+        }
+        filtered_raw["_marks_by_symbol"] = filtered_marks_map
+
+    filtered_mark_refs: List[Any] = []
+    raw_mark_refs = raw.get("mark_refs")
+    if isinstance(raw_mark_refs, list):
+        filtered_mark_refs = [
+            ref
+            for ref in raw_mark_refs
+            if _mark_matches_scope_and_cutoff(ref, **mark_scope_kwargs)
+        ]
+        filtered_raw["mark_refs"] = filtered_mark_refs
+
     if effective_allowed_bindings:
         filtered_raw["paper_account_lineage_binding_ids"] = sorted(effective_allowed_bindings)
     raw_last_fill = raw.get("last_fill")
@@ -1193,26 +1270,13 @@ def _resolve_raw_telemetry_currency(
     for candidate in (raw_summary.get("pnl_currency"), raw_summary.get("currency")):
         _add_curr(candidate)
 
-    raw_marks_map = raw.get("_marks_by_symbol")
-    if isinstance(raw_marks_map, Mapping):
-        for mark in raw_marks_map.values():
-            if not _observation_matches_account_scope(
-                mark,
-                tenant_id=clean_tenant,
-                runtime_id=clean_runtime,
-                capital_pool_id=clean_pool,
-                persona_id=clean_persona,
-                binding_id=clean_bid,
-                allowed_binding_ids=effective_allowed_bindings,
-            ):
-                continue
-            _add_curr(mark.get("quote_currency"))
-            _add_curr(mark.get("currency"))
+    for mark in filtered_marks_map.values():
+        _add_curr(mark.get("quote_currency"))
+        _add_curr(mark.get("currency"))
 
-    for ref in raw.get("mark_refs") or []:
-        if isinstance(ref, Mapping):
-            _add_curr(ref.get("quote_currency"))
-            _add_curr(ref.get("currency"))
+    for ref in filtered_mark_refs:
+        _add_curr(ref.get("quote_currency"))
+        _add_curr(ref.get("currency"))
 
     for pos in collect_all_telemetry_position_records(raw, facts):
         if _clean_ledger_id(pos.get("pnl_currency_status")).lower() == "mixed":
@@ -1269,7 +1333,7 @@ def _resolve_raw_telemetry_currency(
             if _add_curr(candidate):
                 has_explicit_override = True
         for ref in latest_obs.get("mark_refs") or []:
-            if isinstance(ref, Mapping):
+            if _mark_matches_scope_and_cutoff(ref, **mark_scope_kwargs):
                 _add_curr(ref.get("quote_currency"))
                 _add_curr(ref.get("currency"))
 
@@ -1600,18 +1664,49 @@ def read_agora_ledger_pnl_facts(
         unavail_curr_status = raw_currency_status
         unavail_curr_reason = raw_currency_reason
 
-    valuation_pnl_num = finite_number(latest_obs.get("pnl")) if latest_obs else None
-    initial_cash = finite_number(latest_obs.get("initial_cash")) if latest_obs else None
-    equity_num = finite_number(latest_obs.get("equity")) if latest_obs else None
-    if valuation_pnl_num is None and not obs_conflict_reason:
-        raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
-        if snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
-            valuation_pnl_num = finite_number(raw.get("pnl"))
-            if valuation_pnl_num is not None:
-                initial_cash = finite_number(raw.get("initial_cash"))
-                equity_num = finite_number(raw.get("portfolio_value") or raw.get("equity"))
-                if equity_num is None and initial_cash is not None and initial_cash > 0:
-                    equity_num = round(initial_cash + valuation_pnl_num, 6)
+    valuation_obs: Optional[Dict[str, Any]] = latest_obs
+    valuation_fill_count_reason: Optional[str] = None
+    raw_facts_fill_count = (
+        _non_negative_int(raw_facts.get("fill_count"))
+        if isinstance(raw_facts, Mapping)
+        else None
+    )
+    effective_ledger_fill_count = (
+        raw_facts_fill_count
+        if raw_facts_fill_count is not None
+        else _non_negative_int(raw.get("ledger_fill_count"))
+    )
+    if valuation_obs is not None and effective_ledger_fill_count is not None:
+        obs_fc = _non_negative_int(valuation_obs.get("fill_count"))
+        if obs_fc is None or obs_fc != effective_ledger_fill_count:
+            valuation_obs = None
+            valuation_fill_count_reason = "valuation_fill_count_mismatch"
+
+    valuation_pnl_num = finite_number(valuation_obs.get("pnl")) if valuation_obs else None
+    initial_cash = finite_number(valuation_obs.get("initial_cash")) if valuation_obs else None
+    equity_num = finite_number(valuation_obs.get("equity")) if valuation_obs else None
+    if valuation_pnl_num is None and not obs_conflict_reason and not valuation_fill_count_reason:
+        raw_metrics = raw.get("metrics") if isinstance(raw.get("metrics"), Mapping) else {}
+        raw_pnl_fc_val = (
+            raw.get("pnl_fill_count")
+            if "pnl_fill_count" in raw
+            else raw_metrics.get("fill_count")
+        )
+        raw_pnl_fc_mismatch = False
+        if effective_ledger_fill_count is not None and raw_pnl_fc_val is not None:
+            norm_raw_pnl_fc = _non_negative_int(raw_pnl_fc_val)
+            if norm_raw_pnl_fc is None or norm_raw_pnl_fc != effective_ledger_fill_count:
+                raw_pnl_fc_mismatch = True
+                valuation_fill_count_reason = "valuation_fill_count_mismatch"
+        if not raw_pnl_fc_mismatch:
+            raw_pnl_at = parse_rfc3339(raw.get("pnl_at") or raw.get("pnl_as_of"))
+            if snapshot_dt is None or raw_pnl_at is None or raw_pnl_at <= snapshot_dt:
+                valuation_pnl_num = finite_number(raw.get("pnl"))
+                if valuation_pnl_num is not None:
+                    initial_cash = finite_number(raw.get("initial_cash"))
+                    equity_num = finite_number(raw.get("portfolio_value") or raw.get("equity"))
+                    if equity_num is None and initial_cash is not None and initial_cash > 0:
+                        equity_num = round(initial_cash + valuation_pnl_num, 6)
     if initial_cash is not None and initial_cash <= 0:
         initial_cash = None
     valuation_pnl = (
@@ -1856,7 +1951,9 @@ def read_agora_ledger_pnl_facts(
         valuation_unavail_reason: Optional[str] = None
     else:
         unrealized_pnl = None
-        valuation_unavail_reason = valuation_failure_code or "missing_pnl"
+        valuation_unavail_reason = (
+            valuation_fill_count_reason or valuation_failure_code or "missing_pnl"
+        )
         unavailable_reasons["unrealized_pnl"] = valuation_unavail_reason
         unavailable_reasons["pnl"] = valuation_unavail_reason
 
@@ -1868,7 +1965,7 @@ def read_agora_ledger_pnl_facts(
         if raw_initial is not None and raw_initial > 0:
             initial_cash = raw_initial
 
-    cash, cash_reason = _extract_ledger_cash(raw, latest_obs, equity_num, initial_cash)
+    cash, cash_reason = _extract_ledger_cash(raw, valuation_obs, equity_num, initial_cash)
     if cash is None:
         facts_cash = finite_number(facts.get("cash"))
         if facts_cash is not None:
@@ -1877,14 +1974,11 @@ def read_agora_ledger_pnl_facts(
         unavailable_reasons["cash"] = cash_reason
 
     if equity_num is None:
-        unavailable_reasons["equity"] = "missing_portfolio_value"
+        unavailable_reasons["equity"] = (
+            valuation_fill_count_reason or "missing_portfolio_value"
+        )
 
-    raw_fill_count = facts.get("fill_count")
-    fill_count = (
-        raw_fill_count
-        if isinstance(raw_fill_count, int) and not isinstance(raw_fill_count, bool) and raw_fill_count >= 0
-        else None
-    )
+    fill_count = _non_negative_int(facts.get("fill_count"))
 
     is_available = valuation_unavail_reason is None
     return {
