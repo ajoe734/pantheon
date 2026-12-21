@@ -1235,6 +1235,27 @@ def _raw_pnl_matches_observation_facts(
     return True
 
 
+def _open_position_mark_keys(raw: Mapping[str, Any]) -> Optional[Set[str]]:
+    """Return lookup keys for open ledger/projected positions, or None if unavailable."""
+    book = raw.get("ledger_book") if isinstance(raw.get("ledger_book"), Mapping) else None
+    facts = book.get("account_facts") if isinstance(book, Mapping) and isinstance(book.get("account_facts"), Mapping) else None
+    if isinstance(facts, Mapping) and isinstance(facts.get("positions"), list):
+        pos_list = facts["positions"]
+    elif isinstance(raw.get("positions"), list):
+        pos_list = raw["positions"]
+    else:
+        return None
+    open_keys: Set[str] = set()
+    for row in pos_list:
+        if not isinstance(row, Mapping):
+            return None
+        raw_qty = row.get("quantity") if row.get("quantity") is not None else row.get("net_quantity")
+        qty = finite_number(raw_qty)
+        if qty is None or abs(qty) > 1e-12:
+            open_keys.update(_position_lookup_keys(row))
+    return open_keys
+
+
 def _raw_pnl_is_after_cutoff(
     raw: Mapping[str, Any],
     snapshot_dt: Optional[datetime],
@@ -1300,14 +1321,16 @@ def _raw_pnl_is_after_cutoff(
             return raw_pnl_at_dt, True
 
         raw_pnl_bid = _clean_ledger_id(raw.get("pnl_binding_id"))
-        mark_candidates: List[Any] = []
-        raw_marks_map = raw.get("_marks_by_symbol")
-        if isinstance(raw_marks_map, Mapping):
-            mark_candidates.extend(raw_marks_map.values())
-        raw_mark_refs = raw.get("mark_refs")
-        if isinstance(raw_mark_refs, list):
-            mark_candidates.extend(raw_mark_refs)
-        for mark in mark_candidates:
+        open_pos_keys = _open_position_mark_keys(raw)
+
+        def _mark_taints_unpaired_scalar(
+            mark: Any,
+            *,
+            mark_keys: Set[str],
+            require_open_match: bool,
+        ) -> bool:
+            if not isinstance(mark, Mapping):
+                return False
             if not _observation_matches_account_scope(
                 mark,
                 tenant_id=tenant_id,
@@ -1317,18 +1340,91 @@ def _raw_pnl_is_after_cutoff(
                 binding_id=binding_id,
                 allowed_binding_ids=allowed_binding_ids,
             ):
-                continue
+                return False
             mark_bid = _clean_ledger_id(mark.get("runtime_binding_id") or mark.get("binding_id"))
             if raw_pnl_bid and mark_bid and raw_pnl_bid != mark_bid:
-                continue
+                return False
             mark_at_val = next((mark.get(k) for k in _MARK_TIME_KEYS if mark.get(k) not in (None, "")), None)
             mark_at_dt = parse_rfc3339(mark_at_val) if mark_at_val is not None else None
+            if mark_at_dt is None or mark_at_dt > raw_pnl_at_dt:
+                return False
             if (
-                mark_at_dt is not None
-                and mark_at_dt == raw_pnl_at_dt
-                and _mark_entry_cutoff_reason(mark, snapshot_dt)[0] is not None
+                require_open_match
+                and open_pos_keys
+                and mark_keys
+                and mark_keys.isdisjoint(open_pos_keys)
+                and mark_at_dt < raw_pnl_at_dt
             ):
-                return raw_pnl_at_dt, True
+                return False
+            return _mark_entry_cutoff_reason(mark, snapshot_dt)[0] is not None
+
+        raw_marks_map = raw.get("_marks_by_symbol")
+        if isinstance(raw_marks_map, Mapping):
+            for mark_key, mark in raw_marks_map.items():
+                if not isinstance(mark, Mapping):
+                    continue
+                mark_keys = {
+                    k
+                    for k in (
+                        _clean_ledger_id(mark_key),
+                        _clean_ledger_id(mark.get("symbol")),
+                        _clean_ledger_id(mark.get("instrument_id")),
+                    )
+                    if k
+                }
+                if _mark_taints_unpaired_scalar(mark, mark_keys=mark_keys, require_open_match=True):
+                    return raw_pnl_at_dt, True
+
+        raw_mark_refs = raw.get("mark_refs")
+        if isinstance(raw_mark_refs, list):
+            for mark in raw_mark_refs:
+                if not isinstance(mark, Mapping):
+                    continue
+                mark_keys = {
+                    k
+                    for k in (
+                        _clean_ledger_id(mark.get("symbol")),
+                        _clean_ledger_id(mark.get("instrument_id")),
+                    )
+                    if k
+                }
+                if _mark_taints_unpaired_scalar(mark, mark_keys=mark_keys, require_open_match=False):
+                    return raw_pnl_at_dt, True
+
+        raw_positions = raw.get("positions")
+        if isinstance(raw_positions, list):
+            for pos in raw_positions:
+                if not isinstance(pos, Mapping):
+                    continue
+                raw_qty = pos.get("quantity") if pos.get("quantity") is not None else pos.get("net_quantity")
+                qty = finite_number(raw_qty)
+                if qty is not None and abs(qty) <= 1e-12:
+                    continue
+                pos_keys = set(_position_lookup_keys(pos))
+                if _mark_taints_unpaired_scalar(pos, mark_keys=pos_keys, require_open_match=False):
+                    return raw_pnl_at_dt, True
+                nested_mark = pos.get("mark")
+                if isinstance(nested_mark, Mapping):
+                    inherited = {
+                        k: pos.get(k)
+                        for k in (
+                            "tenant_id",
+                            "runtime_id",
+                            "capital_pool_id",
+                            "pool_id",
+                            "persona_id",
+                            "servant_persona_id",
+                            "runtime_binding_id",
+                            "binding_id",
+                        )
+                        if pos.get(k) not in (None, "")
+                    }
+                    if _mark_taints_unpaired_scalar(
+                        {**inherited, **nested_mark},
+                        mark_keys=pos_keys,
+                        require_open_match=False,
+                    ):
+                        return raw_pnl_at_dt, True
 
     return raw_pnl_at_dt, False
 

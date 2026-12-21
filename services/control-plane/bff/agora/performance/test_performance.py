@@ -8453,3 +8453,491 @@ def test_review_r14_replayed_late_pnl_distinct_event_id_respects_cutoff() -> Non
     _mdd3, pm12_dd3, ti_dd3, rb_dd3 = _r2_run_all_readers(binding, raw_dd, snap="2026-12-12T03:00:00Z")
     _assert_account_available("6d_drawdown_snapshot_0300", pm12_dd3, ti_dd3, rb_dd3, unrealized=100.0, total=69.505, currency="TWD")
     _assert_pos_masked("6d_drawdown_snapshot_0300", pm12_dd3, ti_dd3, rb_dd3)
+
+
+def test_review_r15_unpaired_scalar_preceding_late_mark_respects_cutoff() -> None:
+    """PR #9103 R15: unpaired scalar PnL must respect late mark observed_at when mark as_of precedes pnl_as_of."""
+    import copy
+    from services.control_plane.bff.agora.performance.service import read_agora_ledger_pnl_facts
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+    from services.telemetry.test_runtime_summary_ledger_book import ROW_2330, heartbeat
+
+    tenant_id = "tenant-parity"
+    persona_id = "persona-parity"
+    pool_id = "pool-parity"
+    runtime_id = "rt-parity-1"
+    binding_id = "rb-parity-1"
+    binding = {
+        "runtime_id": runtime_id,
+        "runtime_binding_id": binding_id,
+        "persona_id": persona_id,
+        "capital_pool_id": pool_id,
+        "deployment_stage": "paper",
+        "status": "active",
+        "tenant_id": tenant_id,
+    }
+    row_abc = {
+        **ROW_2330,
+        "instrument_id": "eq:ABC",
+        "symbol": "ABC",
+        "normalised_underlying": "ABC",
+        "quantity": 10.0,
+        "average_entry_price": 2140.0,
+        "costs": 30.495,
+        "realized_pnl": 0.0,
+    }
+
+    def _new_store(*, with_pre_cutoff_fill_currency: bool = False) -> RuntimeSummaryProjectionStore:
+        store = RuntimeSummaryProjectionStore(None)
+        if with_pre_cutoff_fill_currency:
+            store.project_event(
+                {
+                    "event_id": "fill-r15-abc-1",
+                    "event_type": "paper_fill_simulated",
+                    "created_at": "2026-12-12T01:59:00Z",
+                    "tenant_id": tenant_id,
+                    "runtime_id": runtime_id,
+                    "capital_pool_id": pool_id,
+                    "persona_id": persona_id,
+                    "binding_id": binding_id,
+                    "deployment_stage": "paper",
+                    "environment": "paper",
+                    "metrics": {
+                        "symbol": "ABC",
+                        "fill_quantity": 10.0,
+                        "fill_price": 2140.0,
+                        "action": "buy",
+                        "submitted_to_broker": False,
+                    },
+                    "metadata": {
+                        "symbol": "ABC",
+                        "currency": "TWD",
+                        "ledger_fill_count": 1,
+                    },
+                }
+            )
+        hb = heartbeat(
+            {
+                "initial_cash": 100_000.0,
+                "cash": 78_569.505,
+                "fill_count": 1,
+                "ledger_revision": 5,
+                "realized_pnl": 0.0,
+                "total_costs": 30.495,
+                "positions": [dict(row_abc)],
+                "binding_lineage": [binding_id],
+                "turnover_by_session": {"2026-12-12": 21_400.0},
+                "unavailable_reason": None,
+            },
+            n=1,
+            at="2026-12-12T02:00:00Z",
+            binding=binding_id,
+        )
+        hb.update(
+            tenant_id=tenant_id,
+            runtime_id=runtime_id,
+            capital_pool_id=pool_id,
+            persona_id=persona_id,
+        )
+        store.project_event(hb)
+        return store
+
+    def _project_open_pnl(
+        store: RuntimeSummaryProjectionStore,
+        *,
+        ev_id: str,
+        at: str,
+        price: float,
+        pnl: float,
+        currency: str,
+        mark_as_of: str | None = None,
+        mark_observed_at: str | None = None,
+        pnl_as_of: str | None = None,
+        source_ref: str | None = None,
+        event_type: str = "pnl_snapshot",
+        symbol: str = "ABC",
+        include_metrics: bool = True,
+    ) -> None:
+        mark_ref: dict[str, object] = {
+            "symbol": symbol,
+            "price": price,
+            "as_of": mark_as_of or at,
+            "source_ref": source_ref if source_ref is not None else f"bars:{ev_id}",
+            "quote_currency": currency,
+        }
+        if mark_observed_at is not None:
+            mark_ref["observed_at"] = mark_observed_at
+        metrics_payload: dict[str, object] = (
+            {
+                "pnl": pnl,
+                "portfolio_value": 100_000.0 + pnl,
+                "cash": 78_569.505,
+                "initial_cash": 100_000.0,
+                "fill_count": 1,
+                "pnl_period_start_at": "2026-10-01T00:00:00Z",
+                "valuation_mark_count": 1,
+                "pnl_currency": currency,
+            }
+            if include_metrics
+            else {}
+        )
+        store.project_event(
+            {
+                "event_id": ev_id,
+                "event_type": event_type,
+                "created_at": at,
+                "pnl_as_of": pnl_as_of or at,
+                "tenant_id": tenant_id,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "persona_id": persona_id,
+                "binding_id": binding_id,
+                "deployment_stage": "paper",
+                "environment": "paper",
+                "metrics": metrics_payload,
+                "metadata": {
+                    "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "mark_refs": [mark_ref],
+                },
+            }
+        )
+
+    def _get_raw(store: RuntimeSummaryProjectionStore) -> dict:
+        raw = store.get(runtime_id, tenant_id=tenant_id)
+        assert raw is not None
+        return raw
+
+    def _assert_account_available(
+        label: str,
+        pm12_resp: dict,
+        ti: dict,
+        rb: dict,
+        *,
+        unrealized: float,
+        total: float,
+        currency: str = "TWD",
+    ) -> None:
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = rb["binding_telemetry"]
+        for reader_label, status, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "available", f"{label}/{reader_label}: status={status}"
+            assert curr == currency, f"{label}/{reader_label}: curr={curr}"
+            assert rp == -30.495, f"{label}/{reader_label}: rp={rp}"
+            assert up == unrealized, f"{label}/{reader_label}: up={up}"
+            assert tp == total, f"{label}/{reader_label}: tp={tp}"
+
+    def _assert_account_unavailable(
+        label: str,
+        pm12_resp: dict,
+        ti: dict,
+        rb: dict,
+        *,
+        expected_reason: str,
+        expected_currency: str | None,
+        expected_realized: float | None,
+    ) -> None:
+        pm_sum = pm12_resp["data"]["summary"]
+        bt = rb["binding_telemetry"]
+        for reader_label, status, reason, curr, rp, up, tp in (
+            ("pm12", pm_sum["ledger_pnl_status"], pm_sum["ledger_pnl_unavailable_reason"], pm_sum["currency"], pm_sum["realized_pnl"], pm_sum["unrealized_pnl"], pm_sum["total_pnl"]),
+            ("provider", ti["ledger_pnl_status"], ti["ledger_pnl_unavailable_reason"], ti["currency"], ti["realized_pnl"], ti["unrealized_pnl"], ti["pnl"]),
+            ("readback", bt["ledger_pnl_status"], bt["ledger_pnl_unavailable_reason"], bt["currency"], bt["realized_pnl"], bt["unrealized_pnl"], bt["pnl"]),
+        ):
+            assert status == "unavailable", f"{label}/{reader_label}: status={status}"
+            assert reason == expected_reason, f"{label}/{reader_label}: reason={reason}"
+            assert curr == expected_currency, f"{label}/{reader_label}: curr={curr}"
+            assert rp == expected_realized, f"{label}/{reader_label}: rp={rp}"
+            assert up is None and tp is None, f"{label}/{reader_label}: leaked ({up}, {tp})"
+
+    def _assert_pos_masked(
+        label: str,
+        pm12_resp: dict,
+        ti: dict,
+        rb: dict,
+        *,
+        expected_reason: str = "mark_after_snapshot_cutoff",
+        expected_realized: float | None = -30.495,
+        expected_currency: str | None = "TWD",
+    ) -> None:
+        pm_sum = pm12_resp["data"]["summary"]
+        pm_inst = pm_sum["instrument_breakdown"][0]
+        ti_pos = ti["positions"][0]
+        rb_pos = rb["positions"][0]
+        assert pm_inst["ledger_pnl_status"] == "unavailable", f"{label}/pm12_pos: status={pm_inst['ledger_pnl_status']}"
+        assert pm_inst["ledger_pnl_unavailable_reason"] == expected_reason, f"{label}/pm12_pos: reason={pm_inst['ledger_pnl_unavailable_reason']}"
+        assert pm_inst["realized_pnl"] == expected_realized, f"{label}/pm12_pos: rp={pm_inst['realized_pnl']}"
+        assert pm_inst["unrealized_pnl"] is None, f"{label}/pm12_pos: up={pm_inst['unrealized_pnl']}"
+        assert pm_inst["total_pnl"] is None, f"{label}/pm12_pos: tp={pm_inst['total_pnl']}"
+        assert pm_inst["market_value"] is None, f"{label}/pm12_pos: mv={pm_inst['market_value']}"
+        assert pm_inst["currency"] == expected_currency, f"{label}/pm12_pos: curr={pm_inst['currency']}"
+        assert ti_pos["pnl_status"] == "unavailable", f"{label}/provider_pos: status={ti_pos['pnl_status']}"
+        assert ti_pos["pnl_unavailable_reason"] == expected_reason, f"{label}/provider_pos: reason={ti_pos['pnl_unavailable_reason']}"
+        assert ti_pos["realized_pnl"] == expected_realized, f"{label}/provider_pos: rp={ti_pos['realized_pnl']}"
+        assert ti_pos["unrealized_pnl"] is None, f"{label}/provider_pos: up={ti_pos['unrealized_pnl']}"
+        assert ti_pos["mark_price"] is None, f"{label}/provider_pos: mark_price={ti_pos['mark_price']}"
+        assert ti_pos["mark_as_of"] is None, f"{label}/provider_pos: mark_as_of={ti_pos['mark_as_of']}"
+        assert rb_pos["pnl_status"] == "unavailable", f"{label}/readback_pos: status={rb_pos['pnl_status']}"
+        assert rb_pos["pnl_unavailable_reason"] == expected_reason, f"{label}/readback_pos: reason={rb_pos['pnl_unavailable_reason']}"
+        assert rb_pos["realized_pnl"] == expected_realized, f"{label}/readback_pos: rp={rb_pos['realized_pnl']}"
+        assert rb_pos["unrealized_pnl"] is None, f"{label}/readback_pos: up={rb_pos['unrealized_pnl']}"
+        assert rb_pos["mark_price"] is None, f"{label}/readback_pos: mark_price={rb_pos['mark_price']}"
+
+    # 1. Full 24-case matrix: (drawdown_snapshot, pnl_snapshot) x (TWD, USD) x mark (02:19, 02:20) x (early_late, late_early, late_only)
+    early_twd = dict(
+        ev_id="pnl-r15-early-0201",
+        at="2026-12-12T02:01:00Z",
+        price=2150.0,
+        pnl=69.505,
+        currency="TWD",
+        source_ref="bars:r15-early-0201",
+    )
+    for event_type in ("drawdown_snapshot", "pnl_snapshot"):
+        for currency in ("TWD", "USD"):
+            for mark_as_of in ("2026-12-12T02:19:00Z", "2026-12-12T02:20:00Z"):
+                late_ev = dict(
+                    ev_id=f"pnl-r15-{event_type}-{currency}-{mark_as_of[11:16]}",
+                    at="2026-12-12T04:00:00Z",
+                    pnl_as_of="2026-12-12T02:20:00Z",
+                    price=2200.0,
+                    pnl=569.505,
+                    currency=currency,
+                    mark_as_of=mark_as_of,
+                    mark_observed_at="2026-12-12T04:00:00Z",
+                    source_ref=f"bars:r15-late-{currency}-{mark_as_of[11:16]}",
+                    event_type=event_type,
+                )
+                for seq_name, events in (
+                    ("early_late", (early_twd, late_ev)),
+                    ("late_early", (late_ev, early_twd)),
+                    ("late_only", (late_ev,)),
+                ):
+                    label = f"{event_type}_{currency}_{mark_as_of[11:16]}_{seq_name}"
+                    store = _new_store(with_pre_cutoff_fill_currency=False)
+                    for ev in events:
+                        _project_open_pnl(store, **ev)
+                    raw = _get_raw(store)
+
+                    # Pre-cutoff: 03:00Z
+                    facts_3 = read_agora_ledger_pnl_facts(raw, snapshot_at="2026-12-12T03:00:00Z")
+                    assert facts_3["_raw_pnl_after_cutoff"] is True, f"{label}_0300: expected _raw_pnl_after_cutoff=True"
+                    _m3, pm12_3, ti_3, rb_3 = _r2_run_all_readers(binding, raw, snap="2026-12-12T03:00:00Z")
+                    if seq_name in ("early_late", "late_early"):
+                        _assert_account_available(f"{label}_0300", pm12_3, ti_3, rb_3, unrealized=100.0, total=69.505, currency="TWD")
+                        _assert_pos_masked(f"{label}_0300", pm12_3, ti_3, rb_3)
+                    else:
+                        _assert_account_unavailable(f"{label}_0300", pm12_3, ti_3, rb_3, expected_reason="no_currency_fact", expected_currency=None, expected_realized=None)
+                        _assert_pos_masked(f"{label}_0300", pm12_3, ti_3, rb_3, expected_reason="no_currency_fact", expected_realized=None, expected_currency=None)
+
+                    # Post-cutoff control: 05:00Z
+                    _m5, pm12_5, ti_5, rb_5 = _r2_run_all_readers(binding, raw, snap="2026-12-12T05:00:00Z")
+                    if event_type == "pnl_snapshot":
+                        if currency == "TWD":
+                            _assert_account_available(f"{label}_0500", pm12_5, ti_5, rb_5, unrealized=600.0, total=569.505, currency="TWD")
+                            assert ti_5["positions"][0]["mark_price"] == 2200.0, f"{label}_0500/provider: mark"
+                            assert rb_5["positions"][0]["mark_price"] == 2200.0, f"{label}_0500/readback: mark"
+                        else:
+                            for rname, st, curr, rp, up, tp in (
+                                ("pm12", pm12_5["data"]["summary"]["ledger_pnl_status"], pm12_5["data"]["summary"]["currency"], pm12_5["data"]["summary"]["realized_pnl"], pm12_5["data"]["summary"]["unrealized_pnl"], pm12_5["data"]["summary"]["total_pnl"]),
+                                ("provider", ti_5["ledger_pnl_status"], ti_5["currency"], ti_5["realized_pnl"], ti_5["unrealized_pnl"], ti_5["pnl"]),
+                            ):
+                                assert (st, curr, rp, up, tp) == ("available", "USD", -30.495, 600.0, 569.505), f"{label}_0500/{rname}"
+                            bt5 = rb_5["binding_telemetry"]
+                            assert (bt5["ledger_pnl_status"], bt5["ledger_pnl_unavailable_reason"], bt5["currency"], bt5["realized_pnl"]) == ("unavailable", "currency_mismatch", None, None), f"{label}_0500/readback"
+                    else:
+                        if seq_name in ("early_late", "late_early"):
+                            if currency == "TWD":
+                                _assert_account_available(f"{label}_0500", pm12_5, ti_5, rb_5, unrealized=100.0, total=69.505, currency="TWD")
+                                assert ti_5["positions"][0]["mark_price"] == 2200.0, f"{label}_0500/provider: mark"
+                                assert rb_5["positions"][0]["mark_price"] == 2200.0, f"{label}_0500/readback: mark"
+                            else:
+                                _assert_account_unavailable(f"{label}_0500", pm12_5, ti_5, rb_5, expected_reason="mixed_currency_without_fx", expected_currency=None, expected_realized=None)
+                        else:
+                            if currency == "TWD":
+                                _assert_account_unavailable(f"{label}_0500", pm12_5, ti_5, rb_5, expected_reason="ledger_valuation_fill_count_unavailable", expected_currency="TWD", expected_realized=-30.495)
+                                assert ti_5["positions"][0]["mark_price"] == 2200.0, f"{label}_0500/provider: mark"
+                                assert rb_5["positions"][0]["mark_price"] == 2200.0, f"{label}_0500/readback: mark"
+                            else:
+                                for rname, st, reason, curr, rp, up, tp in (
+                                    ("pm12", pm12_5["data"]["summary"]["ledger_pnl_status"], pm12_5["data"]["summary"]["ledger_pnl_unavailable_reason"], pm12_5["data"]["summary"]["currency"], pm12_5["data"]["summary"]["realized_pnl"], pm12_5["data"]["summary"]["unrealized_pnl"], pm12_5["data"]["summary"]["total_pnl"]),
+                                    ("provider", ti_5["ledger_pnl_status"], ti_5["ledger_pnl_unavailable_reason"], ti_5["currency"], ti_5["realized_pnl"], ti_5["unrealized_pnl"], ti_5["pnl"]),
+                                ):
+                                    assert (st, reason, curr, rp, up, tp) == ("unavailable", "ledger_valuation_fill_count_unavailable", "USD", -30.495, None, None), f"{label}_0500/{rname}"
+                                bt5 = rb_5["binding_telemetry"]
+                                assert (bt5["ledger_pnl_status"], bt5["ledger_pnl_unavailable_reason"], bt5["currency"], bt5["realized_pnl"]) == ("unavailable", "currency_mismatch", None, None), f"{label}_0500/readback"
+
+    # 2. Late-only drawdown_snapshot WITH pre-cutoff TWD fill currency (TWD & USD, mark_as_of=02:19Z, pnl_as_of=02:20Z, observed_at=04:00Z)
+    for currency in ("TWD", "USD"):
+        store_fill = _new_store(with_pre_cutoff_fill_currency=True)
+        _project_open_pnl(
+            store_fill,
+            ev_id=f"pnl-r15-fill-{currency}",
+            at="2026-12-12T04:00:00Z",
+            pnl_as_of="2026-12-12T02:20:00Z",
+            price=2200.0,
+            pnl=569.505,
+            currency=currency,
+            mark_as_of="2026-12-12T02:19:00Z",
+            mark_observed_at="2026-12-12T04:00:00Z",
+            event_type="drawdown_snapshot",
+        )
+        raw_fill = _get_raw(store_fill)
+        _mf3, pm12_f3, ti_f3, rb_f3 = _r2_run_all_readers(binding, raw_fill, snap="2026-12-12T03:00:00Z")
+        _assert_account_unavailable(f"2_fill_{currency}_0300", pm12_f3, ti_f3, rb_f3, expected_reason="missing_pnl", expected_currency="TWD", expected_realized=-30.495)
+        _assert_pos_masked(f"2_fill_{currency}_0300", pm12_f3, ti_f3, rb_f3)
+        _mf5, pm12_f5, ti_f5, rb_f5 = _r2_run_all_readers(binding, raw_fill, snap="2026-12-12T05:00:00Z")
+        if currency == "TWD":
+            _assert_account_unavailable(f"2_fill_{currency}_0500", pm12_f5, ti_f5, rb_f5, expected_reason="ledger_valuation_fill_count_unavailable", expected_currency="TWD", expected_realized=-30.495)
+            assert ti_f5["positions"][0]["mark_price"] == 2200.0
+            assert rb_f5["positions"][0]["mark_price"] == 2200.0
+        else:
+            _assert_account_unavailable(f"2_fill_{currency}_0500", pm12_f5, ti_f5, rb_f5, expected_reason="mixed_currency_without_fx", expected_currency=None, expected_realized=None)
+
+    # 3a. Valid earlier drawdown_snapshot (02:01Z TWD) + later mark-only update (02:19Z observed 04:00Z USD, empty metrics)
+    store_earlier = _new_store(with_pre_cutoff_fill_currency=False)
+    _project_open_pnl(
+        store_earlier,
+        ev_id="pnl-r15-valid-0201",
+        at="2026-12-12T02:01:00Z",
+        pnl_as_of="2026-12-12T02:01:00Z",
+        price=2150.0,
+        pnl=69.505,
+        currency="TWD",
+        mark_as_of="2026-12-12T02:01:00Z",
+        mark_observed_at="2026-12-12T02:01:00Z",
+        event_type="drawdown_snapshot",
+    )
+    _project_open_pnl(
+        store_earlier,
+        ev_id="pnl-r15-mark-only-0219",
+        at="2026-12-12T04:00:00Z",
+        pnl_as_of="2026-12-12T04:00:00Z",
+        price=2200.0,
+        pnl=569.505,
+        currency="USD",
+        mark_as_of="2026-12-12T02:19:00Z",
+        mark_observed_at="2026-12-12T04:00:00Z",
+        event_type="drawdown_snapshot",
+        include_metrics=False,
+    )
+    raw_earlier = _get_raw(store_earlier)
+    facts_e3 = read_agora_ledger_pnl_facts(raw_earlier, snapshot_at="2026-12-12T03:00:00Z")
+    assert facts_e3["_raw_pnl_after_cutoff"] is False
+    assert facts_e3["currency"] == "TWD"
+    assert facts_e3["realized_pnl"] == -30.495
+    _me3, pm12_e3, ti_e3, rb_e3 = _r2_run_all_readers(binding, raw_earlier, snap="2026-12-12T03:00:00Z")
+    _assert_account_unavailable("3a_valid_earlier_0300", pm12_e3, ti_e3, rb_e3, expected_reason="ledger_valuation_fill_count_unavailable", expected_currency="TWD", expected_realized=-30.495)
+
+    # 3b. Valid pre-cutoff drawdown_snapshot (02:20Z, ABC mark 02:19Z observed 02:20Z TWD) + unrelated non-open XYZ mark (02:19Z observed 04:00Z USD)
+    store_unrel = _new_store(with_pre_cutoff_fill_currency=False)
+    _project_open_pnl(
+        store_unrel,
+        ev_id="pnl-r15-valid-0220",
+        at="2026-12-12T02:20:00Z",
+        pnl_as_of="2026-12-12T02:20:00Z",
+        price=2150.0,
+        pnl=69.505,
+        currency="TWD",
+        mark_as_of="2026-12-12T02:19:00Z",
+        mark_observed_at="2026-12-12T02:20:00Z",
+        event_type="drawdown_snapshot",
+    )
+    raw_unrel = copy.deepcopy(_get_raw(store_unrel))
+    raw_unrel["_marks_by_symbol"]["XYZ"] = {
+        "symbol": "XYZ",
+        "price": 100.0,
+        "as_of": "2026-12-12T02:19:00Z",
+        "observed_at": "2026-12-12T04:00:00Z",
+        "source_ref": "bars:xyz-late",
+        "binding_id": binding_id,
+        "quote_currency": "USD",
+    }
+    facts_u3 = read_agora_ledger_pnl_facts(raw_unrel, snapshot_at="2026-12-12T03:00:00Z")
+    assert facts_u3["_raw_pnl_after_cutoff"] is False
+    assert facts_u3["currency"] == "TWD"
+    assert facts_u3["realized_pnl"] == -30.495
+    _mu3, pm12_u3, ti_u3, rb_u3 = _r2_run_all_readers(binding, raw_unrel, snap="2026-12-12T03:00:00Z")
+    _assert_account_unavailable("3b_unrelated_xyz_0300", pm12_u3, ti_u3, rb_u3, expected_reason="ledger_valuation_fill_count_unavailable", expected_currency="TWD", expected_realized=-30.495)
+    assert pm12_u3["data"]["summary"]["instrument_breakdown"][0]["ledger_pnl_status"] == "available"
+    assert ti_u3["positions"][0]["mark_price"] == 2150.0
+    assert rb_u3["positions"][0]["mark_price"] == 2150.0
+
+    # 3c. Foreign-scope ABC mark in mark_refs (runtime_id=rt-other, as_of=02:19Z, observed_at=04:00Z, USD)
+    raw_foreign = copy.deepcopy(_get_raw(store_unrel))
+    raw_foreign["mark_refs"] = [
+        {
+            "symbol": "ABC",
+            "price": 9999.0,
+            "as_of": "2026-12-12T02:19:00Z",
+            "observed_at": "2026-12-12T04:00:00Z",
+            "source_ref": "bars:foreign-abc",
+            "runtime_id": "rt-other",
+            "binding_id": binding_id,
+            "quote_currency": "USD",
+        }
+    ]
+    facts_fr3 = read_agora_ledger_pnl_facts(raw_foreign, snapshot_at="2026-12-12T03:00:00Z")
+    assert facts_fr3["_raw_pnl_after_cutoff"] is False
+    assert facts_fr3["currency"] == "TWD"
+    assert facts_fr3["realized_pnl"] == -30.495
+    _mfr3, pm12_fr3, ti_fr3, rb_fr3 = _r2_run_all_readers(binding, raw_foreign, snap="2026-12-12T03:00:00Z")
+    _assert_account_unavailable("3c_foreign_mark_ref_0300", pm12_fr3, ti_fr3, rb_fr3, expected_reason="ledger_valuation_fill_count_unavailable", expected_currency="TWD", expected_realized=-30.495)
+    assert pm12_fr3["data"]["summary"]["instrument_breakdown"][0]["ledger_pnl_status"] == "available"
+    assert ti_fr3["positions"][0]["mark_price"] == 2150.0
+    assert rb_fr3["positions"][0]["mark_price"] == 2150.0
+
+    # 3d. Compact payload with _marks_by_symbol removed (late mark only on raw["positions"][0])
+    late_dd_usd = dict(
+        ev_id="pnl-r15-compact-usd",
+        at="2026-12-12T04:00:00Z",
+        pnl_as_of="2026-12-12T02:20:00Z",
+        price=2200.0,
+        pnl=569.505,
+        currency="USD",
+        mark_as_of="2026-12-12T02:19:00Z",
+        mark_observed_at="2026-12-12T04:00:00Z",
+        event_type="drawdown_snapshot",
+    )
+    store_cmp_early = _new_store(with_pre_cutoff_fill_currency=False)
+    _project_open_pnl(store_cmp_early, **early_twd)
+    _project_open_pnl(store_cmp_early, **late_dd_usd)
+    raw_cmp_early = copy.deepcopy(_get_raw(store_cmp_early))
+    raw_cmp_early.pop("_marks_by_symbol", None)
+    assert raw_cmp_early["positions"][0]["mark_as_of"] == "2026-12-12T02:19:00Z"
+    assert raw_cmp_early["positions"][0]["mark_observed_at"] == "2026-12-12T04:00:00Z"
+    _mce3, pm12_ce3, ti_ce3, rb_ce3 = _r2_run_all_readers(binding, raw_cmp_early, snap="2026-12-12T03:00:00Z")
+    _assert_account_available("3d_compact_early_late_0300", pm12_ce3, ti_ce3, rb_ce3, unrealized=100.0, total=69.505, currency="TWD")
+    _assert_pos_masked("3d_compact_early_late_0300", pm12_ce3, ti_ce3, rb_ce3)
+
+    store_cmp_only = _new_store(with_pre_cutoff_fill_currency=False)
+    _project_open_pnl(store_cmp_only, **late_dd_usd)
+    raw_cmp_only = copy.deepcopy(_get_raw(store_cmp_only))
+    raw_cmp_only.pop("_marks_by_symbol", None)
+    _mco3, pm12_co3, ti_co3, rb_co3 = _r2_run_all_readers(binding, raw_cmp_only, snap="2026-12-12T03:00:00Z")
+    _assert_account_unavailable("3d_compact_late_only_0300", pm12_co3, ti_co3, rb_co3, expected_reason="no_currency_fact", expected_currency=None, expected_realized=None)
+    _assert_pos_masked("3d_compact_late_only_0300", pm12_co3, ti_co3, rb_co3, expected_reason="no_currency_fact", expected_realized=None, expected_currency=None)
+
+    # 3e. Non-Z timezone offset (+08:00: 10:19==02:19Z, 10:20==02:20Z, 12:00==04:00Z)
+    store_tz = _new_store(with_pre_cutoff_fill_currency=False)
+    _project_open_pnl(store_tz, **early_twd)
+    _project_open_pnl(
+        store_tz,
+        ev_id="pnl-r15-tz-usd",
+        at="2026-12-12T12:00:00+08:00",
+        pnl_as_of="2026-12-12T10:20:00+08:00",
+        price=2200.0,
+        pnl=569.505,
+        currency="USD",
+        mark_as_of="2026-12-12T10:19:00+08:00",
+        mark_observed_at="2026-12-12T12:00:00+08:00",
+        event_type="drawdown_snapshot",
+    )
+    raw_tz = _get_raw(store_tz)
+    _mtz3, pm12_tz3, ti_tz3, rb_tz3 = _r2_run_all_readers(binding, raw_tz, snap="2026-12-12T03:00:00Z")
+    _assert_account_available("3e_tz_offset_0300", pm12_tz3, ti_tz3, rb_tz3, unrealized=100.0, total=69.505, currency="TWD")
+    _assert_pos_masked("3e_tz_offset_0300", pm12_tz3, ti_tz3, rb_tz3)
+    _mtz5, pm12_tz5, ti_tz5, rb_tz5 = _r2_run_all_readers(binding, raw_tz, snap="2026-12-12T05:00:00Z")
+    _assert_account_unavailable("3e_tz_offset_0500", pm12_tz5, ti_tz5, rb_tz5, expected_reason="mixed_currency_without_fx", expected_currency=None, expected_realized=None)
