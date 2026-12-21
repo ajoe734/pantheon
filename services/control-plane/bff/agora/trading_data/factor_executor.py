@@ -24,9 +24,8 @@ Runtime Budget (in-memory & ephemeral child processes only; 0 B/day persistent g
 from __future__ import annotations
 
 import asyncio
-import atexit
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
@@ -40,7 +39,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, TypeVar
 import weakref
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -354,6 +353,35 @@ class CancellationToken:
                 callback()
             except Exception:
                 pass
+
+
+_T = TypeVar("_T")
+
+
+async def await_cancellable(
+    work: Awaitable[_T], token: CancellationToken, *, profile: FactorExecutionProfile
+) -> _T:
+    """Preserve the sync owner's completion signal even under repeated task cancellation."""
+    future = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        token.cancel()
+        # The sync owner alone reaps the child and returns permits. Bound the
+        # caller's wait even if a foreign provider or thread pool stalls.
+        loop = asyncio.get_running_loop()
+        end = loop.time() + profile.total_deadline_seconds + profile.terminate_grace_seconds
+        while not future.done():
+            remaining = end - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait([future], timeout=remaining)
+            except asyncio.CancelledError:
+                continue  # another cancel must neither detach the owner nor reset the budget
+        # Discard any late failure without replacing the caller's cancellation.
+        future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        raise
 
 
 class FairnessCoordinator(Protocol):
@@ -674,32 +702,62 @@ def _read_exact_fd(
     deadline: float,
     cancel_token: Optional[CancellationToken],
     clock: Callable[[], float],
+    closed: threading.Event,
 ) -> Tuple[Optional[bytes], Optional[str]]:
     """Read exactly ``n`` bytes from ``fd`` respecting deadline and cancellation."""
     buf = bytearray()
-    sel = selectors.DefaultSelector()
     try:
-        sel.register(fd, selectors.EVENT_READ)
-        while len(buf) < n:
-            if cancel_token is not None and cancel_token.cancelled:
-                return None, "CANCELLED"
-            rem = deadline - clock()
-            if rem <= 0:
-                return None, "DEADLINE"
-            events = sel.select(timeout=min(rem, 0.01))
-            if not events:
-                continue
-            chunk = os.read(fd, n - len(buf))
-            if not chunk:
-                return None, "EOF"
-            buf.extend(chunk)
-        return bytes(buf), None
-    finally:
-        try:
-            sel.unregister(fd)
-        except Exception:
-            pass
-        sel.close()
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while len(buf) < n:
+                if cancel_token is not None and cancel_token.cancelled:
+                    return None, "CANCELLED"
+                if closed.is_set():
+                    return None, "CLOSED"
+                rem = deadline - clock()
+                if rem <= 0:
+                    return None, "DEADLINE"
+                events = sel.select(timeout=min(rem, 0.01))
+                if not events:
+                    continue
+                chunk = os.read(fd, n - len(buf))
+                if not chunk:
+                    return None, "EOF"
+                buf.extend(chunk)
+            return bytes(buf), None
+    except OSError:
+        return None, "EOF"
+
+
+def _write_request_fd(
+    fd: int,
+    payload: bytes,
+    *,
+    deadline: float,
+    cancel_token: Optional[CancellationToken],
+    clock: Callable[[], float],
+    closed: threading.Event,
+) -> Optional[str]:
+    """A stalled child must not pin the writer on a frame larger than the pipe."""
+    os.set_blocking(fd, False)
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_WRITE)
+        for part in (_FRAME_HEADER.pack(len(payload)), payload):
+            pending = memoryview(part)
+            while pending:
+                if cancel_token is not None and cancel_token.cancelled:
+                    return "CANCELLED"
+                if closed.is_set():
+                    return "CLOSED"
+                rem = deadline - clock()
+                if rem <= 0:
+                    return "DEADLINE"
+                if sel.select(timeout=min(rem, 0.01)):
+                    try:
+                        pending = pending[os.write(fd, pending):]
+                    except BlockingIOError:
+                        continue
+    return None
 
 
 def _terminate_and_reap(proc: subprocess.Popen[bytes], grace_seconds: float) -> None:
@@ -813,7 +871,7 @@ class BoundedFactorExecutor:
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._closed = False
+        self._closed = threading.Event()
         self._next_job_id = 1
         self._queue: deque[_QueuedJob] = deque()
         self._queued_bytes = 0
@@ -843,7 +901,8 @@ class BoundedFactorExecutor:
         self._restarted_worker_count = 0
         self._reaped_pids: deque[int] = deque(maxlen=128)
 
-        # Ensure child processes are always reaped on GC or process exit.
+        # weakref.finalize also runs at process exit. A separate atexit
+        # registration would retain a spent finalizer for every executor.
         self._finalizer = weakref.finalize(
             self,
             _shutdown_worker_registry,
@@ -851,7 +910,6 @@ class BoundedFactorExecutor:
             self._lock,
             self._profile.terminate_grace_seconds,
         )
-        atexit.register(self._finalizer)
 
     @property
     def profile(self) -> FactorExecutionProfile:
@@ -879,7 +937,7 @@ class BoundedFactorExecutor:
         if timeout <= 0:
             return "deadline", None
         with self._lock:
-            if self._closed:
+            if self._closed.is_set():
                 return "busy", None
             if self._provider_in_flight >= self._provider_pool_size:
                 self._rejected_busy_count += 1
@@ -911,9 +969,8 @@ class BoundedFactorExecutor:
                 self._provider_in_flight -= 1
             return "busy", None
 
-        if cancel_token is not None:
-            cancel_token.on_cancel(done.set)
-
+        # The bounded wait below checks cancellation every 10 ms. Do not
+        # retain this provider's Event on a reusable caller token.
         end_at = self._clock() + timeout
         while True:
             if cancel_token is not None and cancel_token.cancelled:
@@ -1045,7 +1102,7 @@ class BoundedFactorExecutor:
 
         # Atomic admission to bounded queue + aggregate fairness coordinator.
         with self._cond:
-            if self._closed:
+            if self._closed.is_set():
                 self._rejected_busy_count += 1
                 return FactorExecutionResult(
                     ok=False,
@@ -1101,9 +1158,9 @@ class BoundedFactorExecutor:
             self._queue.append(job)
             self._queued_bytes += payload_bytes
 
-            if cancel_token is not None:
-                cancel_token.on_cancel(self._notify_cond)
-
+            # Dispatch prunes cancelled jobs under the admission lock. A
+            # queued waiter rechecks within 20 ms, so no token callback needs
+            # to acquire this lock (including on the event-loop thread).
             self._try_dispatch_locked(self._clock())
 
             # Wait until dispatched, cancelled, expired, or executor closed.
@@ -1112,7 +1169,7 @@ class BoundedFactorExecutor:
                 if cancel_token is not None and cancel_token.cancelled:
                     self._remove_queued_job_locked(job, code="COMPUTE_CANCELLED", cancelled=True)
                     break
-                if self._closed:
+                if self._closed.is_set():
                     self._remove_queued_job_locked(job, code="COMPUTE_BUSY", cancelled=False)
                     break
                 rem_q = job.queue_deadline_at - now
@@ -1190,120 +1247,48 @@ class BoundedFactorExecutor:
 
             assert worker.proc.stdin is not None and worker.proc.stdout is not None
             try:
-                _write_frame(worker.proc.stdin, payload_raw)
-            except (BrokenPipeError, OSError):
-                must_kill_worker = True
-                return FactorExecutionResult(
-                    ok=False,
-                    error_code="SOURCE_UNAVAILABLE",
-                    worker_pid=worker.pid,
-                    queue_wait_ms=queue_wait_ms,
-                    exec_ms=(self._clock() - dispatched_at) * 1000.0,
-                    weighted_cost=cost_report.weighted_cost,
-                    input_bytes=payload_bytes,
+                err = _write_request_fd(
+                    worker.proc.stdin.fileno(), payload_raw, deadline=exec_deadline,
+                    cancel_token=cancel_token, clock=self._clock, closed=self._closed,
                 )
+            except OSError:
+                err = "EOF"
 
             stdout_fd = worker.proc.stdout.fileno()
-            hdr, err = _read_exact_fd(
-                stdout_fd,
-                _FRAME_HEADER.size,
-                deadline=exec_deadline,
-                cancel_token=cancel_token,
-                clock=self._clock,
-            )
-            if err == "CANCELLED":
-                must_kill_worker = True
-                with self._lock:
-                    self._cancelled_count += 1
-                return FactorExecutionResult(
-                    ok=False,
-                    error_code="COMPUTE_CANCELLED",
-                    cancelled=True,
-                    worker_pid=worker.pid,
-                    queue_wait_ms=queue_wait_ms,
-                    exec_ms=(self._clock() - dispatched_at) * 1000.0,
-                    weighted_cost=cost_report.weighted_cost,
-                    input_bytes=payload_bytes,
+            body = None
+            if err is None:
+                hdr, err = _read_exact_fd(
+                    stdout_fd, _FRAME_HEADER.size, deadline=exec_deadline,
+                    cancel_token=cancel_token, clock=self._clock, closed=self._closed,
                 )
-            if err == "DEADLINE":
-                must_kill_worker = True
-                with self._lock:
-                    self._deadline_exceeded_count += 1
-                return FactorExecutionResult(
-                    ok=False,
-                    error_code="COMPUTE_DEADLINE_EXCEEDED",
-                    worker_pid=worker.pid,
-                    queue_wait_ms=queue_wait_ms,
-                    exec_ms=(self._clock() - dispatched_at) * 1000.0,
-                    weighted_cost=cost_report.weighted_cost,
-                    input_bytes=payload_bytes,
-                )
-            if err is not None or hdr is None:
-                must_kill_worker = True
-                return FactorExecutionResult(
-                    ok=False,
-                    error_code="SOURCE_UNAVAILABLE",
-                    worker_pid=worker.pid,
-                    queue_wait_ms=queue_wait_ms,
-                    exec_ms=(self._clock() - dispatched_at) * 1000.0,
-                    weighted_cost=cost_report.weighted_cost,
-                    input_bytes=payload_bytes,
-                )
-
-            (resp_len,) = _FRAME_HEADER.unpack(hdr)
-            if resp_len > p.max_output_bytes:
-                must_kill_worker = True
-                with self._lock:
-                    self._rejected_budget_count += 1
-                return FactorExecutionResult(
-                    ok=False,
-                    error_code="COMPUTE_BUDGET_EXCEEDED",
-                    worker_pid=worker.pid,
-                    queue_wait_ms=queue_wait_ms,
-                    exec_ms=(self._clock() - dispatched_at) * 1000.0,
-                    weighted_cost=cost_report.weighted_cost,
-                    input_bytes=payload_bytes,
-                )
-
-            body, err = _read_exact_fd(
-                stdout_fd,
-                resp_len,
-                deadline=exec_deadline,
-                cancel_token=cancel_token,
-                clock=self._clock,
-            )
-            if err == "CANCELLED":
-                must_kill_worker = True
-                with self._lock:
-                    self._cancelled_count += 1
-                return FactorExecutionResult(
-                    ok=False,
-                    error_code="COMPUTE_CANCELLED",
-                    cancelled=True,
-                    worker_pid=worker.pid,
-                    queue_wait_ms=queue_wait_ms,
-                    exec_ms=(self._clock() - dispatched_at) * 1000.0,
-                    weighted_cost=cost_report.weighted_cost,
-                    input_bytes=payload_bytes,
-                )
-            if err == "DEADLINE":
-                must_kill_worker = True
-                with self._lock:
-                    self._deadline_exceeded_count += 1
-                return FactorExecutionResult(
-                    ok=False,
-                    error_code="COMPUTE_DEADLINE_EXCEEDED",
-                    worker_pid=worker.pid,
-                    queue_wait_ms=queue_wait_ms,
-                    exec_ms=(self._clock() - dispatched_at) * 1000.0,
-                    weighted_cost=cost_report.weighted_cost,
-                    input_bytes=payload_bytes,
-                )
+                if hdr is not None:
+                    (resp_len,) = _FRAME_HEADER.unpack(hdr)
+                    if resp_len > p.max_output_bytes:
+                        err = "BUDGET"
+                    else:
+                        body, err = _read_exact_fd(
+                            stdout_fd, resp_len, deadline=exec_deadline,
+                            cancel_token=cancel_token, clock=self._clock, closed=self._closed,
+                        )
             if err is not None or body is None:
                 must_kill_worker = True
+                code = "SOURCE_UNAVAILABLE"
+                with self._lock:
+                    if err == "CANCELLED":
+                        self._cancelled_count += 1
+                        code = "COMPUTE_CANCELLED"
+                    elif err == "DEADLINE":
+                        self._deadline_exceeded_count += 1
+                        code = "COMPUTE_DEADLINE_EXCEEDED"
+                    elif err == "BUDGET":
+                        self._rejected_budget_count += 1
+                        code = "COMPUTE_BUDGET_EXCEEDED"
+                    elif err == "CLOSED":
+                        code = "COMPUTE_BUSY"
                 return FactorExecutionResult(
                     ok=False,
-                    error_code="SOURCE_UNAVAILABLE",
+                    error_code=code,
+                    cancelled=err == "CANCELLED",
                     worker_pid=worker.pid,
                     queue_wait_ms=queue_wait_ms,
                     exec_ms=(self._clock() - dispatched_at) * 1000.0,
@@ -1372,28 +1357,17 @@ class BoundedFactorExecutor:
             # BEFORE releasing admission tokens so capacity is never freed while an
             # abandoned subprocess continues burning CPU/memory.
             if worker is not None:
-                recycle = (
-                    must_kill_worker
-                    or worker.proc.poll() is not None
-                    or worker.tasks_completed >= p.worker_max_tasks_before_recycle
-                )
+                with self._lock:
+                    recycle = (
+                        self._closed.is_set()
+                        or must_kill_worker
+                        or worker.proc.poll() is not None
+                        or worker.tasks_completed >= p.worker_max_tasks_before_recycle
+                    )
+                    if not recycle:
+                        self._idle_workers.append(worker)
                 if recycle:
-                    worker.alive = False
-                    _terminate_and_reap(worker.proc, p.terminate_grace_seconds)
-                    with self._lock:
-                        self._all_workers.discard(worker)
-                        if must_kill_worker:
-                            self._terminated_worker_count += 1
-                        self._reaped_worker_count += 1
-                        self._reaped_pids.append(worker.pid)
-                else:
-                    with self._lock:
-                        if self._closed:
-                            worker.alive = False
-                            self._all_workers.discard(worker)
-                            _terminate_and_reap(worker.proc, p.terminate_grace_seconds)
-                        else:
-                            self._idle_workers.append(worker)
+                    self._reap_worker(worker, terminated=must_kill_worker)
 
             # Release admission tokens ONLY AFTER worker has exited or cleanly returned idle.
             self._fairness.release_in_flight(tenant_id=tenant_id, user_id=user_id)
@@ -1410,21 +1384,11 @@ class BoundedFactorExecutor:
     ) -> FactorExecutionResult:
         """Run ``execute()`` off the asyncio event loop and propagate asyncio cancellation."""
         token = cancel_token or CancellationToken()
-        loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(None, lambda: self.execute(cancel_token=token, **kwargs))
-        try:
-            return await fut
-        except asyncio.CancelledError:
-            token.cancel()
-            try:
-                await asyncio.shield(fut)
-            except Exception:
-                pass
-            raise
-
-    def _notify_cond(self) -> None:
-        with self._cond:
-            self._cond.notify_all()
+        return await await_cancellable(
+            asyncio.to_thread(self.execute, cancel_token=token, **kwargs),
+            token,
+            profile=self.profile,
+        )
 
     def _remove_queued_job_locked(self, job: _QueuedJob, *, code: str, cancelled: bool) -> None:
         try:
@@ -1492,6 +1456,17 @@ class BoundedFactorExecutor:
             job.ready_event.set()
             self._cond.notify_all()
 
+    def _reap_worker(self, worker: _WorkerProcess, *, terminated: bool) -> None:
+        worker.alive = False
+        _terminate_and_reap(worker.proc, self._profile.terminate_grace_seconds)
+        with self._cond:
+            self._all_workers.discard(worker)
+            self._cond.notify_all()
+            if terminated:
+                self._terminated_worker_count += 1
+            self._reaped_worker_count += 1
+            self._reaped_pids.append(worker.pid)
+
     def _acquire_or_spawn_worker(
         self,
         *,
@@ -1500,6 +1475,8 @@ class BoundedFactorExecutor:
     ) -> Tuple[Optional[_WorkerProcess], Optional[str]]:
         p = self._profile
         with self._lock:
+            if self._closed.is_set():
+                return None, "COMPUTE_BUSY"
             while self._idle_workers:
                 w = self._idle_workers.popleft()
                 if w.alive and w.proc.poll() is None:
@@ -1540,6 +1517,7 @@ class BoundedFactorExecutor:
             deadline=deadline,
             cancel_token=cancel_token,
             clock=self._clock,
+            closed=self._closed,
         )
         if err is not None or banner != _READY_BANNER:
             _terminate_and_reap(proc, p.terminate_grace_seconds)
@@ -1554,11 +1532,13 @@ class BoundedFactorExecutor:
                 return None, "COMPUTE_CANCELLED"
             if err == "DEADLINE":
                 return None, "COMPUTE_DEADLINE_EXCEEDED"
+            if err == "CLOSED":
+                return None, "COMPUTE_BUSY"
             return None, "SOURCE_UNAVAILABLE"
 
         w = _WorkerProcess(proc)
         with self._lock:
-            if self._closed:
+            if self._closed.is_set():
                 _terminate_and_reap(proc, p.terminate_grace_seconds)
                 self._reaped_worker_count += 1
                 self._reaped_pids.append(proc.pid)
@@ -1569,19 +1549,22 @@ class BoundedFactorExecutor:
     def shutdown(self) -> None:
         """Abort queued requests, terminate and reap all child workers, and stop provider pool."""
         with self._cond:
-            self._closed = True
+            self._closed.set()
             for job in list(self._queue):
                 self._remove_queued_job_locked(job, code="COMPUTE_BUSY", cancelled=False)
+            # Active workers observe the close signal in pipe I/O and are
+            # reaped by execute(). Closing their streams here races reads,
+            # duplicates accounting and can release permits before wait().
+            idle = list(self._idle_workers)
             self._idle_workers.clear()
-            workers = list(self._all_workers)
-            self._all_workers.clear()
             self._cond.notify_all()
-        for w in workers:
-            w.alive = False
-            _terminate_and_reap(w.proc, self._profile.terminate_grace_seconds)
-            with self._lock:
-                self._reaped_worker_count += 1
-                self._reaped_pids.append(w.pid)
+        for worker in idle:
+            self._reap_worker(worker, terminated=False)
+        with self._cond:
+            self._cond.wait_for(
+                lambda: not self._in_flight and not self._all_workers,
+                timeout=self._profile.total_deadline_seconds + self._profile.terminate_grace_seconds,
+            )
         self._provider_pool.shutdown(wait=False, cancel_futures=True)
 
     def stats(self) -> Dict[str, Any]:
