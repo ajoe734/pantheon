@@ -10,7 +10,7 @@
     "scripts/build_research_alpha_owner_export.py"
   ],
   "base_sha": "249dc0b4f9970e341475c5f4cab7af54068427d9",
-  "tested_source_sha": "2a25be1e1a4f56ff5ef9351e6cb8e9ce24064f69",
+  "tested_source_sha": "2c9ba9a8c63f503830e0632b6ff1173765b74869",
   "source_blobs": {
     "services/research/alpha_replication/admission.py": "b20a19ac79daa777814c1528fcfefde9e051feaf",
     "services/research/alpha_replication/test_replication_entries_read.py": "557738d94bb2f8ab4f6f14c0973e0d10c12bbf61",
@@ -73,5 +73,10 @@
       "owner_chain": "RC2 Evolution / Research and BFF Personas",
       "finding": "When lineage needs it, a separately authorized persona directory and independent total remain required. The parent still needs approved original reads with HTTP status, timestamps in the 300 s window, tenant and served pair binding. No hosted acceptance claimed."
     }
-  ]
+  ],
+  "base_refresh": {
+    "initial_base": "249dc0b4f9970e341475c5f4cab7af54068427d9",
+    "initial_tested_source": "2a25be1e1a4f56ff5ef9351e6cb8e9ce24064f69",
+    "change": "#9105 touched paper probe tests, CI inventory and its evidence only. After rebase all six source and test blobs match. Focused tests repeated separately."
+  }
 }
