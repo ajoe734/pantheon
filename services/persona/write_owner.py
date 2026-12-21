@@ -1038,6 +1038,7 @@ class PersistentPersonaOwner:
         self._metadata_commit_hooks: list[
             tuple[str, str, Callable[[PersonaBody, Mapping[str, Any], Mapping[str, Any], str], None]]
         ] = []
+        self._measurement_delivery_hooks: list[tuple[str, Callable[..., None]]] = []
 
     def register_metadata_commit_hook(
         self,
@@ -1055,6 +1056,21 @@ class PersistentPersonaOwner:
                 self._metadata_commit_hooks[idx] = (clean_key, clean_id, callback)
                 return
         self._metadata_commit_hooks.append((clean_key, clean_id, callback))
+
+    def register_measurement_delivery_hook(
+        self,
+        hook_id: str,
+        callback: Callable[..., None],
+    ) -> None:
+        """Idempotently register a post-record delivery hook for measurement receipts/replays on this Persona owner."""
+        clean_id = str(hook_id or "").strip()
+        if not clean_id:
+            return
+        for idx, (existing_id, _existing_cb) in enumerate(self._measurement_delivery_hooks):
+            if existing_id == clean_id:
+                self._measurement_delivery_hooks[idx] = (clean_id, callback)
+                return
+        self._measurement_delivery_hooks.append((clean_id, callback))
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> "PersistentPersonaOwner":

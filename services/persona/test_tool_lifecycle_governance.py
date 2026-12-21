@@ -8383,3 +8383,543 @@ def test_p03_round10_rollback_seals_superseded_and_inherited_grants_blocks_old_r
         headers=ctx7["read_hdr"],
     ).json()
     assert rec_7b_final["status"] == "executed"
+
+
+def test_p03_round11_cycle_pure_dedup_reconcile_and_concurrent_backfill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-11 Finding ①: CycleOwners pure-dedup replays trigger producer backfill and reconcile."""
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+    from services.persona.persona_cycle_controller import CycleOwners, _project_tool_measurements
+    from services.persona.tool_lifecycle_governance import ToolLifecycleError
+
+    # Subcase A: Pure-dedup replay via CycleOwners reconciles Governance-revoked grant across all three planes.
+    dir_a = tmp_path / "r11_cycle_dedup_revoke"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    stack_a = _build_stack(dir_a, monkeypatch, clock=[_t0()])
+    pid_a = "persona-p03-r11-cycle-rev"
+    stack_a["seed_persona"](pid_a, "tenant-alpha")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    approver_tok = _mint_jwt(
+        sub="gov-approver-1",
+        roles=["risk_owner", "governance_committee"],
+        tenant_id="tenant-alpha",
+    )
+    read_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+
+    g_md = stack_a["grant_tool_e2e"](
+        persona_id=pid_a,
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="r11-cycle-rev-md",
+    )
+    rev_a = g_md["revision_id"]
+    snap_a = stack_a["cap_owner"].get_for_persona(pid_a, "daily_cycle").snapshot_id
+    owners_a = CycleOwners(stack_a["persona_owner"], pool_store=None)
+    assert owners_a.tool_measurement_owner is not stack_a["measurement_owner"]
+    p_a_dict = stack_a["persona_owner"].get(pid_a).model_dump(mode="json")
+    bind_a = {
+        "tenant_id": "tenant-alpha",
+        "persona_id": pid_a,
+        "snapshot_id": snap_a,
+        "profile_revision": rev_a,
+    }
+    run_a = {
+        "run_ref": "run-r11-rev-batch",
+        "tenant_id": "tenant-alpha",
+        "persona_id": pid_a,
+        "purpose": "daily_cycle",
+        "snapshot_id": snap_a,
+        "profile_revision": rev_a,
+    }
+    calls_a = []
+    for idx in (1, 2):
+        rec_f = _make_p3a_receipt(
+            persona_id=pid_a,
+            tenant_id="tenant-alpha",
+            source_event_id=f"ev-r11-rev-{idx}",
+            attempt_id=f"att-r11-rev-{idx}",
+            work_ref=f"wk-r11-rev-{idx}",
+            tool_id="market_data_get_snapshot",
+            tool_version="1.0.0",
+            outcome="refused",
+            reason="denied",
+            status_code=403,
+            profile_revision=rev_a,
+        )
+        rec_f["run_ref"] = "run-r11-rev-batch"
+        rec_f["run_id"] = "rid-r11-rev-batch"
+        rec_f["outcome_category"] = "refused"
+        calls_a.append({"tool": "market_data_get_snapshot", "outcome": "refused", "measurement": rec_f})
+    record_a = {
+        "run_ref": "run-r11-rev-batch",
+        "run_id": "rid-r11-rev-batch",
+        "tenant_id": "tenant-alpha",
+        "persona_id": pid_a,
+        "purpose": "daily_cycle",
+        "snapshot_id": snap_a,
+        "profile_revision": rev_a,
+        "calls": calls_a,
+    }
+
+    tu_initial: dict[str, Any] = {}
+    delivered_init = _project_tool_measurements(
+        owners_a.tool_measurement_owner, p_a_dict, bind_a, run_a, record_a, tu_initial, revision=False
+    )
+    assert len(delivered_init) == 2
+    assert tu_initial["measurement_delivery"]["added"] == 2
+    assert tu_initial["measurement_delivery"]["replayed"] == 0
+
+    recs_init = stack_a["persona_client"].get(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations?action=revoke", headers=read_hdr
+    ).json()["items"]
+    assert len(recs_init) == 1
+    assert recs_init[0]["status"] == "submitted"
+    assert recs_init[0]["grant_mutated"] is False
+    assert recs_init[0]["governance_decision_id"] == g_md["decision_id"]
+
+    # Governance revokes the grant; before replay, all three planes still hold it (zero self-approval).
+    dec_obj = stack_a["gov_store"].get(g_md["decision_id"])
+    rev_http = stack_a["gov_client"].post(
+        f"/api/governance/approvals/{g_md['decision_id']}/revoke",
+        headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": "r11-cycle-gov-revoke"},
+        json={"expected_version": dec_obj.version, "actor_id": "gov-approver-1", "actor_role": "risk_owner"},
+    )
+    assert rev_http.status_code == 200, rev_http.text
+    assert rev_http.json()["decision_state"].upper() == "REVOKED"
+
+    # Resend exact same 2-call batch via CycleOwners (pure dedup: added=0, replayed=2).
+    tu_replay: dict[str, Any] = {}
+    delivered_replay = _project_tool_measurements(
+        owners_a.tool_measurement_owner, p_a_dict, bind_a, run_a, record_a, tu_replay, revision=False
+    )
+    assert len(delivered_replay) == 2
+    assert tu_replay["measurement_delivery"]["added"] == 0
+    assert tu_replay["measurement_delivery"]["replayed"] == 2
+
+    recs_after = stack_a["persona_client"].get(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations?action=revoke", headers=read_hdr
+    ).json()["items"]
+    assert len(recs_after) == 1
+    assert recs_after[0]["status"] == "revoked"
+
+    st_after = stack_a["profile_owner"].get_profile_state(persona_id=pid_a, tenant_id="tenant-alpha")
+    assert "market_data_get_snapshot" not in st_after["active_grants"]
+    assert g_md["decision_id"] in st_after["revoked_decisions"]
+
+    gw_after = readback_agent_tool_profile(_make_gateway_cli_runner(stack_a["agents_state"]), pid_a)
+    assert "market_data_get_snapshot" not in set((gw_after.get("tools") or {}).get("allow") or [])
+    assert "market_data_get_snapshot" not in set((gw_after.get("pantheon_tool_grants") or {}).keys())
+
+    snap_after = stack_a["cap_owner"].get_for_persona(pid_a, "daily_cycle").model_dump(mode="json")
+    snap_after_meta = snap_after.get("metadata") if isinstance(snap_after.get("metadata"), dict) else {}
+    assert "market_data_get_snapshot" not in set(snap_after.get("effective_tools") or [])
+    assert "market_data_get_snapshot" not in set((snap_after_meta.get("granted_tools") or {}).keys())
+    assert "market_data_get_snapshot" not in set((snap_after_meta.get("tool_pins") or {}).keys())
+
+    # Second pure-dedup replay stays idempotent with zero duplicates.
+    tu_replay_2: dict[str, Any] = {}
+    _project_tool_measurements(
+        owners_a.tool_measurement_owner, p_a_dict, bind_a, run_a, record_a, tu_replay_2, revision=False
+    )
+    assert tu_replay_2["measurement_delivery"]["added"] == 0
+    assert tu_replay_2["measurement_delivery"]["replayed"] == 2
+    recs_after_2 = stack_a["persona_client"].get(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations?action=revoke", headers=read_hdr
+    ).json()["items"]
+    assert len(recs_after_2) == 1
+    assert recs_after_2[0]["recommendation_id"] == recs_after[0]["recommendation_id"]
+    assert recs_after_2[0]["status"] == "revoked"
+
+    # Subcase B: One-shot concurrent_lifecycle_update leaves 0 recs; CycleOwners pure-dedup replay backfills 1 retain.
+    dir_b = tmp_path / "r11_cycle_dedup_backfill"
+    dir_b.mkdir(parents=True, exist_ok=True)
+    stack_b = _build_stack(dir_b, monkeypatch, clock=[_t0()])
+    pid_b = "persona-p03-r11-cycle-bf"
+    stack_b["seed_persona"](pid_b, "tenant-alpha")
+    read_hdr_b = {
+        "Authorization": f"Bearer {_mint_jwt(sub='persona-admin-1', roles=['persona.admin'], tenant_id='tenant-alpha')}",
+        "X-Tenant-Id": "tenant-alpha",
+    }
+    base_rev_b = stack_b["profile_owner"].get_profile_state(persona_id=pid_b, tenant_id="tenant-alpha")[
+        "active_revision"
+    ]
+    snap_b = f"snap-{pid_b}-r1"
+    owners_b = CycleOwners(stack_b["persona_owner"], pool_store=None)
+    assert owners_b.tool_measurement_owner is not stack_b["measurement_owner"]
+    p_b_dict = stack_b["persona_owner"].get(pid_b).model_dump(mode="json")
+    bind_b = {
+        "tenant_id": "tenant-alpha",
+        "persona_id": pid_b,
+        "snapshot_id": snap_b,
+        "profile_revision": base_rev_b,
+    }
+    run_b = {
+        "run_ref": "run-r11-bf-batch",
+        "tenant_id": "tenant-alpha",
+        "persona_id": pid_b,
+        "purpose": "daily_cycle",
+        "snapshot_id": snap_b,
+        "profile_revision": base_rev_b,
+    }
+    calls_b = []
+    for idx in (1, 2):
+        rec_ok = _make_p3a_receipt(
+            persona_id=pid_b,
+            tenant_id="tenant-alpha",
+            source_event_id=f"ev-r11-bf-{idx}",
+            attempt_id=f"att-r11-bf-{idx}",
+            work_ref=f"wk-r11-bf-{idx}",
+            tool_id="persona_memory_recall",
+            tool_version="1.0.0",
+            outcome="ok",
+            profile_revision=base_rev_b,
+        )
+        rec_ok["run_ref"] = "run-r11-bf-batch"
+        rec_ok["run_id"] = "rid-r11-bf-batch"
+        rec_ok["outcome_category"] = "success"
+        calls_b.append({"tool": "persona_memory_recall", "outcome": "ok", "measurement": rec_ok})
+    record_b = {
+        "run_ref": "run-r11-bf-batch",
+        "run_id": "rid-r11-bf-batch",
+        "tenant_id": "tenant-alpha",
+        "persona_id": pid_b,
+        "purpose": "daily_cycle",
+        "snapshot_id": snap_b,
+        "profile_revision": base_rev_b,
+        "calls": calls_b,
+    }
+
+    orig_produce = stack_b["lifecycle_owner"].produce_recommendations_from_measurements
+    inject = {"remaining": 1}
+
+    def _flaky_produce(**kwargs: Any) -> dict[str, Any]:
+        if inject["remaining"] > 0:
+            inject["remaining"] -= 1
+            raise ToolLifecycleError("concurrent_lifecycle_update", 409)
+        return orig_produce(**kwargs)
+
+    stack_b["lifecycle_owner"].produce_recommendations_from_measurements = _flaky_produce
+
+    tu_bf_1: dict[str, Any] = {}
+    _project_tool_measurements(
+        owners_b.tool_measurement_owner, p_b_dict, bind_b, run_b, record_b, tu_bf_1, revision=False
+    )
+    assert tu_bf_1["measurement_delivery"]["added"] == 2
+    assert tu_bf_1["measurement_delivery"]["replayed"] == 0
+    assert stack_b["persona_client"].get(
+        f"/api/personas/{pid_b}/tool-lifecycle/recommendations", headers=read_hdr_b
+    ).json()["items"] == []
+
+    # First pure-dedup replay via CycleOwners backfills 1 retain recommendation.
+    tu_bf_2: dict[str, Any] = {}
+    _project_tool_measurements(
+        owners_b.tool_measurement_owner, p_b_dict, bind_b, run_b, record_b, tu_bf_2, revision=False
+    )
+    assert tu_bf_2["measurement_delivery"]["added"] == 0
+    assert tu_bf_2["measurement_delivery"]["replayed"] == 2
+    bf_recs = stack_b["persona_client"].get(
+        f"/api/personas/{pid_b}/tool-lifecycle/recommendations", headers=read_hdr_b
+    ).json()["items"]
+    assert len(bf_recs) == 1
+    assert bf_recs[0]["action"] == "retain"
+    assert bf_recs[0]["current_capability"] == "persona_memory_recall"
+    assert bf_recs[0]["grant_mutated"] is False
+    assert set(bf_recs[0]["evidence_refs"]) == {"work_ref:wk-r11-bf-1", "work_ref:wk-r11-bf-2"}
+
+    # Second pure-dedup replay stays idempotent with zero duplicates.
+    tu_bf_3: dict[str, Any] = {}
+    _project_tool_measurements(
+        owners_b.tool_measurement_owner, p_b_dict, bind_b, run_b, record_b, tu_bf_3, revision=False
+    )
+    assert tu_bf_3["measurement_delivery"]["added"] == 0
+    assert tu_bf_3["measurement_delivery"]["replayed"] == 2
+    bf_recs_2 = stack_b["persona_client"].get(
+        f"/api/personas/{pid_b}/tool-lifecycle/recommendations", headers=read_hdr_b
+    ).json()["items"]
+    assert len(bf_recs_2) == 1
+    assert bf_recs_2[0]["recommendation_id"] == bf_recs[0]["recommendation_id"]
+
+
+def test_p03_round11_over_cap_evaluation_prioritizes_active_pin_risk_and_drains_on_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #9114 round-11 Finding ②: Over-cap evals never starve active-pin risks behind old retains."""
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+
+    # Subcase A: Single batch of 22 distinct works (0.0.0..0.9.0 ok x2, 1.0.0 refused x2).
+    dir_a = tmp_path / "r11_overcap_batch"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    stack_a = _build_stack(dir_a, monkeypatch, clock=[_t0()])
+    pid_a = "persona-p03-r11-cap-a"
+    stack_a["seed_persona"](pid_a, "tenant-alpha")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    approver_tok = _mint_jwt(
+        sub="gov-approver-1",
+        roles=["risk_owner", "governance_committee"],
+        tenant_id="tenant-alpha",
+    )
+    mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+
+    g_md = stack_a["grant_tool_e2e"](
+        persona_id=pid_a,
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="r11-cap-a-md",
+    )
+    rev_a = g_md["revision_id"]
+
+    receipts_22: list[dict[str, Any]] = []
+    for minor in range(10):
+        ver = f"0.{minor}.0"
+        for idx in (1, 2):
+            receipts_22.append(
+                _make_p3a_receipt(
+                    persona_id=pid_a,
+                    tenant_id="tenant-alpha",
+                    source_event_id=f"ev-r11-old-{minor}-{idx}",
+                    attempt_id=f"att-r11-old-{minor}-{idx}",
+                    work_ref=f"wk-r11-old-{minor}-{idx}",
+                    tool_id="market_data_get_snapshot",
+                    tool_version=ver,
+                    outcome="ok",
+                    profile_revision=rev_a,
+                )
+            )
+    for idx in (1, 2):
+        receipts_22.append(
+            _make_p3a_receipt(
+                persona_id=pid_a,
+                tenant_id="tenant-alpha",
+                source_event_id=f"ev-r11-cur-{idx}",
+                attempt_id=f"att-r11-cur-{idx}",
+                work_ref=f"wk-r11-cur-{idx}",
+                tool_id="market_data_get_snapshot",
+                tool_version="1.0.0",
+                outcome="refused",
+                reason="denied",
+                status_code=403,
+                profile_revision=rev_a,
+            )
+        )
+    assert len(receipts_22) == 22
+
+    post_1 = stack_a["persona_client"].post(
+        f"/api/personas/{pid_a}/tool-measurements/receipts",
+        headers={**mut_hdr, "Idempotency-Key": "r11-cap-batch-1"},
+        json={"receipts": receipts_22},
+    )
+    assert post_1.status_code == 201, post_1.text
+    assert post_1.json()["added"] == 22
+
+    recs_1 = stack_a["persona_client"].get(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations", headers=mut_hdr
+    ).json()["items"]
+    assert len(recs_1) == 10
+    rev_recs_1 = [r for r in recs_1 if r["action"] == "revoke" and r["current_version"] == "1.0.0"]
+    assert len(rev_recs_1) == 1
+    assert rev_recs_1[0]["status"] == "submitted"
+    assert rev_recs_1[0]["grant_mutated"] is False
+    assert rev_recs_1[0]["governance_decision_id"] == g_md["decision_id"]
+    assert set(rev_recs_1[0]["evidence_refs"]) == {"work_ref:wk-r11-cur-1", "work_ref:wk-r11-cur-2"}
+    assert sum(1 for r in recs_1 if r["action"] == "retain") == 9
+
+    # Zero self-approval / self-grant across all three planes.
+    assert "market_data_get_snapshot" in stack_a["profile_owner"].get_profile_state(
+        persona_id=pid_a, tenant_id="tenant-alpha"
+    )["active_grants"]
+    gw_pre = readback_agent_tool_profile(_make_gateway_cli_runner(stack_a["agents_state"]), pid_a)
+    assert "market_data_get_snapshot" in set((gw_pre.get("tools") or {}).get("allow") or [])
+    snap_pre = stack_a["cap_owner"].get_for_persona(pid_a, "daily_cycle").model_dump(mode="json")
+    assert "market_data_get_snapshot" in set(snap_pre.get("effective_tools") or [])
+
+    # Pure-dedup replay drains the remaining unprocessed version (0.9.0 retain -> 11 total, zero duplicates).
+    post_2 = stack_a["persona_client"].post(
+        f"/api/personas/{pid_a}/tool-measurements/receipts",
+        headers={**mut_hdr, "Idempotency-Key": "r11-cap-batch-2"},
+        json={"receipts": receipts_22},
+    )
+    assert post_2.status_code == 200, post_2.text
+    assert post_2.json()["added"] == 0
+    assert post_2.json()["deduplicated"] == 22
+
+    recs_2 = stack_a["persona_client"].get(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations", headers=mut_hdr
+    ).json()["items"]
+    assert len(recs_2) == 11
+    assert sum(1 for r in recs_2 if r["action"] == "revoke" and r["current_version"] == "1.0.0") == 1
+    assert sum(1 for r in recs_2 if r["action"] == "retain") == 10
+
+    re_a = stack_a["persona_client"].post(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations/reconcile", headers=mut_hdr, json={}
+    )
+    assert re_a.status_code == 200, re_a.text
+    recs_3 = stack_a["persona_client"].get(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations", headers=mut_hdr
+    ).json()["items"]
+    assert len(recs_3) == 11
+    rev_rec_3 = next(r for r in recs_3 if r["action"] == "revoke" and r["current_version"] == "1.0.0")
+    assert rev_rec_3["status"] == "submitted"
+    assert rev_rec_3["grant_mutated"] is False
+    assert "market_data_get_snapshot" in stack_a["profile_owner"].get_profile_state(
+        persona_id=pid_a, tenant_id="tenant-alpha"
+    )["active_grants"]
+
+    # After Governance approves revocation, reconcile strips the active grant across all three planes.
+    dec_obj = stack_a["gov_store"].get(g_md["decision_id"])
+    rev_http = stack_a["gov_client"].post(
+        f"/api/governance/approvals/{g_md['decision_id']}/revoke",
+        headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": "r11-cap-gov-revoke"},
+        json={"expected_version": dec_obj.version, "actor_id": "gov-approver-1", "actor_role": "risk_owner"},
+    )
+    assert rev_http.status_code == 200, rev_http.text
+    re_after_gov = stack_a["persona_client"].post(
+        f"/api/personas/{pid_a}/tool-lifecycle/recommendations/reconcile", headers=mut_hdr, json={}
+    )
+    assert re_after_gov.status_code == 200, re_after_gov.text
+    rev_rec_final = next(
+        r
+        for r in stack_a["persona_client"].get(
+            f"/api/personas/{pid_a}/tool-lifecycle/recommendations", headers=mut_hdr
+        ).json()["items"]
+        if r["action"] == "revoke" and r["current_version"] == "1.0.0"
+    )
+    assert rev_rec_final["status"] == "revoked"
+    assert "market_data_get_snapshot" not in stack_a["profile_owner"].get_profile_state(
+        persona_id=pid_a, tenant_id="tenant-alpha"
+    )["active_grants"]
+    gw_post = readback_agent_tool_profile(_make_gateway_cli_runner(stack_a["agents_state"]), pid_a)
+    assert "market_data_get_snapshot" not in set((gw_post.get("tools") or {}).get("allow") or [])
+    snap_post = stack_a["cap_owner"].get_for_persona(pid_a, "daily_cycle").model_dump(mode="json")
+    assert "market_data_get_snapshot" not in set(snap_post.get("effective_tools") or [])
+
+    # Subcase B: 10 old retains already processed before active-pin 1.0.0 risk and 0.10.0 retain arrive.
+    dir_b = tmp_path / "r11_overcap_existing"
+    dir_b.mkdir(parents=True, exist_ok=True)
+    stack_b = _build_stack(dir_b, monkeypatch, clock=[_t0()])
+    pid_b = "persona-p03-r11-cap-b"
+    stack_b["seed_persona"](pid_b, "tenant-alpha")
+    mut_hdr_b = {
+        "Authorization": f"Bearer {_mint_jwt(sub='persona-admin-1', roles=['persona.admin'], tenant_id='tenant-alpha')}",
+        "X-Tenant-Id": "tenant-alpha",
+    }
+    g_md_b = stack_b["grant_tool_e2e"](
+        persona_id=pid_b,
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="r11-cap-b-md",
+    )
+    rev_b = g_md_b["revision_id"]
+
+    old_20: list[dict[str, Any]] = []
+    for minor in range(10):
+        ver = f"0.{minor}.0"
+        for idx in (1, 2):
+            old_20.append(
+                _make_p3a_receipt(
+                    persona_id=pid_b,
+                    tenant_id="tenant-alpha",
+                    source_event_id=f"ev-r11b-old-{minor}-{idx}",
+                    attempt_id=f"att-r11b-old-{minor}-{idx}",
+                    work_ref=f"wk-r11b-old-{minor}-{idx}",
+                    tool_id="market_data_get_snapshot",
+                    tool_version=ver,
+                    outcome="ok",
+                    profile_revision=rev_b,
+                )
+            )
+    p_old = stack_b["persona_client"].post(
+        f"/api/personas/{pid_b}/tool-measurements/receipts",
+        headers={**mut_hdr_b, "Idempotency-Key": "r11-cap-b-old"},
+        json={"receipts": old_20},
+    )
+    assert p_old.status_code == 201, p_old.text
+    assert len(
+        stack_b["persona_client"].get(
+            f"/api/personas/{pid_b}/tool-lifecycle/recommendations", headers=mut_hdr_b
+        ).json()["items"]
+    ) == 10
+
+    new_4 = [
+        _make_p3a_receipt(
+            persona_id=pid_b,
+            tenant_id="tenant-alpha",
+            source_event_id=f"ev-r11b-cur-{idx}",
+            attempt_id=f"att-r11b-cur-{idx}",
+            work_ref=f"wk-r11b-cur-{idx}",
+            tool_id="market_data_get_snapshot",
+            tool_version="1.0.0",
+            outcome="refused",
+            reason="denied",
+            status_code=403,
+            profile_revision=rev_b,
+        )
+        for idx in (1, 2)
+    ] + [
+        _make_p3a_receipt(
+            persona_id=pid_b,
+            tenant_id="tenant-alpha",
+            source_event_id=f"ev-r11b-extra-{idx}",
+            attempt_id=f"att-r11b-extra-{idx}",
+            work_ref=f"wk-r11b-extra-{idx}",
+            tool_id="market_data_get_snapshot",
+            tool_version="0.10.0",
+            outcome="ok",
+            profile_revision=rev_b,
+        )
+        for idx in (1, 2)
+    ]
+    p_new = stack_b["persona_client"].post(
+        f"/api/personas/{pid_b}/tool-measurements/receipts",
+        headers={**mut_hdr_b, "Idempotency-Key": "r11-cap-b-new"},
+        json={"receipts": new_4},
+    )
+    assert p_new.status_code == 201, p_new.text
+
+    recs_b = stack_b["persona_client"].get(
+        f"/api/personas/{pid_b}/tool-lifecycle/recommendations", headers=mut_hdr_b
+    ).json()["items"]
+    assert len(recs_b) == 12
+    rev_b_recs = [r for r in recs_b if r["action"] == "revoke" and r["current_version"] == "1.0.0"]
+    assert len(rev_b_recs) == 1
+    assert rev_b_recs[0]["status"] == "submitted"
+    assert rev_b_recs[0]["grant_mutated"] is False
+    assert rev_b_recs[0]["governance_decision_id"] == g_md_b["decision_id"]
+    assert any(r["action"] == "retain" and r["current_version"] == "0.10.0" for r in recs_b)
+    assert "market_data_get_snapshot" in stack_b["profile_owner"].get_profile_state(
+        persona_id=pid_b, tenant_id="tenant-alpha"
+    )["active_grants"]
+    gw_b = readback_agent_tool_profile(_make_gateway_cli_runner(stack_b["agents_state"]), pid_b)
+    assert "market_data_get_snapshot" in set((gw_b.get("tools") or {}).get("allow") or [])
+    snap_b = stack_b["cap_owner"].get_for_persona(pid_b, "daily_cycle").model_dump(mode="json")
+    assert "market_data_get_snapshot" in set(snap_b.get("effective_tools") or [])
+
+    # Resend + reconcile stay at 12 recommendations with zero duplicates and zero self-approval.
+    p_resend = stack_b["persona_client"].post(
+        f"/api/personas/{pid_b}/tool-measurements/receipts",
+        headers={**mut_hdr_b, "Idempotency-Key": "r11-cap-b-resend"},
+        json={"receipts": new_4},
+    )
+    assert p_resend.status_code == 200, p_resend.text
+    assert p_resend.json()["deduplicated"] == 4
+    re_b = stack_b["persona_client"].post(
+        f"/api/personas/{pid_b}/tool-lifecycle/recommendations/reconcile", headers=mut_hdr_b, json={}
+    )
+    assert re_b.status_code == 200, re_b.text
+    assert len(
+        stack_b["persona_client"].get(
+            f"/api/personas/{pid_b}/tool-lifecycle/recommendations", headers=mut_hdr_b
+        ).json()["items"]
+    ) == 12
+    assert "market_data_get_snapshot" in stack_b["profile_owner"].get_profile_state(
+        persona_id=pid_b, tenant_id="tenant-alpha"
+    )["active_grants"]
