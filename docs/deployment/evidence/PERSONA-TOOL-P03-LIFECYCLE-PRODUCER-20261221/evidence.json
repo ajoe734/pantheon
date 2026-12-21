@@ -44,7 +44,7 @@
     ],
     "services/persona/tool_lifecycle_governance.py": [
       "Producer & capacity handling (rounds 1-17 AC1): evaluate_measurement_recommendations, produce_recommendations_from_measurements (catches lifecycle_recommendation_capacity_exhausted and reports status=capacity_exhausted, produced_count=0, replayed_count=0, skipped_capacity_count, skipped_capacity without aborting remaining candidates), submit_recommendation (409 lifecycle_recommendation_capacity_exhausted after idempotency checks when 50 non-evictable entries exist; evicts oldest evictable item before append; defense-in-depth tenant+persona check on linked_req), _PRODUCER_NONBLOCKING_REASONS includes lifecycle_recommendation_capacity_exhausted; SubmitLifecycleRecommendationRequest, ReconcileLifecycleDecisionsRequest, register_tool_lifecycle_routes (POST /recommendations/reconcile).",
-      "Wiring & hooks: wire_measurement_lifecycle_producer, _ensure_measurement_owner_class_wired (class-level hook with thread-local delivery frame merging added+dedup tools into single producer eval), wire_capability_request_lifecycle_reconciler, _trigger_owner_reconcile (reentrancy-safe fast path invoked from receipts, replays, retry_pending_governance_deliveries, and transition_terminal_status).",
+      "Wiring & hooks (round 18 AC1): _derive_real_effective_tools_for_work_refs, _derive_real_effective_tools_for_replay, _load_persisted_measurement_state, _extract_affected_tools_from_measurement_commit, _extract_affected_tools_from_receipts_result, _run_measurement_producer_and_reconcile (skips producer on explicit target_tools=[] while holding guard), wire_measurement_lifecycle_producer, _ensure_measurement_owner_class_wired (class-level hook with thread-local delivery frame sharing committed measurement_state and merging added+dedup tools into single producer eval), wire_capability_request_lifecycle_reconciler, _trigger_owner_reconcile (reentrancy-safe fast path invoked from receipts, replays, retry_pending_governance_deliveries, and transition_terminal_status).",
       "Governance guards, ref isolation & P1 binding resolution (rounds 1-17 AC1/AC2): _TYPED_EVIDENCE_REF_PREFIXES + _parse_evidence_ref + _verify_evidence_refs_belong_to_scope (separates raw and typed-prefixed refs across works_by_raw_ref, receipts_by_field, exp_by_memory_id, and exp_by_source_event_id with sorted iteration and single prefix parse while preserving cross-tool/version/tenant/persona mismatch rejection), record_canary_result (4096 B compact ASCII cap + identity validation), _validate_replace_alignment, execute_governance_decision (defense-in-depth tenant+persona check on req_record), reconcile_governance_decisions (resolves omitted governance_decision_id from same-tenant same-persona P1 canonical_req_dec for propose_new_tool/replace while preserving mismatch refusal, scope validation, and Governance decision checks; zero self-approval, P1 terminal guard, per-item error isolation, _should_enforce_rec_expected_revision, _inspect_local_decision_consumption, _try_reconcile_locally_expired_pending_recommendation)."
     ],
     "services/persona/write_owner.py": [
@@ -52,7 +52,7 @@
       "create_app (calls wire_measurement_lifecycle_producer and wire_capability_request_lifecycle_reconciler after register_tool_lifecycle_routes)."
     ],
     "services/persona/test_tool_lifecycle_governance.py": [
-      "Deterministic replay & producer/consumer suites through round 17 including test_p03_round16_capacity_protects_pending_sync_and_reports_truthfully, test_p03_round16_propose_and_replace_resolve_p1_decision_id_safely, and test_p03_round17_prefixed_work_ref_isolation_across_orders_and_hash_seeds."
+      "Deterministic replay & producer/consumer suites through round 18 including test_p03_round16_capacity_protects_pending_sync_and_reports_truthfully, test_p03_round16_propose_and_replace_resolve_p1_decision_id_safely, test_p03_round17_prefixed_work_ref_isolation_across_orders_and_hash_seeds, and test_p03_round18_mixed_tool_replay_targeting_new_and_dedup_retry."
     ],
     "services/persona/test_tool_profile_revisions.py": [
       "Direct profile owner suites through round 16 including test_p03_round16_prune_protects_pending_sync_recommendations."
@@ -69,7 +69,8 @@
       "Concurrency, rollback & snapshot safety (rounds 2-10, 14): atomic P1 CAS protects terminal request statuses across Gateway exceptions/timeouts; rollback seals effective/superseded/inherited grants and blocks reactivation (409 decision_already_consumed / approval_revoked); snapshot drift & timeout repaired atomically via pending_retry/snapshot_pending; lost-response recovery & offline-Governance pending expiry cleanup verified.",
       "Round 15 AC2 multi-grant quarantine replay: (1) r2(A 24h) + pending r3(B 1h) lost response where Governance /revoke A returns 200 then raises ApprovalUnavailable+TimeoutError -> Gateway quarantined (neither A nor B allowed, :quarantine: revision, pantheon_tool_grants={}), r2 stays active with verified=False/pending_retry=True/quarantine_synced=True and dec_A unrevoked; recovery converges to r4 with empty grants and req_a revoked (readable control also converges to r4; non-revoked transient outage recovers to r3 with A+B). (2) r3 rollback failure -> Gateway recovers -> +2h B expired -> Governance still offline -> 2x reconcile {} keep Gateway quarantined (neither B nor A, not r3), expire B/r3/req_B, preserve A unrevoked on r2 with pending_retry=True; recovery converges to r2 (A valid) or r4 empty (A revoked). (3) Direct /sync with {A unverifiable, C live-verified} + pending B keeps C on Gateway while stripping A and B, then restores {A,C} or converges to {C}.",
       "Round 16 AC1 & AC2 replay: (1) _prune_bounded_state enforces <= 50 via 3-pass eviction protecting applied_pending_sync/revoked_pending_sync/pending_revision-bound entries ahead of pending_p1_request; with r2(market_data) + oldest applied_pending_sync r3(pricing) + 49 pending_p1_request (50 total), refused market_data receipts never evict r3 while pending and both recover-first and down-first sequences plus 48-rec control converge to active=r3, pending=None. (2) With 50 non-terminal recs + 2 ok persona_memory_recall receipts (original + dedup retry), producer reports status=capacity_exhausted/produced=0/replayed=0/skipped_capacity=1, auto=0 persisted, 51st POST returns 409 lifecycle_recommendation_capacity_exhausted, existing replay returns 200. (3) propose_new_tool/replace with valid request_id only (governance_decision_id omitted) resolves same-tenant same-persona P1 canonical_req_dec during reconcile: approved -> executed/r2, rejected -> rejected/r1, identical to both-IDs controls; re-POST replays 200; late P1 binding converges after retry-pending; cross-persona 404, spoofed tenant ignored, mismatched explicit/stored dec_id rejected (422 / decision_request_binding_mismatch), and replace respects blocked_canary before cutover.",
-      "Round 17 AC1 typed/raw evidence_ref isolation replay: ordinary persona batch of 4 ok receipts (persona_memory_recall work_ref wa/wb; persona_mental_model_read work_ref work_ref:wa/work_ref:wb) across forward/reverse/interleaved orderings and PYTHONHASHSEED=1/10 subprocesses -> initial POST 201 (4 receipts, 2 retain recs with exact refs [work_ref:wa, work_ref:wb] and [work_ref:work_ref:wa, work_ref:work_ref:wb]), identical retry 200 (unchanged rec IDs, no duplicates), direct producer replay (produced=0, replayed=2); cross-tool (wa, work_ref:wa, work_ref:work_ref:wa), cross-version (market_data 1.0.0 wv1 vs 2.0.0 work_ref:wv1), and source_event_id:/attempt_id: prefixed IDs all fail closed with 422 evidence_scope_mismatch on mismatch and 201 on exact match."
+      "Round 17 AC1 typed/raw evidence_ref isolation replay: ordinary persona batch of 4 ok receipts (persona_memory_recall work_ref wa/wb; persona_mental_model_read work_ref work_ref:wa/work_ref:wb) across forward/reverse/interleaved orderings and PYTHONHASHSEED=1/10 subprocesses -> initial POST 201 (4 receipts, 2 retain recs with exact refs [work_ref:wa, work_ref:wb] and [work_ref:work_ref:wa, work_ref:work_ref:wb]), identical retry 200 (unchanged rec IDs, no duplicates), direct producer replay (produced=0, replayed=2); cross-tool (wa, work_ref:wa, work_ref:work_ref:wa), cross-version (market_data 1.0.0 wv1 vs 2.0.0 work_ref:wv1), and source_event_id:/attempt_id: prefixed IDs all fail closed with 422 evidence_scope_mismatch on mismatch and 201 on exact match.",
+      "Round 18 AC1 mixed-tool replay targeting replay: for w1/w2 with ok persona_tool_broker market_data_get_snapshot@1.0.0 (completed_at 00:00:01Z) and ok sim-harness persona_memory_recall@1.0.0 (completed_at 00:00:02Z) sharing work_ref (P3-A unfiltered works[w1/w2].effective_tool == persona_memory_recall), forward, reversed, and without_sim_control all run 1 bounded eval targeting [market_data_get_snapshot] per delivery: initial batch -> 1 retain; independent-replay-verifier diverged rp1 (201/200) -> deprioritise; rp2 (201/200) -> 1 submitted revoke (refs [work_ref:w1, work_ref:w2], observed_work_count=2, grant_mutated=False, decision_id unchanged, grants unchanged across profile/Gateway/snapshot); direct untargeted replay returns produced=0, replayed=1. Dedup retry recovery after one-shot concurrent_lifecycle_update (409) on rp2 recovers the 1 submitted revoke on 200 deduplicated=True retry. Simulated diverged replay (201/200) triggers zero producer evals."
     ]
   },
   "grep_proofs": {
@@ -83,8 +84,8 @@
       "matches": [
         "services/persona/tool_lifecycle_governance.py:4511:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations\", status_code=201)",
         "services/persona/tool_lifecycle_governance.py:4571:@app.post(\"/api/personas/{persona_id}/tool-lifecycle/recommendations/reconcile\")",
-        "services/persona/tool_lifecycle_governance.py:5056:def wire_measurement_lifecycle_producer(",
-        "services/persona/tool_lifecycle_governance.py:5253:def wire_capability_request_lifecycle_reconciler(",
+        "services/persona/tool_lifecycle_governance.py:5235:def wire_measurement_lifecycle_producer(",
+        "services/persona/tool_lifecycle_governance.py:5470:def wire_capability_request_lifecycle_reconciler(",
         "services/persona/tool_profile_revisions.py:1993:    def _sync_quarantined_verified_subset_to_gateway(",
         "services/persona/tool_profile_revisions.py:2796:    def reconcile_expired_pending_revisions_local(",
         "services/persona/write_owner.py:2337:    wire_measurement_lifecycle_producer(",
@@ -209,25 +210,25 @@
     }
   ],
   "verification": {
-    "round17_hashseed_checks": {
-      "command": "PYTHONHASHSEED=1 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k round17 && PYTHONHASHSEED=10 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k round17",
+    "round18_hashseed_checks": {
+      "command": "PYTHONHASHSEED=1 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k round18 && PYTHONHASHSEED=10 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py -k round18",
       "exit_code": 0,
-      "summary": "PYTHONHASHSEED=1: 1 passed, 38 deselected, 1 warning in 9.57s; PYTHONHASHSEED=10: 1 passed, 38 deselected, 1 warning in 9.55s"
+      "summary": "PYTHONHASHSEED=1: 1 passed, 39 deselected, 1 warning in 6.06s; PYTHONHASHSEED=10: 1 passed, 39 deselected, 1 warning in 6.46s"
     },
     "focused_suites": {
       "command": "PYTHONHASHSEED=1 .venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
-      "summary": "66 passed, 5 warnings in 142.98s (0:02:22)"
+      "summary": "67 passed, 5 warnings in 160.59s (0:02:40)"
     },
     "adjacent_suites": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py",
       "exit_code": 0,
-      "summary": "43 passed, 15 warnings in 65.82s (0:01:05)"
+      "summary": "43 passed, 15 warnings in 68.72s (0:01:08)"
     },
     "cycle_controller_tool_tests": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"cycle_tool_use or tool_dev_a or capability_requests\"",
       "exit_code": 0,
-      "summary": "3 passed, 163 deselected in 5.75s"
+      "summary": "3 passed, 163 deselected in 5.89s"
     },
     "cli_probe_standalone": {
       "command": "env -i PATH=/usr/bin:/bin \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe",
@@ -237,7 +238,7 @@
     "diff_budget": {
       "command": "python3 scripts/git/diff_budget.py --base aee40dde1deef57e1ba1149c6e133d8446f182b2 --head HEAD",
       "exit_code": 0,
-      "summary": "production +9652/-926 (net +8726); test +14060/-4 (net +14056); docs/evidence +243/-0 (cap 400)"
+      "summary": "production +10217/-1274 (net +8943); test +14449/-4 (net +14445); docs/evidence +244/-0 (cap 400)"
     }
   }
 }

@@ -4681,9 +4681,125 @@ _OWNER_RECONCILE_GUARD = threading.local()
 _MEASUREMENT_PRODUCER_GUARD = threading.local()
 
 
+def _derive_real_effective_tools_for_work_refs(
+    *,
+    work_refs: Sequence[str],
+    measurement_state: Mapping[str, Any],
+    tenant_id: str,
+    persona_id: str,
+) -> set[str]:
+    """Derive deciding real (non-simulated) effective tools for the given work_refs."""
+    target_wrefs = {str(w or "").strip() for w in work_refs if str(w or "").strip()}
+    if not target_wrefs or not tenant_id or not persona_id:
+        return set()
+    receipts_by_work: dict[str, list[Mapping[str, Any]]] = {}
+    for raw_r in measurement_state.get("receipts") or []:
+        if not isinstance(raw_r, Mapping):
+            continue
+        wref = str(raw_r.get("work_ref") or "").strip()
+        if wref in target_wrefs:
+            receipts_by_work.setdefault(wref, []).append(raw_r)
+    all_replays = [
+        raw_rp
+        for raw_rp in (measurement_state.get("replay_receipts") or [])
+        if isinstance(raw_rp, Mapping)
+    ]
+    tools: set[str] = set()
+    for wref in sorted(target_wrefs):
+        work_receipts = receipts_by_work.get(wref)
+        if not work_receipts:
+            continue
+        real_work = _derive_real_work_summary(
+            wref,
+            work_receipts,
+            all_replays,
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+        )
+        if real_work is None:
+            continue
+        tool_name = str(real_work.get("effective_tool") or "").strip()
+        if tool_name:
+            tools.add(tool_name)
+    return tools
+
+
+def _derive_real_effective_tools_for_replay(
+    *,
+    replay_receipt: Mapping[str, Any],
+    measurement_state: Mapping[str, Any],
+    tenant_id: str,
+    persona_id: str,
+) -> set[str]:
+    """Derive deciding real effective tools affected by a replay receipt using persisted measurements."""
+    if not isinstance(replay_receipt, Mapping) or _is_simulated_replay_receipt(replay_receipt):
+        return set()
+    rp_tenant = str(replay_receipt.get("tenant_id") or "").strip()
+    rp_persona = str(replay_receipt.get("persona_id") or "").strip()
+    if (rp_tenant and rp_tenant != tenant_id) or (rp_persona and rp_persona != persona_id):
+        return set()
+    candidate_wrefs: set[str] = set()
+    rp_wref = str(replay_receipt.get("work_ref") or "").strip()
+    if rp_wref:
+        candidate_wrefs.add(rp_wref)
+    orig_attempt_id = str(replay_receipt.get("original_attempt_id") or "").strip()
+    if orig_attempt_id:
+        for rec in measurement_state.get("receipts") or []:
+            if not isinstance(rec, Mapping) or _is_simulated_receipt(rec):
+                continue
+            if (
+                str(rec.get("tenant_id") or "").strip() == tenant_id
+                and str(rec.get("persona_id") or "").strip() == persona_id
+                and str(rec.get("attempt_id") or "").strip() == orig_attempt_id
+            ):
+                rec_wref = str(rec.get("work_ref") or "").strip()
+                if rec_wref:
+                    candidate_wrefs.add(rec_wref)
+    return _derive_real_effective_tools_for_work_refs(
+        work_refs=sorted(candidate_wrefs),
+        measurement_state=measurement_state,
+        tenant_id=tenant_id,
+        persona_id=persona_id,
+    )
+
+
+def _load_persisted_measurement_state(
+    lifecycle_owner: PersistentToolLifecycleOwner,
+    *,
+    persona_id: str,
+    tenant_id: str,
+) -> Mapping[str, Any] | None:
+    """Read-only lookup of persisted P3-A measurement state for scoped tool-target derivation."""
+    if lifecycle_owner.measurements is not None:
+        try:
+            view = lifecycle_owner.measurements.get_measurements(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+            if isinstance(view, Mapping):
+                return view
+        except Exception:
+            pass
+    try:
+        persona = lifecycle_owner.personas.get(persona_id)
+        if str(getattr(persona, "tenant_id", "") or "").strip() != tenant_id:
+            return None
+        meta = getattr(persona, "metadata", None)
+        if isinstance(meta, Mapping):
+            raw = meta.get(TOOL_MEASUREMENTS_METADATA_KEY)
+            if isinstance(raw, Mapping):
+                return raw
+    except Exception:
+        return None
+    return None
+
+
 def _extract_affected_tools_from_measurement_commit(
     prev_meta: Mapping[str, Any],
     updates: Mapping[str, Any],
+    *,
+    tenant_id: str | None = None,
+    persona_id: str | None = None,
 ) -> list[str]:
     """Identify real tools touched by a committed tool_usage_measurements metadata update."""
     new_m = updates.get(TOOL_MEASUREMENTS_METADATA_KEY)
@@ -4709,10 +4825,19 @@ def _extract_affected_tools_from_measurement_commit(
         else set()
     )
     affected: set[str] = set()
+    touched_receipt_wrefs: set[str] = set()
     work_summaries = new_m.get("work_summaries") if isinstance(new_m.get("work_summaries"), Mapping) else {}
     for rec in new_m.get("receipts") or []:
         if not isinstance(rec, Mapping) or _is_simulated_receipt(rec):
             continue
+        if tenant_id is not None:
+            rec_tid = str(rec.get("tenant_id") or "").strip()
+            if rec_tid and rec_tid != tenant_id:
+                continue
+        if persona_id is not None:
+            rec_pid = str(rec.get("persona_id") or "").strip()
+            if rec_pid and rec_pid != persona_id:
+                continue
         ev_id = str(rec.get("source_event_id") or "")
         digest = str(rec.get("receipt_digest") or "")
         if ev_id and old_receipts.get(ev_id) == digest:
@@ -4720,18 +4845,42 @@ def _extract_affected_tools_from_measurement_commit(
         tool_name = str(rec.get("effective_tool") or rec.get("tool") or "").strip()
         if tool_name:
             affected.add(tool_name)
+        rec_wref = str(rec.get("work_ref") or "").strip()
+        if rec_wref:
+            touched_receipt_wrefs.add(rec_wref)
+    if touched_receipt_wrefs and tenant_id is not None and persona_id is not None:
+        affected.update(
+            _derive_real_effective_tools_for_work_refs(
+                work_refs=sorted(touched_receipt_wrefs),
+                measurement_state=new_m,
+                tenant_id=tenant_id,
+                persona_id=persona_id,
+            )
+        )
+    has_receipts = bool(new_m.get("receipts") or [])
     for rep in new_m.get("replay_receipts") or []:
-        if not isinstance(rep, Mapping):
+        if not isinstance(rep, Mapping) or _is_simulated_replay_receipt(rep):
             continue
         rep_id = str(rep.get("replay_receipt_id") or "")
         if rep_id and rep_id in old_replays:
             continue
-        wref = str(rep.get("work_ref") or "")
-        ws = work_summaries.get(wref) if isinstance(work_summaries, Mapping) else None
-        if isinstance(ws, Mapping):
-            tool_name = str(ws.get("effective_tool") or "").strip()
-            if tool_name:
-                affected.add(tool_name)
+        eff_tid = tenant_id if tenant_id is not None else str(rep.get("tenant_id") or "").strip()
+        eff_pid = persona_id if persona_id is not None else str(rep.get("persona_id") or "").strip()
+        derived_tools = _derive_real_effective_tools_for_replay(
+            replay_receipt=rep,
+            measurement_state=new_m,
+            tenant_id=eff_tid,
+            persona_id=eff_pid,
+        )
+        if derived_tools:
+            affected.update(derived_tools)
+        elif not has_receipts:
+            wref = str(rep.get("work_ref") or "")
+            ws = work_summaries.get(wref) if isinstance(work_summaries, Mapping) else None
+            if isinstance(ws, Mapping):
+                tool_name = str(ws.get("effective_tool") or "").strip()
+                if tool_name:
+                    affected.add(tool_name)
     return sorted(affected)
 
 
@@ -4752,17 +4901,18 @@ def _run_measurement_producer_and_reconcile(
     active_keys.add(guard_key)
     _MEASUREMENT_PRODUCER_GUARD.active_keys = active_keys
     try:
-        try:
-            lifecycle_owner.produce_recommendations_from_measurements(
-                persona_id=persona_id,
-                tenant_id=tenant_id,
-                actor_id=actor_id,
-                target_tools=list(target_tools) if target_tools else None,
-            )
-        except (ToolLifecycleError, ToolProfileRevisionError) as exc:
-            # Keep P3-A measurement ingestion intact for consultable/non-enrolled personas or paused intake.
-            if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
-                raise
+        if target_tools is None or len(target_tools) > 0:
+            try:
+                lifecycle_owner.produce_recommendations_from_measurements(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                    target_tools=list(target_tools) if target_tools is not None else None,
+                )
+            except (ToolLifecycleError, ToolProfileRevisionError) as exc:
+                # Keep P3-A measurement ingestion intact for consultable/non-enrolled personas or paused intake.
+                if exc.reason not in _PRODUCER_NONBLOCKING_REASONS:
+                    raise
         _trigger_owner_reconcile(
             lifecycle_owner,
             persona_id=persona_id,
@@ -4892,7 +5042,36 @@ def _extract_affected_tools_from_receipts_result(
     receipts: Sequence[Mapping[str, Any]],
     *,
     work_summaries: Mapping[str, Any] | None = None,
+    measurement_state: Mapping[str, Any] | None = None,
+    tenant_id: str | None = None,
+    persona_id: str | None = None,
 ) -> list[str]:
+    if isinstance(measurement_state, Mapping) and tenant_id is not None and persona_id is not None:
+        affected_tools: set[str] = set()
+        touched_wrefs: set[str] = set()
+        for r in receipts:
+            if not isinstance(r, Mapping) or _is_simulated_receipt(r):
+                continue
+            r_tid = str(r.get("tenant_id") or "").strip()
+            r_pid = str(r.get("persona_id") or "").strip()
+            if (r_tid and r_tid != tenant_id) or (r_pid and r_pid != persona_id):
+                continue
+            tool_name = str(r.get("effective_tool") or r.get("tool") or r.get("tool_id") or "").strip()
+            if tool_name:
+                affected_tools.add(tool_name)
+            wref = str(r.get("work_ref") or "").strip()
+            if wref:
+                touched_wrefs.add(wref)
+        if touched_wrefs:
+            affected_tools.update(
+                _derive_real_effective_tools_for_work_refs(
+                    work_refs=sorted(touched_wrefs),
+                    measurement_state=measurement_state,
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
+                )
+            )
+        return sorted(affected_tools)
     affected_tools = {
         str(w.get("effective_tool") or "").strip()
         for w in (res.get("affected_works") or {}).values()
@@ -5077,7 +5256,12 @@ def wire_measurement_lifecycle_producer(
             tid = str(getattr(persona_body, "tenant_id", "") or "")
             if not pid or not tid:
                 return
-            affected = _extract_affected_tools_from_measurement_commit(prev_metadata, metadata_updates)
+            affected = _extract_affected_tools_from_measurement_commit(
+                prev_metadata,
+                metadata_updates,
+                tenant_id=tid,
+                persona_id=pid,
+            )
             frames_map: dict[tuple[int, str], list[dict[str, Any]]] = getattr(
                 _MEASUREMENT_PRODUCER_GUARD, "active_delivery_frames", {}
             )
@@ -5088,15 +5272,17 @@ def wire_measurement_lifecycle_producer(
                 entry = deferred_map.setdefault(hook_id, {"tools": set(), "work_summaries": {}})
                 entry["tools"].update(affected)
                 new_m = metadata_updates.get(TOOL_MEASUREMENTS_METADATA_KEY)
-                if isinstance(new_m, Mapping) and isinstance(new_m.get("work_summaries"), Mapping):
-                    entry["work_summaries"].update(new_m["work_summaries"])
+                if isinstance(new_m, Mapping):
+                    entry["measurement_state"] = new_m
+                    if isinstance(new_m.get("work_summaries"), Mapping):
+                        entry["work_summaries"].update(new_m["work_summaries"])
                 return
             _run_measurement_producer_and_reconcile(
                 lifecycle_owner,
                 persona_id=pid,
                 tenant_id=tid,
                 actor_id=actor_id,
-                target_tools=affected or None,
+                target_tools=affected,
             )
 
         return _on_measurement_metadata_committed
@@ -5118,6 +5304,16 @@ def wire_measurement_lifecycle_producer(
         )
         deferred_tools = set(deferred.get("tools") or ()) if isinstance(deferred, Mapping) else set()
         commit_ws = deferred.get("work_summaries") if isinstance(deferred, Mapping) else None
+        commit_meas = deferred.get("measurement_state") if isinstance(deferred, Mapping) else None
+        meas_state = (
+            commit_meas
+            if isinstance(commit_meas, Mapping)
+            else _load_persisted_measurement_state(
+                lifecycle_owner,
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+            )
+        )
         if kind == "receipts":
             if (
                 int(result.get("added") or 0) > 0
@@ -5128,6 +5324,9 @@ def wire_measurement_lifecycle_producer(
                     result,
                     payload,
                     work_summaries=commit_ws,
+                    measurement_state=meas_state,
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
                 )
                 combined_tools = sorted(deferred_tools | set(delivery_tools))
                 _run_measurement_producer_and_reconcile(
@@ -5135,18 +5334,36 @@ def wire_measurement_lifecycle_producer(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
                     actor_id=actor_id,
-                    target_tools=combined_tools or None,
+                    target_tools=combined_tools if isinstance(meas_state, Mapping) else (combined_tools or None),
                 )
         elif kind == "replay":
-            ws = result.get("work_summary") if isinstance(result.get("work_summary"), Mapping) else {}
-            eff_tool = str(ws.get("effective_tool") or "").strip()
-            combined_tools = sorted(deferred_tools | ({eff_tool} if eff_tool else set()))
+            replay_obj = (
+                result.get("replay_receipt")
+                if isinstance(result.get("replay_receipt"), Mapping)
+                else (payload if isinstance(payload, Mapping) else {})
+            )
+            if isinstance(meas_state, Mapping):
+                replay_tools = _derive_real_effective_tools_for_replay(
+                    replay_receipt=replay_obj,
+                    measurement_state=meas_state,
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
+                )
+                combined_tools = sorted(deferred_tools | replay_tools)
+                target_tools: list[str] | None = combined_tools
+            elif _is_simulated_replay_receipt(replay_obj):
+                target_tools = []
+            else:
+                ws = result.get("work_summary") if isinstance(result.get("work_summary"), Mapping) else {}
+                eff_tool = str(ws.get("effective_tool") or "").strip()
+                combined_tools = sorted(deferred_tools | ({eff_tool} if eff_tool else set()))
+                target_tools = combined_tools or None
             _run_measurement_producer_and_reconcile(
                 lifecycle_owner,
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 actor_id=actor_id,
-                target_tools=combined_tools or None,
+                target_tools=target_tools,
             )
 
     seen_owners: set[int] = set()

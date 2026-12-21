@@ -12488,3 +12488,392 @@ def test_p03_round17_prefixed_work_ref_isolation_across_orders_and_hash_seeds(
         assert resp.status_code == expected_status, f"{label}: {resp.status_code} {resp.text}"
         if expected_status == 422:
             assert resp.json()["detail"]["reason"] == "evidence_scope_mismatch"
+
+
+def test_p03_round18_mixed_tool_replay_targeting_new_and_dedup_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 18 AC1: replay target_tools derive the real deciding tool across mixed real+sim works."""
+    from integrations.openclaw.persona_agent_sync import readback_agent_tool_profile
+    from services.persona.tool_lifecycle_governance import ToolLifecycleError
+
+    def _assert_md_grant_unchanged(stack: dict[str, Any], pid: str, decision_id: str) -> None:
+        st = stack["profile_owner"].get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
+        pin = (st.get("active_grants") or {}).get("market_data_get_snapshot")
+        assert isinstance(pin, dict), f"missing market_data_get_snapshot active grant: {st.get('active_grants')}"
+        assert pin.get("governance_decision_id") == decision_id
+        gw = readback_agent_tool_profile(_make_gateway_cli_runner(stack["agents_state"]), pid)
+        assert "market_data_get_snapshot" in set((gw.get("tools") or {}).get("allow") or [])
+        assert "market_data_get_snapshot" in set((gw.get("pantheon_tool_grants") or {}).keys())
+        snap = stack["cap_owner"].get_for_persona(pid, "daily_cycle").model_dump(mode="json")
+        assert "market_data_get_snapshot" in set(snap.get("effective_tools") or [])
+
+    def _setup_mixed_stack(sub_name: str, *, include_sim: bool, reverse_order: bool) -> dict[str, Any]:
+        sub_dir = tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        stack = _build_stack(sub_dir, monkeypatch, clock=[_t0()])
+        pid = f"persona-p03-r18-{sub_name.replace('_', '-')}"
+        stack["seed_persona"](pid, "tenant-alpha")
+        admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+        reader_tok = _mint_jwt(sub="auditor-1", roles=["viewer"], tenant_id="tenant-alpha")
+        mut_hdr = {"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"}
+        read_hdr = {"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"}
+        g_md = stack["grant_tool_e2e"](
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            tool_name="market_data_get_snapshot",
+            tool_version="1.0.0",
+            schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+            server_id=MARKET_DATA_MCP_SERVER_ID,
+            idem_suffix=f"p03-r18-{sub_name}",
+        )
+        rev_id = g_md["revision_id"]
+
+        orig_produce = stack["lifecycle_owner"].produce_recommendations_from_measurements
+        produce_calls: list[list[str] | None] = []
+        inject = {"remaining": 0}
+
+        def _counting_produce(**kwargs: Any) -> dict[str, Any]:
+            tt = kwargs.get("target_tools")
+            produce_calls.append(list(tt) if tt is not None else None)
+            if inject["remaining"] > 0:
+                inject["remaining"] -= 1
+                raise ToolLifecycleError("concurrent_lifecycle_update", 409)
+            return orig_produce(**kwargs)
+
+        stack["lifecycle_owner"].produce_recommendations_from_measurements = _counting_produce
+
+        receipts: list[dict[str, Any]] = []
+        for idx in (1, 2):
+            real_rec = _make_p3a_receipt(
+                persona_id=pid,
+                tenant_id="tenant-alpha",
+                source_event_id=f"ev-r18-{sub_name}-real-w{idx}",
+                attempt_id=f"att-r18-{sub_name}-real-w{idx}",
+                work_ref=f"w{idx}",
+                tool_id="market_data_get_snapshot",
+                tool_version="1.0.0",
+                outcome="ok",
+                producer="persona_tool_broker",
+                profile_revision=rev_id,
+            )
+            real_rec["timing"]["completed_at"] = "2026-12-21T00:00:01Z"
+            receipts.append(real_rec)
+            if include_sim:
+                sim_rec = _make_p3a_receipt(
+                    persona_id=pid,
+                    tenant_id="tenant-alpha",
+                    source_event_id=f"ev-r18-{sub_name}-sim-w{idx}",
+                    attempt_id=f"att-r18-{sub_name}-sim-w{idx}",
+                    work_ref=f"w{idx}",
+                    tool_id="persona_memory_recall",
+                    tool_version="1.0.0",
+                    outcome="ok",
+                    producer="sim-harness",
+                    profile_revision=rev_id,
+                )
+                sim_rec["timing"]["completed_at"] = "2026-12-21T00:00:02Z"
+                receipts.append(sim_rec)
+        if reverse_order:
+            receipts = list(reversed(receipts))
+
+        batch_resp = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/receipts",
+            headers={**mut_hdr, "Idempotency-Key": f"r18-batch-{sub_name}"},
+            json={"receipts": receipts},
+        )
+        assert batch_resp.status_code == 201, batch_resp.text
+
+        meas = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-measurements", headers=read_hdr
+        ).json()
+        if include_sim:
+            assert meas["works"]["w1"]["effective_tool"] == "persona_memory_recall"
+            assert meas["works"]["w2"]["effective_tool"] == "persona_memory_recall"
+        else:
+            assert meas["works"]["w1"]["effective_tool"] == "market_data_get_snapshot"
+            assert meas["works"]["w2"]["effective_tool"] == "market_data_get_snapshot"
+
+        assert produce_calls == [["market_data_get_snapshot"]], produce_calls
+        recs_init = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        assert len(recs_init) == 1, recs_init
+        assert recs_init[0]["action"] == "retain"
+        assert recs_init[0]["current_capability"] == "market_data_get_snapshot"
+        assert recs_init[0]["current_version"] == "1.0.0"
+        assert sorted(recs_init[0]["evidence_refs"]) == ["work_ref:w1", "work_ref:w2"]
+        assert recs_init[0]["observed_work_count"] == 2
+        assert recs_init[0]["grant_mutated"] is False
+        assert not any(r["current_capability"] == "persona_memory_recall" for r in recs_init)
+        _assert_md_grant_unchanged(stack, pid, g_md["decision_id"])
+
+        return {
+            "stack": stack,
+            "pid": pid,
+            "g_md": g_md,
+            "mut_hdr": mut_hdr,
+            "read_hdr": read_hdr,
+            "produce_calls": produce_calls,
+            "inject": inject,
+            "orig_produce": orig_produce,
+            "sub_name": sub_name,
+        }
+
+    # Subcases A, B, C: forward, reversed, and without_sim_control.
+    ctx_fwd: dict[str, Any] | None = None
+    for sub_name, include_sim, reverse_order in (
+        ("forward", True, False),
+        ("reversed", True, True),
+        ("without_sim_control", False, False),
+    ):
+        ctx = _setup_mixed_stack(sub_name, include_sim=include_sim, reverse_order=reverse_order)
+        stack = ctx["stack"]
+        pid = ctx["pid"]
+        mut_hdr = ctx["mut_hdr"]
+        read_hdr = ctx["read_hdr"]
+        produce_calls = ctx["produce_calls"]
+        g_md = ctx["g_md"]
+
+        rp1_payload = {
+            "replay_receipt": {
+                "replay_receipt_id": f"rp-r18-{sub_name}-1",
+                "original_attempt_id": f"att-r18-{sub_name}-real-w1",
+                "original_source_event_id": f"ev-r18-{sub_name}-real-w1",
+                "work_ref": "w1",
+                "tenant_id": "tenant-alpha",
+                "persona_id": pid,
+                "verifier": "independent-replay-verifier",
+                "status": "diverged",
+            }
+        }
+        produce_calls.clear()
+        rp1_new = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/replays",
+            headers={**mut_hdr, "Idempotency-Key": f"r18-{sub_name}-rp1-new"},
+            json=rp1_payload,
+        )
+        assert rp1_new.status_code == 201, rp1_new.text
+        assert produce_calls == [["market_data_get_snapshot"]], (sub_name, produce_calls)
+        recs_rp1 = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        dep_rp1 = [r for r in recs_rp1 if r["action"] == "deprioritise"]
+        assert len(dep_rp1) == 1, (sub_name, recs_rp1)
+        assert dep_rp1[0]["current_capability"] == "market_data_get_snapshot"
+        assert sorted(dep_rp1[0]["evidence_refs"]) == ["work_ref:w1", "work_ref:w2"]
+        assert dep_rp1[0]["observed_work_count"] == 2
+        assert dep_rp1[0]["grant_mutated"] is False
+        assert not any(r["action"] == "revoke" for r in recs_rp1)
+
+        produce_calls.clear()
+        rp1_retry = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/replays",
+            headers={**mut_hdr, "Idempotency-Key": f"r18-{sub_name}-rp1-retry"},
+            json=rp1_payload,
+        )
+        assert rp1_retry.status_code == 200, rp1_retry.text
+        assert rp1_retry.json()["deduplicated"] is True
+        assert produce_calls == [["market_data_get_snapshot"]], (sub_name, produce_calls)
+        recs_rp1_retry = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        dep_rp1_retry = [r for r in recs_rp1_retry if r["action"] == "deprioritise"]
+        assert len(dep_rp1_retry) == 1
+        assert dep_rp1_retry[0]["recommendation_id"] == dep_rp1[0]["recommendation_id"]
+
+        rp2_payload = {
+            "replay_receipt": {
+                "replay_receipt_id": f"rp-r18-{sub_name}-2",
+                "original_attempt_id": f"att-r18-{sub_name}-real-w2",
+                "original_source_event_id": f"ev-r18-{sub_name}-real-w2",
+                "work_ref": "w2",
+                "tenant_id": "tenant-alpha",
+                "persona_id": pid,
+                "verifier": "independent-replay-verifier",
+                "status": "diverged",
+            }
+        }
+        produce_calls.clear()
+        rp2_new = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/replays",
+            headers={**mut_hdr, "Idempotency-Key": f"r18-{sub_name}-rp2-new"},
+            json=rp2_payload,
+        )
+        assert rp2_new.status_code == 201, rp2_new.text
+        assert produce_calls == [["market_data_get_snapshot"]], (sub_name, produce_calls)
+        recs_rp2 = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        rev_rp2 = [r for r in recs_rp2 if r["action"] == "revoke"]
+        assert len(rev_rp2) == 1, (sub_name, recs_rp2)
+        assert rev_rp2[0]["status"] == "submitted"
+        assert rev_rp2[0]["current_capability"] == "market_data_get_snapshot"
+        assert rev_rp2[0]["current_version"] == "1.0.0"
+        assert rev_rp2[0]["grant_mutated"] is False
+        assert rev_rp2[0]["governance_decision_id"] == g_md["decision_id"]
+        assert sorted(rev_rp2[0]["evidence_refs"]) == ["work_ref:w1", "work_ref:w2"]
+        assert rev_rp2[0]["observed_work_count"] == 2
+        _assert_md_grant_unchanged(stack, pid, g_md["decision_id"])
+
+        produce_calls.clear()
+        rp2_retry = stack["persona_client"].post(
+            f"/api/personas/{pid}/tool-measurements/replays",
+            headers={**mut_hdr, "Idempotency-Key": f"r18-{sub_name}-rp2-retry"},
+            json=rp2_payload,
+        )
+        assert rp2_retry.status_code == 200, rp2_retry.text
+        assert rp2_retry.json()["deduplicated"] is True
+        assert produce_calls == [["market_data_get_snapshot"]], (sub_name, produce_calls)
+        recs_rp2_retry = stack["persona_client"].get(
+            f"/api/personas/{pid}/tool-lifecycle/recommendations", headers=read_hdr
+        ).json()["items"]
+        rev_rp2_retry = [r for r in recs_rp2_retry if r["action"] == "revoke"]
+        assert len(rev_rp2_retry) == 1
+        assert rev_rp2_retry[0]["recommendation_id"] == rev_rp2[0]["recommendation_id"]
+        _assert_md_grant_unchanged(stack, pid, g_md["decision_id"])
+
+        direct = ctx["orig_produce"](
+            persona_id=pid,
+            tenant_id="tenant-alpha",
+            actor_id="persona-admin-1",
+        )
+        assert direct["produced_count"] == 0, (sub_name, direct)
+        assert direct["replayed_count"] == 1, (sub_name, direct)
+        assert direct["grant_mutated"] is False
+        assert direct["self_approved"] is False
+
+        if sub_name == "forward":
+            ctx_fwd = ctx
+
+    # Subcase D: dedup_retry_recovery (transient concurrent_lifecycle_update on rp2 commit, recovered on dedup retry).
+    ctx_d = _setup_mixed_stack("dedup_retry_recovery", include_sim=True, reverse_order=False)
+    stack_d = ctx_d["stack"]
+    pid_d = ctx_d["pid"]
+    mut_d = ctx_d["mut_hdr"]
+    read_d = ctx_d["read_hdr"]
+    calls_d = ctx_d["produce_calls"]
+    g_md_d = ctx_d["g_md"]
+
+    rp1_d = stack_d["persona_client"].post(
+        f"/api/personas/{pid_d}/tool-measurements/replays",
+        headers={**mut_d, "Idempotency-Key": "r18-d-rp1"},
+        json={
+            "replay_receipt": {
+                "replay_receipt_id": "rp-r18-d-1",
+                "original_attempt_id": "att-r18-dedup_retry_recovery-real-w1",
+                "original_source_event_id": "ev-r18-dedup_retry_recovery-real-w1",
+                "work_ref": "w1",
+                "tenant_id": "tenant-alpha",
+                "persona_id": pid_d,
+                "verifier": "independent-replay-verifier",
+                "status": "diverged",
+            }
+        },
+    )
+    assert rp1_d.status_code == 201, rp1_d.text
+    assert any(
+        r["action"] == "deprioritise"
+        for r in stack_d["persona_client"].get(
+            f"/api/personas/{pid_d}/tool-lifecycle/recommendations", headers=read_d
+        ).json()["items"]
+    )
+
+    rp2_d_payload = {
+        "replay_receipt": {
+            "replay_receipt_id": "rp-r18-d-2",
+            "original_attempt_id": "att-r18-dedup_retry_recovery-real-w2",
+            "original_source_event_id": "ev-r18-dedup_retry_recovery-real-w2",
+            "work_ref": "w2",
+            "tenant_id": "tenant-alpha",
+            "persona_id": pid_d,
+            "verifier": "independent-replay-verifier",
+            "status": "diverged",
+        }
+    }
+    ctx_d["inject"]["remaining"] = 1
+    rp2_d_first = stack_d["persona_client"].post(
+        f"/api/personas/{pid_d}/tool-measurements/replays",
+        headers={**mut_d, "Idempotency-Key": "r18-d-rp2-first"},
+        json=rp2_d_payload,
+    )
+    assert rp2_d_first.status_code == 201, rp2_d_first.text
+    assert rp2_d_first.json()["deduplicated"] is False
+    recs_d_before = stack_d["persona_client"].get(
+        f"/api/personas/{pid_d}/tool-lifecycle/recommendations", headers=read_d
+    ).json()["items"]
+    assert not any(r["action"] == "revoke" for r in recs_d_before), recs_d_before
+
+    calls_d.clear()
+    rp2_d_retry = stack_d["persona_client"].post(
+        f"/api/personas/{pid_d}/tool-measurements/replays",
+        headers={**mut_d, "Idempotency-Key": "r18-d-rp2-retry"},
+        json=rp2_d_payload,
+    )
+    assert rp2_d_retry.status_code == 200, rp2_d_retry.text
+    assert rp2_d_retry.json()["deduplicated"] is True
+    assert calls_d == [["market_data_get_snapshot"]], calls_d
+    recs_d_after = stack_d["persona_client"].get(
+        f"/api/personas/{pid_d}/tool-lifecycle/recommendations", headers=read_d
+    ).json()["items"]
+    rev_d = [r for r in recs_d_after if r["action"] == "revoke"]
+    assert len(rev_d) == 1, recs_d_after
+    assert rev_d[0]["status"] == "submitted"
+    assert rev_d[0]["grant_mutated"] is False
+    assert rev_d[0]["governance_decision_id"] == g_md_d["decision_id"]
+    assert sorted(rev_d[0]["evidence_refs"]) == ["work_ref:w1", "work_ref:w2"]
+    assert rev_d[0]["observed_work_count"] == 2
+    _assert_md_grant_unchanged(stack_d, pid_d, g_md_d["decision_id"])
+
+    direct_d = ctx_d["orig_produce"](
+        persona_id=pid_d,
+        tenant_id="tenant-alpha",
+        actor_id="persona-admin-1",
+    )
+    assert direct_d["produced_count"] == 0, direct_d
+    assert direct_d["replayed_count"] == 1, direct_d
+    assert direct_d["grant_mutated"] is False
+    assert direct_d["self_approved"] is False
+
+    # Subcase E: sim_replay_no_spurious_eval (simulated diverged replay triggers zero producer evals).
+    assert ctx_fwd is not None
+    stack_e = ctx_fwd["stack"]
+    pid_e = ctx_fwd["pid"]
+    mut_e = ctx_fwd["mut_hdr"]
+    read_e = ctx_fwd["read_hdr"]
+    calls_e = ctx_fwd["produce_calls"]
+    recs_e_before = stack_e["persona_client"].get(
+        f"/api/personas/{pid_e}/tool-lifecycle/recommendations", headers=read_e
+    ).json()["items"]
+    ids_e_before = [r["recommendation_id"] for r in recs_e_before]
+
+    sim_rp_payload = {
+        "replay_receipt": {
+            "replay_receipt_id": "rp-r18-sim-w1",
+            "original_attempt_id": "att-r18-forward-real-w1",
+            "original_source_event_id": "ev-r18-forward-real-w1",
+            "work_ref": "w1",
+            "tenant_id": "tenant-alpha",
+            "persona_id": pid_e,
+            "verifier": "sim-harness",
+            "status": "diverged",
+        }
+    }
+    calls_e.clear()
+    sim_rp_new = stack_e["persona_client"].post(
+        f"/api/personas/{pid_e}/tool-measurements/replays",
+        headers={**mut_e, "Idempotency-Key": "r18-e-sim-new"},
+        json=sim_rp_payload,
+    )
+    assert sim_rp_new.status_code == 201, sim_rp_new.text
+    sim_rp_retry = stack_e["persona_client"].post(
+        f"/api/personas/{pid_e}/tool-measurements/replays",
+        headers={**mut_e, "Idempotency-Key": "r18-e-sim-retry"},
+        json=sim_rp_payload,
+    )
+    assert sim_rp_retry.status_code == 200, sim_rp_retry.text
+    assert calls_e == [], calls_e
+    recs_e_after = stack_e["persona_client"].get(
+        f"/api/personas/{pid_e}/tool-lifecycle/recommendations", headers=read_e
+    ).json()["items"]
+    assert [r["recommendation_id"] for r in recs_e_after] == ids_e_before
