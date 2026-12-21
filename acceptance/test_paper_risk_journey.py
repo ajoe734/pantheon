@@ -1007,3 +1007,227 @@ def test_corporate_action_probe_requires_pinned_valid_as_of_for_deterministic_re
     assert rc_h2 == 77 and out_h2["status"] == "pending"
     assert out_h2["verification_boundary"]["evidence_mode"] == "hosted_live"
     assert out_h2["verification_boundary"]["hosted_acceptance_claim"] is False
+
+
+def test_corporate_action_probe_rejects_explicit_blank_snapshot_under_populated_env(
+    tmp_path, monkeypatch, capsys
+):
+    """Regression: explicit blank --snapshot must fail closed before any owner reads."""
+    from datetime import datetime as real_datetime, timezone as real_tz
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    import services.execution.lean_runtime.paper_runtime as paper_runtime_mod
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm,
+        paper_account_identity,
+        paper_account_state_filename,
+    )
+    from services.source_ingestion.corporate_action_reader import (
+        DATASET,
+        action_id,
+        persist_verified_actions,
+    )
+
+    ca_probe_path = ROOT / "probes/paper-corporate-action-quantity"
+    loader = SourceFileLoader("paper_ca_probe_blank_snapshot_regression", str(ca_probe_path))
+    spec = spec_from_loader(loader.name, loader)
+    ca_mod = module_from_spec(spec)
+    loader.exec_module(ca_mod)
+
+    ca_root = tmp_path / "market_data_store"
+    state_root = tmp_path / "ledgers"
+    state_root.mkdir(parents=True, exist_ok=True)
+    persona_id = "persona-2448c7053e33ea48da47"
+    binding = {
+        "binding_id": "rb-ca-blank",
+        "runtime_binding_id": "rb-ca-blank",
+        "runtime_id": "rt-ca-blank",
+        "capital_pool_id": "pool-ca-blank",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "deployment_stage": "paper",
+        "status": "active",
+        "persona_id": persona_id,
+        "metadata": {"tenant_id": "default", "persona_id": persona_id},
+    }
+    identity = paper_account_identity(binding)
+    ledger_path = state_root / paper_account_state_filename(binding)
+    algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=str(ledger_path))
+    algo._paper_account = identity
+    algo._binding_lineage = [binding["binding_id"]]
+    algo.BindPerformanceBinding(binding["binding_id"])
+    algo._commit_fill(
+        "0050.TW",
+        next_quantity=1000.0,
+        next_cash=1_000_000.0 - 188_650.0,
+        execution_price=188.65,
+        price_as_of="2025-06-10T01:05:00Z",
+        filled_at="2025-06-10T01:05:00Z",
+    )
+    algo._ledger_started_at = "2025-06-10T01:00:00Z"
+    algo._first_fill_at = "2025-06-10T01:05:00Z"
+    algo._last_fill_at = "2025-06-10T01:05:00Z"
+    algo._persist_state()
+
+    split_0050 = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "0050", "split", "2025-06-18"),
+        "venue": "TWSE",
+        "symbol": "0050",
+        "action_type": "split",
+        "effective_date": "2025-06-18",
+        "previous_close": 188.65,
+        "reference_price": 47.16,
+        "quantity_factor": 4.0,
+        "price_factor": 47.16 / 188.65,
+        "capital_return": None,
+        "cash_dividend": None,
+        "halt_start": "2025-06-11",
+        "resume_date": "2025-06-18",
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+    persist_verified_actions(ca_root, [split_0050])
+    algo.ApplyCorporateAction(split_0050, as_of_session="2025-06-18", applied_at="2025-06-18T01:00:00Z")
+
+    snapshot = {
+        "bindings": [binding],
+        "histories": {
+            binding["runtime_id"]: {
+                "complete": True,
+                "initial_cash": 1_000_000.0,
+                "events": [{
+                    "event_id": "f-ca-blank-1",
+                    "event_type": "paper_fill_simulated",
+                    "created_at": "2025-06-10T01:05:00Z",
+                    "tenant_id": "default",
+                    "runtime_id": binding["runtime_id"],
+                    "capital_pool_id": binding["capital_pool_id"],
+                    "binding_id": binding["binding_id"],
+                    "runtime_binding_id": binding["binding_id"],
+                    "deployment_stage": "paper",
+                    "metrics": {
+                        "fill_quantity": 1000.0,
+                        "fill_price": 188.65,
+                        "action": "BUY",
+                        "submitted_to_broker": False,
+                    },
+                    "metadata": {
+                        "symbol": "0050.TW",
+                        "kind": "cash_share",
+                        "ledger_committed": True,
+                        "ledger_fill_count": 1,
+                        "fee": 0.0,
+                        "tax": 0.0,
+                        "paper_account": identity,
+                    },
+                }],
+            }
+        },
+        "parked_decisions": {},
+    }
+    snapshot_path = tmp_path / "ca_valid.json"
+    snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    fixed_now = real_datetime(2026, 12, 21, 0, 0, 0, tzinfo=real_tz.utc)
+
+    class _FakeDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+    monkeypatch.setattr(ca_mod, "datetime", _FakeDatetime)
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "https://rm.invalid")
+    monkeypatch.setenv("PANTHEON_TELEMETRY_URL", "https://tel.invalid")
+    monkeypatch.setenv("PANTHEON_PERFORMANCE_STATE_ROOT", str(state_root))
+    monkeypatch.delenv("SIGNAL_STORE_URL", raising=False)
+
+    def _forbid_http(*_args, **_kwargs):
+        raise AssertionError("unexpected real HTTP")
+
+    monkeypatch.setattr(ca_mod.urllib.request, "urlopen", _forbid_http)
+
+    owner_reads = []
+
+    def _fake_owner_json(url, _token, _tenant):
+        owner_reads.append(url)
+        if url.endswith("/api/runtime-bindings"):
+            return {"bindings": snapshot["bindings"]}
+        if "/api/telemetry/paper-accounts/" in url and "/history?" in url:
+            return snapshot["histories"][binding["runtime_id"]]
+        raise AssertionError(f"unexpected owner URL: {url}")
+
+    monkeypatch.setattr(ca_mod, "_owner_json", _fake_owner_json)
+
+    def call_main(argv):
+        rc = ca_mod.main(argv)
+        out = json.loads(capsys.readouterr().out)
+        return rc, out
+
+    blank_forms = (
+        ("--snapshot", ""),
+        ("--snapshot=",),
+        ("--snapshot", "   "),
+        ("--snapshot=   ",),
+    )
+    for with_cutoff in (False, True):
+        cutoff_args = ["--as-of", "2025-06-18"] if with_cutoff else []
+        expected_mode = "deterministic_replay" if with_cutoff else "unpinned_snapshot"
+        for blank_args in blank_forms:
+            owner_reads.clear()
+            rc, out = call_main(["--corporate-action-root", str(ca_root), *blank_args, *cutoff_args])
+            assert rc == 1, (blank_args, with_cutoff, out)
+            assert owner_reads == [], (blank_args, with_cutoff, owner_reads)
+            assert out["status"] == "failed"
+            assert out["code"] == "paper_corporate_action_probe_invalid_snapshot"
+            assert out["input_source"] == "offline_snapshot_replay"
+            assert out["verification_boundary"]["evidence_mode"] == expected_mode
+            assert out["verification_boundary"]["hosted_acceptance_claim"] is False
+            assert out["verification_boundary"]["blocking"] is True
+
+    # Conflicting --snapshot "" with --flag=val owner URL fails with exit 2 and zero reads.
+    owner_reads.clear()
+    with pytest.raises(SystemExit) as exc_info:
+        ca_mod.main([
+            "--corporate-action-root", str(ca_root),
+            "--snapshot", "",
+            "--runtime-manager-url=https://rm.invalid",
+        ])
+    assert exc_info.value.code == 2
+    assert owner_reads == []
+    capsys.readouterr()
+
+    # Valid --snapshot under the same populated env makes zero owner reads and stays non-hosted.
+    owner_reads.clear()
+    rc_valid, out_valid = call_main([
+        "--corporate-action-root", str(ca_root),
+        "--snapshot", str(snapshot_path),
+        "--as-of", "2025-06-18",
+    ])
+    assert rc_valid == 0, out_valid
+    assert owner_reads == []
+    assert out_valid["status"] == "passed"
+    assert out_valid["input_source"] == "offline_snapshot_replay"
+    assert out_valid["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_valid["verification_boundary"]["hosted_acceptance_claim"] is False
+
+    # Omitted --snapshot preserves hosted_live behavior with flags.
+    owner_reads.clear()
+    rc_hosted_flags, out_hosted_flags = call_main(["--corporate-action-root", str(ca_root)])
+    assert rc_hosted_flags == 0, out_hosted_flags
+    assert len(owner_reads) == 2
+    assert out_hosted_flags["status"] == "passed"
+    assert "input_source" not in out_hosted_flags
+    assert out_hosted_flags["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert out_hosted_flags["verification_boundary"]["hosted_acceptance_claim"] is True
+
+    # Omitted --snapshot preserves hosted_live no-flag path (argv=[]).
+    monkeypatch.setattr(paper_runtime_mod, "resolve_corporate_action_store_root", lambda: ca_root)
+    owner_reads.clear()
+    rc_hosted_noflag, out_hosted_noflag = call_main([])
+    assert rc_hosted_noflag == 0, out_hosted_noflag
+    assert len(owner_reads) == 2
+    assert out_hosted_noflag["status"] == "passed"
+    assert "input_source" not in out_hosted_noflag
+    assert out_hosted_noflag["verification_boundary"]["evidence_mode"] == "hosted_live"
+    assert out_hosted_noflag["verification_boundary"]["hosted_acceptance_claim"] is True

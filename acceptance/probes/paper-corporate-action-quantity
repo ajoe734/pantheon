@@ -617,7 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", help="Previously captured read-only owner export; no owner network reads")
+    parser.add_argument("--snapshot", default=None, help="Previously captured read-only owner export; no owner network reads")
     parser.add_argument("--persona-ids", default=None, help="Offline --snapshot only: comma-separated persona IDs")
     parser.add_argument("--runtime-manager-url", default=os.getenv("PANTHEON_RUNTIME_MANAGER_URL"))
     parser.add_argument("--telemetry-url", default=os.getenv("PANTHEON_TELEMETRY_URL"))
@@ -635,7 +635,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     raw_argv = sys.argv[1:] if argv is None else argv
-    if args.persona_ids is not None and not args.snapshot:
+    has_snapshot = args.snapshot is not None
+    if args.persona_ids is not None and not has_snapshot:
         parser.error("--persona-ids requires --snapshot")
     if not raw_argv and (not args.state_root or not (args.runtime_manager_url and args.telemetry_url)):
         print(json.dumps({
@@ -650,14 +651,37 @@ def main(argv: list[str] | None = None) -> int:
         return 77
     if not args.state_root:
         parser.error("--state-root or PANTHEON_PERFORMANCE_STATE_ROOT is required")
-    if not args.snapshot and not (args.runtime_manager_url and args.telemetry_url):
+    if not has_snapshot and not (args.runtime_manager_url and args.telemetry_url):
         parser.error("--snapshot or both --runtime-manager-url and --telemetry-url are required")
-    if args.snapshot and ("--runtime-manager-url" in raw_argv or "--telemetry-url" in raw_argv):
+    if has_snapshot and any(
+        a == "--runtime-manager-url"
+        or a.startswith("--runtime-manager-url=")
+        or a == "--telemetry-url"
+        or a.startswith("--telemetry-url=")
+        for a in raw_argv
+    ):
         parser.error("choose one owner input mode")
+    if has_snapshot and not args.snapshot.strip():
+        blank_mode = (
+            "deterministic_replay"
+            if args.as_of is not None and _parse_iso_date(args.as_of) is not None
+            else "unpinned_snapshot"
+        )
+        print(json.dumps({
+            "status": "failed",
+            "code": "paper_corporate_action_probe_invalid_snapshot",
+            "input_source": "offline_snapshot_replay",
+            "verification_boundary": _verification_boundary(
+                "failed",
+                "paper_corporate_action_probe_invalid_snapshot",
+                evidence_mode=blank_mode,
+            ),
+        }, ensure_ascii=False, sort_keys=True))
+        return 1
 
-    mode = "deterministic_replay" if args.snapshot else "hosted_live"
+    mode = "deterministic_replay" if has_snapshot else "hosted_live"
     if args.as_of is not None and _parse_iso_date(args.as_of) is None:
-        invalid_mode = "unpinned_snapshot" if args.snapshot else "hosted_live"
+        invalid_mode = "unpinned_snapshot" if has_snapshot else "hosted_live"
         error_payload = {
             "status": "failed",
             "code": "paper_corporate_action_probe_invalid_as_of",
@@ -667,14 +691,14 @@ def main(argv: list[str] | None = None) -> int:
                 evidence_mode=invalid_mode,
             ),
         }
-        if args.snapshot:
+        if has_snapshot:
             error_payload["input_source"] = "offline_snapshot_replay"
         print(json.dumps(error_payload))
         return 1
 
     error_mode = (
         ("deterministic_replay" if args.as_of is not None else "unpinned_snapshot")
-        if args.snapshot
+        if has_snapshot
         else "hosted_live"
     )
     target_personas = None
@@ -690,14 +714,14 @@ def main(argv: list[str] | None = None) -> int:
                     evidence_mode=error_mode,
                 ),
             }
-            if args.snapshot:
+            if has_snapshot:
                 error_payload["input_source"] = "offline_snapshot_replay"
             print(json.dumps(error_payload))
             return 1
         target_personas = tuple((pid, pid) for pid in ids)
 
     try:
-        if args.snapshot:
+        if has_snapshot:
             snapshot = _read_json(args.snapshot)
             if not isinstance(snapshot, dict):
                 raise ValueError("snapshot_not_object")
@@ -717,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
             target_personas=target_personas,
             evidence_mode=mode,
         )
-        if args.snapshot:
+        if has_snapshot:
             payload["input_source"] = "offline_snapshot_replay"
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
         error_payload = {
@@ -729,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
                 evidence_mode=error_mode,
             ),
         }
-        if args.snapshot:
+        if has_snapshot:
             error_payload["input_source"] = "offline_snapshot_replay"
         print(json.dumps(error_payload))
         return 1
