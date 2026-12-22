@@ -1966,7 +1966,10 @@ def parse_tpex_institutional_payload(payload: Any, trade_date: str) -> list[dict
             "symbol": row[0].strip(),
             "security_name": row[1].strip(),
             "trade_date": trade_date,
-            "foreign_net_shares": net(row, "外資及陸資"),
+            # Foreign dealers are kept apart: the page already counts them in the dealer figures, so
+            # foreign + investment trust + dealer equals the total.
+            "foreign_net_shares": net(row, "外資及陸資(不含外資自營商)"),
+            "foreign_dealer_net_shares": net(row, "外資自營商"),
             "investment_trust_net_shares": net(row, "投信"),
             "dealer_net_shares": net(row, "自營商"),
             "total_institutional_net_shares": _clean_int(row[-1]),
