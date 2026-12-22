@@ -1,0 +1,223 @@
+{
+ "task_id": "TEMPLATE-SEARCH-SCREEN-REPLAY-REUSE-20261222",
+ "owner": "Claude",
+ "implemented_by": "Claude2 (commits c16683f038..0671dd49f8); Claude took over from 0671dd49f8",
+ "reviewer": "Antigravity2",
+ "code_head_sha": "34d7d047c6b99db648836f8ad6cbc710a5c78858",
+ "core_code_sha": "c16683f038ed0866e7ab06718c9f678043af14d3",
+ "base_sha": "3c2aef6d65c08cb85f9d4f59a0bae90b4426d4b0",
+ "measurement_base_sha": "4a98f211c6c48e1ddaf0fa5245b6be76158fc43a",
+ "sha_note": "base_sha is the origin/dev commit this branch contains and is reviewed against. The equality and timing runs compared core_code_sha with its parent measurement_base_sha. services/registry and services/research have no other change between measurement_base_sha and base_sha, and candidate_pool.py, factor_rule.py and vectorbt_adapter.py are unchanged from core_code_sha to code_head_sha, so the full equality and timing runs were not repeated.",
+ "change": "One screened evaluation (run_replication_backtest_protocol) runs inside candidate_pool.screen_reuse_scope. Replays of an equal artifact and market (equality, not identity: each window deep-copies the market) share one _ReuseState: the validated screened rule, member artifacts/lookbacks, each session's candidate pool snapshot, and fr.RuleEvalReuse (validated member rule once per distinct member artifact; per (symbol, session) the final-bar values of signal, long/short/flat entry, exit and strength nodes, or the validation error they raised). Position decisions are replayed per window exactly as before.",
+ "acceptance_1_validate_once": {
+  "tests": [
+   "services/registry/test_candidate_pool.py::test_replay_validates_each_distinct_artifact_once (<=2 validate_factor_rule_logic calls per replay: screened artifact + its member)",
+   "services/registry/test_factor_rule.py::test_rule_eval_reuse_validates_once_and_replays_position_per_call",
+   "services/registry/test_factor_rule.py::test_rule_eval_reuse_replays_the_same_validation_error"
+  ],
+  "note": "A failing validation is never memoised: it raises again from the same call site with the same type and message."
+ },
+ "acceptance_2_reused_values": {
+  "reused": [
+   "session candidate pool snapshot (candidate_pool.py build_candidate_pool_snapshot, lookup line ~999 and store ~1134): computed from artifact screen/parameters, market and decision day only; no argument carries a position",
+   "member rule values for a symbol and session (candidate_pool.py _member_view reuse_key=(symbol, cutoff) ~1191; factor_rule.py RuleEvalReuse.last_bar, _prefix ~3439): signal, entry long/short, exit flat, strength and max_holding_bars are evaluated from env/parameters before any use of current_direction or holding_bars",
+   "validated rule and member artifacts/lookbacks"
+  ],
+  "not_reused_replayed_per_window": "the loop in factor_rule.evaluate_factor_rule_view that uses current_direction, holding_bars, entries, exits and max_holding (position state machine), plus positions/holding_bars bookkeeping in vectorbt_adapter._screened_artifact_replay and the post-processing in candidate_pool._member_view (exit_reason, exit_without_position, left_candidate_pool).",
+  "guard": "factor_rule.py position_given (~3498): reuse applies only when current_direction and holding_bars are supplied, i.e. only the final bar is decided, so caching the last-bar values is exact.",
+  "scope": "contextvar set by screen_reuse_scope() around one run_replication_backtest_protocol call; released on exit; no file, table or cross-evaluation state. The entry-only control is its own protocol call (own scope, different artifact); sharing across the screened and control protocols would need a scope in gate.py, outside this task's scoped artifacts (residual)."
+ },
+ "acceptance_3_equality": {
+  "harness": "measure/equality.py (fixture builder included; timing.py imports it): 60 symbols x 487 days of the public TWSE export. 0050 is kept. Seven missing bars over three symbols are carried forward (the previous bar, re-dated); see carried_forward. Base and head run in separate fresh processes, same image, one process per case.",
+  "removed_fields": [
+   "every dict key 'timestamp' and 'created_at'",
+   "dict key 'gate_run_id'",
+   "dict key 'checksum' directly under 'registry_entry' (hash over generated run ids)",
+   "string matches of vbt-real-<12 hex> (generated backtest run ids: backtest_run_id, run_id, producer_run_id, source_run_ids) replaced by <RUN_ID>"
+  ],
+  "cases": {
+   "alpha101:#12": {
+    "base_digest": "ddbfdfa2f17b5bf97416733cddce31c618b3c224a6bbe8a30b103f31c9f212c1",
+    "head_digest": "ddbfdfa2f17b5bf97416733cddce31c618b3c224a6bbe8a30b103f31c9f212c1",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#23": {
+    "base_digest": "e7ad54324ea088ab5425e92337f3148add9994c4c107f0c72c9bf26865b10ac5",
+    "head_digest": "e7ad54324ea088ab5425e92337f3148add9994c4c107f0c72c9bf26865b10ac5",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#46": {
+    "base_digest": "5266d4565eb5090af47ab8dfb09db7a1069b08c3638d73e906fc8099744ae0ed",
+    "head_digest": "5266d4565eb5090af47ab8dfb09db7a1069b08c3638d73e906fc8099744ae0ed",
+    "equal": true,
+    "entry_only_control": {
+     "base_digest": "82b06502fbb909752ffc920fff056b31e47cd34d15ab762ec8cbe07a35721f8d",
+     "head_digest": "82b06502fbb909752ffc920fff056b31e47cd34d15ab762ec8cbe07a35721f8d",
+     "equal": true
+    },
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#6": {
+    "base_digest": "0c6d92df411cef05bc042fa09dfa216b0b7375b44144a64dbc44a01a26210271",
+    "head_digest": "0c6d92df411cef05bc042fa09dfa216b0b7375b44144a64dbc44a01a26210271",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#7": {
+    "base_digest": "c4ce7bba1e740caada8fcf190e1c050e353f7c96d6ac37d5ffdc674fed1a3939",
+    "head_digest": "c4ce7bba1e740caada8fcf190e1c050e353f7c96d6ac37d5ffdc674fed1a3939",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#9": {
+    "base_digest": "52b7481c3147bf0d5d3cb55664fba75e7a3d39a2b0ba53ab03377cfe4ea5cf67",
+    "head_digest": "52b7481c3147bf0d5d3cb55664fba75e7a3d39a2b0ba53ab03377cfe4ea5cf67",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "qlib_alpha158:KMID": {
+    "base_digest": "63f3d0553df2c6ea42bdea83b386b16592c7e56340954cdbd7d30a6fe0e26d01",
+    "head_digest": "63f3d0553df2c6ea42bdea83b386b16592c7e56340954cdbd7d30a6fe0e26d01",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   }
+  },
+  "all_equal": true,
+  "note": "All seven evaluations end admission_status=rejected on both base and head; the digest covers every gate result and backtest block.",
+  "carried_forward": {
+   "count": 7,
+   "bars": {
+    "0050": [
+     "2025-06-11",
+     "2025-06-12",
+     "2025-06-13",
+     "2025-06-16",
+     "2025-06-17"
+    ],
+    "2317": [
+     "2025-07-30"
+    ],
+    "3665": [
+     "2026-06-10"
+    ]
+   }
+  },
+  "recheck_after_harness_fold": "At code_head_sha the committed harness was run once more for alpha101:#12, on a clean export of dev 81289e693a5dc5e059f0270f847809ef72633bcc and on this branch, in separate processes: both digests equal the ones recorded below (ddbfdfa2...)."
+ },
+ "acceptance_4_speed": {
+  "harness": "measure/timing.py, taskset one CPU each, no profiler, 3 fresh processes per case per side (six concurrent pinned cores 0-5 per side)",
+  "timing": {
+   "alpha101:#46": {
+    "base_seconds": [
+     171.37,
+     171.65,
+     178.61
+    ],
+    "head_seconds": [
+     38.73,
+     40.27,
+     35.27
+    ],
+    "base_median": 171.65,
+    "head_median": 38.73,
+    "speedup_median": 4.43,
+    "required": 3
+   },
+   "alpha101:#12": {
+    "base_seconds": [
+     66.75,
+     62.25,
+     64.66
+    ],
+    "head_seconds": [
+     28.48,
+     23.79,
+     24.45
+    ],
+    "base_median": 64.66,
+    "head_median": 24.45,
+    "speedup_median": 2.64,
+    "required": 2
+   }
+  },
+  "peak_rss_mib": {
+   "base_max": 522.9,
+   "head_max": 525.5,
+   "increment_over_base_mib": 2.6,
+   "limit_mib_over_base": 32,
+   "cold_reserve_mib": 640
+  },
+  "numba_compile": "measured with a numba.core.event listener in each fresh process: 0 compile events / 0 s on both base and head (the screened evaluation does not compile numba functions on this path). numba and cache settings untouched."
+ },
+ "acceptance_5_probe": {
+  "script": "scripts/probe_template_search_timing.py",
+  "tests": "scripts/test_probe_template_search_timing.py (8 passed). With the probe as of 0671dd49f8 the same tests give 4 failed, 4 passed; the mixed reuse and fresh day is one of the 4.",
+  "definition": "A run belongs to the UTC day of template_search.run_at, or of created_at when run_at is missing, as in probe_template_search_same_day_reuse.py. start_to_gate = run created_at to run_at; gate = per fresh attempt, gate.timestamp minus the previous attempt's gate.timestamp (first: minus run_at); gate_to_done = last gate.timestamp to completed_at/updated_at. Exit 0 only if median<=60 s, max<=150 s, at least one gate was measured that day (else no_gate_seconds), and no run evaluated something new without a gate time (no_gate_measured).",
+  "hosted_acceptance": "coordinator, first trading day after deploy",
+  "new_evaluation_rule": "A run without gate times is flagged only when templates_attempted > 0, or when it holds an unreused receipt without gate.timestamp whose attempt_day is that day or absent. Narrower than 'any receipt without reused_from': research_demand.record_template_search merges the demand's earlier receipts into every run's attempts, so a reuse-only run also carries dated receipts of earlier searches; counting those would restore the false failure."
+ },
+ "acceptance_6_runtime_budget": {
+  "new_recurring_job": false,
+  "new_emitter": false,
+  "persistent_writer": false,
+  "storage_manifest": {
+   "manifest_sync_required": false,
+   "reason": "no write path, no store"
+  },
+  "in_memory_bound": "snapshots <= sessions (487) and rule entries <= 60 symbols x sessions (29,220) per distinct artifact in one evaluation",
+  "measured": {
+   "snapshots": 487,
+   "rule_entries": 25581,
+   "pickled_bytes": 2280179,
+   "peak_rss_increment_vs_base_mib": 2.6
+  }
+ },
+ "acceptance_7_validation": {
+  "head_sha_tested": "34d7d047c6b99db648836f8ad6cbc710a5c78858. Later commits change this file and merge dev 3c2aef6d65, which touches nothing under services/registry or services/research. After the merge the probe tests and the three core test files were run again: 221 passed (probe, test_candidate_pool.py, test_factor_rule.py, vectorbt/test_adapter.py).",
+  "commands": [
+   "python -m pytest -q -p no:cacheprovider scripts/test_probe_template_search_timing.py -> 8 passed",
+   "python -X faulthandler -m pytest -q -p no:cacheprovider -n 4 --dist=loadfile services/registry -> 781 passed, 62 skipped",
+   "python -m pytest -q -p no:cacheprovider -n 10 --dist=loadfile services/research --ignore=services/research/tests -> 973 passed, 1 skipped, 2 failed (includes services/research/vectorbt/test_adapter.py; both failures are services/research/mlflow/test_security_boundary.py, mlflow is not installed in this worker venv)",
+   "python -m pytest -q -p no:cacheprovider <file>, one process for each of the 50 other files of services/research/tests -> 883 passed, 117 skipped, 0 failed (116 skips need a PostgreSQL DSN: test_meeting_action_tickets.py; 1 in test_p2b_statsmodels_worker.py)",
+   "python -m pytest -q -p no:cacheprovider -n 6 --dist=load services/research/tests/test_card_admission_production_integration.py -> 6 passed"
+  ],
+  "note": "branch-ci runs Research as one command with -n 4. Here services/research/tests as one -n 9 command hit the 590 s bound (exit 124, not counted), so it was run per file. The mlflow and PostgreSQL cases are left to hosted CI on the pull request.",
+  "earlier_run": "Claude2 ran the suites at core_code_sha: registry 781 passed, 62 skipped; no failure except the same two mlflow tests."
+ },
+ "residual_findings": [
+  "Control protocol does not share member signals with the screened protocol (different artifact, own scope); a scope around gate.evaluate_candidate (gate.py) would remove that too.",
+  "Each window still deep-copies candidate_pool_market in _slice_prepared_dataset; sharing the reference would save more but changes mutation isolation and is out of scope.",
+  "Shared snapshot objects appear by reference in views of several windows; consumers read only (checked: vectorbt_adapter bundle builder, gate).",
+  "Pre-existing test-order dependence: when 45 of the services/research/tests files share xdist workers (-n 9 --dist=loadfile), both tests of test_template_pass_governance_wiring.py end in a setup error (ModuleNotFoundError: approval_decision). A clean export of dev 81289e693a5dc5e059f0270f847809ef72633bcc gives the same result (701 passed, 117 skipped, 2 errors on both); the file passes in its own process."
+ ]
+}
