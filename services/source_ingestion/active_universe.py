@@ -10,6 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -165,6 +168,13 @@ FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS: dict[str, str] = {
     "tw-finmind-quarterly-statements": "tw_financial_statement",
 }
 FINMIND_GATE_UNIVERSE_TOP_N = 120
+# Hosted read-only measurement (2026-12-22 18:16Z, idle host, real data): 11.3 s total
+# (build_market_boundary 9.5 s), 204 MB peak RSS, 112 filers of 120. Callers of
+# POST /api/source-ingest/active-universe/schedule wait 30.0 s; 18.0 s leaves 6.7 s
+# headroom above idle hosted runtime and 12.0 s (40%) margin under the caller timeout.
+FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS: float = 18.0
+# In-memory LRU cache only (zero disk writes); bounds retained entries across dates/roots.
+FINMIND_GATE_UNIVERSE_CACHE_MAX_ENTRIES: int = 16
 FINMIND_FUNDAMENTALS_MAX_RECORDS = 500
 FINMIND_GATE_ROTATION_PAGE_CAPS: dict[str, dict[str, int]] = {
     "tw_monthly_revenue": {"backfill": 8, "maintenance": 24},
@@ -340,105 +350,113 @@ def _is_finmind_symbol_deferred(entry: Mapping[str, Any] | None, run_day: str) -
     return str(run_day or "")[:10] < deferred_until
 
 
-def resolve_finmind_gate_filer_universe(
-    market_data_storage_root: str | Path,
+@dataclass(frozen=True)
+class _CachedGateUniverse:
+    selected: tuple[str, ...]
+    filer_canon: frozenset[str]
+    classified_canon: frozenset[str]
+    listing_date: str
+    window_end: str
+
+
+@dataclass
+class _InFlightGateRanking:
+    key: tuple[Any, ...]
+    done: threading.Event
+    cached: _CachedGateUniverse | None = None
+    result: dict[str, Any] | None = None
+    error: BaseException | None = None
+
+
+_GATE_UNIVERSE_LOCK = threading.Lock()
+_GATE_UNIVERSE_CACHE: OrderedDict[tuple[Any, ...], _CachedGateUniverse] = OrderedDict()
+_GATE_UNIVERSE_ACTIVE_FLIGHT: _InFlightGateRanking | None = None
+
+
+def clear_finmind_gate_universe_cache(*, wait_seconds: float = 0.0) -> None:
+    """Clear the in-memory gate filer universe cache and optionally wait for an active flight."""
+    with _GATE_UNIVERSE_LOCK:
+        _GATE_UNIVERSE_CACHE.clear()
+        flight = _GATE_UNIVERSE_ACTIVE_FLIGHT
+    if wait_seconds > 0 and flight is not None:
+        flight.done.wait(timeout=wait_seconds)
+
+
+def _finmind_gate_store_fingerprint(root_path: Path) -> tuple[Any, ...]:
+    """Return a cheap metadata fingerprint for listing state and daily_bars manifests."""
+    listing_fp: tuple[int, int] | None = None
+    try:
+        st = (root_path.parent / "security-listing.jsonl").stat()
+        listing_fp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        listing_fp = None
+
+    manifest_fp: tuple[int, str, int] | None = None
+    manifest_dir = root_path / "daily_bars" / "_manifest"
+    try:
+        if manifest_dir.is_dir():
+            count = 0
+            max_name = ""
+            max_mtime_ns = 0
+            with os.scandir(manifest_dir) as it:
+                for entry in it:
+                    count += 1
+                    if entry.name > max_name:
+                        max_name = entry.name
+                    try:
+                        mtime_ns = entry.stat().st_mtime_ns
+                    except OSError:
+                        mtime_ns = 0
+                    if mtime_ns > max_mtime_ns:
+                        max_mtime_ns = mtime_ns
+            manifest_fp = (count, max_name, max_mtime_ns)
+    except OSError:
+        manifest_fp = None
+
+    return (listing_fp, manifest_fp)
+
+
+def _fallback_gate_universe_result(
+    reason: str,
+    active_list: list[str],
+    top_n: int,
     *,
-    active_symbols: Sequence[str] = (),
-    run_date: str | None = None,
-    top_n: int = FINMIND_GATE_UNIVERSE_TOP_N,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resolve top-N liquidity-ranked ordinary-share filers using the gate's own helpers."""
-    active_list = _unique_symbols(active_symbols)
-    active_canon = {canonical_tw_fundamental_symbol(s) for s in active_list}
-    if market_data_storage_root in (None, ""):
-        return {
-            "status": "fallback_active_only",
-            "reason": "market_data_storage_root_missing",
-            "gate_filers": [],
-            "active_filers": [],
-            "target_symbols": list(active_list),
-            "top_n": int(top_n),
-            "listing_date": None,
-        }
-    root_path = Path(market_data_storage_root)
-    if not root_path.exists() or not root_path.is_dir():
-        return {
-            "status": "fallback_active_only",
-            "reason": f"market_data_storage_root_missing:{root_path}",
-            "gate_filers": [],
-            "active_filers": [],
-            "target_symbols": list(active_list),
-            "top_n": int(top_n),
-            "listing_date": None,
-        }
-    try:
-        from services.research.governed_market_dataset import (
-            GovernedMarketDatasetError,
-            build_market_boundary,
-            refuse_stale_boundary,
-            select_market_symbols,
-            settled_market_policy,
-        )
-        from services.research.template_demand_search import _fundamental_universe
-    except ImportError as exc:
-        return {
-            "status": "fallback_active_only",
-            "reason": f"gate_universe_helpers_unavailable:{type(exc).__name__}",
-            "gate_filers": [],
-            "active_filers": [],
-            "target_symbols": list(active_list),
-            "top_n": int(top_n),
-            "listing_date": None,
-        }
-
-    end_day = str(run_date)[:10] if run_date else None
-    try:
-        policy = settled_market_policy()
-        boundary = build_market_boundary(root_path, policy=policy, end_date=end_day)
-        if end_day:
-            refuse_stale_boundary(boundary, end_day)
-        selected = select_market_symbols(boundary, int(top_n))
-        combined = _unique_symbols([*selected, *active_list])
-        universe = _fundamental_universe(combined, root_path)
-    except (GovernedMarketDatasetError, OSError, ValueError, TypeError) as exc:
-        return {
-            "status": "fallback_active_only",
-            "reason": f"market_boundary_unavailable:{exc}",
-            "gate_filers": [],
-            "active_filers": [],
-            "target_symbols": list(active_list),
-            "top_n": int(top_n),
-            "listing_date": None,
-        }
-
-    if not universe.get("listing_date"):
-        return {
-            "status": "fallback_active_only",
-            "reason": "security_listing_unavailable",
-            "gate_filers": [],
-            "active_filers": [],
-            "target_symbols": list(active_list),
-            "top_n": int(top_n),
-            "listing_date": None,
-        }
-
-    filer_canon = {
-        canonical_tw_fundamental_symbol(sym)
-        for sym in (universe.get("filers") or ())
-        if canonical_tw_fundamental_symbol(sym)
+    payload: dict[str, Any] = {
+        "status": "fallback_active_only",
+        "reason": reason,
+        "gate_filers": [],
+        "active_filers": [],
+        "target_symbols": list(active_list),
+        "top_n": int(top_n),
+        "listing_date": None,
     }
+    if extra:
+        payload.update(dict(extra))
+    return payload
+
+
+def _build_gate_universe_result(
+    cached: _CachedGateUniverse,
+    active_list: list[str],
+    top_n: int,
+    *,
+    cache_hit: bool,
+) -> dict[str, Any]:
+    active_canon = {canonical_tw_fundamental_symbol(s) for s in active_list}
     gate_filers: list[str] = []
     seen_gate: set[str] = set()
-    for sym in selected:
+    for sym in cached.selected:
         canon = canonical_tw_fundamental_symbol(sym)
-        if canon in filer_canon and canon not in seen_gate:
+        if canon in cached.filer_canon and canon not in seen_gate:
             seen_gate.add(canon)
             gate_filers.append(canon)
     active_filers: list[str] = []
     seen_active_filer: set[str] = set()
     for sym in active_list:
         canon = canonical_tw_fundamental_symbol(sym)
-        if canon in filer_canon and canon not in seen_active_filer:
+        if canon in cached.filer_canon and canon not in seen_active_filer:
             seen_active_filer.add(canon)
             active_filers.append(sym)
     target_symbols = list(active_list) + [sym for sym in gate_filers if sym not in active_canon]
@@ -449,9 +467,268 @@ def resolve_finmind_gate_filer_universe(
         "active_filers": active_filers,
         "target_symbols": target_symbols,
         "top_n": int(top_n),
-        "listing_date": universe.get("listing_date"),
-        "window_end": boundary.window_end,
+        "listing_date": cached.listing_date,
+        "window_end": cached.window_end,
+        "cache_hit": cache_hit,
     }
+
+
+def _store_gate_universe_cache(key: tuple[Any, ...], value: _CachedGateUniverse) -> None:
+    max_entries = max(1, int(FINMIND_GATE_UNIVERSE_CACHE_MAX_ENTRIES))
+    with _GATE_UNIVERSE_LOCK:
+        _GATE_UNIVERSE_CACHE[key] = value
+        _GATE_UNIVERSE_CACHE.move_to_end(key)
+        while len(_GATE_UNIVERSE_CACHE) > max_entries:
+            _GATE_UNIVERSE_CACHE.popitem(last=False)
+
+
+def _universe_classification_sets(universe: Mapping[str, Any]) -> tuple[frozenset[str], frozenset[str]]:
+    filer_canon = frozenset(
+        canon
+        for sym in (universe.get("filers") or ())
+        if (canon := canonical_tw_fundamental_symbol(sym))
+    )
+    classified_canon = frozenset(
+        canon
+        for bucket in ("filers", "non_filers", "unknown_symbols")
+        for sym in (universe.get(bucket) or ())
+        if (canon := canonical_tw_fundamental_symbol(sym))
+    )
+    return filer_canon, classified_canon
+
+
+def _run_bounded_daemon(fn: Any, *, timeout_seconds: float, name: str) -> tuple[bool, Any, BaseException | None]:
+    """Run ``fn()`` in a daemon thread and return immediately if ``timeout_seconds`` elapses."""
+    done = threading.Event()
+    box: dict[str, Any] = {"value": None, "error": None}
+
+    def _target() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in caller
+            box["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_target, name=name, daemon=True)
+    thread.start()
+    if not done.wait(timeout=max(0.0, timeout_seconds)):
+        return False, None, None
+    return True, box["value"], box["error"]
+
+
+def resolve_finmind_gate_filer_universe(
+    market_data_storage_root: str | Path,
+    *,
+    active_symbols: Sequence[str] = (),
+    run_date: str | None = None,
+    top_n: int = FINMIND_GATE_UNIVERSE_TOP_N,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Resolve top-N liquidity-ranked ordinary-share filers using the gate's own helpers.
+
+    Caches successful rankings in memory per (storage root, run date, top_n, store fingerprint)
+    and bounds each lookup with a single-flight daemon thread so slow boundary reads fall back
+    to active-only without pushing callers past their HTTP timeout.
+    """
+    global _GATE_UNIVERSE_ACTIVE_FLIGHT
+
+    active_list = _unique_symbols(active_symbols)
+    if market_data_storage_root in (None, ""):
+        return _fallback_gate_universe_result("market_data_storage_root_missing", active_list, top_n)
+    root_path = Path(market_data_storage_root)
+    if not root_path.exists() or not root_path.is_dir():
+        return _fallback_gate_universe_result(
+            f"market_data_storage_root_missing:{root_path}",
+            active_list,
+            top_n,
+        )
+    try:
+        from services.research.governed_market_dataset import (
+            GovernedMarketDatasetError,
+            build_market_boundary,
+            refuse_stale_boundary,
+            select_market_symbols,
+            settled_market_policy,
+        )
+        from services.research.template_demand_search import _fundamental_universe
+    except ImportError as exc:
+        return _fallback_gate_universe_result(
+            f"gate_universe_helpers_unavailable:{type(exc).__name__}",
+            active_list,
+            top_n,
+        )
+
+    budget = (
+        float(FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS)
+        if timeout_seconds is None
+        else float(timeout_seconds)
+    )
+    end_day = str(run_date)[:10] if run_date else None
+    try:
+        root_key = str(root_path.resolve())
+    except OSError:
+        root_key = str(root_path)
+    fingerprint = _finmind_gate_store_fingerprint(root_path)
+    # Include helper identities so monkeypatched stubs in tests never reuse real cached entries.
+    cache_key = (
+        root_key,
+        end_day,
+        int(top_n),
+        fingerprint,
+        id(settled_market_policy),
+        id(build_market_boundary),
+        id(refuse_stale_boundary),
+        id(select_market_symbols),
+        id(_fundamental_universe),
+    )
+
+    deadline = time.monotonic() + max(0.0, budget)
+
+    def _timeout_fallback() -> dict[str, Any]:
+        return _fallback_gate_universe_result(
+            "gate_universe_timeout",
+            active_list,
+            top_n,
+            extra={"ranking_timeout_seconds": float(budget), "cache_hit": False},
+        )
+
+    def _serve_from_cache(cached: _CachedGateUniverse, *, cache_hit: bool) -> dict[str, Any]:
+        unclassified = [
+            s
+            for s in active_list
+            if (canon := canonical_tw_fundamental_symbol(s)) and canon not in cached.classified_canon
+        ]
+        if not unclassified:
+            return _build_gate_universe_result(cached, active_list, top_n, cache_hit=cache_hit)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _timeout_fallback()
+        try:
+            finished, universe, error = _run_bounded_daemon(
+                lambda: _fundamental_universe(unclassified, root_path),
+                timeout_seconds=remaining,
+                name="finmind-gate-universe-delta",
+            )
+        except OSError as exc:
+            return _fallback_gate_universe_result(f"market_boundary_unavailable:{exc}", active_list, top_n)
+        if not finished:
+            return _timeout_fallback()
+        if error is not None:
+            if isinstance(error, (GovernedMarketDatasetError, OSError, ValueError, TypeError)):
+                return _fallback_gate_universe_result(f"market_boundary_unavailable:{error}", active_list, top_n)
+            raise error
+        if not isinstance(universe, Mapping) or not universe.get("listing_date"):
+            return _fallback_gate_universe_result("security_listing_unavailable", active_list, top_n)
+        new_filers, new_classified = _universe_classification_sets(universe)
+        updated = _CachedGateUniverse(
+            selected=cached.selected,
+            filer_canon=cached.filer_canon | new_filers,
+            classified_canon=cached.classified_canon | new_classified,
+            listing_date=str(universe["listing_date"]),
+            window_end=cached.window_end,
+        )
+        _store_gate_universe_cache(cache_key, updated)
+        return _build_gate_universe_result(updated, active_list, top_n, cache_hit=cache_hit)
+
+    while True:
+        with _GATE_UNIVERSE_LOCK:
+            cached = _GATE_UNIVERSE_CACHE.get(cache_key)
+            if cached is not None:
+                _GATE_UNIVERSE_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            return _serve_from_cache(cached, cache_hit=True)
+
+        remaining = deadline - time.monotonic()
+        if budget <= 0 or remaining <= 0:
+            return _timeout_fallback()
+
+        flight: _InFlightGateRanking | None = None
+        wait_other: _InFlightGateRanking | None = None
+        started = False
+        thread_to_start: threading.Thread | None = None
+        with _GATE_UNIVERSE_LOCK:
+            cached = _GATE_UNIVERSE_CACHE.get(cache_key)
+            if cached is not None:
+                _GATE_UNIVERSE_CACHE.move_to_end(cache_key)
+            elif _GATE_UNIVERSE_ACTIVE_FLIGHT is not None:
+                if _GATE_UNIVERSE_ACTIVE_FLIGHT.key == cache_key:
+                    flight = _GATE_UNIVERSE_ACTIVE_FLIGHT
+                else:
+                    wait_other = _GATE_UNIVERSE_ACTIVE_FLIGHT
+            else:
+                flight = _InFlightGateRanking(key=cache_key, done=threading.Event())
+                _GATE_UNIVERSE_ACTIVE_FLIGHT = flight
+                started = True
+                active_snapshot = list(active_list)
+
+                def _run_flight(
+                    target_flight: _InFlightGateRanking = flight,
+                    snapshot_active: list[str] = active_snapshot,
+                ) -> None:
+                    global _GATE_UNIVERSE_ACTIVE_FLIGHT
+                    try:
+                        policy = settled_market_policy()
+                        boundary = build_market_boundary(root_path, policy=policy, end_date=end_day)
+                        if end_day:
+                            refuse_stale_boundary(boundary, end_day)
+                        selected = select_market_symbols(boundary, int(top_n))
+                        combined = _unique_symbols([*selected, *snapshot_active])
+                        universe = _fundamental_universe(combined, root_path)
+                    except (GovernedMarketDatasetError, OSError, ValueError, TypeError) as exc:
+                        target_flight.result = _fallback_gate_universe_result(
+                            f"market_boundary_unavailable:{exc}",
+                            snapshot_active,
+                            top_n,
+                        )
+                    except BaseException as exc:  # noqa: BLE001 - re-raised in waiter
+                        target_flight.error = exc
+                    else:
+                        if not universe.get("listing_date"):
+                            target_flight.result = _fallback_gate_universe_result(
+                                "security_listing_unavailable",
+                                snapshot_active,
+                                top_n,
+                            )
+                        else:
+                            filer_canon, classified_canon = _universe_classification_sets(universe)
+                            cached_obj = _CachedGateUniverse(
+                                selected=tuple(selected),
+                                filer_canon=filer_canon,
+                                classified_canon=classified_canon,
+                                listing_date=str(universe["listing_date"]),
+                                window_end=str(boundary.window_end),
+                            )
+                            _store_gate_universe_cache(cache_key, cached_obj)
+                            target_flight.cached = cached_obj
+                    finally:
+                        with _GATE_UNIVERSE_LOCK:
+                            if _GATE_UNIVERSE_ACTIVE_FLIGHT is target_flight:
+                                _GATE_UNIVERSE_ACTIVE_FLIGHT = None
+                        target_flight.done.set()
+
+                thread_to_start = threading.Thread(
+                    target=_run_flight,
+                    name="finmind-gate-universe-ranker",
+                    daemon=True,
+                )
+        if cached is not None:
+            return _serve_from_cache(cached, cache_hit=True)
+        if wait_other is not None:
+            wait_other.done.wait(timeout=max(0.0, deadline - time.monotonic()))
+            continue
+        assert flight is not None
+        if thread_to_start is not None:
+            thread_to_start.start()
+        finished = flight.done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        if not finished:
+            return _timeout_fallback()
+        if flight.error is not None:
+            raise flight.error
+        if flight.cached is not None:
+            return _serve_from_cache(flight.cached, cache_hit=not started)
+        assert flight.result is not None
+        return {**flight.result, "target_symbols": list(active_list)}
 
 
 def _plan_finmind_gate_rotation(

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
+import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +30,7 @@ from fastapi.testclient import TestClient
 
 from services.research import governed_market_dataset as gmd
 from services.research import template_demand_search as tds
+from services.source_ingestion import active_universe as au
 from services.source_ingestion import daily_bars_store as dbs
 from services.source_ingestion.active_universe import (
     DEFAULT_SOURCE_UPDATE_RULES,
@@ -37,7 +40,9 @@ from services.source_ingestion.active_universe import (
     build_active_universe_job_fanout,
     build_active_universe_update_plan,
     canonical_tw_fundamental_symbol,
+    clear_finmind_gate_universe_cache,
     parse_finmind_fundamental_cursor,
+    resolve_finmind_gate_filer_universe,
     serialize_finmind_fundamental_cursor,
 )
 from services.source_ingestion.api_models import RunScheduledRequest
@@ -1423,3 +1428,239 @@ def test_hosted_actual_active_symbols_dedup_alias_pair(
     assert maint_gc["mode"] == "maintenance"
     maint_rows = 16 if dataset == "tw_monthly_revenue" else 5
     assert maint_gc["worst_case_rows"] == expected_base_rows + len(maint_gc["page_symbols"]) * maint_rows
+
+
+# ---------------------------------------------------------------------------
+# 6. Schedule-path ranking timeout bound, single-flight, and LRU cache reuse
+# ---------------------------------------------------------------------------
+
+
+def test_slow_boundary_times_out_to_active_only_without_mutating_cursor_and_reuses_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    from services.source_ingestion.scheduler import SourceWatermark
+
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    # Pre-seed a realistic cursor so we can prove fallback never marks or defers any company.
+    initial_watermark = serialize_finmind_fundamental_cursor(
+        {
+            "v": 1,
+            "start": "2022-01",
+            "backfilled": ["2330.TWSE"],
+            "incomplete": {
+                "2454.TWSE": {
+                    "attempts": 1,
+                    "last_attempt_date": "2026-12-21",
+                    "deferred_until": None,
+                    "reason": "no_rows",
+                }
+            },
+            "maint_after": None,
+            "last_run_date": "2026-12-21",
+        },
+        target_universe=settled_universe_fixture["filers"],
+    )
+    rt.store.update_watermark(
+        SourceWatermark(
+            connector_id=MONTHLY,
+            source_type="market",
+            value=initial_watermark,
+            updated_at="2026-12-21T10:30:00Z",
+        )
+    )
+
+    real_build_boundary = gmd.build_market_boundary
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+    calls_lock = threading.Lock()
+
+    def _slow_boundary(*args: Any, **kwargs: Any):
+        with calls_lock:
+            calls["n"] += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return real_build_boundary(*args, **kwargs)
+
+    with patch.object(gmd, "build_market_boundary", side_effect=_slow_boundary):
+        try:
+            monkeypatch.setattr(au, "FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS", 0.05)
+
+            # 1. Slow boundary times out rapidly into active-only fallback.
+            t0 = time.monotonic()
+            r1 = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+                headers=headers,
+            )
+            elapsed = time.monotonic() - t0
+            assert r1.status_code == 200, r1.text
+            assert elapsed < 1.0, f"expected bounded timeout fallback, took {elapsed:.3f}s"
+            assert started.wait(timeout=1.0)
+            job1 = r1.json()["jobs"][0]
+            assert job1["symbols"] == list(ACTIVE_INPUT)
+            gc1 = job1["gate_coverage"]
+            assert gc1["status"] == "fallback_active_only"
+            assert gc1["mode"] == "fallback_active_only"
+            assert gc1["reason"] == "gate_universe_timeout"
+            assert gc1["page_symbols"] == []
+            assert "symbol_history_starts" not in job1
+            assert "gate_coverage_rotation" not in job1
+            assert calls["n"] == 1
+
+            # 2. Second connector while flight is still running does NOT spawn a second read.
+            q_payload = _deploy_schedule_payload(QUARTERLY, "tw_financial_statement", ACTIVE_INPUT, RUN_DATE)
+            q_payload["enqueue"] = False
+            r_concurrent = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=q_payload,
+                headers=headers,
+            )
+            assert r_concurrent.status_code == 200, r_concurrent.text
+            q_gc = r_concurrent.json()["jobs"][0]["gate_coverage"]
+            assert q_gc["status"] == "fallback_active_only"
+            assert q_gc["reason"] == "gate_universe_timeout"
+            assert calls["n"] == 1
+
+            # 3. Running the fallback job updates active symbols without modifying watermark/cursor.
+            with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch()):
+                sched = rt.run_scheduled_connectors(
+                    RunScheduledRequest(
+                        max_concurrency=1,
+                        force_connector_ids=[MONTHLY],
+                        exclusive_connector_ids=[MONTHLY],
+                    )
+                )
+            assert sched["summary"]["total_ran"] == 1
+            assert sched["summary"]["total_failed"] == 0
+            assert rt.store.get_watermark(MONTHLY).value == initial_watermark
+
+            # 4. Once the ranking finishes, both connectors and a same-day rerun reuse the cache.
+            release.set()
+            monkeypatch.setattr(au, "FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS", 5.0)
+
+            r_m_ok = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+                headers=headers,
+            )
+            assert r_m_ok.status_code == 200, r_m_ok.text
+            m_ok_gc = r_m_ok.json()["jobs"][0]["gate_coverage"]
+            assert m_ok_gc["status"] == "ok"
+            assert m_ok_gc["mode"] == "backfill"
+            assert m_ok_gc["page_symbols"]
+
+            r_q_ok = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=_deploy_schedule_payload(QUARTERLY, "tw_financial_statement", ACTIVE_INPUT, RUN_DATE),
+                headers=headers,
+            )
+            assert r_q_ok.status_code == 200, r_q_ok.text
+            q_ok_gc = r_q_ok.json()["jobs"][0]["gate_coverage"]
+            assert q_ok_gc["status"] == "ok"
+            assert q_ok_gc["mode"] == "backfill"
+            assert q_ok_gc["page_symbols"]
+
+            m_rerun_payload = _deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE)
+            m_rerun_payload["enqueue"] = False
+            r_m_rerun = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=m_rerun_payload,
+                headers=headers,
+            )
+            assert r_m_rerun.status_code == 200, r_m_rerun.text
+            assert r_m_rerun.json()["jobs"][0]["gate_coverage"]["status"] == "ok"
+            assert calls["n"] == 1
+
+            # 5. A different run_date invalidates the per-(root, run_date) cache key.
+            next_day_payload = _deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, "2026-12-23")
+            next_day_payload["enqueue"] = False
+            r_next_day = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=next_day_payload,
+                headers=headers,
+            )
+            assert r_next_day.status_code == 200, r_next_day.text
+            assert r_next_day.json()["jobs"][0]["gate_coverage"]["status"] == "ok"
+            assert calls["n"] == 2
+        finally:
+            release.set()
+            clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+def test_gate_universe_cache_delta_active_and_lru_bound(
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    real_build_boundary = gmd.build_market_boundary
+    real_fundamental_universe = tds._fundamental_universe
+    boundary_calls = {"n": 0}
+    listing_calls: list[list[str]] = []
+
+    def _counting_boundary(*args: Any, **kwargs: Any):
+        boundary_calls["n"] += 1
+        return real_build_boundary(*args, **kwargs)
+
+    def _counting_listing(symbols: Any, root: Path):
+        ordered = list(symbols)
+        listing_calls.append(ordered)
+        return real_fundamental_universe(ordered, root)
+
+    monkeypatch.setattr(au, "FINMIND_GATE_UNIVERSE_CACHE_MAX_ENTRIES", 2)
+    with (
+        patch.object(gmd, "build_market_boundary", side_effect=_counting_boundary),
+        patch.object(tds, "_fundamental_universe", side_effect=_counting_listing),
+    ):
+        try:
+            # First call populates cache for RUN_DATE.
+            res1 = resolve_finmind_gate_filer_universe(
+                store_root,
+                active_symbols=ACTIVE_INPUT,
+                run_date=RUN_DATE,
+                top_n=5,
+            )
+            assert res1["status"] == "ok"
+            assert res1["cache_hit"] is False
+            assert boundary_calls["n"] == 1
+            assert len(listing_calls) == 1
+
+            # Calling again with a new extra active symbol outside top_n classifies only the delta.
+            res2 = resolve_finmind_gate_filer_universe(
+                store_root,
+                active_symbols=(*ACTIVE_INPUT, "2017.TWSE"),
+                run_date=RUN_DATE,
+                top_n=5,
+            )
+            assert res2["status"] == "ok"
+            assert res2["cache_hit"] is True
+            assert "2017.TWSE" in res2["active_filers"]
+            assert boundary_calls["n"] == 1
+            assert listing_calls[-1] == ["2017.TWSE"]
+
+            # LRU bound of 2 evicts oldest run_date when 3 distinct run_dates are cached.
+            resolve_finmind_gate_filer_universe(store_root, active_symbols=ACTIVE_INPUT, run_date="2026-12-23", top_n=5)
+            resolve_finmind_gate_filer_universe(store_root, active_symbols=ACTIVE_INPUT, run_date="2026-12-24", top_n=5)
+            assert len(au._GATE_UNIVERSE_CACHE) == 2
+            assert boundary_calls["n"] == 3
+
+            # RUN_DATE was evicted, so requesting it again recomputes the boundary.
+            res_evicted = resolve_finmind_gate_filer_universe(
+                store_root,
+                active_symbols=ACTIVE_INPUT,
+                run_date=RUN_DATE,
+                top_n=5,
+            )
+            assert res_evicted["status"] == "ok"
+            assert res_evicted["cache_hit"] is False
+            assert boundary_calls["n"] == 4
+            assert len(au._GATE_UNIVERSE_CACHE) == 2
+        finally:
+            clear_finmind_gate_universe_cache(wait_seconds=5.0)
