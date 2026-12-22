@@ -58,6 +58,11 @@
       "ranking_equivalence": "28 of 28 hybrid searches identical to dev code in ids, scores and component scores (26 with hits)."
     }
   },
+  "ci_return": {
+    "failed_check": "Service suites (postgres) on b949e2c2cb, job 157866968889",
+    "cause": "All 3 pulls of public.ecr.aws/docker/library/postgres:16-alpine were refused with 'toomanyrequests: Data limit exceeded'. Checkout was skipped and no test ran, so the failure says nothing about this code.",
+    "action": "Merged dev 4e580dcec0, reran the tests listed under tests, pushed a new head. No product or test code changed since b949e2c2cb."
+  },
   "security_note": "The function runs as the table owner, which bypasses RLS on hosted (retrieval_owner is the container superuser), so it repeats the tenant policy itself. Its ids only select which rows the caller then reads under RLS with the full eligibility filter. If the owner did not bypass RLS, the function would be slower but not wider. Reviewer: please check this boundary specifically.",
   "offline_measurement": {
     "measured_at": "c36a2d2cc0, before review round 2. The function used the same index combination at this size then as now.",
@@ -98,7 +103,7 @@
       "exit_code": 0
     },
     {
-      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py (with dev 486f3059ff merged, jieba and qdrant_client installed)",
+      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py (with dev 4e580dcec0 merged, jieba and qdrant_client installed)",
       "result": "618 passed, 84 skipped, 0 failed. The skips need a database DSN, the packaged model or ranx.",
       "exit_code": 0
     },
