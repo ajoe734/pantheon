@@ -9,15 +9,18 @@ import threading
 import urllib.parse
 import urllib.request
 import urllib.error
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
 from services.external_egress import is_internal_host, open_external_url, open_internal_service_url
 
 from .active_universe import (
+    FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS,
+    FINMIND_CURSOR_REASON_MAX_CHARS,
     FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS,
+    FINMIND_INCOMPLETE_DEFER_DAYS,
     canonical_tw_fundamental_symbol,
     is_intraday_minute_store_job,
     parse_finmind_fundamental_cursor,
@@ -28,7 +31,13 @@ from .connectors.agora_owner import AGORA_OWNER_ADAPTER_TOKEN, AGORA_PLATFORM_SO
 from .connectors.collector_bundle import (
     COLLECTOR_BUNDLE_ADAPTER_TOKEN, CollectorPullResult, deferred_collector_acknowledgement,
 )
-from .connectors.finmind_taiwan import FinMindLiveFetcher, FinMindTaiwanKBarAdapter
+from .connectors.finmind_taiwan import (
+    FinMindCredentialError,
+    FinMindFetchError,
+    FinMindLiveFetcher,
+    FinMindQuotaError,
+    FinMindTaiwanKBarAdapter,
+)
 from .external_sources import validate_external_source_connector, validate_external_source_record
 from .intraday_backfill import DEFAULT_UNIVERSE_SIZE, POST_CLOSE_OUTCOME_SCHEMA, run_post_close_session
 from .intraday_store import IntradayStore
@@ -754,53 +763,61 @@ class ConfiguredConnectorFetcher:
                         request = dict(fetch.get("request") or {})
                         request.setdefault("watermark", watermark)
                         fetch = {**fetch, "request": request}
-                    with deferred_collector_acknowledgement():
-                        result = execute_provider_owned_adapter(
+                    rotation = (
+                        job_parameters.get("gate_coverage_rotation")
+                        if isinstance(job_parameters, Mapping)
+                        else None
+                    )
+                    if (
+                        connector_id in FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS
+                        and isinstance(rotation, Mapping)
+                        and fetch.get("adapter") != COLLECTOR_BUNDLE_ADAPTER_TOKEN
+                    ):
+                        records = _execute_isolated_finmind_gate_fetch(
                             connector=config.connector,
                             fetch=fetch,
                             trace_id=trace_id,
                             job_parameters=job_parameters,
-                            preserve_collector_outcome=True,
+                            rotation=rotation,
                         )
-                    if isinstance(result, CollectorPullResult):
-                        collector_result = result
-                        records = result.records
-                        next_watermark = result.next_cursor
-                        collector_outcome = {
-                            "observed": dict(result.observed), "paused_reasons": list(result.paused_reasons),
-                            "complete": result.complete, "no_new_data": result.no_new_data,
-                            "bundle_count": result.bundle_count, "next_cursor": result.next_cursor,
-                            "feature_rejected": list(result.feature_rejected),
-                        }
-                        if not records and not result.no_new_data:
-                            reasons = [*result.paused_reasons, *result.observed.get("reasons", ())]
-                            collector_outcome["observed"] = {
-                                **result.observed, "health_state": "degraded",
-                                "reasons": [*result.observed.get("reasons", ()), "collector_empty_unproven"],
-                            }
-                            raise SourceEvidenceError("collector empty outcome is not verified no-new-data: "
-                                                      + "; ".join(reasons or ["no complete consumed bundle evidence"]))
+                        records = _order_finmind_gate_records(
+                            records,
+                            rotation.get("active_symbols") or (),
+                        )
+                        next_watermark = _advance_finmind_gate_cursor(
+                            watermark=watermark,
+                            records=records,
+                            rotation=rotation,
+                        )
                     else:
-                        records = result
-                        rotation = (
-                            job_parameters.get("gate_coverage_rotation")
-                            if isinstance(job_parameters, Mapping)
-                            else None
-                        )
-                        if (
-                            connector_id in FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS
-                            and isinstance(rotation, Mapping)
-                        ):
-                            records = _order_finmind_gate_records(
-                                records,
-                                rotation.get("active_symbols") or (),
+                        with deferred_collector_acknowledgement():
+                            result = execute_provider_owned_adapter(
+                                connector=config.connector,
+                                fetch=fetch,
+                                trace_id=trace_id,
+                                job_parameters=job_parameters,
+                                preserve_collector_outcome=True,
                             )
-                            next_watermark = _advance_finmind_gate_cursor(
-                                watermark=watermark,
-                                records=records,
-                                rotation=rotation,
-                            )
+                        if isinstance(result, CollectorPullResult):
+                            collector_result = result
+                            records = result.records
+                            next_watermark = result.next_cursor
+                            collector_outcome = {
+                                "observed": dict(result.observed), "paused_reasons": list(result.paused_reasons),
+                                "complete": result.complete, "no_new_data": result.no_new_data,
+                                "bundle_count": result.bundle_count, "next_cursor": result.next_cursor,
+                                "feature_rejected": list(result.feature_rejected),
+                            }
+                            if not records and not result.no_new_data:
+                                reasons = [*result.paused_reasons, *result.observed.get("reasons", ())]
+                                collector_outcome["observed"] = {
+                                    **result.observed, "health_state": "degraded",
+                                    "reasons": [*result.observed.get("reasons", ()), "collector_empty_unproven"],
+                                }
+                                raise SourceEvidenceError("collector empty outcome is not verified no-new-data: "
+                                                          + "; ".join(reasons or ["no complete consumed bundle evidence"]))
                         else:
+                            records = result
                             next_watermark = config.fetch.get("next_watermark")
             else:
                 record_payloads = config.fetch.get("records", [])
@@ -954,6 +971,248 @@ class ConfiguredConnectorFetcher:
         return validate_external_source_record(record, connector=connector)
 
 
+def _execute_isolated_finmind_gate_fetch(
+    *,
+    connector: SourceConnector,
+    fetch: Mapping[str, Any],
+    trace_id: str,
+    job_parameters: Mapping[str, Any] | None,
+    rotation: Mapping[str, Any],
+) -> tuple[SourceRecord, ...]:
+    """Run active symbols first, then each non-active rotation symbol in isolation.
+
+    Failures on a non-active rotation symbol (fetch error, empty rows, or missing
+    companion dataset) are recorded in ``refresh_coverage.per_symbol`` and never
+    prevent active symbols or healthy peer rotation symbols from committing.
+    ``FinMindCredentialError`` always propagates; ``FinMindQuotaError`` halts
+    remaining rotation calls without marking skipped symbols incomplete.
+    """
+    params = dict(job_parameters or {})
+    merged_req = {
+        **dict(fetch.get("adapter_config") or {}),
+        **dict(fetch.get("request") or {}),
+        **params,
+    }
+    limits = [int(v) for v in (fetch.get("max_records"), merged_req.get("max_records")) if v is not None]
+    effective_max_records = min(limits, default=500)
+
+    active_symbols = [str(s) for s in (rotation.get("active_symbols") or ()) if str(s).strip()]
+    active_canon = {canonical_tw_fundamental_symbol(s) for s in active_symbols}
+    full_history_starts = dict(params.get("symbol_history_starts") or {})
+    full_history_by_canon = {
+        canonical_tw_fundamental_symbol(str(k)): str(v) for k, v in full_history_starts.items()
+    }
+    active_history_starts = {
+        k: v for k, v in full_history_starts.items() if canonical_tw_fundamental_symbol(str(k)) in active_canon
+    }
+    non_active_page_symbols: list[str] = []
+    seen_non_active_canon: set[str] = set()
+    for s in (rotation.get("page_symbols") or ()):
+        sym = str(s).strip()
+        canon = canonical_tw_fundamental_symbol(sym)
+        if not sym or not canon or canon in active_canon or canon in seen_non_active_canon:
+            continue
+        seen_non_active_canon.add(canon)
+        non_active_page_symbols.append(sym)
+
+    all_records: list[SourceRecord] = []
+    merged_per_symbol: dict[str, dict[str, Any]] = {}
+    requested_symbols: list[str] = []
+    covered_symbols: list[str] = []
+    missing_symbols: list[str] = []
+    failed_symbols: list[str] = []
+    all_window_starts: list[str] = []
+    merged_history_starts: dict[str, str] = {}
+    base_coverage: dict[str, Any] = {}
+
+    def _absorb_coverage(cov: Mapping[str, Any] | None) -> None:
+        nonlocal base_coverage
+        if not isinstance(cov, Mapping):
+            return
+        if not base_coverage:
+            base_coverage = {
+                "dataset": cov.get("dataset"),
+                "window_end": cov.get("window_end"),
+                "windows": list(cov.get("windows") or ()),
+            }
+        ws = cov.get("window_start")
+        if ws:
+            all_window_starts.append(str(ws))
+        for code in (cov.get("requested_symbols") or ()):
+            code_str = str(code)
+            if code_str and code_str not in requested_symbols:
+                requested_symbols.append(code_str)
+        for code in (cov.get("covered_symbols") or ()):
+            code_str = str(code)
+            if code_str and code_str not in covered_symbols:
+                covered_symbols.append(code_str)
+        for code in (cov.get("missing_symbols") or ()):
+            code_str = str(code)
+            if code_str and code_str not in missing_symbols:
+                missing_symbols.append(code_str)
+        raw_ps = cov.get("per_symbol")
+        if isinstance(raw_ps, Mapping):
+            for k, v in raw_ps.items():
+                if isinstance(v, Mapping):
+                    merged_per_symbol[str(k)] = dict(v)
+        raw_hs = cov.get("symbol_history_starts")
+        if isinstance(raw_hs, Mapping):
+            for k, v in raw_hs.items():
+                merged_history_starts[str(k)] = str(v)
+
+    # Pass A: active symbols run together; any failure propagates unchanged.
+    if active_symbols:
+        active_job_params = dict(params)
+        active_job_params["symbols"] = list(active_symbols)
+        if active_history_starts:
+            active_job_params["symbol_history_starts"] = active_history_starts
+        else:
+            active_job_params.pop("symbol_history_starts", None)
+        active_records = execute_provider_owned_adapter(
+            connector=connector,
+            fetch=fetch,
+            trace_id=trace_id,
+            job_parameters=active_job_params,
+        )
+        all_records.extend(active_records)
+        if active_records:
+            _absorb_coverage(active_records[0].metadata.get("refresh_coverage"))
+
+    # Pass B: each non-active rotating symbol executes in isolation.
+    quota_exhausted = False
+    for rot_sym in non_active_page_symbols:
+        canon = canonical_tw_fundamental_symbol(rot_sym)
+        code = canon.partition(".")[0]
+        rot_start = full_history_starts.get(rot_sym) or full_history_by_canon.get(canon)
+        if code and code not in requested_symbols:
+            requested_symbols.append(code)
+        if quota_exhausted:
+            merged_per_symbol[code] = {
+                "symbol_canonical": canon,
+                "requested_start": rot_start,
+                "covered": False,
+                "row_count": 0,
+                "missing": True,
+                "skipped_reason": "quota_exhausted",
+            }
+            if code and code not in missing_symbols:
+                missing_symbols.append(code)
+            continue
+        remaining_cap = effective_max_records - len(all_records)
+        if remaining_cap < 1:
+            merged_per_symbol[code] = {
+                "symbol_canonical": canon,
+                "requested_start": rot_start,
+                "covered": False,
+                "row_count": 0,
+                "missing": True,
+                "skipped_reason": "max_records_budget_exhausted",
+            }
+            if code and code not in missing_symbols:
+                missing_symbols.append(code)
+            continue
+        rot_job_params = dict(params)
+        rot_job_params["symbols"] = [rot_sym]
+        rot_job_params["max_records"] = remaining_cap
+        if rot_start is not None:
+            rot_job_params["symbol_history_starts"] = {rot_sym: rot_start}
+        else:
+            rot_job_params.pop("symbol_history_starts", None)
+        try:
+            rot_records = execute_provider_owned_adapter(
+                connector=connector,
+                fetch=fetch,
+                trace_id=trace_id,
+                job_parameters=rot_job_params,
+            )
+        except FinMindCredentialError:
+            raise
+        except (SourceEvidenceError, FinMindFetchError, RuntimeError, OSError) as exc:
+            cause = getattr(exc, "__cause__", None)
+            msg = str(exc)
+            if isinstance(exc, FinMindQuotaError) or isinstance(cause, FinMindQuotaError):
+                quota_exhausted = True
+                merged_per_symbol[code] = {
+                    "symbol_canonical": canon,
+                    "requested_start": rot_start,
+                    "covered": False,
+                    "row_count": 0,
+                    "missing": True,
+                    "skipped_reason": "quota_exhausted",
+                    "error": msg[:200],
+                }
+            elif "max_records cannot hold the complete window" in msg:
+                merged_per_symbol[code] = {
+                    "symbol_canonical": canon,
+                    "requested_start": rot_start,
+                    "covered": False,
+                    "row_count": 0,
+                    "missing": True,
+                    "skipped_reason": "over_max_records_budget",
+                    "error": msg[:200],
+                }
+            elif "returned no rows for any requested symbol" in msg:
+                merged_per_symbol[code] = {
+                    "symbol_canonical": canon,
+                    "requested_start": rot_start,
+                    "covered": False,
+                    "row_count": 0,
+                    "missing": True,
+                    "failure_reason": "no_rows",
+                }
+            else:
+                merged_per_symbol[code] = {
+                    "symbol_canonical": canon,
+                    "requested_start": rot_start,
+                    "covered": False,
+                    "row_count": 0,
+                    "missing": True,
+                    "failure_reason": "fetch_error",
+                    "error": msg[:200],
+                }
+                if code and code not in failed_symbols:
+                    failed_symbols.append(code)
+            if code and code not in missing_symbols:
+                missing_symbols.append(code)
+            continue
+        all_records.extend(rot_records)
+        if rot_records:
+            _absorb_coverage(rot_records[0].metadata.get("refresh_coverage"))
+
+    if not all_records:
+        raise SourceEvidenceError(
+            f"FinMind {rotation.get('dataset') or connector.connector_id} returned no rows for any requested symbol: "
+            + ",".join(requested_symbols)
+        )
+
+    final_missing = [code for code in requested_symbols if code not in covered_symbols]
+    unified_coverage: dict[str, Any] = {
+        "status": "partial" if final_missing else "complete",
+        "dataset": base_coverage.get("dataset") or rotation.get("dataset"),
+        "window_start": min(all_window_starts) if all_window_starts else None,
+        "window_end": base_coverage.get("window_end") or rotation.get("run_date"),
+        "windows": base_coverage.get("windows") or [],
+        "requested_symbols": requested_symbols,
+        "covered_symbols": covered_symbols,
+        "missing_symbols": final_missing,
+        "symbol_history_starts": merged_history_starts,
+        "per_symbol": merged_per_symbol,
+    }
+    if failed_symbols:
+        unified_coverage["failed_symbols"] = failed_symbols
+
+    full_symbols = list(params.get("symbols") or [])
+    rebuilt: list[SourceRecord] = []
+    for rec in all_records:
+        meta = dict(rec.metadata)
+        meta["refresh_coverage"] = unified_coverage
+        ingest_job = meta.get("ingest_job")
+        if isinstance(ingest_job, Mapping) and full_symbols:
+            meta["ingest_job"] = {**dict(ingest_job), "symbols": list(full_symbols)}
+        rebuilt.append(replace(rec, metadata=meta))
+    return tuple(rebuilt)
+
+
 def _order_finmind_gate_records(
     records: tuple[SourceRecord, ...],
     active_symbols: Any,
@@ -1002,6 +1261,7 @@ def _advance_finmind_gate_cursor(
 
     cursor = parse_finmind_fundamental_cursor(watermark)
     backfilled = set(cursor.get("backfilled") or ())
+    incomplete = {str(k): dict(v) for k, v in (cursor.get("incomplete") or {}).items()}
     maint_after = cursor.get("maint_after")
     changed = False
 
@@ -1012,27 +1272,59 @@ def _advance_finmind_gate_cursor(
             info = per_symbol.get(code)
             if not isinstance(info, Mapping):
                 continue
-            if not info.get("covered"):
-                continue
-            if info.get("missing_datasets"):
+            if info.get("skipped_reason"):
                 continue
             req_start = str(info.get("requested_start") or "")[:10]
-            if not req_start or req_start > backfill_start_iso:
-                continue
-            if canon not in backfilled:
-                backfilled.add(canon)
+            is_complete = (
+                bool(info.get("covered"))
+                and not info.get("missing_datasets")
+                and bool(req_start)
+                and req_start <= backfill_start_iso
+            )
+            if is_complete:
+                if canon not in backfilled:
+                    backfilled.add(canon)
+                    changed = True
+                if canon in incomplete:
+                    incomplete.pop(canon, None)
+                    changed = True
+            else:
+                missing_ds = info.get("missing_datasets")
+                if missing_ds:
+                    reason = "missing_datasets:" + ",".join(str(d) for d in missing_ds)
+                elif info.get("failure_reason"):
+                    reason = str(info.get("failure_reason"))
+                elif info.get("error"):
+                    reason = "fetch_error"
+                elif not req_start or req_start > backfill_start_iso:
+                    reason = "insufficient_requested_start"
+                else:
+                    reason = "no_rows"
+                prev = incomplete.get(canon) or {}
+                attempts = int(prev.get("attempts") or 0) + 1
+                deferred_until: str | None = None
+                if attempts >= FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS and run_date:
+                    deferred_until = (
+                        date.fromisoformat(run_date[:10]) + timedelta(days=FINMIND_INCOMPLETE_DEFER_DAYS)
+                    ).isoformat()
+                incomplete[canon] = {
+                    "attempts": attempts,
+                    "last_attempt_date": run_date,
+                    "deferred_until": deferred_until,
+                    "reason": reason[:FINMIND_CURSOR_REASON_MAX_CHARS],
+                }
                 changed = True
     elif mode == "maintenance":
-        last_ok: str | None = None
+        last_seen: str | None = None
         for sym in page_symbols:
             canon = canonical_tw_fundamental_symbol(sym)
             code = canon.partition(".")[0]
             info = per_symbol.get(code)
-            if not isinstance(info, Mapping) or not info.get("covered") or info.get("missing_datasets"):
+            if not isinstance(info, Mapping) or info.get("skipped_reason"):
                 continue
-            last_ok = canon
-        if last_ok is not None:
-            maint_after = last_ok
+            last_seen = canon
+        if last_seen is not None and last_seen != maint_after:
+            maint_after = last_seen
             changed = True
     else:
         return watermark
@@ -1043,6 +1335,7 @@ def _advance_finmind_gate_cursor(
         "v": 1,
         "start": backfill_start,
         "backfilled": sorted(backfilled),
+        "incomplete": incomplete,
         "maint_after": maint_after,
         "last_run_date": run_date or cursor.get("last_run_date"),
     }

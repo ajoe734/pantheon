@@ -15,6 +15,7 @@ Option B contract:
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -30,9 +31,14 @@ from services.research import template_demand_search as tds
 from services.source_ingestion import daily_bars_store as dbs
 from services.source_ingestion.active_universe import (
     DEFAULT_SOURCE_UPDATE_RULES,
+    FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS,
+    FINMIND_INCOMPLETE_DEFER_DAYS,
+    _plan_finmind_gate_rotation,
     build_active_universe_job_fanout,
     build_active_universe_update_plan,
     canonical_tw_fundamental_symbol,
+    parse_finmind_fundamental_cursor,
+    serialize_finmind_fundamental_cursor,
 )
 from services.source_ingestion.api_models import RunScheduledRequest
 from services.source_ingestion.chip_publication_schedule import expected_finmind_fundamental_period_ends
@@ -44,7 +50,10 @@ from services.source_ingestion.connectors.finmind_taiwan import (
     FINMIND_FINANCIAL_STATEMENTS_DATASET,
     FINMIND_FUNDAMENTALS_VALUE_REVISION,
     FINMIND_MONTH_REVENUE_DATASET,
+    FinMindCredentialError,
+    FinMindFetchError,
     FinMindLiveFetcher,
+    FinMindQuotaError,
     FinMindTaiwanFundamentalsAdapter,
     finmind_fundamental_windows,
 )
@@ -865,3 +874,552 @@ def test_other_connectors_fanout_and_watermarks_unchanged(
             job_parameters={"dataset": "tw_valuation_bwibbu", "symbols": ["2330.TWSE"], "run_date": RUN_DATE},
         )
     assert batch.next_watermark == "wm-static-keep"
+
+
+# ---------------------------------------------------------------------------
+# 5. Review regressions: [P1-a] missing data deferral, [P1-b] page-head
+#    starvation, [P1-c] isolated rotation fetch errors, [P2] active=12 and
+#    hosted alias deduplication.
+# ---------------------------------------------------------------------------
+
+
+def _fake_finmind_fetch_with_errors(
+    *,
+    error_for: dict[str, Exception] | None = None,
+    empty_for: set[str] | None = None,
+    missing_balance_for: set[str] | None = None,
+    calls: list[tuple[str, str | None]] | None = None,
+):
+    base = _fake_finmind_fetch(empty_for=empty_for, missing_balance_for=missing_balance_for)
+
+    def _fetch(self, dataset, *, symbol=None, start_date=None, end_date=None):
+        if calls is not None:
+            calls.append((dataset, symbol))
+        if error_for and symbol in error_for:
+            raise error_for[symbol]
+        return base(self, dataset, symbol=symbol, start_date=start_date, end_date=end_date)
+
+    return _fetch
+
+
+def _simulate_planner_and_cursor(
+    *,
+    connector_id: str,
+    dataset: str,
+    active_symbols: tuple[str, ...],
+    non_active_count: int,
+    stuck_symbols: set[str],
+    days: int = 60,
+    start_date: str = RUN_DATE,
+) -> dict[str, Any]:
+    rule = next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == connector_id and r.dataset == dataset)
+    non_active = [f"{3000 + i}.TWSE" for i in range(non_active_count)]
+    active_filers = [s for s in active_symbols if not s.startswith("0050")]
+    gate_filers = [*active_filers, *non_active]
+    resolved = {
+        "status": "ok",
+        "reason": None,
+        "gate_filers": gate_filers,
+        "active_filers": active_filers,
+        "target_symbols": [*active_symbols, *non_active],
+    }
+    watermark: str | None = None
+    maintenance_days = 0
+    backfill_days = 0
+    first_page_stuck_hits = 0
+    base_day = date.fromisoformat(start_date)
+    for offset in range(days):
+        run_day = (base_day + timedelta(days=offset)).isoformat()
+        plan = _plan_finmind_gate_rotation(
+            rule=rule,
+            active_symbols=active_symbols,
+            resolved=resolved,
+            watermark=watermark,
+            run_date=run_day,
+        )
+        if plan["page_symbols"] and canonical_tw_fundamental_symbol(plan["page_symbols"][0]) in stuck_symbols:
+            first_page_stuck_hits += 1
+        if plan["mode"] == "maintenance":
+            maintenance_days += 1
+        elif plan["mode"] == "backfill":
+            backfill_days += 1
+        rotation = plan["rotation"]
+        if rotation is None:
+            continue
+        cursor = parse_finmind_fundamental_cursor(watermark)
+        backfilled = set(cursor["backfilled"])
+        incomplete = {k: dict(v) for k, v in cursor["incomplete"].items()}
+        maint_after = cursor["maint_after"]
+        if rotation["mode"] == "backfill":
+            for sym in rotation["page_symbols"]:
+                canon = canonical_tw_fundamental_symbol(sym)
+                if canon in stuck_symbols:
+                    attempts = int((incomplete.get(canon) or {}).get("attempts") or 0) + 1
+                    deferred_until = (
+                        (date.fromisoformat(run_day) + timedelta(days=FINMIND_INCOMPLETE_DEFER_DAYS)).isoformat()
+                        if attempts >= FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS
+                        else None
+                    )
+                    incomplete[canon] = {
+                        "attempts": attempts,
+                        "last_attempt_date": run_day,
+                        "deferred_until": deferred_until,
+                        "reason": "no_rows",
+                    }
+                else:
+                    backfilled.add(canon)
+                    incomplete.pop(canon, None)
+        else:
+            if rotation["page_symbols"]:
+                maint_after = canonical_tw_fundamental_symbol(rotation["page_symbols"][-1])
+        watermark = serialize_finmind_fundamental_cursor(
+            {
+                "v": 1,
+                "start": "2022-01",
+                "backfilled": sorted(backfilled),
+                "incomplete": incomplete,
+                "maint_after": maint_after,
+                "last_run_date": run_day,
+            },
+            target_universe=rotation["target_union"],
+        )
+    final_cursor = parse_finmind_fundamental_cursor(watermark)
+    healthy_non_active = {s for s in non_active if s not in stuck_symbols}
+    return {
+        "maintenance_days": maintenance_days,
+        "backfill_days": backfill_days,
+        "healthy_backfilled": len(healthy_non_active & set(final_cursor["backfilled"])),
+        "healthy_total": len(healthy_non_active),
+        "deferred_count": sum(1 for v in final_cursor["incomplete"].values() if v.get("deferred_until")),
+        "incomplete": final_cursor["incomplete"],
+        "first_page_stuck_hits": first_page_stuck_hits,
+    }
+
+
+def test_permanent_missing_monthly_revenue_defers_and_unblocks_maintenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    def run_day(day_str: str, *, empty_for: set[str]) -> dict[str, Any]:
+        r = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, day_str),
+            headers=headers,
+        )
+        assert r.status_code == 200, r.text
+        job = r.json()["jobs"][0]
+        with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch(empty_for=empty_for)):
+            sched = rt.run_scheduled_connectors(
+                RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+            )
+        assert sched["summary"]["total_ran"] == 1
+        assert sched["summary"]["total_failed"] == 0
+        return job
+
+    saw_maintenance = False
+    saw_2454_deferred = False
+    saw_2454_behind_fresh = False
+    day_cursor = date.fromisoformat(RUN_DATE)
+    for step in range(15):
+        day_str = (day_cursor + timedelta(days=step)).isoformat()
+        job = run_day(day_str, empty_for={"2454"})
+        gc = job["gate_coverage"]
+        page = gc["page_symbols"]
+        if step >= 1 and "2454.TWSE" in page and page[0] != "2454.TWSE":
+            saw_2454_behind_fresh = True
+        if "2454.TWSE" in gc["deferred_symbols"]:
+            saw_2454_deferred = True
+            assert gc["incomplete_symbols"]["2454.TWSE"]["reason"] == "no_rows"
+            assert gc["incomplete_symbols"]["2454.TWSE"]["attempts"] == FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS
+            assert gc["incomplete_symbols"]["2454.TWSE"]["deferred"] is True
+        if gc["mode"] == "maintenance" and saw_2454_deferred:
+            saw_maintenance = True
+            assert "2454.TWSE" not in page
+            break
+    assert saw_2454_deferred, "2454.TWSE must defer after bounded retries"
+    assert saw_maintenance, "maintenance must proceed once healthy filers finish backfill"
+    # Fresh companies must precede retrying 2454.TWSE while 2454 has attempts >= 1.
+    assert saw_2454_behind_fresh, "retrying 2454.TWSE must drop behind fresh companies"
+
+    # After deferral expires (on RUN_DATE, within static fixture window) and 2454 returns data,
+    # it self-heals into backfilled.
+    wm_now = rt.store.get_watermark(MONTHLY)
+    cur_now = parse_finmind_fundamental_cursor(wm_now.value)
+    cur_now["incomplete"]["2454.TWSE"]["deferred_until"] = RUN_DATE
+    rt.store.update_watermark(
+        replace(
+            wm_now,
+            value=serialize_finmind_fundamental_cursor(
+                cur_now,
+                target_universe=settled_universe_fixture["filers"],
+            ),
+        )
+    )
+    heal_job = run_day(RUN_DATE, empty_for=set())
+    assert heal_job["gate_coverage"]["mode"] == "backfill"
+    assert "2454.TWSE" in heal_job["gate_coverage"]["page_symbols"]
+    healed_cursor = parse_finmind_fundamental_cursor(rt.store.get_watermark(MONTHLY).value)
+    assert "2454.TWSE" in healed_cursor["backfilled"]
+    assert "2454.TWSE" not in healed_cursor["incomplete"]
+
+
+def test_permanent_missing_balance_sheet_defers_and_unblocks_maintenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    day_cursor = date.fromisoformat(RUN_DATE)
+    saw_maintenance = False
+    for step in range(10):
+        day_str = (day_cursor + timedelta(days=step)).isoformat()
+        r = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(QUARTERLY, "tw_financial_statement", ACTIVE_INPUT, day_str),
+            headers=headers,
+        )
+        assert r.status_code == 200, r.text
+        job = r.json()["jobs"][0]
+        gc = job["gate_coverage"]
+        with patch.object(
+            FinMindLiveFetcher,
+            "fetch_dataset",
+            _fake_finmind_fetch(missing_balance_for={"2454"}),
+        ):
+            sched = rt.run_scheduled_connectors(
+                RunScheduledRequest(
+                    max_concurrency=1, force_connector_ids=[QUARTERLY], exclusive_connector_ids=[QUARTERLY]
+                )
+            )
+        assert sched["summary"]["total_ran"] == 1
+        assert sched["summary"]["total_failed"] == 0
+        if gc["mode"] == "maintenance" and "2454.TWSE" in gc["deferred_symbols"]:
+            saw_maintenance = True
+            assert gc["incomplete_symbols"]["2454.TWSE"]["reason"] == (
+                f"missing_datasets:{FINMIND_BALANCE_SHEET_DATASET}"
+            )
+            assert "2454.TWSE" not in gc["page_symbols"]
+            break
+
+    assert saw_maintenance, "missing balance sheet must defer and unblock quarterly maintenance"
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset", "stuck_count", "expected_min_maint_days"),
+    [
+        (MONTHLY, "tw_monthly_revenue", 0, 35),
+        (MONTHLY, "tw_monthly_revenue", 1, 30),
+        (MONTHLY, "tw_monthly_revenue", 6, 30),
+        (QUARTERLY, "tw_financial_statement", 0, 50),
+        (QUARTERLY, "tw_financial_statement", 1, 45),
+        (QUARTERLY, "tw_financial_statement", 20, 45),
+    ],
+)
+def test_simulation_120_filers_with_missing_data_up_to_full_page(
+    connector_id: str,
+    dataset: str,
+    stuck_count: int,
+    expected_min_maint_days: int,
+) -> None:
+    stuck = {f"{3000 + i}.TWSE" for i in range(stuck_count)}
+    sim = _simulate_planner_and_cursor(
+        connector_id=connector_id,
+        dataset=dataset,
+        active_symbols=ACTIVE_INPUT,
+        non_active_count=120,
+        stuck_symbols=stuck,
+        days=60,
+    )
+    assert sim["healthy_backfilled"] == sim["healthy_total"]
+    assert sim["maintenance_days"] >= expected_min_maint_days
+    assert sim["deferred_count"] == stuck_count
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset"),
+    [(MONTHLY, "tw_monthly_revenue"), (QUARTERLY, "tw_financial_statement")],
+)
+def test_rotation_fetch_error_isolates_active_and_peer_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    connector_id: str,
+    dataset: str,
+) -> None:
+    isolated_root = tmp_path / "isolated" / "market_data_store"
+    isolated_root.mkdir(parents=True)
+    (isolated_root / "daily_bars").symlink_to(settled_universe_fixture["store_root"] / "daily_bars")
+    shutil.copy2(
+        settled_universe_fixture["base"] / HOSTED_STATE_FILENAME,
+        isolated_root.parent / HOSTED_STATE_FILENAME,
+    )
+    rt, client = _setup_runtime(tmp_path, monkeypatch, isolated_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    r = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(connector_id, dataset, ACTIVE_INPUT, RUN_DATE),
+        headers=headers,
+    )
+    assert r.status_code == 200, r.text
+    job = r.json()["jobs"][0]
+    assert "2454.TWSE" in job["gate_coverage"]["page_symbols"]
+
+    with patch.object(
+        FinMindLiveFetcher,
+        "fetch_dataset",
+        _fake_finmind_fetch_with_errors(error_for={"2454": FinMindFetchError("HTTP 400 bad request")}),
+    ):
+        sched = rt.run_scheduled_connectors(
+            RunScheduledRequest(
+                max_concurrency=1, force_connector_ids=[connector_id], exclusive_connector_ids=[connector_id]
+            )
+        )
+    assert sched["summary"]["total_ran"] == 1
+    assert sched["summary"]["total_failed"] == 0
+
+    # Active symbols and healthy peer rotation symbols ARE written; 2454 is absent.
+    norm_dir = isolated_root / "normalized" / dataset
+    stored_symbols = {
+        row["metadata"]["symbol"]
+        for p in sorted(norm_dir.glob("date=*/*.jsonl*"))
+        for row in _iter_normalized_rows(p)
+    }
+    assert {"2330", "2317", "2000"}.issubset(stored_symbols)
+    assert "2454" not in stored_symbols
+
+    # Cursor marks active filers & healthy peers backfilled and records 2454 fetch_error.
+    cursor = parse_finmind_fundamental_cursor(rt.store.get_watermark(connector_id).value)
+    assert "2330.TWSE" in cursor["backfilled"]
+    assert "2317.TWSE" in cursor["backfilled"]
+    assert "2000.TWSE" in cursor["backfilled"]
+    assert "2454.TWSE" not in cursor["backfilled"]
+    assert cursor["incomplete"]["2454.TWSE"]["reason"] == "fetch_error"
+    assert cursor["incomplete"]["2454.TWSE"]["attempts"] == 1
+
+    # Terminal readback passes with frontier_backlog == 0.
+    rb = client.get("/api/source-ingest/controller/readback")
+    assert rb.status_code == 200
+    actual = rb.json()
+    assert actual["frontier_backlog"] == 0
+    conn_rb = next(c for c in actual["connectors"] if c["connector_id"] == connector_id)
+    deployment = {
+        "identity_complete": True,
+        "git_sha": "a" * 40,
+        "image_digest": "sha256:" + "b" * 64,
+        "build_time": "2026-12-22T00:00:00Z",
+        "deployment_id": "dep-1",
+        "runtime_instance_id": "inst-1",
+    }
+    actual["controller_state"] = {"controller_id": "ctrl-test", "sequence_no": 1, "deployment": deployment}
+    actual["requirement_snapshot"] = {"desired_state_sha256": "abc123", "authoritative": True}
+    actual["captured_at"] = RUN_NOW.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    conn_rb["desired_state"] = {
+        "dataset": dataset,
+        "cadence": "daily",
+        "source_class": "live_pull",
+        "policy_gates": [],
+        "policy_gate_results": {},
+    }
+    _validate_terminal_readback(
+        reconcile=_reconcile_for_connector(connector_id, dataset),
+        schedule=sched,
+        actual=actual,
+        expected_controller_id="ctrl-test",
+        expected_sequence_no=1,
+        expected_deployment=deployment,
+        expected_exclusive_connector_ids=[connector_id],
+        now=RUN_NOW,
+    )
+
+    # Next schedule places fresh unbackfilled companies ahead of retrying 2454.TWSE.
+    r_next = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(connector_id, dataset, ACTIVE_INPUT, "2026-12-23"),
+        headers=headers,
+    )
+    assert r_next.status_code == 200
+    next_page = r_next.json()["jobs"][0]["gate_coverage"]["page_symbols"]
+    if next_page:
+        assert next_page[0] != "2454.TWSE"
+
+
+def test_rotation_error_boundaries_credential_active_and_quota(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+
+    # 1. Credential error on rotation symbol MUST fail closed (watermark unchanged).
+    rt_cred, client_cred = _setup_runtime(tmp_path / "cred", monkeypatch, store_root)
+    client_cred.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers={"Authorization": f"Bearer {rt_cred.controller_token}"},
+    )
+    with patch.object(
+        FinMindLiveFetcher,
+        "fetch_dataset",
+        _fake_finmind_fetch_with_errors(error_for={"2454": FinMindCredentialError("bad token")}),
+    ):
+        s_cred = rt_cred.run_scheduled_connectors(
+            RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+        )
+    assert s_cred["summary"]["total_failed"] == 1
+    assert rt_cred.store.get_watermark(MONTHLY) is None
+
+    # 2. Fetch error on active symbol MUST fail closed (watermark unchanged).
+    rt_act, client_act = _setup_runtime(tmp_path / "act", monkeypatch, store_root)
+    client_act.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers={"Authorization": f"Bearer {rt_act.controller_token}"},
+    )
+    with patch.object(
+        FinMindLiveFetcher,
+        "fetch_dataset",
+        _fake_finmind_fetch_with_errors(error_for={"2330": FinMindFetchError("HTTP 500")}),
+    ):
+        s_act = rt_act.run_scheduled_connectors(
+            RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+        )
+    assert s_act["summary"]["total_failed"] == 1
+    assert rt_act.store.get_watermark(MONTHLY) is None
+
+    # 3. Quota error on rotation symbol preserves active write, stops remaining rotation calls,
+    #    and does NOT add incomplete strikes for skipped symbols.
+    rt_q, client_q = _setup_runtime(tmp_path / "quota", monkeypatch, store_root)
+    r_q = client_q.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers={"Authorization": f"Bearer {rt_q.controller_token}"},
+    )
+    page_q = r_q.json()["jobs"][0]["gate_coverage"]["page_symbols"]
+    calls_q: list[tuple[str, str | None]] = []
+    with patch.object(
+        FinMindLiveFetcher,
+        "fetch_dataset",
+        _fake_finmind_fetch_with_errors(error_for={"2454": FinMindQuotaError("quota exceeded")}, calls=calls_q),
+    ):
+        s_q = rt_q.run_scheduled_connectors(
+            RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+        )
+    assert s_q["summary"]["total_ran"] == 1
+    assert s_q["summary"]["total_failed"] == 0
+    cursor_q = parse_finmind_fundamental_cursor(rt_q.store.get_watermark(MONTHLY).value)
+    assert "2330.TWSE" in cursor_q["backfilled"]
+    assert "2454.TWSE" not in cursor_q["incomplete"]
+    non_active_after_2454 = page_q[page_q.index("2454.TWSE") + 1 :]
+    called_syms = {sym for _ds, sym in calls_q}
+    for skipped_sym in non_active_after_2454:
+        assert skipped_sym.split(".")[0] not in called_syms
+        assert skipped_sym not in cursor_q["incomplete"]
+
+
+def test_monthly_active_12_reports_degraded_row_budget_explicitly(
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    rule = next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == MONTHLY)
+    active_12 = [f"{2000 + i}.TWSE" for i in range(12)]
+    members = [{"symbol": s, "tier": "core_universe"} for s in active_12]
+
+    # When active_12 filers are unbackfilled: 12*38=456, delta=23 -> 1 active filer backfills per day (479 <= 500).
+    fan_unbackfilled = build_active_universe_job_fanout(
+        members,
+        rules=[rule],
+        run_date=RUN_DATE,
+        market_data_storage_root=store_root,
+        connector_watermarks={MONTHLY: None},
+    )
+    job_unback = fan_unbackfilled["jobs"][0]
+    assert job_unback["gate_coverage"]["mode"] == "backfill"
+    assert len(job_unback["gate_coverage"]["page_symbols"]) == 1
+    assert job_unback["gate_coverage"]["worst_case_rows"] == 12 * 38 + (61 - 38)
+
+    # Once active_12 filers are backfilled, remaining non-active filers need 61 > 44 remaining rows.
+    wm_active_done = serialize_finmind_fundamental_cursor(
+        {"v": 1, "start": "2022-01", "backfilled": active_12, "maint_after": None, "last_run_date": RUN_DATE},
+        target_universe=active_12,
+    )
+    fan_blocked = build_active_universe_job_fanout(
+        members,
+        rules=[rule],
+        run_date=RUN_DATE,
+        market_data_storage_root=store_root,
+        connector_watermarks={MONTHLY: wm_active_done},
+    )
+    job_blocked = fan_blocked["jobs"][0]
+    gc = job_blocked["gate_coverage"]
+    assert gc["status"] == "degraded_row_budget"
+    assert gc["mode"] == "active_only"
+    assert gc["reason"] == "row_budget_insufficient_for_rotation_page"
+    assert gc["page_symbols"] == []
+    assert gc["remaining_count"] > 0
+    assert job_blocked["symbols"] == active_12
+    assert "gate_coverage_rotation" not in job_blocked
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset", "expected_base_rows"),
+    [
+        (MONTHLY, "tw_monthly_revenue", 3 * 38),
+        (QUARTERLY, "tw_financial_statement", 3 * 9),
+    ],
+)
+def test_hosted_actual_active_symbols_dedup_alias_pair(
+    settled_universe_fixture: dict[str, Any],
+    connector_id: str,
+    dataset: str,
+    expected_base_rows: int,
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    hosted_active = ("2330.TW", "2330.TWSE", "2317.TWSE", "0050.TWSE")
+    rule = next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == connector_id and r.dataset == dataset)
+    members = [{"symbol": s, "tier": "core_universe"} for s in hosted_active]
+
+    fanout = build_active_universe_job_fanout(
+        members,
+        rules=[rule],
+        run_date=RUN_DATE,
+        market_data_storage_root=store_root,
+        connector_watermarks={connector_id: None},
+    )
+    job = fanout["jobs"][0]
+    gc = job["gate_coverage"]
+    assert job["symbols"][:4] == list(hosted_active)
+    assert gc["worst_case_rows"] <= 500
+    # 2330 must appear at most once in page_symbols and symbol_history_starts.
+    page_2330 = [s for s in gc["page_symbols"] if canonical_tw_fundamental_symbol(s) == "2330.TWSE"]
+    assert len(page_2330) == 1
+    # Verify base_rows counts canonical active symbols (3), not raw alias strings (4).
+    wm_done = serialize_finmind_fundamental_cursor(
+        {
+            "v": 1,
+            "start": "2022-01",
+            "backfilled": settled_universe_fixture["filers"],
+            "maint_after": None,
+            "last_run_date": RUN_DATE,
+        },
+        target_universe=settled_universe_fixture["filers"],
+    )
+    plan_only = build_active_universe_update_plan(
+        members,
+        rules=[rule],
+        market_data_storage_root=store_root,
+        connector_watermarks={connector_id: wm_done},
+        run_date=RUN_DATE,
+    )
+    maint_gc = plan_only["connector_updates"][0]["gate_coverage"]
+    assert maint_gc["mode"] == "maintenance"
+    maint_rows = 16 if dataset == "tw_monthly_revenue" else 5
+    assert maint_gc["worst_case_rows"] == expected_base_rows + len(maint_gc["page_symbols"]) * maint_rows

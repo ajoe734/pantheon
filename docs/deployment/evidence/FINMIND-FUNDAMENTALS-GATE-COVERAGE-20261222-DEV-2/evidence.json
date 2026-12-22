@@ -12,7 +12,15 @@
   "hosted_writes": false,
   "scripts_diff_empty": true,
   "manifest_sync_required": true,
-  "design_decision": "option_b_single_mixed_job_per_connector",
+  "design_decision": "single_frontier_job_with_isolated_rotation_execution",
+  "review_findings_addressed": {
+    "reopened_from_head": "bc384255f14450cf7263075a8079c8724a761cba",
+    "pr_number": 9175,
+    "P1_a_permanent_missing_blocks_maintenance": "Added bounded incomplete tracking in v1 JSON cursor (attempts, last_attempt_date, deferred_until, reason), FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS=3, FINMIND_INCOMPLETE_DEFER_DAYS=30, and FINMIND_CURSOR_MAX_INCOMPLETE=200. Missing-data/missing-dataset symbols defer after 3 attempts, are excluded from maintenance candidates, self-heal into backfilled when data returns after deferral expires, and are reported in gate_coverage.{deferred_symbols,deferred_count,incomplete_symbols,incomplete_count}.",
+    "P1_b_stuck_symbols_starve_page_head": "_plan_finmind_gate_rotation orders unbackfilled filers by (attempts, is_non_active, liquidity_rank) so attempts==0 fresh companies always precede retrying companies; 6 monthly / 20 quarterly stuck symbols can never occupy the page head or starve remaining healthy filers.",
+    "P1_c_rotation_fetch_error_breaks_active": "ConfiguredConnectorFetcher._execute_isolated_finmind_gate_fetch executes active symbols together (Pass A: failures propagate fail-closed) and each non-active rotation symbol individually (Pass B: fetch errors, empty rows, and missing companion datasets are isolated into refresh_coverage.per_symbol and failed_symbols without failing active or healthy peer writes). FinMindCredentialError always propagates; FinMindQuotaError halts remaining rotation calls without charging skipped symbols an incomplete strike. Keeps 1 frontier job per connector with zero edits to scripts/ or provider_adapters.py, matching scripts/deploy_nonprod_vm.sh:6362 (bounded_max_ticks=1, bounded_concurrency=1) and controller_worker.py:1170-1215 (frontier_backlog==0).",
+    "P2_empty_page_reason_and_hosted_active_count": "When unbackfilled or maintenance candidates exist but row budget cannot fit even 1 rotating symbol (e.g. monthly active=12: 12*38=456, remaining 44 < 61), _plan_finmind_gate_rotation returns status='degraded_row_budget', mode='active_only', reason='row_budget_insufficient_for_rotation_page', page_symbols=[], remaining_count>0, rotation=None. Hosted actual active symbols from dev workflow run 51125437353 (2026-12-22T18:04Z, SHA 4e580dcec0) are recorded below; alias pair 2330.TW+2330.TWSE is deduplicated canonically in base_rows/active_filers/page_symbols while preserving exact input strings in job_symbols."
+  },
   "handoff_to_original_task": {
     "original_task_id": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222",
     "integration_hook": "After this PR merges to dev, Supervisor checks whether FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222's development blocker is cleared and resumes it. Hosted 2-search-day coverage measurement remains owned by the original task coordinator; no hosted writes were performed by this task.",
@@ -37,26 +45,20 @@
     "services/source_ingestion/provider_adapters.py",
     "services/source_ingestion/market_data_storage.py"
   ],
-  "option_b_contract": {
+  "contract": {
     "jobs_per_schedule": {
       "tw-finmind-monthly-revenue": 1,
       "tw-finmind-quarterly-statements": 1,
-      "note": "One mixed job per connector when active symbols fit within rule.max_symbols_per_run. When active symbols exceed rule.max_symbols_per_run, existing batching is preserved without dropping symbols or increasing job count, and rotation is deferred with reason='active_exceeds_rule_batch_cap'."
+      "rationale": "scripts/deploy_nonprod_vm.sh:6362 runs bounded fundamentals with bounded_max_ticks=1 and bounded_concurrency=1, and controller_worker.py:1170-1215 rejects non-zero frontier_backlog. Splitting into multiple frontier jobs would require editing scripts/deploy_nonprod_vm.sh (explicitly forbidden by brief item 5). Running active and per-symbol rotation calls sequentially inside ConfiguredConnectorFetcher preserves 1 frontier job while isolating rotation failures from active updates."
     },
-    "symbol_ordering": "All active symbols appear first (exact input strings, never truncated), followed by non-active symbols from the rotating page. Only rotating-page symbols appear in symbol_history_starts.",
+    "symbol_ordering": "All exact active input strings appear first (never truncated), followed by non-active rotating page symbols. Only rotating-page symbols appear in symbol_history_starts. Alias pairs (e.g. 2330.TW + 2330.TWSE) are deduplicated canonically for row budgeting and rotation.",
     "rotation_modes": {
-      "backfill": "While any target filer (active filers prioritized first, then top-120 liquidity-ranked non-active filers) is absent from cursor.backfilled, request symbol_history_starts='2022-01' within max_records=500 and page caps (monthly=8, quarterly=20).",
-      "maintenance": "Once all target filers are in cursor.backfilled, rotate non-active backfilled filers sorted canonically starting strictly after cursor.maint_after (wrapping around) with month-aligned short windows (monthly=14m back, quarterly=4q back) within max_records=500 and page caps (monthly=24, quarterly=30).",
-      "active_only": "When active symbols exceed rule.max_symbols_per_run (e.g. 15 > 12 for tw-finmind-monthly-revenue), keep all active symbols across the baseline batch count (2 jobs: 12+3) with no extra jobs and defer rotation with reason='active_exceeds_rule_batch_cap'.",
-      "fallback_active_only": "When market_data_storage_root is missing/unreadable, boundary fails closed, or security-listing.jsonl is unavailable, report status='fallback_active_only' with explicit reason and keep active symbols updating without any fixed symbol list."
+      "backfill": "Orders unbackfilled non-deferred filers by (attempts, is_non_active, liquidity_rank) requesting symbol_history_starts='2022-01' within max_records=500 and page caps (monthly=8, quarterly=20).",
+      "maintenance": "Once all non-deferred target filers are backfilled (or deferred), rotates only backfilled non-active filers sorted canonically after cursor.maint_after (monthly=14m back cap 24, quarterly=4q back cap 30).",
+      "degraded_row_budget": "Returned with mode='active_only' and reason='row_budget_insufficient_for_rotation_page' when candidates remain but remaining row budget cannot fit 1 rotating symbol.",
+      "active_only": "When len(active_symbols) > rule.max_symbols_per_run, keeps all active symbols across baseline batch count with reason='active_exceeds_rule_batch_cap'.",
+      "fallback_active_only": "When market_data_storage_root is missing/unreadable, boundary fails closed, or security-listing.jsonl is unavailable, reports explicit reason and keeps active symbols updating."
     },
-    "universe_helpers_reused": [
-      "services.research.governed_market_dataset.settled_market_policy",
-      "services.research.governed_market_dataset.build_market_boundary",
-      "services.research.governed_market_dataset.refuse_stale_boundary",
-      "services.research.governed_market_dataset.select_market_symbols",
-      "services.research.template_demand_search._fundamental_universe"
-    ],
     "gate_policy_unchanged": {
       "MAX_DATASET_SYMBOLS": 60,
       "min_history_bars": 480,
@@ -66,138 +68,98 @@
     },
     "cursor_schema": {
       "storage": "Existing SourceWatermark.value via pipeline.py / scheduler.py (committed ONLY after storage write succeeds)",
-      "format": "{\"v\":1,\"start\":\"2022-01\",\"backfilled\":[...],\"maint_after\":\"...\"|null,\"last_run_date\":\"YYYY-MM-DD\"|null}",
-      "canonical_symbol_key": ".TW/.TWSE -> .TWSE, .TWO/.TPEX -> .TPEX",
+      "format": "{\"v\":1,\"start\":\"2022-01\",\"backfilled\":[...],\"incomplete\":{\"SYM\":{\"attempts\":N,\"last_attempt_date\":\"YYYY-MM-DD\",\"deferred_until\":\"YYYY-MM-DD\"|null,\"reason\":\"...\"}},\"maint_after\":\"...\"|null,\"last_run_date\":\"YYYY-MM-DD\"|null}",
+      "omits_incomplete_when_empty": true,
       "max_backfilled": 500,
-      "measured_bytes_n120": 1535,
-      "measured_bytes_n500": 6095,
-      "advancement_rule": "Backfill mode adds a page symbol only when refresh_coverage.per_symbol[code] confirms covered=true, no missing_datasets, and requested_start <= '2022-01-01'. Maintenance mode advances maint_after to the last covered symbol with no missing_datasets. Monotonic union (never regresses, never skips pages on failure/rerun).",
+      "max_incomplete": 200,
+      "max_incomplete_attempts": 3,
+      "defer_days": 30,
+      "reason_max_chars": 64,
+      "measured_bytes": {
+        "n120_inc0": 1535,
+        "n120_inc10": 2970,
+        "n500_inc0": 6095,
+        "n500_inc200_max": 34510
+      },
       "non_fundamental_watermarks": "Unchanged; connectors without gate_coverage_rotation keep config.fetch.next_watermark verbatim."
     },
-    "record_ordering": "FinMindTaiwanFundamentalsAdapter.records_from_rows sorts stably by (event_time, available_time, symbol) ascending, and ConfiguredConnectorFetcher._order_finmind_gate_records sorts by (event_time, available_time, is_active_symbol, symbol) ascending so historical 2022 rows always precede current-period rows and never become latest_source_record. available_time and value_revision are untouched row-by-row."
+    "record_ordering": "FinMindTaiwanFundamentalsAdapter.records_from_rows and ConfiguredConnectorFetcher._order_finmind_gate_records sort by (event_time, available_time, is_active_symbol, symbol) ascending so historical 2022 rows always precede current-period rows. available_time and value_revision are untouched row-by-row."
+  },
+  "hosted_actual_active_universe": {
+    "source_workflow_run_id": 51125437353,
+    "source_observed_at": "2026-12-22T18:04:05Z",
+    "source_head_sha": "4e580dcec0fa2e3ee97518c3a7a58628b50be609",
+    "raw_active_symbols": ["2330.TW", "2330.TWSE", "2317.TWSE", "0050.TWSE"],
+    "raw_active_count": 4,
+    "canonical_active_symbols": ["2330.TWSE", "2317.TWSE", "0050.TWSE"],
+    "canonical_active_count": 3,
+    "active_filers": ["2330.TWSE", "2317.TWSE"],
+    "active_non_filers": ["0050.TWSE"],
+    "backfill_days_at_hosted_count_for_120_filers": {
+      "tw_monthly_revenue": {
+        "day1_page": 7,
+        "day1_worst_rows": 465,
+        "steady_non_active_page": 6,
+        "steady_worst_rows": 480,
+        "total_backfill_trading_days": 20,
+        "maintenance_page": 24,
+        "maintenance_worst_rows": 498
+      },
+      "tw_financial_statement": {
+        "day1_page": 20,
+        "day1_worst_rows": 409,
+        "steady_non_active_page": 20,
+        "steady_worst_rows": 427,
+        "total_backfill_trading_days": 6,
+        "maintenance_page": 30,
+        "maintenance_worst_rows": 177
+      }
+    },
+    "monthly_active_count_sensitivity_post_active_backfill_120_non_active": [
+      {"active_canonical": 0, "status": "ok", "mode": "backfill", "page": 8, "worst_rows": 488, "non_active_days": 15},
+      {"active_canonical": 1, "status": "ok", "mode": "backfill", "page": 7, "worst_rows": 465, "non_active_days": 18},
+      {"active_canonical": 3, "status": "ok", "mode": "backfill", "page": 6, "worst_rows": 480, "non_active_days": 20},
+      {"active_canonical": 5, "status": "ok", "mode": "backfill", "page": 5, "worst_rows": 495, "non_active_days": 24},
+      {"active_canonical": 6, "status": "ok", "mode": "backfill", "page": 4, "worst_rows": 472, "non_active_days": 30},
+      {"active_canonical": 8, "status": "ok", "mode": "backfill", "page": 3, "worst_rows": 487, "non_active_days": 40},
+      {"active_canonical": 9, "status": "ok", "mode": "backfill", "page": 2, "worst_rows": 464, "non_active_days": 60},
+      {"active_canonical": 10, "status": "ok", "mode": "backfill", "page": 1, "worst_rows": 441, "non_active_days": 120},
+      {"active_canonical": 11, "status": "ok", "mode": "backfill", "page": 1, "worst_rows": 479, "non_active_days": 120},
+      {"active_canonical": 12, "status": "degraded_row_budget", "mode": "active_only", "reason": "row_budget_insufficient_for_rotation_page", "page": 0, "worst_rows": 456, "non_active_days": null},
+      {"active_canonical": 13, "status": "ok", "mode": "active_only", "reason": "active_exceeds_rule_batch_cap", "page": 0, "worst_rows": 494, "non_active_days": null}
+    ]
   },
   "worst_case_row_budget": {
     "max_records_cap": 500,
-    "per_symbol_rows_measured_from_helpers": {
-      "2026-12-22": {
-        "tw_monthly_revenue": {
-          "normal_window": "2023-12-22..2026-12-22",
-          "normal_rows_per_symbol": 38,
-          "backfill_window": "2022-01..2026-12-22",
-          "backfill_rows_per_symbol": 61,
-          "maintenance_window": "2025-10-01..2026-12-22",
-          "maintenance_rows_per_symbol": 16
-        },
-        "tw_financial_statement": {
-          "normal_window": "2024-12-22..2026-12-22",
-          "normal_rows_per_symbol": 9,
-          "backfill_window": "2022-01..2026-12-22",
-          "backfill_rows_per_symbol": 20,
-          "maintenance_window": "2025-12-01..2026-12-22",
-          "maintenance_rows_per_symbol": 5
-        }
-      },
-      "2026-12-31": {
-        "tw_monthly_revenue": {
-          "normal_window": "2023-12-31..2026-12-31",
-          "normal_rows_per_symbol": 38,
-          "backfill_window": "2022-01..2026-12-31",
-          "backfill_rows_per_symbol": 61,
-          "maintenance_window": "2025-10-01..2026-12-31",
-          "maintenance_rows_per_symbol": 16
-        },
-        "tw_financial_statement": {
-          "normal_window": "2024-12-31..2026-12-31",
-          "normal_rows_per_symbol": 10,
-          "backfill_window": "2022-01..2026-12-31",
-          "backfill_rows_per_symbol": 21,
-          "maintenance_window": "2025-12-01..2026-12-31",
-          "maintenance_rows_per_symbol": 6
-        }
-      }
+    "per_symbol_rows_2026_12_22": {
+      "tw_monthly_revenue": {"normal": 38, "backfill_2022_01": 61, "maintenance_14m": 16},
+      "tw_financial_statement": {"normal": 9, "backfill_2022_01": 20, "maintenance_4q": 5}
     },
-    "mixed_job_examples_with_3_active_symbols": {
-      "note": "Assuming 3 active symbols (2 active filers + 1 ETF non-filer).",
-      "tw_monthly_revenue_backfill_active_unbackfilled": "2*61 + 1*38 + 5*61 = 465 <= 500 (auto-shrunk from 8 to 7 page symbols)",
-      "tw_monthly_revenue_backfill_active_done": "3*38 + 6*61 = 480 <= 500 (6 non-active/day; 7 would be 541 > 500)",
-      "tw_monthly_revenue_maintenance": "3*38 + 24*16 = 498 <= 500 (24 non-active/day)",
-      "tw_financial_statement_backfill_2026_12_22": "3*9 + 20*20 = 427 <= 500 (20 non-active/day)",
-      "tw_financial_statement_backfill_2026_12_31": "3*10 + 20*21 = 450 <= 500 (20 non-active/day)",
-      "tw_financial_statement_maintenance_2026_12_22": "3*9 + 30*5 = 177 <= 500 (30 non-active/day)",
-      "tw_financial_statement_maintenance_2026_12_31": "3*10 + 30*6 = 210 <= 500 (30 non-active/day)"
+    "per_symbol_rows_2026_12_31": {
+      "tw_monthly_revenue": {"normal": 38, "backfill_2022_01": 61, "maintenance_14m": 16},
+      "tw_financial_statement": {"normal": 10, "backfill_2022_01": 21, "maintenance_4q": 6}
     },
-    "automatic_shrinking_guarantee": "finmind_fundamental_worst_case_rows grows automatically with run_date (e.g. in 2027+); _plan_finmind_gate_rotation stops appending page symbols before used_rows + delta exceeds max_records=500. It never raises max_records and never truncates data."
+    "automatic_shrinking_guarantee": "Stops appending symbols before used_rows + delta exceeds max_records=500; skips oversized symbols via continue and fails closed with degraded_row_budget if page_symbols is empty while candidates remain."
   },
-  "operational_schedule_and_freshness_analysis": {
-    "target_scale": "120 non-active filers + 3 active symbols (2 active filers + 1 ETF non-filer)",
-    "backfill_trading_days": {
-      "tw_monthly_revenue": "20 trading days (120 / 6 non-active per day)",
-      "tw_financial_statement": "6 trading days (120 / 20 non-active per day)"
-    },
-    "post_backfill_max_refresh_interval": {
-      "active_symbols": "1 trading day",
-      "tw_monthly_revenue_non_active_filers": "5 trading days (~7 calendar days) at 24/day vs 30-day monthly publication cadence",
-      "tw_financial_statement_non_active_filers": "4 trading days (~6 calendar days) at 30/day vs 90-day quarterly publication cadence"
-    },
-    "freshness_rule_comparison": {
-      "controller_publication_freshness": "Satisfied with 0-day lag because active symbols are refreshed every trading day and _order_finmind_gate_records ensures latest_source_record is a current-period active row.",
-      "controller_grace_window_vs_non_active_rotation": "Controller publication grace window is FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS = 2 days. Non-active filers refresh within 4 trading days (quarterly) or 5 trading days (monthly) of a new statutory filing — i.e., up to ~3-5 calendar days after the 2-day grace window for the tail of the non-active rotation — while still keeping all pre-IS history fresh for gate screening without raising max_records=500 or increasing job count.",
-      "gate_pre_is_coverage": "After initial backfill completes, every target filer has complete 2022-01..present history covering all 7 required fundamental fields (tw_monthly_revenue.{revenue,mom,yoy}, tw_quarterly_statements.{eps,gross_margin,operating_margin,roe}) with 0 gaps."
-    },
-    "finmind_api_quota_and_windows": {
-      "plan_and_shared_ledger": "FinMind Sponsor 6,000 requests/rolling hour via market_data_store/progress/finmind_request_budget.json (FinMindSharedRequestBudget; broker self-limit 2,400/h; KBar self-limit 4,500/h).",
-      "requests_per_day_backfill": {
-        "tw_monthly_revenue": 9,
-        "tw_financial_statement": 46,
-        "total": 55,
-        "pct_of_hourly_limit": "0.92%"
-      },
-      "requests_per_day_maintenance": {
-        "tw_monthly_revenue": 27,
-        "tw_financial_statement": 66,
-        "total": 93,
-        "pct_of_hourly_limit": "1.55%"
-      },
-      "broker_windows_avoided_utc": [
-        "11:30Z",
-        "13:30Z"
-      ],
-      "workflow_note": "Existing dev-tw-market-refresh.yml runs fundamentals only on post-close non-broker slots (excluding 07:00Z, 08:00Z, and broker_window).",
-      "wall_time_vs_timeout": "At 1.0-1.5s/request: backfill ~9-14s (monthly) + ~46-69s (quarterly); maintenance ~27-41s (monthly) + ~66-99s (quarterly). All well within SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS=300 and the 15-minute workflow step timeout."
-    }
+  "finmind_api_quota_and_windows": {
+    "plan_and_shared_ledger": "FinMind Sponsor 6,000 requests/rolling hour via market_data_store/progress/finmind_request_budget.json (broker self-limit 2,400/h; KBar self-limit 4,500/h).",
+    "requests_per_day_backfill": {"tw_monthly_revenue": 9, "tw_financial_statement": 46, "total": 55, "pct_of_hourly_limit": "0.92%"},
+    "requests_per_day_maintenance": {"tw_monthly_revenue": 27, "tw_financial_statement": 66, "total": 93, "pct_of_hourly_limit": "1.55%"},
+    "broker_windows_avoided_utc": ["11:30Z", "13:30Z"]
   },
   "storage_and_memory_budget": {
-    "reused_pr_9169_measurements": {
-      "tw_monthly_revenue_60m_bytes_per_symbol": 186128,
-      "tw_monthly_revenue_per_row_bytes": 3102.2,
-      "tw_financial_statement_20q_bytes_per_symbol": 65691,
-      "tw_financial_statement_per_row_bytes": 3284.6
-    },
+    "reused_pr_9169_bytes_per_symbol": {"tw_monthly_revenue_60m": 186128, "tw_financial_statement_20q": 65691},
     "one_time_120_filer_storage_bytes": 30218280,
-    "incremental_growth": {
-      "unchanged_reruns_bytes_per_day": 0,
-      "monthly_new_filing_120_filers_bytes": 372264,
-      "quarterly_new_filing_120_filers_bytes": 394152
-    },
-    "ranking_read_memory_bound": {
-      "listing_batch_days": 8,
-      "read_chunk_symbols": 20,
-      "columns_read": [
-        "symbol",
-        "trade_date",
-        "traded_value"
-      ],
-      "listing_state_max_bytes": 20971520,
-      "note": "Only build_market_boundary + select_market_symbols + _fundamental_universe are invoked; dataset_for OHLCV loading is never called on the schedule path."
-    }
+    "unchanged_reruns_bytes_per_day": 0,
+    "ranking_read_memory_bound": {"listing_batch_days": 8, "read_chunk_symbols": 20, "columns_read": ["symbol", "trade_date", "traded_value"], "listing_state_max_bytes": 20971520}
   },
   "runtime_budget": {
     "cadence": "Existing daily_after_close Taiwan refresh runs only; no new scheduler, timer, workflow, or disk writer introduced.",
-    "count_at_hosted_scale": "Reuses existing normalized/{tw_monthly_revenue,tw_financial_statement} JSONL + raw gz writers and existing SourceWatermark JSONL journal (2 connector watermark rows updated at most once per run).",
-    "size": "Watermark cursor: 1,535 B at 120 symbols, 6,095 B at max cap 500 symbols. Fundamentals: ~30.22 MB one-time for 120 filers (reusing PR #9169 measured bytes).",
-    "growth_per_day": "0 B/day on unchanged reruns for fundamentals; watermark replaces in-place in append/replay journal (~1.5 KB/run for 120 symbols, capped at 6.1 KB).",
-    "cap": "Per-job max_records=500 fail-closed; FINMIND_CURSOR_MAX_BACKFILLED=500; MAX_STATE_BYTES=20 MiB for security-listing.jsonl; raw retention_days=2555 metadata.",
-    "cleanup": "Existing raw 2555-day retention policy metadata; existing receipt/journal compaction (migrate_ingest_receipts / retention); normalized sweeper remains pending serialized storage-manifest sync."
+    "count_at_hosted_scale": "Reuses existing normalized/{tw_monthly_revenue,tw_financial_statement} JSONL + raw gz writers and existing SourceWatermark JSONL journal (2 connector watermark rows).",
+    "size": "Watermark cursor: 1,535 B (n=120, inc=0), 2,970 B (n=120, inc=10), 6,095 B (n=500, inc=0), 34,510 B max cap (n=500, inc=200). Fundamentals: ~30.22 MB one-time for 120 filers.",
+    "growth_per_day": "0 B/day on unchanged reruns for fundamentals; watermark replaces in-place in append/replay journal (<=34.5 KB/run at absolute max cap).",
+    "cap": "max_records=500 fail-closed; FINMIND_CURSOR_MAX_BACKFILLED=500; FINMIND_CURSOR_MAX_INCOMPLETE=200; FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS=3; FINMIND_INCOMPLETE_DEFER_DAYS=30; MAX_STATE_BYTES=20 MiB.",
+    "cleanup": "Existing raw 2555-day retention metadata; existing journal compaction (migrate_ingest_receipts); normalized sweeper pending serialized storage-manifest sync."
   },
   "proposed_storage_manifest_entries": [
     {
@@ -209,68 +171,29 @@
       "writer": "ConfiguredConnectorFetcher._advance_finmind_gate_cursor -> IngestPipelineService.run_job -> JsonlIngestScheduleStore.update_watermark",
       "bound_status": "bounded",
       "cadence": "At most once per scheduled run of tw-finmind-monthly-revenue / tw-finmind-quarterly-statements (committed only after storage write succeeds)",
-      "count_at_hosted_scale": "2 connector watermark entries (tw-finmind-monthly-revenue, tw-finmind-quarterly-statements)",
-      "size": "1,535 B at 120 symbols; 6,095 B at FINMIND_CURSOR_MAX_BACKFILLED=500",
-      "growth_per_day": "~3 KB/day append-only journal lines across both connectors (compacted by existing journal retention)",
-      "cap": "FINMIND_CURSOR_MAX_BACKFILLED = 500 in services/source_ingestion/active_universe.py",
+      "count_at_hosted_scale": "2 connector watermark entries",
+      "size": "1,535 B (n=120, inc=0) to 34,510 B max cap (n=500, inc=200)",
+      "growth_per_day": "~3-6 KB/day append-only journal lines across both connectors (compacted by existing journal retention)",
+      "cap": "FINMIND_CURSOR_MAX_BACKFILLED = 500; FINMIND_CURSOR_MAX_INCOMPLETE = 200",
       "cleanup": "Existing JsonlIngestScheduleStore compaction / scripts/migrate_ingest_receipts.py",
-      "readers": [
-        "services/source_ingestion/routers/catalog_controller.py",
-        "services/source_ingestion/active_universe.py parse_finmind_fundamental_cursor"
-      ],
-      "bound_proof": {
-        "file": "services/source_ingestion/active_universe.py",
-        "contains": "FINMIND_CURSOR_MAX_BACKFILLED = 500"
-      }
+      "readers": ["services/source_ingestion/routers/catalog_controller.py", "services/source_ingestion/active_universe.py parse_finmind_fundamental_cursor"],
+      "bound_proof": {"file": "services/source_ingestion/active_universe.py", "contains": "FINMIND_CURSOR_MAX_INCOMPLETE = 200"}
     }
   ],
   "verification": {
     "status": "passed",
     "runs": [
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py",
-        "exit_code": 0,
-        "summary": "10 passed, 3 warnings in 97.00s (0:01:36)",
-        "note": "Re-run after isolating sub-case 3b storage-write failure runtime from 3a retry/cooling state."
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py",
-        "exit_code": 0,
-        "summary": "124 passed, 1 warning in 14.32s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"finmind_fundamentals or active_universe\"",
-        "exit_code": 0,
-        "summary": "4 passed, 351 deselected in 47.19s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"finmind_fundamentals or finmind_refresh\"",
-        "exit_code": 0,
-        "summary": "2 passed, 267 deselected in 1.74s"
-      },
-      {
-        "command": "git diff origin/dev -- scripts/",
-        "exit_code": 0,
-        "summary": "empty (no changes under scripts/)"
-      }
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "24 passed, 3 warnings in 158.16s (0:02:38)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py", "exit_code": 0, "summary": "124 passed, 1 warning in 13.19s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"finmind_fundamentals or active_universe\"", "exit_code": 0, "summary": "4 passed, 351 deselected in 47.63s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"finmind_fundamentals or finmind_refresh\"", "exit_code": 0, "summary": "2 passed, 267 deselected in 1.81s"},
+      {"command": "git diff origin/dev -- scripts/", "exit_code": 0, "summary": "empty (no changes under scripts/)"}
     ]
   },
   "residual_findings": [
-    {
-      "category": "point_in_time_restatement_lookahead",
-      "disposition": "value_revision=provider_latest_revision_not_first_release restatement look-ahead risk remains tracked in docs/operations/problem-register.md RC2; unchanged by this task."
-    },
-    {
-      "category": "storage_manifest_sync_required",
-      "disposition": "manifest_sync_required=true; docs/operations/storage-manifest.json was intentionally left untouched because parallel tasks must not edit it directly. A serialized manifest sync task should register the proposed watermark cursor entry alongside PR #9169's two fundamental dataset entries."
-    },
-    {
-      "category": "original_task_hosted_acceptance",
-      "disposition": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222 retains ownership of hosted 2-search-day coverage measurement and external acceptance; no hosted writes were performed here."
-    },
-    {
-      "category": "non_active_rotation_vs_controller_grace",
-      "disposition": "Post-backfill non-active filers rotate every 4 trading days (quarterly) or 5 trading days (monthly), slightly exceeding the 2-day FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS controller window for tail non-active symbols right after a statutory deadline, while controller health stays fresh via daily active symbols."
-    }
+    {"category": "point_in_time_restatement_lookahead", "disposition": "value_revision=provider_latest_revision_not_first_release restatement look-ahead risk remains tracked in docs/operations/problem-register.md RC2; unchanged by this task."},
+    {"category": "storage_manifest_sync_required", "disposition": "manifest_sync_required=true; docs/operations/storage-manifest.json left untouched because parallel tasks must not edit it directly. A serialized manifest sync task should register the proposed watermark cursor entry alongside PR #9169's two fundamental dataset entries."},
+    {"category": "original_task_hosted_acceptance", "disposition": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222 retains ownership of hosted 2-search-day coverage measurement and external acceptance; no hosted writes were performed here."},
+    {"category": "non_active_rotation_vs_controller_grace", "disposition": "Post-backfill non-active filers rotate every 4 trading days (quarterly) or 5 trading days (monthly), slightly exceeding the 2-day FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS controller window for tail non-active symbols right after a statutory deadline, while controller health stays fresh via daily active symbols."}
   ]
 }

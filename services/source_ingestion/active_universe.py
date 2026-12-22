@@ -171,6 +171,10 @@ FINMIND_GATE_ROTATION_PAGE_CAPS: dict[str, dict[str, int]] = {
     "tw_financial_statement": {"backfill": 20, "maintenance": 30},
 }
 FINMIND_CURSOR_MAX_BACKFILLED = 500
+FINMIND_CURSOR_MAX_INCOMPLETE = 200
+FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS = 3
+FINMIND_INCOMPLETE_DEFER_DAYS = 30
+FINMIND_CURSOR_REASON_MAX_CHARS = 64
 
 
 def canonical_tw_fundamental_symbol(symbol: str) -> str:
@@ -195,6 +199,7 @@ def parse_finmind_fundamental_cursor(watermark: str | None) -> dict[str, Any]:
         "v": 1,
         "start": FINMIND_FUNDAMENTAL_BACKFILL_START,
         "backfilled": [],
+        "incomplete": {},
         "maint_after": None,
         "last_run_date": None,
     }
@@ -218,6 +223,24 @@ def parse_finmind_fundamental_cursor(watermark: str | None) -> dict[str, Any]:
             if canonical_tw_fundamental_symbol(item)
         }
     )
+    backfilled_set = set(backfilled)
+    incomplete: dict[str, dict[str, Any]] = {}
+    raw_incomplete = parsed.get("incomplete")
+    if isinstance(raw_incomplete, Mapping):
+        for raw_key, raw_entry in raw_incomplete.items():
+            canon = canonical_tw_fundamental_symbol(str(raw_key))
+            if not canon or canon in backfilled_set or not isinstance(raw_entry, Mapping):
+                continue
+            try:
+                attempts = max(1, int(raw_entry.get("attempts") or 1))
+            except (TypeError, ValueError):
+                attempts = 1
+            incomplete[canon] = {
+                "attempts": attempts,
+                "last_attempt_date": str(raw_entry.get("last_attempt_date") or "")[:10] or None,
+                "deferred_until": str(raw_entry.get("deferred_until") or "")[:10] or None,
+                "reason": str(raw_entry.get("reason") or "incomplete")[:FINMIND_CURSOR_REASON_MAX_CHARS],
+            }
     maint_after_raw = parsed.get("maint_after")
     maint_after = (
         canonical_tw_fundamental_symbol(str(maint_after_raw))
@@ -229,6 +252,7 @@ def parse_finmind_fundamental_cursor(watermark: str | None) -> dict[str, Any]:
         "v": 1,
         "start": FINMIND_FUNDAMENTAL_BACKFILL_START,
         "backfilled": backfilled,
+        "incomplete": incomplete,
         "maint_after": maint_after,
         "last_run_date": last_run_date,
     }
@@ -239,11 +263,13 @@ def serialize_finmind_fundamental_cursor(
     *,
     target_universe: Sequence[str] = (),
     max_backfilled: int = FINMIND_CURSOR_MAX_BACKFILLED,
+    max_incomplete: int = FINMIND_CURSOR_MAX_INCOMPLETE,
 ) -> str:
     """Serialize a bounded JSON rotation cursor keeping all current target-universe entries."""
     from .connectors.finmind_taiwan import FINMIND_FUNDAMENTAL_BACKFILL_START
 
     cap = max(1, int(max_backfilled))
+    incomplete_cap = max(0, int(max_incomplete))
     target_canon = {
         canonical_tw_fundamental_symbol(item)
         for item in target_universe
@@ -262,14 +288,56 @@ def serialize_finmind_fundamental_cursor(
         kept = in_target
     else:
         kept = sorted([*in_target, *others[: cap - len(in_target)]])
-    payload = {
+    kept_set = set(kept)
+    raw_incomplete = cursor.get("incomplete")
+    normalized_incomplete: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_incomplete, Mapping):
+        for raw_key, raw_entry in raw_incomplete.items():
+            canon = canonical_tw_fundamental_symbol(str(raw_key))
+            if not canon or canon in kept_set or not isinstance(raw_entry, Mapping):
+                continue
+            try:
+                attempts = max(1, int(raw_entry.get("attempts") or 1))
+            except (TypeError, ValueError):
+                attempts = 1
+            normalized_incomplete[canon] = {
+                "attempts": attempts,
+                "last_attempt_date": str(raw_entry.get("last_attempt_date") or "")[:10] or None,
+                "deferred_until": str(raw_entry.get("deferred_until") or "")[:10] or None,
+                "reason": str(raw_entry.get("reason") or "incomplete")[:FINMIND_CURSOR_REASON_MAX_CHARS],
+            }
+    kept_incomplete: dict[str, dict[str, Any]] = {}
+    if normalized_incomplete and incomplete_cap > 0:
+        inc_in_target = sorted(sym for sym in normalized_incomplete if sym in target_canon)
+        inc_others = sorted(
+            (sym for sym in normalized_incomplete if sym not in target_canon),
+            key=lambda sym: (normalized_incomplete[sym].get("last_attempt_date") or "", sym),
+            reverse=True,
+        )
+        chosen = sorted(inc_in_target + inc_others[: max(0, incomplete_cap - len(inc_in_target))])[:incomplete_cap]
+        if len(inc_in_target) >= incomplete_cap:
+            chosen = inc_in_target
+        kept_incomplete = {sym: normalized_incomplete[sym] for sym in chosen}
+    payload: dict[str, Any] = {
         "v": 1,
         "start": str(cursor.get("start") or FINMIND_FUNDAMENTAL_BACKFILL_START),
         "backfilled": kept,
         "maint_after": cursor.get("maint_after") or None,
         "last_run_date": (str(cursor.get("last_run_date") or "")[:10] or None),
     }
+    if kept_incomplete:
+        payload["incomplete"] = kept_incomplete
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _is_finmind_symbol_deferred(entry: Mapping[str, Any] | None, run_day: str) -> bool:
+    """True when an incomplete symbol's deferral window has not yet expired."""
+    if not isinstance(entry, Mapping):
+        return False
+    deferred_until = str(entry.get("deferred_until") or "")[:10]
+    if not deferred_until:
+        return False
+    return str(run_day or "")[:10] < deferred_until
 
 
 def resolve_finmind_gate_filer_universe(
@@ -366,7 +434,13 @@ def resolve_finmind_gate_filer_universe(
         if canon in filer_canon and canon not in seen_gate:
             seen_gate.add(canon)
             gate_filers.append(canon)
-    active_filers = [sym for sym in active_list if canonical_tw_fundamental_symbol(sym) in filer_canon]
+    active_filers: list[str] = []
+    seen_active_filer: set[str] = set()
+    for sym in active_list:
+        canon = canonical_tw_fundamental_symbol(sym)
+        if canon in filer_canon and canon not in seen_active_filer:
+            seen_active_filer.add(canon)
+            active_filers.append(sym)
     target_symbols = list(active_list) + [sym for sym in gate_filers if sym not in active_canon]
     return {
         "status": "ok",
@@ -398,7 +472,13 @@ def _plan_finmind_gate_rotation(
     )
 
     dataset = rule.dataset
+    run_day = str(run_date)[:10]
     active_list = _unique_symbols(active_symbols)
+    active_canon_order: dict[str, str] = {}
+    for sym in active_list:
+        canon = canonical_tw_fundamental_symbol(sym)
+        if canon and canon not in active_canon_order:
+            active_canon_order[canon] = sym
     normal_start, normal_end = finmind_fundamental_windows(dataset, run_date)[-1]
     normal_rows = finmind_fundamental_worst_case_rows(dataset, normal_start, normal_end)
     backfill_start_iso = f"{FINMIND_FUNDAMENTAL_BACKFILL_START}-01"
@@ -408,7 +488,7 @@ def _plan_finmind_gate_rotation(
     target_symbols = list(resolved.get("target_symbols") or active_list)
     status = str(resolved.get("status") or "fallback_active_only")
     reason = resolved.get("reason")
-    base_rows = len(active_list) * normal_rows
+    base_rows = len(active_canon_order) * normal_rows
 
     if rule.max_symbols_per_run is not None and len(active_list) > int(rule.max_symbols_per_run):
         return {
@@ -422,6 +502,10 @@ def _plan_finmind_gate_rotation(
             "remaining_symbols": [],
             "remaining_count": 0,
             "unbackfilled_before_count": 0,
+            "deferred_symbols": [],
+            "deferred_count": 0,
+            "incomplete_symbols": {},
+            "incomplete_count": 0,
             "worst_case_rows": base_rows,
             "max_records": int(max_records),
             "normal_rows_per_symbol": normal_rows,
@@ -443,6 +527,10 @@ def _plan_finmind_gate_rotation(
             "remaining_symbols": [],
             "remaining_count": 0,
             "unbackfilled_before_count": 0,
+            "deferred_symbols": [],
+            "deferred_count": 0,
+            "incomplete_symbols": {},
+            "incomplete_count": 0,
             "worst_case_rows": base_rows,
             "max_records": int(max_records),
             "normal_rows_per_symbol": normal_rows,
@@ -454,16 +542,56 @@ def _plan_finmind_gate_rotation(
 
     cursor = parse_finmind_fundamental_cursor(watermark)
     backfilled_set = set(cursor["backfilled"])
-    active_canon = {canonical_tw_fundamental_symbol(s): s for s in active_list}
-    active_filers = [s for s in (resolved.get("active_filers") or ()) if canonical_tw_fundamental_symbol(s) in active_canon]
+    incomplete_map = dict(cursor.get("incomplete") or {})
+    active_filers: list[str] = []
+    seen_active_filer: set[str] = set()
+    for s in (resolved.get("active_filers") or ()):
+        canon = canonical_tw_fundamental_symbol(s)
+        if canon in active_canon_order and canon not in seen_active_filer:
+            seen_active_filer.add(canon)
+            active_filers.append(s)
     non_active_filers = [
-        s for s in (resolved.get("gate_filers") or ()) if canonical_tw_fundamental_symbol(s) not in active_canon
+        s for s in (resolved.get("gate_filers") or ()) if canonical_tw_fundamental_symbol(s) not in active_canon_order
     ]
-    unbackfilled_active = [s for s in active_filers if canonical_tw_fundamental_symbol(s) not in backfilled_set]
-    unbackfilled_non_active = [
-        s for s in non_active_filers if canonical_tw_fundamental_symbol(s) not in backfilled_set
+    target_filer_canon = {
+        canonical_tw_fundamental_symbol(s)
+        for s in (*active_filers, *non_active_filers)
+        if canonical_tw_fundamental_symbol(s)
+    }
+    incomplete_report: dict[str, dict[str, Any]] = {}
+    deferred_symbols: list[str] = []
+    for canon in sorted(incomplete_map):
+        if canon not in target_filer_canon or canon in backfilled_set:
+            continue
+        entry = incomplete_map[canon]
+        is_def = _is_finmind_symbol_deferred(entry, run_day)
+        incomplete_report[canon] = {**entry, "deferred": is_def}
+        if is_def:
+            deferred_symbols.append(canon)
+    deferred_set = set(deferred_symbols)
+
+    eligible_active = [
+        s
+        for s in active_filers
+        if (c := canonical_tw_fundamental_symbol(s)) not in backfilled_set and c not in deferred_set
     ]
-    unbackfilled_all = [*unbackfilled_active, *unbackfilled_non_active]
+    eligible_non_active = [
+        s
+        for s in non_active_filers
+        if (c := canonical_tw_fundamental_symbol(s)) not in backfilled_set and c not in deferred_set
+    ]
+    ranked_unbackfilled: list[tuple[tuple[int, int, int], str]] = []
+    for idx, sym in enumerate(eligible_active):
+        canon = canonical_tw_fundamental_symbol(sym)
+        attempts = int((incomplete_map.get(canon) or {}).get("attempts") or 0)
+        ranked_unbackfilled.append(((attempts, 0, idx), sym))
+    for idx, sym in enumerate(eligible_non_active):
+        canon = canonical_tw_fundamental_symbol(sym)
+        attempts = int((incomplete_map.get(canon) or {}).get("attempts") or 0)
+        ranked_unbackfilled.append(((attempts, 1, idx), sym))
+    ranked_unbackfilled.sort(key=lambda item: item[0])
+    unbackfilled_all = [sym for _, sym in ranked_unbackfilled]
+
     caps = FINMIND_GATE_ROTATION_PAGE_CAPS[dataset]
     page_symbols: list[str] = []
     symbol_history_starts: dict[str, str] = {}
@@ -475,20 +603,46 @@ def _plan_finmind_gate_rotation(
         for sym in unbackfilled_all:
             if len(page_symbols) >= page_cap:
                 break
-            is_active = canonical_tw_fundamental_symbol(sym) in active_canon
+            is_active = canonical_tw_fundamental_symbol(sym) in active_canon_order
             delta = max(0, backfill_rows - normal_rows) if is_active else backfill_rows
             if used_rows + delta > int(max_records):
-                break
+                continue
             page_symbols.append(sym)
             symbol_history_starts[sym] = FINMIND_FUNDAMENTAL_BACKFILL_START
             used_rows += delta
         page_set = set(page_symbols)
         remaining_symbols = [sym for sym in unbackfilled_all if sym not in page_set]
+        if not page_symbols:
+            return {
+                "status": "degraded_row_budget",
+                "mode": "active_only",
+                "reason": "row_budget_insufficient_for_rotation_page",
+                "job_symbols": list(active_list),
+                "page_symbols": [],
+                "symbol_history_starts": {},
+                "target_symbols": target_symbols,
+                "remaining_symbols": remaining_symbols,
+                "remaining_count": len(remaining_symbols),
+                "unbackfilled_before_count": len(unbackfilled_all),
+                "deferred_symbols": deferred_symbols,
+                "deferred_count": len(deferred_symbols),
+                "incomplete_symbols": incomplete_report,
+                "incomplete_count": len(incomplete_report),
+                "worst_case_rows": base_rows,
+                "max_records": int(max_records),
+                "normal_rows_per_symbol": normal_rows,
+                "backfill_rows_per_symbol": backfill_rows,
+                "maintenance_rows_per_symbol": maint_rows,
+                "rotation": None,
+                "active_exceeds_cap": False,
+            }
         maint_start_out = None
     else:
         mode = "maintenance"
         page_cap = caps["maintenance"]
-        maint_candidates = sorted(non_active_filers)
+        maint_candidates = sorted(
+            s for s in non_active_filers if canonical_tw_fundamental_symbol(s) in backfilled_set
+        )
         maint_after = cursor.get("maint_after")
         if maint_after:
             ordered = [s for s in maint_candidates if s > maint_after] + [
@@ -504,18 +658,66 @@ def _plan_finmind_gate_rotation(
             page_symbols.append(sym)
             symbol_history_starts[sym] = maint_start_iso
             used_rows += maint_rows
+        if maint_candidates and not page_symbols:
+            return {
+                "status": "degraded_row_budget",
+                "mode": "active_only",
+                "reason": "row_budget_insufficient_for_rotation_page",
+                "job_symbols": list(active_list),
+                "page_symbols": [],
+                "symbol_history_starts": {},
+                "target_symbols": target_symbols,
+                "remaining_symbols": list(maint_candidates),
+                "remaining_count": len(maint_candidates),
+                "unbackfilled_before_count": 0,
+                "deferred_symbols": deferred_symbols,
+                "deferred_count": len(deferred_symbols),
+                "incomplete_symbols": incomplete_report,
+                "incomplete_count": len(incomplete_report),
+                "worst_case_rows": base_rows,
+                "max_records": int(max_records),
+                "normal_rows_per_symbol": normal_rows,
+                "backfill_rows_per_symbol": backfill_rows,
+                "maintenance_rows_per_symbol": maint_rows,
+                "rotation": None,
+                "active_exceeds_cap": False,
+            }
+        if not maint_candidates and deferred_symbols:
+            return {
+                "status": "ok",
+                "mode": "maintenance",
+                "reason": "all_non_active_filers_deferred",
+                "job_symbols": list(active_list),
+                "page_symbols": [],
+                "symbol_history_starts": {},
+                "target_symbols": target_symbols,
+                "remaining_symbols": [],
+                "remaining_count": 0,
+                "unbackfilled_before_count": 0,
+                "deferred_symbols": deferred_symbols,
+                "deferred_count": len(deferred_symbols),
+                "incomplete_symbols": incomplete_report,
+                "incomplete_count": len(incomplete_report),
+                "worst_case_rows": base_rows,
+                "max_records": int(max_records),
+                "normal_rows_per_symbol": normal_rows,
+                "backfill_rows_per_symbol": backfill_rows,
+                "maintenance_rows_per_symbol": maint_rows,
+                "rotation": None,
+                "active_exceeds_cap": False,
+            }
         remaining_symbols = []
         maint_start_out = maint_start_iso
 
     job_symbols = list(active_list) + [
-        sym for sym in page_symbols if canonical_tw_fundamental_symbol(sym) not in active_canon
+        sym for sym in page_symbols if canonical_tw_fundamental_symbol(sym) not in active_canon_order
     ]
     rotation = {
         "connector_id": rule.connector_id,
         "dataset": dataset,
         "mode": mode,
         "backfill_start": FINMIND_FUNDAMENTAL_BACKFILL_START,
-        "run_date": str(run_date)[:10],
+        "run_date": run_day,
         "page_symbols": list(page_symbols),
         "active_symbols": list(active_list),
         "target_union": list(target_symbols),
@@ -533,6 +735,10 @@ def _plan_finmind_gate_rotation(
         "remaining_symbols": remaining_symbols,
         "remaining_count": len(remaining_symbols),
         "unbackfilled_before_count": len(unbackfilled_all),
+        "deferred_symbols": deferred_symbols,
+        "deferred_count": len(deferred_symbols),
+        "incomplete_symbols": incomplete_report,
+        "incomplete_count": len(incomplete_report),
         "worst_case_rows": used_rows,
         "max_records": int(max_records),
         "normal_rows_per_symbol": normal_rows,
@@ -1168,6 +1374,10 @@ def build_active_universe_update_plan(
                 "remaining_symbols": gate_plan["remaining_symbols"],
                 "remaining_count": gate_plan["remaining_count"],
                 "unbackfilled_before_count": gate_plan["unbackfilled_before_count"],
+                "deferred_symbols": gate_plan["deferred_symbols"],
+                "deferred_count": gate_plan["deferred_count"],
+                "incomplete_symbols": gate_plan["incomplete_symbols"],
+                "incomplete_count": gate_plan["incomplete_count"],
                 "worst_case_rows": gate_plan["worst_case_rows"],
                 "max_records": gate_plan["max_records"],
             }
@@ -1356,6 +1566,10 @@ def build_active_universe_job_fanout(
                     "remaining_symbols": gate_plan["remaining_symbols"],
                     "remaining_count": gate_plan["remaining_count"],
                     "unbackfilled_before_count": gate_plan["unbackfilled_before_count"],
+                    "deferred_symbols": gate_plan["deferred_symbols"],
+                    "deferred_count": gate_plan["deferred_count"],
+                    "incomplete_symbols": gate_plan["incomplete_symbols"],
+                    "incomplete_count": gate_plan["incomplete_count"],
                     "worst_case_rows": gate_plan["worst_case_rows"],
                     "max_records": gate_plan["max_records"],
                 }

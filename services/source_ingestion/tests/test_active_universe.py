@@ -650,3 +650,30 @@ def test_active_universe_plan_expands_only_finmind_fundamentals_and_preserves_ot
     assert "2330.TWSE" in parsed["backfilled"]
     assert len(parsed["backfilled"]) == 2
     assert parsed["maint_after"] == "2317.TWSE"
+    assert parsed["incomplete"] == {}
+
+    # Incomplete entries survive round-trip, are dropped once backfilled, and honor max_incomplete cap.
+    raw_inc = serialize_finmind_fundamental_cursor(
+        {
+            "v": 1,
+            "start": "2022-01",
+            "backfilled": ["2330.TWSE"],
+            "incomplete": {
+                "2330.TW": {"attempts": 2, "last_attempt_date": "2026-12-22", "reason": "no_rows"},
+                "2454.TW": {
+                    "attempts": 3,
+                    "last_attempt_date": "2026-12-22",
+                    "deferred_until": "2027-01-21",
+                    "reason": "no_rows",
+                },
+                "2881.TWSE": {"attempts": 1, "last_attempt_date": "2026-12-20", "reason": "fetch_error"},
+                "1101.TWSE": {"attempts": 1, "last_attempt_date": "2026-12-21", "reason": "no_rows"},
+            },
+        },
+        target_universe=["2330.TWSE", "2454.TWSE"],
+        max_incomplete=2,
+    )
+    parsed_inc = parse_finmind_fundamental_cursor(raw_inc)
+    assert "2330.TWSE" not in parsed_inc["incomplete"]
+    assert set(parsed_inc["incomplete"].keys()) == {"2454.TWSE", "1101.TWSE"}
+    assert parsed_inc["incomplete"]["2454.TWSE"]["deferred_until"] == "2027-01-21"
