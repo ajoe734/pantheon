@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -71,6 +72,8 @@ MEETING_ACTION_CASE_BYTES = 65536
 # Daily proposal work (including multiple meeting actions) gets its own bound.
 # Other turn callers retain the runtime's existing 120-second default.
 DAILY_CYCLE_TURN_SECONDS = 180.0
+# Re-read interval while a research child of the same run is still out; bounded by the turn deadline above.
+CHILD_RECORD_POLL_SECONDS = 2.0
 _TURN_FAILURE_REASONS = frozenset({
     AGENT_TURN_TIMEOUT, "turn_aborted", "turn_incomplete", "turn_failed",
     "turn_transport_unavailable", "turn_response_invalid", "turn_empty_reply", "turn_identity_mismatch",
@@ -1158,6 +1161,60 @@ def output_from_tool_record(record: Any, persona_id: str, run_ref: str) -> tuple
         raise ToolRecordError("tool_record_proposal_invalid") from exc
 
 
+def _awaits_child(record: Any, persona_id: str, run_ref: str) -> bool:
+    """This run delegated to a child that has not returned, or has returned before any proposal exists."""
+    if (not isinstance(record, Mapping) or not record.get("run_id") or record.get("run_ref") != run_ref
+            or record.get("persona_id") != persona_id or record.get("purpose") != "daily_cycle"):
+        return False
+    spawned = record.get("child_spawn") or 0
+    # A child that announced a failure is finished too; it never becomes a completion.
+    finished = max(record.get("child_announce") or 0, record.get("child_completion") or 0)
+    return spawned > 0 and (finished < spawned or not record.get("proposals"))
+
+
+def _read_run_record_within(broker: Any, run_ref: str, seconds: float) -> Any:
+    """One record read that cannot outlast the wait; None when it failed or did not return in time."""
+    result: list[Any] = []
+
+    def read() -> None:
+        try:
+            result.append(broker.run_record(run_ref))
+        except Exception as exc:
+            log.warning("run record re-read failed while waiting for a child: %s", type(exc).__name__)
+
+    # The broker client has its own, longer transport timeout, so an unfinished read is abandoned.
+    reader = threading.Thread(target=read, name="persona-child-record-read", daemon=True)
+    reader.start()
+    reader.join(seconds)
+    return result[0] if result else None
+
+
+def _await_child_record(broker: Any, record: Mapping[str, Any], persona_id: str, run_ref: str,
+                        deadline: float) -> Mapping[str, Any]:
+    """Re-read one run's record until its child work settles or the turn deadline passes.
+
+    Returns the last good record. A failed read is only skipped: the turn is never dispatched again.
+    """
+    identity = ("run_ref", "run_id", "persona_id", "purpose", "tenant_id", "snapshot_id", "profile_revision")
+    while _awaits_child(record, persona_id, run_ref):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(CHILD_RECORD_POLL_SECONDS, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        latest = _read_run_record_within(broker, run_ref, remaining)
+        if not isinstance(latest, Mapping):
+            continue
+        if any(latest.get(key) != record.get(key) for key in identity):
+            raise ToolRecordError("tool_record_ambiguous")
+        if time.monotonic() > deadline:
+            break  # too late to count, like a turn reply after its deadline
+        record = latest
+    return record
+
+
 def _revision_prompt_suffix(output: Any, proposal_cases: Mapping[str, Mapping[str, Any]], *, projected=False) -> str:
     encode = _compact_json if projected else _prompt_json
     return (
@@ -1896,6 +1953,17 @@ class PersonaCycleController:
                 if failed_turn:
                     return
                 raise ToolRecordError("tool_record_ambiguous")
+            if not failed_turn and _awaits_child(record, persona_id, run["run_ref"]):
+                # The turn may have yielded to its child. Wait inside the same turn budget, before
+                # measurements and counters, so both see only the final record.
+                wait_started = time.monotonic()
+                try:
+                    record = _await_child_record(broker, record, persona_id, run["run_ref"],
+                                                 started + DAILY_CYCLE_TURN_SECONDS)
+                finally:
+                    if cycle is not None:
+                        cycle["revision_child_wait_elapsed_ms" if revision else "child_wait_elapsed_ms"] = int(
+                            (time.monotonic() - wait_started) * 1000)
             delivered = _project_tool_measurements(getattr(owners, "tool_measurement_owner", None),
                                                    persona, reg_kwargs, run, record, tool_use, revision=revision)
             return record, delivered
