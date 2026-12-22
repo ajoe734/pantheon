@@ -32,13 +32,17 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import urlparse
 
 from .daily_bars_store import (
+    COLLECTOR_CAPTURE_TIME_FIELD,
     _DATE_KEYS as _DAILY_BARS_DATE_KEYS,
     _available_time as _daily_bars_available_time,
     validate_trade_date,
 )
 from .intraday_store import (
+    CONTENT_FIELDS,
+    QUARANTINE_DIR,
     STATUS_ACCEPTED,
     STATUS_QUARANTINED,
     IntradayStore,
@@ -52,6 +56,7 @@ from .intraday_store import (
     _safe_symbol,
     _sha256,
 )
+from .tw_close_reconcile import collector_close_lineage
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "intraday_reconciliation.json"
 RECONCILED_DIR = Path("normalized") / "tw_price_1m_reconciled"
@@ -71,6 +76,44 @@ QUARANTINE_OUTCOMES = frozenset({OUTCOME_FAIL, OUTCOME_NO_OFFICIAL, OUTCOME_CONF
 RATE_OUTCOMES = QUARANTINE_OUTCOMES | {OUTCOME_PASS, OUTCOME_ALREADY_QUARANTINED}
 
 PRICE_FIELDS = ("open", "high", "low", "close")
+
+BASIS_OFFICIAL_TOTAL = "official_total"
+BASIS_OFFICIAL_MINUS_COMPONENTS = "official_total_minus_non_regular_categories"
+BASIS_CLOSING_REPORT = "closing_report_provisional"
+VALID_VOLUME_BASES = frozenset({BASIS_OFFICIAL_TOTAL, BASIS_CLOSING_REPORT})
+REJUDGE_RESOLUTION = "volume_basis_closing_report_rejudged_pass"
+REJUDGE_FAIL_RESOLUTION = "volume_basis_closing_report_rejudged_fail"
+KIND_REJUDGEMENT_FAILED = "rejudgement_failed"
+QUARANTINE_RESOLUTION_SCHEMA = "tw_price_1m_quarantine_resolution.v1"
+OPERATOR_BASIS_DECISION_DATE = "2026-12-22"
+DEFAULT_CLOSING_REPORT_LOOKBACK_TRADING_DAYS = 5
+_COLLECTOR_SOURCE_MARKET: Mapping[str, str] = {
+    "collector-tw-twse-price-history": "TWSE",
+    "collector-tw-tpex-price-history": "TPEX",
+}
+_COLLECTOR_HOST_MARKET: Mapping[str, str] = {
+    "www.twse.com.tw": "TWSE",
+    "www.tpex.org.tw": "TPEX",
+}
+CLOSING_REPORT_UNAVAILABLE_REASONS = frozenset({
+    "closing_report_missing",
+    "closing_report_conflict",
+    "closing_report_market_mismatch",
+    "closing_report_availability_unknown",
+    "closing_report_invalid",
+})
+_CLOSE_CAPTURE_RUN_ID_RE = re.compile(r"^close-(\d{4}-\d{2}-\d{2})-((?:[01]\d|2[0-3])[0-5]\d)$")
+
+
+def is_close_capture_bundle_run_id(bundle_run_id: Any, session_date: str) -> bool:
+    """True iff ``bundle_run_id`` matches ``close-<session_date>-<HHMM>`` for ``session_date``."""
+    if not isinstance(bundle_run_id, str) or bundle_run_id != bundle_run_id.strip():
+        return False
+    match = _CLOSE_CAPTURE_RUN_ID_RE.fullmatch(bundle_run_id)
+    if match is None:
+        return False
+    run_day, _hhmm = match.groups()
+    return validate_trade_date(run_day) == run_day and run_day == session_date
 
 
 class ReconcileError(RuntimeError):
@@ -101,6 +144,14 @@ class ReconcileConfig:
     pass_rate_window_days: int
     config_hash: str
     raw: Mapping[str, Any] = field(default_factory=dict, compare=False)
+    volume_basis: str = BASIS_OFFICIAL_TOTAL
+    volume_basis_effective_from: str | None = None
+    closing_report_lookback_trading_days: int = DEFAULT_CLOSING_REPORT_LOOKBACK_TRADING_DAYS
+
+    def uses_closing_report_basis(self, session_date: str) -> bool:
+        return self.volume_basis == BASIS_CLOSING_REPORT and (
+            self.volume_basis_effective_from is None or session_date >= self.volume_basis_effective_from
+        )
 
     def tick_size(self, price: Decimal) -> Decimal:
         tick = self.tick_bands[0][1]
@@ -129,6 +180,20 @@ def load_config(path: str | Path | None = None) -> ReconcileConfig:
     if raw.get("auto_widen_tolerance"):
         raise ReconcileError("auto_widen_tolerance must stay false (SD §5)")
     bands = tuple(sorted((Decimal(b["min_price"]), Decimal(b["tick"])) for b in raw["tick_size_bands"]))
+    raw_basis = str(raw.get("volume_basis") or BASIS_OFFICIAL_TOTAL).strip()
+    if raw_basis not in VALID_VOLUME_BASES:
+        raise ReconcileError(f"unsupported volume_basis: {raw_basis!r}")
+    raw_effective = raw.get("volume_basis_effective_from")
+    effective_from: str | None = None
+    if raw_effective not in (None, ""):
+        eff_text = str(raw_effective).strip()
+        eff_norm = validate_trade_date(eff_text)
+        if eff_norm is None or eff_norm != eff_text:
+            raise ReconcileError(f"invalid volume_basis_effective_from: {raw_effective!r}")
+        effective_from = eff_norm
+    raw_lookback = raw.get("closing_report_lookback_trading_days", DEFAULT_CLOSING_REPORT_LOOKBACK_TRADING_DAYS)
+    if isinstance(raw_lookback, bool) or not isinstance(raw_lookback, int) or raw_lookback < 0:
+        raise ReconcileError(f"invalid closing_report_lookback_trading_days: {raw_lookback!r}")
     cfg = ReconcileConfig(
         price_tolerance_pct=Decimal(raw["price_tolerance_pct"]),
         price_tolerance_ticks=int(raw["price_tolerance_ticks"]),
@@ -146,6 +211,9 @@ def load_config(path: str | Path | None = None) -> ReconcileConfig:
         pass_rate_window_days=int(raw["pass_rate_window_trading_days"]),
         config_hash=_sha256(_canonical(raw)),
         raw=raw,
+        volume_basis=raw_basis,
+        volume_basis_effective_from=effective_from,
+        closing_report_lookback_trading_days=raw_lookback,
     )
     span = (cfg.session_last[0] * 60 + cfg.session_last[1]) - (cfg.session_open[0] * 60 + cfg.session_open[1]) + 1
     if span != cfg.expected_bars:
@@ -2236,6 +2304,208 @@ SKIP_CATEGORIES = (
 )
 
 
+@dataclass(frozen=True)
+class ClosingReportRow:
+    """One provisional collector close-capture row (never official truth)."""
+    symbol: str
+    date: str
+    volume: Decimal
+    market: str | None
+    available_at: datetime | None
+    ref: Mapping[str, Any]
+    market_claims: tuple[str, ...] = ()
+    identity_conflict: bool = False
+    provisional: bool = True
+    official: bool = False
+    captured_at: datetime | None = None
+    bundle_run_id: str | None = None
+
+
+def _parse_closing_report_line(
+    rec: Any, line: str, rel_path: str, line_number: int
+) -> ClosingReportRow | None:
+    """Parse one provisional collector close-capture ``tw_price_daily`` line, or ``None`` if not one."""
+    if not isinstance(rec, Mapping):
+        return None
+    meta = rec.get("metadata")
+    if not isinstance(meta, Mapping) or not _is_provisional(meta):
+        return None
+    lineage = collector_close_lineage(meta)
+    if lineage is None:
+        return None
+    sid = lineage["collector_source_id"]
+    endpoint_host = (urlparse(lineage["exchange_endpoint"]).hostname or "").lower()
+    source_market = _COLLECTOR_SOURCE_MARKET.get(sid)
+    host_market = _COLLECTOR_HOST_MARKET.get(endpoint_host)
+    if not source_market or source_market != host_market:
+        return None
+    lineage_day = validate_trade_date(lineage["trade_date"])
+    if lineage_day is None or lineage_day != lineage["trade_date"]:
+        return None
+    cc = meta.get("collector_close")
+    bundle_run_id = cc.get("bundle_run_id") if isinstance(cc, Mapping) else None
+    if not is_close_capture_bundle_run_id(bundle_run_id, lineage_day):
+        return None
+
+    norm = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else None
+    raw_body = meta.get("body")
+    body_map: Mapping[str, Any] | None = None
+    if isinstance(raw_body, Mapping):
+        body_map = raw_body
+    elif isinstance(raw_body, str) and raw_body.strip():
+        try:
+            parsed_body = json.loads(raw_body)
+            if isinstance(parsed_body, Mapping):
+                body_map = parsed_body
+        except ValueError:
+            body_map = None
+    sources = [m for m in (norm, body_map, meta) if isinstance(m, Mapping)]
+    if not sources:
+        return None
+
+    # Validate explicit dates never contradict the lineage trade date.
+    for src in sources:
+        for key in ("trade_date", "as_of_date", "date", "session_date"):
+            val = src.get(key)
+            if not _has_present_value(val):
+                continue
+            parsed_day = validate_trade_date(val)
+            if parsed_day != lineage_day:
+                return None
+
+    sym_texts: list[str] = []
+    for src in sources:
+        for key in ("symbol_canonical", "symbol"):
+            text = _symbol_text(src.get(key))
+            if text is not None:
+                sym_texts.append(text)
+    if not sym_texts:
+        return None
+    bare_syms = {_bare(t) for t in sym_texts}
+    primary_bare = _bare(sym_texts[0])
+    identity_conflict = len(bare_syms) > 1
+
+    vol_values: set[Decimal] = set()
+    vol_conflict = False
+    for src in sources:
+        for key in ("volume_shares", "volume"):
+            if _has_present_value(src.get(key)):
+                cand = _dec(src.get(key))
+                if cand is None or cand < 0:
+                    vol_conflict = True
+                else:
+                    vol_values.add(cand)
+        if _has_present_value(src.get("volume_lots")):
+            cand_lots = _dec(src.get("volume_lots"))
+            if cand_lots is None or cand_lots < 0:
+                vol_conflict = True
+            else:
+                vol_values.add(cand_lots * SHARES_PER_LOT)
+    if not vol_values and not vol_conflict:
+        return None
+    if vol_conflict or len(vol_values) > 1:
+        identity_conflict = True
+        volume = Decimal(-1) if not vol_values else min(vol_values)
+    else:
+        volume = next(iter(vol_values))
+
+    market_inputs: list[Any] = [source_market]
+    for src in sources:
+        for key in _RUN_FILE_MARKET_KEYS:
+            val = src.get(key)
+            if not _has_present_value(val):
+                continue
+            if isinstance(val, str) and val.strip().upper() == "TW":
+                continue
+            norm_mkt = _normalize_market(val)
+            if norm_mkt is None:
+                identity_conflict = True
+            else:
+                market_inputs.append(norm_mkt)
+    claims = _collect_market_claims(symbols=sym_texts, markets=market_inputs)
+    if len(claims) != 1 or claims[0] != source_market:
+        identity_conflict = True
+    market = claims[0] if (len(claims) == 1 and not identity_conflict) else None
+
+    prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else None
+    capture_sources = [m for m in (norm, body_map, meta, prov) if isinstance(m, Mapping)]
+    parsed_caps: list[datetime] = []
+    capture_malformed = False
+    for src in capture_sources:
+        val = src.get(COLLECTOR_CAPTURE_TIME_FIELD)
+        if not _has_present_value(val):
+            continue
+        parsed_cap = _parse_aware_event_instant(val)
+        if parsed_cap is None:
+            capture_malformed = True
+        else:
+            parsed_caps.append(parsed_cap)
+    if not capture_malformed and len(set(parsed_caps)) > 1:
+        capture_malformed = True
+    captured_at: datetime | None = None
+    if not capture_malformed and parsed_caps:
+        captured_at = parsed_caps[0]
+        if captured_at.astimezone(TAIPEI).date().isoformat() != lineage_day:
+            # Ignore captures taken outside the session date in Asia/Taipei (e.g. later backfill-D).
+            return None
+
+    avail_raws: list[Any] = []
+    for src in sources:
+        val = src.get("available_time")
+        if _has_present_value(val):
+            avail_raws.append(val)
+    avail, avail_malformed = _resolve_avail_raws(avail_raws)
+    if capture_malformed or captured_at is None or avail_malformed:
+        available_at = None
+        if capture_malformed:
+            captured_at = None
+    else:
+        available_at = captured_at if avail is None else max(avail, captured_at)
+
+    ref = {
+        "path": rel_path,
+        "line": line_number,
+        "line_sha256": _sha256(line),
+        "source_id": rec.get("source_id"),
+        "collector_source_id": sid,
+        "exchange_endpoint": lineage["exchange_endpoint"],
+        "bundle_sha256": lineage["bundle_sha256"],
+        "bundle_run_id": bundle_run_id,
+    }
+    return ClosingReportRow(
+        symbol=primary_bare,
+        date=lineage_day,
+        volume=volume,
+        market=market,
+        available_at=available_at,
+        ref=ref,
+        market_claims=claims,
+        identity_conflict=identity_conflict,
+        provisional=True,
+        official=False,
+        captured_at=captured_at,
+        bundle_run_id=bundle_run_id,
+    )
+
+
+def _closing_report_paths(base: Path, selection: _OfficialSelection | None) -> list[Path]:
+    """Bounded discovery of run files that may hold closing-report rows for ``selection``."""
+    if not base.is_dir():
+        return []
+    if selection is None:
+        return _run_file_paths(base)
+    found: set[Path] = set()
+    for entry in sorted(base.iterdir()):
+        if entry.is_file() and (entry.name.endswith(".jsonl") or entry.name.endswith(".jsonl.gz")):
+            found.add(entry)
+    for day in sorted(selection.days):
+        for name in (f"date={day}", day):
+            part = base / name
+            if part.is_dir():
+                found.update(_run_file_paths(part))
+    return sorted(found)
+
+
 def _is_provisional(meta: Mapping[str, Any]) -> bool:
     """True when metadata marks the record as provisional collector close rather than official truth."""
     cc = meta.get("collector_close")
@@ -2503,16 +2773,24 @@ def _read_daily_bars_range(
 class OfficialDaily:
     """Read-only view of ``normalized/tw_price_daily`` (date-partitioned jsonl / jsonl.gz)."""
 
-    def __init__(self, rows: Iterable[OfficialRow], dates_present: Iterable[str],
-                 components: Iterable[VolumeComponent] = ()) -> None:
+    def __init__(
+        self,
+        rows: Iterable[OfficialRow],
+        dates_present: Iterable[str],
+        components: Iterable[VolumeComponent] = (),
+        closing_reports: Iterable[ClosingReportRow] = (),
+    ) -> None:
         self._rows: dict[tuple[str, str], list[OfficialRow]] = {}
         self._components: dict[tuple[str, str], list[VolumeComponent]] = {}
+        self._closing_reports: dict[tuple[str, str], list[ClosingReportRow]] = {}
         self._unattributable: list[VolumeComponent] = []
         for comp in components:
             if not comp.symbol:  # unparseable line: cannot be attributed to any stock
                 self._unattributable.append(comp)
                 continue
             self._components.setdefault((_bare(comp.symbol), comp.date), []).append(comp)
+        for cr in closing_reports:
+            self._closing_reports.setdefault((_bare(cr.symbol), cr.date), []).append(cr)
         for row in rows:
             self._rows.setdefault((_bare(row.symbol), row.date), []).append(row)
         self.dates_present = frozenset(dates_present)
@@ -2582,6 +2860,7 @@ class OfficialDaily:
         if not base.is_dir():
             raise OfficialDailyUnavailableError(f"official tw_price_daily snapshot missing: {base}")
         rows: list[OfficialRow] = []
+        closing_reports: list[ClosingReportRow] = []
         dates: set[str] = set()
         counts = dict.fromkeys(("lines_read", "official_rows", *SKIP_CATEGORIES), 0)
         targets = {_bare(s) for s in diagnose_symbols}
@@ -2914,6 +3193,16 @@ class OfficialDaily:
                 day_present = body_skip_cause is None and _has_present_value(raw_day)
                 day = validate_trade_date(raw_day) if (body_skip_cause is None and isinstance(raw_day, str)) else None
                 provisional = _is_provisional(meta)
+                if provisional:
+                    cr_row = _parse_closing_report_line(
+                        rec, line, path.relative_to(base).as_posix(), number
+                    )
+                    if cr_row is not None and (
+                        selection is None or selection.includes(cr_row.symbol, cr_row.date)
+                    ) and (
+                        report is None or (cr_row.date in report.rows and _bare(cr_row.symbol) in report.symbols)
+                    ):
+                        closing_reports.append(cr_row)
                 if body_skip_cause is None and provisional:
                     prov_sym = _symbol_text(body.get("symbol")) or _symbol_text(body.get("symbol_canonical"))
                     skip(
@@ -3271,8 +3560,9 @@ class OfficialDaily:
             selection = _OfficialSelection(frozenset(window), report.symbols)
             dates.intersection_update(window)
             rows = [row for day in window for row in report.rows[day]]
+            closing_reports = [cr for cr in closing_reports if selection.includes(cr.symbol, cr.date)]
             target_skips = {(sym, day): {cause} for day in window for sym, cause in report.skips.get(day, {}).items()}
-        out = cls(rows, dates, cls._load_components(snapshot_root, selection))
+        out = cls(rows, dates, cls._load_components(snapshot_root, selection), closing_reports)
         out.line_counts, out.unattributed_skips, out._target_skips = counts, unattributed, target_skips
         return out
 
@@ -3371,8 +3661,40 @@ class OfficialDaily:
                     raise ReconcileError(f"daily bars changed during reconciliation for {day}")
         except DailyBarsError as exc:
             raise ReconcileError(f"daily bars read refused: {exc}") from exc
-        out = cls(rows, dates, cls._load_components(snapshot_root, selection))
+        out = cls(
+            rows,
+            dates,
+            cls._load_components(snapshot_root, selection),
+            cls._load_closing_reports(snapshot_root, selection),
+        )
         out.skipped_without_volume = skipped
+        return out
+
+    @staticmethod
+    def _load_closing_reports(
+        root: Path, selection: _OfficialSelection | None = None
+    ) -> list[ClosingReportRow]:
+        """Bounded read of provisional collector close-capture rows from ``normalized/tw_price_daily``."""
+        base = Path(root)
+        if (base / "normalized" / "tw_price_daily").is_dir():
+            base = base / "normalized" / "tw_price_daily"
+        elif not (base.name == "tw_price_daily" and base.parent.name == "normalized"):
+            return []
+        if not base.is_dir():
+            return []
+        out: list[ClosingReportRow] = []
+        for path in _closing_report_paths(base, selection):
+            rel = path.relative_to(base).as_posix()
+            for number, line in _jsonl_lines(path):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                cr = _parse_closing_report_line(rec, line, rel, number)
+                if cr is not None and (selection is None or selection.includes(cr.symbol, cr.date)):
+                    out.append(cr)
         return out
 
     @staticmethod
@@ -3406,6 +3728,9 @@ class OfficialDaily:
         found = list(self._components.get((_bare(symbol), day), ()))
         # An unreadable component line could belong to this stock: its basis is then unavailable.
         return found + self._unattributable
+
+    def closing_reports_for(self, symbol: str, day: str) -> list[ClosingReportRow]:
+        return list(self._closing_reports.get((_bare(symbol), day), ()))
 
     def rows_for(self, symbol: str, day: str) -> list[OfficialRow]:
         return list(self._rows.get((_bare(symbol), day), ()))
@@ -3480,18 +3805,180 @@ def _fmt(value: Any) -> Any:
     return str(value) if isinstance(value, Decimal) else value
 
 
-def volume_basis(official: OfficialRow, components: Sequence[VolumeComponent], cfg: ReconcileConfig,
-                 now: datetime) -> dict[str, Any]:
-    """Comparable regular-session official volume (shares), evidence-bound.
+def _trading_days_elapsed(session_date: str, now: datetime) -> int:
+    """Count governed TW trading days strictly after ``session_date`` up to ``now`` in Asia/Taipei."""
+    from services.execution.lean_runtime.instrument_candidates import is_trading_day
 
+    sess = date.fromisoformat(session_date)
+    as_of = now.astimezone(TAIPEI).date()
+    if as_of <= sess:
+        return 0
+    elapsed = 0
+    cur = sess + timedelta(days=1)
+    while cur <= as_of:
+        if is_trading_day(cur):
+            elapsed += 1
+        cur += timedelta(days=1)
+    return elapsed
+
+
+def volume_basis(
+    official: OfficialRow,
+    components: Sequence[VolumeComponent],
+    cfg: ReconcileConfig,
+    now: datetime,
+    *,
+    closing_reports: Sequence[ClosingReportRow] = (),
+    requested_symbol: str | None = None,
+    lookback_trading_days: int | None = None,
+) -> dict[str, Any]:
+    """Comparable regular-session volume (shares), evidence-bound.
+
+    When ``cfg.uses_closing_report_basis(official.date)`` is True (operator decision
+    2026-12-22), minute volume is compared ONLY against the close-capture provisional
+    row (``bundle_run_id`` matching ``close-<session_date>-<HHMM>`` with date equal to
+    ``session_date``, and ``captured_at`` on ``session_date`` in Asia/Taipei) of the same
+    symbol and venue with ``available_at <= now``. Non-close-capture rows (evening
+    ``run-<date>T12xxxxZ``, ``backfill-...``, ``postclose-...``, wrong-date ``close-*``,
+    missing, or malformed ``bundle_run_id``) are ignored: neither used nor counted as
+    conflicts.
+
+    Multiple available close-capture rows (``available_at <= now``): every available
+    close-capture row must pass provisional/market/validity checks; if all agree on
+    volume, select deterministically by ``min`` over ``(effective_available_at,
+    captured_at, bundle_run_id, line_sha256, path, line)`` (order-independent); if any
+    two available close-capture rows disagree on volume, fail closed with
+    ``closing_report_conflict``.
+
+    Missing close-capture rows stay ``pending`` within the bounded lookback
+    (``closing_report_missing_within_lookback`` / ``closing_report_not_yet_available``)
+    and then become ``unavailable`` (``closing_report_missing``); the official total and
+    evening collector rows are NEVER used as fallbacks.
+
+    Otherwise (legacy / pre-effective dates):
     * no component evidence at all -> legacy basis: the full official total (raw volume kept).
     * any component evidence -> every configured category must be present exactly once, with the
       same stock/date/market, a supported unit, a non-negative amount and a known availability;
       otherwise ``status='unavailable'`` (never infer a missing category as zero).
     ``status='pending'`` when a component is not yet available at ``now``.
     """
+    if cfg.uses_closing_report_basis(official.date):
+        effective_lookback = (
+            cfg.closing_report_lookback_trading_days
+            if lookback_trading_days is None
+            else int(lookback_trading_days)
+        )
+        within_lookback = _trading_days_elapsed(official.date, now) < effective_lookback
+        out_cr: dict[str, Any] = {
+            "basis": BASIS_CLOSING_REPORT,
+            "official_total_volume": str(official.volume),
+            "closing_report_provisional": True,
+            "closing_report_official": False,
+            "components": [],
+            "status": "unavailable",
+            "volume": None,
+        }
+        official_market = _normalize_market(official.market)
+        req_market = _venue_market(requested_symbol) if requested_symbol else None
+        if (
+            official_market is None
+            or (req_market is not None and req_market != official_market)
+        ):
+            out_cr["reason"] = "closing_report_market_mismatch"
+            return out_cr
+        target_bare = _bare(official.symbol)
+        matched = [
+            cr for cr in closing_reports
+            if _bare(cr.symbol) == target_bare and cr.date == official.date
+        ]
+        future_rows: list[tuple[ClosingReportRow, datetime, datetime, str]] = []
+        unknown_rows: list[ClosingReportRow] = []
+        available_rows: list[tuple[ClosingReportRow, datetime, datetime, str]] = []
+        for cr in matched:
+            ref_run_id = cr.ref.get("bundle_run_id") if isinstance(cr.ref, Mapping) else None
+            if cr.bundle_run_id is not None and ref_run_id is not None and cr.bundle_run_id != ref_run_id:
+                continue
+            row_run_id = cr.bundle_run_id if cr.bundle_run_id is not None else ref_run_id
+            if not is_close_capture_bundle_run_id(row_run_id, official.date):
+                continue
+            if (
+                cr.captured_at is None
+                or cr.available_at is None
+                or cr.captured_at.tzinfo is None
+                or cr.available_at.tzinfo is None
+            ):
+                unknown_rows.append(cr)
+                continue
+            cap_utc = cr.captured_at.astimezone(timezone.utc)
+            avail_utc = cr.available_at.astimezone(timezone.utc)
+            if cap_utc.astimezone(TAIPEI).date().isoformat() != official.date:
+                # Ignore captures not taken on the session date in Asia/Taipei (e.g. later backfill-D).
+                continue
+            eff_avail = max(avail_utc, cap_utc)
+            if eff_avail > now:
+                future_rows.append((cr, cap_utc, eff_avail, row_run_id))
+            else:
+                available_rows.append((cr, cap_utc, eff_avail, row_run_id))
+        if not available_rows:
+            if unknown_rows:
+                out_cr["reason"] = "closing_report_availability_unknown"
+                return out_cr
+            if within_lookback:
+                out_cr.update(
+                    status="pending",
+                    reason=(
+                        "closing_report_not_yet_available"
+                        if future_rows
+                        else "closing_report_missing_within_lookback"
+                    ),
+                )
+                return out_cr
+            out_cr["reason"] = "closing_report_missing"
+            return out_cr
+        for cr, _cap_utc, _eff_avail, _run_id in available_rows:
+            if cr.provisional is not True or cr.official is not False:
+                out_cr["reason"] = "closing_report_invalid"
+                return out_cr
+            if (
+                cr.identity_conflict
+                or cr.market != official_market
+                or set(cr.market_claims) != {official_market}
+            ):
+                out_cr["reason"] = "closing_report_market_mismatch"
+                return out_cr
+            if cr.volume < 0:
+                out_cr["reason"] = "closing_report_invalid"
+                return out_cr
+        if len({cr.volume for cr, _c, _a, _rid in available_rows}) > 1:
+            out_cr["reason"] = "closing_report_conflict"
+            return out_cr
+        chosen, chosen_cap, chosen_avail, chosen_run_id = min(
+            available_rows,
+            key=lambda item: (
+                item[2],
+                item[1],
+                str(item[3]),
+                str(item[0].ref.get("line_sha256") or ""),
+                str(item[0].ref.get("path") or ""),
+                -1 if item[0].ref.get("line") is None else int(item[0].ref["line"]),
+            ),
+        )
+        chosen_ref = dict(chosen.ref)
+        chosen_ref["bundle_run_id"] = chosen_run_id
+        out_cr.update(
+            status="ok",
+            volume=chosen.volume,
+            closing_report_volume=str(chosen.volume),
+            comparable_volume=str(chosen.volume),
+            closing_report_market=chosen.market,
+            closing_report_captured_at=_iso(chosen_cap),
+            closing_report_available_at=_iso(chosen_avail),
+            closing_report_ref=chosen_ref,
+        )
+        return out_cr
+
     out: dict[str, Any] = {"official_total_volume": str(official.volume), "components": [],
-                           "basis": "official_total", "status": "ok", "volume": official.volume}
+                           "basis": BASIS_OFFICIAL_TOTAL, "status": "ok", "volume": official.volume}
     if not components:
         return out
     need = set(cfg.volume_component_categories)
@@ -3574,10 +4061,15 @@ def evaluate_aggregate(agg: Mapping[str, Any], official: OfficialRow, cfg: Recon
             out.append({"field": name, "observed": str(obs), "official": str(off),
                         "tolerance": f"max({cfg.price_tolerance_ticks} tick={tick}, {cfg.price_tolerance_pct * 100}%)={tol}",
                         "reason": "price_outside_tolerance"})
-    basis = basis or {"status": "ok", "volume": official.volume, "basis": "official_total"}
+    basis = basis or {"status": "ok", "volume": official.volume, "basis": BASIS_OFFICIAL_TOTAL}
     if basis["status"] != "ok":
-        out.append({"field": "volume", "observed": str(agg["volume"]), "official": str(official.volume),
-                    "tolerance": None, "reason": "volume_basis_unavailable", "basis_reason": basis.get("reason")})
+        if basis.get("basis") == BASIS_CLOSING_REPORT:
+            out.append({"field": "volume", "observed": str(agg["volume"]), "official": str(official.volume),
+                        "basis": BASIS_CLOSING_REPORT, "tolerance": None,
+                        "reason": str(basis.get("reason") or "closing_report_missing")})
+        else:
+            out.append({"field": "volume", "observed": str(agg["volume"]), "official": str(official.volume),
+                        "tolerance": None, "reason": "volume_basis_unavailable", "basis_reason": basis.get("reason")})
         off_v = None
     else:
         off_v = basis["volume"]
@@ -3592,12 +4084,21 @@ def evaluate_aggregate(agg: Mapping[str, Any], official: OfficialRow, cfg: Recon
         rel = abs(obs_v - off_v) / off_v
         vol_bad = rel > cfg.volume_tolerance_pct
     if vol_bad:
-        out.append({"field": "volume", "observed": str(obs_v), "official": str(off_v),
-                    "basis": basis["basis"], "official_total_volume": str(official.volume),
-                    "tolerance": f"{cfg.volume_tolerance_pct * 100}% (unit_factor={cfg.volume_unit_factor}, "
-                                 f"{cfg.volume_unit_status})",
-                    "relative_error": None if rel is None else str(rel),
-                    "reason": "volume_outside_tolerance"})
+        if basis.get("basis") == BASIS_CLOSING_REPORT:
+            out.append({"field": "volume", "observed": str(obs_v), "official": str(official.volume),
+                        "closing_report": str(off_v), "basis": BASIS_CLOSING_REPORT,
+                        "official_total_volume": str(official.volume),
+                        "tolerance": f"{cfg.volume_tolerance_pct * 100}% (unit_factor={cfg.volume_unit_factor}, "
+                                     f"{cfg.volume_unit_status})",
+                        "relative_error": None if rel is None else str(rel),
+                        "reason": "volume_outside_tolerance"})
+        else:
+            out.append({"field": "volume", "observed": str(obs_v), "official": str(off_v),
+                        "basis": basis["basis"], "official_total_volume": str(official.volume),
+                        "tolerance": f"{cfg.volume_tolerance_pct * 100}% (unit_factor={cfg.volume_unit_factor}, "
+                                     f"{cfg.volume_unit_status})",
+                        "relative_error": None if rel is None else str(rel),
+                        "reason": "volume_outside_tolerance"})
     if agg["coverage"] < cfg.min_coverage:
         out.append({"field": "coverage", "observed": f"{agg['bar_count']}/{agg['expected_bars']}",
                     "official": None, "tolerance": f">={cfg.min_coverage * 100}%", "reason": "coverage_below_minimum"})
@@ -3614,6 +4115,59 @@ def record_path(store: IntradayStore, symbol: str, day: str) -> Path:
 
 def _readmit_rows_path(store: IntradayStore, symbol: str, day: str) -> Path:
     return store.root / RECONCILED_DIR / _safe_date(day) / f"{_safe_symbol(symbol)}.readmitted.jsonl.gz"
+
+
+def _is_rejudged_record(rec: Mapping[str, Any] | None) -> bool:
+    return (
+        isinstance(rec, Mapping)
+        and rec.get("kind") == "readmitted"
+        and rec.get("resolution") == REJUDGE_RESOLUTION
+    )
+
+
+def _is_rejudgement_failed_record(rec: Mapping[str, Any] | None) -> bool:
+    return (
+        isinstance(rec, Mapping)
+        and rec.get("kind") == KIND_REJUDGEMENT_FAILED
+        and rec.get("resolution") == REJUDGE_FAIL_RESOLUTION
+    )
+
+
+def _write_rejudgement_failed_record(
+    store: IntradayStore,
+    res: ReconciliationResult,
+    *,
+    q_at_str: str,
+    res_entry: Mapping[str, Any],
+    res_entry_sha: str,
+    cfg: ReconcileConfig,
+    now: datetime,
+) -> None:
+    """Persist one atomic non-passing re-judgement record in the existing reconciled store."""
+    record = {
+        "schema_version": RECORD_SCHEMA,
+        "kind": KIND_REJUDGEMENT_FAILED,
+        "symbol": res.symbol,
+        "session_date": res.session_date,
+        "outcome": res.outcome,
+        "reason": res.reason,
+        "resolution": REJUDGE_FAIL_RESOLUTION,
+        "checked_at": _iso(now),
+        "reconciled_at": None,
+        "bar_availability_ts": None,
+        "waived": False,
+        "replication_eligible": False,
+        "config_hash": cfg.config_hash,
+        "tolerances": res.tolerances,
+        "observed": res.observed,
+        "official": res.official,
+        "violations": res.violations,
+        "source_refs": res.source_refs,
+        "quarantine_quarantined_at": q_at_str,
+        "quarantine_resolution": dict(res_entry),
+        "quarantine_resolution_sha256": res_entry_sha,
+    }
+    _atomic_write(record_path(store, res.symbol, res.session_date), (_canonical(record) + "\n").encode("utf-8"))
 
 
 def read_record(store: IntradayStore, symbol: str, day: str) -> dict[str, Any] | None:
@@ -3652,6 +4206,31 @@ def _recovery_state(store: IntradayStore, symbol: str, day: str) -> tuple[dict[s
         qrec = json.loads(qpath.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if _is_rejudged_record(rec):
+        if qrec.get("resolved_at") is not None or qrec.get("waived") is True:
+            return None
+        q_sha = _file_sha(qpath)
+        if not q_sha:
+            return None
+        entry = rec.get("quarantine_resolution")
+        if not isinstance(entry, Mapping):
+            return None
+        if (
+            entry.get("schema_version") != QUARANTINE_RESOLUTION_SCHEMA
+            or entry.get("symbol") != symbol
+            or entry.get("session_date") != day
+            or entry.get("waived") is not False
+            or entry.get("resolution") != REJUDGE_RESOLUTION
+            or entry.get("quarantined_at") != qrec.get("quarantined_at")
+            or entry.get("quarantined_at") != rec.get("quarantine_quarantined_at")
+            or entry.get("quarantine_sha256") != q_sha
+            or not entry.get("resolved_at")
+            or entry.get("resolved_at") != rec.get("quarantine_resolved_at")
+            or entry.get("shard_sha256") != rec.get("shard_sha256")
+            or _sha256(_canonical(dict(entry))) != rec.get("quarantine_resolution_sha256")
+        ):
+            return None
+        return rec, qrec
     resolved = qrec.get("resolved_at")
     if not resolved or rec.get("quarantine_resolved_at") != resolved:
         return None
@@ -3848,6 +4427,7 @@ def reconcile_symbol_day(
     *,
     clock: Callable[[], datetime] = _utc_now,
     write: bool = True,
+    lookback_trading_days: int | None = None,
 ) -> ReconciliationResult:
     """Reconcile one symbol-day. ``write=False`` is the read-only (report) mode."""
     sym, day = _safe_symbol(symbol), _safe_date(session_date)
@@ -3860,8 +4440,15 @@ def reconcile_symbol_day(
     recovered: tuple[dict[str, Any], dict[str, Any]] | None = None
     if status == STATUS_QUARANTINED:
         recovered = _recovery_state(store, sym, day)
-        if (recovered is None or recovered[0].get("kind") != "readmitted"
-                or _file_sha(_readmit_rows_path(store, sym, day)) != recovered[0].get("shard_sha256")):
+        if recovered is None or recovered[0].get("kind") != "readmitted":
+            res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, str((entry or {}).get("reason") or "")
+            return res
+        rec_rows_path = (
+            store.shard_path(sym, day)
+            if _is_rejudged_record(recovered[0])
+            else _readmit_rows_path(store, sym, day)
+        )
+        if _file_sha(rec_rows_path) != recovered[0].get("shard_sha256"):
             res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, str((entry or {}).get("reason") or "")
             return res
     elif status != STATUS_ACCEPTED:
@@ -3888,18 +4475,38 @@ def reconcile_symbol_day(
     res.official = {k: str(getattr(row, k)) for k in (*PRICE_FIELDS, "volume")}
     if row.available_at is None or row.available_at > now:
         return _pending(store, res, write, "official_row_not_yet_available", drop_record=True)
-    basis = volume_basis(row, official.components_for(sym, day), cfg, now)
+    basis = volume_basis(
+        row,
+        official.components_for(sym, day),
+        cfg,
+        now,
+        closing_reports=official.closing_reports_for(sym, day),
+        requested_symbol=sym,
+        lookback_trading_days=lookback_trading_days,
+    )
     if basis["status"] == "pending":
         return _pending(store, res, write, basis["reason"], drop_record=True)
 
+    rejudge_refs: dict[str, Any] = {}
     if recovered is not None:
         rec0 = recovered[0]
         kind = "readmitted"
-        rows = _read_gz_lines(_readmit_rows_path(store, sym, day))
+        is_rejudged = _is_rejudged_record(rec0)
+        rec_rows_path = store.shard_path(sym, day) if is_rejudged else _readmit_rows_path(store, sym, day)
+        rows = _read_gz_lines(rec_rows_path)
         shard_hash, content_hash = rec0.get("shard_sha256"), rec0.get("content_hash")
         fetched = _parse_ts(rec0.get("fetched_at"))
         minute_ref = {"readmitted_rows_sha256": shard_hash, "row_count": len(rows)}
         extra = {k: rec0.get(k) for k in ("quarantine_resolved_at", "quarantine_quarantined_at")}
+        if is_rejudged:
+            extra["resolution"] = rec0.get("resolution")
+            extra["quarantine_resolution"] = rec0.get("quarantine_resolution")
+            extra["quarantine_resolution_sha256"] = rec0.get("quarantine_resolution_sha256")
+            prior_srefs = rec0.get("source_refs") or {}
+            if prior_srefs.get("quarantine_reason") is not None:
+                rejudge_refs["quarantine_reason"] = prior_srefs["quarantine_reason"]
+            if prior_srefs.get("quarantine_resolution") is not None:
+                rejudge_refs["quarantine_resolution"] = prior_srefs["quarantine_resolution"]
     else:
         kind = "reconciled"
         rows = store.read_rows(sym, day)
@@ -3911,7 +4518,7 @@ def reconcile_symbol_day(
     agg = aggregate_minutes(rows, cfg)
     res.observed = {k: _fmt(agg.get(k)) for k in (*PRICE_FIELDS, "volume", "raw_volume", "bar_count",
                                                   "coverage", "longest_missing_run")}
-    res.source_refs = {**resolved.source_refs, "minute": minute_ref, "volume_basis": _basis_ref(basis)}
+    res.source_refs = {**resolved.source_refs, "minute": minute_ref, "volume_basis": _basis_ref(basis), **rejudge_refs}
     res.violations = evaluate_aggregate(agg, row, cfg, basis)
     if res.violations:
         res.outcome, res.reason = OUTCOME_FAIL, ",".join(sorted({v["reason"] for v in res.violations}))
@@ -3935,8 +4542,13 @@ def reconcile_symbol_day(
         res.outcome, res.unchanged = OUTCOME_PASS, True
         res.reconciled_at, res.bar_availability_ts = prior["reconciled_at"], prior["bar_availability_ts"]
         return res
-    reconciled = max(now, fetched, row.available_at,
-                     *([_parse_ts(basis["component_available_at"])] if "component_available_at" in basis else []))
+    reconciled = max(
+        now,
+        fetched,
+        row.available_at,
+        *([_parse_ts(basis["component_available_at"])] if "component_available_at" in basis else []),
+        *([_parse_ts(basis["closing_report_available_at"])] if "closing_report_available_at" in basis else []),
+    )
     res.outcome = OUTCOME_PASS
     res.reconciled_at = _iso(reconciled)
     res.bar_availability_ts = _availability(rows, fetched, reconciled)
@@ -3982,6 +4594,7 @@ def reconcile_day(
     store: IntradayStore, official: OfficialDaily, session_date: str, cfg: ReconcileConfig, *,
     symbols: Sequence[str] | None = None, clock: Callable[[], datetime] = _utc_now, write: bool = True,
     snapshot_store: Any | None = None, projection_report: dict[str, Any] | None = None,
+    lookback_trading_days: int | None = None,
 ) -> list[ReconciliationResult]:
     """Reconcile one session.
 
@@ -3992,7 +4605,13 @@ def reconcile_day(
     day = _safe_date(session_date)
     manifest = store.read_manifest(day) or {"symbols": {}}
     names = sorted(symbols if symbols is not None else manifest["symbols"])
-    results = [reconcile_symbol_day(store, official, s, day, cfg, clock=clock, write=write) for s in names]
+    results = [
+        reconcile_symbol_day(
+            store, official, s, day, cfg, clock=clock, write=write,
+            lookback_trading_days=lookback_trading_days,
+        )
+        for s in names
+    ]
     if snapshot_store is not None and write:
         from .intraday_snapshot_projection import project_reconciled_minute_snapshots  # lazy: it imports this module
 
@@ -4086,7 +4705,14 @@ def readmit_after_refetch(
     if len({r["bar_start"] for r in clean}) != len(clean):
         res.outcome, res.reason = OUTCOME_FAIL, "duplicate_bar_start_in_refetch"
         return res
-    basis = volume_basis(off, official.components_for(sym, day), cfg, now)
+    basis = volume_basis(
+        off,
+        official.components_for(sym, day),
+        cfg,
+        now,
+        closing_reports=official.closing_reports_for(sym, day),
+        requested_symbol=sym,
+    )
     if basis["status"] == "pending":
         res.outcome, res.reason = OUTCOME_PENDING, basis["reason"]
         return res
@@ -4102,8 +4728,13 @@ def readmit_after_refetch(
         store._write_raw(sym, day, raw_envelope, path=store.raw_path(sym, day).with_name(f"{sym}.raw.refetch-{digest}.jsonl.gz"))
     payload = _gz_bytes(_canonical(r) for r in ordered)
     _atomic_write(_readmit_rows_path(store, sym, day), payload)
-    reconciled = max(now, fetched, off.available_at,
-                     *([_parse_ts(basis["component_available_at"])] if "component_available_at" in basis else []))
+    reconciled = max(
+        now,
+        fetched,
+        off.available_at,
+        *([_parse_ts(basis["component_available_at"])] if "component_available_at" in basis else []),
+        *([_parse_ts(basis["closing_report_available_at"])] if "closing_report_available_at" in basis else []),
+    )
     res.outcome, res.reconciled_at = OUTCOME_PASS, _iso(reconciled)
     res.bar_availability_ts = _availability(ordered, fetched, reconciled)
     res.official_available_at = _iso(off.available_at)
@@ -4115,6 +4746,431 @@ def readmit_after_refetch(
     resolved = store.resolve_quarantine(sym, day, resolution="refetch_reconciled_pass", waived=False)
     _bind_recovery(store, sym, day, resolved)
     return res
+
+
+def is_rejudgement_eligible(
+    qrec: Mapping[str, Any], *, effective_from: str = "2026-12-15"
+) -> tuple[bool, str]:
+    """True iff an unresolved quarantine record is eligible for the 2026-12-22 one-time re-judgement.
+
+    Eligible:
+    * ``reconciliation_fail`` whose ONLY violation is ``field='volume'``, ``reason='volume_outside_tolerance'``
+      under a non-closing-report volume basis; OR
+    * ``reconciliation_no_official_row`` with ``detail.reason='no_official_row_for_symbol_day'``.
+    Never eligible: pre-cutover sessions, resolved/waived records, price/coverage/gap/session_shape/conflict.
+    """
+    if not isinstance(qrec, Mapping):
+        return False, "invalid_quarantine_record"
+    day = str(qrec.get("session_date") or "")
+    if validate_trade_date(day) != day or day < effective_from:
+        return False, "before_effective_from"
+    if qrec.get("resolved_at") is not None or qrec.get("resolution") is not None:
+        return False, "already_resolved"
+    if qrec.get("waived") is True:
+        return False, "waived"
+    reason = str(qrec.get("reason") or "")
+    detail = qrec.get("detail")
+    if not isinstance(detail, Mapping):
+        return False, "missing_detail"
+    if reason == "reconciliation_no_official_row":
+        if detail.get("reason") == "no_official_row_for_symbol_day":
+            return True, "no_official_row"
+        return False, "ineligible_no_official_detail"
+    if reason == "reconciliation_fail":
+        if detail.get("outcome") != OUTCOME_FAIL:
+            return False, "ineligible_fail_outcome"
+        violations = detail.get("violations")
+        if not isinstance(violations, list) or not violations:
+            return False, "missing_violations"
+        if not all(
+            isinstance(v, Mapping)
+            and v.get("field") == "volume"
+            and v.get("reason") == "volume_outside_tolerance"
+            for v in violations
+        ):
+            return False, "non_volume_violation"
+        srefs = detail.get("source_refs") if isinstance(detail.get("source_refs"), Mapping) else {}
+        vb = srefs.get("volume_basis") if isinstance(srefs.get("volume_basis"), Mapping) else {}
+        old_basis = str(vb.get("basis") or BASIS_OFFICIAL_TOTAL)
+        if old_basis == BASIS_CLOSING_REPORT:
+            return False, "already_closing_report_basis"
+        return True, old_basis
+    return False, f"ineligible_reason:{reason}"
+
+
+def rejudge_quarantined_symbol_day(
+    store: IntradayStore,
+    official: OfficialDaily,
+    symbol: str,
+    session_date: str,
+    cfg: ReconcileConfig,
+    *,
+    clock: Callable[[], datetime] = _utc_now,
+    write: bool = True,
+    snapshot_store: Any | None = None,
+    projection_report: dict[str, Any] | None = None,
+    lookback_trading_days: int | None = None,
+) -> ReconciliationResult:
+    """One-time re-judgement of an eligible quarantined symbol-day under ``closing_report_provisional``.
+
+    Never rewrites minute shards, raw files, manifests, or existing quarantine JSON records.
+    Embeds the resolution record atomically inside the existing reconciliation record store.
+    """
+    sym, day = _safe_symbol(symbol), _safe_date(session_date)
+    res = ReconciliationResult(sym, day, OUTCOME_NOT_APPLICABLE, tolerances=cfg.tolerances())
+    if not cfg.uses_closing_report_basis(day):
+        res.outcome, res.reason = OUTCOME_NOT_APPLICABLE, "closing_report_basis_not_active"
+        return res
+    qpath = store.quarantine_path(sym, day)
+    manifest = store.read_manifest(day) or {}
+    entry = (manifest.get("symbols") or {}).get(sym)
+    if (
+        not isinstance(entry, Mapping)
+        or entry.get("status") != STATUS_QUARANTINED
+        or not qpath.is_file()
+    ):
+        res.outcome, res.reason = OUTCOME_NOT_APPLICABLE, "not_quarantined"
+        return res
+    try:
+        qrec = json.loads(qpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "unreadable_quarantine"
+        return res
+    if qrec.get("symbol") != sym or qrec.get("session_date") != day:
+        res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "quarantine_identity_mismatch"
+        return res
+    eligible, old_basis = is_rejudgement_eligible(
+        qrec, effective_from=cfg.volume_basis_effective_from or "2026-12-15"
+    )
+    if not eligible:
+        res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, old_basis
+        return res
+    q_at_str = qrec.get("quarantined_at")
+    q_at = _recovery_timestamp(q_at_str)
+    if q_at is None:
+        res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "invalid_quarantined_at"
+        return res
+    existing_rec = read_record(store, sym, day)
+    if existing_rec is not None and existing_rec.get("quarantine_quarantined_at") == q_at_str:
+        if _is_rejudged_record(existing_rec):
+            if _recovery_state(store, sym, day) is not None:
+                res.outcome, res.unchanged = OUTCOME_PASS, True
+                res.reconciled_at = existing_rec["reconciled_at"]  # type: ignore[index]
+                res.bar_availability_ts = existing_rec["bar_availability_ts"]  # type: ignore[index]
+                return res
+            res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "rejudgement_record_invalid"
+            return res
+        if _is_rejudgement_failed_record(existing_rec):
+            res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, REJUDGE_FAIL_RESOLUTION
+            return res
+
+    shard_path = store.shard_path(sym, day)
+    if not shard_path.is_file():
+        res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "missing_original_shard"
+        return res
+    rows = _read_gz_lines(shard_path)
+    orig_shard_sha = _file_sha(shard_path)
+    ordered = sorted(rows, key=lambda r: str(r["bar_start"]))
+    content_hash = _sha256(_canonical([[r["bar_start"], *(r.get(k) for k in CONTENT_FIELDS)] for r in ordered]))
+    if (
+        not rows
+        or len(rows) != entry.get("row_count")
+        or content_hash != entry.get("content_hash")
+        or not orig_shard_sha
+    ):
+        res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "shard_manifest_mismatch"
+        return res
+    fetched = _fetched_at(rows, entry)
+    if fetched is None:
+        res.outcome, res.reason = OUTCOME_PENDING, "fetched_at_unknown"
+        return res
+
+    now = clock()
+    off_rows = official.rows_for(sym, day)
+    if not off_rows:
+        if day not in official.dates_present:
+            res.outcome, res.reason = OUTCOME_PENDING, "official_partition_not_available"
+        else:
+            res.outcome, res.reason = OUTCOME_NO_OFFICIAL, "no_official_row_for_symbol_day"
+        return res
+    resolved_off = _resolve_official_row(sym, off_rows)
+    if resolved_off.row is None:
+        res.outcome, res.reason = OUTCOME_CONFLICT, resolved_off.reason
+        res.official = resolved_off.official
+        res.source_refs = resolved_off.source_refs
+        if write:
+            q_sha = _file_sha(qpath)
+            fail_entry = {
+                "schema_version": QUARANTINE_RESOLUTION_SCHEMA,
+                "symbol": sym,
+                "session_date": day,
+                "quarantined_at": q_at_str,
+                "quarantine_reason": qrec.get("reason"),
+                "quarantine_sha256": q_sha,
+                "resolved_at": None,
+                "checked_at": _iso(now),
+                "resolution": REJUDGE_FAIL_RESOLUTION,
+                "reason": resolved_off.reason,
+                "basis_change": {
+                    "from_basis": old_basis,
+                    "to_basis": BASIS_CLOSING_REPORT,
+                    "decision_date": OPERATOR_BASIS_DECISION_DATE,
+                },
+                "waived": False,
+                "shard_sha256": orig_shard_sha,
+            }
+            fail_entry_sha = _sha256(_canonical(fail_entry))
+            _write_rejudgement_failed_record(
+                store,
+                res,
+                q_at_str=q_at_str,
+                res_entry=fail_entry,
+                res_entry_sha=fail_entry_sha,
+                cfg=cfg,
+                now=now,
+            )
+        return res
+
+    off = resolved_off.row
+    res.official_available_at = None if off.available_at is None else _iso(off.available_at)
+    res.official_market = off.market
+    res.official = {k: str(getattr(off, k)) for k in (*PRICE_FIELDS, "volume")}
+    if off.available_at is None or off.available_at > now:
+        res.outcome, res.reason = OUTCOME_PENDING, "official_row_not_yet_available"
+        return res
+    basis = volume_basis(
+        off,
+        official.components_for(sym, day),
+        cfg,
+        now,
+        closing_reports=official.closing_reports_for(sym, day),
+        requested_symbol=sym,
+        lookback_trading_days=lookback_trading_days,
+    )
+    if basis["status"] == "pending":
+        res.outcome, res.reason = OUTCOME_PENDING, basis["reason"]
+        return res
+
+    agg = aggregate_minutes(ordered, cfg)
+    res.observed = {k: _fmt(agg.get(k)) for k in (*PRICE_FIELDS, "volume", "raw_volume", "bar_count",
+                                                  "coverage", "longest_missing_run")}
+    res.violations = evaluate_aggregate(agg, off, cfg, basis)
+    q_sha = _file_sha(qpath)
+    basis_change = {
+        "from_basis": old_basis,
+        "to_basis": BASIS_CLOSING_REPORT,
+        "decision_date": OPERATOR_BASIS_DECISION_DATE,
+    }
+    if res.violations:
+        res.outcome = OUTCOME_FAIL
+        res.reason = ",".join(sorted({v["reason"] for v in res.violations}))
+        res.source_refs = {**resolved_off.source_refs, "volume_basis": _basis_ref(basis)}
+        if write:
+            fail_entry = {
+                "schema_version": QUARANTINE_RESOLUTION_SCHEMA,
+                "symbol": sym,
+                "session_date": day,
+                "quarantined_at": q_at_str,
+                "quarantine_reason": qrec.get("reason"),
+                "quarantine_sha256": q_sha,
+                "resolved_at": None,
+                "checked_at": _iso(now),
+                "resolution": REJUDGE_FAIL_RESOLUTION,
+                "reason": res.reason,
+                "violations": res.violations,
+                "basis_change": basis_change,
+                "waived": False,
+                "shard_sha256": orig_shard_sha,
+            }
+            fail_entry_sha = _sha256(_canonical(fail_entry))
+            _write_rejudgement_failed_record(
+                store,
+                res,
+                q_at_str=q_at_str,
+                res_entry=fail_entry,
+                res_entry_sha=fail_entry_sha,
+                cfg=cfg,
+                now=now,
+            )
+        return res
+
+    reconciled = max(
+        now,
+        fetched,
+        off.available_at,
+        *([_parse_ts(basis["closing_report_available_at"])] if "closing_report_available_at" in basis else []),
+    )
+    if reconciled < q_at:
+        res.outcome, res.reason = OUTCOME_FAIL, "rejudgement_before_quarantine"
+        return res
+    res.outcome = OUTCOME_PASS
+    res.reconciled_at = _iso(reconciled)
+    res.bar_availability_ts = _availability(ordered, fetched, reconciled)
+    res.official_available_at = _iso(off.available_at)
+    res_entry = {
+        "schema_version": QUARANTINE_RESOLUTION_SCHEMA,
+        "symbol": sym,
+        "session_date": day,
+        "quarantined_at": q_at_str,
+        "quarantine_reason": qrec.get("reason"),
+        "quarantine_sha256": q_sha,
+        "resolved_at": res.reconciled_at,
+        "resolution": REJUDGE_RESOLUTION,
+        "basis_change": basis_change,
+        "waived": False,
+        "shard_sha256": orig_shard_sha,
+    }
+    if write:
+        res_entry_sha = _sha256(_canonical(res_entry))
+        rel_rec_path = record_path(store, sym, day).relative_to(store.root).as_posix()
+        res.source_refs = {
+            **resolved_off.source_refs,
+            "minute": {"readmitted_rows_sha256": orig_shard_sha, "row_count": len(ordered)},
+            "volume_basis": _basis_ref(basis),
+            "quarantine_reason": qrec.get("reason"),
+            "quarantine_resolution": {
+                "path": rel_rec_path,
+                "sha256": res_entry_sha,
+                "resolution": REJUDGE_RESOLUTION,
+            },
+        }
+        _write_record(
+            store,
+            res,
+            kind="readmitted",
+            shard_sha256=orig_shard_sha,
+            content_hash=content_hash,
+            row_count=len(ordered),
+            official_row_hash=off.ref.get("line_sha256"),
+            cfg=cfg,
+            fetched=fetched,
+            extra={
+                "resolution": REJUDGE_RESOLUTION,
+                "quarantine_quarantined_at": q_at_str,
+                "quarantine_resolved_at": res.reconciled_at,
+                "quarantine_resolution": dict(res_entry),
+                "quarantine_resolution_sha256": res_entry_sha,
+            },
+        )
+        if snapshot_store is not None:
+            from .intraday_snapshot_projection import project_reconciled_minute_snapshots
+
+            report = project_reconciled_minute_snapshots(snapshot_store, [res], intraday_store=store)
+            if projection_report is not None:
+                projection_report.update(report)
+    else:
+        res.source_refs = {
+            **resolved_off.source_refs,
+            "minute": {"readmitted_rows_sha256": orig_shard_sha, "row_count": len(ordered)},
+            "volume_basis": _basis_ref(basis),
+            "quarantine_reason": qrec.get("reason"),
+        }
+    return res
+
+
+def collect_rejudgement_targets(
+    store: IntradayStore,
+    since_date: str,
+    up_to_date: str,
+    *,
+    max_symbol_days: int,
+) -> list[tuple[str, str]]:
+    """Bounded discovery of eligible unresolved quarantines not yet re-judged."""
+    q_root = store.root / QUARANTINE_DIR
+    if not q_root.is_dir() or max_symbol_days <= 0:
+        return []
+    targets: list[tuple[str, str]] = []
+    for day_dir in sorted(q_root.iterdir()):
+        if not day_dir.is_dir() or day_dir.is_symlink():
+            continue
+        day_iso = day_dir.name
+        try:
+            if _safe_date(day_iso) != day_iso:
+                continue
+        except IntradayStoreError:
+            continue
+        if day_iso < since_date or day_iso > up_to_date:
+            continue
+        for qfile in sorted(day_dir.glob("*.json")):
+            if qfile.is_symlink() or not qfile.is_file():
+                continue
+            sym = qfile.stem
+            try:
+                qrec = json.loads(qfile.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            eligible, _ = is_rejudgement_eligible(qrec, effective_from=since_date)
+            if not eligible:
+                continue
+            q_at = qrec.get("quarantined_at")
+            existing = read_record(store, sym, day_iso)
+            if (
+                existing is not None
+                and existing.get("quarantine_quarantined_at") == q_at
+                and (_is_rejudged_record(existing) or _is_rejudgement_failed_record(existing))
+            ):
+                continue
+            targets.append((day_iso, sym))
+            if len(targets) >= max_symbol_days:
+                return targets
+    return targets
+
+
+def rejudge_quarantined_days(
+    store: IntradayStore,
+    official: OfficialDaily,
+    cfg: ReconcileConfig,
+    *,
+    since_date: str | None = None,
+    symbols: Sequence[str] | None = None,
+    days: Sequence[str] | None = None,
+    clock: Callable[[], datetime] = _utc_now,
+    write: bool = True,
+    snapshot_store: Any | None = None,
+    projection_report: dict[str, Any] | None = None,
+    lookback_trading_days: int | None = None,
+) -> list[ReconciliationResult]:
+    """One-time batch re-judgement over quarantined symbol-days since ``since_date``."""
+    floor_day = since_date or cfg.volume_basis_effective_from or "2026-12-15"
+    sym_filter = {_safe_symbol(s) for s in symbols} if symbols is not None else None
+    day_filter = {_safe_date(d) for d in days} if days is not None else None
+    q_root = store.root / QUARANTINE_DIR
+    if not q_root.is_dir():
+        return []
+    targets: list[tuple[str, str]] = []
+    for day_dir in sorted(q_root.iterdir()):
+        if not day_dir.is_dir() or day_dir.is_symlink():
+            continue
+        day = day_dir.name
+        if validate_trade_date(day) != day or day < floor_day:
+            continue
+        if day_filter is not None and day not in day_filter:
+            continue
+        for qfile in sorted(day_dir.glob("*.json")):
+            sym = qfile.stem
+            if sym_filter is not None and _safe_symbol(sym) not in sym_filter:
+                continue
+            targets.append((day, sym))
+    results: list[ReconciliationResult] = []
+    for day, sym in targets:
+        proj: dict[str, Any] = {}
+        results.append(
+            rejudge_quarantined_symbol_day(
+                store,
+                official,
+                sym,
+                day,
+                cfg,
+                clock=clock,
+                write=write,
+                snapshot_store=snapshot_store,
+                projection_report=proj if projection_report is not None else None,
+                lookback_trading_days=lookback_trading_days,
+            )
+        )
+        if projection_report is not None and proj:
+            projection_report.setdefault("runs", []).append(proj)
+    return results
 
 
 def record_waiver(
@@ -4165,8 +5221,17 @@ def read_reconciled_rows(
     if kind == "reconciled":
         path, ok = store.shard_path(sym, day), status == STATUS_ACCEPTED and entry.get("shard_sha256") == rec.get("shard_sha256")
     elif kind == "readmitted":
-        path = _readmit_rows_path(store, sym, day)
-        ok = status == STATUS_QUARANTINED and _recovery_state(store, sym, day) is not None
+        if _is_rejudged_record(rec):
+            path = store.shard_path(sym, day)
+            ok = (
+                status == STATUS_QUARANTINED
+                and entry.get("shard_sha256") in (None, rec.get("shard_sha256"))
+                and entry.get("content_hash") == rec.get("content_hash")
+                and _recovery_state(store, sym, day) is not None
+            )
+        else:
+            path = _readmit_rows_path(store, sym, day)
+            ok = status == STATUS_QUARANTINED and _recovery_state(store, sym, day) is not None
     elif kind == "waived":
         path = store.shard_path(sym, day)
         ok = include_waived and status == STATUS_QUARANTINED and _recovery_state(store, sym, day) is not None
