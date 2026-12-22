@@ -1,0 +1,252 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "7914d4f035b32d5a3327640dcdd13c7702a48fb7",
+  "code_head": "ede617725b2dd8bc9a277a9a503232e600d7c9e3",
+  "hosted_reads": false,
+  "hosted_writes": false,
+  "new_schedulers_or_jobs": false,
+  "manifest_sync_required": true,
+  "status": "Writer, tool and tests are complete. Acceptance 5 is NOT met for T86: no feature reader can use the collector's T86 rows, before or after this change (see readers.t86_gap).",
+  "publication_rule": {
+    "available_time": "min(max(event_time, official time), capture time); none is assigned when event_time is missing, on another Taipei date, before 13:30 or after the capture. The capture time is kept in metadata.collector_capture_time.",
+    "tw_index_daily": {
+      "taipei": "14:30",
+      "applies_to": "every row stored as tw_index_daily, including tw_index_ohlc_daily (collector-tw-twse-taiex-history)",
+      "source": "https://eshop.twse.com.tw/zh/product/detail/cfec9a1470e448ec91bfde006db361e8",
+      "quote": "約於每一交易日14:00、15:30及17:30各產生一次",
+      "read": "2026-12-22",
+      "limit": "The page lists an index block (A05+) but does not say which of the three files carries it. 14:30 is the conventional label already on the collected rows, not a time printed on the page."
+    },
+    "tw_institutional_flow_T86": {
+      "taipei": "20:00",
+      "source": "https://eshop.twse.com.tw/zh/product/detail/c4c87ac184e44896a05fcab5a9d544ec",
+      "quote": "於每一交易日18：00(不含鉅額)及20:00(含鉅額)各產生一次",
+      "read": "2026-12-22",
+      "limit": "That the collected website report includes block trades was read by the previous owner (9693945947) and was not re-read here. 20:00 is the later of the two times."
+    },
+    "unchanged": "tw_market_breadth_daily keeps the fetch time"
+  },
+  "new_version": {
+    "mechanism": "One new file per corrected day, normalized/<dataset>/date=<day>/available-time-v2.<content sha>.jsonl.gz, beside the old run files. Created with link(2), never overwriting.",
+    "why_not_research_store_pin": "The regime and candidate-pool readers read the working store and have no version pin. A research-store version published later contains the new files, and the earlier version is unchanged (tested).",
+    "why_not_keyed": "KeyedDatasetStore deletes the previous generation, so writing there would destroy the old version.",
+    "old_version_proof": "The files of each processed day are hashed before and after; the tests also hash the whole store."
+  },
+  "dry_run_on_hosted_shape": {
+    "command": "python -m pytest -q -s -p no:cacheprovider scripts/test_publish_index_t86_available_time_version.py services/source_ingestion/tests/test_collector_index_row_event_time.py",
+    "result": "53 passed, exit 0",
+    "tested_content": "the working tree committed as code_head",
+    "fixture": "Recorded TWSE index responses through the real collector, adapter and writer; two 1,349-row T86 days with generated symbols and identical values, so their compressed size is lower than real data.",
+    "peak_rss_note": "peak_rss_mb is the whole pytest process, not the tool alone",
+    "report": {
+      "apply": false,
+      "bytes_to_write": 234673,
+      "bytes_written": 0,
+      "count_only": {
+        "tw_margin_short_balance": {
+          "days": 0,
+          "days_unreadable": 0,
+          "rows": 0,
+          "rows_late": 0
+        },
+        "tw_market_breadth_daily": {
+          "days": 1,
+          "days_unreadable": 0,
+          "rows": 1,
+          "rows_late": 1
+        }
+      },
+      "datasets": {
+        "tw_index_daily": {
+          "bytes_to_write": 27424,
+          "bytes_written": 0,
+          "days_already_correct": 0,
+          "days_before_publication": 0,
+          "days_examined": 16,
+          "days_to_change": 16,
+          "days_with_value_conflict": 0,
+          "days_without_retained_copy": 0,
+          "days_without_valid_publication": 0,
+          "files_written": 0,
+          "keyed_rows": 0,
+          "keyed_rows_late": 0,
+          "lines_of_other_sources": 0,
+          "max_day_bytes_to_write": 8331,
+          "new_available_time": [
+            "2012-01-02T06:30:00Z",
+            "2026-11-10T06:30:00Z"
+          ],
+          "old_available_time": [
+            "2026-12-22T19:55:58Z",
+            "2026-12-22T19:55:58Z"
+          ],
+          "old_files_changed": 0,
+          "old_files_hashed": 32,
+          "old_files_sha256": "ac69e8242ee524888ddcb4709283f2551c188c2f5a9c05fd512992ba6725fbfe",
+          "retained_lines_read": 71,
+          "rows_already_correct": 0,
+          "rows_before_publication": 0,
+          "rows_examined": 71,
+          "rows_to_change": 71,
+          "rows_to_change_from_raw_copy": 0,
+          "rows_with_value_conflict": 0,
+          "rows_without_retained_copy": 0,
+          "rows_without_valid_publication": 0
+        },
+        "tw_institutional_flow": {
+          "bytes_to_write": 207249,
+          "bytes_written": 0,
+          "days_already_correct": 0,
+          "days_before_publication": 0,
+          "days_examined": 2,
+          "days_to_change": 2,
+          "days_with_value_conflict": 0,
+          "days_without_retained_copy": 0,
+          "days_without_valid_publication": 0,
+          "files_written": 0,
+          "keyed_rows": 2698,
+          "keyed_rows_late": 2698,
+          "lines_of_other_sources": 0,
+          "max_day_bytes_to_write": 103649,
+          "new_available_time": [
+            "2024-11-12T12:00:00Z",
+            "2024-11-13T12:00:00Z"
+          ],
+          "old_available_time": [
+            "2026-11-11T12:00:00Z",
+            "2026-11-11T12:00:00Z"
+          ],
+          "old_files_changed": 0,
+          "old_files_hashed": 8,
+          "old_files_sha256": "bc5c529a335112a68fbb4d4ceaf86e785c834752ab53c7bfc10c8847558afee3",
+          "retained_lines_read": 2698,
+          "rows_already_correct": 0,
+          "rows_before_publication": 0,
+          "rows_examined": 2698,
+          "rows_to_change": 2698,
+          "rows_to_change_from_raw_copy": 0,
+          "rows_with_value_conflict": 0,
+          "rows_without_retained_copy": 0,
+          "rows_without_valid_publication": 0
+        }
+      },
+      "elapsed_seconds": 1.0,
+      "from": "2012-01-01",
+      "late_means_days_after_trade_date": 7,
+      "max_write_bytes": null,
+      "peak_rss_mb": 208.7,
+      "problems": [],
+      "root": "pytest temporary store",
+      "schema_version": "index_t86_available_time_version_report.v1",
+      "to": "2026-12-31",
+      "version": "available-time-v2"
+    }
+  },
+  "other_tests_at_d3353a6c04": {
+    "note": "code_head differs from d3353a6c04 by one code comment",
+    "runs": [
+      {
+        "suites": "test_collector_bundle_connector, test_collector_index_row_event_time, test_feature_catalogue",
+        "result": "273 passed, 1 skipped"
+      },
+      {
+        "suites": "remaining test_collector_*, candidate_pool_market_feed, datasets_keyed_write, market_data_storage, research_store_publish, research/regime, registry/regime, test_sector_features, restamp tool, cleanup tool, check_storage_manifest",
+        "result": "681 passed, 4 skipped"
+      },
+      {
+        "suites": "scripts/check_storage_manifest.py",
+        "result": "passed"
+      }
+    ]
+  },
+  "readers": {
+    "tested": [
+      {
+        "reader": "services/research/regime/features.py load_governed_observations (services/research/main.py regime fit, services/registry/regime/routes.py, evaluator session_complete and input_digest)",
+        "index": "Each 2012-01 close is hidden at 14:29:59 and visible at 14:30:00 Taipei of its day; reads after the capture and their digest do not change",
+        "t86": "reads normalized/tw_market_institutional_flows, a directory these rows are not stored in: 0 rows"
+      },
+      {
+        "reader": "services/source_ingestion/candidate_pool_market_feed.py _read_observations",
+        "index": "18:00 Taipei of the trade date before and after, because it does not read metadata.available_time: later than publication, no look-ahead, but not the corrected 14:30",
+        "t86": "no observation (t86_gap)"
+      },
+      {
+        "reader": "services/registry/sector_features.py",
+        "t86": "takes tw_institutional_flows observations from the reader above: none"
+      },
+      {
+        "reader": "PANTHEON_KEYED_DATASET_READER=keyed (default is run_files)",
+        "index": "nothing stored: index rows have no index_code",
+        "t86": "keeps the capture time"
+      },
+      {
+        "reader": "market_data_storage.py measure_stored_history_depth",
+        "both": "dates and entities unchanged; row_count grows by the new rows"
+      },
+      {
+        "reader": "pipeline.py collector_market_bundle_records",
+        "both": "unchanged: it reads *.jsonl, not the new .jsonl.gz"
+      },
+      {
+        "reader": "research_store/publish.py",
+        "both": "earlier version unchanged, new version contains the new files"
+      }
+    ],
+    "read_in_code_not_tested": [
+      {
+        "reader": "pipeline.py _persist_collector_market_storage and services/training-session/source_dataset_authority.py",
+        "reason": "open only files listed in run receipts, which never list the new files"
+      },
+      {
+        "reader": "services/research/template_demand_search.py (gate)",
+        "reason": "attaches monthly revenue and quarterly statements only; tw_institutional_flows is reported as needs_data"
+      }
+    ],
+    "t86_gap": {
+      "finding": "The collector's T86 normalized_row has foreign_net_shares, investment_trust_net_shares, dealer_net_shares, trade_date and a bare symbol. The catalogue reads foreign_net, investment_trust_net, dealer_net and date, and the feed needs a venue-qualified symbol. Every T86 row is skipped.",
+      "consequence": "Correcting the T86 times alone does not make T86 usable by any card.",
+      "look_ahead_risk": "If only the names are mapped, the feed would use its 18:00 default, two hours before the 20:00 publication. It must read the stored available_time.",
+      "paths_needed": [
+        "services/source_ingestion/feature_catalogue.py",
+        "services/source_ingestion/candidate_pool_market_feed.py",
+        "services/source_ingestion/tests/test_feature_catalogue.py",
+        "services/source_ingestion/tests/test_candidate_pool_market_feed.py"
+      ],
+      "guard": "test_no_catalogue_reader_can_serve_the_collector_t86_rows_yet fails when the mapping is added"
+    }
+  },
+  "runtime_budget": {
+    "writer": "scripts/publish_index_t86_available_time_version.py, run once by the operator",
+    "registered_entry": "None found for the generic normalized run files in docs/operations/storage-manifest.json, so a new entry is proposed; that file was not edited",
+    "cadence": "one-time; a second run writes 0 bytes",
+    "hosted_count_and_bytes": "not measured; from the coordinator's dry run",
+    "growth_per_day": "0",
+    "enforced_cap": "--max-write-bytes, required with --apply",
+    "retention": "kept with the normalized run files of the dataset; no automatic expiry",
+    "cleanup": "the operator removes available-time-v2.* files, which restores the old reads",
+    "proposed_manifest_entry": {
+      "owner": "source_ingestion",
+      "kind": "jsonl",
+      "pattern": "normalized/{tw_index_daily,tw_institutional_flow}/date=*/available-time-v2.*.jsonl.gz",
+      "bound_proof": {
+        "file": "scripts/publish_index_t86_available_time_version.py",
+        "contains": "if len(data) > write_left:"
+      }
+    }
+  },
+  "hosted_steps": {
+    "coordinator_dry_run": "python scripts/publish_index_t86_available_time_version.py --root <market_data_store> --from 2012-01-01 --to <last finished day> --report <path outside the store>",
+    "operator_write": "the same with --apply --max-write-bytes <bytes_to_write of the dry run>; exit 3 means the report lists problems"
+  },
+  "residual_findings": [
+    "scripts/cleanup_market_run_files.py for tw_institutional_flow compares keys, not times: it could delete the corrected files once the keyed day verifies, leaving only capture times.",
+    "Rows whose copies differ in a value are counted and left at the capture time.",
+    "tw_market_institutional_flows of the regime reader has no stored directory of that name."
+  ]
+}
