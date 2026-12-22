@@ -16,7 +16,13 @@ from typing import Any, Mapping
 
 from services.external_egress import is_internal_host, open_external_url, open_internal_service_url
 
-from .active_universe import is_intraday_minute_store_job
+from .active_universe import (
+    FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS,
+    canonical_tw_fundamental_symbol,
+    is_intraday_minute_store_job,
+    parse_finmind_fundamental_cursor,
+    serialize_finmind_fundamental_cursor,
+)
 from .connectors import SourceConnector, SourceEvidenceError, SourceRecord
 from .connectors.agora_owner import AGORA_OWNER_ADAPTER_TOKEN, AGORA_PLATFORM_SOURCE_CONNECTOR_ID, AgoraOwnerAdapter
 from .connectors.collector_bundle import (
@@ -776,7 +782,26 @@ class ConfiguredConnectorFetcher:
                                                       + "; ".join(reasons or ["no complete consumed bundle evidence"]))
                     else:
                         records = result
-                        next_watermark = config.fetch.get("next_watermark")
+                        rotation = (
+                            job_parameters.get("gate_coverage_rotation")
+                            if isinstance(job_parameters, Mapping)
+                            else None
+                        )
+                        if (
+                            connector_id in FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS
+                            and isinstance(rotation, Mapping)
+                        ):
+                            records = _order_finmind_gate_records(
+                                records,
+                                rotation.get("active_symbols") or (),
+                            )
+                            next_watermark = _advance_finmind_gate_cursor(
+                                watermark=watermark,
+                                records=records,
+                                rotation=rotation,
+                            )
+                        else:
+                            next_watermark = config.fetch.get("next_watermark")
             else:
                 record_payloads = config.fetch.get("records", [])
                 next_watermark = config.fetch.get("next_watermark")
@@ -927,6 +952,101 @@ class ConfiguredConnectorFetcher:
             created_at=payload.get("created_at") or _utc_now(),
         )
         return validate_external_source_record(record, connector=connector)
+
+
+def _order_finmind_gate_records(
+    records: tuple[SourceRecord, ...],
+    active_symbols: Any,
+) -> tuple[SourceRecord, ...]:
+    active_canon = {
+        canonical_tw_fundamental_symbol(str(s))
+        for s in (active_symbols or ())
+        if canonical_tw_fundamental_symbol(str(s))
+    }
+    return tuple(
+        sorted(
+            records,
+            key=lambda rec: (
+                str(rec.metadata.get("event_time") or rec.metadata.get("date") or "")[:10],
+                str(rec.metadata.get("available_time") or ""),
+                1
+                if canonical_tw_fundamental_symbol(
+                    str(rec.metadata.get("symbol_canonical") or rec.metadata.get("symbol") or "")
+                )
+                in active_canon
+                else 0,
+                str(rec.metadata.get("symbol") or ""),
+            ),
+        )
+    )
+
+
+def _advance_finmind_gate_cursor(
+    *,
+    watermark: str | None,
+    records: tuple[SourceRecord, ...],
+    rotation: Mapping[str, Any],
+) -> str | None:
+    if not records:
+        return watermark
+    coverage = records[0].metadata.get("refresh_coverage")
+    per_symbol = coverage.get("per_symbol") if isinstance(coverage, Mapping) else None
+    if not isinstance(per_symbol, Mapping):
+        return watermark
+    mode = str(rotation.get("mode") or "")
+    backfill_start = str(rotation.get("backfill_start") or "2022-01")
+    backfill_start_iso = f"{backfill_start}-01" if len(backfill_start) == 7 else backfill_start[:10]
+    page_symbols = [str(s) for s in (rotation.get("page_symbols") or ()) if str(s).strip()]
+    target_union = [str(s) for s in (rotation.get("target_union") or ()) if str(s).strip()]
+    run_date = str(rotation.get("run_date") or "")[:10] or None
+
+    cursor = parse_finmind_fundamental_cursor(watermark)
+    backfilled = set(cursor.get("backfilled") or ())
+    maint_after = cursor.get("maint_after")
+    changed = False
+
+    if mode == "backfill":
+        for sym in page_symbols:
+            canon = canonical_tw_fundamental_symbol(sym)
+            code = canon.partition(".")[0]
+            info = per_symbol.get(code)
+            if not isinstance(info, Mapping):
+                continue
+            if not info.get("covered"):
+                continue
+            if info.get("missing_datasets"):
+                continue
+            req_start = str(info.get("requested_start") or "")[:10]
+            if not req_start or req_start > backfill_start_iso:
+                continue
+            if canon not in backfilled:
+                backfilled.add(canon)
+                changed = True
+    elif mode == "maintenance":
+        last_ok: str | None = None
+        for sym in page_symbols:
+            canon = canonical_tw_fundamental_symbol(sym)
+            code = canon.partition(".")[0]
+            info = per_symbol.get(code)
+            if not isinstance(info, Mapping) or not info.get("covered") or info.get("missing_datasets"):
+                continue
+            last_ok = canon
+        if last_ok is not None:
+            maint_after = last_ok
+            changed = True
+    else:
+        return watermark
+
+    if not changed and watermark is not None:
+        return watermark
+    next_cursor = {
+        "v": 1,
+        "start": backfill_start,
+        "backfilled": sorted(backfilled),
+        "maint_after": maint_after,
+        "last_run_date": run_date or cursor.get("last_run_date"),
+    }
+    return serialize_finmind_fundamental_cursor(next_cursor, target_universe=target_union)
 
 
 def _normalized_string_list(value: Any) -> list[str]:

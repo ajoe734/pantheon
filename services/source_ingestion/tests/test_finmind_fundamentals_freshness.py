@@ -131,3 +131,48 @@ def test_early_published_monthly_revenue_window(ts, stale) -> None:
     s = _summary(MONTHLY, ts, _utc(2026, 12, 7, 10, 50))
     assert s["stale"] is stale
     assert (s["status"] == "stale") is stale
+
+
+def test_json_rotation_cursor_watermark_does_not_affect_freshness() -> None:
+    from services.source_ingestion.scheduler import SourceWatermark
+
+    now = _utc(2026, 11, 19, 14, 55)
+    finished = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    receipt = IngestReceipt(
+        ingest_run_id="ingest-cursor",
+        connector_id=MONTHLY,
+        status="completed",
+        trigger_type="active_universe_scheduled",
+        trace_id="trace-cursor",
+        started_at=finished,
+        finished_at=finished,
+        raw_count=1,
+        normalized_count=1,
+        rejected_count=0,
+        watermark='{"backfilled":["2330.TWSE"],"last_run_date":"2026-11-19","maint_after":null,"start":"2022-01","v":1}',
+        source_timestamp="2026-11-10T10:00:00Z",
+        source_timestamp_status="valid",
+    )
+    wm = SourceWatermark(
+        connector_id=MONTHLY,
+        source_type="market",
+        value=receipt.watermark,
+        updated_at=finished,
+        last_ingest_run_id="ingest-cursor",
+    )
+    schedule = ConnectorScheduleConfig(
+        connector_id=MONTHLY, enabled=True, interval_seconds=86400, updated_at=finished
+    )
+    with_cursor = SourceIngestionRuntime()._connector_freshness_summary_from_snapshot(
+        MONTHLY,
+        connector_metadata={},
+        schedule=schedule,
+        watermark=wm,
+        runs=[],
+        receipts=[receipt],
+        now=now,
+    )
+    without_cursor = _summary(MONTHLY, "2026-11-10T10:00:00Z", now)
+    assert with_cursor["status"] == without_cursor["status"] == "fresh"
+    assert with_cursor["stale"] is without_cursor["stale"] is False
+    assert with_cursor["last_watermark"] == wm.value
