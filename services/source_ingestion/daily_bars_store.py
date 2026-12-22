@@ -266,12 +266,20 @@ class DatasetKeyDeclaration:
     retention_days: int | None = None  # None = no expiry; read by SOURCE-RETENTION-SWEEPER
     day_budget_bytes: int | None = None  # section 6A growth budget per trading day (stored bytes)
     readers: tuple[str, ...] = ()
+    # TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV. (key field, aliases) pairs: read only when no source of the record
+    # carries one of the field's ``key_aliases``.
+    key_fallback_aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # Marker of the key rule, stored in the manifest when set. Change it when the same record would get another key:
+    # a partition with a different marker (or none) is then preserved as it is and never verifies.
+    key_version: str | None = None
 
     def __post_init__(self) -> None:
         if self.partition_field not in self.key_fields:
             raise ValueError("partition_field must be part of key_fields")
         if self.key_aliases and len(self.key_aliases) != len(self.key_fields):
             raise ValueError("key_aliases must give one tuple per key field")
+        if any(name not in self.key_fields for name, _ in self.key_fallback_aliases):
+            raise ValueError("key_fallback_aliases must name key fields")
 
 
 DAILY_BARS = DatasetKeyDeclaration(
@@ -1891,12 +1899,19 @@ class DailyBarsStore:
 # ---------------------------------------------------------------------------------------------
 _DATE_ALIASES = ("date", "trade_date", "as_of_date", "event_time")
 _SYMBOL_ALIASES = ("symbol_canonical", "symbol", "stock_id", "code")
+# Official TWSE/TPEx rows all say ``market = TW``: the market keys only a row that names no symbol (an aggregate). The
+# raw official names are the ones ``taiwan_official`` reads the symbol from.
+_OFFICIAL_SYMBOL_ALIASES = _SYMBOL_ALIASES + ("SecuritiesCompanyCode", "Code", "證券代號", "股票代號")
+_MARKET_FALLBACK = (("symbol", ("market",)),)
+SYMBOL_FIRST_KEY_VERSION = "symbol_before_market.v1"
 
 
-def _decl(dataset, key, aliases, *, partition="trade_date", optional=(), retention=2555, budget, readers=()):
+def _decl(dataset, key, aliases, *, partition="trade_date", optional=(), retention=2555, budget, readers=(),
+          fallback=(), key_version=None):
     return DatasetKeyDeclaration(
         dataset=dataset, key_fields=tuple(key), partition_field=partition, key_aliases=tuple(tuple(a) for a in aliases),
-        optional_key_fields=tuple(optional), retention_days=retention, day_budget_bytes=budget, readers=tuple(readers))
+        optional_key_fields=tuple(optional), retention_days=retention, day_budget_bytes=budget, readers=tuple(readers),
+        key_fallback_aliases=tuple(fallback), key_version=key_version)
 
 
 _MB = 1_000_000
@@ -1908,11 +1923,13 @@ KEYED_DATASETS: dict[str, DatasetKeyDeclaration] = {d.dataset: d for d in (
     _decl("tw_market_breadth_daily", ("market", "trade_date"), (("market", "exchange", "venue"), _DATE_ALIASES),
           budget=10_000, readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
     _decl("tw_institutional_flow", ("symbol", "trade_date", "investor_class"),
-          (("market",) + _SYMBOL_ALIASES, _DATE_ALIASES, ("investor_class", "institution", "investor_type")),
+          (_OFFICIAL_SYMBOL_ALIASES, _DATE_ALIASES, ("investor_class", "institution", "investor_type")),
           optional=("symbol", "investor_class"), budget=int(0.3 * _MB),
+          fallback=_MARKET_FALLBACK, key_version=SYMBOL_FIRST_KEY_VERSION,
           readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
-    _decl("tw_margin_short_balance", ("symbol", "trade_date"), (("market",) + _SYMBOL_ALIASES, _DATE_ALIASES),
+    _decl("tw_margin_short_balance", ("symbol", "trade_date"), (_OFFICIAL_SYMBOL_ALIASES, _DATE_ALIASES),
           optional=("symbol",), budget=int(0.2 * _MB),
+          fallback=_MARKET_FALLBACK, key_version=SYMBOL_FIRST_KEY_VERSION,
           readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
     _decl("tw_broker_top", ("symbol", "trade_date", "side", "rank"),
           (_SYMBOL_ALIASES, _DATE_ALIASES, ("side", "direction"), ("rank", "broker_rank", "broker_id")),
@@ -2297,7 +2314,8 @@ class KeyedDatasetStore:
         self.manifest_dir = self.base / "_manifest"
         self._fault = fault
         self._lock = threading.Lock()
-        self.counters = {"rows_written": 0, "days_written": 0, "days_unchanged": 0, "rejected_no_key": 0}
+        self.counters = {"rows_written": 0, "days_written": 0, "days_unchanged": 0, "rejected_no_key": 0,
+                         "days_preserved": 0}
 
     # -- key and content ---------------------------------------------------------------------
     @staticmethod
@@ -2310,20 +2328,30 @@ class KeyedDatasetStore:
             sources.append(raw_row)
         return sources
 
+    @staticmethod
+    def _first_alias(sources: Sequence[Mapping[str, Any]], aliases: Sequence[str]) -> Any:
+        for src in sources:
+            for alias in aliases:
+                if src.get(alias) not in (None, ""):
+                    return src[alias]
+        return None
+
     def key_of(self, record: Mapping[str, Any]) -> tuple[tuple[str, ...], str] | None:
         """Return (key parts, partition) or None when a required key part is missing."""
         decl = self.declaration
+        sources = self._sources(record)
+        fallbacks = dict(decl.key_fallback_aliases)
         parts: list[str] = []
         partition: str | None = None
         for name, aliases in zip(decl.key_fields, decl.key_aliases):
-            value = None
-            for src in self._sources(record):
-                for alias in aliases:
-                    if src.get(alias) not in (None, ""):
-                        value = src[alias]
-                        break
-                if value is not None:
-                    break
+            if name in fallbacks:
+                # The compact record keeps a raw row only inside normalized_row when both copies are equal.
+                nested = sources[0].get("raw_row")
+                value = self._first_alias([*sources, nested] if isinstance(nested, Mapping) else sources, aliases)
+                if value is None:
+                    value = self._first_alias(sources, fallbacks[name])
+            else:
+                value = self._first_alias(sources, aliases)
             if name == decl.partition_field:
                 partition = _partition_value(value)
                 if partition is None:
@@ -2444,8 +2472,9 @@ class KeyedDatasetStore:
         return sorted(p.name[5:-5] for p in self.manifest_dir.glob("date=*.json"))
 
     def verify_partition(self, partition: str) -> dict[str, Any]:
-        """Re-read one partition against its manifest: files exist with the recorded size, every record has a
-        key, the row count and the content digest match. Writes nothing. ``keys`` is the set of key tuples."""
+        """Re-read one partition against its manifest: written under the declared key version, files exist with the
+        recorded size, every record has a key, the row count and the content digest match. Writes nothing. ``keys`` is
+        the set of key tuples."""
         try:
             manifest = self.read_manifest(partition)
         except KeyedDatasetError as exc:
@@ -2454,6 +2483,8 @@ class KeyedDatasetStore:
             return {"partition": partition, "verified": False, "reason": "no_manifest", "keys": set()}
         if manifest.get("key_fields") != list(self.declaration.key_fields):
             return {"partition": partition, "verified": False, "reason": "key_fields_mismatch", "keys": set()}
+        if manifest.get("key_version") != self.declaration.key_version:
+            return {"partition": partition, "verified": False, "reason": "key_version_mismatch", "keys": set()}
         try:
             merged = self._read_partition(manifest)
         except (KeyedDatasetError, OSError, ValueError) as exc:
@@ -2469,6 +2500,8 @@ class KeyedDatasetStore:
 
     # -- write -------------------------------------------------------------------------------
     def write_records(self, records: Iterable[Mapping[str, Any]], *, ingest_run_id: str = "") -> dict[str, Any]:
+        """Merge the records into their partitions. ``partitions_preserved`` lists the stored partitions written under
+        another key version: they are left as they are and this call's rows for them are NOT in the keyed store."""
         by_part: dict[str, dict[tuple[str, ...], dict[str, Any]]] = {}
         coverage_seen: dict[tuple[str, str, str, str], str] = {}
         rejected = 0
@@ -2502,14 +2535,16 @@ class KeyedDatasetStore:
         self.counters["rejected_no_key"] += rejected
         written: list[str] = []
         unchanged: list[str] = []
+        preserved: list[str] = []
         partition_refs: dict[str, dict[str, Any]] = {}
         for partition in sorted(by_part):
             changed, ref = self._write_partition(partition, by_part[partition])
-            (written if changed else unchanged).append(partition)
+            (preserved if changed is None else written if changed else unchanged).append(partition)
             if ref is not None:
                 partition_refs[partition] = ref
         return {"partitions_written": written, "partitions_unchanged": unchanged, "rejected_no_key": rejected,
-                "rows": sum(len(v) for v in by_part.values()), "partition_refs": partition_refs}
+                "rows": sum(len(v) for v in by_part.values()), "partition_refs": partition_refs,
+                "partitions_preserved": preserved, "partitions_preserved_count": len(preserved)}
 
     def _write_manifest_atomic(self, partition: str, new_manifest: Mapping[str, Any]) -> None:
         manifest_path = self._manifest_path(partition)
@@ -2536,7 +2571,8 @@ class KeyedDatasetStore:
             "content_digest": str(manifest.get("content_digest") or ""),
         }
 
-    def _write_partition(self, partition: str, incoming: Mapping[tuple[str, ...], dict[str, Any]]) -> tuple[bool, dict[str, Any] | None]:
+    def _write_partition(self, partition: str, incoming: Mapping[tuple[str, ...], dict[str, Any]]) -> tuple[bool | None, dict[str, Any] | None]:
+        """(True written / False unchanged / None preserved: stored under another key version, ref)."""
         import gzip
 
         decl = self.declaration
@@ -2546,6 +2582,10 @@ class KeyedDatasetStore:
             fcntl.flock(lock_handle, fcntl.LOCK_EX)
             try:
                 manifest = self.read_manifest(partition)
+                if manifest is not None and manifest.get("key_version") != decl.key_version:
+                    # Rows lost under the old key cannot be told from here: keep the partition, do not mix two key rules.
+                    self.counters["days_preserved"] += 1
+                    return None, None
                 merged = self._read_partition(manifest) if manifest else {}
                 for key, item in incoming.items():
                     old = merged.get(key)
@@ -2592,6 +2632,8 @@ class KeyedDatasetStore:
                                "sha256": file_sha256(final)}],
                     "content_digest": digest,
                 }
+                if decl.key_version is not None:
+                    new_manifest["key_version"] = decl.key_version
                 if wants_summary:
                     new_manifest["survivorship_summary"] = build_keyed_survivorship_summary(
                         decl.dataset, partition, new_manifest, merged.values(), base_dir=self.base,
