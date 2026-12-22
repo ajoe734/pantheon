@@ -365,10 +365,12 @@ UNPARSABLE_SIGNAL_INPUT = "unparsable_signal_input"
 
 def signal_input_missing_datasets(card: Mapping[str, Any]) -> list[str]:
     """Read legacy top-level strings as dataset.field, failing closed on bad names."""
-    from services.registry.factor_rule import get_feature_definition
+    from services.registry.factor_rule import BUILT_IN_PRICE_VOLUME_FIELDS, get_feature_definition
 
     missing = set()
     for item in card.get("signal_inputs", ()):
+        if isinstance(item, str) and item in BUILT_IN_PRICE_VOLUME_FIELDS:
+            continue  # prompt-listed built-in alias (close, volume, ...), served by every price-volume dataset
         if not isinstance(item, str) or "." not in item:
             missing.add(UNPARSABLE_SIGNAL_INPUT)
             continue

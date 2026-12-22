@@ -168,6 +168,10 @@ def _untried_fixed_defect(reason: str | None, history: Mapping[str, float]) -> F
     return defect if defect is not None and defect.code not in history else None
 
 
+NO_MODEL_CALL_REASON = "no_hypothesis_not_called"
+NO_MODEL_CALL_DETAILS = frozenset({"not_extractable_record_kind", "no_text"})
+
+
 def _skip_code_sql(column: str = "skip_reason") -> str:
     """Typed closure code of a skip reason: the text before the first colon.
 
@@ -4620,6 +4624,9 @@ class DistillationWorker:
                         "admission_denied": "l2_admission_denied",
                         "failed": "hypothesis_extraction_failed",
                     }.get(outcome.status, "no_hypothesis")
+                    if reason == "no_hypothesis" and outcome.detail in NO_MODEL_CALL_DETAILS:
+                        # Closed before any model call: not a model abstention.
+                        reason = NO_MODEL_CALL_REASON
                     self._queue.mark_skipped(
                         job.job_id,
                         reason=f"{reason}: {outcome.detail}" if outcome.detail else reason,

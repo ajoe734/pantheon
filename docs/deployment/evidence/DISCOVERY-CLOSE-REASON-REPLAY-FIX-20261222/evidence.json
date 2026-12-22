@@ -1,0 +1,34 @@
+{
+  "task": "DISCOVERY-CLOSE-REASON-REPLAY-FIX-20261222",
+  "hosted_baseline": {
+    "probe_run": "Dev State Probes 50890809522",
+    "calls_today": 328, "distinct_sources": 208, "compile_calls": 44, "cards_today": 0,
+    "closed_24h": {"no_hypothesis": 217, "l2_irrelevant": 157, "hypothesis_needs_data": 62,
+      "hypothesis_not_expressible": 28, "hypothesis_extraction_failed": 16, "l2_admission_denied": 7,
+      "l2_extraction_attempts_exhausted": 3, "hypothesis_rejected": 1}
+  },
+  "code_fixes": [
+    {"id": "alias", "file": "services/source_ingestion/hypothesis_card.py",
+     "change": "bare built-in price-volume aliases (open/high/low/close/volume/vwap) in card signal_inputs no longer yield needs_data:unparsable_signal_input; other bare names still fail closed"},
+    {"id": "needs_data_check", "file": "services/source_ingestion/hypothesis_compiler.py",
+     "change": "model-declared needs_data naming a dataset (or built-in field) already in the catalogue is closed as not_expressible (needs_data_dataset_in_catalogue:<name>), never counted as a data demand"},
+    {"id": "unknown_field_consistency", "file": "services/source_ingestion/hypothesis_compiler.py",
+     "change": "removed the screen_idea-only branch: unknown field of a known dataset is not_expressible with or without screen_idea; only an unknown dataset is needs_data"},
+    {"id": "no_hypothesis_split", "file": "services/source_ingestion/distillation_worker.py",
+     "change": "closures made without a model call (not_extractable_record_kind, no_text) now use skip_reason no_hypothesis_not_called, so the discovery summary skip_code counts them apart from model abstentions (no_hypothesis)"}
+  ],
+  "classification_of_closed_reasons": {
+    "real_rejection": ["l2_irrelevant", "l2_admission_denied", "hypothesis_rejected", "l2_extraction_attempts_exhausted", "no_hypothesis (model abstained)", "hypothesis_not_expressible (model/validator verdict)"],
+    "suspected_system_misjudgment": ["hypothesis_needs_data with unparsable_signal_input or catalogue-present dataset", "no_hypothesis with detail not_extractable_record_kind/no_text (not a model verdict)"],
+    "note": "Row-level offline replay needs the hosted queue/ledger/compiler stores, which this worker cannot read (no hosted access allowed). Replay must be run by the coordinator against hosted data after deployment; the numeric split per reason is NOT established by this evidence."
+  },
+  "reclaim_policy": {
+    "needs_data:unparsable_signal_input closures": "outbox rows with skip_reason hypothesis_needs_data and compiler outcome reason card_declared dataset unparsable_signal_input are mis-closed; compiler store outcome is cached by card key so they are NOT retried automatically. Reclaim: delete those compile_outcomes rows (card_key) and re-enqueue the source version, or keep closed if the replay shows a genuinely missing dataset.",
+    "needs_data caught by catalogue check (previously cached as needs_data)": "same: clear cached outcome and re-enqueue; otherwise keep closed with reason recorded.",
+    "no_hypothesis_not_called": "stays closed: social posts / empty text are never model-eligible; only the reason label changed. Historical rows keep no_hypothesis with the detail suffix.",
+    "status": "reclaim not executed by this task (no shared-data mutation permitted); coordinator decision after hosted replay."
+  },
+  "tests": "673 passed: test_hypothesis_extraction, test_hypothesis_compiler, test_hypothesis_compiler_wiring, test_distillation_worker, test_discovery_summary, acceptance/test_discovery_pipeline_day",
+  "pending": ["acceptance 1 row-level hosted replay", "acceptance 7 hosted discovery-pipeline after deploy", "acceptance 8 independent review/CI"],
+  "manifest_sync_required": false
+}

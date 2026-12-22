@@ -289,8 +289,8 @@ def test_declared_idea_cannot_be_silently_omitted_or_replaced():
     proposal = copy.deepcopy(r["proposal"])
     proposal["strategy_logic"]["inputs"].append({"name": "missing", "dataset": "tw_price_daily", "field": "unlisted", "availability_lag_days": 0})
     c = _compiler(proposal)
-    assert c.compile(card).status == NEEDS_DATA
-    assert c.store.needs_data_report() == [{"dataset": "tw_price_daily", "count": 1}]
+    assert c.compile(card).status == NOT_EXPRESSIBLE
+    assert c.store.needs_data_report() == []
 
 
 def test_malformed_pairing_and_unsafe_default_direction_fail_closed():
@@ -739,7 +739,11 @@ def test_live_captured_ab_answers_have_provenance_and_fail_with_named_reasons():
             assert kind == NOT_EXPRESSIBLE and reason.startswith("missing_inputs")
             rules.append(answer)
         elif answer["status"] == NEEDS_DATA:
-            assert kind == NEEDS_DATA
+            if reason.startswith("needs_data_dataset_in_catalogue:"):
+                # The catalogue already serves that dataset: not a data demand.
+                assert kind == NOT_EXPRESSIBLE
+            else:
+                assert kind == NEEDS_DATA
     assert len(rules) == 6
 
 
@@ -1792,3 +1796,13 @@ def test_need_rows_expire_and_stay_under_the_cap(monkeypatch):
         clock[0] += 1
         store.count_needs_data(f"d{i}", f"c{i}", tenant_id="t1", market="TW")
     assert [r[2] for r in _need_rows(store)] == ["d1", "d2"]
+
+
+def test_model_needs_data_for_catalogued_dataset_is_not_a_data_demand():
+    for ds in ("tw_price_daily", "close"):
+        kind, reason, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": ds, "reason": "x"})
+        assert kind == NOT_EXPRESSIBLE and dataset == ""
+        assert reason.startswith(f"needs_data_dataset_in_catalogue:{ds}")
+    kind, _, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_election_calendar", "reason": "x"})
+    assert kind == NEEDS_DATA and dataset == "tw_election_calendar"
+

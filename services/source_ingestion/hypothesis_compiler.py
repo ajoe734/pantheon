@@ -420,6 +420,10 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
         ds = str(proposal.get("dataset") or "")
         if ds and not _DATASET_RE.fullmatch(ds):
             return NOT_EXPRESSIBLE, "needs_data_invalid_dataset_name", "", None
+        if ds and (ds in BUILT_IN_PRICE_VOLUME_FIELDS or any(d.dataset == ds for d in list_feature_definitions())):
+            # The catalogue already serves this: the data is not missing, so the
+            # model's claim is a refusal, never a data demand.
+            return NOT_EXPRESSIBLE, f"needs_data_dataset_in_catalogue:{ds}"[:300], "", None
         return NEEDS_DATA, reason, ds, None
     if outcome != "factor_rule":
         return NOT_EXPRESSIBLE, "unknown_outcome", "", None
@@ -486,8 +490,8 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
         if not isinstance(ds, str) or not isinstance(fld, str):
             return NOT_EXPRESSIBLE, "invalid_input_entry", "", None
         if get_feature_definition(ds, fld) is None:
-            if card and card.get("screen_idea") and _DATASET_RE.fullmatch(ds):
-                return NEEDS_DATA, f"unknown_screen_input:{ds}.{fld}", ds, None
+            # Same rule with or without a screen_idea: an unknown field of a
+            # known dataset is not_expressible; only an unknown dataset is needs_data.
             if _DATASET_RE.match(ds) and not any(d.dataset == ds for d in list_feature_definitions()):
                 return NEEDS_DATA, f"unknown_dataset:{ds}", ds, None
             return NOT_EXPRESSIBLE, f"unknown_field:{ds}.{fld}", "", None

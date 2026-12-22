@@ -2471,6 +2471,8 @@ def test_prompt_carries_shared_complete_catalogue_within_input_budget():
 @pytest.mark.parametrize("sid,inputs,missing", HOSTED_CATALOGUE_INPUTS + [
     ("src-1", ["tw_monthly_revenue.yoy", "tw_price_daily.close"], ""),
     ("src-1", ["monthly_revenue_yoy"], "unparsable_signal_input"),
+    ("src-1", ["close", "volume", "tw_monthly_revenue.yoy"], ""),
+    ("src-1", ["Close"], "unparsable_signal_input"),
     ("src-1", ["tw_price_daily."], "unparsable_signal_input"),
     ("src-1", ["bad name.close"], "unparsable_signal_input"),
     ("src-1", ["tw_price_daily.unknown_field"], "tw_price_daily"),
@@ -3315,7 +3317,10 @@ def test_collector_weekly_community_theme_handoff_admitted_while_raw_social_post
     for raw in raw_posts:
         assert [e["outcome"] for e in ledger.events(raw.source_id)] == ["no_hypothesis"]
         assert ledger.events(raw.source_id)[0]["detail"] == "not_extractable_record_kind"
-        assert "not_extractable_record_kind" in (queue.get(raw.source_id).skip_reason or "")
+        reason = queue.get(raw.source_id).skip_reason or ""
+        assert "not_extractable_record_kind" in reason
+        # Counted apart from a model abstention (no_hypothesis).
+        assert reason.startswith("no_hypothesis_not_called:")
 
     # The actual weekly community_theme SourceRecord produces a verified community_theme card.
     seeds = store.list_all()
