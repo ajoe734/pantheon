@@ -258,7 +258,7 @@ class _SimulatedGatewayState:
         return merged
 
 
-def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, pid="persona-alpha"):
     monkeypatch.setenv("PANTHEON_RUNTIME_AUTH_MODE", "strict")
     monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", JWT_SECRET)
     monkeypatch.setenv("PANTHEON_RUNTIME_JWT_ISSUER", "pantheon-test-iss")
@@ -336,11 +336,12 @@ def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     persona_client = TestClient(persona_app)
 
-    # Seed ordinary enrolled persona-alpha with active harness + baseline daily snapshot.
+    gw.agents[1]["id"] = pid
+    # Seed ordinary enrolled persona with active harness + baseline daily snapshot.
     persona_owner.create(
         CreatePersonaRequest(
             actor_id="seed",
-            persona_id="persona-alpha",
+            persona_id=pid,
             name="Alpha",
             mandate="Quantitative daily research",
             lifecycle_state="draft",
@@ -348,18 +349,18 @@ def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         )
     )
     # Advance to paper_owner via direct record store seed (matches existing harness/P1-A tests).
-    raw_p = persona_owner._records.get("persona-alpha")
+    raw_p = persona_owner._records.get(pid)
     assert raw_p is not None
-    persona_owner._records.compare_and_set("persona-alpha", raw_p, {**raw_p, "lifecycle_state": "paper_owner"})
-    harness_owner.initialize("persona-alpha", HarnessSurface.model_validate(_baseline_harness_surface()), "seed")
+    persona_owner._records.compare_and_set(pid, raw_p, {**raw_p, "lifecycle_state": "paper_owner"})
+    harness_owner.initialize(pid, HarnessSurface.model_validate(_baseline_harness_surface()), "seed")
 
-    base_state = profile_owner.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    base_state = profile_owner.get_profile_state(persona_id=pid, tenant_id="tenant-alpha")
     base_rev = base_state["active_revision"]
     cap_owner.upsert(
         UpsertCapabilitySnapshotRequest(
             actor_id="seed",
             snapshot_id="snap-base-1",
-            persona_id="persona-alpha",
+            persona_id=pid,
             capabilities=["research_note"],
             effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
             effective_workflows=["persona_daily_cycle"],
@@ -5235,3 +5236,89 @@ def test_p03_round15_multi_grant_quarantine_preserves_verified_and_recovers(
                 "market_data_get_snapshot",
                 "research_run_backtest",
             }
+
+
+@pytest.mark.parametrize("transition", ["revoke", "rollback", "repair"])
+def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, transition):
+    """Exercise owner, immutable snapshot, Gateway and the broker's actual per-run offer."""
+    from integrations.openclaw.persona_agent_sync import PERSONA_NATIVE_AGENT_TOOL_PROFILE
+
+    pid = "persona-2448c7053e33ea48da47"
+    market = "market_data_get_snapshot"
+    expected = set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) | {market}
+    scope = dict(persona_id=pid, tenant_id="tenant-alpha")
+    write = dict(**scope, actor_id="admin-1")
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    env = _build_stack(tmp_path, monkeypatch, pid=pid)
+    owner = env["profile_owner"]
+    headers = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": scope["tenant_id"]}
+
+    def grant(tool, base):
+        body = _valid_tcr_body(requested_op=tool)
+        body.update(session_ref=f"agent:{pid}:openresponses-user:sess-1", run_ref=f"ptr-{tool}")
+        result = env["persona_client"].post(
+            f"/api/personas/{pid}/tool-capability-requests", json=body,
+            headers={**headers, "Idempotency-Key": f"req-{tool}"},
+        )
+        assert result.status_code == 201, result.text
+        req = result.json()
+        decision = req["governance_decision_id"]
+        assert _approve_in_governance(env, req, grant_scope=_make_grant_scope(req, tools=[tool])).status_code == 200
+        applied, _ = owner.apply_approved_decision(
+            **write, request_id=req["request_id"], decision_id=decision, expected_base_revision=base,
+        )
+        owner.sync_and_activate_revision(**write, revision_id=applied["revision_id"], decision_id=decision)
+        return applied, decision
+
+    r2, market_decision = grant(market, env["base_rev"])
+    if transition != "repair":
+        monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED")
+    r3, pricing_decision = grant("pricing_run_analytics", r2["revision_id"])
+    if transition == "rollback":
+        owner.rollback_to_safe_revision(**write, target_revision_id=r2["revision_id"], reason="drill")
+    else:
+        assert env["gov_client"].post(
+            f"/api/governance/approvals/{pricing_decision}/revoke",
+            json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+            headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "revoke-pricing"},
+        ).status_code == 200
+        owner.reconcile_revocation(**write, decision_id=pricing_decision)
+    r4 = owner.get_profile_state(**scope)["revisions"][-1]
+    if transition == "repair":
+        assert r4["revision_id"] == f"ptp-{pid}-r4:c25ccbf9b120"
+        assert set(r4["allowed_tools"]) == set(PERSONA_AGENT_TOOL_PROFILE["allow"]) | {market}
+        monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED")
+        owner.reconcile_pending_active_gateway_sync(**write)
+        owner.reconcile_pending_active_gateway_sync(**write)
+        assert owner.get_profile_state(**scope)["active_revision"] == f"ptp-{pid}-r5:f513417c7f6b"
+    else:
+        assert expected <= set(r3["allowed_tools"])
+        assert r4["revision_id"] == f"ptp-{pid}-r4:f513417c7f6b"
+    state = owner.get_profile_state(**scope)
+    active = state["revisions"][-1]
+    assert active["state"] == "effective" and active["gateway_sync"]["verified"]
+    assert set(active["allowed_tools"]) == expected
+    assert active["tool_search"] == {"mode": "tools"}
+    assert active["active_grants"] == r2["active_grants"]
+    assert active["active_grants"][market]["governance_decision_id"] == market_decision
+    assert pricing_decision in state["revoked_decisions"]
+    assert set(env["gw"].lookup(pid)["tools"]["allow"]) == expected
+
+    def capability(persona_id, **params):
+        res = env["persona_client"].get(
+            f"/api/personas/{persona_id}/action-capability", headers=headers,
+            params={"run_purpose": params["run_purpose"], "snapshot_id": params["snapshot_id"]},
+        )
+        assert res.status_code == 200
+        return res.json()
+
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="test", state_path=str(tmp_path / "broker.sqlite")),
+        agent_lookup=env["gw"].lookup, memory_get=lambda *a, **kw: {}, capability_get=capability,
+    )
+    run = broker.register_run(pid, "daily_cycle", "sess-1", tenant_id=scope["tenant_id"], snapshot_id=active["snapshot_id"])
+    record = broker.run_record(run["run_ref"])
+    assert record["profile_revision"] == state["active_revision"]
+    assert record["granted_tools"] == [market]
+    assert set(record["allowed_tools"]) == expected
