@@ -1190,6 +1190,25 @@ def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, An
     return entry, gov, tool_search
 
 
+def _desired_subagents(
+    current: Any, persona_id: str, tools: Any, profile_scope: str,
+) -> Optional[Dict[str, Any]]:
+    """``agents.list[].subagents`` with ``allowAgents`` owned here and every other field kept; None when empty.
+
+    OpenClaw 2026.7.1 lets ``sessions_spawn`` target only the requester itself unless ``allowAgents`` names
+    the agent, so an ordinary persona that ends up with the tool names its own research child and nothing else.
+    """
+    out = {k: v for k, v in current.items() if k != "allowAgents"} if isinstance(current, Mapping) else {}
+    policy = tools if isinstance(tools, Mapping) else {}
+    if (
+        profile_scope == "ordinary"
+        and "sessions_spawn" in (policy.get("allow") or [])
+        and not {"sessions_spawn", "*"} & set(policy.get("deny") or [])
+    ):
+        out["allowAgents"] = [research_child_agent_id(persona_id)]
+    return out or None
+
+
 def _converge_top_level_tool_search(run: CliRunner) -> Optional[str]:
     try:
         current = _read_gateway_json(run, "tools.toolSearch")
@@ -1307,9 +1326,14 @@ def _reconcile_agent_model_policy(
     legacy_inline = any(k in target for k in GOVERNANCE_METADATA_KEYS) or (
         isinstance(target.get("tools"), Mapping) and "toolSearch" in target["tools"]
     )
+    desired_subagents = _desired_subagents(
+        target.get("subagents"), spec.persona_id,
+        entry_extra["tools"] if want_tools else target.get("tools"), profile_scope,
+    )
     entry_ok = (
         not legacy_inline
         and target.get("model") == desired_policy
+        and (target.get("subagents") or None) == desired_subagents
         and all(target.get(key) == value for key, value in entry_extra.items())
     )
     if not entry_ok:
@@ -1319,6 +1343,9 @@ def _reconcile_agent_model_policy(
             target["tools"].pop("toolSearch", None)
         target["model"] = desired_policy
         target.update(entry_extra)
+        target.pop("subagents", None)
+        if desired_subagents is not None:
+            target["subagents"] = desired_subagents
     if swept or not entry_ok:
         set_proc = run([
             "openclaw", "config", "set", "agents.list",
