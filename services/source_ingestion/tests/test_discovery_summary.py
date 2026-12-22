@@ -841,3 +841,43 @@ def test_data_needs_are_tenant_market_scoped_ordered_capped_and_never_zero_when_
     assert section["market_unattributed"] == {"market_not_declared": 1}
     assert "legacy" not in json.dumps(section) and "no_tenant" not in json.dumps(section)
     assert read("t2")["by_market"]["TW"]["datasets"] == [{"dataset": "other", "cards": 1}]
+
+
+def test_replay_closed_item_splits_real_rejections_from_misjudgments():
+    from services.source_ingestion.discovery_summary import replay_closed_item as replay
+
+    alias_card = {"signal_inputs": ["close", "tw_price_daily.volume"]}
+    bad_card = {"signal_inputs": ["not a field"]}
+    assert replay("hypothesis_needs_data: unparsable_signal_input", alias_card)["class"] == "system_misjudgment"
+    assert replay("hypothesis_needs_data: unparsable_signal_input", bad_card)["class"] == "real_rejection"
+    assert replay("hypothesis_needs_data: unparsable_signal_input")["class"] == "indeterminate"
+    assert replay("hypothesis_needs_data: tw_price_daily.close")["class"] == "system_misjudgment"
+    assert replay("hypothesis_needs_data: tw_unlisted_orders")["class"] == "real_rejection"
+    assert replay("hypothesis_extraction_failed: invalid_schema: x")["class"] == "indeterminate"
+    assert replay("no_hypothesis: model_abstained", model_called=True)["class"] == "real_rejection"
+    # Existing sector card lacking tw_sector_flows.net_inflow is a correct needs_data close.
+    sector = {"signal_inputs": [], "testability": "needs_data:tw_sector_flows",
+              "screen_idea": {"signal_inputs": [{"dataset": "tw_sector_flows", "field": "net_inflow"}]}}
+    assert replay("hypothesis_needs_data: tw_sector_flows", sector)["class"] == "real_rejection"
+    assert replay("hypothesis_needs_data: tw_sector_flows")["class"] == "indeterminate"
+    assert replay("hypothesis_needs_data: tw_sector_flows.net_inflow")["class"] == "real_rejection"
+    # no_text with a recorded model call is a model verdict; without a record the class is unknown.
+    assert replay("no_hypothesis: no_text", model_called=True)["class"] == "real_rejection"
+    assert "model call" not in replay("no_hypothesis: no_text", model_called=True)["why"]
+    assert replay("no_hypothesis: no_text")["class"] == "indeterminate"
+    assert "before any model call" in replay("no_hypothesis: no_text", model_called=False)["why"]
+    assert replay("l2_irrelevant: no_finance_signal")["class"] == "real_rejection"
+    assert replay("something_new")["class"] == "indeterminate"
+
+
+def test_replay_merges_close_reason_card_and_compile_outcome():
+    from services.source_ingestion.discovery_summary import replay_closed_item as replay
+
+    card = {"signal_inputs": ["tw_price_daily.close"], "testability": "testable"}
+    for reason in ("hypothesis_needs_data: tw_unlisted_orders",
+                   "hypothesis_needs_data: tw_price_daily.no_such_field"):
+        assert replay(reason, card)["class"] == "real_rejection"
+    outcome = {"status": "needs_data", "dataset": "tw_unlisted_orders"}
+    assert replay("hypothesis_needs_data: tw_price_daily", card, compile_outcome=outcome)["class"] == "real_rejection"
+    assert replay("hypothesis_needs_data: tw_price_daily", card)["class"] == "indeterminate"
+    assert replay("hypothesis_needs_data: tw_price_daily.close", card)["class"] == "system_misjudgment"

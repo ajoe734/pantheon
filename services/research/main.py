@@ -1525,7 +1525,7 @@ def list_tasks(
     tasks = _source_rows(records) + _list_collector_query_plan_tasks(_source_rows(plans))
     if expected is not None:
         _check_source_rows(expected, tasks, "task_id")
-    if authorization is not None or x_tenant_id is not None:
+    if authorization is not None:
         tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
         owners = [(task, _row_owner_tenant(task, "task_id")) for task in tasks]
         mine = [task for task, owner in owners if owner == tenant_id]
@@ -4487,7 +4487,7 @@ def list_runs(
     (verified bearer bound to ``X-Tenant-Id``), newest first by (created_at, run_id), as
     ``{items, count, limit, order, next_cursor}``; only runs stamped with the tenant.
     """
-    authenticated = authorization is not None or x_tenant_id is not None
+    authenticated = authorization is not None
     if limit is None and not cursor and not task_id and not status:
         try:
             records = store.run_snapshot()

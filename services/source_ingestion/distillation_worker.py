@@ -47,6 +47,8 @@ from services.source_ingestion.seed_materializer import (
 from services.source_ingestion.hypothesis_card import (
     DAILY_CAP_REACHED,
     COMPILER_ONLY_DEFECTS,
+    COMPILER_UNPARSABLE_ALIAS_DEFECT,
+    UNPARSABLE_SIGNAL_INPUT,
     COMPILER_NULL_EMPTY_MARKET_DEFECT,
     ExtractionOutcome,
     FIXED_DEFECT_REATTEMPT_OUTCOMES,
@@ -166,6 +168,10 @@ def _untried_fixed_defect(reason: str | None, history: Mapping[str, float]) -> F
     """One shared rule for skipped rows and dead letters, including legacy flags."""
     defect = fixed_defect_for_skip_reason(reason)
     return defect if defect is not None and defect.code not in history else None
+
+
+NO_MODEL_CALL_REASON = "no_hypothesis_not_called"
+NO_HYPOTHESIS_REUSED_REASON = "no_hypothesis_reused"
 
 
 def _skip_code_sql(column: str = "skip_reason") -> str:
@@ -997,9 +1003,11 @@ class DistillationJobQueue:
         ).fetchone()
         if defect_idx is not None and (
             "no_hypothesis:%" not in str(defect_idx["sql"] or "")
+            or "no_hypothesis_reused:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_rejected:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_not_expressible:%" not in str(defect_idx["sql"] or "")
+            or "hypothesis_needs_data:%" not in str(defect_idx["sql"] or "")
             or "defect_reattempted" in str(defect_idx["sql"] or "")
         ):
             connection.execute("DROP INDEX IF EXISTS distillation_outbox_defect_reattempt_idx")
@@ -1024,9 +1032,11 @@ class DistillationJobQueue:
                WHERE status = 'skipped'
                  AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                       OR skip_reason LIKE 'no_hypothesis:%'
+                      OR skip_reason LIKE 'no_hypothesis_reused:%'
                       OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                       OR skip_reason LIKE 'hypothesis_rejected:%'
-                      OR skip_reason LIKE 'hypothesis_not_expressible:%')""",
+                      OR skip_reason LIKE 'hypothesis_not_expressible:%'
+                      OR skip_reason LIKE 'hypothesis_needs_data:%')""",
             # Exact (source_id, source_digest) readbacks (get/claim/due_tenants)
             # would otherwise scan the whole outbox for every lookup.
             """CREATE INDEX IF NOT EXISTS distillation_outbox_source_version_idx
@@ -3065,12 +3075,21 @@ class DistillationJobQueue:
                     if remaining_daily is not None and len(redriven) >= remaining_daily:
                         continue
                     digest = str(latest["source_digest"] or row["source_digest"] or "")
-                    has_card = (
-                        bool(digest)
-                        and ledger is not None
-                        and callable(getattr(ledger, "get_card", None))
-                        and ledger.get_card(source_id, digest) is not None
+                    stored_card = (
+                        ledger.get_card(source_id, digest)
+                        if digest and ledger is not None and callable(getattr(ledger, "get_card", None))
+                        else None
                     )
+                    has_card = stored_card is not None
+                    if defect is not None and defect.code == COMPILER_UNPARSABLE_ALIAS_DEFECT:
+                        # Reclaim only a proven alias misjudgment: the exact sentinel reason AND a retained
+                        # card whose signal_inputs now read cleanly. Truly unparsable inputs stay closed.
+                        from services.source_ingestion.hypothesis_card import signal_input_missing_datasets
+
+                        if (str(reason_text or "").strip() != "hypothesis_needs_data: unparsable_signal_input"
+                                or stored_card is None
+                                or UNPARSABLE_SIGNAL_INPUT in signal_input_missing_datasets(stored_card)):
+                            continue
                     if defect is not None and defect.code in COMPILER_ONLY_DEFECTS and not has_card:
                         continue
                     needed_step = "compile" if has_card else "extraction"
@@ -3180,9 +3199,11 @@ class DistillationJobQueue:
                      WHERE pruned_at IS NULL
                        AND ((status = 'skipped' AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                             OR skip_reason LIKE 'no_hypothesis:%'
+                            OR skip_reason LIKE 'no_hypothesis_reused:%'
                             OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                             OR skip_reason LIKE 'hypothesis_rejected:%'
                             OR skip_reason LIKE 'hypothesis_not_expressible:%'
+                            OR skip_reason LIKE 'hypothesis_needs_data:%'
                             OR skip_reason LIKE 'l2_extraction_attempts_exhausted:%'))
                             OR (status = 'retry_wait' AND deferred_since IS NOT NULL
                                 AND last_error = 'attempts_deferred'))
@@ -3243,12 +3264,21 @@ class DistillationJobQueue:
                         ).fetchone()
                         if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
                             continue
-                    has_card = (
-                        bool(digest)
-                        and ledger is not None
-                        and callable(getattr(ledger, "get_card", None))
-                        and ledger.get_card(source_id, digest) is not None
+                    stored_card = (
+                        ledger.get_card(source_id, digest)
+                        if digest and ledger is not None and callable(getattr(ledger, "get_card", None))
+                        else None
                     )
+                    has_card = stored_card is not None
+                    if code == COMPILER_UNPARSABLE_ALIAS_DEFECT:
+                        # Reclaim only a proven alias misjudgment: the exact sentinel reason AND a retained
+                        # card whose signal_inputs now read cleanly. Truly unparsable inputs stay closed.
+                        from services.source_ingestion.hypothesis_card import signal_input_missing_datasets
+
+                        if (str(reason or "").strip() != "hypothesis_needs_data: unparsable_signal_input"
+                                or stored_card is None
+                                or UNPARSABLE_SIGNAL_INPUT in signal_input_missing_datasets(stored_card)):
+                            continue
                     if code in COMPILER_ONLY_DEFECTS:
                         # Never spend another card call for a compiler-only defect.
                         if not has_card:
@@ -4585,7 +4615,10 @@ class DistillationWorker:
                     return "deferred", DEFERRAL_EXTRACTION_UNAVAILABLE
                 if outcome.status == "unavailable":
                     self._tick_extractor_unavailable = True
-                elif outcome.status in ("card", "no_hypothesis", "rejected", "failed") and outcome.detail != "cached":
+                elif (outcome.status in ("card", "no_hypothesis", "rejected", "failed") and outcome.detail != "cached"
+                      and not (outcome.extra or {}).get("no_model_call")
+                      and "reused_event_id" not in (outcome.extra or {})):
+                    # Only a real model answer proves the extractor is reachable.
                     self._tick_extractor_answered = True
                 if outcome.card is None:
                     if outcome.status in (DEFERRAL_BUDGET_EXHAUSTED, DEFERRAL_ATTEMPTS_DEFERRED):
@@ -4620,6 +4653,13 @@ class DistillationWorker:
                         "admission_denied": "l2_admission_denied",
                         "failed": "hypothesis_extraction_failed",
                     }.get(outcome.status, "no_hypothesis")
+                    if reason == "no_hypothesis":
+                        # Classified from what the extractor did, never from free text:
+                        # a pre-call skip, a reused earlier answer, or a real model abstention.
+                        if (outcome.extra or {}).get("no_model_call"):
+                            reason = NO_MODEL_CALL_REASON
+                        elif "reused_event_id" in (outcome.extra or {}):
+                            reason = NO_HYPOTHESIS_REUSED_REASON
                     self._queue.mark_skipped(
                         job.job_id,
                         reason=f"{reason}: {outcome.detail}" if outcome.detail else reason,
