@@ -3950,11 +3950,12 @@ _BEARISH_LABELS = frozenset({"bearish", "bear", "negative", "short", "看空", "
 # SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222: official production time (Taipei, on the trade date) of the two
 # collector datasets whose rows are available from publication. Read 2026-12-22 on the TWSE data e-shop:
 # * index closes: "約於每一交易日14:00、15:30及17:30各產生一次", index columns included
-#   (https://eshop.twse.com.tw/zh/product/detail/cfec9a1470e448ec91bfde006db361e8);
+#   (https://eshop.twse.com.tw/zh/product/detail/cfec9a1470e448ec91bfde006db361e8). 14:00 is approximate ("約"), so the
+#   later conventional 14:30 label of the collected rows is used;
 # * T86: "於每一交易日18：00(不含鉅額)及20:00(含鉅額)各產生一次"
 #   (https://eshop.twse.com.tw/zh/product/detail/c4c87ac184e44896a05fcab5a9d544ec). The collected website report states
 #   that it includes block trades (鉅額), so 20:00 applies and not the collector's conventional 16:30 label.
-PUBLICATION_TIME_TAIPEI: dict[str, tuple[int, int]] = {TW_INDEX_DATASET: (14, 0), "tw_institutional_flow": (20, 0)}
+PUBLICATION_TIME_TAIPEI: dict[str, tuple[int, int]] = {TW_INDEX_DATASET: (14, 30), "tw_institutional_flow": (20, 0)}
 PUBLICATION_DATASET_OF_SOURCE: dict[str, str] = {
     "collector-tw-twse-index-breadth": TW_INDEX_DATASET,
     "collector-tw-twse-taiex-history": TW_INDEX_DATASET,
@@ -3967,7 +3968,7 @@ def publication_available_time(
 ) -> datetime | None:
     """Availability of one index or TWSE T86 row: its publication, never after the fetch that proves it existed.
 
-    The later of the row's event time and the official production time, bounded by the capture time. None when the
+    The later of the row's event time and ``PUBLICATION_TIME_TAIPEI``, bounded by the capture time. None when the
     row is not covered by the rule or its event time is not a usable publication time (another Taipei date, before
     the 13:30 close, after the capture): no time is invented.
     """

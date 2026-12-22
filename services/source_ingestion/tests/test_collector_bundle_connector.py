@@ -4363,7 +4363,7 @@ def test_news_item_availability_stays_the_capture_time(tmp_path):
 # SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222: index closes and TWSE T86 are available from publication.
 @pytest.mark.parametrize("source_id,dataset,event,capture,available", [
     ("collector-tw-twse-index-breadth", "tw_index_daily", "06:30", "2026-11-15T01:00", "2025-01-02T06:30"),
-    ("collector-tw-twse-taiex-history", "tw_index_daily", "05:45", "2026-11-15T01:00", "2025-01-02T06:00"),
+    ("collector-tw-twse-taiex-history", "tw_index_daily", "05:45", "2026-11-15T01:00", "2025-01-02T06:30"),
     ("collector-tw-twse-taiex-history", "tw_index_daily", "05:45", "2025-01-02T05:45", "2025-01-02T05:45"),
     ("collector-tw-twse-t86", "tw_institutional_flow", "08:30", "2026-11-11T09:00", "2025-01-02T12:00"),
     ("collector-tw-twse-t86", "tw_institutional_flow", "08:30", "2025-01-02T09:00", "2025-01-02T09:00"),
