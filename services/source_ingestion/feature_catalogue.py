@@ -122,7 +122,7 @@ DATASET_SPECS: tuple[DatasetSpec, ...] = (
     _ds("tw_index_daily", "tw_index_daily", "series", "daily", "date", 0,
         ("twse:MI_INDEX price indices via collector bundle", "twse:TAIEX/MI_5MINS_HIST via collector bundle"),
         "TWSE price index daily close (open/high/low where the source gives them), keyed by index name; "
-        "availability is first acquisition, never earlier"),
+        "each row is available from its recorded available_time, never earlier"),
     _ds("tw_market_breadth_daily", "tw_market_breadth_daily", "market", "daily", "date", 0,
         ("twse:MI_INDEX breadth table via collector bundle",),
         "TWSE advancers, decliners, limit and unchanged counts for the whole market and for stocks; "

@@ -1,0 +1,245 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222-DEV",
+  "development_for": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "review_independence": "Antigravity2 (Antigravity family) -> Claude (Claude family)",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "81289e693a",
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": true,
+  "untouched_paths": [
+    "services/source_ingestion/connectors/finmind_taiwan.py",
+    "services/source_ingestion/active_universe.py",
+    "services/source_ingestion/daily_bars_store.py",
+    "docs/operations/storage-manifest.json",
+    "services/source_ingestion/tests/test_finmind_fundamentals.py",
+    "services/source_ingestion/tests/test_active_universe.py"
+  ],
+  "original_worktree_check": {
+    "path": "/tmp/pantheon-worker-worktrees/pantheon/finmind-fundamentals-gate-coverage-20261222",
+    "branch": "task/FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222",
+    "head": "59e5268e3a",
+    "uncommitted_changes": false,
+    "reusable_uncommitted_work_found": false,
+    "note": "Original task worktree was clean at 59e5268e3a (ignored .orchestrator/worker-runtime/, .venv-pantheon/, services/__pycache__/ only). Nothing to carry over; this task starts cleanly from origin/dev (81289e693a)."
+  },
+  "formal_dispatch_path": [
+    "services/source_ingestion/active_universe.py: build_active_universe_job_fanout -> active_universe_ingest_job.v1 dict",
+    "services/source_ingestion/routers/catalog_controller.py: runtime.store.enqueue_frontier(..., job_parameters=job)",
+    "services/source_ingestion/scheduler.py: FrontierItem.job_parameters",
+    "services/source_ingestion/pipeline.py: configured_fetch(..., job_parameters=dict(item.job_parameters))",
+    "services/source_ingestion/configured.py: ConfiguredConnectorFetcher.fetch_batch(..., job_parameters=job_parameters)",
+    "services/source_ingestion/provider_adapters.py: execute_provider_owned_adapter(..., job_parameters=job_parameters) merges {**adapter_config, **fetch['request'], **job_parameters}",
+    "services/source_ingestion/provider_adapters.py: _finmind_fundamentals(adapter, request, trace_id)"
+  ],
+  "handoff_interface_for_original_task": {
+    "integration_hook_location": "services/source_ingestion/active_universe.py (rule/fanout job dict) and original task cursor state; FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222 resumes from the merged SHA of this PR to wire filer universe selection, cursor persistence/rotation, overall backfill budget checks, and hosted-shape gate coverage tests.",
+    "request_field": {
+      "name": "symbol_history_starts",
+      "location": "job_parameters.symbol_history_starts (merged into request in execute_provider_owned_adapter)",
+      "type": "object mapping symbol_or_code -> start date string",
+      "key_format": "Bare FinMind stock code (e.g. '2330') or venue-qualified symbol ('2330.TW', '2330.TWSE', '6488.TWO', '6488.TPEX'). Must be present in request.symbols with matching venue.",
+      "value_format": "'YYYY-MM' (normalized to 'YYYY-MM-01') or 'YYYY-MM-DD' (valid calendar date <= run_date).",
+      "default_behavior": "Symbols omitted from symbol_history_starts keep exact existing finmind_fundamental_windows(dataset, run_date) windows.",
+      "validation": "Fail-closed with SourceEvidenceError before any network call on non-object values, unknown symbols, venue mismatches, non-string/malformed dates, dates after run_date, or conflicting start dates across symbol aliases (e.g. '2330.TW' vs '2330.TWSE').",
+      "monthly_revenue_yoy_note": "Passing '2022-01' passes start_date='2022-01-01' straight to FinMind TaiwanStockMonthRevenue. If the original task requires non-null YoY for 2022-01 itself, it should pass '2021-01-01' for that symbol."
+    },
+    "max_records_behavior": "execute_provider_owned_adapter now honors FinMindTaiwanFundamentalsAdapter.max_records (500) as the default instead of the generic 100-row fallback, takes min(fetch.max_records, request.max_records) when explicitly provided, and fails closed on <= 0 or when len(rows) > max_records (zero records emitted).",
+    "refresh_coverage_contract": {
+      "status": "'complete' when every requested symbol produced >= 1 row, else 'partial' (if 0 rows across all symbols, raises SourceEvidenceError)",
+      "dataset": "normalized dataset name ('tw_monthly_revenue' | 'tw_financial_statement' | 'tw_valuation_bwibbu')",
+      "window_start": "min requested start date across symbols in this run",
+      "window_end": "run_date (ISO YYYY-MM-DD)",
+      "windows": "default finmind_fundamental_windows(dataset, run_date) list",
+      "requested_symbols": "ordered list of bare FinMind stock codes",
+      "covered_symbols": "bare stock codes with >= 1 normalized row",
+      "missing_symbols": "bare stock codes with 0 normalized rows",
+      "symbol_history_starts": "normalized {bare_code: 'YYYY-MM-DD'} overrides applied in this run",
+      "per_symbol": "map of bare_code -> {symbol_canonical, requested_start, requested_end, covered, row_count, earliest_event_time, latest_event_time, missing, optional missing_datasets}. Callers can inspect per_symbol[code] (including missing_datasets e.g. TaiwanStockBalanceSheet) before advancing the page cursor."
+    }
+  },
+  "write_run_rerun_reproduction_and_fix": {
+    "reproduction_before_fix": {
+      "tw_monthly_revenue": {
+        "input_rows_per_run": 3,
+        "runs": 2,
+        "normalized_files_count": 6,
+        "stored_row_count": 6,
+        "measure_depth_row_count": 6,
+        "distinct_event_dates": 3
+      },
+      "tw_financial_statement": {
+        "input_rows_per_run": 4,
+        "runs": 2,
+        "normalized_files_count": 8,
+        "stored_row_count": 8,
+        "measure_depth_row_count": 8,
+        "distinct_event_dates": 4
+      }
+    },
+    "fix_summary": "Added _drop_unchanged_fundamentals and _latest_stored_fundamental_hashes in MarketDataStorageWriter.write_run (guarded by in-process self._fundamentals_lock, zero new writers/files/locks on disk) for FUNDAMENTAL_DEDUP_DATASETS = {'tw_monthly_revenue', 'tw_financial_statement'}.",
+    "dedup_key": "(dataset_slug, canonical_symbol (.TW->.TWSE/.TWO->.TPEX), event_time[:10], canonical UTC available_time)",
+    "content_hash_excluded_volatile_fields": [
+      "ingest_time",
+      "ingest_run_id",
+      "fetched_at",
+      "observed_at",
+      "created_at",
+      "raw_ref",
+      "content_ref",
+      "refresh_coverage",
+      "ingest_job",
+      "as_of_date",
+      "body"
+    ],
+    "version_preservation_rule": "Identical content under the same key (including intra-batch duplicates and reruns with newer ingest_time/ingest_run_id) is skipped with 0 files/bytes written and counted in summary.skipped_unchanged_fundamentals_count (omitted when 0 to preserve existing summary shape). Content changes at the same available_time are written so the latest ingest_time wins (matching candidate_pool_market_feed._read_observations). Restatements at distinct available_time values are always written and kept chronologically. Non-fundamental datasets (including tw_valuation_bwibbu) are untouched.",
+    "after_fix_verified_by": "services/source_ingestion/tests/test_finmind_fundamentals_history_page.py"
+  },
+  "per_symbol_dataset_budget": {
+    "requests_per_symbol_per_run": {
+      "tw_monthly_revenue": 1,
+      "tw_financial_statement": 2,
+      "tw_financial_statement_datasets": [
+        "TaiwanStockFinancialStatements",
+        "TaiwanStockBalanceSheet"
+      ]
+    },
+    "measured_storage_5y_single_symbol_fixture": {
+      "tw_monthly_revenue": {
+        "row_count": 60,
+        "normalized_files": 60,
+        "raw_files": 60,
+        "normalized_bytes_total": 136324,
+        "normalized_bytes_per_row": 2272.1,
+        "raw_gz_bytes_total": 49804,
+        "raw_gz_bytes_per_row": 830.1,
+        "total_bytes_per_symbol": 186128,
+        "rerun_new_normalized_bytes": 0,
+        "rerun_new_raw_bytes": 0,
+        "rerun_skipped_rows": 60,
+        "rerun_raw_refs": 0,
+        "rerun_normalized_refs": 0
+      },
+      "tw_financial_statement": {
+        "row_count": 20,
+        "normalized_files": 20,
+        "raw_files": 20,
+        "normalized_bytes_total": 47904,
+        "normalized_bytes_per_row": 2395.2,
+        "raw_gz_bytes_total": 17787,
+        "raw_gz_bytes_per_row": 889.4,
+        "total_bytes_per_symbol": 65691,
+        "rerun_new_normalized_bytes": 0,
+        "rerun_new_raw_bytes": 0,
+        "rerun_skipped_rows": 20,
+        "rerun_raw_refs": 0,
+        "rerun_normalized_refs": 0
+      }
+    },
+    "shared_finmind_budget_reused": {
+      "ledger": "market_data_store/progress/finmind_request_budget.json (FinMindSharedRequestBudget)",
+      "account_limit_per_rolling_hour": 6000,
+      "broker_self_limit_per_rolling_hour": 2400,
+      "dedicated_broker_windows_weekdays_utc": [
+        "11:30Z",
+        "13:30Z"
+      ],
+      "kbar_1m_hourly_self_limit": 4500,
+      "source_refs": [
+        "services/source_ingestion/connectors/finmind_taiwan.py",
+        ".github/workflows/dev-tw-market-refresh.yml",
+        "docs/operations/storage-manifest.json"
+      ]
+    }
+  },
+  "runtime_budget": {
+    "cadence": "Existing Taiwan refresh runs only (daily_after_close, no new scheduler, timer, workflow, or writer). Identical reruns now write 0 files and 0 bytes.",
+    "count_at_hosted_scale": "Unchanged writer family: normalized/{tw_monthly_revenue,tw_financial_statement}/date=*/<run>.jsonl and raw/tw-finmind-*/{tw_monthly_revenue,tw_financial_statement}/date=*/<run>.jsonl.gz. Initial 5-year history per symbol creates 60 event-date partitions for monthly revenue and 20 for quarterly statements (shared run files when batched).",
+    "size": "Measured per-symbol 5-year fixture: tw_monthly_revenue 186,128 B/symbol (136,324 B normalized + 49,804 B raw gz; 2,272.1 B/row normalized + 830.1 B/row raw gz); tw_financial_statement 65,691 B/symbol (47,904 B normalized + 17,787 B raw gz; 2,395.2 B/row normalized + 889.4 B/row raw gz).",
+    "growth_per_day": "0 B/day on identical reruns (previously re-wrote full 2-year window every run). Incremental growth only on new monthly/quarterly publications or genuine provider revisions.",
+    "cap": "Per-run record cap enforced fail-closed by FinMindTaiwanFundamentalsAdapter.max_records (500, or stricter caller cap). Raw retention policy metadata: 2555 days (market-data://raw-retention/tw-finmind-7y).",
+    "cleanup": "Existing raw retention policy (2555d). No automated normalized retention sweeper currently registered for these two datasets; tracked as residual / pending serialized storage-manifest sync."
+  },
+  "proposed_storage_manifest_entries": [
+    {
+      "name": "normalized/tw_monthly_revenue/date=*/<run>.jsonl + raw/<connector>/tw_monthly_revenue/date=*/<run>.jsonl.gz (FinMind monthly revenue)",
+      "kind": "jsonl",
+      "owner": "market-data domain cb4f6795 / source_ingestion",
+      "task": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222-DEV",
+      "register_class": "RC2",
+      "writer": "MarketDataStorageWriter.write_run (_drop_unchanged_fundamentals) in services/source_ingestion/market_data_storage.py via existing tw-finmind-monthly-revenue refresh",
+      "bound_status": "unreviewed_pending_manifest_sync",
+      "cadence": "Existing daily_after_close Taiwan refresh runs; identical reruns write 0 files / 0 bytes",
+      "count_at_hosted_scale": "1 row per (symbol, month_end, available_time); 60 rows per symbol for 2022-01..2026-12",
+      "size": "Measured 2,272.1 B/row normalized + 830.1 B/row raw gz (186,128 B/symbol for 60 months); 0 B on rerun",
+      "growth_per_day": "0 B/day on unchanged reruns; ~3.1 KB per symbol per new monthly filing",
+      "cap": "Per-run max_records=500 fail-closed in provider_adapters.py; raw retention_days=2555 metadata; normalized sweeper not yet registered",
+      "cleanup": "Existing 2555d raw retention policy metadata; rerun dedup prevents unbounded duplicate writes",
+      "readers": [
+        "services/source_ingestion/candidate_pool_market_feed.py _read_observations",
+        "services/source_ingestion/market_data_storage.py measure_stored_history_depth"
+      ],
+      "bound_proof": {
+        "file": "services/source_ingestion/market_data_storage.py",
+        "contains": "FUNDAMENTAL_DEDUP_DATASETS = frozenset({\"tw_monthly_revenue\", \"tw_financial_statement\"})"
+      }
+    },
+    {
+      "name": "normalized/tw_financial_statement/date=*/<run>.jsonl + raw/<connector>/tw_financial_statement/date=*/<run>.jsonl.gz (FinMind quarterly statements)",
+      "kind": "jsonl",
+      "owner": "market-data domain cb4f6795 / source_ingestion",
+      "task": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222-DEV",
+      "register_class": "RC2",
+      "writer": "MarketDataStorageWriter.write_run (_drop_unchanged_fundamentals) in services/source_ingestion/market_data_storage.py via existing tw-finmind-quarterly-statements refresh",
+      "bound_status": "unreviewed_pending_manifest_sync",
+      "cadence": "Existing daily_after_close Taiwan refresh runs; identical reruns write 0 files / 0 bytes",
+      "count_at_hosted_scale": "1 row per (symbol, quarter_end, available_time); 20 rows per symbol for 2022-Q1..2026-Q4",
+      "size": "Measured 2,395.2 B/row normalized + 889.4 B/row raw gz (65,691 B/symbol for 20 quarters); 0 B on rerun",
+      "growth_per_day": "0 B/day on unchanged reruns; ~3.3 KB per symbol per new quarterly filing",
+      "cap": "Per-run max_records=500 fail-closed in provider_adapters.py; raw retention_days=2555 metadata; normalized sweeper not yet registered",
+      "cleanup": "Existing 2555d raw retention policy metadata; rerun dedup prevents unbounded duplicate writes",
+      "readers": [
+        "services/source_ingestion/candidate_pool_market_feed.py _read_observations",
+        "services/source_ingestion/market_data_storage.py measure_stored_history_depth"
+      ],
+      "bound_proof": {
+        "file": "services/source_ingestion/market_data_storage.py",
+        "contains": "FUNDAMENTAL_DEDUP_DATASETS = frozenset({\"tw_monthly_revenue\", \"tw_financial_statement\"})"
+      }
+    }
+  ],
+  "verification": {
+    "status": "passed",
+    "runs": [
+      {
+        "command": "PANTHEON_PY -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_market_data_storage.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_industry_classification_storage_guard.py",
+        "exit_code": 0,
+        "summary": "166 passed, 1 warning in 202.20s (0:03:22)"
+      },
+      {
+        "command": "PANTHEON_PY -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_history_page.py",
+        "exit_code": 0,
+        "summary": "23 passed in 4.53s",
+        "note": "Re-run after adding test_execute_provider_owned_adapter_rerun_across_run_dates_writes_no_duplicates."
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "category": "storage_manifest_sync_required",
+      "disposition": "Pending serialized storage-manifest sync task (manifest_sync_required=true); docs/operations/storage-manifest.json was intentionally left untouched because another task owns it."
+    },
+    {
+      "category": "original_task_followup",
+      "disposition": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222 remains responsible for filer universe selection from ListingState, rotating cursor persistence, overall backfill budget proof, and hosted-shape gate coverage tests."
+    },
+    {
+      "category": "point_in_time_restatement_lookahead",
+      "disposition": "value_revision=provider_latest_revision_not_first_release restatement look-ahead risk is already tracked in docs/operations/problem-register.md RC2; unchanged by this task."
+    }
+  ]
+}

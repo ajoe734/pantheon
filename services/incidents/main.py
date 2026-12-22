@@ -100,6 +100,7 @@ from services.foundation.reliable_delivery import (
     ReliableOutboxRecord,
     ReliableOutboxStore,
     reconcile_prepared,
+    sweep_locked_stale_temp_siblings,
 )
 from services.foundation.serialization import sha256_checksum
 from services.foundation.outbox import describe_exception
@@ -1186,9 +1187,35 @@ async def incidents_outbox_loop():
             log.exception("Error in incidents outbox delivery loop: %s", exc)
         await asyncio.sleep(_nonnegative_float_env("INCIDENTS_OUTBOX_POLL_SECONDS", 2.0))
 
+def sweep_legacy_store_stale_temps(data_dir: str | Path | None = None) -> List[Path]:
+    """Remove stale temp siblings for incident JSON stores under their existing locks."""
+    root = Path(data_dir) if data_dir is not None else Path(DATA_DIR)
+    removed: List[Path] = []
+    targets = (
+        (root / "incidents_outbox.json", ()),
+        (root / "incidents.json", ()),
+        (root / "delivered_suggestions.json", ("delivered_suggestions.tmp",)),
+        (root / "downstream_pending_work.json", ("downstream_pending_work.tmp",)),
+    )
+    for target, legacy_names in targets:
+        try:
+            removed.extend(
+                sweep_locked_stale_temp_siblings(
+                    target,
+                    lock_path=target.with_name(f".{target.name}.lock"),
+                    keep_newer=True,
+                    legacy_names=legacy_names,
+                )
+            )
+        except OSError as exc:
+            log.warning("Failed sweeping stale temp siblings for %s: %s", target, exc)
+    return removed
+
+
 @app.on_event("startup")
 def start_incidents_outbox_worker():
     _wire_canonical_performance_subscriber()
+    sweep_legacy_store_stale_temps()
     import sys
     if "pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):
         return

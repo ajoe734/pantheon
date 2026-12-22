@@ -2186,3 +2186,111 @@ def test_missing_action_names_top_level_path(root):
     res = run(root)
     blob = json.dumps(res)
     assert res["verdict"] != "passed" and "decision.json:action" in blob and "metadata.action" not in blob
+
+
+def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_path):
+    from services.source_ingestion.intraday_reconcile import (
+        BASIS_CLOSING_REPORT,
+        ClosingReportRow,
+    )
+
+    day = "2026-12-15"
+    sym = SYMBOL
+    cr_vol = Decimal(271 * 100 * 1000)
+    off_vol = Decimal(30_000_000)
+    cr_sha = hashlib.sha256(f"cr-{sym}-{day}".encode()).hexdigest()
+    off_sha = hashlib.sha256(f"off-{sym}-{day}".encode()).hexdigest()
+    cr_avail = datetime.fromisoformat(f"{day}T06:49:00+00:00")
+    off_avail = datetime.fromisoformat(f"{day}T06:30:00+00:00")
+    now = datetime.fromisoformat(f"{day}T17:00:00+00:00")
+
+    def make_store(name):
+        s_root = tmp_path / name
+        st_obj = IntradayStore(s_root, usage_fn=lambda _: SimpleNamespace(free=10**13), clock=lambda: now)
+        raw_rows = [
+            {"stock_id": sym, "date": day, "minute": b["bar_start"][11:19],
+             "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]}
+            for b in bars(sym, day)
+        ]
+        envelope = {
+            "dataset": "TaiwanStockKBar", "symbol": sym, "session_date": day,
+            "fetched_at": f"{day}T08:00:00Z", "response_content_hash": _stable_hash({"rows": raw_rows}),
+            "raw_row_count": len(raw_rows), "raw_rows": raw_rows,
+        }
+        st_obj.put_symbol_day(sym, day, bars(sym, day), raw_envelope=envelope)
+        off_row = OfficialRow(
+            sym, day, Decimal("100.0"), Decimal("110.0"), Decimal("95.0"), Decimal("104.0"),
+            off_vol, off_avail,
+            {"path": f"date={day}/official.jsonl", "line": 1, "line_sha256": off_sha, "source_id": "tw-official"},
+            market="TWSE", market_claims=("TWSE",),
+        )
+        cr_row = ClosingReportRow(
+            symbol=sym, date=day, volume=cr_vol, market="TWSE", available_at=cr_avail, captured_at=cr_avail,
+            ref={
+                "path": f"date={day}/collector.jsonl", "line": 1, "line_sha256": cr_sha,
+                "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}",
+                "collector_source_id": "collector-tw-twse-price-history",
+                "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261215",
+                "bundle_sha256": "a" * 64,
+                "bundle_run_id": f"close-{day}-1440",
+            },
+            market_claims=("TWSE",),
+            bundle_run_id=f"close-{day}-1440",
+        )
+        evening_row = ClosingReportRow(
+            symbol=sym, date=day, volume=off_vol, market="TWSE",
+            available_at=datetime.fromisoformat(f"{day}T12:17:00+00:00"),
+            captured_at=datetime.fromisoformat(f"{day}T12:17:00+00:00"),
+            ref={
+                "path": f"date={day}/collector.jsonl", "line": 2,
+                "line_sha256": hashlib.sha256(f"ev-{sym}-{day}".encode()).hexdigest(),
+                "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}:ev",
+                "collector_source_id": "collector-tw-twse-price-history",
+                "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261215",
+                "bundle_sha256": "e" * 64,
+                "bundle_run_id": f"run-{day}T121700Z",
+            },
+            market_claims=("TWSE",),
+            bundle_run_id=f"run-{day}T121700Z",
+        )
+        res = reconcile_symbol_day(
+            st_obj, OfficialDaily([off_row], [day], closing_reports=[cr_row, evening_row]), sym, day, CFG, clock=lambda: now
+        )
+        assert res.outcome == "pass"
+        return s_root, st_obj
+
+    ok_root, ok_store = make_store("pos")
+    rows = probe.day_rows(ok_store, sym, day, now)
+    assert len(rows) == 271
+
+    mutations = [
+        ("official_true", lambda vb: vb.__setitem__("closing_report_official", True), "volume_basis_invalid"),
+        ("provisional_false", lambda vb: vb.__setitem__("closing_report_provisional", False), "volume_basis_invalid"),
+        ("market_mismatch", lambda vb: vb.__setitem__("closing_report_market", "TPEX"), "component_market_unbound_or_mismatch"),
+        ("after_reconciled", lambda vb: vb.__setitem__("closing_report_available_at", f"{day}T17:00:01Z"), "component_after_reconciled"),
+        ("missing_captured_at", lambda vb: vb.pop("closing_report_captured_at"), "invalid_or_missing_time"),
+        ("next_day_capture", lambda vb: vb.update(closing_report_captured_at="2026-12-16T02:00:00Z", closing_report_available_at="2026-12-16T02:00:00Z"), "closing_report_not_same_day"),
+        ("taipei_midnight_rollover", lambda vb: vb.update(closing_report_captured_at=f"{day}T16:00:00Z", closing_report_available_at=f"{day}T16:00:00Z"), "closing_report_not_same_day"),
+        ("prev_day_capture", lambda vb: vb.update(closing_report_captured_at="2026-12-14T06:49:00Z"), "closing_report_not_same_day"),
+        ("captured_after_available", lambda vb: vb.update(closing_report_captured_at=f"{day}T07:00:00Z", closing_report_available_at=f"{day}T06:49:00Z"), "volume_basis_invalid"),
+        ("vol_mismatch", lambda vb: vb.update(closing_report_volume="1000", comparable_volume="1000"), "official_minute_contradiction:volume_outside_tolerance"),
+        ("missing_bundle_sha", lambda vb: vb["closing_report_ref"].pop("bundle_sha256"), "missing_native_source_refs"),
+        ("missing_bundle_run_id", lambda vb: vb["closing_report_ref"].pop("bundle_run_id"), "missing_native_source_refs"),
+        ("empty_bundle_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", ""), "missing_native_source_refs"),
+        ("evening_bundle_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", f"run-{day}T121700Z"), "closing_report_not_close_capture"),
+        ("backfill_bundle_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", f"backfill-{day}"), "closing_report_not_close_capture"),
+        ("wrong_date_close_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", "close-2026-12-14-1440"), "closing_report_not_close_capture"),
+        ("malformed_close_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", f"close-{day}"), "closing_report_not_close_capture"),
+        ("http_endpoint", lambda vb: vb["closing_report_ref"].__setitem__("exchange_endpoint", "http://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"), "volume_basis_invalid"),
+        ("reuse_official_sha", lambda vb: vb["closing_report_ref"].__setitem__("line_sha256", off_sha), "official_source_ref_conflict"),
+    ]
+    for tag, mut, want_reason in mutations:
+        s_root, st_obj = make_store(tag)
+        rec_p = s_root / probe.RECONCILED_DIR / day / f"{sym}.json"
+        rec_obj = json.loads(rec_p.read_text(encoding="utf-8"))
+        assert rec_obj["source_refs"]["volume_basis"]["basis"] == BASIS_CLOSING_REPORT
+        mut(rec_obj["source_refs"]["volume_basis"])
+        rec_p.write_text(json.dumps(rec_obj), encoding="utf-8")
+        with pytest.raises(probe.Unproven) as exc:
+            probe.day_rows(st_obj, sym, day, now)
+        assert exc.value.code == want_reason, (tag, exc.value.code)

@@ -148,3 +148,242 @@ def test_helper_never_removes_real_file_or_directories(tmp_path):
     (tmp_path / f".s.json.{HEX}.tmp").mkdir()
     assert sweep_stale_temp_siblings(path, keep_newer=True) == []
     assert path.read_text() == "{}"
+
+
+def test_incidents_legacy_outbox_startup_sweep(tmp_path, caplog, monkeypatch):
+    import logging
+
+    monkeypatch.setenv("INCIDENTS_DATA_DIR", str(tmp_path / "inc_main_boot"))
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "http://runtime-manager.invalid")
+    from services.incidents import main as incidents_main
+
+    outbox = tmp_path / "incidents_outbox.json"
+    outbox.write_text("{}")
+    old_named = _leftover(outbox, ".incidents_outbox.json.58ihahrj.tmp", older=True)
+    old_hex = _leftover(outbox, f".incidents_outbox.json.{HEX}.tmp", older=True)
+    newer = _leftover(outbox, f".incidents_outbox.json.{'a' * 32}.tmp", older=False)
+    with caplog.at_level(logging.WARNING, logger="services.foundation.reliable_delivery"):
+        removed = incidents_main.sweep_legacy_store_stale_temps(tmp_path)
+    assert set(removed) == {old_named, old_hex}
+    assert outbox.exists() and newer.exists()
+    assert str(old_named) in caplog.text and str(newer) in caplog.text
+
+
+def test_evolution_startup_sweep_removes_legacy_named_temps(tmp_path):
+    import importlib
+    import os
+
+    os.environ.setdefault("EVOLUTION_DATA_DIR", str(tmp_path / "evo_boot"))
+    os.environ.setdefault("INCIDENT_DATA_DIR", str(tmp_path / "inc_boot"))
+    evo_main = importlib.import_module("services.evolution.main")
+
+    evo_dir = tmp_path / "evolution"
+    evo_dir.mkdir()
+    decisions = evo_dir / "decisions.json"
+    decisions.write_text("{}")
+    inbox = evo_dir / "proposal_delivery_inbox.json"
+    inbox.write_text("{}")
+    programs = evo_dir / "programs.json"
+    programs.write_text("{}")
+
+    old_dec = _leftover(decisions, ".decisions.json.58ihahrj.tmp", older=True)
+    newer_dec = _leftover(decisions, ".decisions.json.gdh71twj.tmp", older=False)
+    old_inbox = _leftover(inbox, ".proposal_delivery_inbox.json.abcd1234.tmp", older=True)
+    old_prog = _leftover(programs, f".programs.json.{HEX}.tmp", older=True)
+
+    removed = evo_main.sweep_evolution_stale_temps(evo_dir)
+    assert set(removed) == {old_dec, old_inbox, old_prog}
+    assert decisions.exists() and inbox.exists() and programs.exists()
+    assert newer_dec.exists()
+    assert (evo_dir / ".decisions.json.lock").exists()
+    assert (evo_dir / ".programs.json.flock").exists()
+
+
+def test_deployment_startup_sweep_removes_pid_hex_outbox_lease_temps(tmp_path):
+    import importlib
+    import os
+
+    os.environ.setdefault("DEPLOYMENT_DATA_DIR", str(tmp_path / "dep_boot"))
+    dep_service = importlib.import_module("services.deployment.service")
+
+    gov_dir = tmp_path / "governance"
+    gov_dir.mkdir()
+    lease = gov_dir / "deployment_outbox_leases.json"
+    lease.write_text("{}")
+    empty_tmp = _leftover(lease, f".deployment_outbox_leases.json.1.{HEX}.tmp", older=True)
+    empty_tmp.write_text("")
+    _age(empty_tmp, lease.stat().st_mtime_ns - 10**9)
+    nonempty_tmp = _leftover(lease, f".deployment_outbox_leases.json.1.{'b' * 32}.tmp", older=True)
+    nonempty_tmp.write_bytes(b"x" * 1024)
+    _age(nonempty_tmp, lease.stat().st_mtime_ns - 10**9)
+    newer = _leftover(lease, f".deployment_outbox_leases.json.1.{'c' * 32}.tmp", older=False)
+
+    removed = dep_service.sweep_deployment_stale_temps(gov_dir)
+    assert set(removed) == {empty_tmp, nonempty_tmp}
+    assert lease.exists() and newer.exists()
+    assert (gov_dir / "deployment_outbox_leases.json.lock").exists()
+
+
+def test_reconciliation_drift_store_and_consumer_sweep_on_init(tmp_path):
+    import importlib.util
+    import sys
+    from unittest import mock
+
+    rd_dir = Path(__file__).resolve().parent.parent / "reconciliation-drift"
+    for entry in (str(rd_dir),):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+    def _load(mod_name: str):
+        spec = importlib.util.spec_from_file_location(f"rd_init_sweep_{mod_name}", rd_dir / f"{mod_name}.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    store_mod = _load("store")
+    consumer_mod = _load("consumer")
+
+    # 1. ReconciliationDriftStore JSON init sweeps legacy NamedTemporaryFile leftovers without writing
+    evals = tmp_path / "drift_evaluations.json"
+    evals.write_text("{}")
+    old_eval = _leftover(evals, ".drift_evaluations.json.g_lev0lp.tmp", older=True)
+    newer_eval = _leftover(evals, ".drift_evaluations.json.z1y2x3w4.tmp", older=False)
+    store_mod.ReconciliationDriftStore(tmp_path)
+    assert not old_eval.exists() and newer_eval.exists() and evals.exists()
+
+    # 2. PostgresReconciliationDriftStore init also sweeps legacy JSON leftovers
+    pg_dir = tmp_path / "pg_rd"
+    pg_dir.mkdir()
+    pg_evals = pg_dir / "drift_evaluations.json"
+    pg_evals.write_text("{}")
+    pg_old_eval = _leftover(pg_evals, ".drift_evaluations.json.g_lev0lp.tmp", older=True)
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=mock.MagicMock()):
+        store_mod.PostgresReconciliationDriftStore(pg_dir, dsn="postgresql://unused")
+    assert not pg_old_eval.exists() and pg_evals.exists()
+
+    # 3. ConsumerWorkerState init sweeps stale temp without writing
+    cstate = tmp_path / "consumer-worker-state.json"
+    cstate.write_text(json.dumps({"version": 2, "pending": {}, "dead_letters": {}, "completed": {}}))
+    old_cs = _leftover(cstate, ".consumer-worker-state.json.gdh71twj.tmp", older=True)
+    newer_cs = _leftover(cstate, ".consumer-worker-state.json.abcd1234.tmp", older=False)
+    consumer_mod.ConsumerWorkerState(cstate)
+    assert not old_cs.exists() and newer_cs.exists() and cstate.exists()
+
+
+def test_paper_fleet_reconciler_sweeps_retired_binding_temps_only(tmp_path):
+    from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+        PaperFleetReconciler,
+        _binding_state_filename,
+        paper_account_state_filename,
+    )
+
+    reconciler = PaperFleetReconciler(performance_state_root=str(tmp_path), poll_interval_seconds=999)
+    retired_name = "rb-f1a24f4787b54d8285ebd7426e6c2f71-b3128d498c84.json"
+    retired_outbox = tmp_path / f"{retired_name}.lifecycle-outbox.json"
+    retired_outbox.write_text("{}")
+    old_retired_tmp = _leftover(retired_outbox, f"{retired_outbox.name}.{HEX}.tmp", older=True)
+    newer_retired_tmp = _leftover(retired_outbox, f"{retired_outbox.name}.{'d' * 32}.tmp", older=False)
+
+    active_binding = {
+        "binding_id": "rb-active",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "capital_pool_id": "pool-1",
+        "persona_capital_binding_id": "pcb-1",
+        "runtime_id": "rt-1",
+        "artifact_id": "art-1",
+        "artifact_version": "1",
+        "plan_id": "plan-1",
+    }
+    active_outbox = tmp_path / f"{_binding_state_filename('rb-active')}.lifecycle-outbox.json"
+    active_outbox.write_text("{}")
+    active_tmp = _leftover(active_outbox, f"{active_outbox.name}.{HEX}.tmp", older=True)
+
+    acct_file = tmp_path / paper_account_state_filename(active_binding)
+    acct_file.write_text("{}")
+    acct_tmp = _leftover(acct_file, f"{acct_file.name}.{HEX}.tmp", older=True)
+
+    removed = reconciler._sweep_inactive_binding_stale_temps(
+        desired_bindings={"rb-active": active_binding},
+        active_ids={"rb-active"},
+    )
+    assert removed == [old_retired_tmp]
+    assert not old_retired_tmp.exists()
+    assert retired_outbox.exists()
+    assert newer_retired_tmp.exists()
+    assert active_tmp.exists()
+    assert acct_tmp.exists()
+
+
+def test_removal_report_visible_at_default_log_level_in_deployment_and_drift(tmp_path):
+    """deployment and reconciliation-drift never call basicConfig; removals must log at WARNING."""
+    import subprocess
+    import sys
+
+    # 1. services/deployment/service.py
+    gov_dir = tmp_path / "governance"
+    gov_dir.mkdir()
+    lease = gov_dir / "deployment_outbox_leases.json"
+    lease.write_text("{}")
+    lease_tmp = _leftover(lease, f".deployment_outbox_leases.json.1.{HEX}.tmp", older=True)
+    lease_payload = "lease-stale"
+    lease_tmp.write_text(lease_payload)
+    _age(lease_tmp, lease.stat().st_mtime_ns - 10**9)
+
+    dep_code = (
+        "import logging, os\n"
+        f"os.environ.setdefault('DEPLOYMENT_DATA_DIR', {str(tmp_path / 'dep_boot')!r})\n"
+        "import services.deployment.service as dep_service\n"
+        "assert logging.getLogger().handlers == []\n"
+        "assert logging.getLogger().getEffectiveLevel() == logging.WARNING\n"
+        f"removed = dep_service.sweep_deployment_stale_temps({str(gov_dir)!r})\n"
+        f"assert [str(p) for p in removed] == [{str(lease_tmp)!r}]\n"
+    )
+    dep_proc = subprocess.run([sys.executable, "-c", dep_code], text=True, capture_output=True, check=False)
+    assert dep_proc.returncode == 0, dep_proc.stderr
+    assert not lease_tmp.exists()
+    assert str(lease_tmp) in dep_proc.stderr
+    assert f"({len(lease_payload)} bytes)" in dep_proc.stderr
+
+    # 2. services/reconciliation-drift/store.py and consumer.py
+    rd_dir = Path(__file__).resolve().parent.parent / "reconciliation-drift"
+    drift_data = tmp_path / "drift"
+    drift_data.mkdir()
+    evals = drift_data / "drift_evaluations.json"
+    evals.write_text("{}")
+    eval_tmp = _leftover(evals, ".drift_evaluations.json.g_lev0lp.tmp", older=True)
+    eval_payload = "eval-stale-data"
+    eval_tmp.write_text(eval_payload)
+    _age(eval_tmp, evals.stat().st_mtime_ns - 10**9)
+
+    cstate = drift_data / "consumer-worker-state.json"
+    cstate.write_text(json.dumps({"version": 2, "pending": {}, "dead_letters": {}, "completed": {}}))
+    cs_tmp = _leftover(cstate, ".consumer-worker-state.json.gdh71twj.tmp", older=True)
+    cs_payload = "consumer-stale"
+    cs_tmp.write_text(cs_payload)
+    _age(cs_tmp, cstate.stat().st_mtime_ns - 10**9)
+
+    rd_code = (
+        "import importlib.util, logging, sys\n"
+        f"rd_dir = {str(rd_dir)!r}\n"
+        "sys.path.insert(0, rd_dir)\n"
+        "def load(name):\n"
+        "    spec = importlib.util.spec_from_file_location(f'rd_def_{name}', f'{rd_dir}/{name}.py')\n"
+        "    mod = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[spec.name] = mod\n"
+        "    spec.loader.exec_module(mod)\n"
+        "    return mod\n"
+        "store_mod = load('store')\n"
+        "consumer_mod = load('consumer')\n"
+        "assert logging.getLogger().handlers == []\n"
+        "assert logging.getLogger().getEffectiveLevel() == logging.WARNING\n"
+        f"store_mod.ReconciliationDriftStore({str(drift_data)!r})\n"
+        f"consumer_mod.ConsumerWorkerState({str(cstate)!r})\n"
+    )
+    rd_proc = subprocess.run([sys.executable, "-c", rd_code], text=True, capture_output=True, check=False)
+    assert rd_proc.returncode == 0, rd_proc.stderr
+    assert not eval_tmp.exists() and not cs_tmp.exists()
+    assert str(eval_tmp) in rd_proc.stderr and f"({len(eval_payload)} bytes)" in rd_proc.stderr
+    assert str(cs_tmp) in rd_proc.stderr and f"({len(cs_payload)} bytes)" in rd_proc.stderr

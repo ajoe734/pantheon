@@ -73,7 +73,11 @@ import fcntl
 from services.execution.lean_runtime.paper_runtime import (
     _extract_verified_bridge, paper_account_identity, paper_account_state_filename,
 )
-from services.foundation.reliable_delivery import atomic_write_text, sweep_stale_temp_siblings
+from services.foundation.reliable_delivery import (
+    atomic_write_text,
+    sweep_locked_stale_temp_siblings,
+    sweep_stale_temp_siblings,
+)
 from services.runtime_auth import RuntimeManagerAuthConfig, resolve_runtime_manager_auth
 
 from services.execution.market_snapshot_admission import (
@@ -96,6 +100,9 @@ log = logging.getLogger(__name__)
 # Pool safe modes in which runtime-manager allows paused -> active; mirrors
 # runtime_manager.service._FORWARD_DEPLOY_ALLOWED_SAFE_MODES.
 _RESUME_ALLOWED_SAFE_MODES = frozenset({"normal", "normal_restored"})
+_RETIRED_BINDING_STORE_RE = re.compile(
+    r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json(?:\.lifecycle-outbox\.json(?:\.member-books\.json)?)?$"
+)
 
 _LOOP_CONTROLLER_NAME = "paper-fleet-reconciler"
 _LOOP_DEFAULT_ID = "capital_pool_execution"
@@ -786,6 +793,7 @@ class PaperFleetReconciler:
         self._monitoring_session_store_path = Path(store_path) if store_path else None
         if self._monitoring_session_store_path is not None:
             sweep_stale_temp_siblings(self._monitoring_session_store_path)
+        self._inactive_temp_sweep_fence: Optional[int] = None
         stale_after = (
             monitoring_heartbeat_stale_after_seconds
             if monitoring_heartbeat_stale_after_seconds is not None
@@ -1290,13 +1298,21 @@ class PaperFleetReconciler:
                             reason="binding no longer in fleet desired state",
                         )
 
+                active_worker_ids = {
+                    bid for bid, w in self._workers.items()
+                    if w.status != "stopped"
+                    and (w.process is None or w.process.poll() is None)
+                }
                 self._cleanup_retired_state_files(
-                    raw_excluded, desired_ids=set(desired), active_ids={
-                        bid for bid, w in self._workers.items()
-                        if w.status != "stopped"
-                        and (w.process is None or w.process.poll() is None)
-                    },
+                    raw_excluded, desired_ids=set(desired), active_ids=active_worker_ids,
                 )
+                fence_key = self._fence_token if self._leader_store is not None else 0
+                if self._inactive_temp_sweep_fence != fence_key:
+                    self._inactive_temp_sweep_fence = fence_key
+                    self._sweep_inactive_binding_stale_temps(
+                        desired_bindings=desired,
+                        active_ids=active_worker_ids,
+                    )
                 self._last_error = None
                 self._publish_snapshot()
                 self._publish_loop_truth(desired)
@@ -1383,6 +1399,71 @@ class PaperFleetReconciler:
                         log.warning("retired state cleanup failed for %s", extra)
             removed_for.append(binding_id)
         return removed_for
+
+    def _sweep_inactive_binding_stale_temps(
+        self,
+        *,
+        desired_bindings: Dict[str, Dict[str, Any]],
+        active_ids: Set[str],
+    ) -> List[Path]:
+        """Sweep stale temp siblings for retired/inactive per-binding JSON files.
+
+        Runs once per leadership epoch over a single non-recursive scandir of
+        ``_performance_state_root``. Active/desired bindings and shared
+        ``paper-account-*`` ledgers are never touched; temps newer than the real
+        file are kept and reported by ``sweep_stale_temp_siblings``.
+        """
+        root = self._performance_state_root
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            return []
+        regular_entries = []
+        for entry in entries:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    regular_entries.append(entry)
+            except OSError:
+                continue
+        tmp_names = [e.name for e in regular_entries if e.name.endswith(".tmp")]
+        if not tmp_names:
+            return []
+        active_targets: Set[str] = set()
+        for bid in set(desired_bindings) | set(active_ids):
+            base = _binding_state_filename(bid)
+            active_targets.add(base)
+            active_targets.add(f"{base}.lifecycle-outbox.json")
+            active_targets.add(f"{base}.lifecycle-outbox.json.member-books.json")
+        for binding in desired_bindings.values():
+            if isinstance(binding, dict):
+                try:
+                    active_targets.add(paper_account_state_filename(binding))
+                except (KeyError, ValueError, TypeError):
+                    continue
+        removed: List[Path] = []
+        for entry in regular_entries:
+            name = entry.name
+            if (
+                name in active_targets
+                or name.startswith(".")
+                or name.startswith("paper-account-")
+                or not _RETIRED_BINDING_STORE_RE.fullmatch(name)
+                or not any(name in t for t in tmp_names)
+            ):
+                continue
+            target = Path(entry.path)
+            if name.endswith(".member-books.json"):
+                removed.extend(
+                    sweep_locked_stale_temp_siblings(
+                        target,
+                        lock_path=target.with_name(f"{target.name}.lock"),
+                        keep_newer=True,
+                        nonblocking=True,
+                    )
+                )
+            else:
+                removed.extend(sweep_stale_temp_siblings(target, keep_newer=True))
+        return removed
 
     def _run_loop(self) -> None:
         while not self._shutdown.is_set():

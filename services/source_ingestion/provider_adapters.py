@@ -13,6 +13,7 @@ import json
 import math
 import os
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -129,7 +130,7 @@ def execute_provider_owned_adapter(
         **_mapping(fetch.get("request")),
         **_mapping(job_parameters),
     }
-    if isinstance(adapter, FinMindTaiwanKBarAdapter):
+    if isinstance(adapter, (FinMindTaiwanKBarAdapter, FinMindTaiwanFundamentalsAdapter)):
         # Honor both configured and caller caps without inheriting the generic
         # 100-row default or hiding an explicit zero behind a truthy fallback.
         limits = [int(value) for value in (fetch.get("max_records"), request.get("max_records")) if value is not None]
@@ -353,6 +354,78 @@ def _finmind_broker(
     )
 
 
+def _parse_symbol_history_starts(
+    raw: Any,
+    venues: Mapping[str, tuple[str, str]],
+    run_end: str,
+) -> dict[str, str]:
+    """Validate optional per-symbol history start overrides (``YYYY-MM`` or ``YYYY-MM-DD``).
+
+    Keys may be bare stock codes (``"2330"``) or venue-qualified symbols (``"2330.TW"`` /
+    ``"2330.TWSE"`` / ``"6488.TWO"`` / ``"6488.TPEX"``) and must belong to ``venues`` with a
+    matching venue. Returns ``{bare_code: "YYYY-MM-DD"}``.
+    """
+    if raw in (None, ""):
+        return {}
+    if not isinstance(raw, Mapping):
+        raise SourceEvidenceError("provider-owned adapter request.symbol_history_starts must be an object")
+    end_date = date.fromisoformat(str(run_end)[:10])
+    parsed: dict[str, str] = {}
+    for raw_symbol, raw_start in raw.items():
+        key = str(raw_symbol or "").strip().upper()
+        if not key:
+            raise SourceEvidenceError("provider-owned adapter request.symbol_history_starts contains an empty symbol key")
+        if "." in key:
+            resolved = finmind_fundamental_venues([key])
+            code, (venue, _) = next(iter(resolved.items()))
+            if code not in venues:
+                raise SourceEvidenceError(
+                    f"provider-owned adapter request.symbol_history_starts symbol {key!r} is not in requested symbols"
+                )
+            if venues[code][0] != venue:
+                raise SourceEvidenceError(
+                    f"provider-owned adapter request.symbol_history_starts symbol {key!r} venue {venue} "
+                    f"does not match requested venue {venues[code][0]}"
+                )
+        else:
+            code = key
+            if code not in venues:
+                raise SourceEvidenceError(
+                    f"provider-owned adapter request.symbol_history_starts symbol {key!r} is not in requested symbols"
+                )
+        if not isinstance(raw_start, str):
+            raise SourceEvidenceError(
+                f"provider-owned adapter request.symbol_history_starts[{raw_symbol!r}] must be a YYYY-MM or YYYY-MM-DD string"
+            )
+        text = raw_start.strip()
+        if len(text) == 7 and text[4] == "-" and text[:4].isdigit() and text[5:7].isdigit():
+            normalized = f"{text}-01"
+        elif len(text) == 10 and text[4] == "-" and text[7] == "-" and text[:4].isdigit() and text[5:7].isdigit() and text[8:10].isdigit():
+            normalized = text
+        else:
+            raise SourceEvidenceError(
+                f"provider-owned adapter request.symbol_history_starts[{raw_symbol!r}] must be YYYY-MM or YYYY-MM-DD, got {raw_start!r}"
+            )
+        try:
+            start_date = date.fromisoformat(normalized)
+        except ValueError as exc:
+            raise SourceEvidenceError(
+                f"provider-owned adapter request.symbol_history_starts[{raw_symbol!r}] is not a valid calendar date: {raw_start!r}"
+            ) from exc
+        if start_date > end_date:
+            raise SourceEvidenceError(
+                f"provider-owned adapter request.symbol_history_starts[{raw_symbol!r}]={normalized} is after run_date {end_date.isoformat()}"
+            )
+        existing = parsed.get(code)
+        if existing is not None and existing != normalized:
+            raise SourceEvidenceError(
+                f"provider-owned adapter request.symbol_history_starts has conflicting start dates for {code}: "
+                f"{existing} vs {normalized}"
+            )
+        parsed[code] = normalized
+    return parsed
+
+
 def _finmind_fundamentals(
     adapter: FinMindTaiwanFundamentalsAdapter,
     request: Mapping[str, Any],
@@ -376,8 +449,9 @@ def _finmind_fundamentals(
         raise SourceEvidenceError("provider-owned adapter request.symbols is required")
     venues = finmind_fundamental_venues(symbols)
     run_date = str(_require(request.get("run_date") or request.get("date"), "run_date"))
-    windows = finmind_fundamental_windows(dataset, run_date)
-    start, end = min(w[0] for w in windows), max(w[1] for w in windows)
+    default_windows = finmind_fundamental_windows(dataset, run_date)
+    default_end = max(w[1] for w in default_windows)
+    history_starts = _parse_symbol_history_starts(request.get("symbol_history_starts"), venues, default_end)
     names = [spec["dataset"], *([spec["companion_dataset"]] if spec.get("companion_dataset") else [])]
     supplied = _mapping(request.get("payloads")) if request.get("payloads") not in (None, "") else None
     fetcher = FinMindLiveFetcher(secret_ref_id=adapter.secret_ref_id)
@@ -385,14 +459,20 @@ def _finmind_fundamentals(
         raise FinMindCredentialError(f"missing credential at {adapter.secret_ref_id}")
     rows: list[dict[str, Any]] = []
     covered: list[str] = []
+    per_symbol: dict[str, dict[str, Any]] = {}
+    all_starts: list[str] = []
     for code in venues:
+        sym_windows = ((history_starts[code], default_end),) if code in history_starts else default_windows
+        sym_start = min(w[0] for w in sym_windows)
+        sym_end = max(w[1] for w in sym_windows)
+        all_starts.append(sym_start)
         if supplied is not None:
             payloads = {name: [r for r in _rows_of(supplied.get(name)) if str(r.get("stock_id")) == code] for name in names}
         else:
             payloads = {}
             for name in names:
                 merged: dict[str, Mapping[str, Any]] = {}
-                for w_start, w_end in windows:
+                for w_start, w_end in sym_windows:
                     try:
                         fetched, _ = fetcher.fetch_dataset(name, symbol=code, start_date=w_start, end_date=w_end)
                     except FinMindCredentialError:
@@ -404,10 +484,28 @@ def _finmind_fundamentals(
                 payloads[name] = list(merged.values())
         symbol_rows = adapter.rows_from_payloads(
             dataset, payloads, symbols=[venues[code][1]], ingest_time=request.get("ingest_time"))
+        missing_datasets = [name for name in names if not payloads.get(name)]
+        event_dates = [str(r["event_time"])[:10] for r in symbol_rows if r.get("event_time")]
+        per_symbol[code] = {
+            "symbol_canonical": venues[code][1],
+            "requested_start": sym_start,
+            "requested_end": sym_end,
+            "covered": bool(symbol_rows),
+            "row_count": len(symbol_rows),
+            "earliest_event_time": min(event_dates) if event_dates else None,
+            "latest_event_time": max(event_dates) if event_dates else None,
+            "missing": not bool(symbol_rows),
+            **({"missing_datasets": missing_datasets} if missing_datasets else {}),
+        }
         if symbol_rows:
             rows.extend(symbol_rows)
             covered.append(code)
-    max_records = int(request.get(EFFECTIVE_MAX_RECORDS_KEY) or adapter.max_records)
+    raw_cap = request.get(EFFECTIVE_MAX_RECORDS_KEY)
+    if raw_cap is None:
+        raw_cap = request.get("max_records")
+    max_records = int(adapter.max_records if raw_cap is None else raw_cap)
+    if max_records < 1:
+        raise SourceEvidenceError("fetch.max_records must be > 0 for provider_owned_adapter")
     if len(rows) > max_records:
         raise SourceEvidenceError(
             f"FinMind {dataset}: max_records cannot hold the complete window; required={len(rows)} "
@@ -418,9 +516,15 @@ def _finmind_fundamentals(
     missing = [code for code in venues if code not in covered]
     coverage = {
         "status": "partial" if missing else "complete",
-        "dataset": dataset, "window_start": start, "window_end": end,
-        "windows": [list(w) for w in windows],
-        "requested_symbols": list(venues), "covered_symbols": covered, "missing_symbols": missing,
+        "dataset": dataset,
+        "window_start": min(all_starts),
+        "window_end": default_end,
+        "windows": [list(w) for w in default_windows],
+        "requested_symbols": list(venues),
+        "covered_symbols": covered,
+        "missing_symbols": missing,
+        "symbol_history_starts": dict(history_starts),
+        "per_symbol": per_symbol,
     }
     return tuple(
         replace(record, metadata={**dict(record.metadata), "refresh_coverage": coverage})

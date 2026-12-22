@@ -1,0 +1,138 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV",
+  "development_for": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "review_independence": "Claude2 (Claude family) -> Antigravity2 (Antigravity family)",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "e87af0654c",
+  "hosted_writes": false,
+  "hosted_reads": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": true,
+  "defect": "Both declarations read market before the symbol. Official rows all say market=TW, so all symbols of a day shared one key and the last row won.",
+  "changes": {
+    "key_rule": "The symbol is searched in every source (normalized_row, metadata, record, metadata.raw_row, normalized_row.raw_row), including the official raw names SecuritiesCompanyCode, Code, 證券代號, 股票代號. market is read only when none has a symbol. A row with neither keeps an empty symbol and stays writable.",
+    "key_version": "manifest.key_version = symbol_before_market.v1 for tw_institutional_flow and tw_margin_short_balance only; other datasets have no such field.",
+    "frozen_partitions": "_write_partition compares the marker before it reads or merges. On a mismatch it writes nothing, continues with the other partitions, and write_records returns partitions_preserved and partitions_preserved_count; counters.days_preserved increases.",
+    "verify_partition": "returns verified=false, reason key_version_mismatch, no keys.",
+    "cleanup_market_run_files.py": "no source change needed: it already refuses a partition that verify_partition does not verify. A test covers it."
+  },
+  "red_before_fix": {
+    "observation": "5 official rows in, 1 stored (symbol 3004), for each dataset",
+    "tests": "15 failed, 124 passed with the new tests on the unfixed store. Most of the 15 fail because the new declaration fields do not exist yet; the one-row result above was observed directly. The old key rule stays reproduced inside the tests (_legacy_store)."
+  },
+  "tests": [
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_daily_bars_store.py scripts/test_cleanup_market_run_files.py",
+      "result": "139 passed"
+    },
+    {
+      "command": "python -m pytest -q <store callers: test_datasets_keyed_write, test_market_data_storage, test_tw_official_chip_full_market, test_collector_market_provenance_bound, test_research_store_publish, test_*retention*, test_*broker*, scripts/test_rebuild_keyed_broker_top, scripts/test_check_market_data_budget, scripts/test_backfill_daily_bars, scripts/test_backfill_keyed*, scripts/test_probe_research*, data-plane test_data_plane_schemas>",
+      "result": "403 passed, 4 skipped"
+    }
+  ],
+  "write_records_callers": {
+    "market_data_storage.py _write_keyed": "reads three named fields and ignores the new ones. In the default dual mode the run files are still written (tested). It does not copy the preserved count into keyed_counters.",
+    "finmind_broker_backfill.py, rebuild_keyed_broker_top.py": "tw_broker_top only, which has no key version; named fields only.",
+    "backfill_keyed_aux_datasets.py": "named fields only; it verifies each partition after writing, so a preserved one is listed in verification_failures.",
+    "check_market_data_budget.py": "ignores the return value.",
+    "backfill_daily_bars.py": "DailyBarsStore, a different writer."
+  },
+  "open_findings": [
+    {
+      "id": "margin_day_over_budget",
+      "severity": "needs a decision before keyed margin data can be complete",
+      "finding": "With every symbol kept, a full tw_margin_short_balance day does not fit the 200,000 byte day budget. Such a write raises DailyBudgetError and publishes nothing for that partition; later partitions of the same call are not written either (existing behaviour). In dual mode the error goes to keyed_errors and normalized/ is still written. The defect hid this because a day held one row.",
+      "measurement": "synthetic values through the real official normalizer and writer, row counts from docs/operations/problem-register.md (2,246 margin, 864 TPEx flow). Not hosted data.",
+      "bytes": {
+        "margin_1310_TWSE_plus_936_TPEx": {
+          "no_extra_zeros": 543184,
+          "30pct_zeros": 460085,
+          "60pct_zeros": 338739
+        },
+        "margin_1310_TWSE_only": {
+          "no_extra_zeros": 317065,
+          "30pct_zeros": 268674,
+          "60pct_zeros": 198543
+        },
+        "flow_864_TPEx_only": {
+          "no_extra_zeros": 213130,
+          "30pct_zeros": 178291,
+          "60pct_zeros": 129203
+        }
+      },
+      "flow_note": "TPEx flow alone fits its 300,000 byte budget. A day that also holds the TWSE T86 rows was not measured.",
+      "options": [
+        "raise day_budget_bytes together with the section 6A design row that check_market_data_budget.py enforces",
+        "store less per row: metadata.body repeats normalized_row; without it the full synthetic margin day is 272,333 bytes, still over 200,000"
+      ],
+      "why_not_done_here": "the design document and market_data_storage.py are outside this task's artifacts, and the budget is a design decision"
+    },
+    {
+      "id": "keyed_only_mode",
+      "finding": "With PANTHEON_KEYED_DATASETS_WRITE=keyed_only, rows for a preserved partition would be stored nowhere, because that mode writes no run files. The default is dual and no deploy file in this repository sets the variable. Do not enable keyed_only while old partitions of these two datasets exist."
+    }
+  ],
+  "hosted_existing_partitions": {
+    "measured": false,
+    "note": "未實測。The coordinator will report the number of existing partitions later, read-only."
+  },
+  "runtime_budget": [
+    {
+      "name": "keyed/tw_institutional_flow partitions and manifests",
+      "owner": "source_ingestion",
+      "writer": "KeyedDatasetStore._write_partition, called by MarketDataStorageWriter._write_keyed (existing writer, no new process or job)",
+      "cadence": "existing ingest runs of this dataset; no new trigger",
+      "hosted_count_and_bytes": "not measured by this task",
+      "growth_per_day": "one partition per trading day: about 0.13-0.21 MB for 864 TPEx rows (synthetic), TWSE T86 rows not measured",
+      "enforced_cap": "day_budget_bytes=300000 compressed per date partition (unchanged); a larger partition is refused and not published",
+      "retention": "2555 days (unchanged)",
+      "cleanup": "retention.py deletes whole partitions, including preserved ones; superseded parts are deleted after the manifest swap",
+      "proposed_manifest_entry": {
+        "owner": "source_ingestion",
+        "kind": "jsonl",
+        "pattern": "keyed/tw_institutional_flow/date=*/part-g*.jsonl.gz",
+        "bound_proof": {
+          "file": "services/source_ingestion/daily_bars_store.py",
+          "contains": "raise DailyBudgetError(decl.dataset, partition, size, decl.day_budget_bytes)"
+        }
+      }
+    },
+    {
+      "name": "keyed/tw_margin_short_balance partitions and manifests",
+      "owner": "source_ingestion",
+      "writer": "KeyedDatasetStore._write_partition, called by MarketDataStorageWriter._write_keyed (existing writer, no new process or job)",
+      "cadence": "existing ingest runs of this dataset; no new trigger",
+      "hosted_count_and_bytes": "not measured by this task",
+      "growth_per_day": "one partition per trading day, at most 0.2 MB; see margin_day_over_budget",
+      "enforced_cap": "day_budget_bytes=200000 compressed per date partition (unchanged); a larger partition is refused and not published",
+      "retention": "2555 days (unchanged)",
+      "cleanup": "retention.py deletes whole partitions, including preserved ones; superseded parts are deleted after the manifest swap",
+      "proposed_manifest_entry": {
+        "owner": "source_ingestion",
+        "kind": "jsonl",
+        "pattern": "keyed/tw_margin_short_balance/date=*/part-g*.jsonl.gz",
+        "bound_proof": {
+          "file": "services/source_ingestion/daily_bars_store.py",
+          "contains": "raise DailyBudgetError(decl.dataset, partition, size, decl.day_budget_bytes)"
+        }
+      }
+    }
+  ],
+  "untouched": [
+    "docs/operations/storage-manifest.json",
+    "services/source_ingestion/connectors/collector_bundle.py",
+    "collector deployment files",
+    "keyed reader setting",
+    "existing data"
+  ],
+  "handoff_to_original_task": {
+    "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+    "resume_at": "after this PR merges, continue the 2024-11-11 to 2026-11-13 backfill with the key rule in KEYED_DATASETS (services/source_ingestion/daily_bars_store.py)",
+    "unchanged": "its two prerequisites and its acceptance",
+    "note": "For a date that already has an unmarked keyed/tw_institutional_flow partition, the backfilled rows go to normalized/ only and the date is listed in partitions_preserved."
+  }
+}
