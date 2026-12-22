@@ -1646,6 +1646,7 @@ def test_report_explains_text_body_beside_normalized_row_and_other_market_valid_
             "collector_source_id": "collector-tw-tpex-price-history",
             "exchange_endpoint": "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes",
             "bundle_sha256": "1" * 64,
+            "bundle_run_id": f"close-{day}-1440",
             "trade_date": day,
         },
         collector_capture_time=f"{day}T06:49:00Z",

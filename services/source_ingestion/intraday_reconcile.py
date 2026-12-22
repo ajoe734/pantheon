@@ -102,6 +102,18 @@ CLOSING_REPORT_UNAVAILABLE_REASONS = frozenset({
     "closing_report_availability_unknown",
     "closing_report_invalid",
 })
+_CLOSE_CAPTURE_RUN_ID_RE = re.compile(r"^close-(\d{4}-\d{2}-\d{2})-((?:[01]\d|2[0-3])[0-5]\d)$")
+
+
+def is_close_capture_bundle_run_id(bundle_run_id: Any, session_date: str) -> bool:
+    """True iff ``bundle_run_id`` matches ``close-<session_date>-<HHMM>`` for ``session_date``."""
+    if not isinstance(bundle_run_id, str) or bundle_run_id != bundle_run_id.strip():
+        return False
+    match = _CLOSE_CAPTURE_RUN_ID_RE.fullmatch(bundle_run_id)
+    if match is None:
+        return False
+    run_day, _hhmm = match.groups()
+    return validate_trade_date(run_day) == run_day and run_day == session_date
 
 
 class ReconcileError(RuntimeError):
@@ -2306,6 +2318,7 @@ class ClosingReportRow:
     provisional: bool = True
     official: bool = False
     captured_at: datetime | None = None
+    bundle_run_id: str | None = None
 
 
 def _parse_closing_report_line(
@@ -2328,6 +2341,10 @@ def _parse_closing_report_line(
         return None
     lineage_day = validate_trade_date(lineage["trade_date"])
     if lineage_day is None or lineage_day != lineage["trade_date"]:
+        return None
+    cc = meta.get("collector_close")
+    bundle_run_id = cc.get("bundle_run_id") if isinstance(cc, Mapping) else None
+    if not is_close_capture_bundle_run_id(bundle_run_id, lineage_day):
         return None
 
     norm = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else None
@@ -2453,6 +2470,7 @@ def _parse_closing_report_line(
         "collector_source_id": sid,
         "exchange_endpoint": lineage["exchange_endpoint"],
         "bundle_sha256": lineage["bundle_sha256"],
+        "bundle_run_id": bundle_run_id,
     }
     return ClosingReportRow(
         symbol=primary_bare,
@@ -2466,6 +2484,7 @@ def _parse_closing_report_line(
         provisional=True,
         official=False,
         captured_at=captured_at,
+        bundle_run_id=bundle_run_id,
     )
 
 
@@ -3816,10 +3835,25 @@ def volume_basis(
     """Comparable regular-session volume (shares), evidence-bound.
 
     When ``cfg.uses_closing_report_basis(official.date)`` is True (operator decision
-    2026-12-22), minute volume is compared ONLY against the same-day collector closing
-    report provisional row of the same symbol and venue with ``available_at <= now``.
-    Missing closing reports stay ``pending`` within the bounded lookback and then become
-    ``unavailable`` (``closing_report_missing``); the official total is NEVER used as a fallback.
+    2026-12-22), minute volume is compared ONLY against the close-capture provisional
+    row (``bundle_run_id`` matching ``close-<session_date>-<HHMM>`` with date equal to
+    ``session_date``, and ``captured_at`` on ``session_date`` in Asia/Taipei) of the same
+    symbol and venue with ``available_at <= now``. Non-close-capture rows (evening
+    ``run-<date>T12xxxxZ``, ``backfill-...``, ``postclose-...``, wrong-date ``close-*``,
+    missing, or malformed ``bundle_run_id``) are ignored: neither used nor counted as
+    conflicts.
+
+    Multiple available close-capture rows (``available_at <= now``): every available
+    close-capture row must pass provisional/market/validity checks; if all agree on
+    volume, select deterministically by ``min`` over ``(effective_available_at,
+    captured_at, bundle_run_id, line_sha256, path, line)`` (order-independent); if any
+    two available close-capture rows disagree on volume, fail closed with
+    ``closing_report_conflict``.
+
+    Missing close-capture rows stay ``pending`` within the bounded lookback
+    (``closing_report_missing_within_lookback`` / ``closing_report_not_yet_available``)
+    and then become ``unavailable`` (``closing_report_missing``); the official total and
+    evening collector rows are NEVER used as fallbacks.
 
     Otherwise (legacy / pre-effective dates):
     * no component evidence at all -> legacy basis: the full official total (raw volume kept).
@@ -3857,10 +3891,16 @@ def volume_basis(
             cr for cr in closing_reports
             if _bare(cr.symbol) == target_bare and cr.date == official.date
         ]
-        future_rows: list[tuple[ClosingReportRow, datetime, datetime]] = []
+        future_rows: list[tuple[ClosingReportRow, datetime, datetime, str]] = []
         unknown_rows: list[ClosingReportRow] = []
-        available_rows: list[tuple[ClosingReportRow, datetime, datetime]] = []
+        available_rows: list[tuple[ClosingReportRow, datetime, datetime, str]] = []
         for cr in matched:
+            ref_run_id = cr.ref.get("bundle_run_id") if isinstance(cr.ref, Mapping) else None
+            if cr.bundle_run_id is not None and ref_run_id is not None and cr.bundle_run_id != ref_run_id:
+                continue
+            row_run_id = cr.bundle_run_id if cr.bundle_run_id is not None else ref_run_id
+            if not is_close_capture_bundle_run_id(row_run_id, official.date):
+                continue
             if (
                 cr.captured_at is None
                 or cr.available_at is None
@@ -3876,9 +3916,9 @@ def volume_basis(
                 continue
             eff_avail = max(avail_utc, cap_utc)
             if eff_avail > now:
-                future_rows.append((cr, cap_utc, eff_avail))
+                future_rows.append((cr, cap_utc, eff_avail, row_run_id))
             else:
-                available_rows.append((cr, cap_utc, eff_avail))
+                available_rows.append((cr, cap_utc, eff_avail, row_run_id))
         if not available_rows:
             if unknown_rows:
                 out_cr["reason"] = "closing_report_availability_unknown"
@@ -3895,7 +3935,7 @@ def volume_basis(
                 return out_cr
             out_cr["reason"] = "closing_report_missing"
             return out_cr
-        for cr, _cap_utc, _eff_avail in available_rows:
+        for cr, _cap_utc, _eff_avail, _run_id in available_rows:
             if cr.provisional is not True or cr.official is not False:
                 out_cr["reason"] = "closing_report_invalid"
                 return out_cr
@@ -3909,19 +3949,22 @@ def volume_basis(
             if cr.volume < 0:
                 out_cr["reason"] = "closing_report_invalid"
                 return out_cr
-        if len({cr.volume for cr, _c, _a in available_rows}) > 1:
+        if len({cr.volume for cr, _c, _a, _rid in available_rows}) > 1:
             out_cr["reason"] = "closing_report_conflict"
             return out_cr
-        chosen, chosen_cap, chosen_avail = min(
+        chosen, chosen_cap, chosen_avail, chosen_run_id = min(
             available_rows,
             key=lambda item: (
                 item[2],
                 item[1],
+                str(item[3]),
                 str(item[0].ref.get("line_sha256") or ""),
                 str(item[0].ref.get("path") or ""),
                 -1 if item[0].ref.get("line") is None else int(item[0].ref["line"]),
             ),
         )
+        chosen_ref = dict(chosen.ref)
+        chosen_ref["bundle_run_id"] = chosen_run_id
         out_cr.update(
             status="ok",
             volume=chosen.volume,
@@ -3930,7 +3973,7 @@ def volume_basis(
             closing_report_market=chosen.market,
             closing_report_captured_at=_iso(chosen_cap),
             closing_report_available_at=_iso(chosen_avail),
-            closing_report_ref=dict(chosen.ref),
+            closing_report_ref=chosen_ref,
         )
         return out_cr
 

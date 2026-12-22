@@ -7232,7 +7232,7 @@ def test_round26_release_binding_effective_at_lifecycle_cli(tmp_path):
 
 def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_refused(root, tmp_path):
     """Real 2026-12-21 shape quarantined under legacy official_total, re-judged once with immutable
-    originals and append-only resolution sidecar: probe accepts it and refuses tampering/waivers."""
+    originals and embedded quarantine_resolution: probe accepts it and refuses tampering/waivers."""
     import hashlib
     import shutil
     from decimal import Decimal
@@ -7261,8 +7261,8 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
     base_lot, rem = divmod(total_lots, 271)
     fetched = f"{day}T08:00:00Z"
     q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
-    rj_ts = datetime.fromisoformat("2026-12-22T15:00:00+00:00")
-    eval_now = datetime.fromisoformat("2026-12-22T16:00:00+00:00")
+    rj_ts = datetime.fromisoformat("2026-12-22T17:00:00+00:00")
+    eval_now = datetime.fromisoformat("2026-12-22T18:00:00+00:00")
 
     raw_rows = []
     for i in range(271):
@@ -7315,19 +7315,37 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
 
     cr_row = ClosingReportRow(
         symbol=sym, date=day, volume=min_shares, market="TWSE",
-        available_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
-        captured_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
+        available_at=datetime.fromisoformat(f"{day}T06:40:00+00:00"),
+        captured_at=datetime.fromisoformat(f"{day}T06:40:00+00:00"),
         ref={
             "path": f"date={day}/collector.jsonl", "line": 1, "line_sha256": cr_sha,
             "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}",
             "collector_source_id": "collector-tw-twse-price-history",
             "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261221",
             "bundle_sha256": "a" * 64,
+            "bundle_run_id": f"close-{day}-1440",
         },
         market_claims=("TWSE",),
+        bundle_run_id=f"close-{day}-1440",
+    )
+    evening_row = ClosingReportRow(
+        symbol=sym, date=day, volume=off_shares, market="TWSE",
+        available_at=datetime.fromisoformat(f"{day}T12:17:00+00:00"),
+        captured_at=datetime.fromisoformat(f"{day}T12:17:00+00:00"),
+        ref={
+            "path": f"date={day}/collector.jsonl", "line": 2,
+            "line_sha256": hashlib.sha256(f"ev-{sym}-{day}".encode()).hexdigest(),
+            "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}:ev",
+            "collector_source_id": "collector-tw-twse-price-history",
+            "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261221",
+            "bundle_sha256": "e" * 64,
+            "bundle_run_id": f"run-{day}T121700Z",
+        },
+        market_claims=("TWSE",),
+        bundle_run_id=f"run-{day}T121700Z",
     )
     rj_res = rejudge_quarantined_symbol_day(
-        store, OfficialDaily([off_row], [day], closing_reports=[cr_row]), sym, day, CFG, clock=lambda: rj_ts
+        store, OfficialDaily([off_row], [day], closing_reports=[cr_row, evening_row]), sym, day, CFG, clock=lambda: rj_ts
     )
     assert rj_res.outcome == "pass"
     assert store.quarantine_path(sym, day).read_bytes() == immut["q"]
@@ -7358,6 +7376,9 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
         ("res_operator_waiver", lambda d: _edit_res(d, lambda o: o.__setitem__("resolution", "operator_waiver: manual")), "waived_not_evidence"),
         ("basis_switched_official", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"].__setitem__("basis", BASIS_OFFICIAL_TOTAL)), "volume_basis_invalid"),
         ("next_day_capture", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"].update(closing_report_captured_at="2026-12-22T02:00:00Z", closing_report_available_at="2026-12-22T02:00:00Z")), "closing_report_not_same_day"),
+        ("missing_bundle_run_id", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"]["closing_report_ref"].pop("bundle_run_id")), "missing_native_source_refs"),
+        ("evening_bundle_run_id", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"]["closing_report_ref"].__setitem__("bundle_run_id", f"run-{day}T121700Z")), "closing_report_not_close_capture"),
+        ("wrong_date_bundle_run_id", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"]["closing_report_ref"].__setitem__("bundle_run_id", "close-2026-12-20-1440")), "closing_report_not_close_capture"),
     ]
     for tag, fn, want_reason in neg_cases:
         out = _run_mut(tag, fn)
@@ -7373,9 +7394,9 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
     reconcile_symbol_day(f_store, OfficialDaily([off_row], [day]), sym, day, legacy_cfg, clock=lambda: q_ts)
     bad_cr = ClosingReportRow(
         symbol=sym, date=day, volume=Decimal(20_000_000), market="TWSE",
-        available_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
-        captured_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
-        ref=cr_row.ref, market_claims=("TWSE",),
+        available_at=datetime.fromisoformat(f"{day}T06:40:00+00:00"),
+        captured_at=datetime.fromisoformat(f"{day}T06:40:00+00:00"),
+        ref=cr_row.ref, market_claims=("TWSE",), bundle_run_id=f"close-{day}-1440",
     )
     f_rj = rejudge_quarantined_symbol_day(
         f_store, OfficialDaily([off_row], [day], closing_reports=[bad_cr]), sym, day, CFG, clock=lambda: rj_ts

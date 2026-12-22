@@ -2202,7 +2202,7 @@ def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_pat
     off_sha = hashlib.sha256(f"off-{sym}-{day}".encode()).hexdigest()
     cr_avail = datetime.fromisoformat(f"{day}T06:49:00+00:00")
     off_avail = datetime.fromisoformat(f"{day}T06:30:00+00:00")
-    now = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    now = datetime.fromisoformat(f"{day}T17:00:00+00:00")
 
     def make_store(name):
         s_root = tmp_path / name
@@ -2232,11 +2232,29 @@ def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_pat
                 "collector_source_id": "collector-tw-twse-price-history",
                 "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261215",
                 "bundle_sha256": "a" * 64,
+                "bundle_run_id": f"close-{day}-1440",
             },
             market_claims=("TWSE",),
+            bundle_run_id=f"close-{day}-1440",
+        )
+        evening_row = ClosingReportRow(
+            symbol=sym, date=day, volume=off_vol, market="TWSE",
+            available_at=datetime.fromisoformat(f"{day}T12:17:00+00:00"),
+            captured_at=datetime.fromisoformat(f"{day}T12:17:00+00:00"),
+            ref={
+                "path": f"date={day}/collector.jsonl", "line": 2,
+                "line_sha256": hashlib.sha256(f"ev-{sym}-{day}".encode()).hexdigest(),
+                "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}:ev",
+                "collector_source_id": "collector-tw-twse-price-history",
+                "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261215",
+                "bundle_sha256": "e" * 64,
+                "bundle_run_id": f"run-{day}T121700Z",
+            },
+            market_claims=("TWSE",),
+            bundle_run_id=f"run-{day}T121700Z",
         )
         res = reconcile_symbol_day(
-            st_obj, OfficialDaily([off_row], [day], closing_reports=[cr_row]), sym, day, CFG, clock=lambda: now
+            st_obj, OfficialDaily([off_row], [day], closing_reports=[cr_row, evening_row]), sym, day, CFG, clock=lambda: now
         )
         assert res.outcome == "pass"
         return s_root, st_obj
@@ -2249,7 +2267,7 @@ def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_pat
         ("official_true", lambda vb: vb.__setitem__("closing_report_official", True), "volume_basis_invalid"),
         ("provisional_false", lambda vb: vb.__setitem__("closing_report_provisional", False), "volume_basis_invalid"),
         ("market_mismatch", lambda vb: vb.__setitem__("closing_report_market", "TPEX"), "component_market_unbound_or_mismatch"),
-        ("after_reconciled", lambda vb: vb.__setitem__("closing_report_available_at", f"{day}T09:00:01Z"), "component_after_reconciled"),
+        ("after_reconciled", lambda vb: vb.__setitem__("closing_report_available_at", f"{day}T17:00:01Z"), "component_after_reconciled"),
         ("missing_captured_at", lambda vb: vb.pop("closing_report_captured_at"), "invalid_or_missing_time"),
         ("next_day_capture", lambda vb: vb.update(closing_report_captured_at="2026-12-16T02:00:00Z", closing_report_available_at="2026-12-16T02:00:00Z"), "closing_report_not_same_day"),
         ("taipei_midnight_rollover", lambda vb: vb.update(closing_report_captured_at=f"{day}T16:00:00Z", closing_report_available_at=f"{day}T16:00:00Z"), "closing_report_not_same_day"),
@@ -2257,6 +2275,12 @@ def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_pat
         ("captured_after_available", lambda vb: vb.update(closing_report_captured_at=f"{day}T07:00:00Z", closing_report_available_at=f"{day}T06:49:00Z"), "volume_basis_invalid"),
         ("vol_mismatch", lambda vb: vb.update(closing_report_volume="1000", comparable_volume="1000"), "official_minute_contradiction:volume_outside_tolerance"),
         ("missing_bundle_sha", lambda vb: vb["closing_report_ref"].pop("bundle_sha256"), "missing_native_source_refs"),
+        ("missing_bundle_run_id", lambda vb: vb["closing_report_ref"].pop("bundle_run_id"), "missing_native_source_refs"),
+        ("empty_bundle_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", ""), "missing_native_source_refs"),
+        ("evening_bundle_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", f"run-{day}T121700Z"), "closing_report_not_close_capture"),
+        ("backfill_bundle_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", f"backfill-{day}"), "closing_report_not_close_capture"),
+        ("wrong_date_close_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", "close-2026-12-14-1440"), "closing_report_not_close_capture"),
+        ("malformed_close_run_id", lambda vb: vb["closing_report_ref"].__setitem__("bundle_run_id", f"close-{day}"), "closing_report_not_close_capture"),
         ("http_endpoint", lambda vb: vb["closing_report_ref"].__setitem__("exchange_endpoint", "http://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"), "volume_basis_invalid"),
         ("reuse_official_sha", lambda vb: vb["closing_report_ref"].__setitem__("line_sha256", off_sha), "official_source_ref_conflict"),
     ]

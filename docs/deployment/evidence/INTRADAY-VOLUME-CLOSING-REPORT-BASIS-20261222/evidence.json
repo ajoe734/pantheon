@@ -31,17 +31,19 @@
       "embedded_resolution_bytes_min": 577,
       "embedded_resolution_bytes_max": 589,
       "embedded_resolution_bytes_total": 9881,
-      "record_bytes_min": 3446,
-      "record_bytes_max": 3475,
-      "record_bytes_total": 58756,
+      "record_bytes_min": 3484,
+      "record_bytes_max": 3513,
+      "record_bytes_total": 59402,
       "growth_per_day_steady_state": "0 bytes/day",
       "manifest_entry": "Scheduled post-close Taiwan 1-minute KBar writer (tw-finmind-kbar-1m -> K2 IntradayStore, K3 intraday_reconcile, K4 tw_price_1m snapshot projection) in docs/operations/storage-manifest.json"
     },
     "manifest_sync_required": false
   },
   "rejudgement_simulation": {
-    "description": "Offline hosted-shape simulation covering 17 eligible quarantined symbol-days (2026-12-15..2026-12-22 for 0050, 2317, 2330; 2317 on 2026-12-18 already reconciled pass). Hosted volumes cited in the task brief are explicitly marked; remaining fill figures are synthetic.",
+    "description": "Offline hosted-shape simulation covering 17 eligible quarantined symbol-days (2026-12-15..2026-12-22 for 0050, 2317, 2330; 2317 on 2026-12-18 already reconciled pass), evaluated at 2026-12-22T17:00:00Z with BOTH close-<date>-1440 (06:40Z) and evening run-<date>T121700Z (12:17Z, full-day official total) rows present. Hosted volumes cited in the task brief are explicitly marked; remaining fill figures are synthetic.",
     "hosted_evidence": false,
+    "evaluated_at": "2026-12-22T17:00:00Z",
+    "evening_rows_included": true,
     "rejudged_count": 17,
     "already_reconciled_untouched": [
       {
@@ -55,9 +57,9 @@
     "embedded_resolution_bytes_min": 577,
     "embedded_resolution_bytes_max": 589,
     "embedded_resolution_bytes_total": 9881,
-    "record_bytes_min": 3446,
-    "record_bytes_max": 3475,
-    "record_bytes_total": 58756,
+    "record_bytes_min": 3484,
+    "record_bytes_max": 3513,
+    "record_bytes_total": 59402,
     "rows": [
       {
         "session_date": "2026-12-15",
@@ -66,14 +68,18 @@
         "observed_volume_shares": 187225000,
         "official_total_volume_shares": 195000000,
         "closing_report_volume_shares": 187225000,
+        "closing_report_bundle_run_id": "close-2026-12-15-1440",
+        "evening_bundle_run_id": "run-2026-12-15T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 589,
-        "record_bytes": 3475,
+        "record_bytes": 3513,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed & closing report volume 187,225 lots (187,225,000 shares) from brief; official total volume synthetic in simulation"
+        "note": "observed & closing report volume 187,225 lots (187,225,000 shares) from brief; official total volume and evening row synthetic in simulation"
       },
       {
         "session_date": "2026-12-15",
@@ -82,14 +88,18 @@
         "observed_volume_shares": 25411000,
         "official_total_volume_shares": 26100000,
         "closing_report_volume_shares": 25411000,
+        "closing_report_bundle_run_id": "close-2026-12-15-1440",
+        "evening_bundle_run_id": "run-2026-12-15T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 589,
-        "record_bytes": 3469,
+        "record_bytes": 3507,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed & closing report volume 25,411 lots (25,411,000 shares) from brief; official total volume synthetic in simulation"
+        "note": "observed & closing report volume 25,411 lots (25,411,000 shares) from brief; official total volume and evening row synthetic in simulation"
       },
       {
         "session_date": "2026-12-15",
@@ -98,14 +108,18 @@
         "observed_volume_shares": 32245000,
         "official_total_volume_shares": 35400000,
         "closing_report_volume_shares": 32245000,
+        "closing_report_bundle_run_id": "close-2026-12-15-1440",
+        "evening_bundle_run_id": "run-2026-12-15T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 589,
-        "record_bytes": 3469,
+        "record_bytes": 3507,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed & closing report volume 32,245 lots (32,245,000 shares) from brief; official total volume synthetic in simulation"
+        "note": "observed & closing report volume 32,245 lots (32,245,000 shares) from brief; official total volume and evening row synthetic in simulation"
       },
       {
         "session_date": "2026-12-16",
@@ -114,11 +128,15 @@
         "observed_volume_shares": 140000000,
         "official_total_volume_shares": 147000000,
         "closing_report_volume_shares": 140000000,
+        "closing_report_bundle_run_id": "close-2026-12-16-1440",
+        "evening_bundle_run_id": "run-2026-12-16T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 589,
-        "record_bytes": 3475,
+        "record_bytes": 3513,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -129,11 +147,15 @@
         "observed_volume_shares": 22000000,
         "official_total_volume_shares": 23500000,
         "closing_report_volume_shares": 22000000,
+        "closing_report_bundle_run_id": "close-2026-12-16-1440",
+        "evening_bundle_run_id": "run-2026-12-16T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 589,
-        "record_bytes": 3469,
+        "record_bytes": 3507,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -144,11 +166,15 @@
         "observed_volume_shares": 30000000,
         "official_total_volume_shares": 33000000,
         "closing_report_volume_shares": 30000000,
+        "closing_report_bundle_run_id": "close-2026-12-16-1440",
+        "evening_bundle_run_id": "run-2026-12-16T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 589,
-        "record_bytes": 3469,
+        "record_bytes": 3507,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -159,11 +185,15 @@
         "observed_volume_shares": 135000000,
         "official_total_volume_shares": 142000000,
         "closing_report_volume_shares": 135000000,
+        "closing_report_bundle_run_id": "close-2026-12-17-1440",
+        "evening_bundle_run_id": "run-2026-12-17T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3452,
+        "record_bytes": 3490,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -174,11 +204,15 @@
         "observed_volume_shares": 21000000,
         "official_total_volume_shares": 22500000,
         "closing_report_volume_shares": 21000000,
+        "closing_report_bundle_run_id": "close-2026-12-17-1440",
+        "evening_bundle_run_id": "run-2026-12-17T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3446,
+        "record_bytes": 3484,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -189,11 +223,15 @@
         "observed_volume_shares": 29000000,
         "official_total_volume_shares": 31800000,
         "closing_report_volume_shares": 29000000,
+        "closing_report_bundle_run_id": "close-2026-12-17-1440",
+        "evening_bundle_run_id": "run-2026-12-17T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3446,
+        "record_bytes": 3484,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -204,14 +242,18 @@
         "observed_volume_shares": 148241000,
         "official_total_volume_shares": 153891949,
         "closing_report_volume_shares": 148241000,
+        "closing_report_bundle_run_id": "close-2026-12-18-1440",
+        "evening_bundle_run_id": "run-2026-12-18T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3452,
+        "record_bytes": 3490,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed 148,241,000 vs official 153,891,949 (-3.7%) from brief; closing report matches observed"
+        "note": "observed 148,241,000 vs official 153,891,949 (-3.7%) from brief; close-capture row matches observed; evening row carries official total"
       },
       {
         "session_date": "2026-12-18",
@@ -220,14 +262,18 @@
         "observed_volume_shares": 48878000,
         "official_total_volume_shares": 54350348,
         "closing_report_volume_shares": 48878000,
+        "closing_report_bundle_run_id": "close-2026-12-18-1440",
+        "evening_bundle_run_id": "run-2026-12-18T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3446,
+        "record_bytes": 3484,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed 48,878,000 vs official 54,350,348 (-10.1%) from brief; closing report matches observed"
+        "note": "observed 48,878,000 vs official 54,350,348 (-10.1%) from brief; close-capture row matches observed; evening row carries official total"
       },
       {
         "session_date": "2026-12-21",
@@ -236,14 +282,18 @@
         "observed_volume_shares": 131314000,
         "official_total_volume_shares": 137785525,
         "closing_report_volume_shares": 131314000,
+        "closing_report_bundle_run_id": "close-2026-12-21-1440",
+        "evening_bundle_run_id": "run-2026-12-21T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3452,
+        "record_bytes": 3490,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed 131,314,000 vs official 137,785,525 (-4.7%) from brief; closing report matches observed"
+        "note": "observed 131,314,000 vs official 137,785,525 (-4.7%) from brief; close-capture row matches observed; evening row carries official total"
       },
       {
         "session_date": "2026-12-21",
@@ -252,14 +302,18 @@
         "observed_volume_shares": 32640000,
         "official_total_volume_shares": 33359668,
         "closing_report_volume_shares": 32640000,
+        "closing_report_bundle_run_id": "close-2026-12-21-1440",
+        "evening_bundle_run_id": "run-2026-12-21T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3446,
+        "record_bytes": 3484,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed 32,640,000 vs official 33,359,668 (-2.2%) from brief; closing report matches observed"
+        "note": "observed 32,640,000 vs official 33,359,668 (-2.2%) from brief; close-capture row matches observed; evening row carries official total"
       },
       {
         "session_date": "2026-12-21",
@@ -268,14 +322,18 @@
         "observed_volume_shares": 25754000,
         "official_total_volume_shares": 28841692,
         "closing_report_volume_shares": 25754000,
+        "closing_report_bundle_run_id": "close-2026-12-21-1440",
+        "evening_bundle_run_id": "run-2026-12-21T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3446,
+        "record_bytes": 3484,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
-        "note": "observed 25,754,000 vs official 28,841,692 (-10.7%) from brief; closing report matches observed"
+        "note": "observed 25,754,000 vs official 28,841,692 (-10.7%) from brief; close-capture row matches observed; evening row carries official total"
       },
       {
         "session_date": "2026-12-22",
@@ -284,11 +342,15 @@
         "observed_volume_shares": 128000000,
         "official_total_volume_shares": 134000000,
         "closing_report_volume_shares": 128000000,
+        "closing_report_bundle_run_id": "close-2026-12-22-1440",
+        "evening_bundle_run_id": "run-2026-12-22T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3452,
+        "record_bytes": 3490,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -299,11 +361,15 @@
         "observed_volume_shares": 26000000,
         "official_total_volume_shares": 27100000,
         "closing_report_volume_shares": 26000000,
+        "closing_report_bundle_run_id": "close-2026-12-22-1440",
+        "evening_bundle_run_id": "run-2026-12-22T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3446,
+        "record_bytes": 3484,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -314,11 +380,15 @@
         "observed_volume_shares": 27000000,
         "official_total_volume_shares": 29500000,
         "closing_report_volume_shares": 27000000,
+        "closing_report_bundle_run_id": "close-2026-12-22-1440",
+        "evening_bundle_run_id": "run-2026-12-22T121700Z",
+        "evening_row_present": true,
+        "evening_row_ignored": true,
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
         "embedded_resolution_bytes": 577,
-        "record_bytes": 3446,
+        "record_bytes": 3484,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       }
@@ -343,9 +413,9 @@
         0
       ],
       "results": {
-        "check_storage_manifest": "passed: true, failures: [], discovered.jsonl: 90",
-        "test_check_storage_manifest": "11 tests OK in 7.609s",
-        "test_cleanup_market_run_files": "60 passed in 14.20s",
+        "check_storage_manifest": "passed: true, failures: [], discovered.jsonl: 90, entries: 398",
+        "test_check_storage_manifest": "Ran 11 tests in 4.890s, OK",
+        "test_cleanup_market_run_files": "60 passed in 8.81s",
         "ci_test_inventory": "test inventory ok",
         "check_test_wall_clock": "test wall-clock check: ok"
       }
@@ -354,27 +424,27 @@
       "test_intraday_volume_basis": {
         "command": "pytest -q services/source_ingestion/tests/test_intraday_volume_basis.py",
         "exit_code": 0,
-        "result": "19 passed in 13.08s"
+        "result": "23 passed in 7.19s"
       },
-      "test_intraday_reconcile": {
+      "test_intraday_volume_basis_and_reconcile": {
         "command": "pytest -q services/source_ingestion/tests/test_intraday_volume_basis.py services/source_ingestion/tests/test_intraday_reconcile.py",
         "exit_code": 0,
-        "result": "88 passed, 1 warning (unchanged after test-date fix in test_intraday_volume_basis.py; combined initial run: 106 passed, 1 failed on Dec 25 holiday expectation)"
+        "result": "111 passed, 1 warning in 46.68s"
       },
       "test_intraday_hosted": {
         "command": "pytest -q acceptance/test_intraday_hosted.py",
         "exit_code": 0,
-        "result": "349 passed in 144.33s (0:02:24)"
+        "result": "349 passed in 58.65s"
       },
       "test_intraday_hosted_native_records": {
         "command": "pytest -q acceptance/test_intraday_hosted_native_records.py",
         "exit_code": 0,
-        "result": "102 passed in 340.80s (0:05:40)"
+        "result": "102 passed in 124.84s (0:02:04)"
       },
       "test_intraday_backfill_and_pending_recheck": {
         "command": "pytest -q services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_pending_official_recheck.py",
         "exit_code": 0,
-        "result": "157 passed, 1 warning in 178.68s (0:02:58)"
+        "result": "157 passed, 1 warning in 75.31s (0:01:15)"
       }
     }
   },
@@ -385,5 +455,20 @@
       "summary": "KNOWN_RUN_FILE_READERS marks OfficialDaily.from_snapshot as switched=True (reads daily bars only), whereas in daily_bars mode it now also performs a bounded read of same-day collector_close rows from normalized/tw_price_daily run files (_load_closing_reports). Outside declared scoped artifacts; no edit made.",
       "severity": "medium"
     }
-  ]
+  ],
+  "close_capture_lineage_rule": {
+    "bundle_run_id_pattern": "close-<session_date>-<HHMM>",
+    "must_match_session_date": true,
+    "non_close_capture_run_ids_ignored": [
+      "run-<date>T12xxxxZ",
+      "backfill-<date>",
+      "postclose-<venue>-<date>-<HHMM>",
+      "wrong_date_close",
+      "missing_or_malformed"
+    ],
+    "multiple_close_capture_rows_rule": "All available close-capture rows must pass provisional/venue/validity checks; identical volumes resolve deterministically to earliest (effective_available_at, captured_at, bundle_run_id, line_sha256, path, line); disagreeing volumes fail closed with closing_report_conflict.",
+    "missing_close_capture_behavior": "Pending within 5 trading days (closing_report_missing_within_lookback / closing_report_not_yet_available), then quarantined as closing_report_missing; never falls back to official total or evening row.",
+    "closing_report_ref_records_bundle_run_id": true,
+    "probe_refuses_missing_or_non_close_capture_run_id": true
+  }
 }

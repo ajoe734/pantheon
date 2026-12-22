@@ -74,7 +74,7 @@ from services.source_ingestion.intraday_reconcile import (
     _COLLECTOR_HOST_MARKET,
     _COLLECTOR_SOURCE_MARKET,
     OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, _normalize_market, _recovery_timestamp,
-    aggregate_minutes, evaluate_aggregate, is_rejudgement_eligible,
+    aggregate_minutes, evaluate_aggregate, is_close_capture_bundle_run_id, is_rejudgement_eligible,
     load_config, read_reconciled_rows, RECORD_SCHEMA)
 from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
 from services.source_ingestion.intraday_store import (
@@ -1756,8 +1756,8 @@ def _check_component_ref(comp, idx, label, *, require_native_ref=False, err_code
     return line_sha, sid
 
 
-def _check_closing_report_ref(vb, label, *, err_code=None):
-    """Verify native ``volume_basis.closing_report_ref`` provenance and venue binding."""
+def _check_closing_report_ref(vb, label, *, day, err_code=None):
+    """Verify native ``volume_basis.closing_report_ref`` provenance, venue, and close-capture lineage."""
     ref = vb.get("closing_report_ref")
     code = err_code or "volume_basis_invalid"
     if ref is None:
@@ -1765,7 +1765,15 @@ def _check_closing_report_ref(vb, label, *, err_code=None):
             raise Unproven(err_code)
         raise Unproven("missing_native_source_refs", [f"{label}:source_refs.volume_basis.closing_report_ref"])
     need(isinstance(ref, dict), code)
-    required = ("path", "line", "line_sha256", "collector_source_id", "exchange_endpoint", "bundle_sha256")
+    required = (
+        "path",
+        "line",
+        "line_sha256",
+        "collector_source_id",
+        "exchange_endpoint",
+        "bundle_sha256",
+        "bundle_run_id",
+    )
     need(set(ref.keys()) <= {*required, "source_id"}, code)
     gaps = [f"{label}:source_refs.volume_basis.closing_report_ref.{k}" for k in required if ref.get(k) in (None, "")]
     if gaps:
@@ -1776,6 +1784,8 @@ def _check_closing_report_ref(vb, label, *, err_code=None):
     bundle_sha = ref["bundle_sha256"]
     need(isinstance(line_sha, str) and bool(HEX64.fullmatch(line_sha)) and bool(line_sha.strip("0")), code)
     need(isinstance(bundle_sha, str) and bool(HEX64.fullmatch(bundle_sha)) and bool(bundle_sha.strip("0")), code)
+    bundle_run_id = ref["bundle_run_id"]
+    need(isinstance(day, str) and is_close_capture_bundle_run_id(bundle_run_id, day), "closing_report_not_close_capture")
     path = ref["path"]
     need(isinstance(path, str) and bool(path.strip()) and path == path.strip()
          and not Path(path).is_absolute() and "\\" not in path and "\x00" not in path
@@ -1796,7 +1806,7 @@ def _check_closing_report_ref(vb, label, *, err_code=None):
     sid = ref.get("source_id")
     if sid is not None:
         need(isinstance(sid, str) and bool(sid.strip()) and sid == sid.strip(), code)
-    return line_sha, sid, src_market
+    return line_sha, sid, src_market, bundle_run_id
 
 
 def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None, *, code=None, day=None,
@@ -1955,10 +1965,10 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
         cr_avail = parser(basis["closing_report_available_at"])
         need(cr_cap <= cr_avail, "volume_basis_invalid")
         need(cr_avail <= reconciled, "component_after_reconciled")
-        line_sha, sid, cr_market = _check_closing_report_ref(basis, label)
+        line_sha, sid, cr_market, cr_run_id = _check_closing_report_ref(basis, label, day=day)
         need(basis.get("closing_report_market") == cr_market, "component_market_unbound_or_mismatch")
         if out_source_refs is not None:
-            out_source_refs.append((line_sha, ("closing_report", code, day, cr_market, cr_avail, cr_cap, sid)))
+            out_source_refs.append((line_sha, ("closing_report", code, day, cr_market, cr_avail, cr_cap, sid, cr_run_id)))
         return cr_vol
     if basis.get("component_available_at") not in (None, ""):
         need(parser(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
@@ -2329,7 +2339,7 @@ def check_sessions(store_root, now=None):
                 rf_vb = (sidecar_rec.get("source_refs") or {}).get("volume_basis")
                 if isinstance(rf_vb, dict) and rf_vb.get("basis") == BASIS_CLOSING_REPORT and rf_vb.get("status") == "ok":
                     rf_lbl = f"reconciliation record {day}/{code}.json"
-                    _check_closing_report_ref(rf_vb, rf_lbl, err_code="volume_basis_invalid")
+                    _check_closing_report_ref(rf_vb, rf_lbl, day=day, err_code="volume_basis_invalid")
                     rf_cap = recovery_ts(text(rf_vb.get("closing_report_captured_at"), "volume_basis_invalid"))
                     rf_avail = recovery_ts(text(rf_vb.get("closing_report_available_at"), "volume_basis_invalid"))
                     need(rf_cap.astimezone(TAIPEI_TZ).date().isoformat() == day, "closing_report_not_same_day")
@@ -2386,12 +2396,12 @@ def check_sessions(store_root, now=None):
                                     c_sig = ("volume_component_legacy", code, day, c_sid)
                                 q_claims.append((c_sha, c_sig))
                         elif isinstance(q_vb, dict) and q_vb.get("basis") == BASIS_CLOSING_REPORT and q_vb.get("status") == "ok":
-                            cr_sha, cr_sid, cr_mkt = _check_closing_report_ref(q_vb, q_lbl, err_code="volume_basis_invalid")
+                            cr_sha, cr_sid, cr_mkt, cr_run_id = _check_closing_report_ref(q_vb, q_lbl, day=day, err_code="volume_basis_invalid")
                             cr_cap = recovery_ts(text(q_vb.get("closing_report_captured_at"), "volume_basis_invalid"))
                             cr_avail = recovery_ts(text(q_vb.get("closing_report_available_at"), "volume_basis_invalid"))
                             need(cr_cap.astimezone(TAIPEI_TZ).date().isoformat() == day, "closing_report_not_same_day")
                             need(cr_cap <= cr_avail, "volume_basis_invalid")
-                            q_claims.append((cr_sha, ("closing_report", code, day, cr_mkt, cr_avail, cr_cap, cr_sid)))
+                            q_claims.append((cr_sha, ("closing_report", code, day, cr_mkt, cr_avail, cr_cap, cr_sid, cr_run_id)))
                         seen_q_local = {}
                         for c_sha, c_sig in q_claims:
                             prev_q_sig = seen_q_local.setdefault(c_sha, c_sig)
