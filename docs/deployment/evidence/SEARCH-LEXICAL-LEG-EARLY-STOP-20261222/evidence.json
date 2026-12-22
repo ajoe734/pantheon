@@ -51,7 +51,7 @@
   "tests": [
     {
       "command": "python -m pytest -q services/search/tests/test_query_path_statements.py",
-      "result": "45 passed (8 new, on real PostgreSQL + pgvector with EXPLAIN ANALYZE row counts, no wall-clock assertions). No existing test was changed.",
+      "result": "45 passed (7 new, on real PostgreSQL + pgvector with EXPLAIN ANALYZE row counts, no wall-clock assertions). No existing test was changed.",
       "exit_code": 0
     },
     {
