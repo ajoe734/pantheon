@@ -1,0 +1,84 @@
+{
+  "schema_version": "task_evidence_manifest.v1",
+  "task_id": "PERSONA-TOOL-PROFILE-V3-RETAIN-20261222",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "register": "RC2 persona tool chain R1",
+  "scope": "Offline regression and source delivery. No hosted access, deployment, shared data mutation, proposal or trade.",
+  "diagnosis": {
+    "source_base": "e66292edce",
+    "observed_by_coordinator": "2026-12-16, 17, 18 and 21 no proposal for 青禾. The Dec 21 packet reports ptp-persona-2448c7053e33ea48da47-r4:f513417c7f6b and six offered tools.",
+    "digest": "integrations/openclaw/persona_agent_sync.py:320-332,434-460 normalize allow, deny, exec and toolSearch. V3 plus market_data_get_snapshot yields f513417c7f6b9953903281c9d068a260489645c78a32dd430e619dcd25707979. The six-tool v2 plus market configuration yields c25ccbf9b120. The reported suffix matches the full v3 profile.",
+    "writers": "At the source base, services/persona/tool_profile_revisions.py:1235-1263,1562-1589,5143-5168,6404-6430 all derive ptp ids from revision number and digest on grant, replacement, revocation/reconciliation or rollback. The first two record the entire allow-list difference in approved_delta, including baseline changes unrelated to the decision's tool_pins.",
+    "daily_cycle": "At the source base services/control-plane/persona/persona_policy_resolver.py:434-446 unioned all revoked, rolled-back or replaced additions and every historical removal. Lines 480 and 594-607 only cleared live grants and subtracted that union AFTER v3 enrichment. Thus a revoked pricing grant that coincided with v3 adoption could also suppress all six baseline additions. services/openclaw-gateway-adapter/persona_tool_broker.py:3265-3289,3719-3725 intersects Gateway and owner tools. services/persona/persona_cycle_controller.py:1018-1021 records that offer.",
+    "replay": "Before the fix, both a revoke and rollback of the second grant after a v2 market grant and v3 pricing grant reproduced r4:f513417c7f6b, a full Gateway profile and the exact six offered tools. A matching v2 receipt also prevented a direct repair. The initial red replay had 3 failures.",
+    "attribution_limit": "The packet alone cannot identify a unique hosted writer, a historical switch setting or the actual r2/r3 decisions. Use owner lineage (grant_binding, rolled_back_to_revision_id, revocation_reason, approved_delta and pins) on coordinator readback to distinguish them. Replay inputs are isolated test fixtures."
+  },
+  "changes": [
+    "integrations/openclaw/persona_agent_sync.py:519 and services/control-plane/persona/persona_policy_resolver.py:435-465,592-622 distinguish unpinned baseline changes in full v3 profiles from revoked grants. The daily cohort, snapshot intersection, harness, explicit pins and broker checks remain in force.",
+    "services/persona/tool_profile_revisions.py:204-223,1239,1568,2027,2904,5160,6424 use the persona's enrollment metadata during derivation. The global rollback switch remains authoritative.",
+    "services/persona/tool_profile_revisions.py:2644-2684,2902-2910,5015-5025,5152-5208 use existing live verification and CAS reconciliation even for a self-consistent obsolete profile or missing toolSearch. services/persona/tool_lifecycle_governance.py:5313-5343 already invokes this path. A real six-tool r4:c25ccbf9b120 becomes r5:f513417c7f6b once, retaining only the original market pin. A complete r4 with a historical resolver mask needs no data rewrite.",
+    "Both probe entrypoints call acceptance/persona_tool_profile_revision_check.py:72-148. Check active revision, daily availability including pin conflicts and configured Gateway before the no-grant skip. Missing v3 tools fail. An unexercised grant check stays a skip."
+  ],
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "basis": "Existing storage-manifest estimates for three enrolled personas. No new job, storage type or cadence. Sizes are planning estimates and caps are counts. One successful correction per stale profile under stable policy, retries use the existing sync path.",
+    "proposed_entries": [
+      {
+        "owner": "persona",
+        "kind": "in_place_jsonb_metadata_state",
+        "pattern": "persona.personas.metadata.tool_profile_state",
+        "cadence": "Existing grant, replacement, revocation, rollback or lifecycle reconcile",
+        "hosted_count_and_size": "3 existing rows, approximately 2-4 KB per revision",
+        "growth_per_day": "Approximately 1-2 KB/day existing traffic plus 0-12 KB once for 0-3 corrections, zero incremental growth on a converged recheck",
+        "cap": "50 revisions, 200 revoked and 200 applied decisions per persona",
+        "cleanup": "Write-time compaction keeps baseline, active and pending revisions",
+        "bound_proof": "services/persona/tool_profile_revisions.py:62-64,360-445"
+      },
+      {
+        "owner": "persona",
+        "kind": "owner_store_table_and_json",
+        "pattern": "persona.capability_snapshots / capability_snapshots.json",
+        "cadence": "Existing sync, rollback and reconciliation",
+        "hosted_count_and_size": "3 personas, up to 150 retained snapshots, approximately 2-5 KB each",
+        "growth_per_day": "Approximately 5-15 KB/day existing traffic plus 0-15 KB for a successful initial correction sweep. Zero extra on converged rechecks",
+        "cap": "50 per persona, 2000 global",
+        "cleanup": "Prune oldest excess snapshots at upsert, preserving latest per persona and scope",
+        "bound_proof": "services/persona/write_owner.py PersistentCapabilitySnapshotOwner._prune_snapshots_if_needed"
+      },
+      {
+        "owner": "persona tool profile",
+        "kind": "atomic_json_sidecar",
+        "pattern": "pantheon-agent-governance-metadata.json",
+        "cadence": "Existing Gateway sync when profile changes",
+        "hosted_count_and_size": "One file plus transient replacement, approximately 3 ordinary records under 4 KB each",
+        "growth_per_day": "0 appended bytes, in-place profile replacement",
+        "cap": "One current record per agent, no revision history in sidecar",
+        "cleanup": "Registry lock and atomic replacement on sync",
+        "bound_proof": "integrations/openclaw/persona_agent_sync.py _reconcile_agent_model_policy and _write_governance_metadata"
+      }
+    ]
+  },
+  "manifest_sync_required": true,
+  "hosted_followup": "Coordinator after deployment verifies exact version and service health, runs acceptance/probes/persona-tool-profile-revision-readback and reads the next 10:00Z trading-day persona_cycle for no failure_reason and proposals_recorded > 0. Natural observation remains non-blocking. No hosted result claimed.",
+  "validation": {
+    "tested_source_commit": "07e43483321ea474abdcedd6f097b5c36dbf1488",
+    "environment": "Checkout-scoped Python provision in mktemp -d. Broker tests ran in a temporary git archive of the tested source with npm ci --no-audit --no-fund --prefix integrations/openclaw/plugins/pantheon-persona-tools.",
+    "core": {
+      "command": "python -m pytest -q --tb=short -rs --disable-warnings services/persona/test_tool_profile_revisions.py services/persona/test_tool_lifecycle_governance.py services/control-plane/persona/test_persona_policy_resolver.py integrations/openclaw/test_persona_agent_sync.py acceptance/test_persona_tool_probes.py",
+      "exit_code": 0,
+      "passed": 197,
+      "duration_seconds": 179.32
+    },
+    "broker": {
+      "command": "REGISTRY_STORE_BACKEND=memory python -m pytest -q --tb=short -rs --disable-warnings services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+      "exit_code": 0,
+      "passed": 79,
+      "duration_seconds": 83.87,
+      "skipped": 4,
+      "skip_reason": "Opt-in Hindsight and Postgres container probes disabled."
+    },
+    "retries": "A symlink to temporary build output broke Node main detection on two MCP probes. Preserving main symlinks then broke npm build in two plugin tests. Rerunning the full broker file with real paths in the isolated archive resolved both without product changes.",
+    "regression": "services/persona/test_tool_profile_revisions.py:5242 covers revoke, rollback, re-enrollment and idempotent repair. The real offline broker authorizes native calls to persona_memory_recall and persona_capability_snapshot and refuses pricing_run_analytics with 403. A pinned native revocation still denies tool_call. acceptance/test_persona_tool_probes.py:443 checks six missing tools at three layers with and without a grant."
+  }
+}
