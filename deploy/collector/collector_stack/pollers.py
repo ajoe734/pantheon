@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, unquote, urlencode, urlparse
 from typing import Any, Mapping, Sequence
@@ -907,6 +908,41 @@ class RssHubPaperPoller:
         return items
 
 
+class _NewsDescription(HTMLParser):
+    """Extract visible RSS text without splitting words at inline formatting."""
+
+    _BOUNDARIES = {"br", "hr", "p", "div", "li", "tr", "td", "figure", "figcaption", "blockquote",
+                   "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.hidden = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("script", "style"):
+            self.hidden = True
+        elif tag in self._BOUNDARIES:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style"):
+            self.hidden = False
+        elif tag in self._BOUNDARIES:
+            self.parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if not self.hidden:
+            self.parts.append(data)
+
+    @classmethod
+    def plain_text(cls, description: str) -> str:
+        parser = cls()
+        parser.feed(description)
+        parser.close()
+        return " ".join("".join(parser.parts).split())
+
+
 class RssHubNewsPoller:
     """Taiwan news RSSHub poller (cna, udn); Yahoo and Anue/cnyes DISABLED_BY_BUILD (SD §5.5)."""
 
@@ -1018,7 +1054,7 @@ class RssHubNewsPoller:
                 slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", guid.rsplit("/", 1)[-1]).strip("-") or "news"
                 title = (item_el.findtext("title") or "").strip()
                 link = (item_el.findtext("link") or url).strip()
-                desc = (item_el.findtext("description") or "").strip()
+                desc = _NewsDescription.plain_text(item_el.findtext("description") or "")
                 pub_date = _rss_pub_iso((item_el.findtext("pubDate") or fetched_iso).strip())
                 combined = f"{title} — {desc}".strip()
                 item_id = f"news-{publisher}-{slug}"
