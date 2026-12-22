@@ -15,6 +15,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from ..active_universe import (
     DEFAULT_SOURCE_UPDATE_RULES,
+    FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS,
     build_active_universe_job_fanout,
     build_active_universe_update_plan,
     is_intraday_minute_store_job,
@@ -184,6 +185,16 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
     def active_universe_policy() -> dict[str, Any]:
         return financial_data_source_catalog_payload()["active_universe_policy"]
 
+    def _finmind_gate_watermarks() -> dict[str, str | None]:
+        store = getattr(runtime, "store", None)
+        if store is None:
+            return {}
+        out: dict[str, str | None] = {}
+        for cid in FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS:
+            wm = store.get_watermark(cid)
+            out[cid] = wm.value if wm is not None else None
+        return out
+
     @router.post("/api/source-ingest/active-universe/plan")
     def active_universe_plan(request: ActiveUniversePlanRequest) -> dict[str, Any]:
         try:
@@ -191,6 +202,8 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
             return build_active_universe_update_plan(
                 [member.to_domain() for member in request.members],
                 rules=rules,
+                market_data_storage_root=getattr(runtime, "MARKET_DATA_STORAGE_ROOT", None),
+                connector_watermarks=_finmind_gate_watermarks(),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -207,6 +220,8 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                 rules=rules,
                 run_date=request.run_date,
                 default_max_symbols_per_job=request.default_max_symbols_per_job,
+                market_data_storage_root=getattr(runtime, "MARKET_DATA_STORAGE_ROOT", None),
+                connector_watermarks=_finmind_gate_watermarks(),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

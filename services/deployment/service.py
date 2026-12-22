@@ -47,6 +47,7 @@ from services.foundation import (  # noqa: E402
     foundation_id,
 )
 from services.foundation.health import register_fastapi_health_routes  # noqa: E402
+from services.foundation.reliable_delivery import sweep_locked_stale_temp_siblings  # noqa: E402
 from services.deployment.auth import (  # noqa: E402
     AUTHENTICATED_SERVICE_ROLES,
     AuthError,
@@ -2378,6 +2379,27 @@ async def deployment_authenticated_tenant_boundary(request: Request, call_next):
                 content={"detail": str(exc), "error_code": "TENANT_BOUNDARY_DENIED"},
             )
     return await call_next(request)
+
+
+def sweep_deployment_stale_temps(data_dir: str | Path | None = None) -> List[Path]:
+    """Remove stale temp siblings for deployment outbox leases under its existing lock."""
+    root = Path(data_dir) if data_dir is not None else DATA_DIR
+    lease_path = root / "deployment_outbox_leases.json"
+    lease_lock = lease_path.with_suffix(lease_path.suffix + ".lock")
+    try:
+        return sweep_locked_stale_temp_siblings(
+            lease_path,
+            lock_path=lease_lock,
+            keep_newer=True,
+        )
+    except OSError as exc:
+        log.warning("Failed sweeping stale temp siblings for %s: %s", lease_path, exc)
+        return []
+
+
+@app.on_event("startup")
+def _sweep_deployment_stale_temps_on_startup() -> None:
+    sweep_deployment_stale_temps()
 
 
 register_fastapi_health_routes(

@@ -587,3 +587,93 @@ def test_active_universe_schedule_preserves_missing_disabled_and_auth_boundaries
     assert len(enq) == 1
     assert enq[0]["max_attempts"] == 1
     assert enq[0]["trigger_type"] == "active_universe_scheduled"
+
+
+def test_active_universe_plan_expands_only_finmind_fundamentals_and_preserves_others(tmp_path) -> None:
+    from services.source_ingestion.active_universe import (
+        DEFAULT_SOURCE_UPDATE_RULES,
+        parse_finmind_fundamental_cursor,
+        serialize_finmind_fundamental_cursor,
+    )
+
+    # Without market_data_storage_root, plan is completely unchanged and has no gate_coverage keys.
+    members = [
+        {"symbol": "2330.TW", "tier": "core_universe"},
+        {"symbol": "2317.TWSE", "tier": "candidate_universe"},
+        {"symbol": "6488.TWO", "tier": "archive_universe"},
+    ]
+    baseline = build_active_universe_update_plan(members)
+    assert all("gate_coverage" not in entry for entry in baseline["connector_updates"])
+
+    # With missing root, only the two FinMind fundamental connectors carry fallback gate_coverage.
+    with_missing = build_active_universe_update_plan(
+        members,
+        market_data_storage_root=tmp_path / "missing_root",
+        run_date="2026-12-22",
+    )
+    by_key = {(e["connector_id"], e["dataset"]): e for e in with_missing["connector_updates"]}
+    base_by_key = {(e["connector_id"], e["dataset"]): e for e in baseline["connector_updates"]}
+    expanded = {
+        ("tw-finmind-monthly-revenue", "tw_monthly_revenue"),
+        ("tw-finmind-quarterly-statements", "tw_financial_statement"),
+    }
+    for key, entry in by_key.items():
+        if key in expanded:
+            assert entry["gate_coverage"]["status"] == "fallback_active_only"
+            assert entry["symbols"] == ["2330.TW", "2317.TWSE"]
+        else:
+            assert entry == base_by_key[key]
+
+    # Active symbols exceeding rule batch cap are preserved across the same number of batches.
+    many_members = [{"symbol": f"{2300 + i}.TWSE", "tier": "core_universe"} for i in range(15)]
+    monthly_rule = next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == "tw-finmind-monthly-revenue")
+    fan_base = build_active_universe_job_fanout(many_members, rules=[monthly_rule], run_date="2026-12-22")
+    fan_missing = build_active_universe_job_fanout(
+        many_members,
+        rules=[monthly_rule],
+        run_date="2026-12-22",
+        market_data_storage_root=tmp_path / "missing_root",
+    )
+    assert len(fan_missing["jobs"]) == len(fan_base["jobs"]) == 2
+    assert [s for j in fan_missing["jobs"] for s in j["symbols"]] == [m["symbol"] for m in many_members]
+    assert all(j["gate_coverage"]["reason"] == "active_exceeds_rule_batch_cap" for j in fan_missing["jobs"])
+
+    # Cursor parse/serialize is tolerant of None/legacy strings and bounds size while keeping target members.
+    assert parse_finmind_fundamental_cursor(None)["backfilled"] == []
+    assert parse_finmind_fundamental_cursor("legacy-plain-wm")["backfilled"] == []
+    raw = serialize_finmind_fundamental_cursor(
+        {"v": 1, "start": "2022-01", "backfilled": ["1101.TW", "2330.TW", "2317.TWSE"], "maint_after": "2317.TWSE"},
+        target_universe=["2330.TW"],
+        max_backfilled=2,
+    )
+    parsed = parse_finmind_fundamental_cursor(raw)
+    assert "2330.TWSE" in parsed["backfilled"]
+    assert len(parsed["backfilled"]) == 2
+    assert parsed["maint_after"] == "2317.TWSE"
+    assert parsed["incomplete"] == {}
+
+    # Incomplete entries survive round-trip, are dropped once backfilled, and honor max_incomplete cap.
+    raw_inc = serialize_finmind_fundamental_cursor(
+        {
+            "v": 1,
+            "start": "2022-01",
+            "backfilled": ["2330.TWSE"],
+            "incomplete": {
+                "2330.TW": {"attempts": 2, "last_attempt_date": "2026-12-22", "reason": "no_rows"},
+                "2454.TW": {
+                    "attempts": 3,
+                    "last_attempt_date": "2026-12-22",
+                    "deferred_until": "2027-01-21",
+                    "reason": "no_rows",
+                },
+                "2881.TWSE": {"attempts": 1, "last_attempt_date": "2026-12-20", "reason": "fetch_error"},
+                "1101.TWSE": {"attempts": 1, "last_attempt_date": "2026-12-21", "reason": "no_rows"},
+            },
+        },
+        target_universe=["2330.TWSE", "2454.TWSE"],
+        max_incomplete=2,
+    )
+    parsed_inc = parse_finmind_fundamental_cursor(raw_inc)
+    assert "2330.TWSE" not in parsed_inc["incomplete"]
+    assert set(parsed_inc["incomplete"].keys()) == {"2454.TWSE", "1101.TWSE"}
+    assert parsed_inc["incomplete"]["2454.TWSE"]["deferred_until"] == "2027-01-21"

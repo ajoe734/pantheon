@@ -14,7 +14,11 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from services.foundation.postgres_json_store import PostgresJsonOwnerStore
-from services.foundation.reliable_delivery import atomic_temp_path, sweep_stale_temp_siblings
+from services.foundation.reliable_delivery import (
+    atomic_temp_path,
+    sweep_locked_stale_temp_siblings,
+    sweep_stale_temp_siblings,
+)
 
 
 _JSON_WHITESPACE = " \t\r\n"
@@ -99,6 +103,30 @@ class ReconciliationDriftStore:
         self.drift_reports_path = self.data_dir / "drift_reports.json"
         self.work_claims_path = self.data_dir / "work_claims.json"
         self.worker_states_path = self.data_dir / "worker_states.json"
+        try:
+            self.sweep_stale_temps()
+        except OSError:
+            pass
+
+    def sweep_stale_temps(self) -> List[Path]:
+        """Remove stale temp siblings for all reconciliation JSON stores under lock."""
+        removed: List[Path] = []
+        for path in (
+            self.evaluations_path,
+            self.alerts_path,
+            self.reconciliation_records_path,
+            self.drift_reports_path,
+            self.work_claims_path,
+            self.worker_states_path,
+        ):
+            removed.extend(
+                sweep_locked_stale_temp_siblings(
+                    path,
+                    lock_path=path.parent / f".{path.name}.lock",
+                    keep_newer=True,
+                )
+            )
+        return removed
 
     @contextlib.contextmanager
     def _locked(self, path: Path):

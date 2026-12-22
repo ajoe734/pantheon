@@ -103,3 +103,33 @@ def test_records_carry_point_in_time_metadata():
         meta = rec.metadata
         assert meta["available_time"] and meta["ingest_time"] and meta["event_time"]
         assert meta["value_revision"] == "provider_latest_revision_not_first_release"
+
+
+def test_worst_case_rows_and_maintenance_start_and_chronological_record_order():
+    from services.source_ingestion.connectors.finmind_taiwan import (
+        finmind_fundamental_maintenance_start,
+        finmind_fundamental_worst_case_rows,
+    )
+
+    # Monthly revenue: 2022-01..2026-12 = 60 months + 1 margin = 61; maintenance = 14m back aligned to YYYY-MM-01.
+    assert finmind_fundamental_worst_case_rows("tw_monthly_revenue", "2022-01", "2026-12-22") == 61
+    assert finmind_fundamental_maintenance_start("tw_monthly_revenue", "2026-12-22") == "2025-10-01"
+    assert finmind_fundamental_worst_case_rows("tw_monthly_revenue", "2025-10-01", "2026-12-22") == 16
+
+    # Quarterly statements: 2022-01..2026-12-22 has 19 quarter ends + 1 = 20; 2026-12-31 has 20 + 1 = 21.
+    assert finmind_fundamental_worst_case_rows("tw_financial_statement", "2022-01", "2026-12-22") == 20
+    assert finmind_fundamental_worst_case_rows("tw_financial_statement", "2022-01", "2026-12-31") == 21
+    assert finmind_fundamental_maintenance_start("tw_financial_statement", "2026-12-22") == "2025-12-01"
+    assert finmind_fundamental_worst_case_rows("tw_financial_statement", "2025-12-01", "2026-12-22") == 5
+
+    # records_from_rows emits chronological order without altering available_time or value_revision.
+    raw_rows = list(reversed(rows("tw_monthly_revenue")))
+    records = ADAPTER.records_from_rows(raw_rows, trace_id="t-order")
+    dates = [r.metadata["event_time"] for r in records]
+    assert dates == sorted(dates)
+    assert records[-1].metadata["event_time"] == max(r["event_time"] for r in raw_rows)
+    orig_by_key = {(r["symbol"], r["event_time"]): r for r in raw_rows}
+    for rec in records:
+        orig = orig_by_key[(rec.metadata["symbol"], rec.metadata["event_time"])]
+        assert rec.metadata["available_time"] == orig["available_time"]
+        assert rec.metadata["value_revision"] == FINMIND_FUNDAMENTALS_VALUE_REVISION

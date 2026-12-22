@@ -1637,6 +1637,20 @@ def test_report_explains_text_body_beside_normalized_row_and_other_market_valid_
         for s in held
     ]
     lines.append(_line(json.dumps(_quote("3105", day=day, market="TPEX")), source_id="tw-official:3105"))
+    lines.append(_line(
+        json.dumps(_quote("3105", day=day, market="TPEX")),
+        source_id="collector:collector-tw-tpex-price-history:3105:abc",
+        collector_close={
+            "provisional": True,
+            "official": False,
+            "collector_source_id": "collector-tw-tpex-price-history",
+            "exchange_endpoint": "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes",
+            "bundle_sha256": "1" * 64,
+            "bundle_run_id": f"close-{day}-1440",
+            "trade_date": day,
+        },
+        collector_capture_time=f"{day}T06:49:00Z",
+    ))
     text, report = _diagnosed(tmp_path, lines, [*held, "3105"], day=day)
     assert report["summary"]["outcome_counts"] == {"no_official_row": 3, "pass": 1}
     assert report["summary"]["decided_symbol_days"] == 4
@@ -1644,12 +1658,12 @@ def test_report_explains_text_body_beside_normalized_row_and_other_market_valid_
     diag = report["official_read_diagnostics"]
     assert diag["measured"] is True
     assert diag["lines"] == {
-        "lines_read": 4,
+        "lines_read": 5,
         "official_rows": 1,
         "parse_failed": 3,
         "missing_required_field": 0,
         "no_trade_quote": 0,
-        "provisional_non_official": 0,
+        "provisional_non_official": 1,
     }
     assert diag["unattributed_skipped_lines"] == 0
     assert diag["target_missing_rows"]["by_cause"] == {"parse_failed": 3}

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import tempfile
+import time
+import zipfile
+import zlib
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Mapping, Sequence
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 from .config import SourceFetchPolicy, load_collector_config
 from .privacy import assert_privacy_compliant, scrub_item_pii
@@ -18,6 +22,20 @@ from .state import CollectorStateStore
 
 BUNDLE_SCHEMA_VERSION = "collector_bundle.v1"
 VALID_BUNDLE_STATUSES = frozenset({"complete", "partial", "paused"})
+
+# One archive per packed bundle, next to manifest.json and items.jsonl. The final name only ever
+# appears through an atomic rename of a fully verified file; dot names are never served.
+RAW_ARCHIVE_NAME = "raw.zip"
+_RAW_ARCHIVE_PARTIAL = ".raw.zip.partial"
+_PRUNING_PREFIX = ".pruning-"
+_REPORT_LIMIT = 50
+# A zip of blocks/<n> members plus index.json. Raw files are ~1 KB each, so one zip member per file saves
+# almost nothing (1.2x on a full TWSE page); whole files concatenated into blocks compress 8x or better and
+# one file still costs only one block to read.
+_RAW_ARCHIVE_SCHEMA = "collector_raw_archive.v1"
+_RAW_BLOCK_BYTES = 256 * 1024
+_ARCHIVE_READ_ERRORS = (
+    zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ValueError, KeyError, TypeError, IndexError)
 
 
 class BundleIntegrityError(ValueError):
@@ -350,14 +368,126 @@ class BundleWriter:
         return payload
 
 
-def verify_bundle_directory(bundle_dir: Path | str) -> dict[str, Any]:
-    """Recompute raw file SHA-256 hashes and bundle_sha256 from disk; fail on any tampering."""
+class RawArchive:
+    """Random access to the raw files of one raw.zip. Any damage raises BundleIntegrityError."""
 
-    bdir = Path(bundle_dir)
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._zip: zipfile.ZipFile | None = None
+        self._block: tuple[int, bytes] | None = None
+        # raw_path -> (block, offset, length)
+        self.files: dict[str, tuple[int, int, int]] = {}
+        try:
+            self._zip = zipfile.ZipFile(path)
+            index = json.loads(self._zip.read("index.json"))
+            if index["schema_version"] != _RAW_ARCHIVE_SCHEMA:
+                raise ValueError(f"unsupported schema_version {index['schema_version']!r}")
+            for number, entries in enumerate(index["blocks"]):
+                offset = 0
+                for raw_path, length in entries:
+                    if raw_path in self.files:
+                        raise ValueError(f"duplicate file {raw_path}")
+                    self.files[raw_path] = (number, offset, length)
+                    offset += length
+        except _ARCHIVE_READ_ERRORS as exc:
+            self.close()
+            raise BundleIntegrityError(f"unreadable raw archive {path}: {exc}") from exc
+
+    def close(self) -> None:
+        if self._zip is not None:
+            self._zip.close()
+
+    def read(self, raw_path: str) -> bytes:
+        """Bytes of one file; KeyError when the archive does not have it."""
+        number, offset, length = self.files[raw_path]
+        # Files are read in archive order almost always, so the last block answers most reads.
+        block = self._block
+        if block is None or block[0] != number:
+            try:
+                block = self._block = (number, self._zip.read(f"blocks/{number:05d}"))
+            except _ARCHIVE_READ_ERRORS as exc:
+                raise BundleIntegrityError(f"unreadable raw archive {self.path}: {exc}") from exc
+        data = block[1][offset:offset + length]
+        if len(data) != length:
+            raise BundleIntegrityError(f"truncated raw archive {self.path}: {raw_path}")
+        return data
+
+    @staticmethod
+    def write(handle: Any, files: Iterable[tuple[str, bytes]]) -> None:
+        def add(name: str, data: bytes) -> None:
+            # Fixed timestamp: the same raw files always give the same archive.
+            info = zipfile.ZipInfo(name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, data)
+
+        blocks: list[list[tuple[str, int]]] = []
+        entries: list[tuple[str, int]] = []
+        buffer = bytearray()
+        with zipfile.ZipFile(handle, "w") as archive:
+            for raw_path, data in files:
+                entries.append((raw_path, len(data)))
+                buffer += data
+                if len(buffer) >= _RAW_BLOCK_BYTES:
+                    add(f"blocks/{len(blocks):05d}", bytes(buffer))
+                    blocks.append(entries)
+                    entries, buffer = [], bytearray()
+            if entries:
+                add(f"blocks/{len(blocks):05d}", bytes(buffer))
+                blocks.append(entries)
+            index = {"schema_version": _RAW_ARCHIVE_SCHEMA, "blocks": blocks}
+            add("index.json", json.dumps(index, separators=(",", ":")).encode("utf-8"))
+
+
+class BundleRawReader:
+    """The one way to read a bundle's raw files: the loose file when it exists, else the archive."""
+
+    def __init__(self, bundle_dir: Path | str) -> None:
+        self.bundle_dir = Path(bundle_dir)
+        self._archive: RawArchive | None = None
+
+    def __enter__(self) -> "BundleRawReader":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._archive is not None:
+            self._archive.close()
+            self._archive = None
+
+    def _archive_with(self, raw_path: str) -> RawArchive:
+        archive = self._archive
+        if archive is None:
+            try:
+                archive = self._archive = RawArchive(self.bundle_dir / RAW_ARCHIVE_NAME)
+            except FileNotFoundError:
+                pass
+        if archive is None or raw_path not in archive.files:
+            raise FileNotFoundError(f"missing raw file: {self.bundle_dir / raw_path}")
+        return archive
+
+    def read(self, raw_path: str) -> bytes:
+        # Try the loose file first and fall through on absence: the packer publishes the archive before
+        # it removes a loose file, so a reader racing it always finds one of the two.
+        try:
+            return (self.bundle_dir / raw_path).read_bytes()
+        except FileNotFoundError:
+            return self._archive_with(raw_path).read(raw_path)
+
+    def size(self, raw_path: str) -> int:
+        try:
+            return (self.bundle_dir / raw_path).stat().st_size
+        except FileNotFoundError:
+            return self._archive_with(raw_path).files[raw_path][2]
+
+
+def _load_manifest(bdir: Path) -> dict[str, Any]:
     manifest_path = bdir / "manifest.json"
     if not manifest_path.is_file():
         raise BundleIntegrityError(f"missing manifest.json in {bdir}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _verify_manifest(manifest: Mapping[str, Any], read_raw: Callable[[str], bytes]) -> None:
+    """Check every manifest item (content_sha256, bytes) and bundle_sha256 against the bytes read_raw returns."""
 
     required_fields = (
         "schema_version",
@@ -380,10 +510,10 @@ def verify_bundle_directory(bundle_dir: Path | str) -> dict[str, Any]:
 
     recomputed_hashes: list[str] = []
     for item in manifest["items"]:
-        raw_path = bdir / str(item["raw_path"])
-        if not raw_path.is_file():
-            raise BundleIntegrityError(f"missing raw file: {raw_path}")
-        raw_bytes = raw_path.read_bytes()
+        try:
+            raw_bytes = read_raw(str(item["raw_path"]))
+        except FileNotFoundError as exc:
+            raise BundleIntegrityError(f"missing raw file: {item['raw_path']}") from exc
         actual_hash = sha256_hex(raw_bytes)
         declared_hash = str(item["content_sha256"]).lower()
         if actual_hash != declared_hash:
@@ -403,19 +533,290 @@ def verify_bundle_directory(bundle_dir: Path | str) -> dict[str, Any]:
             f"bundle_sha256 mismatch: declared={declared_bundle_hash} actual={actual_bundle_hash}"
         )
 
+
+def verify_bundle_directory(bundle_dir: Path | str) -> dict[str, Any]:
+    """Recompute raw SHA-256 hashes and bundle_sha256 from disk, loose or packed; fail on any tampering."""
+
+    bdir = Path(bundle_dir)
+    manifest = _load_manifest(bdir)
+    with BundleRawReader(bdir) as raw:
+        _verify_manifest(manifest, raw.read)
     return manifest
 
 
 def recompute_bundle_hashes_from_disk(bundle_dir: Path | str) -> tuple[dict[str, str], str]:
-    """Return ({item_id: actual_content_sha256}, actual_bundle_sha256) from current raw files on disk."""
+    """Return ({item_id: actual_content_sha256}, actual_bundle_sha256) from the current raw bytes on disk."""
 
     bdir = Path(bundle_dir)
     manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
-    item_hashes: dict[str, str] = {}
-    for item in manifest["items"]:
-        raw_path = bdir / str(item["raw_path"])
-        item_hashes[str(item["item_id"])] = sha256_hex(raw_path.read_bytes())
+    with BundleRawReader(bdir) as raw:
+        item_hashes = {
+            str(item["item_id"]): sha256_hex(raw.read(str(item["raw_path"]))) for item in manifest["items"]
+        }
     return item_hashes, compute_bundle_sha256(list(item_hashes.values()))
+
+
+# --- Packing: raw/ of an old bundle -> one verified archive --------------------------------------
+
+
+class PackInterrupted(Exception):
+    """The pack was asked to stop (time cap or close capture); the current bundle keeps its loose files."""
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _loose_files(bdir: Path) -> list[Path]:
+    try:
+        return sorted((bdir / "raw").iterdir())
+    except FileNotFoundError:
+        return []
+
+
+def is_packed(bundle_dir: Path | str) -> bool:
+    """True when the verified archive is in place and no loose raw file remains."""
+    bdir = Path(bundle_dir)
+    return (bdir / RAW_ARCHIVE_NAME).is_file() and not _loose_files(bdir)
+
+
+def _manifest_raw_paths(manifest: Mapping[str, Any]) -> list[str]:
+    paths = dict.fromkeys(str(item["raw_path"]) for item in manifest["items"])
+    for raw_path in paths:
+        parts = PurePosixPath(raw_path).parts
+        if len(parts) != 2 or parts[0] != "raw" or parts[1] == ".." or "/".join(parts) != raw_path:
+            raise BundleIntegrityError(f"raw_path must be raw/<file>: {raw_path!r}")
+    return list(paths)
+
+
+def _verify_archive(
+    archive_path: Path, manifest: Mapping[str, Any], raw_paths: Sequence[str], check: Callable[[], None]
+) -> None:
+    """Reopen the archive and prove it alone reproduces the manifest: same files, hashes, sizes, bundle hash."""
+
+    def read(raw_path: str) -> bytes:
+        check()
+        return archive.read(raw_path)
+
+    archive = RawArchive(archive_path)
+    try:
+        if set(archive.files) != set(raw_paths):
+            raise BundleIntegrityError(f"archived files differ from the manifest: {archive_path}")
+        _verify_manifest(manifest, read)
+    finally:
+        archive.close()
+
+
+def pack_bundle(bundle_dir: Path | str, *, check: Callable[[], None] = lambda: None) -> int:
+    """Move one bundle's loose raw files into raw.zip; return the disk bytes freed.
+
+    Order: temporary archive + fsync -> reopen and verify every file -> atomic rename -> remove loose
+    files. A stop at any point leaves the loose files or a verified archive, and a rerun finishes the job.
+    ``check`` may raise PackInterrupted; it is not called any more once the loose files are being removed.
+    """
+
+    bdir = Path(bundle_dir)
+    manifest = _load_manifest(bdir)
+    raw_paths = _manifest_raw_paths(manifest)
+    loose = _loose_files(bdir)
+    unreferenced = {f"raw/{p.name}" for p in loose} - set(raw_paths)
+    if unreferenced:
+        # Nothing can prove these files, so the bundle stays as it is.
+        raise BundleIntegrityError(f"{len(unreferenced)} raw file(s) not in the manifest, e.g. {min(unreferenced)}")
+
+    archive_path = bdir / RAW_ARCHIVE_NAME
+    partial = bdir / _RAW_ARCHIVE_PARTIAL
+    before = sum(p.stat().st_blocks for p in loose) * 512
+    archive_ready = False
+    if archive_path.exists():
+        # A previous run stopped after the rename. Trust the archive only if it verifies again now.
+        try:
+            _verify_archive(archive_path, manifest, raw_paths, check)
+            archive_ready = True
+        except BundleIntegrityError:
+            if not loose:
+                raise
+    if not archive_ready:
+
+        def loose_bytes() -> Iterator[tuple[str, bytes]]:
+            for raw_path in raw_paths:
+                check()
+                try:
+                    yield raw_path, (bdir / raw_path).read_bytes()
+                except FileNotFoundError as exc:
+                    raise BundleIntegrityError(f"missing raw file: {raw_path}") from exc
+
+        try:
+            with partial.open("wb") as handle:
+                RawArchive.write(handle, loose_bytes())
+                handle.flush()
+                os.fsync(handle.fileno())
+            _verify_archive(partial, manifest, raw_paths, check)
+            os.replace(partial, archive_path)
+        finally:
+            partial.unlink(missing_ok=True)
+    # The rename must be durable before the first loose file goes away.
+    _fsync_dir(bdir)
+    for path in loose:
+        path.unlink()
+    if (bdir / "raw").is_dir():
+        (bdir / "raw").rmdir()
+    _fsync_dir(bdir)
+    return before - archive_path.stat().st_blocks * 512
+
+
+def _dated_dirs(source_dir: Path, *, before: date) -> Iterator[tuple[str, Path]]:
+    """(yyyy-mm-dd, directory) of one source's date directories older than ``before``."""
+    if not source_dir.is_dir():
+        return
+    for date_dir in sorted(source_dir.iterdir()):
+        if not date_dir.is_dir():
+            continue
+        try:
+            dir_date = datetime.strptime(date_dir.name, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if dir_date < before:
+            yield date_dir.name, date_dir
+
+
+def _run_dirs(date_dir: Path) -> list[Path]:
+    return [p for p in sorted(date_dir.iterdir()) if p.is_dir() and not p.name.startswith(".")]
+
+
+@dataclass
+class PackResult:
+    # disabled | already_running | finished | stopped
+    status: str
+    stopped_reason: str | None = None
+    packed_count: int = 0
+    freed_disk_bytes: int = 0
+    failed_count: int = 0
+    failures: list[dict[str, str]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+def pack_bundles(
+    root_dir: Path | str,
+    *,
+    sources: Collection[str],
+    min_age_days: int,
+    max_bundles: int,
+    max_seconds: float,
+    now: datetime | None = None,
+    stop_reason: Callable[[], str | None] = lambda: None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> PackResult:
+    """Pack the listed sources' bundles older than ``min_age_days``, oldest first, within both caps.
+
+    An empty source list touches nothing. A bundle that does not verify stays loose, is reported and does
+    not use up ``max_bundles``, so broken old bundles cannot block newer ones (the time cap still applies).
+    """
+
+    if not sources:
+        return PackResult("disabled")
+    root = Path(root_dir)
+    deadline = monotonic() + max_seconds
+
+    def check() -> None:
+        reason = "time_limit" if monotonic() >= deadline else stop_reason()
+        if reason:
+            raise PackInterrupted(reason)
+
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff = (current - timedelta(days=min_age_days)).date()
+    result = PackResult("finished")
+    lock_path = root / "state" / "bundle-pack.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return PackResult("already_running")
+        try:
+            check()
+            dated = sorted(
+                (day, date_dir)
+                for source_id in sorted(set(sources))
+                for day, date_dir in _dated_dirs(root / "bundles" / source_id, before=cutoff)
+            )
+            for _, date_dir in dated:
+                for bdir in _run_dirs(date_dir):
+                    if is_packed(bdir):
+                        continue
+                    check()
+                    if result.packed_count >= max_bundles:
+                        raise PackInterrupted("bundle_limit")
+                    try:
+                        result.freed_disk_bytes += pack_bundle(bdir, check=check)
+                        result.packed_count += 1
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        result.failed_count += 1
+                        if len(result.failures) < _REPORT_LIMIT:
+                            result.failures.append(
+                                {"bundle": str(bdir.relative_to(root)), "error": f"{type(exc).__name__}: {exc}"}
+                            )
+        except PackInterrupted as stop:
+            result.status, result.stopped_reason = "stopped", str(stop)
+    return result
+
+
+@dataclass
+class PruneResult:
+    removed: list[Path] = field(default_factory=list)
+    # Bundles of archive sources past max_age_days that are not packed: reported, never deleted.
+    unpacked_retained: list[Path] = field(default_factory=list)
+
+
+def prune_bundles(
+    root_dir: Path | str,
+    *,
+    max_age_days: int = 90,
+    archive_sources: Collection[str] = (),
+    archive_retention_days: int = 730,
+    now: datetime | None = None,
+) -> PruneResult:
+    """Prune expired bundles (SD §6.4, §6.6).
+
+    Sources outside ``archive_sources`` lose whole date directories after ``max_age_days``. For a listed
+    source each bundle is judged alone: packed ones go after ``archive_retention_days``, unpacked ones stay.
+    """
+
+    today = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff_date = (today - timedelta(days=max_age_days)).date()
+    archive_cutoff = (today - timedelta(days=archive_retention_days)).date().isoformat()
+    bundles_dir = Path(root_dir) / "bundles"
+    result = PruneResult()
+    if not bundles_dir.is_dir():
+        return result
+
+    for source_dir in sorted(bundles_dir.iterdir()):
+        for day, date_dir in _dated_dirs(source_dir, before=cutoff_date):
+            if source_dir.name not in archive_sources:
+                shutil.rmtree(date_dir)
+                result.removed.append(date_dir)
+                continue
+            # Finish a removal that was interrupted after its rename below.
+            for leftover in date_dir.glob(f"{_PRUNING_PREFIX}*"):
+                shutil.rmtree(leftover)
+            for bdir in _run_dirs(date_dir):
+                if not is_packed(bdir):
+                    result.unpacked_retained.append(bdir)
+                elif day < archive_cutoff:
+                    # Rename first: a half-removed bundle must not look like an unpacked one.
+                    doomed = date_dir / f"{_PRUNING_PREFIX}{bdir.name}"
+                    bdir.rename(doomed)
+                    shutil.rmtree(doomed)
+                    result.removed.append(bdir)
+            if not any(date_dir.iterdir()):
+                date_dir.rmdir()
+    return result
 
 
 def prune_expired_bundles(
@@ -423,27 +824,11 @@ def prune_expired_bundles(
     *,
     max_age_days: int = 90,
     now: datetime | None = None,
+    archive_sources: Collection[str] = (),
+    archive_retention_days: int = 730,
 ) -> list[Path]:
-    """Prune bundle directories older than max_age_days (SD §6.4, §6.6)."""
-
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    cutoff_date = (current - timedelta(days=max_age_days)).date()
-    bundles_dir = Path(root_dir) / "bundles"
-    removed: list[Path] = []
-    if not bundles_dir.is_dir():
-        return removed
-
-    for source_dir in sorted(bundles_dir.iterdir()):
-        if not source_dir.is_dir():
-            continue
-        for date_dir in sorted(source_dir.iterdir()):
-            if not date_dir.is_dir():
-                continue
-            try:
-                dir_date = datetime.strptime(date_dir.name, "%Y-%m-%d").date()
-            except ValueError:
-                continue
-            if dir_date < cutoff_date:
-                shutil.rmtree(date_dir)
-                removed.append(date_dir)
-    return removed
+    """Paths removed by prune_bundles."""
+    return prune_bundles(
+        root_dir, max_age_days=max_age_days, now=now,
+        archive_sources=archive_sources, archive_retention_days=archive_retention_days,
+    ).removed
