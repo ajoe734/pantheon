@@ -39,6 +39,10 @@ def clean_chain(monkeypatch):
     monkeypatch.setattr(postmortems_main, "store", incidents_main.store)
     monkeypatch.setenv("INCIDENTS_OUTBOX_BACKOFF_BASE_SECONDS", "0")
     monkeypatch.setenv("POSTMORTEMS_OUTBOX_BACKOFF_BASE_SECONDS", "0")
+    # This chain predates tenant-scoped reads and issues anonymous GETs. Opt in to the legacy read
+    # mode for this fixture only; the production default (anonymous reads refused) stays covered by
+    # test_main_routes.py. monkeypatch restores the environment after each test.
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
 
     monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_URL", "http://capital.test")
     monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_TOKEN", "synthetic-capital-reader")
