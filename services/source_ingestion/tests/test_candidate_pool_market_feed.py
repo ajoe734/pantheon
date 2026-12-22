@@ -631,3 +631,65 @@ def test_fundamentals_reader_preserves_distinct_available_time_revisions_and_ded
         ("2026-05-16T10:00:00Z", 2.0, "first-path"),
         ("2026-06-20T10:00:00Z", 3.5, "restated"),
     ]
+
+
+FLOW_VALUES = {"foreign_net_shares": 6500000, "investment_trust_net_shares": 900000, "dealer_net_shares": -450000}
+
+
+def _write_flow(root, name, nrow, *, day="2026-11-10", **meta):
+    path = root / "normalized" / "tw_institutional_flow" / f"date={day}" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"source_id": name, "dataset": "tw_institutional_flow", "metadata": {
+        "dataset": "tw_institutional_flow", **meta, "normalized_row": nrow}}) + "\n", encoding="utf-8")
+
+
+def _collector_t86(day="2026-11-10"):
+    """The collector's stored T86 row: the available_time is in the metadata, never in normalized_row."""
+    return {"dataset": "tw_institutional_flow", "exchange": "TWSE", "source_dataset": "T86", "symbol": "2330",
+            "security_name": "台積電", "trade_date": day, **FLOW_VALUES, "total_institutional_net_shares": 6950000}
+
+
+def _flow_at(root, clock, day="2026-11-10"):
+    """Values the governed reader serves at ``clock`` Taipei from the stored rows, read by the feed."""
+    from services.source_ingestion.feature_catalogue import read_feature_series
+
+    observed = feed._read_observations(feed._partitions(root, "tw_institutional_flow"), "tw_institutional_flows")
+    assert {feed._canonical(key.partition("\x00")[2]) for key in observed} == {"2330.TW"}
+    return {name: [o["value"] for o in read_feature_series(
+        observed[f"{name}_net_shares\x002330.TWSE"], "tw_institutional_flows", f"{name}_net_shares",
+        decision_time=f"{day}T{clock}+08:00")] for name in ("foreign", "trust", "dealer")}
+
+
+NOTHING = {"foreign": [], "trust": [], "dealer": []}
+PUBLISHED = {"foreign": [6500000.0], "trust": [900000.0], "dealer": [-450000.0]}
+
+
+@pytest.mark.parametrize("stored", ["2026-11-10T12:00:00Z", "2026-11-10T20:00:00+08:00", None, "2026-11-10"])
+def test_collector_t86_is_hidden_until_its_stored_2000_publication(tmp_path, stored):
+    _write_flow(tmp_path, "run-1.jsonl", _collector_t86(), ingest_time="2026-11-11T12:00:00Z",
+                event_time="2026-11-10T08:30:00Z", **({"available_time": stored} if stored else {}))
+    for clock in ("18:00:00", "19:59:00", "19:59:59"):
+        assert _flow_at(tmp_path, clock) == NOTHING
+    assert _flow_at(tmp_path, "20:00:00") == PUBLISHED
+
+
+def test_collector_t86_capture_time_is_kept_and_a_corrected_version_is_read_beside_it(tmp_path):
+    old = {"available_time": "2026-12-01T12:00:00Z", "ingest_time": "2026-12-01T12:05:00Z",
+           "event_time": "2026-11-10T08:30:00Z"}
+    _write_flow(tmp_path, "run-1.jsonl", _collector_t86(), **old)
+    assert _flow_at(tmp_path, "20:00:00") == NOTHING  # stored as fetched weeks later: not back-dated to the default
+    assert _flow_at(tmp_path, "20:00:00", day="2026-12-01") == PUBLISHED
+    _write_flow(tmp_path, "available-time-v2.x.jsonl", _collector_t86(),
+                **{**old, "available_time": "2026-11-10T12:00:00Z"})
+    assert _flow_at(tmp_path, "19:59:59") == NOTHING
+    assert _flow_at(tmp_path, "20:00:00") == PUBLISHED
+    assert _flow_at(tmp_path, "20:00:00", day="2026-12-01") == PUBLISHED  # one value per day, not one per version
+
+
+def test_official_institutional_row_without_a_stored_clock_keeps_its_1800_boundary(tmp_path):
+    _write_flow(tmp_path, "run-1.jsonl", {
+        "dataset": "tw_institutional_flow", "date": "2026-11-10", "symbol": "2330", "symbol_canonical": "2330.TWSE",
+        "venue": "TWSE", "foreign_net": 6500000, "investment_trust_net": 900000, "dealer_net": -450000,
+        "available_time": "2026-11-10"}, available_time="2026-11-10T07:00:00Z", ingest_time="2026-11-10T07:00:00Z")
+    assert _flow_at(tmp_path, "17:59:59") == NOTHING
+    assert _flow_at(tmp_path, "18:00:00") == PUBLISHED
