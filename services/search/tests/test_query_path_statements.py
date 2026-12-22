@@ -364,6 +364,149 @@ def test_case_search_with_pgvector_and_streaming_evidence(pgvector_dsn, tmp_path
         )
 
 
+# ---------------------------------------------------------------------------
+# Hybrid keyword leg: rows read per query (SEARCH-LEXICAL-LEG-EARLY-STOP-20261222)
+# ---------------------------------------------------------------------------
+
+LEX_TENANT = "tenant-lexical-leg"
+LEX_ROWS = 6000  # active and readable; hosted has 14,705
+LEX_WINDOW = 240  # top_k 8
+
+
+@pytest.fixture(scope="module")
+def lexical_dsn(pgvector_dsn):  # noqa: F811 - fixture
+    """Active rows with a few hundred lexemes each (toasted tsv), plus superseded captures.
+
+    Two rows in three hold 台積電, one in ten 聯電, one in 1,000 冷門詞; 舊聞 is common only among
+    superseded rows. The newest 50 台積電 rows need an entitlement the caller does not have.
+    """
+    backend = pg_retrieval.PostgresRetrievalBackend(pgvector_dsn, embedding_engine=_CountingEmbedder())
+    backend.setup_schema()
+    with psycopg.connect(pgvector_dsn, autocommit=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO search_retrieval_index
+                (tenant_id, id, record_kind, source_type, access_scope, license_scope, title, search_text,
+                 lexical_text, updated_at, is_active, superseded_by, metadata)
+            SELECT %s, 'row-' || n, 'knowledge_object', 'news', '{research}', 'collector_public_web', 't', 't',
+                   CASE WHEN n %% 3 > 0 THEN '台積電 ' ELSE '' END || CASE WHEN n %% 10 = 0 THEN '聯電 ' ELSE '' END
+                   || CASE WHEN n %% 1000 = 0 THEN '冷門詞 ' ELSE '' END
+                   || CASE WHEN n > %s OR n %% 500 = 0 THEN '舊聞 ' ELSE '' END
+                   || (SELECT string_agg(md5((n * 7 + g)::text), ' ') FROM generate_series(1, 300) g),
+                   now() - n * interval '1 minute', n <= %s, CASE WHEN n > %s THEN 'row-1' END,
+                   jsonb_build_object('entitlement_tags',
+                                      jsonb_build_array(CASE WHEN n <= 75 THEN 'private' ELSE 'news-research' END))
+            FROM generate_series(1, %s) n
+            """,
+            (LEX_TENANT, LEX_ROWS, LEX_ROWS, LEX_ROWS, LEX_ROWS + 3000),
+        )
+        conn.execute("ANALYZE search_retrieval_index")
+    yield pgvector_dsn
+    with psycopg.connect(pgvector_dsn, autocommit=True) as conn:
+        conn.execute("DELETE FROM search_retrieval_index WHERE tenant_id = %s", (LEX_TENANT,))
+
+
+def _explained_search(dsn: str, monkeypatch, term: str) -> tuple[list[RetrievalHitItem], dict[str, Any]]:
+    """Run the real hybrid search; also EXPLAIN ANALYZE its ranking statement in the same transaction."""
+    monkeypatch.setattr(pg_retrieval, "lexical_text", str)
+    backend = pg_retrieval.PostgresRetrievalBackend(dsn, embedding_engine=_CountingEmbedder())
+    connect, plans = backend._get_connection, []
+
+    def explaining_connection(**kwargs):
+        conn = connect(**kwargs)
+
+        class _Cursor(psycopg.Cursor):
+            def execute(self, query, params=None, **kw):
+                if "lexical_candidates" in str(query):
+                    super().execute("EXPLAIN (ANALYZE, FORMAT JSON) " + query, params)
+                    plans.append(self.fetchone()["QUERY PLAN"][0]["Plan"])
+                return super().execute(query, params, **kw)
+
+        conn.cursor_factory = _Cursor
+        return conn
+
+    monkeypatch.setattr(backend, "_get_connection", explaining_connection)
+    context = SearchAccessContext(
+        persona_id="p1", tenant_id=LEX_TENANT, access_scopes=("research",),
+        license_scopes=("collector_public_web",), entitlements=("news-research",),
+    )
+    hits = backend.search(term, context, SearchFilters(source_types=("news",)), top_k=8,
+                          record_kind="knowledge_object", keyword_terms=[term])
+    (plan,) = plans
+    return hits, plan
+
+
+def _nodes(plan: dict[str, Any]):
+    yield plan
+    for child in plan.get("Plans", ()):
+        yield from _nodes(child)
+
+
+def _lexical_leg_reads(plan: dict[str, Any]) -> tuple[str, int]:
+    """(index, rows read) of the scan that feeds the keyword window; the statement scans no whole table."""
+    table = [n for n in _nodes(plan) if n.get("Relation Name") == "search_retrieval_index"]
+    assert table and all(n["Node Type"] == "Index Scan" for n in table), [n["Node Type"] for n in table]
+    (leg,) = [n for n in _nodes(plan) if n.get("Subplan Name") == "CTE lexical_candidates"]
+    (scan,) = [n for n in _nodes(leg) if n.get("Relation Name") == "search_retrieval_index"]
+    per_loop = scan["Actual Rows"] + scan.get("Rows Removed by Filter", 0)
+    return scan["Index Name"], per_loop * scan["Actual Loops"]
+
+
+def test_common_term_stops_after_the_newest_window_of_eligible_matches(lexical_dsn, monkeypatch):
+    hits, plan = _explained_search(lexical_dsn, monkeypatch, "台積電")
+    index, rows_read = _lexical_leg_reads(plan)
+    assert index == "idx_search_retrieval_active_recent"
+    # 240 eligible matches at two rows in three, after the 75 newest rows the caller may not read
+    assert LEX_WINDOW < rows_read <= 75 + LEX_WINDOW * 3 // 2 + 3
+    # Equal text scores: the newest eligible matches win, and no refused row appears.
+    assert [h.id for h in hits] == ["row-76", "row-77", "row-79", "row-80", "row-82", "row-83", "row-85", "row-86"]
+
+
+@pytest.mark.parametrize("term, matches", [("冷門詞", 6), ("聯電", 600), ("舊聞", 12), ("不存在", 0)])
+def test_rarer_term_reads_only_its_matches_and_at_most_about_one_window(lexical_dsn, monkeypatch, term, matches):
+    hits, plan = _explained_search(lexical_dsn, monkeypatch, term)
+    index, rows_read = _lexical_leg_reads(plan)
+    assert index == "search_retrieval_index_pkey"
+    refused = 7 if term == "聯電" else 0  # rows 10..70 match but need another entitlement
+    assert rows_read <= min(matches, LEX_WINDOW + refused)
+    step = {"冷門詞": 1000, "聯電": 10, "舊聞": 500, "不存在": 0}[term]
+    expected = [f"row-{n}" for n in range(step, LEX_ROWS + 1, step) if n > 75][:8] if step else []
+    assert [h.id for h in hits] == expected
+
+
+def test_start_adds_the_lexical_access_paths_to_an_existing_schema_once(lexical_dsn):
+    backend = pg_retrieval.PostgresRetrievalBackend(lexical_dsn, embedding_engine=_CountingEmbedder())
+    with psycopg.connect(lexical_dsn, autocommit=True) as conn:  # the database as the previous release left it
+        conn.execute("DROP INDEX idx_search_retrieval_active_recent")
+        conn.execute("DROP FUNCTION search_lexical_match_ids(tsquery)")
+        conn.execute("COMMENT ON TABLE search_retrieval_index IS 'pantheon_search_schema_sha256:previous'")
+        assert backend.setup_schema(skip_if_current=True) is True
+        assert conn.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = "
+                            "'idx_search_retrieval_active_recent'::regclass").fetchone() == (True,)
+        assert conn.execute("SELECT to_regprocedure('search_lexical_match_ids(tsquery)') IS NOT NULL").fetchone() == (True,)
+    assert backend.setup_schema(skip_if_current=True) is False
+
+
+def test_lexical_lookup_returns_only_the_current_tenants_active_rows(lexical_dsn):
+    lookup = "SELECT search_lexical_match_ids(plainto_tsquery('simple', '舊聞'))"
+    active = {f"row-{n}" for n in range(500, LEX_ROWS + 1, 500)}
+    with psycopg.connect(lexical_dsn, autocommit=True) as conn:
+        conn.execute("SET ROLE pantheon_retrieval")
+        assert conn.execute(lookup).fetchall() == []  # no tenant set
+        for tenant, expected in (("", set()), ("tenant-other", set()), (LEX_TENANT, active)):
+            conn.execute("SELECT set_config('pantheon.current_tenant', %s, false)", (tenant,))
+            assert {row[0] for row in conn.execute(lookup)} == expected
+        conn.execute("RESET ROLE")
+        conn.execute("CREATE ROLE lexical_outsider")
+        try:
+            conn.execute("SET ROLE lexical_outsider")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute(lookup)
+        finally:
+            conn.execute("RESET ROLE")
+            conn.execute("DROP ROLE lexical_outsider")
+
+
 @pytest.mark.parametrize("path", ["/api/search/query", "/api/search/v2/query"])
 def test_query_runs_only_point_reads_by_record_id(stack, path):
     table, backend, build, _ = stack

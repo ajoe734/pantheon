@@ -63,10 +63,47 @@ _PRIMARY_KEY_MIGRATION_SQL = """
     END $$;
 """
 
+# Access paths of the hybrid keyword leg, applied by setup_schema after the schema file, so an
+# existing database gets them at the next service start.
+#
+# The leg wants the newest LEXICAL_WINDOW eligible matches. For a common term the partial index
+# returns active rows newest first and the scan stops once the window is full. For a rare term that
+# scan would read every active row, so the matches are looked up in the GIN index instead.
+# Row-level security keeps the retrieval role from using that GIN index directly: tsv @@ query is
+# not leakproof, so it may only run after the tenant policy, as a per-row filter that detoasts tsv.
+# The function therefore runs as the table owner and applies the tenant policy itself (no tenant
+# set means no rows). It returns nothing but ids of the caller's own active rows, newest first; the
+# caller still reads those rows under RLS with the full eligibility filter. More ids than the limit
+# means a common term (and an arbitrary subset of its matches): use the newest-first scan.
+LEXICAL_RARE_MATCH_LIMIT = 2000
+_LEXICAL_ACCESS_PATH_SQL = f"""
+    CREATE INDEX IF NOT EXISTS idx_search_retrieval_active_recent
+        ON search_retrieval_index (tenant_id, updated_at DESC, id) WHERE is_active;
+    CREATE OR REPLACE FUNCTION search_lexical_match_ids(match tsquery) RETURNS SETOF varchar
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, public, pg_temp
+    SET enable_seqscan = off
+    SET enable_indexscan = off
+    AS $fn$
+        SELECT id FROM (
+            SELECT id, updated_at FROM search_retrieval_index
+            WHERE is_active
+              AND tenant_id = current_setting('pantheon.current_tenant', true)
+              AND current_setting('pantheon.current_tenant', true) <> ''
+              AND tsv @@ match
+            LIMIT {LEXICAL_RARE_MATCH_LIMIT + 1}
+        ) matched
+        ORDER BY updated_at DESC, id
+    $fn$;
+    REVOKE ALL ON FUNCTION search_lexical_match_ids(tsquery) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION search_lexical_match_ids(tsquery) TO pantheon_retrieval;
+"""
+
 
 def _schema_marker(sql: str) -> str:
     """Table comment proving this schema file (and the fixed statements after it) was applied."""
-    digest = hashlib.sha256((sql + "\n--\n" + _PRIMARY_KEY_MIGRATION_SQL).encode("utf-8")).hexdigest()
+    applied = "\n--\n".join((sql, _PRIMARY_KEY_MIGRATION_SQL, _LEXICAL_ACCESS_PATH_SQL))
+    digest = hashlib.sha256(applied.encode("utf-8")).hexdigest()
     return f"pantheon_search_schema_sha256:{digest}"
 
 
@@ -441,6 +478,7 @@ class PostgresRetrievalBackend:
                         return False
                 cur.execute(sql)
                 cur.execute(_PRIMARY_KEY_MIGRATION_SQL)
+                cur.execute(_LEXICAL_ACCESS_PATH_SQL)
                 cur.execute("ALTER TABLE search_retrieval_index FORCE ROW LEVEL SECURITY;")
                 cur.execute(f"COMMENT ON TABLE search_retrieval_index IS '{marker}'")
             conn.commit()
@@ -1261,12 +1299,28 @@ class PostgresRetrievalBackend:
             # recent, deterministic window of eligible matches, oversampling the
             # RRF leg so lexical relevance can still beat recency within it.
             params["lexical_window"] = min(1000, 4 * params["candidate_limit"])
-            sql = f"""
+            lexical_rows = f"""search_retrieval_index
+                WHERE {where_clause}
+                  AND tsv @@ {tsquery_sql}"""
+            # Rare terms: read the looked-up ids one by one, newest first, until the window is full.
+            # OFFSET 0 keeps each read a primary-key lookup instead of a join the planner may turn
+            # into a scan of every row.
+            rare_lexical_rows = f"""(
+                    SELECT hit.id, hit.updated_at, hit.tsv
+                    FROM unnest(%(lexical_match_ids)s::text[]) WITH ORDINALITY AS match(id, position)
+                    CROSS JOIN LATERAL (
+                        SELECT search_retrieval_index.id, updated_at, tsv
+                        FROM {lexical_rows}
+                          AND search_retrieval_index.id = match.id
+                        OFFSET 0
+                    ) hit
+                    ORDER BY match.position
+                    LIMIT %(lexical_window)s
+                ) matched"""
+            hybrid_sql = lambda source: f"""
             WITH lexical_candidates AS MATERIALIZED (
                 SELECT id, updated_at, tsv
-                FROM search_retrieval_index
-                WHERE {where_clause}
-                  AND tsv @@ {tsquery_sql}
+                FROM {source}
                 ORDER BY updated_at DESC, id
                 LIMIT %(lexical_window)s
             ),
@@ -1293,7 +1347,7 @@ class PostgresRetrievalBackend:
                 SELECT id, sem_score, ROW_NUMBER() OVER (ORDER BY sem_score DESC) AS sem_rank
                 FROM semantic_raw
             ),
-            fused AS (
+            fused AS MATERIALIZED (
                 SELECT COALESCE(l.id, s.id) AS id,
                        l.lex_score,
                        s.sem_score,
@@ -1309,7 +1363,14 @@ class PostgresRetrievalBackend:
                    p.relevance_score, p.metadata, p.updated_at,
                    f.lex_score, f.sem_score, f.lex_rank, f.sem_rank, f.raw_rrf
             FROM fused f
-            JOIN search_retrieval_index p ON f.id = p.id AND p.tenant_id = %(tenant_id)s::text
+            CROSS JOIN LATERAL (
+                -- One primary-key lookup per fused id, never a scan of the whole table. Row-level
+                -- security only lets a plain column be an index condition, so fused is MATERIALIZED:
+                -- inlined, f.id would be its COALESCE expression.
+                SELECT * FROM search_retrieval_index r
+                WHERE r.id = f.id AND r.tenant_id = %(tenant_id)s::text
+                OFFSET 0
+            ) p
             ORDER BY f.raw_rrf DESC, p.updated_at DESC
             LIMIT %(top_k)s;
             """
@@ -1320,6 +1381,14 @@ class PostgresRetrievalBackend:
                 # Query reads stop below the case-file client limit; index writes keep their own.
                 cur.execute(f"SET LOCAL statement_timeout = {int(QUERY_READ_STATEMENT_TIMEOUT_MS)}")
                 cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (effective_tenant,))
+                if mode == "hybrid":
+                    cur.execute(f"SELECT id FROM search_lexical_match_ids({tsquery_sql}) AS id", params)
+                    match_ids = [row["id"] for row in cur.fetchall()]
+                    if len(match_ids) > LEXICAL_RARE_MATCH_LIMIT:
+                        sql = hybrid_sql(lexical_rows)
+                    else:
+                        params["lexical_match_ids"] = match_ids
+                        sql = hybrid_sql(rare_lexical_rows)
                 if mode in ("semantic", "hybrid"):
                     # Semantic candidates order by distance alone so idx_search_retrieval_embedding
                     # (HNSW) is used. Enable pgvector >= 0.8 transaction-local iterative index scans
