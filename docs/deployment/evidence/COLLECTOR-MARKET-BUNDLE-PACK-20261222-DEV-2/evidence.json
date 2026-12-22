@@ -6,7 +6,7 @@
   "reviewer": "Claude",
   "previous_owner": "Claude2",
   "previous_reviewer": "Antigravity2",
-  "base": "46a7c4dfd56d4519b09dae807045b36607c28708",
+  "base": "ad33375f7219a3df06886d90bc21fe2b8007769b",
   "scope": "Offline development only: two systemd unit files, their tests and SD 6.6. No collector host was contacted, nothing was installed or enabled. fetch-policy.json, Caddyfile, docker-compose.yml, README.md, collector_stack and storage-manifest.json are unchanged.",
   "activation": {
     "state": "off: the units are not installed by any documented step, and the committed fetch-policy.json has no archive_sources, so the command reports disabled and changes nothing",
@@ -49,6 +49,18 @@
         {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py", "result": "passed: true, entries: 398, failures: []", "exit_code": 0},
         {"command": "SD 6.6 vs ARCHIVABLE_SOURCE_IDS and untouched-files diff check", "result": "14 == 14 exact match; SD 6.4, fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged", "exit_code": 0}
       ]
+    },
+    "refresh_on_ad33375f72": {
+      "previous_head": "635e1f5a498cf2ef7eea3e89441f8e6c49cfa87b",
+      "merge_commit": "942e6dd42d46b48473ff92a2b1377ea1addf8cbf",
+      "interpreter": ".venv-pantheon (provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON)",
+      "batches": [
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_compose_and_docs.py -q", "result": "9 passed in 0.86s", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q", "result": "562 passed, 6 skipped in 78.06s (0:01:18)", "exit_code": 0},
+        {"command": "systemd-analyze verify deploy/collector/systemd/pantheon-collector-pack.service deploy/collector/systemd/pantheon-collector-pack.timer", "result": "no output or errors", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py", "result": "passed: true, entries: 398, failures: []", "exit_code": 0},
+        {"command": "SD 6.6 vs ARCHIVABLE_SOURCE_IDS and untouched-files diff check", "result": "14 == 14 exact match; SD 6.4, fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged", "exit_code": 0}
+      ]
     }
   },
   "ci_red_return": {
@@ -66,13 +78,20 @@
         "job_id": 157909455119,
         "check": "Smoke acceptance, step 'Run source ingestion tests' (18:20:54Z-18:46:06Z, 'collected 5810 tests in 185 files; 4 shards'): stopped by the 25 minute step timeout, no test failure in the log. All 15 other checks passed.",
         "action": "Merged origin/dev 46a7c4dfd56d4519b09dae807045b36607c28708 as 9b22a3d0dae0eb2b42159111334244145c2ee2a2 and repeated offline checks on .venv-pantheon (test_compose_and_docs.py 9 passed in 0.51s; deploy/collector/tests 509 passed, 6 skipped in 56.86s; systemd-analyze verify exit 0; check_storage_manifest.py passed with 0 failures; SD 6.6 14 source ids == ARCHIVABLE_SOURCE_IDS; SD 6.4 and fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged). No product or test change."
+      },
+      {
+        "failed_head": "635e1f5a498cf2ef7eea3e89441f8e6c49cfa87b",
+        "run_id": 51146475202,
+        "job_id": 157955864096,
+        "check": "Smoke acceptance, step 'Run source ingestion tests' (19:22:22Z-19:47:35Z, 'collected 5823 tests in 185 files; 4 shards'): stopped by the 25 minute step timeout, no shard results or test failures in the log; remaining steps skipped. Claude verified acceptance 1-5 passed and reopened for acceptance 6.",
+        "action": "Merged latest origin/dev ad33375f7219a3df06886d90bc21fe2b8007769b (containing DEV-FIX-58633D8AD6292628 / PR #9177) as 942e6dd42d46b48473ff92a2b1377ea1addf8cbf and repeated offline checks on .venv-pantheon (test_compose_and_docs.py 9 passed in 0.86s; deploy/collector/tests 562 passed, 6 skipped in 78.06s; systemd-analyze verify exit 0; check_storage_manifest.py passed with 0 failures; SD 6.6 14 source ids == ARCHIVABLE_SOURCE_IDS; SD 6.4 and fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged). No product, test, or SD change."
       }
     ],
     "not_from_this_diff": "The step runs services/source_ingestion tests only. This PR changes no file under services/source_ingestion/ and no test there reads the 5 changed collector/doc/evidence files. Passing runs on 2026-12-22 took 769 to 1408 seconds of the 1500 allowed.",
     "residual_finding": {
       "out_of_scope": true,
       "tracked_by": "DEV-FIX-58633D8AD6292628",
-      "tracked_status": "in_progress (owner: Claude, reviewer: Antigravity2)",
+      "tracked_status": "merged into dev via PR #9177 (ad33375f72)",
       "detail": "Branch CI Gate 'Smoke acceptance' step 'Run source ingestion tests' (scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300) repeatedly hits its 25-minute timeout with 0 test failures. Workflow and shard scripts are outside this task's artifacts."
     }
   },
