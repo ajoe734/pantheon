@@ -2853,6 +2853,35 @@ def run_replication_backtest_protocol(
     run_id: str | None = None,
     backend: VectorbtBackendProtocol | None = None,
 ) -> dict[str, Any]:
+    """The §10 protocol; see ``_run_replication_backtest_protocol``.
+
+    One call is one evaluation: its full, in-sample, out-of-sample and fold replays of the same
+    screened artifact share the screen's position-independent work, released on return.
+    """
+    from services.registry.candidate_pool import screen_reuse_scope
+
+    with screen_reuse_scope():
+        return _run_replication_backtest_protocol(
+            dataset, strategy_artifact, config=config, in_sample_fraction=in_sample_fraction,
+            walk_forward_folds=walk_forward_folds, min_pit_history_days=min_pit_history_days,
+            min_pit_history_bars=min_pit_history_bars, mandate_max_drawdown=mandate_max_drawdown,
+            min_oos_round_trips=min_oos_round_trips, run_id=run_id, backend=backend)
+
+
+def _run_replication_backtest_protocol(
+    dataset: Mapping[str, Any],
+    strategy_artifact: Mapping[str, Any],
+    *,
+    config: BacktestConfig | None = None,
+    in_sample_fraction: float = 0.70,
+    walk_forward_folds: int = 3,
+    min_pit_history_days: int = MIN_PIT_HISTORY_CALENDAR_DAYS,
+    min_pit_history_bars: int = MIN_PIT_HISTORY_TRADING_DAYS,
+    mandate_max_drawdown: float = 0.25,
+    min_oos_round_trips: int = 20,
+    run_id: str | None = None,
+    backend: VectorbtBackendProtocol | None = None,
+) -> dict[str, Any]:
     """Run the §10 real Taiwan backtest protocol (70% IS, 30% OOS, 3 WF folds, statutory costs, benchmarks).
 
     If the candidate's inputs have less than 2 years of point-in-time history,

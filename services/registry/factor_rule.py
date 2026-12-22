@@ -3328,6 +3328,51 @@ def evaluate_factor_series(
     return result.to_point_tuples(), result.warmup_count
 
 
+class RuleEvalReuse:
+    """One evaluation's reusable, position-independent rule results (never shared across evaluations).
+
+    ``validated`` memoises ``validate_factor_rule_logic`` per distinct artifact object (a failing
+    validation is not memoised and raises again, as before). ``last_bar`` memoises, per
+    (symbol, session) key, the final-bar values of the signal, entry, exit and strength nodes
+    (or the validation error they raised) -- values that read only the point-in-time inputs and
+    parameters, never ``current_direction`` or ``holding_bars``.
+    """
+
+    def __init__(self) -> None:
+        self._validated: dict[int, tuple[Any, dict[str, Any]]] = {}
+        self._last_bar: dict[Any, tuple] = {}
+        self.validate_calls = 0
+
+    def validated(self, artifact: Any, compute: Any) -> dict[str, Any]:
+        found = self._validated.get(id(artifact))
+        if found is not None and found[0] is artifact:
+            return found[1]
+        self.validate_calls += 1
+        value = compute()
+        self._validated[id(artifact)] = (artifact, value)
+        return value
+
+    def has_last_bar(self, key: Any) -> bool:
+        return key in self._last_bar
+
+    def last_bar(self, key: Any, compute: Any) -> tuple:
+        found = self._last_bar.get(key)
+        if found is None:
+            try:
+                signal, long_, short, flat, strength, max_hold = compute()
+                found = ((signal[-1:], long_[-1:], short[-1:], flat[-1:], strength[-1:], max_hold), None)
+            except FactorRuleValidationError as exc:
+                found = (None, exc)
+            self._last_bar[key] = found
+        values, error = found
+        if error is not None:
+            raise error
+        return values
+
+    def last_bar_size(self) -> int:
+        return len(self._last_bar)
+
+
 def evaluate_factor_rule_view(
     strategy_artifact: Mapping[str, Any],
     closes: Sequence[float] | None,
@@ -3339,9 +3384,17 @@ def evaluate_factor_rule_view(
     symbol: str | None = None,
     include_position_state: bool = False,
     _resolved_env: Mapping[str, tuple[float, ...]] | None = None,
+    _reuse: "RuleEvalReuse | None" = None,
+    _reuse_key: Any = None,
     evaluator_semantics_version: str = EVALUATOR_SEMANTICS_V1,
 ) -> dict[str, Any]:
     """Evaluate a ``factor_rule_v1`` artifact into a structured directional view.
+
+    ``_reuse`` (screen replay only) holds one evaluation's validated rules and, under
+    ``_reuse_key``, the position-independent last-bar values of the rule nodes. The key is
+    only consulted when the caller supplies the position (``current_direction`` and
+    ``holding_bars``), where only the final bar is decided; the position state machine
+    below always runs per call.
 
     ``_resolved_env`` is the screen replay's already point-in-time resolved input
     environment (identical to what ``resolve_point_in_time_inputs`` returns); it only
@@ -3364,11 +3417,14 @@ def evaluate_factor_rule_view(
             "strategy_artifact must include strategy_logic and parameters mappings"
         )
 
-    validated_logic = validate_factor_rule_logic(
-        strategy_logic,
-        parameters,
-        mutation_surface if isinstance(mutation_surface, Mapping) else None,
-    )
+    def _validate() -> dict[str, Any]:
+        return validate_factor_rule_logic(
+            strategy_logic,
+            parameters,
+            mutation_surface if isinstance(mutation_surface, Mapping) else None,
+        )
+
+    validated_logic = _validate() if _reuse is None else _reuse.validated(strategy_artifact, _validate)
 
     if "screen" in validated_logic:
         from .candidate_pool import MARKET_FEATURE_KEY, evaluate_screened_view
@@ -3380,62 +3436,75 @@ def evaluate_factor_rule_view(
             decision_time, current_direction=current_direction, holding_bars=holding_bars,
         )
 
-    # Shared evaluator (research/vectorbt + paper): features may only enter through
-    # the governed catalogue with timestamped point-in-time observations.
-    assert_governed_feature_inputs(validated_logic)
-    assert_governed_feature_observations(validated_logic, features, decision_time)
+    def _prefix() -> tuple:
+        # Shared evaluator (research/vectorbt + paper): features may only enter through
+        # the governed catalogue with timestamped point-in-time observations.
+        assert_governed_feature_inputs(validated_logic)
+        assert_governed_feature_observations(validated_logic, features, decision_time)
 
-    env = _resolved_env if _resolved_env is not None else resolve_point_in_time_inputs(
-        validated_logic,
-        closes,
-        features=features,
-        decision_time=decision_time,
-        bar_frequency=parameters.get("bar_frequency"),
-    )
-
-    signal_series, _ = _eval_node_series(
-        validated_logic["signal"],
-        env,
-        parameters,
-        evaluator_semantics_version=semantics_version,
-    )
-    if not signal_series or not math.isfinite(signal_series[-1]):
-        raise FactorRuleValidationError(
-            "factor_rule_v1 signal requires sufficient point-in-time history to produce a finite value"
+        env = _resolved_env if _resolved_env is not None else resolve_point_in_time_inputs(
+            validated_logic,
+            closes,
+            features=features,
+            decision_time=decision_time,
+            bar_frequency=parameters.get("bar_frequency"),
         )
 
-    post_env = dict(env)
-    post_env["signal"] = tuple(signal_series)
-    n = len(signal_series)
-
-    long_node = validated_logic["entry"]["long_when"]
-    short_node = validated_logic["entry"]["short_when"]
-    flat_node = validated_logic["exit"]["flat_when"]
-    max_hold_node = validated_logic["exit"]["max_holding_bars"]
-
-    def _to_len_n(node_or_none: Mapping[str, Any] | None) -> list[float]:
-        if node_or_none is None:
-            return [0.0] * n
-        s, is_sc = _eval_node_series(
-            node_or_none,
-            post_env,
+        signal_series, _ = _eval_node_series(
+            validated_logic["signal"],
+            env,
             parameters,
             evaluator_semantics_version=semantics_version,
         )
-        if is_sc:
-            return [s[-1]] * n
-        if len(s) >= n:
-            return s[-n:]
-        return ([math.nan] * (n - len(s))) + s
+        if not signal_series or not math.isfinite(signal_series[-1]):
+            raise FactorRuleValidationError(
+                "factor_rule_v1 signal requires sufficient point-in-time history to produce a finite value"
+            )
 
-    long_series = _to_len_n(long_node)
-    short_series = _to_len_n(short_node)
-    flat_series = _to_len_n(flat_node)
-    strength_series = _to_len_n(validated_logic["strength"])
+        post_env = dict(env)
+        post_env["signal"] = tuple(signal_series)
+        n = len(signal_series)
 
-    max_hold_bars: int | None = None
-    if max_hold_node is not None:
-        max_hold_bars = int(_resolve_scalar_param(max_hold_node, parameters))
+        long_node = validated_logic["entry"]["long_when"]
+        short_node = validated_logic["entry"]["short_when"]
+        flat_node = validated_logic["exit"]["flat_when"]
+        max_hold_node = validated_logic["exit"]["max_holding_bars"]
+
+        def _to_len_n(node_or_none: Mapping[str, Any] | None) -> list[float]:
+            if node_or_none is None:
+                return [0.0] * n
+            s, is_sc = _eval_node_series(
+                node_or_none,
+                post_env,
+                parameters,
+                evaluator_semantics_version=semantics_version,
+            )
+            if is_sc:
+                return [s[-1]] * n
+            if len(s) >= n:
+                return s[-n:]
+            return ([math.nan] * (n - len(s))) + s
+
+        long_series = _to_len_n(long_node)
+        short_series = _to_len_n(short_node)
+        flat_series = _to_len_n(flat_node)
+        strength_series = _to_len_n(validated_logic["strength"])
+
+        max_hold_bars: int | None = None
+        if max_hold_node is not None:
+            max_hold_bars = int(_resolve_scalar_param(max_hold_node, parameters))
+        return signal_series, long_series, short_series, flat_series, strength_series, max_hold_bars
+
+    position_given = (
+        current_direction in {"LONG", "SHORT", "FLAT"} and holding_bars is not None
+    )
+    if _reuse is not None and _reuse_key is not None and position_given:
+        signal_series, long_series, short_series, flat_series, strength_series, max_hold_bars = (
+            _reuse.last_bar(_reuse_key, _prefix)
+        )
+    else:
+        signal_series, long_series, short_series, flat_series, strength_series, max_hold_bars = _prefix()
+    n = len(signal_series)
 
     # Deterministic bar-by-bar state machine across valid signal bars so
     # max_holding_bars works identically in backtest and paper replay.
