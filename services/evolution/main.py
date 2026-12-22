@@ -304,15 +304,28 @@ async def authenticate_tenant(request: Request, call_next):
             )
         authorization = request.headers.get("authorization") or ""
         scheme, separator, presented = authorization.partition(" ")
-        if (
-            separator != " "
-            or scheme.lower() != "bearer"
-            or not presented
-            or not hmac.compare_digest(presented, configured_token)
-        ):
+        read_token = os.getenv("EVOLUTION_READ_AUTH_TOKEN", "").strip()
+        if read_token and hmac.compare_digest(read_token, configured_token):
+            # A read credential equal to the write credential would silently grant writes.
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "EVOLUTION_READ_AUTH_TOKEN must differ from EVOLUTION_AUTH_TOKEN"},
+            )
+        well_formed = separator == " " and scheme.lower() == "bearer" and bool(presented)
+        full_access = well_formed and hmac.compare_digest(presented, configured_token)
+        read_only = (
+            well_formed and bool(read_token) and not full_access
+            and hmac.compare_digest(presented, read_token)
+        )
+        if not (full_access or read_only):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "invalid Evolution bearer token"},
+            )
+        if read_only and request.method not in {"GET", "HEAD"}:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Evolution read-only token cannot change state"},
             )
         if not supplied_tenant:
             return JSONResponse(

@@ -3860,3 +3860,28 @@ def test_sweep_default_schedule_bounds_slow_reader_and_defers_rest():
         incident_store=evo_main.incident_store, decision_store=evo_main.store,
         binding_owner=SlowOwner(), clock=lambda: now[0])
     assert again.existing_decisions == 1 and again.created_decisions == 1
+
+
+def test_read_only_token_reads_but_cannot_write_and_must_differ_from_the_write_token(monkeypatch):
+    monkeypatch.setenv("EVOLUTION_AUTH_MODE", "token")
+    monkeypatch.setenv("EVOLUTION_AUTH_TOKEN", "evolution-write-token")
+    monkeypatch.setenv("EVOLUTION_READ_AUTH_TOKEN", "evolution-read-token")
+    monkeypatch.setenv("EVOLUTION_AUTH_ALLOWED_TENANTS", "tenant-dev")
+    monkeypatch.setenv("EVOLUTION_DEFAULT_TENANT_ID", "tenant-dev")
+
+    def headers(token, tenant="tenant-dev"):
+        return {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
+
+    path = "/api/evolution/proposals"
+    assert client.get(path, headers=headers("evolution-read-token")).status_code == 200
+    assert client.get(path, headers=headers("evolution-write-token")).status_code == 200
+    # The read credential never reaches a mutating method, whatever the route would answer.
+    for method in ("post", "put", "patch", "delete"):
+        denied = getattr(client, method)(path + "/dec-x/resolve", headers=headers("evolution-read-token"))
+        assert denied.status_code == 403, (method, denied.status_code)
+    # Still tenant-bound, and unknown tokens are still refused.
+    assert client.get(path, headers=headers("evolution-read-token", "tenant-other")).status_code == 403
+    assert client.get(path, headers=headers("nope")).status_code == 401
+    # A read token equal to the write token would grant writes: configuration fails closed.
+    monkeypatch.setenv("EVOLUTION_READ_AUTH_TOKEN", "evolution-write-token")
+    assert client.get(path, headers=headers("evolution-write-token")).status_code == 503
