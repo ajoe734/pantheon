@@ -3949,9 +3949,10 @@ _BEARISH_LABELS = frozenset({"bearish", "bear", "negative", "short", "看空", "
 
 # SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222: official production time (Taipei, on the trade date) of the two
 # collector datasets whose rows are available from publication. Read 2026-12-22 on the TWSE data e-shop:
-# * index closes: "約於每一交易日14:00、15:30及17:30各產生一次", index columns included
-#   (https://eshop.twse.com.tw/zh/product/detail/cfec9a1470e448ec91bfde006db361e8). 14:00 is approximate ("約"), so the
-#   later conventional 14:30 label of the collected rows is used;
+# * index closes: "約於每一交易日14:00、15:30及17:30各產生一次"
+#   (https://eshop.twse.com.tw/zh/product/detail/cfec9a1470e448ec91bfde006db361e8). The product has an index block, but
+#   the page does not say which of the three files carries it, and 14:00 is approximate ("約"): the conventional 14:30
+#   label of the collected rows is used;
 # * T86: "於每一交易日18：00(不含鉅額)及20:00(含鉅額)各產生一次"
 #   (https://eshop.twse.com.tw/zh/product/detail/c4c87ac184e44896a05fcab5a9d544ec). The collected website report states
 #   that it includes block trades (鉅額), so 20:00 applies and not the collector's conventional 16:30 label.
