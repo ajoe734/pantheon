@@ -767,7 +767,61 @@ def read_discovery_summary(
     }
 
 
+def replay_closed_item(skip_reason: str | None, card: Optional[Mapping[str, Any]] = None) -> dict[str, str]:
+    """Classify one closed outbox row offline: zero model calls, no store writes.
+
+    Returns ``{"class": real_rejection | system_misjudgment | indeterminate,
+    "why": <short reason>}``. ``card`` is the stored hypothesis card (ledger
+    ``cards``/``input_answers``) when the row has one; without it a row whose
+    verdict depends on the card is ``indeterminate``, never assumed real.
+    """
+    from services.source_ingestion.hypothesis_card import (
+        UNPARSABLE_SIGNAL_INPUT,
+        fixed_defect_for_skip_reason,
+        signal_input_missing_datasets,
+        verify_declared_need,
+    )
+
+    text = str(skip_reason or "").strip()
+    code, _, detail = text.partition(":")
+    detail = detail.strip()
+    if code == "no_hypothesis_not_called" or (code == "no_hypothesis" and detail in {"not_extractable_record_kind", "no_text"}):
+        return {"class": "real_rejection", "why": "closed before any model call (label only; not a model verdict)"}
+    if code in {"no_hypothesis", "no_hypothesis_reused"}:
+        defect = fixed_defect_for_skip_reason(text)
+        if defect is not None:
+            return {"class": "system_misjudgment", "why": f"fixed defect {defect.code}"}
+        return {"class": "real_rejection", "why": "model abstention"}
+    if code == "hypothesis_needs_data":
+        dataset = detail.split(";", 1)[0].strip()
+        if dataset == UNPARSABLE_SIGNAL_INPUT:
+            if card is None:
+                return {"class": "indeterminate", "why": "unparsable_signal_input without stored card"}
+            if not signal_input_missing_datasets(card):
+                return {"class": "system_misjudgment", "why": "signal_inputs are built-in aliases or catalogue fields"}
+            return {"class": "real_rejection", "why": "signal_inputs genuinely unparsable"}
+        state, _ = verify_declared_need(dataset)
+        if state == "met":
+            return {"class": "system_misjudgment", "why": f"catalogue already serves {dataset}"}
+        if state == "unverifiable":
+            return {"class": "system_misjudgment", "why": "needs_data with no verifiable dataset"}
+        return {"class": "real_rejection", "why": f"dataset {dataset} absent from catalogue"}
+    if code == "hypothesis_extraction_failed":
+        defect = fixed_defect_for_skip_reason(text)
+        if defect is not None:
+            return {"class": "system_misjudgment", "why": f"fixed defect {defect.code}"}
+        return {"class": "indeterminate", "why": "model answer not retained; cannot tell unusable answer from fixable defect offline"}
+    if code in {"l2_irrelevant", "l2_admission_denied", "l2_extraction_attempts_exhausted", "hypothesis_rejected",
+                "hypothesis_not_expressible"}:
+        defect = fixed_defect_for_skip_reason(text)
+        if defect is not None:
+            return {"class": "system_misjudgment", "why": f"fixed defect {defect.code}"}
+        return {"class": "real_rejection", "why": "deterministic or model verdict unchanged by this fix"}
+    return {"class": "indeterminate", "why": "unrecognised close reason"}
+
+
 __all__ = [
+    "replay_closed_item",
     "EXTERNAL_TEXT_FAMILIES",
     "LEDGER_EVENT_SCAN_CAP",
     "MAX_RESPONSE_BYTES",

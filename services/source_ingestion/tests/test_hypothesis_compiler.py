@@ -892,11 +892,12 @@ def test_null_or_absent_abstention_objects_pass_exact_adapter_check(monkeypatch)
             if include_nulls:
                 p.update(strategy_logic=None, parameters=None, mutation_surface=None, dataset=None)
             _validate_extraction_arguments(p, hc._PROPOSAL_SCHEMA)
-            assert hc.validate_proposal(p)[0] == outcome
+            # A needs_data claim naming no dataset cannot be verified as missing data.
+            assert hc.validate_proposal(p)[0] == NOT_EXPRESSIBLE
             if outcome == NEEDS_DATA:
                 compiler = _compiler(p)
                 result = compiler.compile(_card())
-                assert result.status == NEEDS_DATA and result.dataset == ""
+                assert result.status == NOT_EXPRESSIBLE and result.dataset == ""
                 assert compiler.store.needs_data_report() == []
             p["dataset"] = "missing_events"
             assert hc.validate_proposal(p)[0] == outcome
@@ -1806,3 +1807,62 @@ def test_model_needs_data_for_catalogued_dataset_is_not_a_data_demand():
     kind, _, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_election_calendar", "reason": "x"})
     assert kind == NEEDS_DATA and dataset == "tw_election_calendar"
 
+
+def test_needs_data_dotted_field_and_unspecified_are_verified():
+    import services.source_ingestion.hypothesis_compiler as hc
+    from services.source_ingestion.hypothesis_card import stamped_card_testability
+
+    # dataset.field the catalogue already serves is not missing data.
+    kind, reason, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_price_daily.close", "reason": "x"})
+    assert kind == NOT_EXPRESSIBLE and dataset == ""
+    # A real dataset with an absent field: the demand names the dataset.
+    kind, _, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_price_daily.no_such_field", "reason": "x"})
+    assert kind == NEEDS_DATA and dataset == "tw_price_daily"
+    # Empty or missing dataset cannot be confirmed: never counted as missing data.
+    for proposal in ({"outcome": NEEDS_DATA, "reason": "x"}, {"outcome": NEEDS_DATA, "dataset": "", "reason": "x"}):
+        kind, reason, dataset, _ = hc.validate_proposal(proposal)
+        assert kind == NOT_EXPRESSIBLE and reason.startswith("needs_data_dataset_unspecified")
+    # A card declaring a need the catalogue serves is testable; a real gap stays.
+    base = {"signal_inputs": [], "testability": "needs_data:tw_price_daily"}
+    assert stamped_card_testability(base) == "testable"
+    assert stamped_card_testability({**base, "testability": "needs_data:tw_price_daily.close"}) == "testable"
+    assert stamped_card_testability({**base, "testability": "needs_data:tw_unlisted_orders"}) == "needs_data:tw_unlisted_orders"
+
+
+def test_card_declared_unparsable_is_not_counted_as_missing_data():
+    comp = _compiler(_proposal())
+    card = _card()
+    card["signal_inputs"] = ["not a field"]
+    out = comp.compile(card)
+    assert out.status == NOT_EXPRESSIBLE and out.reason == "unparsable_signal_input"
+    assert comp.store.needs_data_report() == []
+
+
+def test_misclassified_close_is_reclaimed_on_reenqueue_with_empty_or_stale_store():
+    """A card stored as needs_data:unparsable_signal_input for a built-in alias recompiles."""
+    calls = []
+
+    def proposer(card, catalogue):
+        calls.append(card["claim"])
+        return {"outcome": NOT_EXPRESSIBLE, "reason": "model verdict"}
+
+    card = _card(testability="needs_data:unparsable_signal_input")
+    card["signal_inputs"] = ["close", "tw_price_daily.volume"]  # built-in alias + catalogue field
+    # Empty compiler store (stored card re-read from ledger cards / input_answers).
+    comp = HypothesisCompiler(proposer, CompilerStore())
+    out = comp.compile(card)
+    assert calls and out.status == NOT_EXPRESSIBLE and out.reason != "card_declared"
+    assert comp.store.needs_data_report() == []
+
+    # Stale cached needs_data for a dataset the catalogue serves is retired, not replayed.
+    calls.clear()
+    stale = _card(7)
+    comp.store.record_outcome(hc.card_key(stale), NEEDS_DATA, "tw_price_daily", "tw_price_daily")
+    out = comp.compile(stale)
+    assert calls and out.status == NOT_EXPRESSIBLE
+    # A genuinely missing dataset keeps its cached outcome (no new call).
+    calls.clear()
+    real = _card(8)
+    comp.store.record_outcome(hc.card_key(real), NEEDS_DATA, "x", "tw_unlisted_orders")
+    out = comp.compile(real)
+    assert not calls and out.status == NEEDS_DATA

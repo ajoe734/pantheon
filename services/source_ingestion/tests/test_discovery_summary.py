@@ -841,3 +841,19 @@ def test_data_needs_are_tenant_market_scoped_ordered_capped_and_never_zero_when_
     assert section["market_unattributed"] == {"market_not_declared": 1}
     assert "legacy" not in json.dumps(section) and "no_tenant" not in json.dumps(section)
     assert read("t2")["by_market"]["TW"]["datasets"] == [{"dataset": "other", "cards": 1}]
+
+
+def test_replay_closed_item_splits_real_rejections_from_misjudgments():
+    from services.source_ingestion.discovery_summary import replay_closed_item as replay
+
+    alias_card = {"signal_inputs": ["close", "tw_price_daily.volume"]}
+    bad_card = {"signal_inputs": ["not a field"]}
+    assert replay("hypothesis_needs_data: unparsable_signal_input", alias_card)["class"] == "system_misjudgment"
+    assert replay("hypothesis_needs_data: unparsable_signal_input", bad_card)["class"] == "real_rejection"
+    assert replay("hypothesis_needs_data: unparsable_signal_input")["class"] == "indeterminate"
+    assert replay("hypothesis_needs_data: tw_price_daily.close")["class"] == "system_misjudgment"
+    assert replay("hypothesis_needs_data: tw_unlisted_orders")["class"] == "real_rejection"
+    assert replay("hypothesis_extraction_failed: invalid_schema: x")["class"] == "indeterminate"
+    assert replay("no_hypothesis: model_abstained")["class"] == "real_rejection"
+    assert replay("l2_irrelevant: no_finance_signal")["class"] == "real_rejection"
+    assert replay("something_new")["class"] == "indeterminate"

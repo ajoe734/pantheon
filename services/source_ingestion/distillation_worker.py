@@ -169,7 +169,7 @@ def _untried_fixed_defect(reason: str | None, history: Mapping[str, float]) -> F
 
 
 NO_MODEL_CALL_REASON = "no_hypothesis_not_called"
-NO_MODEL_CALL_DETAILS = frozenset({"not_extractable_record_kind", "no_text"})
+NO_HYPOTHESIS_REUSED_REASON = "no_hypothesis_reused"
 
 
 def _skip_code_sql(column: str = "skip_reason") -> str:
@@ -1001,6 +1001,7 @@ class DistillationJobQueue:
         ).fetchone()
         if defect_idx is not None and (
             "no_hypothesis:%" not in str(defect_idx["sql"] or "")
+            or "no_hypothesis_reused:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_rejected:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_not_expressible:%" not in str(defect_idx["sql"] or "")
@@ -1028,6 +1029,7 @@ class DistillationJobQueue:
                WHERE status = 'skipped'
                  AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                       OR skip_reason LIKE 'no_hypothesis:%'
+                      OR skip_reason LIKE 'no_hypothesis_reused:%'
                       OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                       OR skip_reason LIKE 'hypothesis_rejected:%'
                       OR skip_reason LIKE 'hypothesis_not_expressible:%')""",
@@ -3184,6 +3186,7 @@ class DistillationJobQueue:
                      WHERE pruned_at IS NULL
                        AND ((status = 'skipped' AND (skip_reason LIKE 'hypothesis_extraction_failed:%'
                             OR skip_reason LIKE 'no_hypothesis:%'
+                            OR skip_reason LIKE 'no_hypothesis_reused:%'
                             OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                             OR skip_reason LIKE 'hypothesis_rejected:%'
                             OR skip_reason LIKE 'hypothesis_not_expressible:%'
@@ -4624,9 +4627,13 @@ class DistillationWorker:
                         "admission_denied": "l2_admission_denied",
                         "failed": "hypothesis_extraction_failed",
                     }.get(outcome.status, "no_hypothesis")
-                    if reason == "no_hypothesis" and outcome.detail in NO_MODEL_CALL_DETAILS:
-                        # Closed before any model call: not a model abstention.
-                        reason = NO_MODEL_CALL_REASON
+                    if reason == "no_hypothesis":
+                        # Classified from what the extractor did, never from free text:
+                        # a pre-call skip, a reused earlier answer, or a real model abstention.
+                        if (outcome.extra or {}).get("no_model_call"):
+                            reason = NO_MODEL_CALL_REASON
+                        elif "reused_event_id" in (outcome.extra or {}):
+                            reason = NO_HYPOTHESIS_REUSED_REASON
                     self._queue.mark_skipped(
                         job.job_id,
                         reason=f"{reason}: {outcome.detail}" if outcome.detail else reason,

@@ -382,11 +382,56 @@ def signal_input_missing_datasets(card: Mapping[str, Any]) -> list[str]:
     return sorted(missing)
 
 
+def verify_declared_need(ref: str) -> tuple[str, str]:
+    """Check a declared data need against the catalogue: (state, dataset).
+
+    state is ``missing`` (the catalogue really lacks it; dataset is the missing
+    dataset), ``met`` (the catalogue serves it, so it is not a data demand) or
+    ``unverifiable`` (empty/unparsable: never counted as missing data).
+    ``ref`` is a dataset name, ``dataset.field`` or a built-in price alias.
+    """
+    from services.registry.factor_rule import (
+        BUILT_IN_PRICE_VOLUME_FIELDS,
+        get_feature_definition,
+        list_feature_definitions,
+    )
+
+    ref = str(ref or "")
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", ref) or ref == UNPARSABLE_SIGNAL_INPUT:
+        return "unverifiable", ""
+    if ref in BUILT_IN_PRICE_VOLUME_FIELDS:
+        return "met", ""
+    definitions = list_feature_definitions()
+    if any(d.dataset == ref for d in definitions):
+        return "met", ref
+    if "." in ref:
+        dataset, field_name = ref.rsplit(".", 1)
+        if not dataset or not field_name:
+            return "unverifiable", ""
+        if get_feature_definition(dataset, field_name) is not None:
+            return "met", dataset
+        return "missing", dataset
+    return "missing", ref
+
+
 def stamped_card_testability(card: Mapping[str, Any]) -> str:
     """Retain abstention/declared unmet requirements; never trust model testable alone."""
     declared = str(card.get("testability") or "")
     missing = sorted(set(idea_missing_datasets(card) + signal_input_missing_datasets(card)))
-    return f"needs_data:{missing[0]}" if missing and declared != "not_testable" else declared
+    if missing and declared != "not_testable":
+        return f"needs_data:{missing[0]}"
+    if declared == f"needs_data:{UNPARSABLE_SIGNAL_INPUT}":
+        # Derived sentinel stored by an earlier build: recomputed above from the
+        # card's own signal_inputs, so a stale one (e.g. a built-in alias) is not kept.
+        return "testable"
+    if declared.startswith("needs_data:"):
+        # A declared need is only kept when the catalogue really lacks it.
+        state, dataset = verify_declared_need(declared.split(":", 1)[1])
+        if state == "met":
+            return "testable"
+        # Unverifiable stays as declared: the compiler closes it as not_expressible, never as demand.
+        return f"needs_data:{dataset}" if state == "missing" else declared
+    return declared
 
 
 def idea_missing_datasets(card: Mapping[str, Any]) -> list[str]:
@@ -1406,6 +1451,9 @@ def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefec
     untraced citation-rejected and unfixed schema/JSON failures never match.
     """
     text = str(skip_reason or "").strip()
+    if text.startswith("no_hypothesis_reused:"):
+        # Reused model answers are the same abstention; only the counting label differs.
+        text = "no_hypothesis:" + text.removeprefix("no_hypothesis_reused:")
     # Before #8167 validate_proposal retained only 90 machine-reason chars.
     # Accept only exact historical truncations, anchored before model text.
     # Reconstruct the known reason, never infer a match from narrative context.
@@ -1615,10 +1663,10 @@ class HypothesisExtractor:
         meta = source.metadata
         origin = extraction_origin(source.source_type.value, meta)
         if origin is None or origin == "social_post":
-            return self._done(sid, "no_hypothesis", "not_extractable_record_kind")
+            return self._done(sid, "no_hypothesis", "not_extractable_record_kind", {"no_model_call": True})
         text = stored_text(meta)
         if not text:
-            return self._done(sid, "no_hypothesis", "no_text")
+            return self._done(sid, "no_hypothesis", "no_text", {"no_model_call": True})
         # Deterministic finance relevance comes before admission and budget.
         relevance = assess_source_relevance(source)
         if not relevance.relevant:
