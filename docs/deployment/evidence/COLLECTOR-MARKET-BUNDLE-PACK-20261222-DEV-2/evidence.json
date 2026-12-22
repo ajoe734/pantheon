@@ -2,9 +2,11 @@
   "task_id": "COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV-2",
   "development_for": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
   "previous_delivery": "COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV (merged as 3c2aef6d65)",
-  "owner": "Claude2",
-  "reviewer": "Antigravity2",
-  "base": "4e580dcec0fa2e3ee97518c3a7a58628b50be609",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "previous_owner": "Claude2",
+  "previous_reviewer": "Antigravity2",
+  "base": "46a7c4dfd56d4519b09dae807045b36607c28708",
   "scope": "Offline development only: two systemd unit files, their tests and SD 6.6. No collector host was contacted, nothing was installed or enabled. fetch-policy.json, Caddyfile, docker-compose.yml, README.md, collector_stack and storage-manifest.json are unchanged.",
   "activation": {
     "state": "off: the units are not installed by any documented step, and the committed fetch-policy.json has no archive_sources, so the command reports disabled and changes nothing",
@@ -36,14 +38,43 @@
     ],
     "mutation_checks": "Each made one test fail: timeout below the command cap, no After= on prune, no --entrypoint, timer before prune, no --max-seconds.",
     "priority_check": "Throwaway docker compose run without network on the worker machine, uid 10001, no-new-privileges, a local Python 3.11 image (not the collector image): niced client only gives nice 0 and no IO class in the container, the wrapped entrypoint gives nice 19 and idle.",
-    "not_verified": "The units were not run by systemd or against the real collector image. Whether the idle IO class has an effect depends on the host's disk scheduler."
+    "not_verified": "The units were not run by systemd or against the real collector image. Whether the idle IO class has an effect depends on the host's disk scheduler.",
+    "refresh_on_46a7c4dfd5": {
+      "merge_commit": "9b22a3d0dae0eb2b42159111334244145c2ee2a2",
+      "interpreter": ".venv-pantheon (provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON)",
+      "batches": [
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_compose_and_docs.py -q", "result": "9 passed in 0.51s", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q", "result": "509 passed, 6 skipped in 56.86s", "exit_code": 0},
+        {"command": "systemd-analyze verify deploy/collector/systemd/pantheon-collector-pack.service deploy/collector/systemd/pantheon-collector-pack.timer", "result": "no output or errors", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py", "result": "passed: true, entries: 398, failures: []", "exit_code": 0},
+        {"command": "SD 6.6 vs ARCHIVABLE_SOURCE_IDS and untouched-files diff check", "result": "14 == 14 exact match; SD 6.4, fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged", "exit_code": 0}
+      ]
+    }
   },
   "ci_red_return": {
-    "failed_head": "6a504888e3a204fa2d9aab729674e12ba5307547",
-    "check": "Smoke acceptance, step 'Run source ingestion tests' (run 51120935876): stopped by the 25 minute step timeout, no test failure in the log",
-    "not_from_this_diff": "The step runs services/source_ingestion tests only. This branch changes no file there and no test there reads the changed files. Passing runs on 2026-12-22 took 769 to 1408 seconds of the 1500 allowed, and run 51121820686 of another branch hit the same timeout in the same half hour.",
-    "action": "Merged origin/dev 4e580dcec0 and repeated the checks: deploy/collector/tests 509 passed, 6 skipped (docling not installed in this venv), systemd-analyze verify exit 0, storage manifest check passed. No product or test change.",
-    "remaining_risk": "The step has little headroom and can time out again. Its workflow and shard script are outside this task's artifacts."
+    "returns": [
+      {
+        "failed_head": "6a504888e3a204fa2d9aab729674e12ba5307547",
+        "run_id": 51120935876,
+        "job_id": 157866763210,
+        "check": "Smoke acceptance, step 'Run source ingestion tests' (17:25:06Z-17:50:19Z): stopped by the 25 minute step timeout, no test failure in the log",
+        "action": "Merged origin/dev 4e580dcec0 and repeated offline checks (deploy/collector/tests 509 passed, 6 skipped; systemd-analyze verify exit 0; storage manifest check passed). No product or test change."
+      },
+      {
+        "failed_head": "440f75604bfe522d6f598f769127097b03ef4532",
+        "run_id": 51133165021,
+        "job_id": 157909455119,
+        "check": "Smoke acceptance, step 'Run source ingestion tests' (18:20:54Z-18:46:06Z, 'collected 5810 tests in 185 files; 4 shards'): stopped by the 25 minute step timeout, no test failure in the log. All 15 other checks passed.",
+        "action": "Merged origin/dev 46a7c4dfd56d4519b09dae807045b36607c28708 as 9b22a3d0dae0eb2b42159111334244145c2ee2a2 and repeated offline checks on .venv-pantheon (test_compose_and_docs.py 9 passed in 0.51s; deploy/collector/tests 509 passed, 6 skipped in 56.86s; systemd-analyze verify exit 0; check_storage_manifest.py passed with 0 failures; SD 6.6 14 source ids == ARCHIVABLE_SOURCE_IDS; SD 6.4 and fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged). No product or test change."
+      }
+    ],
+    "not_from_this_diff": "The step runs services/source_ingestion tests only. This PR changes no file under services/source_ingestion/ and no test there reads the 5 changed collector/doc/evidence files. Passing runs on 2026-12-22 took 769 to 1408 seconds of the 1500 allowed.",
+    "residual_finding": {
+      "out_of_scope": true,
+      "tracked_by": "DEV-FIX-58633D8AD6292628",
+      "tracked_status": "in_progress (owner: Claude, reviewer: Antigravity2)",
+      "detail": "Branch CI Gate 'Smoke acceptance' step 'Run source ingestion tests' (scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300) repeatedly hits its 25-minute timeout with 0 test failures. Workflow and shard scripts are outside this task's artifacts."
+    }
   },
   "manifest_sync_required": true,
   "runtime_budget": {
