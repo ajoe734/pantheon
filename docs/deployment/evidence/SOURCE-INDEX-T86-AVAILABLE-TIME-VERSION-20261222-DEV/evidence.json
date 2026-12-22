@@ -1,0 +1,75 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222-DEV",
+  "development_for": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "4e580dcec0fa2e3ee97518c3a7a58628b50be609",
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": false,
+  "changed_files": {
+    "services/source_ingestion/feature_catalogue.py": {
+      "blob": "54b6c8f63c1644d7e7b93842f744dd17b0b3e37b",
+      "change": "tw_index_daily description text only: 'availability is first acquisition, never earlier' -> 'each row is available from its recorded available_time, never earlier'. tw_market_breadth_daily text and all reader logic unchanged."
+    },
+    "services/source_ingestion/tests/test_feature_catalogue.py": {
+      "blob": "09bc04508e7215eef0dfce860d0fbe608b935a40",
+      "change": "The index observation rows carry an explicit test available_time (trade date 07:00Z, deliberately neither rule's value). Checks hidden one second before and visible at that time, for the first and last day and for the other indices. Value and ordering checks kept. Breadth keeps the writer's available_time and is also checked hidden on its event date."
+    },
+    "services/source_ingestion/tests/test_collector_index_row_event_time.py": {
+      "blob": "9f422c3c995d0c9ad5c80a20554f1228da653c4d",
+      "change": "Equality with the fetch time kept for tw_index_ohlc_daily and tw_market_breadth_daily; tw_index_daily and tw_institutional_flow check event_time, event_time <= available_time <= fetch, and PIT validation. The validation-error test sets available_time explicitly."
+    }
+  },
+  "verification": {
+    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_collector_index_row_event_time.py",
+    "runs": [
+      {"writer_rule": "origin/dev 486f3059ff", "tests": "before this change", "result": "87 passed"},
+      {"writer_rule": "9693945947", "tests": "before this change", "result": "4 failed, 83 passed",
+       "failed": [
+         "test_read_feature_series_returns_point_in_time_index_and_breadth_values_from_real_rows",
+         "test_same_day_fetch_after_close_is_bounded_by_fetch[2026-11-17T10:00:00Z-None-tw_index_daily]",
+         "test_same_day_fetch_after_close_is_bounded_by_fetch[2026-11-17T10:00:00Z-None-tw_index_ohlc_daily]",
+         "test_validation_error_names_source_item_and_both_times"
+       ]},
+      {"writer_rule": "origin/dev 486f3059ff", "tests": "this change", "result": "87 passed", "exit": 0},
+      {"writer_rule": "9693945947", "tests": "this change", "result": "1 failed, 86 passed", "exit": 1,
+       "failed": ["test_same_day_fetch_after_close_is_bounded_by_fetch[2026-11-17T10:00:00Z-None-tw_index_ohlc_daily]"]},
+      {"writer_rule": "origin/dev 4e580dcec0 (merged head f76906cd31)", "tests": "this change", "result": "87 passed", "exit": 0},
+      {"writer_rule": "9693945947 over merged head f76906cd31", "tests": "this change", "result": "1 failed, 86 passed", "exit": 1,
+       "failed": ["the same tw_index_ohlc_daily case"]}
+    ],
+    "ci": "PR #9172 at 7fd265172c (before the dev merge): branch-ci run 51118467624 succeeded on its second attempt. The first attempt failed only in 'Service suites (postgres)' and its summary job: the container image pull was rate limited (toomanyrequests) before any test ran. CI at the current head is read from the PR.",
+    "isolated_copy": "git archive of the tested base or head in a temporary directory with collector_bundle.py taken from 9693945947 (sha256 bedaa433813479dbe05a31c730e5b5564caad3ac99e66143704d8d76367aea79). origin/dev has no change to collector_bundle.py or daily_bars_store.py since that commit's parent ca530770a4. The original worktree was not touched."
+  },
+  "acceptance_not_met": {
+    "acceptance": 5,
+    "case": "test_same_day_fetch_after_close_is_bounded_by_fetch[2026-11-17T10:00:00Z-None-tw_index_ohlc_daily]",
+    "observed_under_9693945947": "available_time 2026-11-17T06:30:00Z, asserted 2026-11-17T10:00:00Z (the fetch time)",
+    "cause": "The collector's tw_index_ohlc_daily rows are stored as dataset tw_index_daily (collector_bundle.py, normalized row: out['dataset'] = TW_INDEX_DATASET). 9693945947 selects its rule by the stored dataset, so it also moves these rows to publication time. Acceptance 3 (keep equality with the fetch time) and acceptance 5 (pass under both rules) contradict each other for this case.",
+    "action": "Case left unchanged as step 4 of the task requires.",
+    "decision_needed_in_original_task": "Either OHLC history rows also become available at publication, and this case is relaxed like tw_index_daily (this test file must then be in scope), or 9693945947 is changed to exclude rows whose source_collector_dataset is tw_index_ohlc_daily. If neither is done, this case fails in CI once the original writer change is merged with this file."
+  },
+  "removed_equality_assertions": {
+    "assertion": "available_time == fetched in test_same_day_fetch_after_close_is_bounded_by_fetch",
+    "cases": [
+      "tw_index_daily fetched 2026-11-17T05:30:00Z",
+      "tw_index_daily fetched 2026-11-17T05:45:10Z",
+      "tw_index_daily fetched 2026-11-17T10:00:00Z",
+      "tw_institutional_flow fetched 2026-11-17T05:30:00Z",
+      "tw_institutional_flow fetched 2026-11-17T05:45:10Z",
+      "tw_institutional_flow fetched 2026-11-17T10:00:00Z"
+    ],
+    "restored_by": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222, as publication-time equality tests in services/source_ingestion/tests/test_collector_bundle_connector.py"
+  },
+  "return_to_original_task": [
+    "After merge, sync the original branch with origin/dev.",
+    "Resolve the tw_index_ohlc_daily decision above.",
+    "Add the publication-time equality tests for tw_index_daily and tw_institutional_flow in test_collector_bundle_connector.py.",
+    "Then finish the historical new-version tool, reader tests and evidence."
+  ],
+  "not_decided_here": "The official publication times (T86 20:00, index 14:30 Taipei) and their sources are judged in the original task's independent review. Hosted trial and writes stay with the coordinator and operator."
+}

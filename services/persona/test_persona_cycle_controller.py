@@ -4903,8 +4903,12 @@ def test_ordinary_controller_initial_revision_and_later_history_keep_persisted_s
     assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["case_files"] == cycle["case_files"]
 
 
-def test_cycle_tool_use_counts_only_broker_successes_and_matching_citations(system):
+def test_cycle_tool_use_counts_only_broker_successes_and_matching_citations(system, monkeypatch):
     controller, state, owner, _ = system
+    # One of its two children never returns, so the cycle waits out the turn deadline: keep that off real time.
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
     market = "market_data_get_snapshot"
     segment = "read_action_evidence_segment"
     state["answer"] = {"proposals": [{"kind": "no_action", "reason": "I used every tool",
@@ -4959,6 +4963,217 @@ def test_revision_replaces_initial_citations_and_keeps_counts():
     assert use["read_action_evidence_segment_ok"] == 2
     assert use["tool_call_by_target"] == {segment: 1}
     assert use["cited_tools"] == [segment] and use["cited_native_targets"] == []
+
+
+CHILD_TOOL = "market_data_get_snapshot"
+
+
+def _child_record(rec, *, spawn=1, completed=0, readback=0, proposed=True):
+    """The broker record of one run at one moment: a measured call, child counters, proposals so far."""
+    revision = "persona-tool-profile-v3:ae7b25e09afd"
+    call = {"tool": CHILD_TOOL, "outcome": "ok", "canonical_ids": [], "measurement": {
+        "outcome": "ok", "outcome_category": "success", "work_ref": f"work:{rec['run_ref']}",
+        "source_kind": "broker_receipt", "producer": "openclaw-gateway-adapter",
+        "source_event_id": f"broker:{rec['run_ref']}:1", "attempt_id": "1", "run_ref": rec["run_ref"],
+        "run_id": rec["run_id"], "effective_tool": CHILD_TOOL, "tenant_id": TENANT_A,
+        "persona_id": rec["persona_id"], "profile_revision": revision}}
+    return {**rec, "tenant_id": TENANT_A, "profile_revision": revision,
+            "allowed_tools": [CHILD_TOOL], "granted_tools": [CHILD_TOOL],
+            "child_spawn": spawn, "child_announce": completed, "child_completion": completed,
+            "child_artifact_readback_ok": readback,
+            "calls": [call, *(rec["calls"] if proposed else [])], "proposals": rec["proposals"] if proposed else []}
+
+
+@pytest.fixture
+def child_run(system, monkeypatch):
+    """Controllable clock, a scripted sequence of record reads per run, and a count of measurement deliveries."""
+    controller, state, owner, _ = system
+    child = SimpleNamespace(clock=0.0, turn_seconds=60.0, sleeps=[], reads=[], receipts=[], steps=[])
+
+    def sleep(seconds):
+        assert seconds > 0
+        child.sleeps.append(seconds)
+        child.clock += seconds
+
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: child.clock, sleep=sleep))
+    state["before_response"] = lambda: setattr(child, "clock", child.clock + child.turn_seconds)
+    broker = controller._broker()
+    original = broker.run_record
+
+    def run_record(run_ref):
+        step = child.steps[min(child.reads.count(run_ref), len(child.steps) - 1)]
+        child.reads.append(run_ref)
+        return step(original(run_ref))
+
+    monkeypatch.setattr(broker, "run_record", run_record)
+    measurements = controller.owners.tool_measurement_owner
+    record_receipts = measurements.record_receipts
+
+    def deliver(**kwargs):
+        child.receipts.append([r["source_event_id"] for r in kwargs["receipts"]])
+        return record_receipts(**kwargs)
+
+    monkeypatch.setattr(measurements, "record_receipts", deliver)
+    child.consume = lambda number=1: controller.consume_run(owner.list_json()[0], "job-1", run(number))
+    return child
+
+
+def _read_fails(rec):
+    raise regime_consumer.ToolBrokerUnavailable("broker_unreachable:TimeoutError")
+
+
+def test_child_yield_before_proposal_waits_for_the_same_run_and_adopts_once(system, child_run):
+    controller, state, _, _ = system
+    child_run.steps = [lambda rec: _child_record(rec, proposed=False),
+                       lambda rec: _child_record(rec, completed=1, proposed=False),  # child back, parent not yet
+                       lambda rec: _child_record(rec, completed=1, readback=1)]
+    packet = child_run.consume()
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None and packet["status"] == "closed"
+    assert state["turns"] == 1 and child_run.reads == ["ptr-1"] * 3
+    assert len(cycle["output"]["proposals"]) == len(cycle["decisions"]) == 1
+    use = cycle["tool_use"]
+    assert (use["child_spawn"], use["child_completion"], use["child_artifact_readback_ok"]) == (1, 1, 1)
+    assert use["proposals_recorded"] == 1 and use["granted_tool_calls_ok"] == {CHILD_TOOL: 1}
+    assert child_run.receipts == [["broker:ptr-1:1"]]
+    assert use["measurement_delivery"]["added"] == 1 and use["measurement_delivery"]["replayed"] == 0
+    assert cycle["turn_elapsed_ms"] == 60000
+    assert cycle["child_wait_elapsed_ms"] == int(sum(child_run.sleeps) * 1000) > 0
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
+
+
+def test_child_yield_after_proposal_keeps_the_proposal_and_records_final_child_counts(system, child_run):
+    _, state, _, _ = system
+    child_run.steps = [_child_record, _child_record, lambda rec: _child_record(rec, completed=1, readback=1)]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] is None
+    assert state["turns"] == 1 and len(child_run.reads) == 3
+    assert [p["reason"] for p in cycle["output"]["proposals"]] == [OUTPUT["proposals"][0]["reason"]]
+    use = cycle["tool_use"]
+    assert (use["child_spawn"], use["child_completion"], use["child_artifact_readback_ok"]) == (1, 1, 1)
+    assert use["proposals_recorded"] == 1 and len(child_run.receipts) == 1
+
+
+@pytest.mark.parametrize("proposed", [True, False])
+def test_run_without_a_child_reads_its_record_once_and_never_waits(system, child_run, proposed):
+    child_run.steps = [lambda rec: _child_record(rec, spawn=0, proposed=proposed)]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] == (None if proposed else "tool_record_unavailable:no_proposal_submitted")
+    assert child_run.reads == ["ptr-1"] and child_run.sleeps == [] and child_run.clock == 60.0
+    assert "child_wait_elapsed_ms" not in cycle
+
+
+@pytest.mark.parametrize("completed", [0, 1])
+@pytest.mark.parametrize("turn_seconds", [60.0, 179.5, 180.0])
+def test_child_wait_ends_at_the_daily_turn_deadline_without_an_empty_success(
+        system, child_run, turn_seconds, completed):
+    _, state, _, _ = system
+    child_run.turn_seconds = turn_seconds
+    child_run.steps = [lambda rec: _child_record(rec, completed=completed, proposed=False)]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] == "tool_record_unavailable:no_proposal_submitted"
+    assert "decisions" not in cycle and "output" not in cycle
+    assert child_run.clock == regime_consumer.DAILY_CYCLE_TURN_SECONDS == 180.0
+    assert state["turns"] == 1 and len(child_run.receipts) == 1
+    assert cycle["tool_use"]["child_spawn"] == 1
+
+
+def test_child_wait_deadline_with_a_proposal_already_recorded_keeps_the_proposal(system, child_run):
+    child_run.steps = [_child_record]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] is None and len(cycle["decisions"]) == 1
+    assert child_run.clock == 180.0
+    assert (cycle["tool_use"]["child_spawn"], cycle["tool_use"]["child_completion"]) == (1, 0)
+
+
+def test_record_read_that_returns_after_the_deadline_is_not_adopted(system, child_run):
+    def late(rec):
+        child_run.clock = 180.5
+        return _child_record(rec, completed=1)
+    child_run.steps = [lambda rec: _child_record(rec, proposed=False), late]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] == "tool_record_unavailable:no_proposal_submitted"
+    assert len(child_run.reads) == 2 and cycle["tool_use"]["child_completion"] == 0
+
+
+def test_stalled_record_read_is_abandoned_at_the_deadline(system, child_run):
+    release = threading.Event()
+
+    def stalled(rec):
+        release.wait(30)
+        return _child_record(rec, completed=1)
+    child_run.turn_seconds = 177.8  # leaves 0.2 s of real join time after one 2 s poll sleep
+    child_run.steps = [lambda rec: _child_record(rec, proposed=False), stalled]
+    # The abandoned read does not move the fake clock, so the next loop sleep reaches the deadline.
+    try:
+        cycle = child_run.consume()["persona_cycle"]
+    finally:
+        release.set()
+    assert cycle["failure_reason"] == "tool_record_unavailable:no_proposal_submitted"
+    assert child_run.clock == pytest.approx(180.0) and len(child_run.reads) == 2
+
+
+@pytest.mark.parametrize("field", ["run_ref", "persona_id", "purpose", "run_id", "tenant_id"])
+def test_identity_change_while_waiting_for_a_child_is_rejected_at_once(system, child_run, field):
+    _, state, _, _ = system
+    child_run.steps = [lambda rec: _child_record(rec, proposed=False),
+                       lambda rec: {**_child_record(rec, completed=1), field: "foreign"}]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] == "tool_record_unavailable:tool_record_ambiguous"
+    assert len(child_run.reads) == 2 and state["turns"] == 1
+    assert child_run.receipts == [] and "decisions" not in cycle
+
+
+@pytest.mark.parametrize("field", ["run_ref", "persona_id", "run_id"])
+def test_first_record_with_a_foreign_identity_never_starts_a_wait(system, child_run, field):
+    child_run.steps = [lambda rec: {**_child_record(rec, proposed=False), field: "foreign"}]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] == "tool_record_unavailable:tool_record_ambiguous"
+    assert len(child_run.reads) == 1 and child_run.sleeps == []
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+@pytest.mark.parametrize("failed_read", [_read_fails, lambda rec: None])
+def test_transient_read_failure_while_waiting_never_repeats_turn_delivery_or_counts(
+        system, child_run, failed_read, recovers):
+    _, state, _, _ = system
+    child_run.steps = [lambda rec: _child_record(rec, proposed=False), failed_read, failed_read,
+                       *([lambda rec: _child_record(rec, completed=1)] if recovers else [])]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] == (None if recovers else "tool_record_unavailable:no_proposal_submitted")
+    assert state["turns"] == 1 and child_run.receipts == [["broker:ptr-1:1"]]
+    use = cycle["tool_use"]
+    assert (use["child_spawn"], use["child_completion"]) == (1, int(recovers))
+    assert use["granted_tool_calls_ok"] == {CHILD_TOOL: 1}
+    assert child_run.clock <= 180.0
+
+
+def test_first_record_read_failure_keeps_the_existing_failure_without_waiting(system, child_run):
+    _, state, _, _ = system
+    child_run.steps = [_read_fails]
+    cycle = child_run.consume()["persona_cycle"]
+    assert cycle["failure_reason"] == "tool_broker_unavailable:broker_unreachable:TimeoutError"
+    assert len(child_run.reads) == 1 and child_run.sleeps == [] and state["turns"] == 1
+
+
+@pytest.mark.parametrize("proposed", [False, True])
+def test_initial_and_revision_runs_each_wait_for_their_own_child_and_count_once(
+        system, child_run, memory_service, proposed):
+    controller, state, owner, _ = system
+    persona = _seed_decision_lessons(controller, owner, memory_service, base=1200 + 10 * proposed)
+    state["answer_fn"] = lambda pid, prompt: _remove_citing(
+        "REMOVAL-ONLY" if "ProposalCaseFiles: " in prompt else "CYCLE-ONLY", [])(pid, prompt)
+    child_run.steps = [lambda rec: _child_record(rec, proposed=proposed),
+                       lambda rec: _child_record(rec, completed=1, readback=1)]
+    cycle = controller.consume_run(persona, "job-1", run(1200))["persona_cycle"]
+    assert cycle["failure_reason"] is None and state["turns"] == 2
+    assert child_run.reads == ["ptr-1", "ptr-1", "ptr-2", "ptr-2"]
+    assert child_run.receipts == [["broker:ptr-1:1"], ["broker:ptr-2:1"]]
+    use = cycle["tool_use"]
+    assert (use["child_spawn"], use["child_completion"], use["child_artifact_readback_ok"]) == (2, 2, 2)
+    assert use["proposals_recorded"] == 2 and use["granted_tool_calls_ok"] == {CHILD_TOOL: 2}
+    assert use["measurement_delivery"]["added"] == use["revision_measurement_delivery"]["added"] == 1
+    assert cycle["child_wait_elapsed_ms"] > 0 and cycle["revision_child_wait_elapsed_ms"] > 0
 
 
 def test_20261211_six_refused_native_calls_produce_no_success_or_verdict(system):
