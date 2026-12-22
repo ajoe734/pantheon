@@ -59,9 +59,8 @@ from .intraday_reconcile import (
     _parse_official_ts as _reconcile_parse_official_ts,
     _parse_ts as _reconcile_parse_ts,
     _read_daily_bars_range as _reconcile_read_daily_bars_range,
-    _read_resolution_entries as _reconcile_read_resolution_entries,
     _resolve_official_row as _reconcile_resolve_official_row,
-    is_rejudgement_eligible as _reconcile_is_rejudgement_eligible,
+    collect_rejudgement_targets as _collect_rejudgement_targets,
     load_config as load_reconcile_config,
     pass_rate_summary,
     reconcile_day,
@@ -80,7 +79,6 @@ from .intraday_store import (
     IntradayStore,
     IntradayStoreError,
     MANIFEST_SCHEMA as _STORE_MANIFEST_SCHEMA,
-    QUARANTINE_DIR as _STORE_QUARANTINE_DIR,
     STATUS_ACCEPTED,
     STATUS_NON_TRADING_DAY,
     STATUS_PROVIDER_EMPTY,
@@ -1468,51 +1466,6 @@ def _load_official_daily_batch(
         ),
         {},
     )
-
-
-def _collect_rejudgement_targets(
-    store: IntradayStore,
-    since_date: str,
-    up_to_date: str,
-    *,
-    max_symbol_days: int,
-) -> list[tuple[str, str]]:
-    """Bounded discovery of eligible unresolved quarantines not yet re-judged."""
-    import json
-
-    q_root = store.root / _STORE_QUARANTINE_DIR
-    if not q_root.is_dir() or max_symbol_days <= 0:
-        return []
-    targets: list[tuple[str, str]] = []
-    for day_dir in sorted(q_root.iterdir()):
-        if not day_dir.is_dir() or day_dir.is_symlink():
-            continue
-        day_iso = day_dir.name
-        try:
-            if _store_safe_date(day_iso) != day_iso:
-                continue
-        except IntradayStoreError:
-            continue
-        if day_iso < since_date or day_iso > up_to_date:
-            continue
-        for qfile in sorted(day_dir.glob("*.json")):
-            if qfile.is_symlink() or not qfile.is_file():
-                continue
-            sym = qfile.stem
-            try:
-                qrec = json.loads(qfile.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            eligible, _ = _reconcile_is_rejudgement_eligible(qrec, effective_from=since_date)
-            if not eligible:
-                continue
-            q_at = qrec.get("quarantined_at")
-            if any(e.get("quarantined_at") == q_at for e in _reconcile_read_resolution_entries(store, sym, day_iso)):
-                continue
-            targets.append((day_iso, sym))
-            if len(targets) >= max_symbol_days:
-                return targets
-    return targets
 
 
 def _load_official_for_rejudgement(

@@ -2225,7 +2225,7 @@ def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_pat
             market="TWSE", market_claims=("TWSE",),
         )
         cr_row = ClosingReportRow(
-            symbol=sym, date=day, volume=cr_vol, market="TWSE", available_at=cr_avail,
+            symbol=sym, date=day, volume=cr_vol, market="TWSE", available_at=cr_avail, captured_at=cr_avail,
             ref={
                 "path": f"date={day}/collector.jsonl", "line": 1, "line_sha256": cr_sha,
                 "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}",
@@ -2250,6 +2250,11 @@ def test_closing_report_provisional_basis_accepted_and_tampering_refused(tmp_pat
         ("provisional_false", lambda vb: vb.__setitem__("closing_report_provisional", False), "volume_basis_invalid"),
         ("market_mismatch", lambda vb: vb.__setitem__("closing_report_market", "TPEX"), "component_market_unbound_or_mismatch"),
         ("after_reconciled", lambda vb: vb.__setitem__("closing_report_available_at", f"{day}T09:00:01Z"), "component_after_reconciled"),
+        ("missing_captured_at", lambda vb: vb.pop("closing_report_captured_at"), "invalid_or_missing_time"),
+        ("next_day_capture", lambda vb: vb.update(closing_report_captured_at="2026-12-16T02:00:00Z", closing_report_available_at="2026-12-16T02:00:00Z"), "closing_report_not_same_day"),
+        ("taipei_midnight_rollover", lambda vb: vb.update(closing_report_captured_at=f"{day}T16:00:00Z", closing_report_available_at=f"{day}T16:00:00Z"), "closing_report_not_same_day"),
+        ("prev_day_capture", lambda vb: vb.update(closing_report_captured_at="2026-12-14T06:49:00Z"), "closing_report_not_same_day"),
+        ("captured_after_available", lambda vb: vb.update(closing_report_captured_at=f"{day}T07:00:00Z", closing_report_available_at=f"{day}T06:49:00Z"), "volume_basis_invalid"),
         ("vol_mismatch", lambda vb: vb.update(closing_report_volume="1000", comparable_volume="1000"), "official_minute_contradiction:volume_outside_tolerance"),
         ("missing_bundle_sha", lambda vb: vb["closing_report_ref"].pop("bundle_sha256"), "missing_native_source_refs"),
         ("http_endpoint", lambda vb: vb["closing_report_ref"].__setitem__("exchange_endpoint", "http://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"), "volume_basis_invalid"),

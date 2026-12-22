@@ -7240,11 +7240,12 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
     from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
     from services.source_ingestion.intraday_reconcile import (
         BASIS_OFFICIAL_TOTAL,
+        KIND_REJUDGEMENT_FAILED,
         REJUDGE_FAIL_RESOLUTION,
         REJUDGE_RESOLUTION,
         ClosingReportRow,
+        record_path,
         rejudge_quarantined_symbol_day,
-        resolution_path,
     )
 
     def _edit_json(path, fn):
@@ -7315,6 +7316,7 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
     cr_row = ClosingReportRow(
         symbol=sym, date=day, volume=min_shares, market="TWSE",
         available_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
+        captured_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
         ref={
             "path": f"date={day}/collector.jsonl", "line": 1, "line_sha256": cr_sha,
             "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}",
@@ -7345,19 +7347,17 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
         return probe.check_sessions(cdir, eval_now)
 
     def _edit_res(cdir, fn):
-        rp = cdir / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.resolution.jsonl"
-        obj = json.loads(rp.read_text(encoding="utf-8").strip())
-        fn(obj)
-        rp.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+        _edit_json(cdir / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: fn(o["quarantine_resolution"]))
 
     neg_cases = [
-        ("missing_resolution", lambda d: (d / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.resolution.jsonl").unlink(), "readmit_quarantine_binding_mismatch"),
+        ("missing_resolution", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o.pop("quarantine_resolution")), "readmit_quarantine_binding_mismatch"),
         ("tampered_qrec", lambda d: _edit_json(d / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json", lambda o: o.__setitem__("reason", "reconciliation_fail")), "readmit_quarantine_binding_mismatch"),
         ("qrec_resolved_set", lambda d: _edit_json(d / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json", lambda o: o.__setitem__("resolved_at", "2026-12-22T15:00:00Z")), "readmit_quarantine_binding_mismatch"),
         ("tampered_decision_date", lambda d: _edit_res(d, lambda o: o["basis_change"].__setitem__("decision_date", "2026-01-01")), "readmit_quarantine_binding_mismatch"),
         ("res_waived_true", lambda d: _edit_res(d, lambda o: o.__setitem__("waived", True)), "waived_not_evidence"),
         ("res_operator_waiver", lambda d: _edit_res(d, lambda o: o.__setitem__("resolution", "operator_waiver: manual")), "waived_not_evidence"),
         ("basis_switched_official", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"].__setitem__("basis", BASIS_OFFICIAL_TOTAL)), "volume_basis_invalid"),
+        ("next_day_capture", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"].update(closing_report_captured_at="2026-12-22T02:00:00Z", closing_report_available_at="2026-12-22T02:00:00Z")), "closing_report_not_same_day"),
     ]
     for tag, fn, want_reason in neg_cases:
         out = _run_mut(tag, fn)
@@ -7365,7 +7365,7 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
         reasons = {b["reason"] for b in out["rejected_symbol_days"] if b.get("date") == day}
         assert want_reason in reasons, (tag, out["rejected_symbol_days"])
 
-    # Also verify a rejudge-fail sidecar remains counted as quarantined, never readmitted/passed.
+    # Also verify a rejudge-fail record remains counted as quarantined, never readmitted/passed.
     fail_dir = tmp_path / "fail_case"
     shutil.copytree(root / "store", fail_dir)
     f_store = IntradayStore(fail_dir, usage_fn=lambda _: SimpleNamespace(free=10**13), clock=lambda: q_ts)
@@ -7374,15 +7374,34 @@ def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_ref
     bad_cr = ClosingReportRow(
         symbol=sym, date=day, volume=Decimal(20_000_000), market="TWSE",
         available_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
+        captured_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
         ref=cr_row.ref, market_claims=("TWSE",),
     )
     f_rj = rejudge_quarantined_symbol_day(
         f_store, OfficialDaily([off_row], [day], closing_reports=[bad_cr]), sym, day, CFG, clock=lambda: rj_ts
     )
     assert f_rj.outcome == "fail"
-    f_entries = [json.loads(ln) for ln in resolution_path(f_store, sym, day).read_text().splitlines() if ln.strip()]
-    assert len(f_entries) == 1 and f_entries[0]["resolution"] == REJUDGE_FAIL_RESOLUTION
+    f_rec_path = record_path(f_store, sym, day)
+    f_rec = json.loads(f_rec_path.read_text(encoding="utf-8"))
+    assert f_rec["kind"] == KIND_REJUDGEMENT_FAILED
+    assert f_rec["quarantine_resolution"]["resolution"] == REJUDGE_FAIL_RESOLUTION
     f_out = probe.check_sessions(fail_dir, eval_now)
     assert day not in f_out["sessions"]
     assert any(q["date"] == day and q["symbol"] == sym for q in f_out["quarantined"])
     assert not any(r["date"] == day and r["symbol"] == sym for r in f_out["readmitted"])
+
+    # Negative: orphan rejudgement_failed record (quarantine JSON missing) is rejected.
+    orphan_dir = tmp_path / "fail_orphan"
+    shutil.copytree(fail_dir, orphan_dir)
+    (orphan_dir / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json").unlink()
+    o_out = probe.check_sessions(orphan_dir, eval_now)
+    assert day not in o_out["sessions"]
+    assert any(b.get("date") == day and b["reason"] == "readmit_quarantine_binding_mismatch" for b in o_out["rejected_symbol_days"])
+
+    # Negative: waived=True on rejudgement_failed record is refused as waived_not_evidence.
+    waived_dir = tmp_path / "fail_waived"
+    shutil.copytree(fail_dir, waived_dir)
+    _edit_json(waived_dir / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o.__setitem__("waived", True))
+    w_out = probe.check_sessions(waived_dir, eval_now)
+    assert day not in w_out["sessions"]
+    assert any(b.get("date") == day and b["reason"] == "waived_not_evidence" for b in w_out["rejected_symbol_days"])

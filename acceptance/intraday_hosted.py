@@ -64,7 +64,10 @@ from services.source_ingestion.intraday_reconcile import (
     BASIS_OFFICIAL_MINUS_COMPONENTS,
     BASIS_OFFICIAL_TOTAL,
     CLOSING_REPORT_UNAVAILABLE_REASONS,
+    KIND_REJUDGEMENT_FAILED,
     OPERATOR_BASIS_DECISION_DATE,
+    OUTCOME_CONFLICT,
+    OUTCOME_FAIL,
     QUARANTINE_RESOLUTION_SCHEMA,
     REJUDGE_FAIL_RESOLUTION,
     REJUDGE_RESOLUTION,
@@ -72,7 +75,7 @@ from services.source_ingestion.intraday_reconcile import (
     _COLLECTOR_SOURCE_MARKET,
     OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, _normalize_market, _recovery_timestamp,
     aggregate_minutes, evaluate_aggregate, is_rejudgement_eligible,
-    load_config, read_reconciled_rows, resolution_path, RECORD_SCHEMA)
+    load_config, read_reconciled_rows, RECORD_SCHEMA)
 from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
 from services.source_ingestion.intraday_store import (
     CONTENT_FIELDS, DATASET, MANIFEST_SCHEMA, QUARANTINE_DIR, STATUS_QUARANTINED, IntradayStore, IntradayStoreError,
@@ -646,24 +649,12 @@ def is_rejudged_record(rec):
     )
 
 
-def _read_resolution_sidecar(store, code, day):
-    """Read append-only quarantine resolution sidecar strictly (duplicate keys refused)."""
-    rpath = resolution_path(store, code, day)
-    if not rpath.is_file():
-        return []
-    out = []
-    try:
-        for line in rpath.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            obj = strict_loads(line)
-            need(isinstance(obj, dict), "readmit_quarantine_binding_mismatch")
-            out.append((obj, _sha256(line)))
-    except Unproven:
-        raise
-    except (OSError, ValueError) as exc:
-        raise Unproven("unreadable_native_original") from exc
-    return out
+def is_rejudgement_failed_record(rec):
+    return (
+        isinstance(rec, dict)
+        and rec.get("kind") == KIND_REJUDGEMENT_FAILED
+        and rec.get("resolution") == REJUDGE_FAIL_RESOLUTION
+    )
 
 
 def readmitted_shape_and_sha(rec, day, symbol):
@@ -1504,22 +1495,23 @@ def check_rejudged_origin(store, code, day, rec, fetched, reconciled, now, *, ou
     need(eligible, "readmit_resolution_mismatch")
     q_sha = _sha256(qpath.read_bytes())
 
-    entries = [
-        (entry, line_sha) for entry, line_sha in _read_resolution_sidecar(store, code, day)
-        if entry.get("quarantined_at") == qrec.get("quarantined_at")
-    ]
-    need(len(entries) == 1, "readmit_quarantine_binding_mismatch")
-    res_entry, res_line_sha = entries[0]
+    res_entry = rec.get("quarantine_resolution")
+    need(isinstance(res_entry, dict), "readmit_quarantine_binding_mismatch")
     no_replay_marks(res_entry)
+    if res_entry.get("waived") is True or (
+        isinstance(res_entry.get("resolution"), str)
+        and res_entry["resolution"].startswith("operator_waiver:")
+    ):
+        raise Unproven("waived_not_evidence")
     need(res_entry.get("schema_version") == QUARANTINE_RESOLUTION_SCHEMA, "readmit_quarantine_binding_mismatch")
     need(res_entry.get("symbol") == code and res_entry.get("session_date") == day, "quarantine_identity_mismatch")
     need(res_entry.get("waived") is False, "waived_not_evidence")
     need(res_entry.get("resolution") == REJUDGE_RESOLUTION, "readmit_resolution_mismatch")
+    need(res_entry.get("quarantined_at") == qrec.get("quarantined_at"), "readmit_quarantine_binding_mismatch")
     need(res_entry.get("quarantine_sha256") == q_sha, "readmit_quarantine_binding_mismatch")
     need(res_entry.get("quarantine_reason") == qrec.get("reason"), "readmit_quarantine_binding_mismatch")
     need(res_entry.get("resolved_at") == rec["quarantine_resolved_at"], "readmit_quarantine_binding_mismatch")
     need(res_entry.get("shard_sha256") == rec.get("shard_sha256"), "readmit_quarantine_binding_mismatch")
-    need(res_line_sha == rec.get("quarantine_resolution_sha256"), "readmit_quarantine_binding_mismatch")
     need(
         res_entry.get("basis_change") == {
             "from_basis": expected_old_basis,
@@ -1528,6 +1520,8 @@ def check_rejudged_origin(store, code, day, rec, fetched, reconciled, now, *, ou
         },
         "readmit_quarantine_binding_mismatch",
     )
+    res_entry_sha = _sha256(_canonical(res_entry))
+    need(res_entry_sha == rec.get("quarantine_resolution_sha256"), "readmit_quarantine_binding_mismatch")
 
     refs = check_official_source_ref(rec, day, code, out_official_refs=out_official_refs)
     rec_off_vals = official_values(rec, label)
@@ -1540,8 +1534,8 @@ def check_rejudged_origin(store, code, day, rec, fetched, reconciled, now, *, ou
     if refs.get("quarantine_reason") is not None:
         need(refs.get("quarantine_reason") == qrec["reason"], "readmit_quarantine_binding_mismatch")
     want_res_ref = {
-        "path": f"{QUARANTINE_DIR.as_posix()}/{day}/{code}.resolution.jsonl",
-        "sha256": res_line_sha,
+        "path": f"{RECONCILED_DIR.as_posix()}/{day}/{code}.json",
+        "sha256": res_entry_sha,
         "resolution": REJUDGE_RESOLUTION,
     }
     need(refs.get("quarantine_resolution") == want_res_ref, "readmit_quarantine_binding_mismatch")
@@ -1952,14 +1946,19 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
         cr_vol = dec(basis.get("closing_report_volume"), "volume_basis_invalid")
         need(cr_vol >= 0 and dec(basis.get("comparable_volume"), "volume_basis_invalid") == cr_vol,
              "volume_basis_invalid")
+        if basis.get("closing_report_captured_at") in (None, ""):
+            raise Unproven("invalid_or_missing_time", [f"{label}:source_refs.volume_basis.closing_report_captured_at"])
+        cr_cap = parser(basis["closing_report_captured_at"])
+        need(cr_cap.astimezone(TAIPEI_TZ).date().isoformat() == day, "closing_report_not_same_day")
         if basis.get("closing_report_available_at") in (None, ""):
             raise Unproven("invalid_or_missing_time", [f"{label}:source_refs.volume_basis.closing_report_available_at"])
         cr_avail = parser(basis["closing_report_available_at"])
+        need(cr_cap <= cr_avail, "volume_basis_invalid")
         need(cr_avail <= reconciled, "component_after_reconciled")
         line_sha, sid, cr_market = _check_closing_report_ref(basis, label)
         need(basis.get("closing_report_market") == cr_market, "component_market_unbound_or_mismatch")
         if out_source_refs is not None:
-            out_source_refs.append((line_sha, ("closing_report", code, day, cr_market, cr_avail, sid)))
+            out_source_refs.append((line_sha, ("closing_report", code, day, cr_market, cr_avail, cr_cap, sid)))
         return cr_vol
     if basis.get("component_available_at") not in (None, ""):
         need(parser(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
@@ -2184,6 +2183,8 @@ def check_sessions(store_root, now=None):
     good, bad, missing, waived, seen, sidecars = {}, [], [], 0, set(), {}
     sidecar_official_claims = {}
     quarantine_official_claims = {}
+    rejudge_failed_sidecars = {}
+    matched_rejudge_failed = set()
     for path in sorted(records.glob("*/*.json")) if records.is_dir() else []:
         day, symbol = path.parent.name, path.stem
         try:
@@ -2195,6 +2196,18 @@ def check_sessions(store_root, now=None):
             need(key not in seen, "duplicate_symbol_day")
             seen.add(key)
             sidecars[key] = rec
+            if rec.get("kind") == KIND_REJUDGEMENT_FAILED:
+                no_replay_marks(rec)
+                if rec.get("waived") is True:
+                    raise Unproven("waived_not_evidence")
+                need(rec.get("schema_version") == RECORD_SCHEMA, "readmit_quarantine_binding_mismatch")
+                need(rec.get("symbol") == key[1] and rec.get("session_date") == day, "record_identity_mismatch")
+                need(rec.get("waived") is False and rec.get("replication_eligible") is False, "waived_not_evidence")
+                need(rec.get("resolution") == REJUDGE_FAIL_RESOLUTION, "quarantine_resolution_invalid")
+                need(rec.get("outcome") in (OUTCOME_FAIL, OUTCOME_CONFLICT), "quarantine_resolution_invalid")
+                need(rec.get("reconciled_at") is None and rec.get("bar_availability_ts") is None, "quarantine_resolution_invalid")
+                rejudge_failed_sidecars[key] = symbol
+                continue
             if rec.get("waived"):
                 waived += 1
                 continue
@@ -2263,32 +2276,69 @@ def check_sessions(store_root, now=None):
                 need(code in good.get(day, ()), "readmit_evidence_invalid")
                 readmitted.append({"date": day, "symbol": path.stem, "resolution": READMIT_RESOLUTION})
                 continue
-            sidecar_entries = [
-                (re_obj, re_sha) for re_obj, re_sha in _read_resolution_sidecar(store, code, day)
-                if re_obj.get("quarantined_at") == rec.get("quarantined_at")
-            ]
-            if sidecar_entries:
-                need(len(sidecar_entries) == 1, "readmit_quarantine_binding_mismatch")
-                res_obj, _ = sidecar_entries[0]
-                res_kind = res_obj.get("resolution")
-                if res_obj.get("waived") is True or (isinstance(res_kind, str) and res_kind.startswith("operator_waiver:")):
+            validated_rejudge_fail = False
+            if sidecar_rec is not None and is_rejudged_record(sidecar_rec):
+                res_obj = sidecar_rec.get("quarantine_resolution")
+                need(isinstance(res_obj, dict), "readmit_quarantine_binding_mismatch")
+                no_replay_marks(res_obj)
+                if res_obj.get("waived") is True or (
+                    isinstance(res_obj.get("resolution"), str)
+                    and res_obj["resolution"].startswith("operator_waiver:")
+                ):
                     raise Unproven("waived_not_evidence")
-                if res_kind == REJUDGE_RESOLUTION:
-                    need(res_obj.get("waived") is False, "waived_not_evidence")
-                    need(res_obj.get("resolved_at") not in (None, ""), "missing_native_fields")
-                    res_at = recovery_ts(res_obj["resolved_at"])
-                    need(q_at <= res_at, "readmit_time_order")
-                    need(now is None or res_at <= now, "quarantine_not_yet_recorded")
-                    if sidecar_rec is None:
-                        raise Unproven("missing_original", f"reconciliation record {day}/{code}.json")
-                    need(is_rejudged_record(sidecar_rec), "readmit_sidecar_missing_or_invalid")
-                    need(code in good.get(day, ()), "readmit_evidence_invalid")
-                    readmitted.append({"date": day, "symbol": path.stem, "resolution": REJUDGE_RESOLUTION})
-                    continue
-                need(res_kind == REJUDGE_FAIL_RESOLUTION, "quarantine_resolution_invalid")
+                need(res_obj.get("waived") is False, "waived_not_evidence")
+                need(res_obj.get("resolved_at") not in (None, ""), "missing_native_fields")
+                res_at = recovery_ts(res_obj["resolved_at"])
+                need(q_at <= res_at, "readmit_time_order")
+                need(now is None or res_at <= now, "quarantine_not_yet_recorded")
+                need(code in good.get(day, ()), "readmit_evidence_invalid")
+                readmitted.append({"date": day, "symbol": path.stem, "resolution": REJUDGE_RESOLUTION})
+                continue
+            if sidecar_rec is not None and is_rejudgement_failed_record(sidecar_rec):
+                res_obj = sidecar_rec.get("quarantine_resolution")
+                need(isinstance(res_obj, dict), "readmit_quarantine_binding_mismatch")
+                no_replay_marks(res_obj)
+                if res_obj.get("waived") is True or (
+                    isinstance(res_obj.get("resolution"), str)
+                    and res_obj["resolution"].startswith("operator_waiver:")
+                ):
+                    raise Unproven("waived_not_evidence")
+                eligible, expected_old_basis = is_rejudgement_eligible(rec)
+                need(eligible, "readmit_resolution_mismatch")
+                need(res_obj.get("schema_version") == QUARANTINE_RESOLUTION_SCHEMA, "readmit_quarantine_binding_mismatch")
+                need(res_obj.get("symbol") == code and res_obj.get("session_date") == day, "quarantine_identity_mismatch")
+                need(res_obj.get("waived") is False, "waived_not_evidence")
+                need(res_obj.get("resolution") == REJUDGE_FAIL_RESOLUTION, "quarantine_resolution_invalid")
+                need(res_obj.get("resolved_at") is None, "quarantine_resolution_invalid")
+                need(res_obj.get("quarantined_at") == rec.get("quarantined_at") == sidecar_rec.get("quarantine_quarantined_at"),
+                     "readmit_quarantine_binding_mismatch")
+                need(res_obj.get("quarantine_reason") == rec.get("reason"), "readmit_quarantine_binding_mismatch")
+                need(res_obj.get("quarantine_sha256") == _sha256(path.read_bytes()), "readmit_quarantine_binding_mismatch")
+                need(
+                    res_obj.get("basis_change") == {
+                        "from_basis": expected_old_basis,
+                        "to_basis": BASIS_CLOSING_REPORT,
+                        "decision_date": OPERATOR_BASIS_DECISION_DATE,
+                    },
+                    "readmit_quarantine_binding_mismatch",
+                )
+                need(_sha256(_canonical(res_obj)) == sidecar_rec.get("quarantine_resolution_sha256"),
+                     "readmit_quarantine_binding_mismatch")
+                checked_at = recovery_ts(text(res_obj.get("checked_at"), "invalid_or_missing_time"))
+                need(q_at <= checked_at and (now is None or checked_at <= now), "readmit_time_order")
+                rf_vb = (sidecar_rec.get("source_refs") or {}).get("volume_basis")
+                if isinstance(rf_vb, dict) and rf_vb.get("basis") == BASIS_CLOSING_REPORT and rf_vb.get("status") == "ok":
+                    rf_lbl = f"reconciliation record {day}/{code}.json"
+                    _check_closing_report_ref(rf_vb, rf_lbl, err_code="volume_basis_invalid")
+                    rf_cap = recovery_ts(text(rf_vb.get("closing_report_captured_at"), "volume_basis_invalid"))
+                    rf_avail = recovery_ts(text(rf_vb.get("closing_report_available_at"), "volume_basis_invalid"))
+                    need(rf_cap.astimezone(TAIPEI_TZ).date().isoformat() == day, "closing_report_not_same_day")
+                    need(rf_cap <= rf_avail, "volume_basis_invalid")
                 need(code not in good.get(day, ()), "quarantined_day_counted")
+                matched_rejudge_failed.add((day, code))
+                validated_rejudge_fail = True
             need(code not in good.get(day, ()), "quarantined_day_counted")
-            if paired_sidecar is not None:
+            if paired_sidecar is not None and not validated_rejudge_fail:
                 need(
                     paired_sidecar.get("kind") != "readmitted"
                     and paired_sidecar.get("quarantine_resolved_at") is None
@@ -2337,8 +2387,11 @@ def check_sessions(store_root, now=None):
                                 q_claims.append((c_sha, c_sig))
                         elif isinstance(q_vb, dict) and q_vb.get("basis") == BASIS_CLOSING_REPORT and q_vb.get("status") == "ok":
                             cr_sha, cr_sid, cr_mkt = _check_closing_report_ref(q_vb, q_lbl, err_code="volume_basis_invalid")
+                            cr_cap = recovery_ts(text(q_vb.get("closing_report_captured_at"), "volume_basis_invalid"))
                             cr_avail = recovery_ts(text(q_vb.get("closing_report_available_at"), "volume_basis_invalid"))
-                            q_claims.append((cr_sha, ("closing_report", code, day, cr_mkt, cr_avail, cr_sid)))
+                            need(cr_cap.astimezone(TAIPEI_TZ).date().isoformat() == day, "closing_report_not_same_day")
+                            need(cr_cap <= cr_avail, "volume_basis_invalid")
+                            q_claims.append((cr_sha, ("closing_report", code, day, cr_mkt, cr_avail, cr_cap, cr_sid)))
                         seen_q_local = {}
                         for c_sha, c_sig in q_claims:
                             prev_q_sig = seen_q_local.setdefault(c_sha, c_sig)
@@ -2370,6 +2423,9 @@ def check_sessions(store_root, now=None):
             bad.append({"date": day, "symbol": path.stem, "reason": getattr(exc, "code", "unreadable"),
                         "quarantine": True})
             missing.extend(as_list(getattr(exc, "missing", None)))
+    for (day, code), sym_stem in sorted(rejudge_failed_sidecars.items()):
+        if (day, code) not in matched_rejudge_failed:
+            bad.append({"date": day, "symbol": sym_stem, "reason": "readmit_quarantine_binding_mismatch"})
     by_sha = {}
     for (day, code), (sym_stem, refs_list) in sidecar_official_claims.items():
         for line_sha, claim_sig in refs_list:

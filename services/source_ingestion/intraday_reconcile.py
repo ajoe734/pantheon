@@ -83,6 +83,7 @@ BASIS_CLOSING_REPORT = "closing_report_provisional"
 VALID_VOLUME_BASES = frozenset({BASIS_OFFICIAL_TOTAL, BASIS_CLOSING_REPORT})
 REJUDGE_RESOLUTION = "volume_basis_closing_report_rejudged_pass"
 REJUDGE_FAIL_RESOLUTION = "volume_basis_closing_report_rejudged_fail"
+KIND_REJUDGEMENT_FAILED = "rejudgement_failed"
 QUARANTINE_RESOLUTION_SCHEMA = "tw_price_1m_quarantine_resolution.v1"
 OPERATOR_BASIS_DECISION_DATE = "2026-12-22"
 DEFAULT_CLOSING_REPORT_LOOKBACK_TRADING_DAYS = 5
@@ -2304,6 +2305,7 @@ class ClosingReportRow:
     identity_conflict: bool = False
     provisional: bool = True
     official: bool = False
+    captured_at: datetime | None = None
 
 
 def _parse_closing_report_line(
@@ -2408,14 +2410,40 @@ def _parse_closing_report_line(
         identity_conflict = True
     market = claims[0] if (len(claims) == 1 and not identity_conflict) else None
 
+    prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else None
+    capture_sources = [m for m in (norm, body_map, meta, prov) if isinstance(m, Mapping)]
+    parsed_caps: list[datetime] = []
+    capture_malformed = False
+    for src in capture_sources:
+        val = src.get(COLLECTOR_CAPTURE_TIME_FIELD)
+        if not _has_present_value(val):
+            continue
+        parsed_cap = _parse_aware_event_instant(val)
+        if parsed_cap is None:
+            capture_malformed = True
+        else:
+            parsed_caps.append(parsed_cap)
+    if not capture_malformed and len(set(parsed_caps)) > 1:
+        capture_malformed = True
+    captured_at: datetime | None = None
+    if not capture_malformed and parsed_caps:
+        captured_at = parsed_caps[0]
+        if captured_at.astimezone(TAIPEI).date().isoformat() != lineage_day:
+            # Ignore captures taken outside the session date in Asia/Taipei (e.g. later backfill-D).
+            return None
+
     avail_raws: list[Any] = []
     for src in sources:
-        for key in ("available_time", COLLECTOR_CAPTURE_TIME_FIELD):
-            val = src.get(key)
-            if _has_present_value(val):
-                avail_raws.append(val)
+        val = src.get("available_time")
+        if _has_present_value(val):
+            avail_raws.append(val)
     avail, avail_malformed = _resolve_avail_raws(avail_raws)
-    available_at = None if avail_malformed else avail
+    if capture_malformed or captured_at is None or avail_malformed:
+        available_at = None
+        if capture_malformed:
+            captured_at = None
+    else:
+        available_at = captured_at if avail is None else max(avail, captured_at)
 
     ref = {
         "path": rel_path,
@@ -2437,6 +2465,7 @@ def _parse_closing_report_line(
         identity_conflict=identity_conflict,
         provisional=True,
         official=False,
+        captured_at=captured_at,
     )
 
 
@@ -3828,9 +3857,28 @@ def volume_basis(
             cr for cr in closing_reports
             if _bare(cr.symbol) == target_bare and cr.date == official.date
         ]
-        future_rows = [cr for cr in matched if cr.available_at is not None and cr.available_at > now]
-        unknown_rows = [cr for cr in matched if cr.available_at is None]
-        available_rows = [cr for cr in matched if cr.available_at is not None and cr.available_at <= now]
+        future_rows: list[tuple[ClosingReportRow, datetime, datetime]] = []
+        unknown_rows: list[ClosingReportRow] = []
+        available_rows: list[tuple[ClosingReportRow, datetime, datetime]] = []
+        for cr in matched:
+            if (
+                cr.captured_at is None
+                or cr.available_at is None
+                or cr.captured_at.tzinfo is None
+                or cr.available_at.tzinfo is None
+            ):
+                unknown_rows.append(cr)
+                continue
+            cap_utc = cr.captured_at.astimezone(timezone.utc)
+            avail_utc = cr.available_at.astimezone(timezone.utc)
+            if cap_utc.astimezone(TAIPEI).date().isoformat() != official.date:
+                # Ignore captures not taken on the session date in Asia/Taipei (e.g. later backfill-D).
+                continue
+            eff_avail = max(avail_utc, cap_utc)
+            if eff_avail > now:
+                future_rows.append((cr, cap_utc, eff_avail))
+            else:
+                available_rows.append((cr, cap_utc, eff_avail))
         if not available_rows:
             if unknown_rows:
                 out_cr["reason"] = "closing_report_availability_unknown"
@@ -3847,7 +3895,7 @@ def volume_basis(
                 return out_cr
             out_cr["reason"] = "closing_report_missing"
             return out_cr
-        for cr in available_rows:
+        for cr, _cap_utc, _eff_avail in available_rows:
             if cr.provisional is not True or cr.official is not False:
                 out_cr["reason"] = "closing_report_invalid"
                 return out_cr
@@ -3861,16 +3909,17 @@ def volume_basis(
             if cr.volume < 0:
                 out_cr["reason"] = "closing_report_invalid"
                 return out_cr
-        if len({cr.volume for cr in available_rows}) > 1:
+        if len({cr.volume for cr, _c, _a in available_rows}) > 1:
             out_cr["reason"] = "closing_report_conflict"
             return out_cr
-        chosen = min(
+        chosen, chosen_cap, chosen_avail = min(
             available_rows,
-            key=lambda r: (
-                r.available_at,  # type: ignore[return-value]
-                str(r.ref.get("line_sha256") or ""),
-                str(r.ref.get("path") or ""),
-                -1 if r.ref.get("line") is None else int(r.ref["line"]),
+            key=lambda item: (
+                item[2],
+                item[1],
+                str(item[0].ref.get("line_sha256") or ""),
+                str(item[0].ref.get("path") or ""),
+                -1 if item[0].ref.get("line") is None else int(item[0].ref["line"]),
             ),
         )
         out_cr.update(
@@ -3879,7 +3928,8 @@ def volume_basis(
             closing_report_volume=str(chosen.volume),
             comparable_volume=str(chosen.volume),
             closing_report_market=chosen.market,
-            closing_report_available_at=_iso(chosen.available_at),  # type: ignore[arg-type]
+            closing_report_captured_at=_iso(chosen_cap),
+            closing_report_available_at=_iso(chosen_avail),
             closing_report_ref=dict(chosen.ref),
         )
         return out_cr
@@ -4024,11 +4074,6 @@ def _readmit_rows_path(store: IntradayStore, symbol: str, day: str) -> Path:
     return store.root / RECONCILED_DIR / _safe_date(day) / f"{_safe_symbol(symbol)}.readmitted.jsonl.gz"
 
 
-def resolution_path(store: IntradayStore, symbol: str, day: str) -> Path:
-    """Append-only resolution sidecar beside an immutable quarantine JSON record."""
-    return store.root / QUARANTINE_DIR / _safe_date(day) / f"{_safe_symbol(symbol)}.resolution.jsonl"
-
-
 def _is_rejudged_record(rec: Mapping[str, Any] | None) -> bool:
     return (
         isinstance(rec, Mapping)
@@ -4037,39 +4082,49 @@ def _is_rejudged_record(rec: Mapping[str, Any] | None) -> bool:
     )
 
 
-def _read_resolution_entries(store: IntradayStore, symbol: str, day: str) -> list[dict[str, Any]]:
-    path = resolution_path(store, symbol, day)
-    if not path.is_file():
-        return []
-    entries: list[dict[str, Any]] = []
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            if not isinstance(obj, dict):
-                return []
-            obj["_line_sha256"] = _sha256(line)
-            entries.append(obj)
-    except (OSError, ValueError):
-        return []
-    return entries
+def _is_rejudgement_failed_record(rec: Mapping[str, Any] | None) -> bool:
+    return (
+        isinstance(rec, Mapping)
+        and rec.get("kind") == KIND_REJUDGEMENT_FAILED
+        and rec.get("resolution") == REJUDGE_FAIL_RESOLUTION
+    )
 
 
-def _append_resolution_entry(
-    store: IntradayStore, symbol: str, day: str, entry: Mapping[str, Any]
-) -> tuple[Path, str]:
-    import os
-
-    path = resolution_path(store, symbol, day)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = _canonical(dict(entry))
-    line_sha = _sha256(line)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    return path, line_sha
+def _write_rejudgement_failed_record(
+    store: IntradayStore,
+    res: ReconciliationResult,
+    *,
+    q_at_str: str,
+    res_entry: Mapping[str, Any],
+    res_entry_sha: str,
+    cfg: ReconcileConfig,
+    now: datetime,
+) -> None:
+    """Persist one atomic non-passing re-judgement record in the existing reconciled store."""
+    record = {
+        "schema_version": RECORD_SCHEMA,
+        "kind": KIND_REJUDGEMENT_FAILED,
+        "symbol": res.symbol,
+        "session_date": res.session_date,
+        "outcome": res.outcome,
+        "reason": res.reason,
+        "resolution": REJUDGE_FAIL_RESOLUTION,
+        "checked_at": _iso(now),
+        "reconciled_at": None,
+        "bar_availability_ts": None,
+        "waived": False,
+        "replication_eligible": False,
+        "config_hash": cfg.config_hash,
+        "tolerances": res.tolerances,
+        "observed": res.observed,
+        "official": res.official,
+        "violations": res.violations,
+        "source_refs": res.source_refs,
+        "quarantine_quarantined_at": q_at_str,
+        "quarantine_resolution": dict(res_entry),
+        "quarantine_resolution_sha256": res_entry_sha,
+    }
+    _atomic_write(record_path(store, res.symbol, res.session_date), (_canonical(record) + "\n").encode("utf-8"))
 
 
 def read_record(store: IntradayStore, symbol: str, day: str) -> dict[str, Any] | None:
@@ -4114,22 +4169,22 @@ def _recovery_state(store: IntradayStore, symbol: str, day: str) -> tuple[dict[s
         q_sha = _file_sha(qpath)
         if not q_sha:
             return None
-        matches = [
-            e for e in _read_resolution_entries(store, symbol, day)
-            if e.get("quarantined_at") == qrec.get("quarantined_at")
-            and e.get("resolution") == REJUDGE_RESOLUTION
-        ]
-        if len(matches) != 1:
+        entry = rec.get("quarantine_resolution")
+        if not isinstance(entry, Mapping):
             return None
-        entry = matches[0]
         if (
             entry.get("schema_version") != QUARANTINE_RESOLUTION_SCHEMA
+            or entry.get("symbol") != symbol
+            or entry.get("session_date") != day
             or entry.get("waived") is not False
+            or entry.get("resolution") != REJUDGE_RESOLUTION
+            or entry.get("quarantined_at") != qrec.get("quarantined_at")
+            or entry.get("quarantined_at") != rec.get("quarantine_quarantined_at")
             or entry.get("quarantine_sha256") != q_sha
             or not entry.get("resolved_at")
             or entry.get("resolved_at") != rec.get("quarantine_resolved_at")
             or entry.get("shard_sha256") != rec.get("shard_sha256")
-            or entry.get("_line_sha256") != rec.get("quarantine_resolution_sha256")
+            or _sha256(_canonical(dict(entry))) != rec.get("quarantine_resolution_sha256")
         ):
             return None
         return rec, qrec
@@ -4402,6 +4457,7 @@ def reconcile_symbol_day(
         extra = {k: rec0.get(k) for k in ("quarantine_resolved_at", "quarantine_quarantined_at")}
         if is_rejudged:
             extra["resolution"] = rec0.get("resolution")
+            extra["quarantine_resolution"] = rec0.get("quarantine_resolution")
             extra["quarantine_resolution_sha256"] = rec0.get("quarantine_resolution_sha256")
             prior_srefs = rec0.get("source_refs") or {}
             if prior_srefs.get("quarantine_reason") is not None:
@@ -4715,8 +4771,7 @@ def rejudge_quarantined_symbol_day(
     """One-time re-judgement of an eligible quarantined symbol-day under ``closing_report_provisional``.
 
     Never rewrites minute shards, raw files, manifests, or existing quarantine JSON records.
-    Records an append-only resolution entry beside the quarantine JSON and (on pass) writes a
-    new reconciliation sidecar record bound to it.
+    Embeds the resolution record atomically inside the existing reconciliation record store.
     """
     sym, day = _safe_symbol(symbol), _safe_date(session_date)
     res = ReconciliationResult(sym, day, OUTCOME_NOT_APPLICABLE, tolerances=cfg.tolerances())
@@ -4752,22 +4807,19 @@ def rejudge_quarantined_symbol_day(
     if q_at is None:
         res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "invalid_quarantined_at"
         return res
-    prior_entries = [
-        e for e in _read_resolution_entries(store, sym, day)
-        if e.get("quarantined_at") == q_at_str
-    ]
-    if prior_entries:
-        prior_res = prior_entries[-1]
-        if prior_res.get("resolution") == REJUDGE_RESOLUTION:
-            rec = read_record(store, sym, day)
-            if _is_rejudged_record(rec) and _recovery_state(store, sym, day) is not None:
+    existing_rec = read_record(store, sym, day)
+    if existing_rec is not None and existing_rec.get("quarantine_quarantined_at") == q_at_str:
+        if _is_rejudged_record(existing_rec):
+            if _recovery_state(store, sym, day) is not None:
                 res.outcome, res.unchanged = OUTCOME_PASS, True
-                res.reconciled_at = rec["reconciled_at"]  # type: ignore[index]
-                res.bar_availability_ts = rec["bar_availability_ts"]  # type: ignore[index]
+                res.reconciled_at = existing_rec["reconciled_at"]  # type: ignore[index]
+                res.bar_availability_ts = existing_rec["bar_availability_ts"]  # type: ignore[index]
                 return res
-        res.outcome = OUTCOME_ALREADY_QUARANTINED
-        res.reason = str(prior_res.get("resolution") or "already_rejudged")
-        return res
+            res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, "rejudgement_record_invalid"
+            return res
+        if _is_rejudgement_failed_record(existing_rec):
+            res.outcome, res.reason = OUTCOME_ALREADY_QUARANTINED, REJUDGE_FAIL_RESOLUTION
+            return res
 
     shard_path = store.shard_path(sym, day)
     if not shard_path.is_file():
@@ -4805,7 +4857,7 @@ def rejudge_quarantined_symbol_day(
         res.source_refs = resolved_off.source_refs
         if write:
             q_sha = _file_sha(qpath)
-            _append_resolution_entry(store, sym, day, {
+            fail_entry = {
                 "schema_version": QUARANTINE_RESOLUTION_SCHEMA,
                 "symbol": sym,
                 "session_date": day,
@@ -4823,7 +4875,17 @@ def rejudge_quarantined_symbol_day(
                 },
                 "waived": False,
                 "shard_sha256": orig_shard_sha,
-            })
+            }
+            fail_entry_sha = _sha256(_canonical(fail_entry))
+            _write_rejudgement_failed_record(
+                store,
+                res,
+                q_at_str=q_at_str,
+                res_entry=fail_entry,
+                res_entry_sha=fail_entry_sha,
+                cfg=cfg,
+                now=now,
+            )
         return res
 
     off = resolved_off.row
@@ -4861,7 +4923,7 @@ def rejudge_quarantined_symbol_day(
         res.reason = ",".join(sorted({v["reason"] for v in res.violations}))
         res.source_refs = {**resolved_off.source_refs, "volume_basis": _basis_ref(basis)}
         if write:
-            _append_resolution_entry(store, sym, day, {
+            fail_entry = {
                 "schema_version": QUARANTINE_RESOLUTION_SCHEMA,
                 "symbol": sym,
                 "session_date": day,
@@ -4876,7 +4938,17 @@ def rejudge_quarantined_symbol_day(
                 "basis_change": basis_change,
                 "waived": False,
                 "shard_sha256": orig_shard_sha,
-            })
+            }
+            fail_entry_sha = _sha256(_canonical(fail_entry))
+            _write_rejudgement_failed_record(
+                store,
+                res,
+                q_at_str=q_at_str,
+                res_entry=fail_entry,
+                res_entry_sha=fail_entry_sha,
+                cfg=cfg,
+                now=now,
+            )
         return res
 
     reconciled = max(
@@ -4906,16 +4978,16 @@ def rejudge_quarantined_symbol_day(
         "shard_sha256": orig_shard_sha,
     }
     if write:
-        res_file, res_line_sha = _append_resolution_entry(store, sym, day, res_entry)
-        rel_res_path = res_file.relative_to(store.root).as_posix()
+        res_entry_sha = _sha256(_canonical(res_entry))
+        rel_rec_path = record_path(store, sym, day).relative_to(store.root).as_posix()
         res.source_refs = {
             **resolved_off.source_refs,
             "minute": {"readmitted_rows_sha256": orig_shard_sha, "row_count": len(ordered)},
             "volume_basis": _basis_ref(basis),
             "quarantine_reason": qrec.get("reason"),
             "quarantine_resolution": {
-                "path": rel_res_path,
-                "sha256": res_line_sha,
+                "path": rel_rec_path,
+                "sha256": res_entry_sha,
                 "resolution": REJUDGE_RESOLUTION,
             },
         }
@@ -4933,7 +5005,8 @@ def rejudge_quarantined_symbol_day(
                 "resolution": REJUDGE_RESOLUTION,
                 "quarantine_quarantined_at": q_at_str,
                 "quarantine_resolved_at": res.reconciled_at,
-                "quarantine_resolution_sha256": res_line_sha,
+                "quarantine_resolution": dict(res_entry),
+                "quarantine_resolution_sha256": res_entry_sha,
             },
         )
         if snapshot_store is not None:
@@ -4950,6 +5023,54 @@ def rejudge_quarantined_symbol_day(
             "quarantine_reason": qrec.get("reason"),
         }
     return res
+
+
+def collect_rejudgement_targets(
+    store: IntradayStore,
+    since_date: str,
+    up_to_date: str,
+    *,
+    max_symbol_days: int,
+) -> list[tuple[str, str]]:
+    """Bounded discovery of eligible unresolved quarantines not yet re-judged."""
+    q_root = store.root / QUARANTINE_DIR
+    if not q_root.is_dir() or max_symbol_days <= 0:
+        return []
+    targets: list[tuple[str, str]] = []
+    for day_dir in sorted(q_root.iterdir()):
+        if not day_dir.is_dir() or day_dir.is_symlink():
+            continue
+        day_iso = day_dir.name
+        try:
+            if _safe_date(day_iso) != day_iso:
+                continue
+        except IntradayStoreError:
+            continue
+        if day_iso < since_date or day_iso > up_to_date:
+            continue
+        for qfile in sorted(day_dir.glob("*.json")):
+            if qfile.is_symlink() or not qfile.is_file():
+                continue
+            sym = qfile.stem
+            try:
+                qrec = json.loads(qfile.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            eligible, _ = is_rejudgement_eligible(qrec, effective_from=since_date)
+            if not eligible:
+                continue
+            q_at = qrec.get("quarantined_at")
+            existing = read_record(store, sym, day_iso)
+            if (
+                existing is not None
+                and existing.get("quarantine_quarantined_at") == q_at
+                and (_is_rejudged_record(existing) or _is_rejudgement_failed_record(existing))
+            ):
+                continue
+            targets.append((day_iso, sym))
+            if len(targets) >= max_symbol_days:
+                return targets
+    return targets
 
 
 def rejudge_quarantined_days(

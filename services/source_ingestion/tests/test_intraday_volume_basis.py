@@ -20,21 +20,24 @@ from services.source_ingestion.intraday_backfill import run_post_close_session
 from services.source_ingestion.intraday_reconcile import (
     BASIS_CLOSING_REPORT,
     BASIS_OFFICIAL_TOTAL,
+    KIND_REJUDGEMENT_FAILED,
     OPERATOR_BASIS_DECISION_DATE,
     QUARANTINE_RESOLUTION_SCHEMA,
     REJUDGE_FAIL_RESOLUTION,
     REJUDGE_RESOLUTION,
+    ClosingReportRow,
     OfficialDaily,
     is_rejudgement_eligible,
     load_config,
     read_reconciled_rows,
     read_record,
+    readmit_after_refetch,
     reconcile_day,
     reconcile_symbol_day,
+    record_path,
     record_waiver,
     rejudge_quarantined_days,
     rejudge_quarantined_symbol_day,
-    resolution_path,
 )
 from services.source_ingestion.intraday_snapshot_projection import project_reconciled_minute_snapshots
 from services.source_ingestion.intraday_store import IntradayStore, STATUS_ACCEPTED, STATUS_QUARANTINED
@@ -145,6 +148,7 @@ def _closing_report_line(
     market: str = "TW",
     extra_norm: dict[str, Any] | None = None,
     raw_text_body: str | None = None,
+    omit_capture_time: bool = False,
 ) -> dict[str, Any]:
     is_twse = exchange.upper() == "TWSE"
     sid = collector_source_id or ("collector-tw-twse-price-history" if is_twse else "collector-tw-tpex-price-history")
@@ -171,11 +175,9 @@ def _closing_report_line(
     if extra_norm:
         norm_row.update(extra_norm)
     avail = available_time if available_time is not None else f"{day}T06:30:00Z"
-    cap = collector_capture_time if collector_capture_time is not None else f"{day}T06:49:00Z"
     meta: dict[str, Any] = {
         "normalized_row": norm_row,
         "available_time": avail,
-        "collector_capture_time": cap,
         "collector_close": {
             "provisional": True,
             "official": False,
@@ -185,6 +187,10 @@ def _closing_report_line(
             "trade_date": day,
         },
     }
+    if not omit_capture_time:
+        meta["collector_capture_time"] = (
+            collector_capture_time if collector_capture_time is not None else f"{day}T06:49:00Z"
+        )
     if raw_text_body is not None:
         meta["body"] = raw_text_body
     return {
@@ -317,6 +323,7 @@ def test_real_2026_12_15_and_2026_12_21_shapes_pass_with_both_volumes_recorded(t
             assert vb["closing_report_provisional"] is True
             assert vb["closing_report_official"] is False
             assert vb["closing_report_market"] == "TWSE"
+            assert vb["closing_report_captured_at"] == f"{day}T06:49:00Z"
             assert vb["closing_report_available_at"] == f"{day}T06:49:00Z"
             assert vb["closing_report_ref"]["collector_source_id"] == "collector-tw-twse-price-history"
             assert len(read_reconciled_rows(store, sym, day)) == 271
@@ -564,13 +571,18 @@ def test_one_time_rejudgement_hosted_shape_preserves_immutability_and_projects(t
         assert rec["kind"] == "readmitted"
         assert rec["resolution"] == REJUDGE_RESOLUTION
         assert rec["source_refs"]["volume_basis"]["basis"] == BASIS_CLOSING_REPORT
-        res_entries = [json.loads(ln) for ln in resolution_path(store, sym, day).read_text().splitlines() if ln.strip()]
-        assert len(res_entries) == 1
-        assert res_entries[0]["schema_version"] == QUARANTINE_RESOLUTION_SCHEMA
-        assert res_entries[0]["waived"] is False
-        assert res_entries[0]["basis_change"]["decision_date"] == OPERATOR_BASIS_DECISION_DATE
-        assert res_entries[0]["basis_change"]["to_basis"] == BASIS_CLOSING_REPORT
+        res_entry = rec["quarantine_resolution"]
+        assert res_entry["schema_version"] == QUARANTINE_RESOLUTION_SCHEMA
+        assert res_entry["waived"] is False
+        assert res_entry["basis_change"]["decision_date"] == OPERATOR_BASIS_DECISION_DATE
+        assert res_entry["basis_change"]["to_basis"] == BASIS_CLOSING_REPORT
+        assert rec["source_refs"]["quarantine_resolution"]["path"] == (
+            record_path(store, sym, day).relative_to(store.root).as_posix()
+        )
         assert snap.get(f"{sym}.TWSE", MINUTE_SNAPSHOT_DATASET) is not None
+
+    # No separate .resolution.jsonl sidecar file is ever created.
+    assert list(store.root.rglob("*.resolution.jsonl")) == []
 
     # Every original shard, raw file, manifest, and quarantine JSON is byte-for-byte unchanged!
     for path, raw_bytes in immutable_before.items():
@@ -579,11 +591,10 @@ def test_one_time_rejudgement_hosted_shape_preserves_immutability_and_projects(t
     # Second run is strictly one-time / idempotent.
     results2 = rejudge_quarantined_days(store, full_off, CFG, clock=lambda: rejudge_clock + timedelta(minutes=5))
     assert all(r.unchanged for r in results2 if r.outcome == "pass")
-    for day, sym in passed_keys:
-        assert len([ln for ln in resolution_path(store, sym, day).read_text().splitlines() if ln.strip()]) == 1
+    assert list(store.root.rglob("*.resolution.jsonl")) == []
 
 
-def test_rejudgement_failure_appends_fail_entry_and_never_retries(tmp_path):
+def test_rejudgement_failure_records_embedded_fail_and_never_retries(tmp_path):
     old_cfg = load_config()
     legacy_cfg = old_cfg.__class__(**{**old_cfg.__dict__, "volume_basis": BASIS_OFFICIAL_TOTAL, "volume_basis_effective_from": None})
     q_clock = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
@@ -603,14 +614,31 @@ def test_rejudgement_failure_appends_fail_entry_and_never_retries(tmp_path):
     )
     assert res.outcome == "fail" and res.reason == "volume_outside_tolerance"
     assert read_reconciled_rows(store, "2330", DEC21) == []
-    entries = [json.loads(ln) for ln in resolution_path(store, "2330", DEC21).read_text().splitlines() if ln.strip()]
-    assert len(entries) == 1 and entries[0]["resolution"] == REJUDGE_FAIL_RESOLUTION
-    assert entries[0]["resolved_at"] is None
+    assert list(store.root.rglob("*.resolution.jsonl")) == []
+    rec = read_record(store, "2330", DEC21)
+    assert rec is not None
+    assert rec["kind"] == KIND_REJUDGEMENT_FAILED
+    assert rec["resolution"] == REJUDGE_FAIL_RESOLUTION
+    assert rec["waived"] is False and rec["replication_eligible"] is False
+    assert rec["reconciled_at"] is None and rec["bar_availability_ts"] is None
+    assert rec["quarantine_resolution"]["resolution"] == REJUDGE_FAIL_RESOLUTION
+    assert rec["quarantine_resolution"]["resolved_at"] is None
     # Re-calling refuses to re-judge again.
     res2 = rejudge_quarantined_symbol_day(
         store, OfficialDaily.from_snapshot(off_root), "2330", DEC21, CFG, clock=lambda: rj_clock + timedelta(hours=1)
     )
     assert res2.outcome == "already_quarantined" and res2.reason == REJUDGE_FAIL_RESOLUTION
+    # A later valid refetch can still readmit the day.
+    _write_jsonl(off_root, DEC21, [_closing_report_line("2330", DEC21, volume_shares=25_754_000, bundle_sha="d" * 64)], name="cr2.jsonl")
+    refetch_rows = _bars_total_shares("2330", DEC21, 25_754_000, fetched="2026-12-21T12:00:00Z")
+    # Remove the earlier bad capture file so only the matching same-day capture is evaluated on refetch.
+    (off_root / "normalized" / "tw_price_daily" / f"date={DEC21}" / "cr.jsonl").unlink()
+    rf = readmit_after_refetch(
+        store, OfficialDaily.from_snapshot(off_root), "2330", DEC21, refetch_rows, CFG,
+        clock=lambda: datetime(2026, 12, 21, 12, 5, tzinfo=timezone.utc),
+    )
+    assert rf.outcome == "pass"
+    assert len(read_reconciled_rows(store, "2330", DEC21)) == 271
 
 
 def test_waived_quarantine_is_never_eligible_for_rejudgement(tmp_path):
@@ -691,3 +719,186 @@ def test_run_post_close_session_triggers_one_time_rejudgement_and_records_summar
     assert res.compact_outcome()["basis_rejudgement"] == res.basis_rejudgement
     assert store.quarantine_path("2330", DEC21).read_bytes() == q_before
     assert read_reconciled_rows(store, "2330", DEC21) != []
+    assert list(store.root.rglob("*.resolution.jsonl")) == []
+
+
+def test_only_later_backfill_capture_never_falls_back_to_official_total(tmp_path):
+    """Probe Case A: 2330 2026-12-21, minutes 33,000,000, official 33,359,668;
+    only a 2026-12-22T02:00Z backfill capture carrying the official total exists."""
+    min_vol = 33_000_000
+    off_vol = 33_359_668
+    off_root = tmp_path / "off"
+    _write_jsonl(off_root, DEC21, [
+        _official_line("2330", DEC21, volume=off_vol),
+        _closing_report_line(
+            "2330", DEC21,
+            volume_shares=off_vol,
+            collector_capture_time="2026-12-22T02:00:00Z",
+            bundle_sha="d" * 64,
+        ),
+    ])
+    official = OfficialDaily.from_snapshot(off_root, session_date=DEC21, symbols=["2330"])
+    assert official.closing_reports_for("2330", DEC21) == []
+
+    # Direct ClosingReportRow path also ignores non-session-day captures.
+    direct_cr = ClosingReportRow(
+        symbol="2330",
+        date=DEC21,
+        volume=Decimal(off_vol),
+        market="TWSE",
+        available_at=datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc),
+        captured_at=datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc),
+        ref={
+            "path": f"date={DEC21}/collector.jsonl", "line": 1, "line_sha256": "1" * 64,
+            "collector_source_id": "collector-tw-twse-price-history",
+            "exchange_endpoint": TWSE_URL, "bundle_sha256": "d" * 64,
+        },
+        market_claims=("TWSE",),
+    )
+    direct_off = OfficialDaily(official.rows_for("2330", DEC21), official.dates_present, closing_reports=[direct_cr])
+
+    for label, off_view in (("from_snapshot", official), ("direct_row", direct_off)):
+        s = _store(tmp_path / f"s_{label}", datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc))
+        s.put_symbol_day("2330", DEC21, _bars_total_shares("2330", DEC21, min_vol))
+        within = reconcile_symbol_day(
+            s, off_view, "2330", DEC21, CFG,
+            clock=lambda: datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc),
+        )
+        assert within.outcome == "pending_official" and within.reason == "closing_report_missing_within_lookback"
+        assert read_reconciled_rows(s, "2330", DEC21) == []
+        # After 5 trading days elapsed (2026-12-29 Tue; Dec 25 is a holiday): quarantined with closing_report_missing.
+        expired = reconcile_symbol_day(
+            s, off_view, "2330", DEC21, CFG,
+            clock=lambda: datetime(2026, 12, 29, 9, 0, tzinfo=timezone.utc),
+        )
+        assert expired.outcome == "fail" and expired.reason == "closing_report_missing"
+        assert s.symbol_day_status("2330", DEC21) == STATUS_QUARANTINED
+
+
+@pytest.mark.parametrize("reader", ["run_files", "daily_bars"])
+def test_same_day_capture_plus_later_backfill_capture_ignores_later_without_conflict(tmp_path, reader):
+    """Probe Case B: 2330 2026-12-21, minutes 33,000,000, official 33,359,668;
+    same-day 2026-12-21T06:49Z capture + later 2026-12-22T02:00Z capture carrying official total."""
+    if reader == "daily_bars":
+        pytest.importorskip("pyarrow")
+    min_vol = 33_000_000
+    off_vol = 33_359_668
+    q_clock = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc)
+    off_root = tmp_path / "off"
+    cr_lines = [
+        _closing_report_line(
+            "2330", DEC21, volume_shares=min_vol,
+            collector_capture_time="2026-12-21T06:49:00Z", bundle_sha="a" * 64,
+        ),
+        _closing_report_line(
+            "2330", DEC21, volume_shares=off_vol,
+            collector_capture_time="2026-12-22T02:00:00Z", bundle_sha="d" * 64,
+        ),
+    ]
+    if reader == "daily_bars":
+        _write_daily_bars_rows(off_root, DEC21, [{"symbol": "2330", "exchange": "TWSE", "volume": off_vol}])
+        _write_jsonl(off_root, DEC21, cr_lines, name="collector_close.jsonl")
+    else:
+        _write_jsonl(off_root, DEC21, [_official_line("2330", DEC21, volume=off_vol), *cr_lines])
+
+    official = OfficialDaily.from_snapshot(off_root, reader=reader, session_date=DEC21, symbols=["2330"])
+    # 1. Direct reconcile_symbol_day passes using only the same-day capture.
+    s1 = _store(tmp_path / "s1", now)
+    s1.put_symbol_day("2330", DEC21, _bars_total_shares("2330", DEC21, min_vol))
+    r1 = reconcile_symbol_day(s1, official, "2330", DEC21, CFG, clock=lambda: now)
+    assert r1.outcome == "pass"
+    vb1 = read_record(s1, "2330", DEC21)["source_refs"]["volume_basis"]
+    assert vb1["closing_report_volume"] == str(min_vol)
+    assert vb1["closing_report_captured_at"] == "2026-12-21T06:49:00Z"
+
+    # 2. Re-judgement also passes without false closing_report_conflict.
+    legacy_cfg = CFG.__class__(**{**CFG.__dict__, "volume_basis": BASIS_OFFICIAL_TOTAL, "volume_basis_effective_from": None})
+    s2 = _store(tmp_path / "s2", q_clock)
+    s2.put_symbol_day("2330", DEC21, _bars_total_shares("2330", DEC21, min_vol))
+    s2.quarantine_symbol_day("2330", DEC21, reason="reconciliation_fail", detail={
+        "outcome": "fail",
+        "violations": [{"field": "volume", "reason": "volume_outside_tolerance"}],
+        "source_refs": {"volume_basis": {"basis": BASIS_OFFICIAL_TOTAL}},
+    })
+    r2 = rejudge_quarantined_symbol_day(s2, official, "2330", DEC21, CFG, clock=lambda: now)
+    assert r2.outcome == "pass"
+    assert len(read_reconciled_rows(s2, "2330", DEC21)) == 271
+    assert legacy_cfg.volume_basis == BASIS_OFFICIAL_TOTAL
+
+
+def test_taipei_midnight_boundary_and_missing_or_malformed_capture_time(tmp_path):
+    min_vol = 25_754_000
+    off_vol = 28_841_692
+    now = datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc)
+
+    # 2026-12-21T15:59:59Z == 2026-12-21T23:59:59+08:00 (same Taipei day) -> pass.
+    off_ok = tmp_path / "off_ok"
+    _write_jsonl(off_ok, DEC21, [
+        _official_line("2330", DEC21, volume=off_vol),
+        _closing_report_line("2330", DEC21, volume_shares=min_vol, collector_capture_time="2026-12-21T15:59:59Z"),
+    ])
+    s_ok = _store(tmp_path / "s_ok", now)
+    s_ok.put_symbol_day("2330", DEC21, _bars_total_shares("2330", DEC21, min_vol))
+    assert reconcile_symbol_day(s_ok, OfficialDaily.from_snapshot(off_ok), "2330", DEC21, CFG, clock=lambda: now).outcome == "pass"
+
+    # 2026-12-21T16:00:00Z == 2026-12-22T00:00:00+08:00 (next Taipei day) and prev day -> ignored.
+    for tag, cap_ts in (("next_taipei_day", "2026-12-21T16:00:00Z"), ("prev_taipei_day", "2026-12-20T06:49:00Z")):
+        off_ign = tmp_path / f"off_{tag}"
+        _write_jsonl(off_ign, DEC21, [
+            _official_line("2330", DEC21, volume=off_vol),
+            _closing_report_line("2330", DEC21, volume_shares=min_vol, collector_capture_time=cap_ts),
+        ])
+        s_ign = _store(tmp_path / f"s_{tag}", now)
+        s_ign.put_symbol_day("2330", DEC21, _bars_total_shares("2330", DEC21, min_vol))
+        r = reconcile_symbol_day(s_ign, OfficialDaily.from_snapshot(off_ign), "2330", DEC21, CFG, clock=lambda: now)
+        assert r.outcome == "pending_official" and r.reason == "closing_report_missing_within_lookback", (tag, r)
+
+    # Missing, date-only, or naive collector_capture_time -> fail closed closing_report_availability_unknown.
+    bad_cases = [
+        ("missing", {"omit_capture_time": True}),
+        ("date_only", {"collector_capture_time": DEC21}),
+        ("naive", {"collector_capture_time": f"{DEC21}T06:49:00"}),
+    ]
+    for tag, kwargs in bad_cases:
+        off_bad = tmp_path / f"off_{tag}"
+        _write_jsonl(off_bad, DEC21, [
+            _official_line("2330", DEC21, volume=off_vol),
+            _closing_report_line("2330", DEC21, volume_shares=min_vol, **kwargs),
+        ])
+        s_bad = _store(tmp_path / f"s_{tag}", now)
+        s_bad.put_symbol_day("2330", DEC21, _bars_total_shares("2330", DEC21, min_vol))
+        r = reconcile_symbol_day(s_bad, OfficialDaily.from_snapshot(off_bad), "2330", DEC21, CFG, clock=lambda: now)
+        assert r.outcome == "fail" and r.reason == "closing_report_availability_unknown", (tag, r)
+
+
+def test_rejudgement_write_failure_is_resumable(tmp_path, monkeypatch):
+    import services.source_ingestion.intraday_reconcile as mod
+
+    min_vol = 25_754_000
+    off_vol = 28_841_692
+    q_clock = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+    rj_clock = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    store = _store(tmp_path / "store", q_clock)
+    off_root = tmp_path / "off"
+    store.put_symbol_day("2330", DEC21, _bars_total_shares("2330", DEC21, min_vol))
+    _write_jsonl(off_root, DEC21, [_official_line("2330", DEC21, volume=off_vol)])
+    legacy_cfg = CFG.__class__(**{**CFG.__dict__, "volume_basis": BASIS_OFFICIAL_TOTAL, "volume_basis_effective_from": None})
+    reconcile_symbol_day(store, OfficialDaily.from_snapshot(off_root), "2330", DEC21, legacy_cfg, clock=lambda: q_clock)
+    _write_jsonl(off_root, DEC21, [_closing_report_line("2330", DEC21, volume_shares=min_vol)], name="cr.jsonl")
+    off = OfficialDaily.from_snapshot(off_root)
+
+    def boom(*_args, **_kwargs):
+        raise OSError("simulated crash before record write")
+
+    orig_atomic = mod._atomic_write
+    monkeypatch.setattr(mod, "_atomic_write", boom)
+    with pytest.raises(OSError, match="simulated crash"):
+        rejudge_quarantined_symbol_day(store, off, "2330", DEC21, CFG, clock=lambda: rj_clock)
+    assert read_record(store, "2330", DEC21) is None
+    assert read_reconciled_rows(store, "2330", DEC21) == []
+
+    monkeypatch.setattr(mod, "_atomic_write", orig_atomic)
+    retried = rejudge_quarantined_symbol_day(store, off, "2330", DEC21, CFG, clock=lambda: rj_clock + timedelta(minutes=1))
+    assert retried.outcome == "pass"
+    assert len(read_reconciled_rows(store, "2330", DEC21)) == 271

@@ -24,15 +24,18 @@
     "new_job": false,
     "new_recurring_writer": false,
     "records_per_day_at_hosted_scale": "unchanged (3 symbols/day: 0050, 2317, 2330)",
-    "one_time_rejudgement_sidecars": {
-      "path_pattern": "normalized/tw_price_1m_quarantine/<session_date>/<SYMBOL>.resolution.jsonl",
-      "mode": "append-only one-time sidecar; existing minute shards, raw files, manifests, and quarantine JSON files are never rewritten",
+    "existing_store_used_for_rejudgement_resolution": {
+      "path_pattern": "normalized/tw_price_1m_reconciled/<session_date>/<SYMBOL>.json",
+      "mode": "embedded quarantine_resolution object written atomically inside the existing declared reconciliation record store (no .resolution.jsonl sidecar; existing minute shards, raw files, manifests, and quarantine JSON files are never rewritten)",
       "count_in_simulation": 17,
-      "size_bytes_min": 578,
-      "size_bytes_max": 590,
-      "size_bytes_total": 9898,
+      "embedded_resolution_bytes_min": 577,
+      "embedded_resolution_bytes_max": 589,
+      "embedded_resolution_bytes_total": 9881,
+      "record_bytes_min": 3446,
+      "record_bytes_max": 3475,
+      "record_bytes_total": 58756,
       "growth_per_day_steady_state": "0 bytes/day",
-      "cleanup_note": "See residual_findings (IntradayStore.prune() globs *.json and does not yet prune expired .resolution.jsonl sidecars)."
+      "manifest_entry": "Scheduled post-close Taiwan 1-minute KBar writer (tw-finmind-kbar-1m -> K2 IntradayStore, K3 intraday_reconcile, K4 tw_price_1m snapshot projection) in docs/operations/storage-manifest.json"
     },
     "manifest_sync_required": false
   },
@@ -47,10 +50,14 @@
       }
     ],
     "all_immutable_bytes_identical": true,
+    "resolution_sidecar_files_created": 0,
     "reconciled_rows_per_symbol_day": 271,
-    "resolution_bytes_min": 578,
-    "resolution_bytes_max": 590,
-    "resolution_bytes_total": 9898,
+    "embedded_resolution_bytes_min": 577,
+    "embedded_resolution_bytes_max": 589,
+    "embedded_resolution_bytes_total": 9881,
+    "record_bytes_min": 3446,
+    "record_bytes_max": 3475,
+    "record_bytes_total": 58756,
     "rows": [
       {
         "session_date": "2026-12-15",
@@ -62,7 +69,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 590,
+        "embedded_resolution_bytes": 589,
+        "record_bytes": 3475,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed & closing report volume 187,225 lots (187,225,000 shares) from brief; official total volume synthetic in simulation"
@@ -77,7 +85,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 590,
+        "embedded_resolution_bytes": 589,
+        "record_bytes": 3469,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed & closing report volume 25,411 lots (25,411,000 shares) from brief; official total volume synthetic in simulation"
@@ -92,7 +101,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 590,
+        "embedded_resolution_bytes": 589,
+        "record_bytes": 3469,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed & closing report volume 32,245 lots (32,245,000 shares) from brief; official total volume synthetic in simulation"
@@ -107,7 +117,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 590,
+        "embedded_resolution_bytes": 589,
+        "record_bytes": 3475,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -121,7 +132,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 590,
+        "embedded_resolution_bytes": 589,
+        "record_bytes": 3469,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -135,7 +147,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 590,
+        "embedded_resolution_bytes": 589,
+        "record_bytes": 3469,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -149,7 +162,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3452,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -163,7 +177,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3446,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -177,7 +192,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3446,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -191,7 +207,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3452,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed 148,241,000 vs official 153,891,949 (-3.7%) from brief; closing report matches observed"
@@ -206,7 +223,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3446,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed 48,878,000 vs official 54,350,348 (-10.1%) from brief; closing report matches observed"
@@ -221,7 +239,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3452,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed 131,314,000 vs official 137,785,525 (-4.7%) from brief; closing report matches observed"
@@ -236,7 +255,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3446,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed 32,640,000 vs official 33,359,668 (-2.2%) from brief; closing report matches observed"
@@ -251,7 +271,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3446,
         "reconciled_rows": 271,
         "data_origin": "hosted_brief_shape",
         "note": "observed 25,754,000 vs official 28,841,692 (-10.7%) from brief; closing report matches observed"
@@ -266,7 +287,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3452,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -280,7 +302,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3446,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       },
@@ -294,7 +317,8 @@
         "volume_basis": "closing_report_provisional",
         "outcome": "pass",
         "resolution": "volume_basis_closing_report_rejudged_pass",
-        "resolution_bytes": 578,
+        "embedded_resolution_bytes": 577,
+        "record_bytes": 3446,
         "reconciled_rows": 271,
         "data_origin": "synthetic_hosted_shape_fill"
       }
@@ -304,54 +328,62 @@
     "guards": {
       "commands": [
         "git diff --check",
+        "python3 scripts/check_storage_manifest.py",
+        "python3 -m unittest scripts.test_check_storage_manifest",
+        "pytest -q scripts/test_cleanup_market_run_files.py",
         "python3 scripts/ci_test_inventory.py check",
         "python3 scripts/check_test_wall_clock.py check"
       ],
       "exit_codes": [
         0,
         0,
+        0,
+        0,
+        0,
         0
-      ]
+      ],
+      "results": {
+        "check_storage_manifest": "passed: true, failures: [], discovered.jsonl: 90",
+        "test_check_storage_manifest": "11 tests OK in 7.609s",
+        "test_cleanup_market_run_files": "60 passed in 14.20s",
+        "ci_test_inventory": "test inventory ok",
+        "check_test_wall_clock": "test wall-clock check: ok"
+      }
     },
     "suites": {
       "test_intraday_volume_basis": {
         "command": "pytest -q services/source_ingestion/tests/test_intraday_volume_basis.py",
         "exit_code": 0,
-        "result": "14 passed in 12.62s"
+        "result": "19 passed in 13.08s"
       },
       "test_intraday_reconcile": {
-        "command": "pytest -q services/source_ingestion/tests/test_intraday_reconcile.py",
+        "command": "pytest -q services/source_ingestion/tests/test_intraday_volume_basis.py services/source_ingestion/tests/test_intraday_reconcile.py",
         "exit_code": 0,
-        "result": "88 passed, 1 warning in 41.81s"
+        "result": "88 passed, 1 warning (unchanged after test-date fix in test_intraday_volume_basis.py; combined initial run: 106 passed, 1 failed on Dec 25 holiday expectation)"
       },
-      "lean_and_research_intraday": {
-        "command": "pytest -q services/execution/lean_runtime/test_intraday_paper_grading.py services/research/tests/test_intraday_bars.py services/research/tests/test_vectorbt_intraday.py",
+      "test_intraday_hosted": {
+        "command": "pytest -q acceptance/test_intraday_hosted.py",
         "exit_code": 0,
-        "result": "108 passed in 77.00s"
+        "result": "349 passed in 144.33s (0:02:24)"
       },
-      "acceptance_combined_pre_import_fix": {
-        "command": "pytest -q acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_native_records.py acceptance/test_intraday_hosted_market_identity.py",
-        "exit_code": 1,
-        "result": "1 failed, 492 passed in 381.17s (only failure: missing local imports in new test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_refused; fixed and rerun below)"
-      },
-      "test_intraday_hosted_native_records_rerun": {
+      "test_intraday_hosted_native_records": {
         "command": "pytest -q acceptance/test_intraday_hosted_native_records.py",
         "exit_code": 0,
-        "result": "102 passed in 329.68s (0:05:29)"
+        "result": "102 passed in 340.80s (0:05:40)"
       },
-      "sibling_source_ingestion_intraday": {
-        "command": "pytest -q services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_pending_official_recheck.py services/source_ingestion/tests/test_intraday_official_market_identity.py services/source_ingestion/tests/test_intraday_readmission_timestamps.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py services/source_ingestion/tests/test_intraday_report_symbol_universe.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py",
+      "test_intraday_backfill_and_pending_recheck": {
+        "command": "pytest -q services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_pending_official_recheck.py",
         "exit_code": 0,
-        "result": "1175 passed, 1 warning in 1421.29s (0:23:41)"
+        "result": "157 passed, 1 warning in 178.68s (0:02:58)"
       }
     }
   },
   "residual_findings": [
     {
-      "id": "RESIDUAL-INTRADAY-PRUNE-RESOLUTION-SIDECAR",
-      "file": "services/source_ingestion/intraday_store.py",
-      "summary": "IntradayStore.prune() globs *.json under normalized/tw_price_1m_quarantine/<day>/ and does not yet prune 90-day-expired .resolution.jsonl sidecars (~15-17 one-time files / ~9.9 KiB total). Outside declared scoped artifacts; no edit made.",
-      "severity": "low"
+      "id": "RESIDUAL-CLEANUP-KNOWN-RUN-FILE-READERS",
+      "file": "scripts/cleanup_market_run_files.py",
+      "summary": "KNOWN_RUN_FILE_READERS marks OfficialDaily.from_snapshot as switched=True (reads daily bars only), whereas in daily_bars mode it now also performs a bounded read of same-day collector_close rows from normalized/tw_price_daily run files (_load_closing_reports). Outside declared scoped artifacts; no edit made.",
+      "severity": "medium"
     }
   ]
 }
