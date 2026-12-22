@@ -4,7 +4,7 @@
   "previous_delivery": "COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV (merged as 3c2aef6d65)",
   "owner": "Claude2",
   "reviewer": "Antigravity2",
-  "base": "3f40c120d5f82710afc7ad0c3b8a1ccc115e800d",
+  "base": "4e580dcec0fa2e3ee97518c3a7a58628b50be609",
   "scope": "Offline development only: two systemd unit files, their tests and SD 6.6. No collector host was contacted, nothing was installed or enabled. fetch-policy.json, Caddyfile, docker-compose.yml, README.md, collector_stack and storage-manifest.json are unchanged.",
   "activation": {
     "state": "off: the units are not installed by any documented step, and the committed fetch-policy.json has no archive_sources, so the command reports disabled and changes nothing",
@@ -37,6 +37,13 @@
     "mutation_checks": "Each made one test fail: timeout below the command cap, no After= on prune, no --entrypoint, timer before prune, no --max-seconds.",
     "priority_check": "Throwaway docker compose run without network on the worker machine, uid 10001, no-new-privileges, a local Python 3.11 image (not the collector image): niced client only gives nice 0 and no IO class in the container, the wrapped entrypoint gives nice 19 and idle.",
     "not_verified": "The units were not run by systemd or against the real collector image. Whether the idle IO class has an effect depends on the host's disk scheduler."
+  },
+  "ci_red_return": {
+    "failed_head": "6a504888e3a204fa2d9aab729674e12ba5307547",
+    "check": "Smoke acceptance, step 'Run source ingestion tests' (run 51120935876): stopped by the 25 minute step timeout, no test failure in the log",
+    "not_from_this_diff": "The step runs services/source_ingestion tests only. This branch changes no file there and no test there reads the changed files. Passing runs on 2026-12-22 took 769 to 1408 seconds of the 1500 allowed, and run 51121820686 of another branch hit the same timeout in the same half hour.",
+    "action": "Merged origin/dev 4e580dcec0 and repeated the checks: deploy/collector/tests 509 passed, 6 skipped (docling not installed in this venv), systemd-analyze verify exit 0, storage manifest check passed. No product or test change.",
+    "remaining_risk": "The step has little headroom and can time out again. Its workflow and shard script are outside this task's artifacts."
   },
   "manifest_sync_required": true,
   "runtime_budget": {
