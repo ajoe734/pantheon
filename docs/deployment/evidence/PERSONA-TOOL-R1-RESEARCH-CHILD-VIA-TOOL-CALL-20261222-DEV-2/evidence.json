@@ -1,0 +1,67 @@
+{
+  "task": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222-DEV-2",
+  "development_for": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
+  "base_sha": "97a7e7f7baf4d48af7ef7a1891162ce87bc6a845",
+  "candidate_sha": "a321fa78ce74813faf6812f421ada9b67afb12d7",
+  "candidate_note": "The commit with the code and tests. The PR head adds only this file on top; the handoff names that head.",
+  "hosted_verified": false,
+  "gap": "An ordinary persona on profile v3 has sessions_spawn, but nothing wrote agents.list[].subagents.allowAgents. OpenClaw 2026.7.1 then lets it spawn only itself, so its research child was refused.",
+  "change": {
+    "where": "integrations/openclaw/persona_agent_sync.py: new _desired_subagents, used by _reconcile_agent_model_policy",
+    "granted_when": "profile_scope is ordinary, the tools about to be stored allow sessions_spawn, and neither sessions_spawn nor * is denied",
+    "value": "[research_child_agent_id(persona_id)], replacing whatever was there",
+    "otherwise": "allowAgents is removed; other subagents fields stay; an empty subagents object is dropped",
+    "convergence": "the field is part of entry_ok, so an existing agent that differs only here is rewritten once and not again",
+    "writer": "same agents.list write and registry lock; main.py was not changed and did not need to be",
+    "without_a_runtime_policy": "when a caller passes no tools, the decision uses the tools already stored on the agent"
+  },
+  "openclaw_2026_7_1_check": {
+    "image": "ghcr.io/openclaw/openclaw@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "schema": "agents.list[].subagents is a strict object with optional delegationMode, allowAgents (string array), model, thinking, requireAgentId",
+    "semantics": "the agent value falls back to agents.defaults.subagents.allowAgents; with neither set only self-spawn is allowed; a list is intersected with the configured agent ids; * allows every configured agent",
+    "local_run": "one-off probe, not committed: the sync drove the real CLI in a container without network, then OpenClaw's own resolveSubagentTargetPolicy was asked about each configured agent",
+    "results": {
+      "before_sync": "own research child refused",
+      "after_v3_sync": "own research child allowed; main, the persona itself and another persona's child refused when named as target; subagents.thinking kept; openclaw config validate exit 0",
+      "after_v3_rollback": "allowAgents gone, subagents.thinking kept, own research child refused"
+    }
+  },
+  "tests": {
+    "environment": "local, .venv-pantheon from scripts/dev/provision_python_distribution.py",
+    "before_fix": "new tests on the base module: 14 failed, 49 passed; all 14 failures are new cases",
+    "after_fix": {
+      "integrations/openclaw/test_persona_agent_sync.py": "63 passed",
+      "integrations/openclaw/test_trading_persona_agent_adapter.py": "11 passed",
+      "integrations/openclaw/test_governed_mcp_registration.py": "8 passed",
+      "services/openclaw-gateway-adapter/test_persona_ensure_fastpath.py": "15 passed",
+      "services/openclaw-gateway-adapter/test_consult_agent_provisioning.py": "12 passed",
+      "services/openclaw-gateway-adapter/test_persona_tool_broker.py": "79 passed, 4 skipped",
+      "services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py": "1 passed",
+      "services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py": "1 passed",
+      "services/openclaw-gateway-adapter/tests/test_persona_tool_r1_native_call_and_child_return.py": "1 passed",
+      "services/persona/test_tool_profile_revisions.py": "31 passed",
+      "services/persona/test_tool_lifecycle_governance.py": "42 passed",
+      "services/persona/test_tool_capability_requests.py": "18 passed",
+      "services/persona/test_meeting_action_execution.py": "135 passed, 1 skipped",
+      "services/persona/test_persona_cycle_controller.py": "194 passed",
+      "services/consultation/tests (test_panel_full_interpretations, test_persona_own_agent_routing, test_persona_meetings)": "4 + 11 + 215 passed",
+      "services/memory/test_mental_models.py": "20 passed",
+      "services/control-plane/bff/tests (test_persona_paper_enrollment, test_risk_runtime_capability)": "35 + 13 passed",
+      "acceptance/test_persona_tool_probes.py": "48 passed"
+    },
+    "not_run": "integrations/openclaw/test_dev_gates.py stops at collection locally with 'ValueError: Postgres DSN is r...'; the base module gives the same error",
+    "existing_tests_edited": "none"
+  },
+  "digests": "allowAgents is outside tools, so the tool profile digest, profile_revision and the sidecar openclaw_tools_digest do not include it; asserted in test_verified_profile_sync_grants_and_revokes_without_moving_digests",
+  "single_writer_check": "PERSONA-TOOL-PROFILE-V3-RETAIN-20261222 (PR #9143, head 3be71969bb) is merged and in the base. On 2026-12-22 the only open PRs touching these two files were promote/* release snapshots.",
+  "not_proven": [
+    "Hosted behaviour: no hosted configuration was read or written.",
+    "A real spawn and child return driven by this generated configuration; that is the original task's test."
+  ],
+  "hand_back": "After independent review, CI and merge, the original task syncs dev on the PR #9168 branch and runs its real OpenClaw test with the configuration this sync produces; its three counts must each be 1. It also adds a yield before and a yield after the proposal, checks the continuation keeps the same run_ref, then goes to its own review. This delivery did not change that task, its PR or its candidate.",
+  "scale": {
+    "trigger": "existing persona ensure; no new schedule, job, switch or writer",
+    "storage": "one array with one agent id (at most 63 characters) per granted persona, replaced in place",
+    "manifest_sync_required": false
+  }
+}
