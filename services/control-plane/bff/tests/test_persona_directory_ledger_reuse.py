@@ -256,6 +256,9 @@ def test_hosted_shape_payload_parity_and_conflicting_owner_skip(ledger, monkeypa
     db.calls.clear()
     after_directory = ps._get_persona_directory_snapshot(TENANT, snapshot_at=NOW)
     assert after_directory == before_directory
+    # The directory total is an independent, tenant-scoped count of owner records.
+    assert after_directory.total == len(after_directory.records_by_id)
+    assert all(ps._persona_record_tenant_id(r) == TENANT for r in after_directory.records_by_id.values())
     assert _payloads(clients) == before_payloads
     assert _payloads(clients) == before_payloads
     assert len(_full_selects(db.calls)) == 1

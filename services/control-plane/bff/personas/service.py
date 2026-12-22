@@ -3001,6 +3001,11 @@ class PersonaDirectorySnapshot:
     records_by_id: Dict[str, Dict[str, Any]]
     catalog_defaults_by_id: Dict[str, Dict[str, Any]]
 
+    @property
+    def total(self) -> int:
+        """Independent count of the tenant's own persona records (catalog defaults excluded)."""
+        return len(self.records_by_id)
+
 
 # --- _get_persona_directory_snapshot ---
 def _get_persona_directory_snapshot(
