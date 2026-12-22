@@ -823,14 +823,3 @@ def test_model_chain_variable_reaches_every_service_that_computes_routing() -> N
     """Adapter, persona and operator-bff read the one variable; none falls back to the built-in default."""
     for service in ("openclaw-gateway-adapter", "persona", "operator-bff"):
         assert "OPENCLAW_MODEL_CHAIN: ${OPENCLAW_MODEL_CHAIN:-}" in _compose_service_block(service), service
-
-
-def test_root_deploy_reconciles_persona_agents_after_configure_and_never_rolls_back_on_it() -> None:
-    source = _read_deploy_script()
-    root_case = source.split("  root)\n", 1)[1].split("  bff)\n", 1)[0]
-    configure_at = root_case.index("bash scripts/openclaw-configure-shared-model-pool.sh")
-    reconcile_at = root_case.index("run_dev_advisory_check persona_agent_model_chain")
-    assert reconcile_at > configure_at
-    assert 'rollback_dev_bff_on_failure "persona_agent_model_chain"' not in source
-    assert "agents/persona/model-chain/reconcile" in source
-    assert "persona_agent_model_chain)" in source  # registered stage for failure diagnostics

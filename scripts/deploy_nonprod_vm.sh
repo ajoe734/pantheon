@@ -9514,36 +9514,6 @@ verify_steady_services_restored() {
 # Runs the check, prints one ADVISORY_CHECK_RESULT line with the real result for
 # the workflow to collect, and returns 0 so a failed functional check neither
 # rolls back nor makes the lease guard quarantine the lease.
-# After the configure step has written the chain, move every pool_default persona
-# agent (and research child) onto the Gateway's served chain through the adapter's
-# governed reconcile route (no persona record is read; own-route-policy agents are
-# skipped; chain unreadable moves nothing). The adapter container's own service
-# token is used inside the container and never printed. One line per agent.
-reconcile_persona_agent_model_chain() {
-  COMPOSE_PROFILES="${PANTHEON_DEV_COMPOSE_PROFILES:-openclaw}" \
-    docker compose -p pantheon -f docker-compose.yml exec -T openclaw-gateway-adapter \
-    python3 -I -c '
-import json, os, sys, urllib.request
-req = urllib.request.Request(
-    "http://127.0.0.1:" + os.environ.get("PORT", "8104") + "/api/openclaw-adapter/agents/persona/model-chain/reconcile",
-    data=b"{}", method="POST",
-    headers={"Content-Type": "application/json",
-             "X-Pantheon-Service-Token": os.environ.get("PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN", "")})
-try:
-    body = json.load(urllib.request.urlopen(req, timeout=120))
-except Exception as exc:
-    print("PERSONA_MODEL_CHAIN_RECONCILE status=request_failed reason=" + type(exc).__name__)
-    sys.exit(1)
-receipt = body.get("receipt") or {}
-print("PERSONA_MODEL_CHAIN_RECONCILE status=%s reason=%s chain=%s counts=%s" % (
-    receipt.get("status"), receipt.get("reason", ""), ",".join(receipt.get("chain") or []),
-    json.dumps(receipt.get("counts") or {}, sort_keys=True)))
-for row in receipt.get("agents") or []:
-    print("PERSONA_MODEL_CHAIN_RECONCILE_AGENT " + json.dumps(row, sort_keys=True))
-sys.exit(0 if receipt.get("status") == "ok" else 1)
-' </dev/null 2>&1 || return 1
-}
-
 run_dev_advisory_check() {
   local check="$1" rollback_stage="$2" rc=0
   shift 2
@@ -9571,7 +9541,6 @@ ADVISORY_PY
 post_up_stage_services() {
   case "$1" in
     shared_model_pool) echo "openclaw-gateway" ;;
-    persona_agent_model_chain) echo "openclaw-gateway-adapter" ;;
     projector_recreate) echo "loop-run-projector-scheduler" ;;
     projection_bootstrap) echo "postgres" ;;
     paper_principal_issuer) echo "dev-paper-principal-issuer" ;;
@@ -10015,8 +9984,6 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     elif [[ "${model_pool_rc}" -ne 0 ]]; then
       rollback_dev_bff_on_failure "shared_model_pool"
     fi
-    run_dev_advisory_check persona_agent_model_chain persona_agent_model_chain \
-      reconcile_persona_agent_model_chain
     retire_dormant_and_one_off_profile_containers \
       || rollback_dev_bff_on_failure "retire_dormant_profiles"
     run_dev_advisory_check dev_paper_fleet paper_fleet verify_dev_paper_fleet

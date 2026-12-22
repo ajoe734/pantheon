@@ -1,6 +1,7 @@
 """Read-only openclaw queries are served from mounted openclaw.json; writes always hit the CLI."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -108,17 +109,27 @@ def test_unsafe_or_missing_source_falls_back(state_dir, no_subprocess, cfg):
         assert adapter_main._gateway_state_agent_runner(args2).stdout == "CLI"
 
 
-def test_model_chain_reconcile_route_reports_per_agent_and_is_token_gated(tmp_path, monkeypatch):
+def test_model_chain_reconcile_route_reads_the_persona_owner_and_is_token_gated(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
+    import consult_agent_provisioning
+    import integrations.openclaw.persona_agent_sync as sync
 
     monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
     monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "t")
     monkeypatch.setenv("PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH", str(tmp_path / "gov.json"))
-    import integrations.openclaw.persona_agent_sync as sync
+    monkeypatch.setenv("PANTHEON_PERSONA_API_URL", "http://persona.test")
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "owner-token")
+    sync._write_governance_metadata({"version": 1, "agents": {
+        "persona-x": {"tenant_id": "tenant-a"}, "persona-y": {"tenant_id": "tenant-other"}}})
+    old, new = {"primary": "o/1", "fallbacks": []}, {"primary": "n/1", "fallbacks": ["n/2"]}
+    state = {"agents": [{"id": "persona-x", "model": old}, {"id": "persona-y", "model": old}], "writes": 0}
+    requests = []
 
-    sync._write_governance_metadata({"version": 1, "agents": {"persona-x": {"model_routing_mode": "pool_default"}}})
-    state = {"agents": [{"id": "persona-x", "model": {"primary": "o/1", "fallbacks": []}}], "writes": 0}
-    new = {"primary": "n/1", "fallbacks": ["n/2"]}
+    def urlopen(request, timeout):
+        requests.append((request.full_url, request.get_header("Authorization"), timeout))
+        body = {"persona_id": request.full_url.rsplit("/", 1)[1], "tenant_id": "tenant-a", "metadata": {}}
+        return io.BytesIO(json.dumps(body).encode())
 
     def runner(args):
         if args[:4] == ["openclaw", "config", "get", "agents.list"]:
@@ -129,11 +140,20 @@ def test_model_chain_reconcile_route_reports_per_agent_and_is_token_gated(tmp_pa
             state["agents"], state["writes"] = json.loads(args[4]), state["writes"] + 1
         return subprocess.CompletedProcess(args, 0, "null", "")
 
+    monkeypatch.setattr(consult_agent_provisioning.urllib.request, "urlopen", urlopen)
     monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", runner)
     client = TestClient(adapter_main.app)
     path = "/api/openclaw-adapter/agents/persona/model-chain/reconcile"
-    assert client.post(path).status_code in (401, 403)
+    assert client.post(path).status_code in (401, 403) and requests == []
     body = client.post(path, headers={"X-Pantheon-Service-Token": "t"}).json()
-    assert body["receipt"]["agents"] == [
-        {"agent_id": "persona-x", "from_primary": "o/1", "result": "updated", "to_primary": "n/1"}]
-    assert state["agents"][0]["model"] == new and state["writes"] == 1
+    assert body["status"] == "incomplete"  # persona-y: the owner binds it to another tenant
+    assert body["receipt"]["agents"][0] == {
+        "agent_id": "persona-x", "from_primary": "o/1", "result": "updated", "to_primary": "n/1"}
+    assert body["receipt"]["agents"][1]["result"] == "unresolved"
+    assert requests[0] == ("http://persona.test/api/personas/persona-x", "Bearer owner-token", 10)
+    assert [a["model"] for a in state["agents"]] == [new, old] and state["writes"] == 1
+
+    monkeypatch.setattr(adapter_main, "_PERSONA_CHAIN_OWNER_READ_BUDGET_SECONDS", 0.0)
+    body = client.post(path, headers={"X-Pantheon-Service-Token": "t"}).json()
+    assert body["receipt"]["agents"][1]["reason"] == "TimeoutError:persona_owner_read_budget_exhausted"
+    assert len(requests) == 2 and state["writes"] == 1
