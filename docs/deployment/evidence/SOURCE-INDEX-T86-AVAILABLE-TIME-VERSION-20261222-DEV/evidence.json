@@ -6,7 +6,7 @@
   "reviewer": "Antigravity2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "486f3059ffc9bdcde832ceefb3ca3f793e19c229",
+  "base_commit": "4e580dcec0fa2e3ee97518c3a7a58628b50be609",
   "hosted_writes": false,
   "new_schedulers_jobs_or_writers": false,
   "manifest_sync_required": false,
@@ -37,9 +37,13 @@
        ]},
       {"writer_rule": "origin/dev 486f3059ff", "tests": "this change", "result": "87 passed", "exit": 0},
       {"writer_rule": "9693945947", "tests": "this change", "result": "1 failed, 86 passed", "exit": 1,
-       "failed": ["test_same_day_fetch_after_close_is_bounded_by_fetch[2026-11-17T10:00:00Z-None-tw_index_ohlc_daily]"]}
+       "failed": ["test_same_day_fetch_after_close_is_bounded_by_fetch[2026-11-17T10:00:00Z-None-tw_index_ohlc_daily]"]},
+      {"writer_rule": "origin/dev 4e580dcec0 (merged head f76906cd31)", "tests": "this change", "result": "87 passed", "exit": 0},
+      {"writer_rule": "9693945947 over merged head f76906cd31", "tests": "this change", "result": "1 failed, 86 passed", "exit": 1,
+       "failed": ["the same tw_index_ohlc_daily case"]}
     ],
-    "isolated_copy": "git archive of origin/dev 486f3059ff in a temporary directory with collector_bundle.py taken from 9693945947 (sha256 bedaa433813479dbe05a31c730e5b5564caad3ac99e66143704d8d76367aea79). origin/dev has no change to collector_bundle.py or daily_bars_store.py since that commit's parent ca530770a4. The original worktree was not touched."
+    "ci": "PR #9172 at 7fd265172c (before the dev merge): branch-ci run 51118467624 succeeded on its second attempt. The first attempt failed only in 'Service suites (postgres)' and its summary job: the container image pull was rate limited (toomanyrequests) before any test ran. CI at the current head is read from the PR.",
+    "isolated_copy": "git archive of the tested base or head in a temporary directory with collector_bundle.py taken from 9693945947 (sha256 bedaa433813479dbe05a31c730e5b5564caad3ac99e66143704d8d76367aea79). origin/dev has no change to collector_bundle.py or daily_bars_store.py since that commit's parent ca530770a4. The original worktree was not touched."
   },
   "acceptance_not_met": {
     "acceptance": 5,
