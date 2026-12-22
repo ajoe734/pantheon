@@ -94,7 +94,7 @@ class AtomicStateFileTest(unittest.TestCase):
             folder.mkdir()
 
             kept: list[Path] = []
-            with self.assertLogs("services.foundation.reliable_delivery", level="INFO") as logs:
+            with self.assertLogs("services.foundation.reliable_delivery", level="WARNING") as logs:
                 removed = sweep_stale_temp_siblings(target, keep_newer=True, kept=kept)
 
             self.assertEqual(set(removed), {named_old, underscore_old, pid_hex_old})
@@ -175,6 +175,39 @@ class AtomicStateFileTest(unittest.TestCase):
             self.assertFalse(old_tmp.exists())
             self.assertTrue(newer_tmp.exists())
             self.assertTrue(json_path.exists())
+
+    def test_removal_log_visible_at_default_unconfigured_log_level(self):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            target = root / "state.json"
+            target.write_text("{}")
+            base = target.stat().st_mtime_ns
+            stale = root / ".state.json.58ihahrj.tmp"
+            payload = "stale-payload-bytes"
+            stale.write_text(payload)
+            os.utime(stale, ns=(base - 10**9, base - 10**9))
+
+            code = (
+                "import logging\n"
+                "from services.foundation.reliable_delivery import sweep_stale_temp_siblings\n"
+                "assert logging.getLogger().handlers == []\n"
+                "assert logging.getLogger().getEffectiveLevel() == logging.WARNING\n"
+                f"removed = sweep_stale_temp_siblings({str(target)!r}, keep_newer=True)\n"
+                f"assert [str(p) for p in removed] == [{str(stale)!r}]\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(stale.exists())
+            self.assertIn(str(stale), proc.stderr)
+            self.assertIn(f"({len(payload)} bytes)", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -1493,6 +1493,136 @@ class MarketDataStoreTreeScan(unittest.TestCase):
             self.assertEqual(len(unreadable), 1)
             self.assertEqual(unreadable[0]["exit_codes"], [13 if use_real_chmod else 124])
 
+    def test_cross_subtree_hardlink_dedup_and_dir_tmp_prefilter(self):
+        manifest = json.loads(mhs.MANIFEST_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            vol_ingest = root / "vol_source_ingest"
+            vol_ingest.mkdir()
+            mds = vol_ingest / "market_data_store"
+
+            # Create 4 depth-3 subtrees so work spreads across forked workers.
+            dirs = [
+                mds / "raw" / "ds_a" / "date=2026-12-01",
+                mds / "raw" / "ds_b" / "date=2026-12-02",
+                mds / "raw" / "ds_c" / "date=2026-12-03",
+                mds / "raw" / "ds_d" / "date=2026-12-04",
+            ]
+            for d in dirs:
+                d.mkdir(parents=True)
+
+            # Regular hardlinked file spanning two distinct depth-3 subtrees -> counted once.
+            hl_a = dirs[0] / "shared.json"
+            hl_a.write_bytes(b"h" * 200)
+            os.link(hl_a, dirs[1] / "shared_link.json")
+
+            # Orphan temp hardlinked across two distinct depth-3 subtrees -> emitted once.
+            old_ts = 1_600_000_000
+            orphan_hl = dirs[2] / "stale_shared.json.tmp"
+            orphan_hl.write_bytes(b"t" * 150)
+            os.utime(orphan_hl, (old_ts, old_ts))
+            os.link(orphan_hl, dirs[3] / "stale_shared_link.json.tmp")
+
+            # Regular file without "tmp" in basename inside a directory whose name contains ".tmp.".
+            tmp_dir = dirs[0] / "stage.tmp.work"
+            tmp_dir.mkdir()
+            dir_matched = tmp_dir / "payload.json"
+            dir_matched.write_bytes(b"d" * 75)
+            os.utime(dir_matched, (old_ts, old_ts))
+
+            cfg = {
+                "containers": [{
+                    "id": "cid-ingest",
+                    "name": "pantheon-source-ingest-1",
+                    "service": "source-ingest",
+                    "mounts": [{
+                        "type": "volume",
+                        "name": "pantheon_source-ingest-data",
+                        "source": "/var/lib/docker/volumes/pantheon_source-ingest-data/_data",
+                        "destination": "/data/source-ingest",
+                        "rw": True,
+                        "host_dir": str(vol_ingest),
+                    }],
+                }],
+            }
+            cfg_path = root / "docker_cfg.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            _write_fake_docker(bin_dir, cfg_path)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+            proc = subprocess.run(["bash", "-s"], input=mhs.REMOTE_SCRIPT, text=True, capture_output=True, env=env, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            report = mhs.build_report(proc.stdout, manifest)
+            self.assertEqual(report["status"], "red")
+            mds_m = report["measurements"]["runtime_budget:Source-ingest market_data_store tree"]
+            self.assertEqual((mds_m["files"], mds_m["bytes"]), (1, 200))
+            orphans = [f for f in report["findings"] if f["finding"] == "orphan_temp_files"]
+            self.assertEqual(sum(f["count"] for f in orphans), 2)
+            self.assertEqual(sum(f["bytes"] for f in orphans), 225)
+            self.assertEqual(report["mounts"][0]["files"], 3)
+            self.assertEqual(report["mounts"][0]["bytes"], 425)
+
+    def test_worker_permission_error_in_deep_subtree_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            vol_ingest = root / "vol_source_ingest"
+            vol_ingest.mkdir()
+            mds = vol_ingest / "market_data_store"
+
+            for i in range(4):
+                p = mds / "raw" / f"ds_{i}" / "date=2026-12-01"
+                p.mkdir(parents=True)
+                (p / "ok.json").write_bytes(b"{}")
+
+            # Depth > 3 locked dir inside one worker's subtree.
+            deep_locked = mds / "raw" / "ds_2" / "date=2026-12-01" / "locked_deep"
+            deep_locked.mkdir()
+            (deep_locked / "hidden.json").write_bytes(b"secret")
+
+            use_real_chmod = os.geteuid() != 0
+            if use_real_chmod:
+                deep_locked.chmod(0o000)
+            try:
+                cfg = {
+                    "containers": [{
+                        "id": "cid-ingest",
+                        "name": "pantheon-source-ingest-1",
+                        "service": "source-ingest",
+                        "mounts": [{
+                            "type": "volume",
+                            "name": "pantheon_source-ingest-data",
+                            "source": "/var/lib/docker/volumes/pantheon_source-ingest-data/_data",
+                            "destination": "/data/source-ingest",
+                            "rw": True,
+                            "host_dir": str(vol_ingest),
+                            **({} if use_real_chmod else {"scan_exit": 13}),
+                        }],
+                    }],
+                }
+                cfg_path = root / "docker_cfg.json"
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                _write_fake_docker(bin_dir, cfg_path)
+                env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+                proc = subprocess.run(["bash", "-s"], input=mhs.REMOTE_SCRIPT, text=True, capture_output=True, env=env, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            finally:
+                if use_real_chmod:
+                    deep_locked.chmod(0o700)
+
+            report = mhs.build_report(proc.stdout, {"entries": []})
+            self.assertEqual(report["status"], "red")
+            self.assertEqual(report["coverage"]["unreadable_destinations"], ["/data/source-ingest"])
+            self.assertIsNone(report["mounts"][0]["files"])
+            self.assertIsNone(report["mounts"][0]["bytes"])
+            self.assertEqual(report["tree_summaries"], [])
+            unreadable = [f for f in report["findings"] if f["finding"] == "unreadable_data_mount"]
+            self.assertEqual(len(unreadable), 1)
+            self.assertEqual(unreadable[0]["exit_codes"], [13])
+
 
 if __name__ == "__main__":
     unittest.main()

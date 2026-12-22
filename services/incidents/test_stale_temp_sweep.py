@@ -162,7 +162,7 @@ def test_incidents_legacy_outbox_startup_sweep(tmp_path, caplog, monkeypatch):
     old_named = _leftover(outbox, ".incidents_outbox.json.58ihahrj.tmp", older=True)
     old_hex = _leftover(outbox, f".incidents_outbox.json.{HEX}.tmp", older=True)
     newer = _leftover(outbox, f".incidents_outbox.json.{'a' * 32}.tmp", older=False)
-    with caplog.at_level(logging.INFO, logger="services.foundation.reliable_delivery"):
+    with caplog.at_level(logging.WARNING, logger="services.foundation.reliable_delivery"):
         removed = incidents_main.sweep_legacy_store_stale_temps(tmp_path)
     assert set(removed) == {old_named, old_hex}
     assert outbox.exists() and newer.exists()
@@ -315,3 +315,75 @@ def test_paper_fleet_reconciler_sweeps_retired_binding_temps_only(tmp_path):
     assert newer_retired_tmp.exists()
     assert active_tmp.exists()
     assert acct_tmp.exists()
+
+
+def test_removal_report_visible_at_default_log_level_in_deployment_and_drift(tmp_path):
+    """deployment and reconciliation-drift never call basicConfig; removals must log at WARNING."""
+    import subprocess
+    import sys
+
+    # 1. services/deployment/service.py
+    gov_dir = tmp_path / "governance"
+    gov_dir.mkdir()
+    lease = gov_dir / "deployment_outbox_leases.json"
+    lease.write_text("{}")
+    lease_tmp = _leftover(lease, f".deployment_outbox_leases.json.1.{HEX}.tmp", older=True)
+    lease_payload = "lease-stale"
+    lease_tmp.write_text(lease_payload)
+    _age(lease_tmp, lease.stat().st_mtime_ns - 10**9)
+
+    dep_code = (
+        "import logging, os\n"
+        f"os.environ.setdefault('DEPLOYMENT_DATA_DIR', {str(tmp_path / 'dep_boot')!r})\n"
+        "import services.deployment.service as dep_service\n"
+        "assert logging.getLogger().handlers == []\n"
+        "assert logging.getLogger().getEffectiveLevel() == logging.WARNING\n"
+        f"removed = dep_service.sweep_deployment_stale_temps({str(gov_dir)!r})\n"
+        f"assert [str(p) for p in removed] == [{str(lease_tmp)!r}]\n"
+    )
+    dep_proc = subprocess.run([sys.executable, "-c", dep_code], text=True, capture_output=True, check=False)
+    assert dep_proc.returncode == 0, dep_proc.stderr
+    assert not lease_tmp.exists()
+    assert str(lease_tmp) in dep_proc.stderr
+    assert f"({len(lease_payload)} bytes)" in dep_proc.stderr
+
+    # 2. services/reconciliation-drift/store.py and consumer.py
+    rd_dir = Path(__file__).resolve().parent.parent / "reconciliation-drift"
+    drift_data = tmp_path / "drift"
+    drift_data.mkdir()
+    evals = drift_data / "drift_evaluations.json"
+    evals.write_text("{}")
+    eval_tmp = _leftover(evals, ".drift_evaluations.json.g_lev0lp.tmp", older=True)
+    eval_payload = "eval-stale-data"
+    eval_tmp.write_text(eval_payload)
+    _age(eval_tmp, evals.stat().st_mtime_ns - 10**9)
+
+    cstate = drift_data / "consumer-worker-state.json"
+    cstate.write_text(json.dumps({"version": 2, "pending": {}, "dead_letters": {}, "completed": {}}))
+    cs_tmp = _leftover(cstate, ".consumer-worker-state.json.gdh71twj.tmp", older=True)
+    cs_payload = "consumer-stale"
+    cs_tmp.write_text(cs_payload)
+    _age(cs_tmp, cstate.stat().st_mtime_ns - 10**9)
+
+    rd_code = (
+        "import importlib.util, logging, sys\n"
+        f"rd_dir = {str(rd_dir)!r}\n"
+        "sys.path.insert(0, rd_dir)\n"
+        "def load(name):\n"
+        "    spec = importlib.util.spec_from_file_location(f'rd_def_{name}', f'{rd_dir}/{name}.py')\n"
+        "    mod = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[spec.name] = mod\n"
+        "    spec.loader.exec_module(mod)\n"
+        "    return mod\n"
+        "store_mod = load('store')\n"
+        "consumer_mod = load('consumer')\n"
+        "assert logging.getLogger().handlers == []\n"
+        "assert logging.getLogger().getEffectiveLevel() == logging.WARNING\n"
+        f"store_mod.ReconciliationDriftStore({str(drift_data)!r})\n"
+        f"consumer_mod.ConsumerWorkerState({str(cstate)!r})\n"
+    )
+    rd_proc = subprocess.run([sys.executable, "-c", rd_code], text=True, capture_output=True, check=False)
+    assert rd_proc.returncode == 0, rd_proc.stderr
+    assert not eval_tmp.exists() and not cs_tmp.exists()
+    assert str(eval_tmp) in rd_proc.stderr and f"({len(eval_payload)} bytes)" in rd_proc.stderr
+    assert str(cs_tmp) in rd_proc.stderr and f"({len(cs_payload)} bytes)" in rd_proc.stderr

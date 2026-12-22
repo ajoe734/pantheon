@@ -277,15 +277,16 @@ if [ -n "$mount_candidates" ]; then
           walk_skip "$m"
         fi
         python3 - "$m" "$mds" "$c" <<\EOF_PY
-import concurrent.futures
+import json
 import os
 import re
+import selectors
 import stat
 import sys
-import threading
 import time
 
 root_path, mds_path, container = sys.argv[1], sys.argv[2], sys.argv[3]
+max_workers = int(sys.argv[4]) if len(sys.argv) > 4 else 4
 now = time.time()
 orphan_age = 86400
 temp_re = re.compile(r"(\.tmp($|[.\-_])|\.tmp[0-9a-z_]*$|\.part(ial)?$|\.new$|(^|/)\.?tmp[0-9a-z_]{4,}[^/]*$)", re.I)
@@ -304,29 +305,20 @@ if not stat.S_ISDIR(mds_st.st_mode) or mds_st.st_dev != root_st.st_dev:
     sys.exit(0)
 
 root_dev = root_st.st_dev
-hardlink_lock = threading.Lock()
-seen_hardlinks = set()
+is_dir = stat.S_ISDIR
+is_reg = stat.S_ISREG
+re_search = temp_re.search
 
-def account_file(path, st, orphans):
-    if st.st_nlink > 1:
-        key = (st.st_dev, st.st_ino)
-        with hardlink_lock:
-            if key in seen_hardlinks:
-                return (0, 0, 0.0)
-            seen_hardlinks.add(key)
-    if temp_re.search(path) and (now - st.st_mtime) > orphan_age:
-        orphans.append((st.st_size, st.st_mtime, path, st.st_dev, st.st_ino))
-        return (0, 0, 0.0)
-    return (1, st.st_size, st.st_mtime)
-
-def walk_subtree(start_dir):
+def walk_subtrees(start_dirs):
     files = 0
     total_bytes = 0
     max_mtime = 0.0
     orphans = []
-    stack = [start_dir]
+    hardlinks = []
+    stack = list(start_dirs)
     while stack:
         current = stack.pop()
+        dir_has_tmp = "tmp" in current.lower()
         try:
             with os.scandir(current) as it:
                 for entry in it:
@@ -336,26 +328,38 @@ def walk_subtree(start_dir):
                         st = entry.stat(follow_symlinks=False)
                     except FileNotFoundError:
                         continue
-                    except PermissionError:
-                        raise
                     mode = st.st_mode
-                    if stat.S_ISDIR(mode):
+                    if is_dir(mode):
                         if st.st_dev == root_dev:
                             stack.append(entry.path)
-                    elif stat.S_ISREG(mode):
-                        fc, fb, fm = account_file(entry.path, st, orphans)
-                        files += fc
-                        total_bytes += fb
-                        if fm > max_mtime:
-                            max_mtime = fm
+                    elif is_reg(mode):
+                        if st.st_nlink > 1:
+                            hardlinks.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime, entry.path))
+                            continue
+                        if dir_has_tmp:
+                            is_temp = re_search(entry.path) is not None
+                        else:
+                            nl = entry.name.lower()
+                            is_temp = (
+                                ("tmp" in nl or nl.endswith((".part", ".partial", ".new")))
+                                and re_search(entry.path) is not None
+                            )
+                        if is_temp and (now - st.st_mtime) > orphan_age:
+                            orphans.append((st.st_size, st.st_mtime, entry.path, st.st_dev, st.st_ino))
+                        else:
+                            files += 1
+                            total_bytes += st.st_size
+                            if st.st_mtime > max_mtime:
+                                max_mtime = st.st_mtime
         except FileNotFoundError:
             continue
-    return files, total_bytes, max_mtime, orphans
+    return files, total_bytes, max_mtime, orphans, hardlinks
 
 top_files = 0
 top_bytes = 0
 top_max_mtime = mds_st.st_mtime
 top_orphans = []
+top_hardlinks = []
 subtrees = []
 frontier = [(mds_path, 0)]
 split_depth = 3
@@ -366,6 +370,7 @@ try:
         if depth >= split_depth:
             subtrees.append(current)
             continue
+        dir_has_tmp = "tmp" in current.lower()
         try:
             with os.scandir(current) as it:
                 for entry in it:
@@ -376,30 +381,165 @@ try:
                     except FileNotFoundError:
                         continue
                     mode = st.st_mode
-                    if stat.S_ISDIR(mode):
+                    if is_dir(mode):
                         if st.st_dev == root_dev:
                             frontier.append((entry.path, depth + 1))
-                    elif stat.S_ISREG(mode):
-                        fc, fb, fm = account_file(entry.path, st, top_orphans)
-                        top_files += fc
-                        top_bytes += fb
-                        if fm > top_max_mtime:
-                            top_max_mtime = fm
+                    elif is_reg(mode):
+                        if st.st_nlink > 1:
+                            top_hardlinks.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime, entry.path))
+                            continue
+                        if dir_has_tmp:
+                            is_temp = re_search(entry.path) is not None
+                        else:
+                            nl = entry.name.lower()
+                            is_temp = (
+                                ("tmp" in nl or nl.endswith((".part", ".partial", ".new")))
+                                and re_search(entry.path) is not None
+                            )
+                        if is_temp and (now - st.st_mtime) > orphan_age:
+                            top_orphans.append((st.st_size, st.st_mtime, entry.path, st.st_dev, st.st_ino))
+                        else:
+                            top_files += 1
+                            top_bytes += st.st_size
+                            if st.st_mtime > top_max_mtime:
+                                top_max_mtime = st.st_mtime
         except FileNotFoundError:
             continue
+
     if subtrees:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            for fc, fb, fm, orphans in pool.map(walk_subtree, subtrees):
+        subtrees.sort()
+        workers = min(max(1, max_workers), max(1, os.cpu_count() or 1), len(subtrees))
+        fallback_subtrees = []
+        if workers > 1 and hasattr(os, "fork"):
+            sys.stdout.flush()
+            chunks = [subtrees[i::workers] for i in range(workers)]
+            children = {}
+            sel = selectors.DefaultSelector()
+            try:
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    rfd, wfd = os.pipe()
+                    try:
+                        pid = os.fork()
+                    except OSError:
+                        os.close(rfd)
+                        os.close(wfd)
+                        fallback_subtrees.extend(chunk)
+                        continue
+                    if pid == 0:
+                        os.close(rfd)
+                        try:
+                            res = walk_subtrees(chunk)
+                            payload = json.dumps(res, separators=(",", ":")).encode("utf-8")
+                            view = memoryview(payload)
+                            sent = 0
+                            while sent < len(view):
+                                sent += os.write(wfd, view[sent:])
+                            os.close(wfd)
+                            os._exit(0)
+                        except PermissionError:
+                            try:
+                                os.close(wfd)
+                            except OSError:
+                                pass
+                            os._exit(13)
+                        except BaseException:
+                            try:
+                                os.close(wfd)
+                            except OSError:
+                                pass
+                            os._exit(1)
+                    os.close(wfd)
+                    os.set_blocking(rfd, False)
+                    buf = bytearray()
+                    children[pid] = (rfd, buf)
+                    sel.register(rfd, selectors.EVENT_READ, data=buf)
+
+                if fallback_subtrees:
+                    fc, fb, fm, orphans, hls = walk_subtrees(fallback_subtrees)
+                    top_files += fc
+                    top_bytes += fb
+                    if fm > top_max_mtime:
+                        top_max_mtime = fm
+                    if orphans:
+                        top_orphans.extend(orphans)
+                    if hls:
+                        top_hardlinks.extend(hls)
+
+                while sel.get_map():
+                    for key, _ in sel.select():
+                        buf = key.data
+                        try:
+                            chunk_bytes = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if chunk_bytes:
+                            buf.extend(chunk_bytes)
+                        else:
+                            sel.unregister(key.fd)
+                            os.close(key.fd)
+            finally:
+                for fd in list(sel.get_map()):
+                    try:
+                        sel.unregister(fd)
+                        os.close(fd)
+                    except OSError:
+                        pass
+                sel.close()
+
+            exit_error = 0
+            for pid, (_, buf) in children.items():
+                _, status = os.waitpid(pid, 0)
+                if not os.WIFEXITED(status):
+                    exit_error = exit_error or 1
+                else:
+                    code = os.WEXITSTATUS(status)
+                    if code == 13:
+                        exit_error = 13
+                    elif code != 0 and exit_error != 13:
+                        exit_error = 1
+            if exit_error:
+                sys.exit(exit_error)
+            for _, buf in children.values():
+                fc, fb, fm, orphans, hls = json.loads(buf.decode("utf-8"))
                 top_files += fc
                 top_bytes += fb
                 if fm > top_max_mtime:
                     top_max_mtime = fm
                 if orphans:
                     top_orphans.extend(orphans)
+                if hls:
+                    top_hardlinks.extend(hls)
+        else:
+            fc, fb, fm, orphans, hls = walk_subtrees(subtrees)
+            top_files += fc
+            top_bytes += fb
+            if fm > top_max_mtime:
+                top_max_mtime = fm
+            if orphans:
+                top_orphans.extend(orphans)
+            if hls:
+                top_hardlinks.extend(hls)
 except PermissionError:
     sys.exit(13)
 except OSError:
     sys.exit(1)
+
+if top_hardlinks:
+    seen_hardlinks = set()
+    for dev, ino, size, mtime, path in top_hardlinks:
+        hkey = (dev, ino)
+        if hkey in seen_hardlinks:
+            continue
+        seen_hardlinks.add(hkey)
+        if re_search(path) is not None and (now - mtime) > orphan_age:
+            top_orphans.append((size, mtime, path, dev, ino))
+        else:
+            top_files += 1
+            top_bytes += size
+            if mtime > top_max_mtime:
+                top_max_mtime = mtime
 
 for size, mtime, path, dev, ino in top_orphans:
     sys.stdout.write(f"{container}\t{size}\t{mtime}\t{path}\t{dev}\t{ino}\n")

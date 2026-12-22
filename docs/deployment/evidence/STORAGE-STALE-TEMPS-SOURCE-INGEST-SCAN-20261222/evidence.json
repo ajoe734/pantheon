@@ -4,27 +4,61 @@
   "owner": "Antigravity2",
   "reviewer": "Claude",
   "delivery_state": "pr_ready_for_review",
-  "hosted_acceptance_note": "Acceptance item 4 (next Dev Storage Budget run on hosted has no orphan temp finding >24h in the five listed directories and no unreadable_data_mount for pantheon_source-ingest-data) is read back on hosted by the coordinator after deploy. No hosted files were deleted or modified by hand.",
+  "hosted_acceptance_note": "Acceptance item 4 (next Dev Storage Budget run on hosted has no orphan temp finding >24h in the five listed directories and no unreadable_data_mount for pantheon_source-ingest-data) is read back on hosted by the coordinator after deploy. No hosted files were deleted or modified by hand. Coordinator NOTE on keep_newer: keep_newer=True intentionally keeps temps newer than the real file or any temp whose real file is absent; a retired store whose last write crashed (e.g. the 2026-10-15 retired paper binding temp and sibling) may therefore remain kept and red under acceptance 4. Do not loosen the rule.",
   "register_classes": [
     "RC3 JSON-STORE-STALE-TEMP-SWEEP-20261125",
     "RC3 WP3.3 DEV-STORAGE-BUDGET-MOUNT-COVERAGE-20261204"
   ],
   "summary": {
     "part_a_stale_temp_sweep": {
-      "foundation_helper": "services/foundation/reliable_delivery.py: added _is_stale_temp_candidate matching deterministic, 8-char NamedTemporaryFile ([a-z0-9_]{8}), and hex/pid+hex temp siblings; verified stat.S_ISREG on every candidate before keep/unlink; logged path and byte size on both removed (INFO) and kept-newer (WARNING); added sweep_locked_stale_temp_siblings (fast-path scandir avoids creating lock files when clean, O_NOFOLLOW, optional nonblocking); invoked sweep_locked_stale_temp_siblings(json_path, keep_newer=True) from build_record_store(backend='postgres') for legacy JSON stores migrated to Postgres.",
+      "foundation_helper": "services/foundation/reliable_delivery.py: added _is_stale_temp_candidate matching deterministic, 8-char NamedTemporaryFile ([a-z0-9_]{8}), and hex/pid+hex temp siblings; verified stat.S_ISREG on every candidate before keep/unlink; logged path and byte size on both removed (WARNING) and kept-newer (WARNING) so removals are emitted at Python's default unconfigured WARNING log level in every calling service (including services/deployment/service.py and services/reconciliation-drift which do not call logging.basicConfig); added sweep_locked_stale_temp_siblings (fast-path scandir avoids creating lock files when clean, O_NOFOLLOW, optional nonblocking); invoked sweep_locked_stale_temp_siblings(json_path, keep_newer=True) from build_record_store(backend='postgres') for legacy JSON stores migrated to Postgres. keep_newer=True is intentionally preserved unchanged.",
       "service_entrypoints": [
         "services/incidents/main.py: sweep_legacy_store_stale_temps called in existing @app.on_event('startup') handler for incidents_outbox.json, incidents.json, delivered_suggestions.json, and downstream_pending_work.json under their existing .<name>.lock locks (no new scheduler).",
         "services/evolution/main.py: replaced NamedTemporaryFile write in _EvolutionProposalInbox._write_unlocked with atomic_write_text; added sweep_evolution_stale_temps on FastAPI startup for decisions.json (.decisions.json.lock), proposal_delivery_inbox.json (.proposal_delivery_inbox.json.lock), and programs.json (.programs.json.flock).",
-        "services/deployment/service.py: added sweep_deployment_stale_temps on FastAPI startup for deployment_outbox_leases.json under its exact lock deployment_outbox_leases.json.lock (no leading dot).",
-        "services/reconciliation-drift/store.py: ReconciliationDriftStore.sweep_stale_temps called in __init__ for all 6 JSON store paths under their .<name>.lock locks (also covers PostgresReconciliationDriftStore via super().__init__).",
-        "services/reconciliation-drift/consumer.py: ConsumerWorkerState.sweep_stale_temps called in __init__ for consumer-worker-state.json under .<name>.lock.",
+        "services/deployment/service.py: added sweep_deployment_stale_temps on FastAPI startup for deployment_outbox_leases.json under its exact lock deployment_outbox_leases.json.lock (no leading dot). Verified removal path and byte size emit to stderr at default unconfigured WARNING log level.",
+        "services/reconciliation-drift/store.py: ReconciliationDriftStore.sweep_stale_temps called in __init__ for all 6 JSON store paths under their .<name>.lock locks (also covers PostgresReconciliationDriftStore via super().__init__). Verified removal path and byte size emit to stderr at default unconfigured WARNING log level.",
+        "services/reconciliation-drift/consumer.py: ConsumerWorkerState.sweep_stale_temps called in __init__ for consumer-worker-state.json under .<name>.lock. Verified removal path and byte size emit to stderr at default unconfigured WARNING log level.",
         "services/paper_fleet_reconciler/paper_fleet_reconciler.py: added _sweep_inactive_binding_stale_temps invoked once per leadership epoch inside _reconcile_once over a single non-recursive scandir of _performance_state_root; skips active/desired bindings and paper-account-* ledgers; uses nonblocking locked sweep for .member-books.json."
       ],
       "no_new_scheduler": true
     },
     "part_b_source_ingest_measurement": {
       "script": "scripts/measure_hosted_storage.py",
-      "approach": "When /data/source-ingest/market_data_store is a directory (not a symlink) and python3 is available inside the container, REMOTE_SCRIPT prunes market_data_store from the per-file find/walk pass and performs a metadata-only parallel os.scandir/lstat walk (ThreadPoolExecutor max_workers=8, split depth 3, -xdev, never follows symlinks, never opens file bodies, hardlink dedup only when st_nlink > 1). Orphan temps older than 24h inside market_data_store are emitted as individual lines (not double-counted) so red orphan_temp_files remains enforced. All other regular files aggregate into one compact @tree line. Unreadable directories exit 13/1 and fail closed (unreadable_data_mount, files=None, bytes=None).",
+      "baseline_correction": "Prior evidence and manifest text incorrectly stated the scan timed out at a 60 s per-mount bound. Red Dev Storage Budget run 51030824057 ran head 4a98f211c6, which already set budget=240 for /data/source-ingest; its Collect step took 294 s (10:11:54-10:16:48Z) and exited 124. Plain find -printf appears to have consumed the full 240 s bound while streaming millions of per-file lines across docker exec/SSH.",
+      "why_new_scan_should_pass": [
+        "Eliminates streaming >2.15M per-file metadata lines (hundreds of MB of text) through docker exec and SSH — a plausible cause of backpressure/timeout on hosted (not proven in isolation), emitting only one @tree summary line plus rare orphan temp lines.",
+        "Replaces GIL-bound ThreadPoolExecutor(max_workers=8) (87.9 s in reviewer warm benchmark) and single-threaded find -printf with forked multi-process os.scandir (default max_workers=4, eliminating Python GIL contention and overlapping disk I/O queues on cold cache; 9.10 s warm / 14.89 s first pass after creation on 2.2M real files).",
+        "Uses a per-directory/filename superset pre-filter before temp_re.search (zero false negatives for TEMP_RE) and defers st_nlink > 1 hardlinks to lock-free parent deduplication so worker processes perform zero locking.",
+        "Uses selectors.DefaultSelector() to drain all worker pipes concurrently (no 64 KB pipe deadlock), falls back to in-process walking if os.fork() raises OSError, and fails closed on any non-zero or signaled worker (exit 13 preferred over 1) without emitting @tree."
+      ],
+      "approach": "When /data/source-ingest/market_data_store is a directory (not a symlink) and python3 is available inside the container, REMOTE_SCRIPT prunes market_data_store from the per-file find/walk pass and performs a metadata-only forked multi-process os.scandir/lstat walk (default max_workers=4, split depth 3, -xdev, never follows symlinks, never opens file bodies, exact cross-subtree hardlink dedup in parent). Orphan temps older than 24h inside market_data_store are emitted as individual lines (not double-counted) so red orphan_temp_files remains enforced. All other regular files aggregate into one compact @tree line. Unreadable directories exit 13/1 and fail closed (unreadable_data_mount, files=None, bytes=None).",
+      "worker_count_choice": "Default max_workers=4 chosen from measurement on 2,200,000 real files (12 CPUs): w4 ran in 9.10 s warm (14.89 s first pass after creation), tying plain find -printf -> /dev/null (9.18 s) with 230.90 s (26.4x) margin inside the 240 s per-mount budget while keeping moderate CPU/PID footprint inside the shared hosted container. w8 ran in 5.53 s warm (optional 4th CLI arg).",
+      "benchmark_2_2m_files": {
+        "host": "12 CPUs, Linux-7.0.0-1021-gcp-x86_64-with-glibc2.39",
+        "layout": "4 datasets (tw_price_daily, tw_broker, tw_chips, us_daily) x 110 date=YYYY-MM-DD directories x 5,000 regular files = 2,200,000 files, plus 1 cross-subtree hardlink pair (123 bytes, counted once) and 1 old .tmp orphan (456 bytes, emitted separately)",
+        "expected_output": "1 @tree line (files=2200001, bytes=123) and 1 orphan line",
+        "creation_seconds": 157.27,
+        "command": "python3 - <base> <mds> pantheon-source-ingest-1 <W> (exact EOF_PY block extracted from scripts/measure_hosted_storage.py REMOTE_SCRIPT)",
+        "baseline_command": "find <mds> -xdev -ignore_readdir_race -type f -printf 'pantheon-source-ingest-1\\t%s\\t%T@\\t%p\\t%D\\t%i\\n' > /dev/null",
+        "results_seconds": {
+          "pass1_w4_right_after_create": 14.89,
+          "w1": 34.3,
+          "w2": 16.68,
+          "w4_default": 9.1,
+          "w8": 5.53,
+          "find_printf_devnull": 9.18
+        },
+        "budget_seconds": {
+          "per_mount_source_ingest": 240,
+          "total_scan": 360
+        },
+        "margin_vs_240s_seconds": {
+          "pass1_w4": 225.11,
+          "w4_default_warm": 230.9,
+          "w8_warm": 234.47
+        },
+        "cache_note": "Benchmark ran with warm host dentry/inode cache because this worker is non-root and cannot write /proc/sys/vm/drop_caches. On cold cache (e.g., GCP PD after memory pressure), 4 concurrent forked processes overlap disk I/O queue depth > 1 unlike single-threaded find -printf."
+      },
       "reporting": "parse_collection parses and inode-deduplicates @tree summaries across alias mounts; _mount_usage attributes deduplicated files and tree summaries to each backing mount_key; mount_findings reports per-mount files and bytes (None when unreadable); build_report includes tree_summaries and counts aggregated files in coverage.files_seen and measurements['runtime_budget:Source-ingest market_data_store tree']."
     }
   },
@@ -51,7 +85,7 @@
       "count_at_hosted_scale": "5 hosted directories (~16 pre-existing orphan temp files, ~52 MB total on 2026-12-22); 0 new persistent files created.",
       "growth_per_day": "0 B/day net (reclaims stale orphan temps).",
       "cap": "Single-directory non-recursive scandir per owned store; never follows symlinks; keeps and reports temps newer than real file.",
-      "cleanup": "Removes matching stale *.tmp siblings older than or equal to the real store file under exclusive lock (or leader fence for retired paper bindings)."
+      "cleanup": "Removes matching stale *.tmp siblings older than or equal to the real store file under exclusive lock (or leader fence for retired paper bindings); logs removed and kept-newer paths and byte sizes at WARNING."
     }
   ],
   "residual_findings": [
@@ -65,38 +99,46 @@
   "verification": {
     "commands": [
       {
-        "command": "python3 scripts/check_storage_manifest.py",
+        "command": "python3 scripts/check_storage_manifest.py && git diff --check",
         "exit_code": 0,
-        "result": "passed: true, 398 entries, 4 waivers, 0 failures"
+        "result": "passed: true, 398 entries, 4 waivers, 0 failures; clean whitespace"
       },
       {
-        "command": "git diff --check && forbidden-substring guard check on scripts.measure_hosted_storage.REMOTE_SCRIPT",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/incidents/test_stale_temp_sweep.py scripts/test_measure_hosted_storage.py",
         "exit_code": 0,
-        "result": "clean diff, forbidden_hits: []"
+        "result": "79 passed, 8 warnings, 15 subtests passed in 96.49s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/incidents/test_stale_temp_sweep.py services/reconciliation-drift/test_stale_temp_sweep.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py scripts/test_measure_hosted_storage.py scripts/test_check_storage_manifest.py",
-        "exit_code": 1,
-        "result": "203 passed, 2 failed (fixture setup only in 2 newly added tests in services/incidents/test_stale_temp_sweep.py), 2 skipped, 28 subtests passed; other 5 suites passed 193 tests"
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/test_stale_temp_sweep.py scripts/test_check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "16 passed in 9.35s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/incidents/test_stale_temp_sweep.py (after fixture fixes)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
         "exit_code": 0,
-        "result": "12 passed in 11.65s"
+        "result": "114 passed, 2 skipped, 13 subtests passed in 14.70s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/deployment/test_service.py services/deployment/test_outbox_consumer_worker.py",
         "exit_code": 0,
-        "result": "151 passed in 38.77s"
+        "result": "151 passed, 149 warnings in 28.59s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/evolution/test_evolution_service.py",
         "exit_code": 0,
-        "result": "204 passed in 84.91s"
+        "result": "204 passed, 3 warnings in 51.77s"
       }
     ],
-    "total_unique_passed": 560,
+    "total_unique_passed": 564,
     "skipped": 2,
-    "subtests_passed": 28
+    "subtests_passed": 28,
+    "benchmark_2_2m_real_files": {
+      "pass1_w4_s": 14.89,
+      "w1_s": 34.3,
+      "w2_s": 16.68,
+      "w4_s": 9.1,
+      "w8_s": 5.53,
+      "find_printf_devnull_s": 9.18
+    }
   }
 }

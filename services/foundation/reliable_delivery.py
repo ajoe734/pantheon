@@ -163,7 +163,7 @@ def sweep_stale_temp_siblings(
         try:
             os.unlink(entry.path)
             removed.append(Path(entry.path))
-            _LOG.info(
+            _LOG.warning(
                 "removed stale temp file for %s: %s (%d bytes)",
                 target,
                 entry.path,
