@@ -1475,19 +1475,69 @@ def _source_rows(records: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return [row for row in records.values() if isinstance(row, dict)]
 
 
+def _row_owner_tenant(row: Dict[str, Any], id_field: str) -> Optional[str]:
+    """The single tenant stamped on a record (row, nested block or metadata), or None.
+
+    Conflicting stamps make the source untrustworthy, so the read fails closed.
+    """
+    nested = row.get("constraints" if id_field == "task_id" else "parameters")
+    stamps = {
+        str(part.get(key)).strip()
+        for part in (row, nested, row.get("metadata"))
+        if isinstance(part, dict)
+        for key in ("tenant_id", "tenantId")
+        if part.get(key) is not None and str(part.get(key)).strip()
+    }
+    if len(stamps) > 1:
+        raise _incomplete_source()
+    return next(iter(stamps), None)
+
+
+def _export_total_headers(response: Optional[Response], scoped: int, export_total: int, **extra: int) -> None:
+    """Independent counts: ``X-Total-Count`` is the tenant's rows, ``X-Export-Total-Count`` the pre-filter source."""
+    if response is None:
+        return
+    response.headers["X-Total-Count"] = str(scoped)
+    response.headers["X-Export-Total-Count"] = str(export_total)
+    for name, value in extra.items():
+        response.headers["X-" + name.replace("_", "-").title() + "-Count"] = str(value)
+
+
 @app.get("/api/research-orchestrator/tasks")
-def list_tasks(status: Optional[str] = Query(default=None)) -> List[Dict[str, Any]]:
+def list_tasks(
+    response: Response,
+    status: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
+) -> List[Dict[str, Any]]:
+    """Task list. With a bearer: only the verified tenant's stamped tasks, with independent totals.
+
+    ``X-Total-Count`` counts the tenant's tasks, ``X-Export-Total-Count`` every source task before
+    tenant filtering and ``X-Excluded-Unscoped-Count`` the tasks carrying no tenant stamp. Without a
+    bearer the legacy unscoped list is returned (no totals are exposed).
+    """
     try:
         records = store.task_snapshot()
         plans = query_plan_store.task_snapshot()
     except ValueError as exc:
         raise _incomplete_source() from exc
-    # No authenticated export tenant on this route. Only consume totals
-    # internally, never expose the combined count in response headers.
     expected = _source_index("task_id", records, plans) if not status else None
     tasks = _source_rows(records) + _list_collector_query_plan_tasks(_source_rows(plans))
     if expected is not None:
         _check_source_rows(expected, tasks, "task_id")
+    if authorization is not None or x_tenant_id is not None:
+        tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
+        owners = [(task, _row_owner_tenant(task, "task_id")) for task in tasks]
+        mine = [task for task, owner in owners if owner == tenant_id]
+        _export_total_headers(
+            response, len(mine), len(tasks),
+            excluded_unscoped=sum(1 for _, owner in owners if owner is None),
+        )
+        if status:
+            mine = [task for task in mine if str(task.get("status") or "").lower() == status.lower()]
+        return mine
+    # No authenticated export tenant: never expose the combined count in response headers.
+    if expected is not None:
         return tasks
     return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()]
 
@@ -4399,6 +4449,7 @@ def _decode_run_cursor(cursor: str) -> Tuple[str, str]:
 
 @app.get("/api/research-orchestrator/runs")
 def list_runs(
+    response: Response,
     task_id: Optional[str] = None,
     status: Optional[str] = None,
     limit: Optional[int] = Query(default=None, ge=1, le=RUN_PAGE_MAX),
@@ -4415,12 +4466,30 @@ def list_runs(
     if limit is None and not cursor and not task_id and not status:
         try:
             records = store.run_snapshot()
+            task_records = store.task_snapshot() if authorization is not None or x_tenant_id is not None else {}
         except ValueError as exc:
             raise _incomplete_source() from exc
         expected = _source_index("run_id", records)
         rows = _source_rows(records)
         _check_source_rows(expected, rows, "run_id")
-        return rows
+        if authorization is None and x_tenant_id is None:
+            return rows
+        # Tenant-scoped export: a run belongs to its task's tenant; its own stamp may only agree.
+        tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
+        task_owner = {
+            tid: _row_owner_tenant(task, "task_id")
+            for tid, task in task_records.items() if isinstance(task, dict)
+        }
+        mine = []
+        for run in rows:
+            owner = task_owner.get(run.get("task_id"))
+            stamp = _row_owner_tenant(run, "run_id")
+            if stamp is not None and owner is not None and stamp != owner:
+                raise _incomplete_source()
+            if owner == tenant_id:
+                mine.append(run)
+        _export_total_headers(response, len(mine), len(rows))
+        return mine
     matches = (
         r for r in store.list_runs()
         if (not task_id or r.get("task_id") == task_id)

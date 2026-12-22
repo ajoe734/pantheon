@@ -2450,3 +2450,51 @@ def test_retry_run_records_verified_actor_on_behalf_of_typed_retry_events_and_fe
     task_after_2 = module.store.get_task(task["task_id"])
     assert task_after_2["cancellation_fence_cleared"]["actor"] == "control-plane-bff"
     assert task_after_2["cancellation_fence_cleared"]["on_behalf_of"] == "signed-in-operator-b"
+
+
+def test_tenant_scoped_task_and_run_reads_carry_independent_totals(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "scoped-read-auth-test-secret-0123456789"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", "pantheon-test-issuer")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", "pantheon-test-audience")
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    def make(title: str, tenant: str | None) -> dict:
+        constraints = {"tenant_id": tenant} if tenant else {}
+        task = client.post("/api/research-orchestrator/tasks", json={
+            "title": title, "objective": "template search", "constraints": constraints,
+        }).json()
+        run = client.post(f"/api/research-orchestrator/tasks/{task['task_id']}/runs", json={
+            "adapter": "stub", "parameters": {"action_type": "template_search", "demand_id": "rd-" + title},
+        }).json()
+        return {"task": task["task_id"], "run": run["run_id"]}
+
+    a1, a2, b1, legacy = make("a1", "tenant-a"), make("a2", "tenant-a"), make("b1", "tenant-b"), make("old", None)
+
+    def headers(tenant: str, roles=("viewer",)) -> dict:
+        token = _strict_retry_jwt(secret=secret, sub="reader", roles=list(roles), tenant_id=tenant)
+        return {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
+
+    tasks = client.get("/api/research-orchestrator/tasks", headers=headers("tenant-a"))
+    assert tasks.status_code == 200
+    assert {t["task_id"] for t in tasks.json()} == {a1["task"], a2["task"]}
+    assert tasks.headers["X-Total-Count"] == "2"
+    assert tasks.headers["X-Export-Total-Count"] == "4"
+    assert tasks.headers["X-Excluded-Unscoped-Count"] == "1"
+
+    runs = client.get("/api/research-orchestrator/runs", headers=headers("tenant-b"))
+    assert runs.status_code == 200
+    assert [r["run_id"] for r in runs.json()] == [b1["run"]]
+    assert runs.headers["X-Total-Count"] == "1"
+    assert runs.headers["X-Export-Total-Count"] == "4"
+
+    # Another tenant cannot read tenant-a rows by claiming its header.
+    token_b = _strict_retry_jwt(secret=secret, sub="reader", roles=["viewer"], tenant_id="tenant-b")
+    spoof = client.get("/api/research-orchestrator/tasks",
+                       headers={"Authorization": f"Bearer {token_b}", "X-Tenant-Id": "tenant-a"})
+    assert spoof.status_code == 403
+    assert client.get("/api/research-orchestrator/tasks", headers={"Authorization": "Bearer bad.token.x",
+                                                                   "X-Tenant-Id": "tenant-a"}).status_code == 401
+    assert legacy["run"] not in {r["run_id"] for r in runs.json()}
