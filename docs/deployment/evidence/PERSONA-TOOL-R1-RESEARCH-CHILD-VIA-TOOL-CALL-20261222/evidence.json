@@ -1,0 +1,224 @@
+{
+  "task_id": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "register_class": "R1",
+  "measured_code_head": "c9d171840ed4ca85e9e116aaf2484b33ee4b5b89",
+  "scope": "Local and CI evidence with the pinned OpenClaw 2026.7.1 image. No hosted result is claimed.",
+  "result": {
+    "delivered": "tool_call may target sessions_spawn and sessions_yield. A wrapped spawn passes the same checks as a direct spawn, reserves one child_delegations row on the inner call, and is bound to its outer call.",
+    "not_yet_usable_on_hosted": "See dependencies D1 and D2. D1 blocks every hosted research child today."
+  },
+  "facts_first": {
+    "image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "method": "Before any broker edit, a throwaway probe ran the pinned Gateway with the compiled plugin, the ordinary persona profile, a permissive recording broker, a recorder plugin and scripted models. The permanent test asserts a, b and the label in c on every CI run.",
+    "a_discoverable": {
+      "answer": "Yes, both. Catalog ids openclaw:core:sessions_spawn and openclaw:core:sessions_yield.",
+      "output": [
+        "tool_search {query: spawn a research child subagent sessions_spawn} -> first hit id openclaw:core:sessions_spawn",
+        "tool_search {query: sessions_yield wait for child} -> first hit id openclaw:core:sessions_yield"
+      ],
+      "permanent_assertion": "SPAWN in found[0] and YIELD in found[1]"
+    },
+    "b_inner_hook": {
+      "answer": "Yes. The inner call runs before_tool_call with its own id, which embeds the outer id, and the rewritten label reaches the inner arguments.",
+      "output": [
+        "before_tool_call tool_call toolCallId=call_3",
+        "before_tool_call sessions_spawn toolCallId=tool_search_code:call_3:sessions_spawn:1 params.label=probe",
+        "after_tool_call sessions_spawn toolCallId=tool_search_code:call_3:sessions_spawn:1 params.label=probe [pantheon_spawn:ptsp-0123456789abcdef]"
+      ],
+      "permanent_assertion": "re.fullmatch(tool_search_code:{outer}:sessions_spawn:N, inner) and the token in the spawned label"
+    },
+    "c_subagent_spawned": {
+      "answer": "event: runId, childSessionKey, agentId, label (with the token), requester.channel, threadRequested, mode, resolvedModel, resolvedProvider. context: runId, childSessionKey, requesterSessionKey.",
+      "output": [
+        "{runId: a76c8c09-f03f-4ea4-bfe1-40e672770066, childSessionKey: agent:persona-alpha-research-child:subagent:772940f5-65ef-4849-b7b9-3105817452a4, agentId: persona-alpha-research-child, label: probe [pantheon_spawn:ptsp-0123456789abcdef], requester: {channel: webchat}, threadRequested: false, mode: run, resolvedModel: local-openai/script, resolvedProvider: local-openai}",
+        "context {runId: same, childSessionKey: same, requesterSessionKey: agent:persona-alpha:openresponses-user:daily-cycle-probe}"
+      ]
+    },
+    "d_found_while_measuring": [
+      "Without agents.list[].subagents.allowAgents the Gateway itself refuses the spawn: status forbidden, error 'agentId is not allowed for sessions_spawn (allowed: persona-alpha)'.",
+      "After sessions_yield the /v1/responses turn ends at once with 'No response from OpenClaw.'. The child result then starts a new parent run with id announce:v1:<child session key>:<child run id>.",
+      "In that resumed run subagent_ended is sent only after the run ends. Without a yield the result is steered into the still active run and subagent_ended follows about 40 ms later.",
+      "subagent_ended carries no artifact reference, so child_artifact_readback_ok could never count on the native path before this change."
+    ]
+  },
+  "correlation": {
+    "outer_to_inner": "The authorized outer tool_call stores a one-use authorization keyed by the exact inner id prefix, with its run id and argument digest. The inner spawn must consume it. No outer, other arguments, another outer, a second inner, another session or an expired one is refused with child_delegation_correlation_required and records nothing.",
+    "row": "spawn_outer_tool_call_id and spawn_tool_call_id on the existing child_delegations row. No new table or dispatcher.",
+    "spawned_event": "Existing rebind by the label token. No time window or ordering.",
+    "artifact": "The plugin reads the latest answer of a correlated child session only. Exactly one labelled artifact_id and one labelled 64-hex checksum are sent with subagent_ended as an untrusted claim. The counter moves only when the parent's owner read returns the same checksum."
+  },
+  "tests": {
+    "before_fix": "Broker and plugin from origin/dev with the new test: 1 failed, 'no_proposal_submitted, refused=[(openclaw:core:sessions_spawn, forbidden_tool_target)]'",
+    "real_openclaw": {
+      "command": "CI=true python -m pytest services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py",
+      "result": "2 passed, 0 skipped",
+      "ci_log_marker": "OpenClaw 2026.7.1 research child via tool_call: {\"child_spawn\": 1, \"child_completion\": 1, \"child_artifact_readback_ok\": 1}"
+    },
+    "adapter_suite": {
+      "command": "CI=true python -X faulthandler -m pytest -q -p no:cacheprovider -o faulthandler_timeout=180 services/openclaw-gateway-adapter",
+      "result": "915 passed, 9 skipped, 407 s on a shared host. Run before merging origin/dev, which changed documents only."
+    },
+    "plugin": {
+      "command": "npm ci && npm test",
+      "result": "42 passed, 0 skipped"
+    },
+    "changed_existing_assertions": [
+      "wrapped sessions_spawn without a target now gives spawn_target_not_approved_research_child instead of forbidden_tool_target",
+      "sessions_yield removed from one refused-target list",
+      "The older real test uses openclaw:core:exec and openclaw:core:subagents as its two refused targets"
+    ]
+  },
+  "prompt_size": {
+    "method": "Replay of 11 stored packets from 2026-12-10 to 2026-12-15 of the three personas through build_case_file_prompt, on origin/dev and on this branch. floor is turn_input_floor_bytes, full_unfitted is the projected prompt before any cut.",
+    "result": "Before and after are byte-identical. No prompt or profile file is in the diff.",
+    "limit": "No packets from 2026-12-16 or later were available locally.",
+    "bytes_before_and_after": [
+      {
+        "day": "2026-12-10",
+        "persona": "persona-2448c7053e33ea48da47",
+        "full_unfitted": 49011,
+        "floor": 42796,
+        "fitted": 49011
+      },
+      {
+        "day": "2026-12-10",
+        "persona": "persona-ee7112a829d38b9135ac",
+        "full_unfitted": 42755,
+        "floor": 38773,
+        "fitted": 42755
+      },
+      {
+        "day": "2026-12-11",
+        "persona": "persona-2448c7053e33ea48da47",
+        "full_unfitted": 68736,
+        "floor": 55738,
+        "fitted": 65536
+      },
+      {
+        "day": "2026-12-11",
+        "persona": "persona-6507750312870d03a241",
+        "full_unfitted": 66819,
+        "floor": 56068,
+        "fitted": 65536
+      },
+      {
+        "day": "2026-12-11",
+        "persona": "persona-ee7112a829d38b9135ac",
+        "full_unfitted": 53385,
+        "floor": 46585,
+        "fitted": 53385
+      },
+      {
+        "day": "2026-12-14",
+        "persona": "persona-2448c7053e33ea48da47",
+        "full_unfitted": 61240,
+        "floor": 51663,
+        "fitted": 61240
+      },
+      {
+        "day": "2026-12-14",
+        "persona": "persona-6507750312870d03a241",
+        "full_unfitted": 68171,
+        "floor": 57089,
+        "fitted": 65536
+      },
+      {
+        "day": "2026-12-14",
+        "persona": "persona-ee7112a829d38b9135ac",
+        "full_unfitted": 47525,
+        "floor": 38967,
+        "fitted": 47525
+      },
+      {
+        "day": "2026-12-15",
+        "persona": "persona-2448c7053e33ea48da47",
+        "full_unfitted": 60941,
+        "floor": 51364,
+        "fitted": 60941
+      },
+      {
+        "day": "2026-12-15",
+        "persona": "persona-6507750312870d03a241",
+        "full_unfitted": 60393,
+        "floor": 52067,
+        "fitted": 60393
+      },
+      {
+        "day": "2026-12-15",
+        "persona": "persona-ee7112a829d38b9135ac",
+        "full_unfitted": 48176,
+        "floor": 39618,
+        "fitted": 48176
+      }
+    ]
+  },
+  "runtime_budget": {
+    "child_delegations": "Same table and bounds: 2000 rows, 7 days, 2 concurrent, depth 1. One short extra field per row. authorizations gains at most one row per wrapped spawn, inside MAX_AUTHORIZATIONS 2000 and 600 s.",
+    "session_files": {
+      "measured_bytes_per_child": {
+        "trajectory": 83116,
+        "transcript": 1634,
+        "trajectory_pointer": 268,
+        "sessions_json_entry": 8193,
+        "total": 93211,
+        "shared_once_per_agent_skill_prompt": 4874
+      },
+      "measurement_limit": "Scripted one-answer child. A hosted child with real tool calls writes more; hosted bytes are unmeasured.",
+      "growth": "At most 3 personas x 2 children x 1 cycle = 6 children per trading day, 559266 bytes per day at the measured size.",
+      "steady_state": "30 days of retention is about 22 trading days, so at most about 132 children and 12.3 MB at the measured size.",
+      "cleanup_that_runs": "OpenClaw session.maintenance defaults (enforce, pruneAfter 30d, maxEntries 500) run on writes of the child agent's session store. The real test seeds a 31-day-old child and asserts that the next spawn removes its transcript name and trajectory. The probe removed exactly the 100 stale of 110, 505, 540 and 549 seeded sessions.",
+      "caveat": "A pruned transcript is renamed *.deleted.<time> and is removed by the same maintenance after another 30 days (read in OpenClaw code, not run). An agent that stops spawning is not pruned and does not grow. No byte budget (maxDiskBytes) is set.",
+      "not_used": "cleanup=delete on the spawn was tried and rejected: it left the 83 KB trajectory orphaned."
+    }
+  },
+  "manifest_sync_required": true,
+  "manifest_status": "Not yet edited. The task brief says to wait until SEARCH-LEXICAL-LEG-EARLY-STOP-20261222 and STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222 release the file. The Gateway writes this path, so the static checker cannot discover it; the entry belongs in runtime_budgets.",
+  "proposed_manifest_entry": {
+    "name": "/home/node/.openclaw/agents/<persona>-research-child/sessions",
+    "kind": "gateway_session_directory",
+    "owner": "openclaw-gateway",
+    "task": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
+    "register_class": "R1",
+    "writer": "OpenClaw 2026.7.1 Gateway, one session per research child spawned by a persona daily cycle",
+    "cadence": "Event driven, at most 2 children per run and 1 cycle per trading day for each of 3 personas",
+    "count_at_hosted_scale": "At most 6 children per trading day, about 132 retained",
+    "size": "93211 bytes per child in the real OpenClaw test (trajectory 83116); hosted bytes unmeasured",
+    "growth_driver": "Research children spawned through sessions_spawn",
+    "growth_per_day": "At most 6 children, 559266 bytes at the measured size",
+    "cap": "30-day retention and 500 entries per agent (OpenClaw session.maintenance defaults); MAX_CONCURRENT_CHILDREN_PER_RUN = 2; 50 MiB per trajectory file",
+    "cleanup": "OpenClaw session maintenance on each write of the agent's session store removes entries older than 30 days with their trajectory",
+    "readers": [
+      "OpenClaw Gateway"
+    ],
+    "bound_status": "bounded",
+    "bound_proof": {
+      "file": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+      "contains": "MAX_CONCURRENT_CHILDREN_PER_RUN = 2"
+    }
+  },
+  "dependencies": [
+    {
+      "id": "D1",
+      "blocks_hosted_acceptance": true,
+      "what": "Each ordinary persona's agents.list entry needs subagents.allowAgents = [its research child id]. No file in the repository sets it. The writer is integrations/openclaw/persona_agent_sync.py, which this task may not edit. The live Gateway config was not read, so a manual setting there is unknown."
+    },
+    {
+      "id": "D2",
+      "blocks_hosted_acceptance": "only when the persona yields",
+      "what": "A persona that calls sessions_yield ends its HTTP turn. The controller then reads the record before the child returns, so the packet shows child_completion 0, and no_proposal_submitted if it had not proposed yet. The broker also refuses tool calls of the resumed run with run_id_mismatch. The current prompt recommends sessions_yield. services/persona/persona_cycle_controller.py is outside this task.",
+      "risk_on_release": "Until now a refused yield let the turn continue. After release a yield before the first proposal can lose that persona's daily cycle, even when the spawn itself was refused."
+    }
+  ],
+  "residual_findings": [
+    "Other Gateway agent session directories (about 1.5 GB on 2026-12-22 per the task brief) are not in the storage manifest.",
+    "A research child has no tool that creates an artifact. It can only name one from its brief or its own reads, so child_artifact_readback_ok needs the parent to give it an existing Research artifact reference."
+  ],
+  "hosted_followup": "Coordinator 89ea7b2e reads real 10:00Z cycles after a release that contains this merge and D1.",
+  "diff_budget": {
+    "command": "python3 scripts/git/diff_budget.py --base origin/dev",
+    "production": "+112 -19",
+    "test": "+392 -33"
+  }
+}
