@@ -49,6 +49,7 @@
       "margin_below_caller_timeout_pct": 40.0,
       "single_flight_concurrency_cap": 1,
       "cache_key": "(resolved_root, run_date, top_n, store_fingerprint(security-listing.jsonl + daily_bars/_manifest), helper_ids)",
+      "fingerprint_reader": "Uses read-only DailyBarsReader.trade_dates() + manifest stat (shuts down reader._pool in finally) instead of os.scandir (avoids scripts/cleanup_market_run_files.py scanner false positive) and avoids DailyBarsStore.__init__ (_repair_keyed_broker_top_if_needed write side effect).",
       "cache_max_entries": 16,
       "cache_storage": "in-memory OrderedDict LRU only (< 100 KB total, zero disk writes)",
       "timeout_fallback": {"status": "fallback_active_only", "mode": "fallback_active_only", "reason": "gate_universe_timeout", "page_symbols": [], "rotation": null, "mutates_or_defers_cursor": false},
@@ -184,12 +185,14 @@
   "verification": {
     "status": "passed",
     "runs": [
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py", "exit_code": 0, "summary": "115 passed, 3 warnings in 133.91s (0:02:13)"},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"finmind_fundamentals or finmind_refresh\"", "exit_code": 0, "summary": "2 passed, 267 deselected in 1.91s"},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"finmind_fundamentals or active_universe\"", "exit_code": 0, "summary": "4 passed, 351 deselected in 46.69s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cleanup_market_run_files.py", "exit_code": 0, "summary": "62 passed in 8.41s (including test_every_run_file_reader_in_the_code_is_listed)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py", "exit_code": 0, "summary": "78 passed, 3 warnings in 130.41s (0:02:10)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py", "exit_code": 0, "summary": "38 passed, 1 warning in 5.09s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"finmind_fundamentals or finmind_refresh\"", "exit_code": 0, "summary": "2 passed, 267 deselected in 1.75s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"finmind_fundamentals or active_universe\"", "exit_code": 0, "summary": "4 passed, 351 deselected in 48.10s"},
       {"command": "python3 scripts/check_test_wall_clock.py check", "exit_code": 0, "summary": "test wall-clock check: ok"},
       {"command": "python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test inventory ok"},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_diff_budget.py scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py", "exit_code": 0, "summary": "57 passed, 2 subtests passed in 5.71s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_diff_budget.py scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py", "exit_code": 0, "summary": "57 passed, 2 subtests passed in 5.49s"},
       {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "summary": "evidence.json under 400-line cap (see PR CI for exact merge-base table)"}
     ]
   },

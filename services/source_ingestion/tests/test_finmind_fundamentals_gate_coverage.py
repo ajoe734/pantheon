@@ -1704,3 +1704,53 @@ def test_gate_universe_thread_start_failure_clears_active_flight(
             assert res2["gate_filers"]
     finally:
         clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+def test_gate_store_fingerprint_uses_readonly_daily_bars_reader_and_invalidates_on_manifest_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store_root = tmp_path / "market_data_store"
+    manifest_dir = store_root / "daily_bars" / "_manifest"
+    manifest_dir.mkdir(parents=True)
+    m1 = manifest_dir / "date=2026-12-21.json"
+    m1.write_text('{"trade_date":"2026-12-21"}\n', encoding="utf-8")
+    listing_path = tmp_path / "security-listing.jsonl"
+    listing_path.write_text('{"symbol":"2330.TWSE"}\n', encoding="utf-8")
+
+    def _forbid_repair(_root: Any) -> None:
+        raise AssertionError("must not write or repair during fingerprint read")
+
+    monkeypatch.setattr(dbs, "_repair_keyed_broker_top_if_needed", _forbid_repair)
+
+    before_files = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+    fp1 = au._finmind_gate_store_fingerprint(store_root)
+    after_files = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+    assert after_files == before_files
+
+    st_listing = listing_path.stat()
+    st_m1 = m1.stat()
+    assert fp1 == (
+        (st_listing.st_mtime_ns, st_listing.st_size),
+        (1, "2026-12-21", st_m1.st_mtime_ns, st_m1.st_size),
+    )
+
+    # Modifying an existing manifest changes the fingerprint.
+    m1.write_text('{"trade_date":"2026-12-21","generation":2}\n', encoding="utf-8")
+    fp2 = au._finmind_gate_store_fingerprint(store_root)
+    st_m1_updated = m1.stat()
+    assert fp2 != fp1
+    assert fp2[1] == (1, "2026-12-21", st_m1_updated.st_mtime_ns, st_m1_updated.st_size)
+
+    # Adding a newer manifest updates count and latest trade date.
+    m2 = manifest_dir / "date=2026-12-22.json"
+    m2.write_text('{"trade_date":"2026-12-22"}\n', encoding="utf-8")
+    fp3 = au._finmind_gate_store_fingerprint(store_root)
+    st_m2 = m2.stat()
+    assert fp3 != fp2
+    assert fp3[1] == (
+        2,
+        "2026-12-22",
+        max(st_m1_updated.st_mtime_ns, st_m2.st_mtime_ns),
+        st_m1_updated.st_size + st_m2.st_size,
+    )

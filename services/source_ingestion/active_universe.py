@@ -391,27 +391,30 @@ def _finmind_gate_store_fingerprint(root_path: Path) -> tuple[Any, ...]:
     except OSError:
         listing_fp = None
 
-    manifest_fp: tuple[int, str, int] | None = None
-    manifest_dir = root_path / "daily_bars" / "_manifest"
+    manifest_fp: tuple[int, str, int, int] | None = None
+    reader = None
     try:
-        if manifest_dir.is_dir():
-            count = 0
-            max_name = ""
+        from .daily_bars_reader import DailyBarsReader
+
+        reader = DailyBarsReader(root_path)
+        if reader.manifest_dir.is_dir():
+            dates = reader.trade_dates()
             max_mtime_ns = 0
-            with os.scandir(manifest_dir) as it:
-                for entry in it:
-                    count += 1
-                    if entry.name > max_name:
-                        max_name = entry.name
-                    try:
-                        mtime_ns = entry.stat().st_mtime_ns
-                    except OSError:
-                        mtime_ns = 0
-                    if mtime_ns > max_mtime_ns:
-                        max_mtime_ns = mtime_ns
-            manifest_fp = (count, max_name, max_mtime_ns)
-    except OSError:
+            total_size = 0
+            for trade_date in dates:
+                try:
+                    st = (reader.manifest_dir / f"date={trade_date}.json").stat()
+                    if st.st_mtime_ns > max_mtime_ns:
+                        max_mtime_ns = st.st_mtime_ns
+                    total_size += st.st_size
+                except OSError:
+                    pass
+            manifest_fp = (len(dates), dates[-1] if dates else "", max_mtime_ns, total_size)
+    except (ImportError, OSError):
         manifest_fp = None
+    finally:
+        if reader is not None:
+            reader._pool.shutdown(wait=False)
 
     return (listing_fp, manifest_fp)
 
