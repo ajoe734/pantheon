@@ -89,19 +89,47 @@ def _spider(pages):
 def test_every_symbol_is_kept_with_each_investor_column(page):
     rows = parse_tpex_institutional_payload(page, DAY)
     assert {r["symbol"]: tuple(r[k] for k in NET_KEYS) for r in rows} == EXPECTED
+    assert {r["foreign_dealer_net_shares"] for r in rows} == {0}
     assert [r["symbol"] for r in rows] == [r[0] for r in OFFICIAL_ROWS]
     assert {(r["dataset"], r["exchange"], r["trade_date"]) for r in rows} == {("tw_institutional_flow", "TPEX", DAY)}
     assert rows[5]["security_name"] == "合騏*"
 
 
-def test_foreign_dealer_shares_count_as_foreign_but_not_in_the_total(page):
-    # Altered row: every official row read so far has zero foreign-dealer shares. The page note says
-    # they are already in the dealer figures and are left out of the three-institution total.
+def test_foreign_net_excludes_foreign_dealer_shares_which_are_kept_apart(page):
+    # Altered row: every official row read so far has zero foreign-dealer shares. The page's combined
+    # foreign group (-45,000 here) is not stored; its two parts are.
     row = page["tables"][0]["data"][5]
     row[5:8] = ["3,000", "1,000", "2,000"]
     row[8:11] = ["12,000", "57,000", "-45,000"]
     got = parse_tpex_institutional_payload(page, DAY)[5]
-    assert (got["foreign_net_shares"], got["total_institutional_net_shares"]) == (-45000, -47000)
+    assert (got["foreign_net_shares"], got["foreign_dealer_net_shares"]) == (-47000, 2000)
+    assert got["total_institutional_net_shares"] == -47000
+
+
+def _with_foreign_dealer_trades(page):
+    """Altered 3105 row, not official data: a foreign dealer buys 3,000 and sells 1,000.
+
+    The page note says these shares are already in the dealer figures, so the dealer (proprietary),
+    dealer and three-institution columns move with them.
+    """
+    page["tables"][0]["data"][4][5:] = [
+        "3,000", "1,000", "2,000",
+        "24,856,548", "17,274,877", "7,581,671",
+        "1,252,000", "0", "1,252,000",
+        "1,116,770", "770,647", "346,123",
+        "489,995", "224,296", "265,699",
+        "1,606,765", "994,943", "611,822",
+        "9,443,493",
+    ]
+    return page
+
+
+def test_foreign_trust_and_dealer_add_up_to_the_total_with_foreign_dealer_trades(page):
+    got = parse_tpex_institutional_payload(_with_foreign_dealer_trades(page), DAY)[4]
+    assert tuple(got[k] for k in NET_KEYS) == (7579671, 1252000, 611822, 9443493)
+    assert got["foreign_dealer_net_shares"] == 2000
+    assert (got["foreign_net_shares"] + got["investment_trust_net_shares"] + got["dealer_net_shares"]
+            == got["total_institutional_net_shares"])
 
 
 def test_official_empty_page_is_an_empty_list():
@@ -186,6 +214,14 @@ def test_one_request_returns_the_whole_market(page):
         assert raw["data"] == [next(r for r in OFFICIAL_ROWS if r[0] == row["symbol"])]
         assert raw["fields"] == OFFICIAL_FIELDS
     assert spider.no_data_confirmed is False and spider.no_data_dates == []
+
+
+def test_item_carries_foreign_dealer_shares_apart_from_foreign(page):
+    spider, _, _ = _spider({DAY: _with_foreign_dealer_trades(page)})
+    item = spider.collect(dates=[DAY], fetched_at=FETCHED)[4]
+    for key, value in {**dict(zip(NET_KEYS, (7579671, 1252000, 611822, 9443493))), "foreign_dealer_net_shares": 2000}.items():
+        assert item.metrics[key] == item.extra_fields[key] == value
+    assert "foreign=7579671, trust=1252000, dealer=611822, total=9443493" in item.text
 
 
 @pytest.mark.parametrize("fetched,published", [
