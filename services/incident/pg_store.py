@@ -143,7 +143,7 @@ class PostgresIncidentStore(IncidentStore):
         "payload ->> 'incident_id', payload ->> 'binding_id', "
         "payload ->> 'deployment_plan_id', payload ->> 'persona_capital_binding_id', "
         "payload ->> 'incident_cluster_id', payload ->> 'artifact_id', "
-        "payload ->> 'runtime_id', "
+        "payload ->> 'runtime_id', payload ->> 'tenant_id', "
         "CASE WHEN payload ->> 'binding_id' LIKE 'infra-subject-%' "
         "OR payload ->> 'incident_id' LIKE 'agent-%' "
         "THEN payload ->> 'incident_evidence_summary' END"
@@ -151,7 +151,7 @@ class PostgresIncidentStore(IncidentStore):
     _PM_INDEX_FIELDS = (
         "postmortem_id", "status", "created_at", "incident_id", "binding_id",
         "deployment_plan_id", "persona_capital_binding_id",
-        "incident_cluster_id", "artifact_id", "runtime_id",
+        "incident_cluster_id", "artifact_id", "runtime_id", "tenant_id",
         "incident_evidence_summary",
     )
 
@@ -167,6 +167,7 @@ class PostgresIncidentStore(IncidentStore):
         offset: int = 0,
         limit: Optional[int] = None,
         q_sql_needle: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> tuple:
         """Exact ``(page, total, hidden_infrastructure_count)`` without loading
         every payload and without HISTORY_READ_ROW_CAP.
@@ -199,7 +200,7 @@ class PostgresIncidentStore(IncidentStore):
         page, total, hidden = page_postmortem_index(
             index_rows, incident_id=incident_id, binding_id=binding_id,
             statuses=statuses, hide_infrastructure=hide_infrastructure,
-            offset=offset, limit=limit,
+            offset=offset, limit=limit, tenant_id=tenant_id,
         )
         pms: list[Postmortem] = []
         for row in page:

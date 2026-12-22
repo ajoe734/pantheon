@@ -926,3 +926,87 @@ def test_total_exact_at_6000_rows_json_backend():
     assert b["total"] == 6000
     b = client.get("/api/postmortems", params={"page_size": 200}).json()
     assert b["total"] == 300 and b["hidden_infrastructure_count"] == 5700
+
+
+# ---------------------------------------------------------------------------
+# Tenant scope and read authorization
+# ---------------------------------------------------------------------------
+
+_TENANT_SECRET = "postmortems-tenant-scope-secret-0123456789"
+
+
+def _tenant_headers(tenant: str, roles=("viewer",)):
+    import time
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "reader", "roles": list(roles), "tenant_id": tenant, "iat": now, "exp": now + 3600,
+         "iss": "pm-test", "aud": "pm-test"},
+        secret=_TENANT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
+
+
+@pytest.fixture
+def strict_auth(monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_SECRET", _TENANT_SECRET)
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_ISSUER", "pm-test")
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_AUDIENCE", "pm-test")
+
+
+def _seed_tenant_postmortems():
+    ids = {}
+    for tenant, inc_id in (("tenant-a", "inc-ta-1"), ("tenant-a", "inc-ta-2"), ("tenant-b", "inc-tb-1")):
+        _seed_incident(inc_id)
+        payload = {**_PM_PAYLOAD, "postmortem_id": "pm-" + inc_id, "incident_id": inc_id}
+        r = client.post("/api/postmortems", json=payload, headers=_tenant_headers(tenant, ("operator",)))
+        assert r.status_code == 201, r.text
+        assert r.json()["tenant_id"] == tenant
+        ids[inc_id] = payload["postmortem_id"]
+    # A legacy, unstamped record belongs to no tenant.
+    _seed_incident("inc-legacy")
+    assert client.post("/api/postmortems", json={**_PM_PAYLOAD, "postmortem_id": "pm-legacy",
+                                                 "incident_id": "inc-legacy"}).status_code == 201
+    return ids
+
+
+def test_tenant_reads_are_isolated_and_marked(strict_auth):
+    ids = _seed_tenant_postmortems()
+
+    a = client.get("/api/postmortems?page_size=50", headers=_tenant_headers("tenant-a"))
+    assert a.status_code == 200
+    assert {i["postmortem_id"] for i in a.json()["items"]} == {ids["inc-ta-1"], ids["inc-ta-2"]}
+    assert a.json()["total"] == 2 == int(a.headers["X-Total-Count"])
+    assert a.json()["tenant_id"] == "tenant-a"
+    assert {i["tenant_id"] for i in a.json()["items"]} == {"tenant-a"}
+
+    b = client.get("/api/postmortems", headers=_tenant_headers("tenant-b"))
+    assert [p["postmortem_id"] for p in b.json()] == [ids["inc-tb-1"]]
+    assert b.headers["X-Total-Count"] == "1"
+
+    # Cross-tenant by id, by incident and via operator payload are not found / empty.
+    assert client.get(f"/api/postmortems/{ids['inc-ta-1']}", headers=_tenant_headers("tenant-b")).status_code == 404
+    assert client.get(f"/api/postmortems/{ids['inc-ta-1']}/operator-payload",
+                      headers=_tenant_headers("tenant-b")).status_code == 404
+    assert client.get("/api/incidents/inc-ta-1/postmortem", headers=_tenant_headers("tenant-b")).json() is None
+    assert client.get(f"/api/postmortems/{ids['inc-ta-1']}", headers=_tenant_headers("tenant-a")).status_code == 200
+    # Unstamped legacy rows are invisible to every tenant.
+    assert client.get("/api/postmortems/pm-legacy", headers=_tenant_headers("tenant-a")).status_code == 404
+
+    # X-Tenant-Id cannot override the authenticated tenant claim.
+    forged = {**_tenant_headers("tenant-b"), "X-Tenant-Id": "tenant-a"}
+    assert client.get("/api/postmortems", headers=forged).status_code == 403
+    assert client.get("/api/postmortems", headers={"Authorization": "Bearer x", "X-Tenant-Id": "tenant-a"}).status_code == 401
+    assert client.get("/api/postmortems", headers={"Authorization": "Bearer nope.bad.sig",
+                                                   "X-Tenant-Id": "tenant-a"}).status_code == 401
+
+
+def test_read_auth_required_refuses_anonymous_reads(strict_auth, monkeypatch):
+    _seed_tenant_postmortems()
+    assert client.get("/api/postmortems").status_code == 200  # legacy default keeps in-cluster callers working
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "required")
+    assert client.get("/api/postmortems").status_code == 401
+    assert client.get("/api/postmortems/pm-legacy").status_code == 401
+    assert client.get("/api/postmortems", headers=_tenant_headers("tenant-a")).status_code == 200

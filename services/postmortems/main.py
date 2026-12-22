@@ -71,7 +71,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import Body, FastAPI, Header, HTTPException, Query, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Response
+from services.deployment.auth import AuthError, TenantBoundaryError, authenticate_tenant
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
 import asyncio
@@ -256,15 +257,72 @@ def _to_response(pm: Postmortem) -> PostmortemResponse:
     return PostmortemResponse(**d)
 
 
-def _get_or_404(postmortem_id: str) -> Postmortem:
+
+# ---------------------------------------------------------------------------
+# Tenant scope and read authorization
+# ---------------------------------------------------------------------------
+
+_READ_ROLES = (
+    "viewer", "view_only", "reviewer", "operator", "approver", "admin", "governance_reviewer",
+    "risk_owner", "governance_committee", "automated_gate", "service", "deployment_consumer", "runtime_writer",
+)
+
+
+def _read_auth_required() -> bool:
+    return os.getenv("POSTMORTEMS_READ_AUTH", "").strip().lower() in {"required", "token", "strict", "true", "1"}
+
+
+def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str]) -> str:
+    try:
+        return authenticate_tenant(
+            authorization=authorization,
+            tenant_id=x_tenant_id,
+            service_prefix="POSTMORTEMS",
+            required_roles=_READ_ROLES,
+        ).tenant_id
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except TenantBoundaryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+def read_tenant(
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
+) -> Optional[str]:
+    """The verified tenant a read is scoped to.
+
+    A bearer always engages verification and scoping: the caller then sees only
+    postmortems stamped with its tenant. Anonymous reads are refused when ``POSTMORTEMS_READ_AUTH=required``;
+    otherwise they keep the legacy unscoped behavior for in-cluster callers that predate tenant scoping.
+    """
+    if authorization is None:
+        if _read_auth_required():
+            raise HTTPException(status_code=401, detail="Unauthorized: missing Bearer token")
+        return None  # an unverified X-Tenant-Id alone never scopes (or attests) anything
+    return _verified_tenant(authorization, x_tenant_id)
+
+
+def _write_tenant(authorization: Optional[str], x_tenant_id: Optional[str]) -> Optional[str]:
+    """Stamp new records with the verified writer tenant; anonymous writers (legacy) stamp nothing."""
+    if authorization is None:
+        return None
+    return _verified_tenant(authorization, x_tenant_id)
+
+
+def _visible(pm: Postmortem, tenant: Optional[str]) -> bool:
+    return tenant is None or getattr(pm, "tenant_id", None) == tenant
+
+
+def _get_or_404(postmortem_id: str, tenant: Optional[str] = None) -> Postmortem:
     pm = store.get_postmortem(postmortem_id)
-    if pm is None:
+    if pm is None or not _visible(pm, tenant):
         raise HTTPException(status_code=404, detail=f"Postmortem '{postmortem_id}' not found")
     return pm
 
 
-def _get_incident_for_postmortem_or_404(postmortem_id: str) -> IncidentCase:
-    pm = _get_or_404(postmortem_id)
+def _get_incident_for_postmortem_or_404(postmortem_id: str, tenant: Optional[str] = None) -> IncidentCase:
+    pm = _get_or_404(postmortem_id, tenant)
     incident = store.get_incident(pm.incident_id)
     if incident is None:
         raise HTTPException(
@@ -287,7 +345,11 @@ def _get_incident_for_postmortem_or_404(postmortem_id: str) -> IncidentCase:
     status_code=201,
     summary="Create a new Postmortem",
 )
-def create_postmortem(body: CreatePostmortemRequest) -> PostmortemResponse:
+def create_postmortem(
+    body: CreatePostmortemRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
+) -> PostmortemResponse:
     """Create a new Postmortem for an IncidentCase.
 
     Referential integrity rules (INC-001):
@@ -298,6 +360,7 @@ def create_postmortem(body: CreatePostmortemRequest) -> PostmortemResponse:
 
     Write authority: Incident domain only.
     """
+    writer_tenant = _write_tenant(authorization, x_tenant_id)
     postmortem_id = body.postmortem_id or f"pm-{uuid.uuid4().hex[:12]}"
     if store.get_postmortem(postmortem_id) is not None:
         raise HTTPException(status_code=409, detail=f"Postmortem '{postmortem_id}' already exists")
@@ -328,6 +391,7 @@ def create_postmortem(body: CreatePostmortemRequest) -> PostmortemResponse:
             incident_cluster_id=body.incident_cluster_id,
             incident_evidence_summary=body.incident_evidence_summary,
             lineage_ref=body.lineage_ref,
+            tenant_id=writer_tenant,
         )
     except (IncidentError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -384,6 +448,8 @@ def _is_skipped_infrastructure_incident(incident: Optional[IncidentCase]) -> boo
 def consume_resolved_incident(
     response: Response,
     body: Dict[str, Any] = Body(...),
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
 ) -> Any:
     """Create or refresh a draft Postmortem from a resolved IncidentCase.
 
@@ -466,7 +532,11 @@ def consume_resolved_incident(
                 "incident_id": plain_id,
             }
 
-    consumer = ResolvedIncidentPostmortemDraftConsumer(incident_store=store)
+    # Incidents carry no tenant: stamp the verified writer, else the deployment's single configured tenant.
+    draft_tenant = _write_tenant(authorization, x_tenant_id) or (
+        os.getenv("POSTMORTEMS_DEFAULT_TENANT_ID", "").strip() or None
+    )
+    consumer = ResolvedIncidentPostmortemDraftConsumer(incident_store=store, tenant_id=draft_tenant)
     try:
         result = consumer.consume(body)
     except PostmortemDraftConsumerRetryableError as exc:
@@ -565,6 +635,7 @@ def list_postmortems(
         False,
         description="Include draft infrastructure/monitor-agent postmortems (hidden by default)",
     ),
+    tenant: Optional[str] = Depends(read_tenant),
 ) -> Any:
     """List Postmortems with optional filters and bounded paging.  Most-recent first.
 
@@ -606,7 +677,10 @@ def list_postmortems(
         hide_infrastructure=hide_infrastructure,
         offset=start,
         limit=effective_page_size,
+        tenant_id=tenant,
     )
+    if tenant is not None:
+        response.headers["X-Tenant-Id"] = tenant
     response.headers["X-Total-Count"] = str(total)
     response.headers["X-Hidden-Infrastructure-Count"] = str(hidden_infrastructure_count)
 
@@ -619,10 +693,15 @@ def list_postmortems(
             (_to_response(p).model_dump() if isinstance(p, Postmortem) else PostmortemResponse(**p).model_dump())
             for p in page_slice
         ]
+        if tenant is None:
+            # Legacy unscoped read: no tenant attestation on the page or its rows.
+            for item in items:
+                item.pop("tenant_id", None)
         return {
             "items": items,
             "data": items,
             "total": total,
+            **({"tenant_id": tenant} if tenant is not None else {}),
             "hidden_infrastructure_count": hidden_infrastructure_count,
             "page_size": effective_page_size,
             "next_page_token": next_page_token,
@@ -641,8 +720,10 @@ def list_postmortems(
     response_model=PostmortemResponse,
     summary="Get a single Postmortem",
 )
-def get_postmortem(postmortem_id: str) -> PostmortemResponse:
-    return _to_response(_get_or_404(postmortem_id))
+def get_postmortem(
+    postmortem_id: str, tenant: Optional[str] = Depends(read_tenant)
+) -> PostmortemResponse:
+    return _to_response(_get_or_404(postmortem_id, tenant))
 
 
 @app.get(
@@ -650,10 +731,12 @@ def get_postmortem(postmortem_id: str) -> PostmortemResponse:
     response_model=OperatorPostmortemPayload,
     summary="Operator payload: enriched postmortem view with incident context",
 )
-def get_operator_payload(postmortem_id: str) -> OperatorPostmortemPayload:
+def get_operator_payload(
+    postmortem_id: str, tenant: Optional[str] = Depends(read_tenant)
+) -> OperatorPostmortemPayload:
     """Return a postmortem payload shaped for operator post-incident review."""
-    pm = _get_or_404(postmortem_id)
-    incident = _get_incident_for_postmortem_or_404(postmortem_id)
+    pm = _get_or_404(postmortem_id, tenant)
+    incident = _get_incident_for_postmortem_or_404(postmortem_id, tenant)
 
     pm_dict = pm.to_dict()
     for list_field in (
@@ -1146,14 +1229,16 @@ def link_evolution_decision(
     response_model=Optional[PostmortemResponse],
     summary="Find the postmortem for an incident (at most one)",
 )
-def get_postmortem_for_incident(incident_id: str) -> Optional[PostmortemResponse]:
+def get_postmortem_for_incident(
+    incident_id: str, tenant: Optional[str] = Depends(read_tenant)
+) -> Optional[PostmortemResponse]:
     """Return the Postmortem associated with an IncidentCase, or null.
 
     At most one Postmortem may exist per incident.  Returns HTTP 200 with
     null body when no postmortem exists yet.
     """
     pm = store.find_postmortem_for_incident(incident_id)
-    if pm is None:
+    if pm is None or not _visible(pm, tenant):
         return None
     return _to_response(pm)
 
