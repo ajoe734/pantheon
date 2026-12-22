@@ -6,7 +6,7 @@
   "reviewer": "Antigravity2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "ad33375f7219a3df06886d90bc21fe2b8007769b",
+  "base_commit": "e2613978e45266a4b38f8fafc4ce370553e89299",
   "code_commit": "dd6bc8e4b9e9abe24cb325e272e276bff0be4890",
   "hosted_reads": false,
   "hosted_writes": false,
@@ -85,7 +85,7 @@
     "required_suites": {
       "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_feature_catalogue.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_screen_survivorship_gate_integration.py",
       "interpreter": "the worker test python (numpy, vectorbt, pyarrow installed)",
-      "result": "150 passed, exit 0"
+      "result": "150 passed, exit 0; repeated with the same result after merging the base_commit"
     },
     "consumers": {
       "suites": "scripts/test_cleanup_market_run_files.py, research test_candidate_pool_parity and test_governed_market_dataset, registry test_sector_features, source_ingestion test_tw_suspension_holidays_intake",
@@ -121,6 +121,6 @@
     "That client's timeout is 30 s. A first flow request measured 17 to 33 s after the bars were cached, so a client that sends symbols needs a longer timeout or a warmed cache.",
     "The card gate (services/research/template_demand_search.py) does not attach flows.",
     "With PANTHEON_KEYED_DATASET_READER=keyed (not the default) the keyed store holds one version per row with its capture time, so corrected times are not seen there.",
-    "foreign_net_shares differs in definition between collector and official rows (foreign dealers), as recorded in DEV-2. If both are stored for one day with different values, they appear as revisions."
+    "foreign_net_shares of the TWSE collector includes foreign dealers and the official TWSE rows exclude them, as recorded in DEV-2. If both are stored for one day with different values, they appear as revisions."
   ]
 }
