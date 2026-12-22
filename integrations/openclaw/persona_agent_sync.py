@@ -516,6 +516,20 @@ def assert_persona_research_readonly_tool_profile(profile: Mapping[str, Any]) ->
         raise ValueError("persona_research_readonly_tool_profile_exec_not_denied")
 
 
+def unpinned_v3_baseline(revision: Mapping[str, Any]) -> set[str]:
+    """Identify baseline tools in a full v3 profile diff, excluding real grant pins."""
+    grants = revision.get("active_grants")
+    delta = revision.get("approved_delta")
+    pins = delta.get("tool_pins") if isinstance(delta, Mapping) else None
+    if not isinstance(grants, Mapping) or not isinstance(pins, Mapping):
+        return set()
+    allowed = set(revision.get("allowed_tools") or [])
+    baseline = set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"])
+    if not baseline <= allowed or revision.get("tool_search") != {"mode": "tools"}:
+        return set()
+    return baseline.difference(PERSONA_AGENT_TOOL_PROFILE["allow"], grants, pins, revision.get("denied_tools") or [])
+
+
 def persona_native_v3_rollback_active() -> bool:
     """Single documented rollback switch: set PANTHEON_PERSONA_NATIVE_V3_ENABLED=false to revert to v2."""
     raw = os.getenv(ENV_PERSONA_NATIVE_V3_ENABLED, "true").strip().lower()
