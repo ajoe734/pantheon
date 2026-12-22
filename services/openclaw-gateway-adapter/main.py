@@ -150,6 +150,7 @@ from integrations.openclaw.persona_agent_sync import (
     gateway_model_registry,
     merge_agent_governance_metadata,
     readback_agent_tool_profile,
+    reconcile_pool_default_model_chain,
     readback_agent_tool_profile_from_agents,
     research_child_agent_id,
     resolve_persona_ensure_runtime_policy,
@@ -4751,6 +4752,38 @@ def ensure_trading_persona_agent(
             "agent": agent,
         },
     )
+
+
+# Total time one reconcile may spend on Persona owner reads (each read is capped at 10 s) while it holds the
+# registry lock; agents left over are reported unresolved.
+_PERSONA_CHAIN_OWNER_READ_BUDGET_SECONDS = 60.0
+
+
+@app.post("/api/openclaw-adapter/agents/persona/model-chain/reconcile")
+def reconcile_persona_model_chain_http() -> JSONResponse:
+    """Post-configure: move pool_default persona agents (and research children) onto the Gateway's chain."""
+    from consult_agent_provisioning import _persona_record
+
+    try:
+        with _agent_registry_lock():
+            deadline = time.monotonic() + _PERSONA_CHAIN_OWNER_READ_BUDGET_SECONDS
+
+            def read_persona(tenant_id: str, persona_id: str) -> Dict[str, Any]:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("persona_owner_read_budget_exhausted")
+                return _persona_record(tenant_id, persona_id)
+
+            receipt = reconcile_pool_default_model_chain(_gateway_state_agent_runner, read_persona)
+        for row in receipt["agents"]:
+            if row["result"] == "updated":
+                _PERSONA_TOOL_BROKER.invalidate_registry_cache(row["agent_id"])
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=503,
+            content={"status": "upstream_unavailable", "error_code": "OPENCLAW_PERSONA_MODEL_CHAIN_RECONCILE_FAILED",
+                     "message": str(exc)[:300]},
+        )
+    return JSONResponse(status_code=200, content={"status": receipt["status"], "receipt": receipt})
 
 
 class OpenClawPersonaToolProfileSyncRequest(BaseModel):

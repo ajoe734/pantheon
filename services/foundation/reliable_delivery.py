@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import uuid
 from contextlib import contextmanager
@@ -60,6 +61,32 @@ def _parse_time(value: str | datetime | None) -> datetime | None:
 
 
 _STALE_TEMP_HEX = re.compile(r"^[0-9a-f]{8,32}$")
+_STALE_TEMP_NAMED = re.compile(r"^[a-z0-9_]{8}$")
+
+
+def _is_stale_temp_candidate(
+    name: str,
+    candidate: str,
+    legacy_names: tuple[str, ...] = (),
+) -> bool:
+    """Return True when ``candidate`` is a temp sibling belonging to ``name``."""
+
+    if candidate == name or not (candidate.endswith(".tmp") or candidate in legacy_names):
+        return False
+    deterministic = (f"{name}.tmp", f".{name}.tmp", *legacy_names)
+    if candidate in deterministic:
+        return True
+    stem = candidate[: -len(".tmp")] if candidate.endswith(".tmp") else candidate
+    for base in (name, f".{name}"):
+        prefix = f"{base}."
+        if not stem.startswith(prefix):
+            continue
+        parts = stem[len(prefix):].split(".")
+        if (_STALE_TEMP_HEX.match(parts[-1]) or _STALE_TEMP_NAMED.match(parts[-1])) and (
+            len(parts) == 1 or (len(parts) == 2 and parts[0].isdigit())
+        ):
+            return True
+    return False
 
 
 def atomic_temp_path(target: str | Path) -> Path:
@@ -102,7 +129,6 @@ def sweep_stale_temp_siblings(
     except OSError:
         return removed
     name = target.name
-    deterministic = (f"{name}.tmp", f".{name}.tmp", *legacy_names)
     target_mtime_ns: int | None = None
     if keep_newer:
         try:
@@ -110,50 +136,108 @@ def sweep_stale_temp_siblings(
         except OSError:
             target_mtime_ns = None
     for entry in entries:
-        candidate = entry.name
-        if candidate == name or not (candidate.endswith(".tmp") or candidate in legacy_names):
+        if not _is_stale_temp_candidate(name, entry.name, legacy_names):
             continue
-        stem = candidate[: -len(".tmp")] if candidate.endswith(".tmp") else candidate
-        match = candidate in deterministic
-        if not match:
-            for base in (name, f".{name}"):
-                prefix = f"{base}."
-                if not stem.startswith(prefix):
-                    continue
-                middle = stem[len(prefix):]
-                parts = middle.split(".")
-                if _STALE_TEMP_HEX.match(parts[-1]) and (
-                    len(parts) == 1 or (len(parts) == 2 and parts[0].isdigit())
-                ):
-                    match = True
-                    break
-        if not match or not entry.is_file(follow_symlinks=False):
+        if not entry.is_file(follow_symlinks=False):
             continue
-        if keep_newer:
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if target_mtime_ns is None or info.st_mtime_ns > target_mtime_ns:
-                path = Path(entry.path)
-                if kept is not None:
-                    kept.append(path)
-                key = (entry.path, info.st_mtime_ns, info.st_size)
-                if key not in _KEPT_TEMP_REPORTED:
-                    _KEPT_TEMP_REPORTED.add(key)
-                    _LOG.warning(
-                        "kept temp file newer than %s: %s (%d bytes)",
-                        target,
-                        entry.path,
-                        info.st_size,
-                    )
-                continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if keep_newer and (target_mtime_ns is None or info.st_mtime_ns > target_mtime_ns):
+            path = Path(entry.path)
+            if kept is not None:
+                kept.append(path)
+            key = (entry.path, info.st_mtime_ns, info.st_size)
+            if key not in _KEPT_TEMP_REPORTED:
+                _KEPT_TEMP_REPORTED.add(key)
+                _LOG.warning(
+                    "kept temp file newer than %s: %s (%d bytes)",
+                    target,
+                    entry.path,
+                    info.st_size,
+                )
+            continue
         try:
             os.unlink(entry.path)
             removed.append(Path(entry.path))
+            _LOG.warning(
+                "removed stale temp file for %s: %s (%d bytes)",
+                target,
+                entry.path,
+                info.st_size,
+            )
         except OSError:
             continue
     return removed
+
+
+def sweep_locked_stale_temp_siblings(
+    target: str | Path,
+    *,
+    lock_path: str | Path | None = None,
+    keep_newer: bool = True,
+    kept: list[Path] | None = None,
+    legacy_names: tuple[str, ...] = (),
+    nonblocking: bool = False,
+) -> list[Path]:
+    """Sweep stale temp siblings of ``target`` while holding its exclusive lock.
+
+    Returns immediately without creating or opening ``lock_path`` when no
+    matching regular non-symlink temp sibling exists.
+    """
+
+    target = Path(target)
+    try:
+        entries = list(os.scandir(target.parent))
+    except OSError:
+        return []
+    has_candidate = False
+    for entry in entries:
+        if not _is_stale_temp_candidate(target.name, entry.name, legacy_names):
+            continue
+        try:
+            if entry.is_file(follow_symlinks=False):
+                has_candidate = True
+                break
+        except OSError:
+            continue
+    if not has_candidate:
+        return []
+    effective_lock = (
+        Path(lock_path)
+        if lock_path is not None
+        else target.with_name(f".{target.name}.lock")
+    )
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(effective_lock, open_flags, 0o600)
+    except OSError:
+        return []
+    try:
+        if fcntl is not None:
+            mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+            try:
+                fcntl.flock(descriptor, mode)
+            except OSError:
+                return []
+        try:
+            return sweep_stale_temp_siblings(
+                target,
+                keep_newer=keep_newer,
+                kept=kept,
+                legacy_names=legacy_names,
+            )
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        os.close(descriptor)
 
 
 def atomic_write_text(target: str | Path, text: str, *, encoding: str = "utf-8") -> None:
@@ -361,12 +445,18 @@ def build_record_store(
         raise ValueError("delivery store backend must be json or postgres")
     if not dsn:
         raise ValueError("DSN required for postgres delivery store")
-    return PostgresJsonOwnerStore(
+    store = PostgresJsonOwnerStore(
         dsn=dsn,
         table=table_name,
         owner_service=owner_service,
         bootstrap=True,
     )
+    if json_path:
+        try:
+            sweep_locked_stale_temp_siblings(json_path, keep_newer=True)
+        except OSError:
+            pass
+    return store
 
 
 @dataclass(frozen=True)

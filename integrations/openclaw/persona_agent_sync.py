@@ -1346,6 +1346,131 @@ def _reconcile_agent_model_policy(
     return None
 
 
+PersonaOwnerReader = Callable[[str, str], Mapping[str, Any]]  # (tenant_id, persona_id) -> owner record
+
+
+def _is_unrecorded_persona_agent(agent: Mapping[str, Any]) -> bool:
+    """An agent in its own persona workspace with its own model but no governance record.
+
+    Service, consultation and opinion agents (deny-all) and Agora servants are not trading persona agents.
+    """
+    agent_id = str(agent.get("id") or "")
+    tools = agent.get("tools") if isinstance(agent.get("tools"), Mapping) else {}
+    return bool(
+        agent_id
+        and str(agent.get("workspace") or "").rstrip("/") in {
+            f"{PERSONA_WORKSPACE_ROOT}/{agent_id}", f"{PERSONA_WORKSPACE_ROOT}/research-child/{agent_id}"}
+        and _agent_model(agent)
+        and "*" not in (tools.get("deny") or [])
+        and not agent_id.startswith("agora-servant-")
+    )
+
+
+def _current_routing_mode(
+    agent_id: str, record: Mapping[str, Any], read_persona: PersonaOwnerReader,
+    chain: Sequence[str], models: Optional[Mapping[str, Any]],
+) -> str:
+    """Routing mode the next ensure would use, from the Persona owner's current record.
+
+    A research child has no route policy of its own: the ensure always renders it from the pool default.
+    """
+    if record.get("profile_scope") == "research_child":
+        return "pool_default"
+    tenant_id = str(record.get("tenant_id") or "").strip()
+    if not tenant_id:
+        raise ValueError("tenant_binding_missing")
+    persona = read_persona(tenant_id, agent_id)
+    if not isinstance(persona, Mapping) or _persona_id(persona) != agent_id:
+        raise ValueError("persona_owner_record_mismatch")
+    return _runtime_profile_model(persona, model_chain=chain, provider_pool=models)[2]
+
+
+def reconcile_pool_default_model_chain(run: CliRunner, read_persona: PersonaOwnerReader) -> Dict[str, Any]:
+    """Move every pool_default persona agent (and research child) onto the chain the Gateway serves.
+
+    The Gateway's ``agents.defaults.model`` is the only source of the chain; unreadable means nothing is
+    written. Whether an off-chain agent follows the pool is read from the Persona owner now, never from a
+    cached copy. An agent with its own route policy is left alone; one whose policy cannot be resolved is
+    also left alone and makes the status ``incomplete``. Only ``model`` changes: tools, grants and the
+    governance sidecar (profile revision) are not written. One ``agents.list`` write at most.
+    """
+
+    def _result(status: str, reason: str = "", chain: Sequence[str] = (), rows: Sequence[Dict[str, Any]] = ()):
+        counts: Dict[str, int] = {"updated": 0}
+        for row in rows:
+            counts[row["result"]] = counts.get(row["result"], 0) + 1
+        return {"status": status, "reason": reason, "chain": list(chain), "agents": list(rows), "counts": counts}
+
+    def _read_agents() -> Optional[List[Any]]:
+        proc = run(["openclaw", "config", "get", "agents.list", "--json"])
+        try:
+            agents = json.loads((proc.stdout or "").strip() or "null") if proc.returncode == 0 else None
+        except (TypeError, ValueError):
+            return None
+        return agents if isinstance(agents, list) else None
+
+    with agent_registry_lock():
+        chain, models = gateway_model_registry(run)
+        if not chain:
+            return _result("chain_unreadable", "gateway_default_chain_unreadable")
+        try:
+            primary, fallbacks, *_ = _runtime_profile_model(
+                {"persona_id": "pool-default"}, model_chain=chain, provider_pool=models)
+        except ValueError as exc:
+            return _result("chain_unusable", str(exc)[:300], chain)
+        desired = {"primary": primary, "fallbacks": fallbacks}
+        agents = _read_agents()
+        if agents is None:
+            return _result("agents_unreadable", "agents_list_unreadable", chain)
+        records = load_governance_metadata()["agents"]
+        rows: List[Dict[str, Any]] = []
+        for agent in agents:
+            if not isinstance(agent, dict):
+                continue
+            agent_id = str(agent.get("id") or "")
+            record = records.get(agent_id)
+            if not isinstance(record, Mapping) and not _is_unrecorded_persona_agent(agent):
+                continue
+            row: Dict[str, Any] = {"agent_id": agent_id, "from_primary": _agent_model(agent)[:120]}
+            rows.append(row)
+            if agent.get("model") == desired:
+                row["result"] = "unchanged"
+                continue
+            try:
+                if not isinstance(record, Mapping):
+                    raise ValueError("governance_record_missing")
+                mode = _current_routing_mode(agent_id, record, read_persona, chain, models)
+            except Exception as exc:  # noqa: BLE001 - one unresolved agent never blocks the others
+                code = getattr(exc, "code", None)
+                row.update(result="unresolved", reason=(
+                    f"persona_owner_http_{code}" if code else f"{type(exc).__name__}:{exc}")[:200])
+                continue
+            if mode != "pool_default":
+                row.update(result="skipped_own_route_policy", routing_mode=mode)
+                continue
+            agent["model"] = json.loads(json.dumps(desired))
+            row.update(result="updated", to_primary=primary[:120])
+        moved = {row["agent_id"] for row in rows if row["result"] == "updated"}
+        if moved:
+            write = run([
+                "openclaw", "config", "set", "agents.list",
+                json.dumps(agents, sort_keys=True, separators=(",", ":")),
+                "--strict-json", "--replace",
+            ])
+            live = {str(a.get("id") or ""): a.get("model") for a in _read_agents() or [] if isinstance(a, dict)}
+            missed = {agent_id for agent_id in moved if live.get(agent_id) != desired}
+            if write.returncode != 0 or missed:
+                for row in rows:
+                    if row["agent_id"] in missed:
+                        row["result"] = "write_failed"
+                return _result("write_failed", (write.stderr or write.stdout or "agents.list readback mismatch")[:300],
+                               chain, rows)
+        unresolved = sum(row["result"] == "unresolved" for row in rows)
+        if unresolved:
+            return _result("incomplete", f"{unresolved}_agents_off_chain_unresolved", chain, rows)
+        return _result("ok", "", chain, rows)
+
+
 def gateway_model_registry(run: CliRunner) -> tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
     """(default chain, registered models) as the gateway reports them at sync time.
 

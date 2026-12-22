@@ -236,17 +236,320 @@ if [ -n "$mount_candidates" ]; then
     echo "@@scan"
     timeout -k 2 "$budget" docker exec "$c" sh -c '
       m="$1"; c="$2"
+      [ "$m" = "/" ] || m="${m%/}"
       [ -e "$m" ] && [ ! -L "$m" ] || exit 2
       if [ -d "$m" ]; then
         [ -r "$m" ] && [ -x "$m" ] || exit 13
       fi
+      mds="$m/market_data_store"
+      tab="$(printf "\t")"
+      fmt="${c}${tab}%s${tab}%Y${tab}%n${tab}%d${tab}%i"
+      has_mds=0
+      if [ -d "$mds" ] && [ ! -L "$mds" ] && command -v python3 >/dev/null 2>&1; then
+        has_mds=1
+      fi
       find "$m" -maxdepth 0 -ignore_readdir_race -printf "" >/dev/null 2>&1
       find_rc=$?
+      if [ "$has_mds" -eq 1 ]; then
+        if [ "$find_rc" -eq 0 ]; then
+          find "$m" -xdev -ignore_readdir_race \( -path "$mds" -prune \) -o -type f -printf "${c}\t%s\t%T@\t%p\t%D\t%i\n" || exit $?
+        elif [ "$find_rc" -ne 127 ] && command -v find >/dev/null && command -v stat >/dev/null; then
+          find "$m" -xdev \( -path "$mds" -prune \) -o -type f -exec stat -c "$fmt" {} + || exit $?
+        else
+          command -v stat >/dev/null || exit 127
+          device="$(stat -c %d "$m")" || exit 1
+          walk_skip() {
+            [ "$1" != "$mds" ] || return 0
+            [ ! -L "$1" ] || return 0
+            dev="$(stat -c %d "$1")" || exit 1
+            [ "$dev" = "$device" ] || return 0
+            if [ -f "$1" ]; then
+              stat -c "$fmt" "$1" || exit 1
+            elif [ -d "$1" ]; then
+              [ -r "$1" ] && [ -x "$1" ] || exit 13
+              for item in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+                [ -e "$item" ] || continue
+                walk_skip "$item"
+              done
+            fi
+            return 0
+          }
+          walk_skip "$m"
+        fi
+        python3 - "$m" "$mds" "$c" <<\EOF_PY
+import json
+import os
+import re
+import selectors
+import stat
+import sys
+import time
+
+root_path, mds_path, container = sys.argv[1], sys.argv[2], sys.argv[3]
+max_workers = int(sys.argv[4]) if len(sys.argv) > 4 else 4
+now = time.time()
+orphan_age = 86400
+temp_re = re.compile(r"(\.tmp($|[.\-_])|\.tmp[0-9a-z_]*$|\.part(ial)?$|\.new$|(^|/)\.?tmp[0-9a-z_]{4,}[^/]*$)", re.I)
+
+try:
+    root_st = os.lstat(root_path)
+    mds_st = os.lstat(mds_path)
+except PermissionError:
+    sys.exit(13)
+except FileNotFoundError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+
+if not stat.S_ISDIR(mds_st.st_mode) or mds_st.st_dev != root_st.st_dev:
+    sys.exit(0)
+
+root_dev = root_st.st_dev
+is_dir = stat.S_ISDIR
+is_reg = stat.S_ISREG
+re_search = temp_re.search
+
+def walk_subtrees(start_dirs):
+    files = 0
+    total_bytes = 0
+    max_mtime = 0.0
+    orphans = []
+    hardlinks = []
+    stack = list(start_dirs)
+    while stack:
+        current = stack.pop()
+        dir_has_tmp = "tmp" in current.lower()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    mode = st.st_mode
+                    if is_dir(mode):
+                        if st.st_dev == root_dev:
+                            stack.append(entry.path)
+                    elif is_reg(mode):
+                        if st.st_nlink > 1:
+                            hardlinks.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime, entry.path))
+                            continue
+                        if dir_has_tmp:
+                            is_temp = re_search(entry.path) is not None
+                        else:
+                            nl = entry.name.lower()
+                            is_temp = (
+                                ("tmp" in nl or nl.endswith((".part", ".partial", ".new")))
+                                and re_search(entry.path) is not None
+                            )
+                        if is_temp and (now - st.st_mtime) > orphan_age:
+                            orphans.append((st.st_size, st.st_mtime, entry.path, st.st_dev, st.st_ino))
+                        else:
+                            files += 1
+                            total_bytes += st.st_size
+                            if st.st_mtime > max_mtime:
+                                max_mtime = st.st_mtime
+        except FileNotFoundError:
+            continue
+    return files, total_bytes, max_mtime, orphans, hardlinks
+
+top_files = 0
+top_bytes = 0
+top_max_mtime = mds_st.st_mtime
+top_orphans = []
+top_hardlinks = []
+subtrees = []
+frontier = [(mds_path, 0)]
+split_depth = 3
+
+try:
+    while frontier:
+        current, depth = frontier.pop()
+        if depth >= split_depth:
+            subtrees.append(current)
+            continue
+        dir_has_tmp = "tmp" in current.lower()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    mode = st.st_mode
+                    if is_dir(mode):
+                        if st.st_dev == root_dev:
+                            frontier.append((entry.path, depth + 1))
+                    elif is_reg(mode):
+                        if st.st_nlink > 1:
+                            top_hardlinks.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime, entry.path))
+                            continue
+                        if dir_has_tmp:
+                            is_temp = re_search(entry.path) is not None
+                        else:
+                            nl = entry.name.lower()
+                            is_temp = (
+                                ("tmp" in nl or nl.endswith((".part", ".partial", ".new")))
+                                and re_search(entry.path) is not None
+                            )
+                        if is_temp and (now - st.st_mtime) > orphan_age:
+                            top_orphans.append((st.st_size, st.st_mtime, entry.path, st.st_dev, st.st_ino))
+                        else:
+                            top_files += 1
+                            top_bytes += st.st_size
+                            if st.st_mtime > top_max_mtime:
+                                top_max_mtime = st.st_mtime
+        except FileNotFoundError:
+            continue
+
+    if subtrees:
+        subtrees.sort()
+        workers = min(max(1, max_workers), max(1, os.cpu_count() or 1), len(subtrees))
+        fallback_subtrees = []
+        if workers > 1 and hasattr(os, "fork"):
+            sys.stdout.flush()
+            chunks = [subtrees[i::workers] for i in range(workers)]
+            children = {}
+            sel = selectors.DefaultSelector()
+            try:
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    rfd, wfd = os.pipe()
+                    try:
+                        pid = os.fork()
+                    except OSError:
+                        os.close(rfd)
+                        os.close(wfd)
+                        fallback_subtrees.extend(chunk)
+                        continue
+                    if pid == 0:
+                        os.close(rfd)
+                        try:
+                            res = walk_subtrees(chunk)
+                            payload = json.dumps(res, separators=(",", ":")).encode("utf-8")
+                            view = memoryview(payload)
+                            sent = 0
+                            while sent < len(view):
+                                sent += os.write(wfd, view[sent:])
+                            os.close(wfd)
+                            os._exit(0)
+                        except PermissionError:
+                            try:
+                                os.close(wfd)
+                            except OSError:
+                                pass
+                            os._exit(13)
+                        except BaseException:
+                            try:
+                                os.close(wfd)
+                            except OSError:
+                                pass
+                            os._exit(1)
+                    os.close(wfd)
+                    os.set_blocking(rfd, False)
+                    buf = bytearray()
+                    children[pid] = (rfd, buf)
+                    sel.register(rfd, selectors.EVENT_READ, data=buf)
+
+                if fallback_subtrees:
+                    fc, fb, fm, orphans, hls = walk_subtrees(fallback_subtrees)
+                    top_files += fc
+                    top_bytes += fb
+                    if fm > top_max_mtime:
+                        top_max_mtime = fm
+                    if orphans:
+                        top_orphans.extend(orphans)
+                    if hls:
+                        top_hardlinks.extend(hls)
+
+                while sel.get_map():
+                    for key, _ in sel.select():
+                        buf = key.data
+                        try:
+                            chunk_bytes = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if chunk_bytes:
+                            buf.extend(chunk_bytes)
+                        else:
+                            sel.unregister(key.fd)
+                            os.close(key.fd)
+            finally:
+                for fd in list(sel.get_map()):
+                    try:
+                        sel.unregister(fd)
+                        os.close(fd)
+                    except OSError:
+                        pass
+                sel.close()
+
+            exit_error = 0
+            for pid, (_, buf) in children.items():
+                _, status = os.waitpid(pid, 0)
+                if not os.WIFEXITED(status):
+                    exit_error = exit_error or 1
+                else:
+                    code = os.WEXITSTATUS(status)
+                    if code == 13:
+                        exit_error = 13
+                    elif code != 0 and exit_error != 13:
+                        exit_error = 1
+            if exit_error:
+                sys.exit(exit_error)
+            for _, buf in children.values():
+                fc, fb, fm, orphans, hls = json.loads(buf.decode("utf-8"))
+                top_files += fc
+                top_bytes += fb
+                if fm > top_max_mtime:
+                    top_max_mtime = fm
+                if orphans:
+                    top_orphans.extend(orphans)
+                if hls:
+                    top_hardlinks.extend(hls)
+        else:
+            fc, fb, fm, orphans, hls = walk_subtrees(subtrees)
+            top_files += fc
+            top_bytes += fb
+            if fm > top_max_mtime:
+                top_max_mtime = fm
+            if orphans:
+                top_orphans.extend(orphans)
+            if hls:
+                top_hardlinks.extend(hls)
+except PermissionError:
+    sys.exit(13)
+except OSError:
+    sys.exit(1)
+
+if top_hardlinks:
+    seen_hardlinks = set()
+    for dev, ino, size, mtime, path in top_hardlinks:
+        hkey = (dev, ino)
+        if hkey in seen_hardlinks:
+            continue
+        seen_hardlinks.add(hkey)
+        if re_search(path) is not None and (now - mtime) > orphan_age:
+            top_orphans.append((size, mtime, path, dev, ino))
+        else:
+            top_files += 1
+            top_bytes += size
+            if mtime > top_max_mtime:
+                top_max_mtime = mtime
+
+for size, mtime, path, dev, ino in top_orphans:
+    sys.stdout.write(f"{container}\t{size}\t{mtime}\t{path}\t{dev}\t{ino}\n")
+sys.stdout.write(f"@tree\t{container}\t{top_files}\t{top_bytes}\t{top_max_mtime}\t{mds_path}\t{mds_st.st_dev}\t{mds_st.st_ino}\n")
+EOF_PY
+        exit $?
+      fi
       if [ "$find_rc" -eq 0 ]; then
         exec find "$m" -xdev -ignore_readdir_race -type f -printf "${c}\t%s\t%T@\t%p\t%D\t%i\n"
       fi
-      tab="$(printf "\t")"
-      fmt="${c}${tab}%s${tab}%Y${tab}%n${tab}%d${tab}%i"
       command -v stat >/dev/null || exit 127
       if [ "$find_rc" -ne 127 ] && command -v find >/dev/null; then
         exec find "$m" -xdev -type f -exec stat -c "$fmt" {} +
@@ -553,7 +856,11 @@ def parse_mount_errors(lines: list[str]) -> list[dict]:
     return out
 
 
-def mount_findings(mounts: list[dict], mount_errors: list[dict] | None = None) -> tuple[list[dict], dict, list[dict]]:
+def mount_findings(
+    mounts: list[dict],
+    mount_errors: list[dict] | None = None,
+    mount_usage: dict[str, tuple[int, int]] | None = None,
+) -> tuple[list[dict], dict, list[dict]]:
     """Summarize discovered /data mounts and emit red findings for unreadable mounts or discovery errors."""
     by_key: dict[str, list[dict]] = {}
     for m in mounts:
@@ -609,7 +916,7 @@ def mount_findings(mounts: list[dict], mount_errors: list[dict] | None = None) -
                 "severity": "red",
             })
 
-        table.append({
+        row = {
             "mount_key": mkey,
             "mount_type": views[0]["mount_type"],
             "status": status,
@@ -619,7 +926,13 @@ def mount_findings(mounts: list[dict], mount_errors: list[dict] | None = None) -
             "views": len(views),
             "deduplicated_views": len(dedup_views),
             "unreadable_views": len(failed_views),
-        })
+        }
+        if mount_usage is not None:
+            if status == "scanned":
+                row["files"], row["bytes"] = mount_usage.get(mkey, (0, 0))
+            else:
+                row["files"], row["bytes"] = None, None
+        table.append(row)
 
     errors = list(mount_errors or [])
     for err in errors:
@@ -804,8 +1117,49 @@ def parse_collection(raw: str) -> dict:
     files: list[dict] = []
     by_inode: dict[tuple[int, int], dict] = {}
     by_path: dict[str, dict] = {}
+    tree_summaries: list[dict] = []
+    tree_by_inode: dict[tuple[int, int], dict] = {}
+    tree_by_path: dict[str, dict] = {}
     for line in sec.get("files", []):
         parts = line.split("\t")
+        if parts[0] == "@tree" and len(parts) == 8:
+            t_path = posixpath.normpath(parts[5])
+            if not _is_data_path(t_path):
+                continue
+            t_container = parts[1]
+            t_files = _int_or_none(parts[2])
+            t_bytes = _int_or_none(parts[3])
+            t_dev = _int_or_none(parts[6])
+            t_ino = _int_or_none(parts[7])
+            if None in (t_files, t_bytes, t_dev, t_ino):
+                continue
+            try:
+                t_mtime = int(float(parts[4]))
+            except ValueError:
+                continue
+            t_aliases = _expand_mount_aliases(t_container, t_path, mounts_by_container, destinations_by_mkey)
+            t_key = (t_dev, t_ino)
+            existing_tree = tree_by_inode.get(t_key)
+            if existing_tree is not None:
+                existing_tree["paths"] = sorted(set(existing_tree["paths"]).union(t_aliases))
+                for p in existing_tree["paths"]:
+                    tree_by_path.setdefault(p, existing_tree)
+                continue
+            tree_rec = {
+                "container": t_container,
+                "files": t_files,
+                "bytes": t_bytes,
+                "mtime": t_mtime,
+                "path": t_path,
+                "paths": t_aliases,
+                "dev": t_dev,
+                "ino": t_ino,
+            }
+            tree_by_inode[t_key] = tree_rec
+            for p in t_aliases:
+                tree_by_path.setdefault(p, tree_rec)
+            tree_summaries.append(tree_rec)
+            continue
         if len(parts) not in (4, 6):
             continue
         path = posixpath.normpath(parts[3])
@@ -897,7 +1251,8 @@ def parse_collection(raw: str) -> dict:
             "container_cpu": parse_cpu(sec.get("cpu", [])), "host": parse_host(sec.get("host", [])),
             "capacity": parse_capacity(sec["capacity"]) if "capacity" in sec else None,
             "mounts": mounts, "mount_errors": mount_errors, "diagnostics": diagnostics,
-            "transport_exit": transport_exit, "files": files, "line_counts": lines, "tables": tables,
+            "transport_exit": transport_exit, "files": files, "tree_summaries": tree_summaries,
+            "line_counts": lines, "tables": tables,
             "disk": disk, "docker_df": docker_df, "top_containers_by_memory": containers[:10], "memory": mem}
 
 
@@ -946,6 +1301,49 @@ def _effective_budget(entries: list[dict]) -> dict[str, int]:
     return out
 
 
+def _mount_usage(
+    mounts: list[dict],
+    files: list[dict],
+    tree_summaries: list[dict],
+) -> dict[str, tuple[int, int]]:
+    """Attribute each deduplicated file and tree summary to one backing mount_key."""
+    mounts_by_container: dict[str, list[tuple[str, str]]] = {}
+    all_mounts: list[tuple[str, str]] = []
+    for m in mounts:
+        mounts_by_container.setdefault(m["container"], []).append((m["destination"], m["mount_key"]))
+        all_mounts.append((m["destination"], m["mount_key"]))
+    for entries_list in mounts_by_container.values():
+        entries_list.sort(key=lambda item: (-len(item[0]), item[0]))
+    all_mounts.sort(key=lambda item: (-len(item[0]), item[0]))
+
+    def owner_key(item: dict) -> str | None:
+        container = item.get("container") or ""
+        path = item["path"]
+        for mount_dst, mkey in mounts_by_container.get(container, ()):
+            if path == mount_dst or path.startswith(mount_dst + "/"):
+                return mkey
+        for p in item.get("paths") or [path]:
+            for mount_dst, mkey in all_mounts:
+                if p == mount_dst or p.startswith(mount_dst + "/"):
+                    return mkey
+        return None
+
+    totals: dict[str, list[int]] = {}
+    for f in files:
+        mkey = owner_key(f)
+        if mkey is not None:
+            bucket = totals.setdefault(mkey, [0, 0])
+            bucket[0] += 1
+            bucket[1] += f["size"]
+    for t in tree_summaries:
+        mkey = owner_key(t)
+        if mkey is not None:
+            bucket = totals.setdefault(mkey, [0, 0])
+            bucket[0] += t["files"]
+            bucket[1] += t["bytes"]
+    return {k: (v[0], v[1]) for k, v in totals.items()}
+
+
 def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict:
     data = parse_collection(raw)
     now = data["collected_at"]
@@ -971,6 +1369,11 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
                 exact.setdefault((full, entry["name"]), []).append(entry)
     legacy = next((e for e in manifest.get("runtime_budgets", [])
                    if e.get("name") == "Legacy paper binding ledgers"), None)
+    tree_budget_by_path: dict[str, dict] = {
+        posixpath.normpath(e["path"]): e
+        for e in manifest.get("runtime_budgets", [])
+        if isinstance(e.get("path"), str) and e["path"].strip()
+    }
     for f in data["files"]:
         paths = f.get("paths") or [f["path"]]
         if any(TEMP_RE.search(p) for p in paths) and now - f["mtime"] > ORPHAN_TEMP_AGE_SECONDS:
@@ -1008,6 +1411,40 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         file_lines = next((data["line_counts"][p] for p in paths if p in data["line_counts"]), None)
         if file_lines is not None:
             m["lines"] = (m["lines"] or 0) + file_lines
+
+    tree_summaries = data.get("tree_summaries") or []
+    for t in tree_summaries:
+        t_paths = t.get("paths") or [t["path"]]
+        matched_by_id = {}
+        for p in t_paths:
+            base_path = posixpath.normpath(p)
+            base_name = posixpath.basename(base_path)
+            for key in ((True, base_path), (False, base_name)):
+                for e in exact.get(key, ()):
+                    matched_by_id.setdefault(entry_id(e), e)
+            for full, pattern, e in patterns:
+                if pattern.fullmatch(base_path if full else base_name):
+                    matched_by_id.setdefault(entry_id(e), e)
+            if base_path in tree_budget_by_path:
+                tb = tree_budget_by_path[base_path]
+                matched_by_id.setdefault(entry_id(tb), tb)
+        if not matched_by_id:
+            if now - t["mtime"] > UNKNOWN_AGE_SECONDS:
+                unmatched.append({"path": t["path"], "size": t["bytes"], "count": t["files"]})
+            continue
+        ordered = sorted(matched_by_id.values(), key=_file_entry_rank)
+        owner = ordered[0]
+        tree_aliases = ordered[1:]
+        eid = entry_id(owner)
+        m = sums.setdefault(eid, {"entry": owner, "aliases": [], "alias_ids": set(),
+                                  "bytes": 0, "files": 0, "lines": None})
+        for alias in tree_aliases:
+            aid = entry_id(alias)
+            if aid != eid and aid not in m["alias_ids"]:
+                m["alias_ids"].add(aid)
+                m["aliases"].append(alias)
+        m["bytes"] += t["bytes"]
+        m["files"] += t["files"]
 
     # Resolve each manifest table/schema_table entry to its physical PostgreSQL relation
     # ("schema.relname") and count each physical relation once. Distinct schemas sharing a basename
@@ -1097,15 +1534,17 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
                              "register_class": "RC3", "severity": "red"})
     unknown_by_dir: dict[str, dict] = {}
     for f in unmatched:
-        d = unknown_by_dir.setdefault(posixpath.dirname(f["path"]), {"count": 0, "bytes": 0, "example": f["path"]})
-        d["count"] += 1
+        dir_key = f["path"] if "count" in f else posixpath.dirname(f["path"])
+        d = unknown_by_dir.setdefault(dir_key, {"count": 0, "bytes": 0, "example": f["path"]})
+        d["count"] += int(f.get("count", 1))
         d["bytes"] += f["size"]
     for d, v in sorted(unknown_by_dir.items(), key=lambda kv: -kv[1]["bytes"])[:50]:
         findings.append({"finding": "unknown_state_file", "directory": d, "count": v["count"], "bytes": v["bytes"],
                          "example": v["example"], "older_than_seconds": UNKNOWN_AGE_SECONDS,
                          "register_class": "RC3", "severity": "warning"})
 
-    mount_table, mount_cov, mount_f = mount_findings(data["mounts"], data["mount_errors"])
+    usage = _mount_usage(data["mounts"], data["files"], tree_summaries)
+    mount_table, mount_cov, mount_f = mount_findings(data["mounts"], data["mount_errors"], usage)
     findings += mount_f
     filesystems, source_capacity, capacity_f = capacity_report(data["capacity"], data["mounts"])
     findings += capacity_f
@@ -1134,6 +1573,10 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         "findings": findings,
         "measurements": measurements,
         "mounts": mount_table,
+        "tree_summaries": [
+            {"path": t["path"], "files": t["files"], "bytes": t["bytes"], "mtime": t["mtime"]}
+            for t in tree_summaries
+        ],
         "filesystems": filesystems,
         "source_capacity": source_capacity,
         "container_memory": {r["name"]: r for r in mem_table},
@@ -1144,7 +1587,7 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         "coverage": {
             "manifest_entries": len(entries),
             "measured": len(measurements),
-            "files_seen": len(data["files"]),
+            "files_seen": len(data["files"]) + sum(t["files"] for t in tree_summaries),
             "tables_seen": len(data["tables"]),
             "line_counts_status": "provided_in_raw" if data["line_counts"] else "unavailable_metadata_only",
             **mount_cov,

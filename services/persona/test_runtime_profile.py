@@ -60,6 +60,32 @@ def test_runtime_profile_chain_defaults_from_env_then_default_file(monkeypatch) 
     assert [routing["primary_model"], *routing["fallback_models"]] == default_chain()
 
 
+def test_changing_the_chain_variable_changes_the_computed_routing_to_the_gateway_chain(monkeypatch) -> None:
+    from services.persona.runtime_profile import chain_from_gateway_model
+
+    for served in (CHAIN, [CHAIN[2], CHAIN[0], CHAIN[1]]):  # before and after an operator reorders the chain
+        monkeypatch.setenv("OPENCLAW_MODEL_CHAIN", ",".join(served))
+        routing = _routing(build_persona_runtime_profile(PERSONA))  # persona service / operator-bff: variable only
+        gateway = chain_from_gateway_model({"primary": served[0], "fallbacks": served[1:]})
+        assert [routing["primary_model"], *routing["fallback_models"]] == gateway == served
+        pin = _routing(build_persona_runtime_profile(
+            PERSONA, route_policy={"model_routing": {"mode": "hard_pin", "model": CHAIN[1]}}))
+        assert pin["primary_model"] == CHAIN[1] and pin["fallback_models"] == []
+
+
+def test_unreadable_or_empty_chain_never_invents_a_gateway_chain(monkeypatch) -> None:
+    from services.persona.runtime_profile import chain_from_gateway_model, configured_chain, default_chain
+
+    for unreadable in (None, "", {}, {"primary": None, "fallbacks": None}, 7):
+        assert chain_from_gateway_model(unreadable) == []
+    for blank in ("", " , ,"):  # compose passes an unset variable as empty: the one shipped default, as configure does
+        monkeypatch.setenv("OPENCLAW_MODEL_CHAIN", blank)
+        assert configured_chain() == default_chain()
+    routing = _routing(_build(provider_pool={"fx-z/other": {}}))  # nothing of the chain is registered
+    assert routing["status"] == "degraded" and routing["primary_model"] is None
+    assert routing["blocked_reason"] == "model_chain_empty"
+
+
 def test_runtime_profile_accepts_preferred_pool_model_from_persona_metadata() -> None:
     profile = _build(
         {
