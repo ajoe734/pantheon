@@ -1381,3 +1381,62 @@ def test_sync_still_sets_identity_when_name_differs():
     )
     assert report.updated == ["persona-crypto"]
     assert any(c[:3] == ["openclaw", "agents", "set-identity"] for c in calls)
+
+
+def _chain_env(tmp_path, monkeypatch, modes: Dict[str, str]) -> None:
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    sync._write_governance_metadata({"version": 1, "agents": {
+        aid: ({"model_routing_mode": mode} if mode else {"profile_scope": "ordinary"}) for aid, mode in modes.items()
+    }})
+
+
+def test_ensure_records_the_routing_mode_in_the_governance_sidecar(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    default = {"primary": "fx-a/model-1", "fallbacks": ["fx-b/model-2"]}
+    state, runner = _gateway([{"id": "persona-crypto", "model": "fx-b/model-3"}], default)
+    report = sync.sync_persona_agents(
+        [PERSONA_CRYPTO], runner=runner, soul_writer=lambda ws, s: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    assert report.failed == []
+    assert sync.load_governance_metadata()["agents"]["persona-crypto"]["model_routing_mode"] == "pool_default"
+
+
+def test_chain_reconcile_moves_only_pool_default_agents_in_one_write(tmp_path, monkeypatch):
+    _chain_env(tmp_path, monkeypatch, {
+        "persona-a": "pool_default", "persona-a-research-child": "pool_default",
+        "persona-pinned": "hard_pin", "persona-old": "", "persona-old-current": "",
+    })
+    old = {"primary": "fx-b/model-3", "fallbacks": ["fx-b/model-2"]}
+    new = {"primary": "fx-a/model-1", "fallbacks": ["fx-b/model-2", "fx-b/model-3"]}
+    tools = {"allow": ["x"]}
+    state, runner = _gateway([
+        {"id": "main"}, {"id": "structured-extraction", "model": old},
+        {"id": "persona-a", "model": old, "tools": tools},
+        {"id": "persona-a-research-child", "model": old},
+        {"id": "persona-pinned", "model": old},
+        {"id": "persona-old", "model": old},
+        {"id": "persona-old-current", "model": new},
+    ], new)
+    receipt = sync.reconcile_pool_default_model_chain(runner)
+    results = {row["agent_id"]: row["result"] for row in receipt["agents"]}
+    assert receipt["status"] == "ok" and receipt["chain"] == ["fx-a/model-1", "fx-b/model-2", "fx-b/model-3"]
+    assert results == {
+        "persona-a": "updated", "persona-a-research-child": "updated", "persona-pinned": "skipped_own_route_policy",
+        "persona-old": "skipped_routing_mode_unrecorded", "persona-old-current": "unchanged",
+    }
+    by_id = {a["id"]: a for a in state["agents"]}
+    assert by_id["persona-a"]["model"] == new and by_id["persona-a-research-child"]["model"] == new
+    assert by_id["persona-a"]["tools"] == tools  # tool profile untouched
+    assert by_id["persona-pinned"]["model"] == old and by_id["structured-extraction"]["model"] == old
+    assert state["writes"] == 1
+    again = sync.reconcile_pool_default_model_chain(runner)
+    assert again["counts"]["updated"] == 0 and state["writes"] == 1  # idempotent: no second write
+
+
+def test_chain_reconcile_moves_nothing_when_the_chain_is_unreadable(tmp_path, monkeypatch):
+    _chain_env(tmp_path, monkeypatch, {"persona-a": "pool_default"})
+    state, runner = _gateway([{"id": "persona-a", "model": {"primary": "fx-b/model-3", "fallbacks": []}}], None)
+    receipt = sync.reconcile_pool_default_model_chain(runner)
+    assert receipt["status"] == "chain_unreadable" and receipt["reason"] and receipt["agents"] == []
+    assert state["writes"] == 0

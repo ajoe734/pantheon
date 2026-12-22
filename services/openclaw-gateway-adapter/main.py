@@ -150,6 +150,7 @@ from integrations.openclaw.persona_agent_sync import (
     gateway_model_registry,
     merge_agent_governance_metadata,
     readback_agent_tool_profile,
+    reconcile_pool_default_model_chain,
     readback_agent_tool_profile_from_agents,
     research_child_agent_id,
     resolve_persona_ensure_runtime_policy,
@@ -4751,6 +4752,27 @@ def ensure_trading_persona_agent(
             "agent": agent,
         },
     )
+
+
+@app.post("/api/openclaw-adapter/agents/persona/model-chain/reconcile")
+def reconcile_persona_model_chain_http() -> JSONResponse:
+    """Post-deploy: move pool_default persona agents (and research children) onto the Gateway's chain.
+
+    One agents.list write at most; no persona record is read or written. Chain unreadable -> nothing moves.
+    """
+    try:
+        with _agent_registry_lock():
+            receipt = reconcile_pool_default_model_chain(_gateway_state_agent_runner)
+            for row in receipt["agents"]:
+                if row.get("result") == "updated":
+                    _PERSONA_TOOL_BROKER.invalidate_registry_cache(row["agent_id"])
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=503,
+            content={"status": "upstream_unavailable", "error_code": "OPENCLAW_PERSONA_MODEL_CHAIN_RECONCILE_FAILED",
+                     "message": str(exc)[:300]},
+        )
+    return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
 
 
 class OpenClawPersonaToolProfileSyncRequest(BaseModel):

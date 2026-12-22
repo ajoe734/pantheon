@@ -1301,6 +1301,8 @@ def _reconcile_agent_model_policy(
             **{k: gov[k] for k in GOVERNANCE_METADATA_KEYS if k in gov},
             "openclaw_tools_digest": openclaw_tools_digest(entry_extra["tools"]),
             "tool_search": tool_search,
+            # How this agent's model was chosen; the chain reconcile only moves "pool_default" agents.
+            "model_routing_mode": spec.routing_mode,
         }
         if "pantheon_tool_grants" not in desired_record:
             desired_record["pantheon_tool_grants"] = {}
@@ -1344,6 +1346,72 @@ def _reconcile_agent_model_policy(
         if ts_error:
             return {"persona_id": spec.persona_id, "error": ts_error}
     return None
+
+
+def reconcile_pool_default_model_chain(run: CliRunner) -> Dict[str, Any]:
+    """Move every pool_default persona agent (and research child) onto the chain the Gateway serves.
+
+    The Gateway's ``agents.defaults.model`` is the only source of the chain. An agent is touched only when
+    its governance record says its model came from the pool default (``model_routing_mode``); agents with
+    their own route policy are reported as skipped, and an agent whose mode was never recorded is left alone
+    (``skipped_routing_mode_unrecorded`` unless already current) until its next ensure records the mode.
+    The chain unreadable means nothing is written and the reason is reported. Tool profiles are not touched.
+    One ``agents.list`` write at most, under the shared registry lock.
+    """
+    with agent_registry_lock():
+        chain, _models = gateway_model_registry(run)
+        if not chain:
+            return {"status": "chain_unreadable", "reason": "gateway_default_chain_unreadable",
+                    "chain": [], "agents": [], "counts": {"updated": 0}}
+        proc = run(["openclaw", "config", "get", "agents.list", "--json"])
+        try:
+            agents = json.loads((proc.stdout or "").strip() or "null") if proc.returncode == 0 else None
+        except (TypeError, ValueError):
+            agents = None
+        if not isinstance(agents, list):
+            return {"status": "agents_unreadable", "reason": "agents_list_unreadable",
+                    "chain": list(chain), "agents": [], "counts": {"updated": 0}}
+        records = load_governance_metadata().get("agents") or {}
+        desired = {"primary": chain[0], "fallbacks": list(chain[1:])}
+        rows: List[Dict[str, Any]] = []
+        changed = False
+        for agent in agents:
+            if not isinstance(agent, dict):
+                continue
+            agent_id = str(agent.get("id") or "")
+            record = records.get(agent_id)
+            if not isinstance(record, Mapping):
+                continue  # not a governed persona agent (structured-extraction, memory-index, main, ...)
+            mode = str(record.get("model_routing_mode") or "")
+            current = {"primary": _agent_model(agent), "fallbacks": _agent_fallbacks(agent)}
+            row: Dict[str, Any] = {"agent_id": agent_id, "from_primary": current["primary"][:120]}
+            if agent.get("model") == desired:
+                row["result"] = "unchanged"
+            elif mode == "pool_default":
+                agent["model"] = json.loads(json.dumps(desired))
+                changed = True
+                row["result"] = "updated"
+                row["to_primary"] = desired["primary"][:120]
+            elif mode:
+                row["result"] = "skipped_own_route_policy"
+            else:
+                row["result"] = "skipped_routing_mode_unrecorded"
+            rows.append(row)
+        if changed:
+            write = run([
+                "openclaw", "config", "set", "agents.list",
+                json.dumps(agents, sort_keys=True, separators=(",", ":")),
+                "--strict-json", "--replace",
+            ])
+            if write.returncode != 0:
+                return {"status": "write_failed",
+                        "reason": (write.stderr or write.stdout or "agents.list write failed")[:300],
+                        "chain": list(chain), "agents": rows, "counts": {"updated": 0}}
+        counts: Dict[str, int] = {}
+        for row in rows:
+            counts[row["result"]] = counts.get(row["result"], 0) + 1
+        counts.setdefault("updated", 0)
+        return {"status": "ok", "chain": list(chain), "agents": rows, "counts": counts}
 
 
 def gateway_model_registry(run: CliRunner) -> tuple[Optional[List[str]], Optional[Dict[str, Any]]]:

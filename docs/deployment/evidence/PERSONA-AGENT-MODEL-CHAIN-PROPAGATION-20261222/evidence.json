@@ -1,0 +1,22 @@
+{
+  "task": "PERSONA-AGENT-MODEL-CHAIN-PROPAGATION-20261222",
+  "gaps": {
+    "persona_agent_not_updated_on_deploy": "integrations/openclaw/persona_agent_sync.py model_drift_refusal/_sync_persona_agents_locked write a persona agent's model only inside sync_persona_agents, reached solely from the adapter route services/openclaw-gateway-adapter/main.py ensure_trading_persona_agent (called once per persona per daily cycle by persona_cycle_controller.ensure_agent). scripts/openclaw-configure-shared-model-pool.sh writes agents.defaults and the two service agents only; nothing in scripts/deploy_nonprod_vm.sh re-ensured persona agents.",
+    "persona_and_bff_builtin_order": "services/persona/runtime_profile.py configured_chain() falls back to DEFAULT_MODEL_CHAIN when OPENCLAW_MODEL_CHAIN is unset; docker-compose.yml passed the variable only to openclaw-gateway-adapter, so persona and operator-bff (personas/routes/detail.py, personas/service.py, openclaw_ops_client.py) computed the built-in order."
+  },
+  "fix": {
+    "single_source": "docker-compose.yml now passes OPENCLAW_MODEL_CHAIN to persona and operator-bff (same deployment variable as adapter/configure); no model name added to code.",
+    "reconcile": "persona_agent_sync.reconcile_pool_default_model_chain + POST /api/openclaw-adapter/agents/persona/model-chain/reconcile; deploy_nonprod_vm.sh root path runs it right after the configure step (advisory stage persona_agent_model_chain, one PERSONA_MODEL_CHAIN_RECONCILE_AGENT line per agent).",
+    "policy": "Only agents whose governance sidecar record has model_routing_mode=pool_default (recorded by every ensure from now on) are moved to the Gateway's agents.defaults.model chain; own-route-policy agents are skipped; agents with no recorded mode are left alone (reported skipped_routing_mode_unrecorded unless already current) until their next ensure; chain unreadable => nothing written, reason reported. Tool profile/revision untouched."
+  },
+  "scale": {
+    "new_writes_per_deploy": "at most one `openclaw config set agents.list` (whole list, order of tens of agents, <100 KB) and none when every agent is already current (idempotent); sidecar record gains one short string field per persona agent, rewritten only on the agent's next ensure.",
+    "calls_per_deploy": "1 adapter HTTP call, 2-3 gateway config reads; one reconcile per root deploy; no loop or retry; no new persistent store, so nothing to clean up and no storage-manifest change (manifest_sync_required=false)."
+  },
+  "known_limit": "Agents ensured before this change have no recorded routing mode; they are reported skipped_routing_mode_unrecorded when off-chain and are picked up by their next daily ensure (which records the mode). On hosted the 6 agents were already moved by the coordinator's one-off ensure.",
+  "tests": {
+    "passed": ["integrations/openclaw/test_persona_agent_sync.py (49)", "services/openclaw-gateway-adapter/test_persona_ensure_fastpath.py reconcile route", "scripts/test_deploy_nonprod_env_parity.py new tests", "services/persona/test_runtime_profile.py"],
+    "preexisting_failures_on_dev_baseline": ["scripts/test_deploy_nonprod_env_parity.py: 4", "scripts/test_source_ingest_deploy_diagnostics_contract.py: 4"]
+  },
+  "hosted_readback_pending": "coordinator: deploy log shows PERSONA_MODEL_CHAIN_RECONCILE lines after configure; openclaw.json persona/research-child order equals dev variable; persona service primary == chain head."
+}
