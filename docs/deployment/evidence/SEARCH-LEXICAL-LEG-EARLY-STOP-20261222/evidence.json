@@ -1,0 +1,97 @@
+{
+  "task_id": "SEARCH-LEXICAL-LEG-EARLY-STOP-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "class": "RC4 case-file research evidence is repaired one symptom at a time, instance 2026-12-22 (R2 after SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222)",
+  "hosted_acceptance_claimed": false,
+  "root_causes": [
+    "No index delivered active rows in updated_at order, so the keyword window (ORDER BY updated_at DESC, id LIMIT 240) read, detoasted and filtered every active row before a top-N sort.",
+    "The GIN index on tsv cannot be used by the pantheon_retrieval role: under row-level security only leakproof conditions may be index conditions, and tsv @@ tsquery is not leakproof. Better statistics or enable_sort would not have changed that.",
+    "The last join of the hybrid statement read the whole table: fused.id was inlined as a COALESCE expression, which RLS also keeps from being an index condition. On hosted this was the 75 ms join, over pages the slow leg had just loaded."
+  ],
+  "changes": {
+    "common_term": "New partial btree idx_search_retrieval_active_recent (tenant_id, updated_at DESC, id) WHERE is_active. The unchanged candidate query walks it newest first and stops at lexical_window eligible matches. record_kind is not in the index so that searches without a kind stop early too.",
+    "rare_term": "New function search_lexical_match_ids(tsquery): SECURITY DEFINER, owned by the schema owner, fixed search_path, EXECUTE only for pantheon_retrieval. It uses the GIN index and returns at most 2001 ids of active rows of pantheon.current_tenant, no other data; an unset or empty tenant returns nothing. Up to 2000 ids: they are read by primary key newest first until the window is full. 2001 ids: the common-term path is used and the ids are discarded.",
+    "final_join": "fused is MATERIALIZED and each fused id is read by primary key.",
+    "schema_path": "The index and function are applied by PostgresRetrievalBackend.setup_schema after the schema file, in the same transaction and under the same advisory lock, and are part of the marker digest, so the next search-svc start applies them once to an existing database. retrieval_index.sql is unchanged: the statements sit beside the existing primary-key migration constant, because test_retrieval_schema_on_start.py (outside this task's artifacts) pins that file's text.",
+    "unchanged": "Eligibility predicates, RLS policies, RRF weights and ranks, window and candidate limits, the 6000 ms query and 10000 ms index statement limits, the HNSW leg and its planner settings, keyword / full_text / semantic modes."
+  },
+  "security_note": "The function runs as the table owner, which bypasses RLS on hosted (retrieval_owner is the container superuser), so it repeats the tenant policy itself. Its ids only select which rows the caller then reads under RLS with the full eligibility filter. If the owner did not bypass RLS, the function would be slower but not wider. Reviewer: please check this boundary specifically.",
+  "offline_measurement": {
+    "fixture": "Disposable pgvector/pgvector:0.8.0-pg16, 1 GB memory, default shared_buffers. 84,315 synthetic rows, 14,663 active, random updated_at order, tsv 11.4 KB and metadata 2.1 KB on average, table 1.66 GB, GIN 233 MB. Common term in 63% of active rows. Same request shape as the hosted case file (top_k 8, window 240). Synthetic rows only; nothing read from hosted.",
+    "dev_code": "Common term: canceled at 6 s in 2 of 2 runs, which reproduces the 504.",
+    "this_branch_seconds_after_postgres_restart": {
+      "common_63_percent": [
+        0.201,
+        0.221
+      ],
+      "1807_active_matches": [
+        0.152,
+        0.151
+      ],
+      "408_active_matches_mostly_superseded_rows": [
+        0.12,
+        0.117
+      ],
+      "5_matches": [
+        0.062,
+        0.063
+      ],
+      "no_match": [
+        0.055,
+        0.062
+      ]
+    },
+    "rows_read_by_keyword_leg": "Common term: 388 (240 kept, 148 filtered) instead of 14,663. Rarer terms: at most 240 primary-key reads.",
+    "blocks_read_after_restart": "Common term, all statements: 4,911 + 21 for planning, against 47,771 on hosted for the old leg alone.",
+    "cold_estimate_for_hosted": "About 1.6 s: 4,900 reads at the hosted rate of 15.85 s / 47,771 reads. This is an estimate. A PostgreSQL restart clears shared_buffers but not the operating system cache, so the local seconds above are not a cold-disk measurement.",
+    "worst_case_filter": "Common term with a source_types filter that no row passes: the scan visits all 14,663 active rows but rejects them on inline columns before any detoast; 0.38 s in total.",
+    "ranking_equivalence": "28 hybrid searches run with dev code (query limit raised in the harness only) and with this branch on the same table: ids, scores, component scores and ranks identical in 28 of 28. Covers 5 term classes with exclusions, top_k 60, one source type and no record_kind, plus two terms, missing entitlement and another tenant."
+  },
+  "tests": [
+    {
+      "command": "python -m pytest -q services/search/tests/test_query_path_statements.py",
+      "result": "45 passed (8 new, on real PostgreSQL + pgvector with EXPLAIN ANALYZE row counts, no wall-clock assertions). No existing test was changed.",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py --ignore services/search/tests/test_qdrant_backend.py",
+      "result": "610 passed, 80 skipped, 3 failed. The 3 failures are test_zh_segmentation.py: jieba is not installed in the worker interpreter. test_qdrant_backend.py cannot be collected here (qdrant_client not installed).",
+      "exit_code": 1
+    },
+    {
+      "command": "Same services/search run with jieba 0.42.1 and its bundled dictionary, and PANTHEON_RETRIEVAL_INTEGRATION_DSN set",
+      "result": "614 passed, 67 skipped, 1 failed: test_search_memory_bound.py::test_streaming_drain_peak_memory_depends_on_batch_not_row_count. It did not fail again: it passed in the other full run and in 2 of 2 isolated runs with jieba on both this branch and dev. It uses a fake store and does not call pg_retrieval.search. Cause not established.",
+      "exit_code": 1
+    },
+    {
+      "command": "test_pg_retrieval.py with PANTHEON_SEARCH_POSTGRES_DSN, jieba and a deterministic stand-in for the embedding model",
+      "result": "21 passed, 6 skipped. The 6 integration-DSN tests passed in the run above.",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "passed, 0 failures",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": {
+    "manifest_entry": "table:search_retrieval_index in docs/operations/storage-manifest.json, updated in this change",
+    "new_storage": "idx_search_retrieval_active_recent only. No new job, table, file or log.",
+    "size_at_hosted_scale": "1.27 MB when built locally over 14,663 active rows, 2.2 MB after 6,000 updates of active rows; 1.3-2.5 MB expected on hosted.",
+    "growth_per_day": "About 87 B per net new active row; about 0.14 MB/day if every one of roughly 1,300-1,800 RSS items/day became a new active row (estimate).",
+    "cap": "One entry per active row; bounded by the active row count, no separate byte cap.",
+    "cleanup": "Rows leave the index when superseded, retired or deleted; autovacuum reclaims the space.",
+    "schema_apply": "0.51 s once on the warm local table. It scans the heap (147 MB on hosted) and must finish inside the existing 10 s statement limit; writers wait meanwhile. A failure would keep search-svc not ready, with the error in readyz.",
+    "write_cost": "updated_at is now an indexed column, so an update that changes only updated_at and superseded_by can no longer be a heap-only (HOT) update. Re-pointing 2,000 superseded rows: 368 HOT before, 0 after; 21% more WAL (1.04 GB to 1.26 GB with this fixture's random words)."
+  },
+  "coordinator_acceptance": [
+    "After deploy: the search-svc log shows 'search retrieval schema step completed: applied', and readyz is 200.",
+    "Item 4: first run after the restart, same case-file request, EXPLAIN (ANALYZE, BUFFERS). Expect idx_search_retrieval_active_recent under lexical_candidates and no Seq Scan. The total must include the preceding search_lexical_match_ids statement and be under 3 s.",
+    "Item 5: the next 10:00Z persona cycle has evidence ok for all three personas and probe:case-file-research-evidence passes."
+  ],
+  "residual_findings": [
+    "keyword and full_text modes still rank every matching row, because they order by text score over all matches. They have the same cost on a common term; the case file does not use them.",
+    "idx_search_retrieval_tsv covers all rows although only active rows are searched (14,705 of 84,315 on hosted). A partial index would be much smaller, but building it could exceed the 10 s schema statement limit."
+  ]
+}
