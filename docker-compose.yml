@@ -1662,6 +1662,9 @@ services:
         BUILD_TIME: ${BUILD_TIME:-unknown}
     restart: unless-stopped
     environment:
+      # One deployment variable holds the ordered model chain (first = primary), the same value the
+      # gateway adapter and configure step use; unset keeps the shipped default in runtime_profile.py.
+      OPENCLAW_MODEL_CHAIN: ${OPENCLAW_MODEL_CHAIN:-}
       RANKING_STORE_DSN: ${RANKING_STORE_DSN:-${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}}
       RANKING_STORE_TABLE: ${RANKING_STORE_TABLE:-rankings.rankings}
       PANTHEON_PERSONA_GOVERNANCE_ACTOR_ID: ${PANTHEON_PERSONA_GOVERNANCE_ACTOR_ID:-pantheon-dev-paper-provisioner}
@@ -2241,6 +2244,9 @@ services:
       dockerfile: services/control-plane/persona/Dockerfile
     restart: unless-stopped
     environment:
+      # One deployment variable holds the ordered model chain (first = primary), the same value the
+      # gateway adapter and configure step use; unset keeps the shipped default in runtime_profile.py.
+      OPENCLAW_MODEL_CHAIN: ${OPENCLAW_MODEL_CHAIN:-}
       PERSONA_DAILY_CYCLE_ENABLED: ${PERSONA_DAILY_CYCLE_ENABLED:-true}
       # Match the consultation executor's deployment tenant; no invented tenant.
       PERSONA_DEFAULT_TENANT_ID: ${PERSONA_DEFAULT_TENANT_ID:-${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}}

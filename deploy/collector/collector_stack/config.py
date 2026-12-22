@@ -64,6 +64,23 @@ EXCHANGE_SURVIVORSHIP_SOURCE_IDS = frozenset(
         "collector-tw-corporate-actions",
     }
 )
+# Only these market and macro sources may be packed and kept past raw_retention_days (operator decision
+# 2026-12-22). The SD §6.4 90-day limit is a personal-data rule, so no social, news, video, paper or
+# library source may ever be listed.
+ARCHIVABLE_SOURCE_IDS = EXCHANGE_WEBSITE_SOURCE_IDS | EXCHANGE_SURVIVORSHIP_SOURCE_IDS | frozenset(
+    {
+        "collector-tw-twse-openapi",
+        "collector-tw-twse-taiex-history",
+        "collector-tw-twse-index-breadth",
+        "collector-tw-taifex-vix",
+        "collector-tw-macro-cbc",
+        "collector-tw-macro-ndc",
+        "collector-tw-macro-dgbas",
+        "collector-macro-dbnomics",
+    }
+)
+ARCHIVE_AFTER_DAYS = 30
+ARCHIVE_RETENTION_DAYS = 730
 DISABLED_BY_BUILD_TOKENS = frozenset({"yahoo", "cnyes", "anue"})
 DROPPED_SOURCE_IDS = frozenset({"collector-tw-tpex-flows"})
 
@@ -226,6 +243,10 @@ class CollectorConfig:
     disabled_by_build_sources: tuple[str, ...]
     dropped_sources: tuple[str, ...]
     sources: Mapping[str, SourceFetchPolicy]
+    # Optional; empty means packing is off and every source keeps the raw_retention_days rule.
+    archive_sources: tuple[str, ...] = ()
+    archive_after_days: int = ARCHIVE_AFTER_DAYS
+    archive_retention_days: int = ARCHIVE_RETENTION_DAYS
 
     def get_source(self, source_id: str) -> SourceFetchPolicy:
         _ensure_survivorship_spiders_registered()
@@ -267,6 +288,34 @@ def _check_environment(env: Mapping[str, str] | None = None) -> None:
             raise CollectorConfigError(
                 f"start-up refused: forbidden environment variable {var} is set"
             )
+
+
+def _validate_archive_settings(raw: Mapping[str, Any], *, raw_retention_days: int) -> dict[str, Any]:
+    """archive_sources / archive_after_days / archive_retention_days: all optional, off without a source list."""
+    listed = raw.get("archive_sources", [])
+    if not isinstance(listed, list) or not all(isinstance(sid, str) for sid in listed):
+        raise CollectorConfigError("archive_sources must be a list of source ids")
+    if len(set(listed)) != len(listed):
+        raise CollectorConfigError("archive_sources must not contain duplicates")
+    refused = sorted(set(listed) - (ARCHIVABLE_SOURCE_IDS & set(raw["sources"])))
+    if refused:
+        raise CollectorConfigError(
+            f"archive_sources may only name configured market and macro sources, refused: {refused}"
+        )
+    settings: dict[str, Any] = {"archive_sources": tuple(listed)}
+    for key, low, high in (
+        ("archive_after_days", 1, raw_retention_days),
+        ("archive_retention_days", raw_retention_days, ARCHIVE_RETENTION_DAYS),
+    ):
+        if key not in raw:
+            continue
+        value = raw[key]
+        if not listed:
+            raise CollectorConfigError(f"{key} applies only to archive_sources, which is empty")
+        if type(value) is not int or not low <= value <= high:
+            raise CollectorConfigError(f"{key} must be an integer between {low} and {high}, got {value!r}")
+        settings[key] = value
+    return settings
 
 
 def validate_collector_config(
@@ -540,6 +589,7 @@ def validate_collector_config(
         disabled_by_build_sources=tuple(str(x) for x in (raw.get("disabled_by_build_sources") or ())),
         dropped_sources=tuple(str(x) for x in (raw.get("dropped_sources") or ())),
         sources=parsed_sources,
+        **_validate_archive_settings(raw, raw_retention_days=raw_retention_days),
     )
 
 

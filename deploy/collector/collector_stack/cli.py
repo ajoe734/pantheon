@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import logging
+import os
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from .backfill import (
     BACKFILL_SOURCES,
@@ -22,10 +26,60 @@ from .backfill import (
     STATUS_SOURCES,
     two_year_range,
 )
-from .bundle import prune_expired_bundles, utc_iso
+from .bundle import pack_bundles, prune_bundles, utc_iso
 from .config import DEFAULT_POLICY_PATH, load_collector_config
 from .privacy import AuthorHasher
 from .runner import CollectorRunner
+
+
+CLOSE_CAPTURE_LOCK = Path("state") / "close-capture.lock"
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@contextmanager
+def _close_capture_running(root_dir: Path | str) -> Iterator[None]:
+    """Mark a close capture as running so pack-bundles stands aside. Never a reason to skip the capture."""
+    handle = None
+    try:
+        path = Path(root_dir) / CLOSE_CAPTURE_LOCK
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a")
+        # Shared, and the packer only probes it for an instant, so this never waits on a pack run.
+        fcntl.flock(handle, fcntl.LOCK_SH)
+    except OSError as exc:
+        logging.getLogger("collector_stack.cli").warning("close capture marker unavailable: %s", exc)
+    try:
+        yield
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def _close_capture_reason(root_dir: Path | str) -> str | None:
+    """Why packing must not run now: the weekday close window (Taipei), or a capture still holding its marker."""
+    from .runner import FINAL_TICK_GRACE_END, TAIPEI, WINDOW_START
+
+    local = _utcnow().astimezone(TAIPEI)
+    if local.weekday() < 5 and WINDOW_START <= local.time() < FINAL_TICK_GRACE_END:
+        return "close_capture_window"
+    try:
+        with (Path(root_dir) / CLOSE_CAPTURE_LOCK).open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return None
+    except BlockingIOError:
+        return "close_capture_running"
+    return None
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
 
 
 def _add_range_args(p: argparse.ArgumentParser) -> None:
@@ -101,6 +155,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     prune_p = sub.add_parser("prune", help="Prune bundles older than raw_retention_days (90 days)")
     prune_p.add_argument("--max-age-days", type=int, default=None)
 
+    pack_p = sub.add_parser(
+        "pack-bundles",
+        help="Pack raw files of archive_sources bundles older than archive_after_days (no-op without archive_sources)",
+    )
+    pack_p.add_argument("--max-bundles", type=_positive_int, default=200, help="Bundles packed per run")
+    pack_p.add_argument("--max-seconds", type=_positive_int, default=3600, help="Wall-clock cap of the run")
+
+    serve_p = sub.add_parser(
+        "serve-bundles",
+        help="Read-only HTTP reader for status.json and bundles/, including packed raw files (internal network only)",
+    )
+    serve_p.add_argument("--host", default="127.0.0.1")
+    serve_p.add_argument("--port", type=int, default=8081)
+
     sub.add_parser("status", help="Print current collector status.json")
 
     args = parser.parse_args(argv)
@@ -129,18 +197,43 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "prune":
         max_days = args.max_age_days or config.raw_retention_days
-        removed = prune_expired_bundles(args.root_dir, max_age_days=max_days)
-        print(
-            json.dumps(
-                {
-                    "status": "pruned",
-                    "max_age_days": max_days,
-                    "removed_count": len(removed),
-                    "removed_paths": [str(p) for p in removed],
-                },
-                indent=2,
-            )
+        pruned = prune_bundles(
+            args.root_dir, max_age_days=max_days, archive_sources=config.archive_sources,
+            archive_retention_days=config.archive_retention_days,
         )
+        report = {
+            "status": "pruned",
+            "max_age_days": max_days,
+            "removed_count": len(pruned.removed),
+            "removed_paths": [str(p) for p in pruned.removed],
+        }
+        if config.archive_sources:
+            report.update(
+                archive_retention_days=config.archive_retention_days,
+                unpacked_retained_count=len(pruned.unpacked_retained),
+                unpacked_retained_paths=[str(p) for p in pruned.unpacked_retained[:50]],
+            )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.command == "pack-bundles":
+        packed = pack_bundles(
+            args.root_dir, sources=config.archive_sources, min_age_days=config.archive_after_days,
+            max_bundles=args.max_bundles, max_seconds=args.max_seconds, now=_utcnow(),
+            stop_reason=lambda: _close_capture_reason(args.root_dir),
+        )
+        print(json.dumps(packed.to_dict(), indent=2, sort_keys=True))
+        return 2 if packed.failed_count else 0
+
+    if args.command == "serve-bundles":
+        from .bundle_server import ReadOnlyBundleServer, make_http_server
+
+        try:
+            reader = ReadOnlyBundleServer(args.root_dir, bearer_token=os.environ.get("COLLECTOR_BUNDLE_TOKEN", ""))
+        except ValueError as exc:
+            parser.error(f"COLLECTOR_BUNDLE_TOKEN: {exc}")
+        with make_http_server(reader, host=args.host, port=args.port) as httpd:
+            httpd.serve_forever()
         return 0
 
     if args.command == "status":
@@ -207,22 +300,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
         runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
-        result = capture_same_day_close(runner, now=now_dt)
-        # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: same tick, same process, after the price close.
-        try:
-            suspension = capture_post_close_suspension(
-                runner, now=now_dt,
-                after_requests=any(v == "captured" or v.startswith(("retry:", "failed:")) for v in result.sources.values()),
-            )
-            suspension_payload = suspension.to_dict()
-            suspension_retry = suspension.retry_needed
-        except Exception as exc:  # noqa: BLE001 - never suppress an already-captured price-close result
-            suspension_payload = {
-                "trade_date": result.trade_date,
-                "state": f"failed:{type(exc).__name__}",
-                "sources": {},
-            }
-            suspension_retry = True
+        with _close_capture_running(args.root_dir):
+            result = capture_same_day_close(runner, now=now_dt)
+            # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: same tick, same process, after the price close.
+            try:
+                suspension = capture_post_close_suspension(
+                    runner, now=now_dt,
+                    after_requests=any(v == "captured" or v.startswith(("retry:", "failed:")) for v in result.sources.values()),
+                )
+                suspension_payload = suspension.to_dict()
+                suspension_retry = suspension.retry_needed
+            except Exception as exc:  # noqa: BLE001 - never suppress an already-captured price-close result
+                suspension_payload = {
+                    "trade_date": result.trade_date,
+                    "state": f"failed:{type(exc).__name__}",
+                    "sources": {},
+                }
+                suspension_retry = True
         payload = result.to_dict()
         payload["post_close_suspension"] = suspension_payload
         print(json.dumps(payload, indent=2, sort_keys=True))

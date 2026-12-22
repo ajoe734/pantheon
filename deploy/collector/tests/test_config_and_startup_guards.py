@@ -10,6 +10,7 @@ import pytest
 
 from collector_stack.cli import main as cli_main
 from collector_stack.config import (
+    ARCHIVABLE_SOURCE_IDS,
     DEFAULT_POLICY_PATH,
     EXCHANGE_WEBSITE_SOURCE_IDS,
     CollectorConfigError,
@@ -347,3 +348,43 @@ def test_news_rss_policy_without_routes_or_with_invalid_routes_fails_validation(
     with pytest.raises(CollectorConfigError, match=expected_match):
         validate_collector_config(raw, env={})
 
+
+
+# ---- COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV: optional archive settings ----
+
+
+def test_archive_settings_are_off_by_default_and_accepted_for_market_sources() -> None:
+    config = validate_collector_config(_raw_policy(), env={})
+    assert config.archive_sources == ()
+    raw = _raw_policy()
+    raw["archive_sources"] = sorted(ARCHIVABLE_SOURCE_IDS)
+    config = validate_collector_config(raw, env={})
+    assert len(config.archive_sources) == 14
+    assert (config.archive_after_days, config.archive_retention_days, config.raw_retention_days) == (30, 730, 90)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected_match"),
+    [
+        ({"archive_sources": ["collector-news-rss"]}, "market and macro"),
+        ({"archive_sources": ["collector-tw-ptt-stock"]}, "market and macro"),
+        ({"archive_sources": ["collector-unknown"]}, "market and macro"),
+        ({"archive_sources": "collector-tw-twse-t86"}, "must be a list"),
+        ({"archive_sources": None}, "must be a list"),
+        ({"archive_sources": ["collector-tw-twse-t86"] * 2}, "duplicates"),
+        ({"archive_retention_days": 730}, "applies only to archive_sources"),
+        ({"archive_sources": [], "archive_after_days": 30}, "applies only to archive_sources"),
+        ({"archive_sources": ["collector-tw-twse-t86"], "archive_retention_days": 731}, "archive_retention_days"),
+        ({"archive_sources": ["collector-tw-twse-t86"], "archive_retention_days": 89}, "archive_retention_days"),
+        ({"archive_sources": ["collector-tw-twse-t86"], "archive_after_days": 0}, "archive_after_days"),
+        ({"archive_sources": ["collector-tw-twse-t86"], "archive_after_days": True}, "archive_after_days"),
+        ({"archive_sources": ["collector-tw-twse-t86"], "raw_retention_days": 91}, "between 1 and 90"),
+        ({"raw_retention_days": 0}, "between 1 and 90"),
+        ({"raw_retention_days": 730}, "between 1 and 90"),
+    ],
+)
+def test_archive_settings_are_validated_and_raw_retention_stays_within_90_days(changes: dict, expected_match: str) -> None:
+    raw = _raw_policy()
+    raw.update(changes)
+    with pytest.raises(CollectorConfigError, match=expected_match):
+        validate_collector_config(raw, env={})
