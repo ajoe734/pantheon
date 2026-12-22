@@ -3,8 +3,8 @@
   "development_for": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
   "base_sha": "97a7e7f7baf4d48af7ef7a1891162ce87bc6a845",
   "candidate_sha": "a321fa78ce74813faf6812f421ada9b67afb12d7",
-  "merged_dev_sha": "46a7c4dfd56d4519b09dae807045b36607c28708",
-  "candidate_note": "The commit with the code and tests. On top of it the PR head has only this file and a merge of merged_dev_sha, which touches none of the task files; the handoff names that head.",
+  "merged_dev_sha": "7914d4f035b32d5a3327640dcdd13c7702a48fb7",
+  "candidate_note": "The commit with the code and tests. On top of it the PR head has only this file and merges of dev up to merged_dev_sha, which touch none of the task files; the handoff names that head.",
   "hosted_verified": false,
   "gap": "An ordinary persona on profile v3 has sessions_spawn, but nothing wrote agents.list[].subagents.allowAgents. OpenClaw 2026.7.1 then lets it spawn only itself, so its research child was refused.",
   "change": {
@@ -51,6 +51,7 @@
       "acceptance/test_persona_tool_probes.py": "48 passed"
     },
     "after_merging_dev": "test_persona_agent_sync, test_trading_persona_agent_adapter and test_persona_ensure_fastpath: 89 passed",
+    "ci": "PR #9176 at 8b9c0cc4d0 (before the last dev merge): service, research and sweep suites passed; Smoke acceptance was still pending when the head moved. CI on the final head is on the PR.",
     "not_run": "integrations/openclaw/test_dev_gates.py stops at collection locally with 'ValueError: Postgres DSN is r...'; the base module gives the same error",
     "existing_tests_edited": "none"
   },
