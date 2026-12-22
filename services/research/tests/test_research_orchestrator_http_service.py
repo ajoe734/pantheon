@@ -2498,3 +2498,19 @@ def test_tenant_scoped_task_and_run_reads_carry_independent_totals(monkeypatch: 
     assert client.get("/api/research-orchestrator/tasks", headers={"Authorization": "Bearer bad.token.x",
                                                                    "X-Tenant-Id": "tenant-a"}).status_code == 401
     assert legacy["run"] not in {r["run_id"] for r in runs.json()}
+    # A verified read with task_id/status keeps the tenant scope and the totals.
+    filtered = client.get("/api/research-orchestrator/runs", params={"task_id": a1["task"]},
+                          headers=headers("tenant-a"))
+    assert [r["run_id"] for r in filtered.json()] == [a1["run"]]
+    assert filtered.headers["X-Total-Count"] == "2" and filtered.headers["X-Export-Total-Count"] == "4"
+    other = client.get("/api/research-orchestrator/runs", params={"task_id": b1["task"]},
+                       headers=headers("tenant-a"))
+    assert other.json() == []
+
+    # An orphan run (its parent task removed) has no knowable owner: the read fails, never shrinks.
+    import json
+    module.store.tasks_path.write_text(json.dumps({
+        k: v for k, v in module.store.task_snapshot().items() if k != a1["task"]}))
+    for params in ({}, {"task_id": b1["task"]}, {"status": "completed"}):
+        orphaned = client.get("/api/research-orchestrator/runs", params=params, headers=headers("tenant-b"))
+        assert orphaned.status_code >= 500, (params, orphaned.status_code)

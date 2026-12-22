@@ -4447,6 +4447,30 @@ def _decode_run_cursor(cursor: str) -> Tuple[str, str]:
     raise HTTPException(status_code=422, detail="invalid cursor")
 
 
+def _tenant_runs(rows: List[Dict[str, Any]], tenant_id: str) -> List[Dict[str, Any]]:
+    """The tenant's runs: a run belongs to its parent task's tenant and its own stamp may only agree.
+
+    An orphan run (no parent task) or one stamped for a tenant its unstamped parent does not carry has
+    no knowable owner, so the whole read fails closed instead of silently dropping it.
+    """
+    try:
+        tasks = list(store.task_snapshot().items()) + list(query_plan_store.task_snapshot().items())
+    except ValueError as exc:
+        raise _incomplete_source() from exc
+    task_owner = {tid: _row_owner_tenant(task, "task_id") for tid, task in tasks if isinstance(task, dict)}
+    mine = []
+    for run in rows:
+        if run.get("task_id") not in task_owner:
+            raise _incomplete_source()
+        owner = task_owner[run.get("task_id")]
+        stamp = _row_owner_tenant(run, "run_id")
+        if stamp is not None and stamp != owner:
+            raise _incomplete_source()
+        if owner == tenant_id:
+            mine.append(run)
+    return mine
+
+
 @app.get("/api/research-orchestrator/runs")
 def list_runs(
     response: Response,
@@ -4463,31 +4487,18 @@ def list_runs(
     (verified bearer bound to ``X-Tenant-Id``), newest first by (created_at, run_id), as
     ``{items, count, limit, order, next_cursor}``; only runs stamped with the tenant.
     """
+    authenticated = authorization is not None or x_tenant_id is not None
     if limit is None and not cursor and not task_id and not status:
         try:
             records = store.run_snapshot()
-            task_records = store.task_snapshot() if authorization is not None or x_tenant_id is not None else {}
         except ValueError as exc:
             raise _incomplete_source() from exc
         expected = _source_index("run_id", records)
         rows = _source_rows(records)
         _check_source_rows(expected, rows, "run_id")
-        if authorization is None and x_tenant_id is None:
+        if not authenticated:
             return rows
-        # Tenant-scoped export: a run belongs to its task's tenant; its own stamp may only agree.
-        tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
-        task_owner = {
-            tid: _row_owner_tenant(task, "task_id")
-            for tid, task in task_records.items() if isinstance(task, dict)
-        }
-        mine = []
-        for run in rows:
-            owner = task_owner.get(run.get("task_id"))
-            stamp = _row_owner_tenant(run, "run_id")
-            if stamp is not None and owner is not None and stamp != owner:
-                raise _incomplete_source()
-            if owner == tenant_id:
-                mine.append(run)
+        mine = _tenant_runs(rows, _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id)
         _export_total_headers(response, len(mine), len(rows))
         return mine
     matches = (
@@ -4496,7 +4507,14 @@ def list_runs(
         and (not status or str(r.get("status") or "").lower() == status.lower())
     )
     if limit is None and not cursor:
-        return list(matches)
+        if not authenticated:
+            return list(matches)
+        # A verified read keeps the same tenant scope with or without a status/task_id filter.
+        every = list(store.list_runs())
+        mine = _tenant_runs(every, _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id)
+        _export_total_headers(response, len(mine), len(every))
+        wanted = {r.get("run_id") for r in matches}
+        return [r for r in mine if r.get("run_id") in wanted]
     tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
     page_size = limit or 50
     after = _decode_run_cursor(cursor) if cursor else None
