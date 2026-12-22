@@ -7,6 +7,7 @@
     "manifest_sync_required": false,
     "growth": "Existing demand store row only: match_requests <= 8 rows x ~200 B (replaced every run); match_evaluations <= 16 entries x ~400 B (oldest dropped). Cleaned with the demand (expiry/compaction)."
   },
-  "tests": ["services/research/tests/test_template_demand_search.py", "services/persona/test_pool_autonomy_cycle.py"],
+  "tests": ["services/research/tests/test_template_demand_search.py", "services/research/tests/test_template_match_receipts.py", "services/persona/test_pool_autonomy_cycle.py"],
+  "verification": "after merging dev (da9fea5cf1 binding): 254 passed, 20 skipped across template_demand_search, template_match_receipts, candidate_registration, pool_autonomy_cycle, persona_pool_refill_day",
   "hosted_readback": "pending: coordinator runs persona-pool-refill after deploy"
 }
