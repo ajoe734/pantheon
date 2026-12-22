@@ -1,0 +1,110 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV-2",
+  "development_for": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "development_base_commit": "46a7c4dfd5",
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": false,
+  "manifest_note": "Nothing registers or runs the new class, so nothing new is written. The original task adds the writer and its runtime budget when it registers the source.",
+  "official_page": {
+    "read_on": "2026-12-22 (UTC)",
+    "human_page": "https://www.tpex.org.tw/zh-tw/mainboard/trading/major-institutional/detail/day.html",
+    "data_url": "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=EW&date={yyyy/mm/dd}&response=json",
+    "group_header_basis": "The JSON fields repeat 買進股數/賣出股數/買賣超股數 seven times without group names. The same URL with response=csv prints each header as <group>-<measure>, and response=html prints the groups as colspan=3 headers. Both give the order below.",
+    "column_map_zero_based": {
+      "0": "代號 -> symbol",
+      "1": "名稱 -> security_name",
+      "2-4": "外資及陸資(不含外資自營商) buy, sell, net",
+      "5-7": "外資自營商 buy, sell, net",
+      "8-10": "外資及陸資 buy, sell, net; 10 -> foreign_net_shares",
+      "11-13": "投信 buy, sell, net; 13 -> investment_trust_net_shares",
+      "14-16": "自營商(自行買賣) buy, sell, net",
+      "17-19": "自營商(避險) buy, sell, net",
+      "20-22": "自營商 buy, sell, net; 22 -> dealer_net_shares",
+      "23": "三大法人買賣超股數合計 -> total_institutional_net_shares"
+    },
+    "total_rule": "The page note says foreign-dealer amounts are already in the dealer figures and are not added to the three-institution total. The parser checks total = columns 4 + 13 + 22.",
+    "sections": "The page's own menu: EW = 所有證券(不含權證、牛熊證), AL = 所有證券. The spider requests EW, the counterpart of T86 ALLBUT0999, and also accepts an explicit AL URL. On 2026-12-18 EW had 882 rows and AL 4,640.",
+    "observed_behaviour": [
+      "An invalid date is answered with the latest day (date=bogus returned 2026-12-22). The page date is therefore compared with the requested date.",
+      "Sunday 2026-12-20 and the future date 2027-01-05 return stat=ok, the requested date, no rows and totalCount=0.",
+      "2017-06-01 has an older 17-column layout, which is refused. 2024-11-11, the start of the original backfill range, has the current layout."
+    ]
+  },
+  "real_page_check": {
+    "method": "Pages downloaded once with curl to a temporary directory and parsed offline with the delivered parser. Bodies are not committed.",
+    "parsed_rows_equal_totalCount": {
+      "EW 2024-11-11": 843, "EW 2026-11-13": 896, "EW 2026-12-18": 882,
+      "AL 2024-12-23": 4389, "AL 2025-01-02": 4326, "AL 2026-12-18": 4640, "AL 2026-12-21": 4612, "AL 2026-12-22": 4961,
+      "EW 2026-12-20 (Sunday)": 0
+    },
+    "csv_comparison": "AL 2026-12-18: the same 4,640 symbols as the official CSV, whose headers name the groups; 0 mismatches over the four stored net columns.",
+    "sha256": {
+      "EW 2026-12-18 json": "84bbd29ea5426765f87044a454a8932989d5842a6fbd64f290fbab10613eeac1",
+      "EW 2024-11-11 json": "f7b2892b5fea63eb2452eec04fd12afe6ef2a61d64aa15a7acceca804e664e07",
+      "EW 2026-11-13 json": "1494f67f74b68a60c5d1d594052d407c104d0741e442ef29ba9bd300aad05e6f",
+      "EW 2026-12-20 json": "778e1e39b1f3be0230dd15da6c4a971dfabde56c78c7fa65eb2d702d639cff00",
+      "AL 2026-12-18 csv": "c755cc802c37b5f7711fa45d18070921ff0bbeccf7f0643d609fa55500e720bf"
+    }
+  },
+  "tests": [
+    {
+      "when": "before the implementation",
+      "command": "cd deploy/collector && python -m pytest -q tests/test_tpex_institutional_history.py",
+      "result": "collection error: TpexInstitutionalParseError does not exist"
+    },
+    {
+      "when": "after",
+      "command": "cd deploy/collector && python -m pytest -q tests/test_tpex_institutional_history.py",
+      "result": "53 passed"
+    },
+    {
+      "when": "after",
+      "command": "cd deploy/collector && python -m pytest -q tests",
+      "result": "558 passed, 6 skipped"
+    }
+  ],
+  "test_sample": "Seven rows copied verbatim from the EW page of 2026-12-18, with totalCount set to 7, and the complete empty page of 2026-12-20. The foreign-dealer test uses an altered row, because every official row read had zero foreign-dealer shares.",
+  "limits": [
+    "An empty page looks the same for a holiday and for a day not yet published. no_data_confirmed is true for both, as in the T86 and price spiders. The caller must not ask for a day before it is published.",
+    "foreign_net_shares includes foreign dealers, as in TwseT86DailySpider. The older OpenAPI connector (taiwan_official.py) uses the figure without foreign dealers. They were equal on every row read."
+  ],
+  "available_time": {
+    "decided_here": false,
+    "connects_at": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222 decides the rule. The rows carry trade_date, fetched_at and published_at, and no available_time. published_at is 16:30 Taipei on the trade date, the label T86 rows carry, and never later than the fetch."
+  },
+  "handoff_to_original_task": {
+    "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+    "class": "deploy/collector/collector_stack/spiders.py TpexInstitutionalDailySpider, source_id collector-tw-tpex-institutional-flow (proposed, not registered)",
+    "wiring_positions": {
+      "line_numbers_at": "46a7c4dfd5",
+      "outside_original_scope_held_by_COLLECTOR-MARKET-BUNDLE-PACK-20261222": [
+        "deploy/collector/collector_stack/runner.py:39 import list",
+        "deploy/collector/collector_stack/runner.py:73 LISTING_FILTERED_SOURCES, so the security listing is passed as symbols_filter",
+        "deploy/collector/collector_stack/runner.py:326 collector construction, next to collector-tw-tpex-price-history",
+        "deploy/collector/collector_stack/config.py:53 EXCHANGE_WEBSITE_SOURCE_IDS, which enforces one connection and at least 5 seconds between requests"
+      ],
+      "in_original_task": [
+        "deploy/collector/fetch-policy.json:26 source list and :193 policy entry; base_urls must be https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade",
+        "deploy/collector/collector_stack/backfill.py:19 BACKFILL_SOURCES",
+        "services/source_ingestion/connectors/collector_bundle.py",
+        "deploy/collector/README.md:152 and :286",
+        "docs/operations/storage-manifest.json"
+      ],
+      "also_lists_the_T86_source": [
+        "services/source_ingestion/connector_definitions.py:366",
+        "services/source_ingestion/financial_source_catalog.py:261"
+      ]
+    },
+    "report_back_after_merge": "merge SHA and the test results above"
+  },
+  "untouched": [
+    "fetch-policy.json", "backfill.py", "runner.py", "config.py", "collector_bundle.py", "README.md",
+    "storage-manifest.json", "test_real_source_repair.py", "the original task and its candidate"
+  ]
+}
