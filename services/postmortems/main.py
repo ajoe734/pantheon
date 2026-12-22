@@ -73,6 +73,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 from services.deployment.auth import (
     AUTHENTICATED_SERVICE_ROLES, AuthError, TenantBoundaryError, authenticate_tenant,
 )
@@ -321,6 +322,24 @@ def _write_tenant(authorization: Optional[str], x_tenant_id: Optional[str]) -> O
 
 def _visible(pm: Postmortem, tenant: Optional[str]) -> bool:
     return tenant is None or getattr(pm, "tenant_id", None) == tenant
+
+
+def _legacy_unscoped(payload: Any, tenant: Optional[str], response: Optional[Response] = None) -> Any:
+    """A tenant-scoped read attests ``tenant_id``; a legacy anonymous read keeps the pre-scoping shape
+    (no tenant_id key) and never invents a tenant."""
+    if tenant is not None:
+        return payload
+    def _dump(item: Any) -> Any:
+        d = item.model_dump()
+        d.pop("tenant_id", None)
+        return d
+    headers = {
+        k: v for k, v in (response.headers.items() if response is not None else ())
+        if k.lower() not in {"content-length", "content-type"}
+    }
+    if isinstance(payload, list):
+        return JSONResponse([_dump(i) for i in payload], headers=headers)
+    return JSONResponse(_dump(payload), headers=headers)
 
 
 def _get_or_404(postmortem_id: str, tenant: Optional[str] = None) -> Postmortem:
@@ -733,7 +752,11 @@ def list_postmortems(
             },
         }
 
-    return [_to_response(p) if isinstance(p, Postmortem) else PostmortemResponse(**p) for p in postmortems]
+    return _legacy_unscoped(
+        [_to_response(p) if isinstance(p, Postmortem) else PostmortemResponse(**p) for p in postmortems],
+        tenant,
+        response,
+    )
 
 
 @app.get(
@@ -743,8 +766,8 @@ def list_postmortems(
 )
 def get_postmortem(
     postmortem_id: str, tenant: Optional[str] = Depends(read_tenant)
-) -> PostmortemResponse:
-    return _to_response(_get_or_404(postmortem_id, tenant))
+) -> Any:
+    return _legacy_unscoped(_to_response(_get_or_404(postmortem_id, tenant)), tenant)
 
 
 @app.get(
@@ -754,7 +777,7 @@ def get_postmortem(
 )
 def get_operator_payload(
     postmortem_id: str, tenant: Optional[str] = Depends(read_tenant)
-) -> OperatorPostmortemPayload:
+) -> Any:
     """Return a postmortem payload shaped for operator post-incident review."""
     pm = _get_or_404(postmortem_id, tenant)
     incident = _get_incident_for_postmortem_or_404(postmortem_id, tenant)
@@ -770,12 +793,15 @@ def get_operator_payload(
     ):
         pm_dict.setdefault(list_field, [])
 
-    return OperatorPostmortemPayload(
-        **pm_dict,
-        incident_status=incident.status,
-        incident_severity=incident.severity,
-        incident_created_at=incident.created_at,
-        incident_resolved_at=incident.resolved_at,
+    return _legacy_unscoped(
+        OperatorPostmortemPayload(
+            **pm_dict,
+            incident_status=incident.status,
+            incident_severity=incident.severity,
+            incident_created_at=incident.created_at,
+            incident_resolved_at=incident.resolved_at,
+        ),
+        tenant,
     )
 
 

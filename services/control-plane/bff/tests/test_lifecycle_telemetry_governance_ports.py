@@ -418,6 +418,7 @@ def test_postmortem_port_reads(sample_incidents_data, sample_postmortems_data, t
     from fastapi.testclient import TestClient
     from services.incident.incident import IncidentStore, Postmortem
     monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_URL", "http://127.0.0.1:8012")
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
     import services.postmortems.main as pm_main
 
     store = IncidentStore(tmp_path / "incidents.json")

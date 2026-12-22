@@ -65,7 +65,8 @@
     "services/incident/test_pg_store_integration.py needs a live Postgres and was not run.",
     "services/postmortems/conftest.py (outside the scoped artifacts) and test_evochain_003_full_chain.py / test_evochain_003_http_chain.py read anonymously; they need POSTMORTEMS_READ_AUTH=legacy_anonymous (conftest setdefault) now that anonymous reads are refused by default.",
     "RC2 evolution/research register row was not edited (docs/operations/problem-register.md is outside the scoped artifacts).",
-    "Acceptance 5 (hosted evolution-research-owner-readback green) is for the coordinator after operator configuration and deployment."
+    "Acceptance 5 (hosted evolution-research-owner-readback green) is for the coordinator after operator configuration and deployment.",
+    "CI fix: BFF tests that read the Postmortems owner anonymously (test_postmortem_owner_read.py autouse, test_bff_b3_evolution_journal.py, test_lifecycle_telemetry_governance_ports.py) opt in via POSTMORTEMS_READ_AUTH=legacy_anonymous; legacy anonymous reads keep the pre-scoping shape (no tenant_id key). Production in-cluster BFF/bridge callers read anonymously, so the Postmortems deployment must set POSTMORTEMS_READ_AUTH=legacy_anonymous until they send a bearer."
   ],
   "runtime_budget": {
     "scheduled_collection": {
