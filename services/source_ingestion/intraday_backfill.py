@@ -59,11 +59,14 @@ from .intraday_reconcile import (
     _parse_official_ts as _reconcile_parse_official_ts,
     _parse_ts as _reconcile_parse_ts,
     _read_daily_bars_range as _reconcile_read_daily_bars_range,
+    _read_resolution_entries as _reconcile_read_resolution_entries,
     _resolve_official_row as _reconcile_resolve_official_row,
+    is_rejudgement_eligible as _reconcile_is_rejudgement_eligible,
     load_config as load_reconcile_config,
     pass_rate_summary,
     reconcile_day,
     record_path,
+    rejudge_quarantined_symbol_day,
     volume_basis as _reconcile_volume_basis,
 )
 from .security_listing import bare_symbol as _listing_bare_symbol
@@ -77,6 +80,7 @@ from .intraday_store import (
     IntradayStore,
     IntradayStoreError,
     MANIFEST_SCHEMA as _STORE_MANIFEST_SCHEMA,
+    QUARANTINE_DIR as _STORE_QUARANTINE_DIR,
     STATUS_ACCEPTED,
     STATUS_NON_TRADING_DAY,
     STATUS_PROVIDER_EMPTY,
@@ -881,7 +885,14 @@ def _is_official_pending_before_shard_read(
         return False
     if resolved.row.available_at is None or resolved.row.available_at > now:
         return True
-    basis = _reconcile_volume_basis(resolved.row, official.components_for(safe_sym, day_iso), cfg, now)
+    basis = _reconcile_volume_basis(
+        resolved.row,
+        official.components_for(safe_sym, day_iso),
+        cfg,
+        now,
+        closing_reports=official.closing_reports_for(safe_sym, day_iso),
+        requested_symbol=safe_sym,
+    )
     return basis.get("status") == "pending"
 
 
@@ -1444,7 +1455,8 @@ def _load_official_daily_batch(
                 pool.shutdown(wait=True)
         valid_selection = _OfficialSelection(frozenset(valid_days), frozenset(valid_symbols))
         components = OfficialDaily._load_components(snapshot_root, valid_selection)
-        official = OfficialDaily(merged_rows, merged_dates, components)
+        closing_reports = OfficialDaily._load_closing_reports(snapshot_root, valid_selection)
+        official = OfficialDaily(merged_rows, merged_dates, components, closing_reports)
         official.skipped_without_volume = total_skipped
         return official, skipped_official_error_days
     return (
@@ -1455,6 +1467,71 @@ def _load_official_daily_batch(
             symbols=session_symbols,
         ),
         {},
+    )
+
+
+def _collect_rejudgement_targets(
+    store: IntradayStore,
+    since_date: str,
+    up_to_date: str,
+    *,
+    max_symbol_days: int,
+) -> list[tuple[str, str]]:
+    """Bounded discovery of eligible unresolved quarantines not yet re-judged."""
+    import json
+
+    q_root = store.root / _STORE_QUARANTINE_DIR
+    if not q_root.is_dir() or max_symbol_days <= 0:
+        return []
+    targets: list[tuple[str, str]] = []
+    for day_dir in sorted(q_root.iterdir()):
+        if not day_dir.is_dir() or day_dir.is_symlink():
+            continue
+        day_iso = day_dir.name
+        try:
+            if _store_safe_date(day_iso) != day_iso:
+                continue
+        except IntradayStoreError:
+            continue
+        if day_iso < since_date or day_iso > up_to_date:
+            continue
+        for qfile in sorted(day_dir.glob("*.json")):
+            if qfile.is_symlink() or not qfile.is_file():
+                continue
+            sym = qfile.stem
+            try:
+                qrec = json.loads(qfile.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            eligible, _ = _reconcile_is_rejudgement_eligible(qrec, effective_from=since_date)
+            if not eligible:
+                continue
+            q_at = qrec.get("quarantined_at")
+            if any(e.get("quarantined_at") == q_at for e in _reconcile_read_resolution_entries(store, sym, day_iso)):
+                continue
+            targets.append((day_iso, sym))
+            if len(targets) >= max_symbol_days:
+                return targets
+    return targets
+
+
+def _load_official_for_rejudgement(
+    official_daily_root: str | Path,
+    targets: Sequence[tuple[str, str]],
+) -> tuple[OfficialDaily, dict[str, str]]:
+    """Bounded read of official + closing-report rows ONLY for ``targets`` ``(day, symbol)``."""
+    by_day: dict[str, list[str]] = {}
+    for d, s in targets:
+        by_day.setdefault(d, []).append(s)
+    ordered = sorted(by_day.items())
+    first_day, first_syms = ordered[0]
+    rest = [(d, [_PendingShardTarget(symbol=s, manifest_fingerprint=(), shard_stat=(0, 0, 0, 0, 0)) for s in syms])
+            for d, syms in ordered[1:]]
+    return _load_official_daily_batch(
+        official_daily_root,
+        session_date=first_day,
+        session_symbols=first_syms,
+        pending_targets=rest,
     )
 
 
@@ -1508,6 +1585,7 @@ class PostCloseIntradayResult:
     official_root: str = ""
     reconciliation_official_markets: dict[str, str | None] = field(default_factory=dict)
     pending_recheck: dict[str, Any] = field(default_factory=dict)
+    basis_rejudgement: dict[str, Any] = field(default_factory=dict)
 
     def compact_outcome(self) -> dict[str, Any]:
         """Bounded, secret-free summary for connector fetch state and IngestBatch metadata."""
@@ -1515,7 +1593,7 @@ class PostCloseIntradayResult:
         proj = self.projection
         pr = self.pending_recheck or {}
         pr_proj = pr.get("projection") or {}
-        return {
+        out: dict[str, Any] = {
             "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
             "status": self.status,
             "session_date": self.session_date,
@@ -1557,6 +1635,9 @@ class PostCloseIntradayResult:
             ),
             "budget": dict(self.backfill.budget or {}),
         }
+        if self.basis_rejudgement:
+            out["basis_rejudgement"] = dict(self.basis_rejudgement)
+        return out
 
 
 def run_post_close_session(
@@ -1941,6 +2022,48 @@ def run_post_close_session(
     pending_recheck["deferred_symbol_days"] = deferred_symbol_days
     pending_recheck["cap_reached"] = deferred_symbol_days > 0
 
+    basis_rejudgement: dict[str, Any] = {}
+    if cfg.uses_closing_report_basis(day_iso) and effective_pending_max_symbol_days > 0:
+        rj_targets = _collect_rejudgement_targets(
+            store,
+            cfg.volume_basis_effective_from or "2026-12-15",
+            day_iso,
+            max_symbol_days=effective_pending_max_symbol_days,
+        )
+        if rj_targets:
+            rj_counts: dict[str, int] = {}
+            rj_skipped_error_days: dict[str, str] = {}
+            try:
+                rj_official, rj_skipped_error_days = _load_official_for_rejudgement(
+                    official_daily_root, rj_targets
+                )
+            except OfficialDailyUnavailableError:
+                rj_official = OfficialDaily(rows=(), dates_present=())
+                rj_skipped_error_days = {d: "official_daily_unavailable" for d, _ in rj_targets}
+            rj_rejudged = 0
+            for rj_day, rj_sym in rj_targets:
+                if rj_day in rj_skipped_error_days:
+                    continue
+                with store.day_reconcile_lock(rj_day):
+                    rj_res = rejudge_quarantined_symbol_day(
+                        store,
+                        rj_official,
+                        rj_sym,
+                        rj_day,
+                        cfg,
+                        clock=active_clock,
+                        write=True,
+                        snapshot_store=snapshot_store,
+                    )
+                rj_rejudged += 1
+                rj_counts[rj_res.outcome] = rj_counts.get(rj_res.outcome, 0) + 1
+            basis_rejudgement = {
+                "candidate_symbol_days": len(rj_targets),
+                "rejudged_symbol_days": rj_rejudged,
+                "outcome_counts": dict(sorted(rj_counts.items())),
+                "skipped_official_error_days": dict(rj_skipped_error_days),
+            }
+
     return PostCloseIntradayResult(
         status=status,
         session_date=day_iso,
@@ -1956,4 +2079,5 @@ def run_post_close_session(
         official_root=str(official_daily_root),
         reconciliation_official_markets={r.symbol: r.official_market for r in results},
         pending_recheck=pending_recheck,
+        basis_rejudgement=basis_rejudgement,
     )
