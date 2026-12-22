@@ -177,3 +177,53 @@ def test_match_evaluations_are_bounded_and_match_ids_capped(tmp_path):
     assert len(final["match_evaluations"]) <= 16
     assert all(len(a["match_ids"]) <= 8 for a in final["attempts"].values())
     assert len(json.dumps(final)) < 20000
+
+
+@pytest.mark.parametrize("order", ["a_first", "b_first"])
+@pytest.mark.parametrize("passing", [("momentum",), ()])
+def test_two_matches_for_one_family_do_not_share_one_attempt(tmp_path, order, passing):
+    gate = FamilyGate(passing=passing)
+    search, store, demand, _ = build(tmp_path, gate=gate, templates=(MOMENTUM,))
+    rows = [(M_A, "seed-1", ["momentum"]), (M_B, "reg-2", ["momentum"])]
+    request_matches(store, demand, *(rows if order == "a_first" else rows[::-1]))
+    ev = result(search.run(demand))["match_evaluations"]
+    assert len(gate.families) == 1
+    statuses = {mid: ev[mid]["status"] for mid in (M_A, M_B)}
+    assert sorted(statuses.values()).count("registered") + sorted(statuses.values()).count("gate_rejected") == 1
+    loser = ev[max(M_A, M_B)]  # the lowest match_id owns the single evaluation, whatever the request order
+    assert loser["status"] == "no_eligible_template" and loser["attempts"] == []
+    assert loser["reason"] == "no_unbound_evaluation_for_families:momentum"
+
+
+def test_no_template_reason_is_distinct_from_consumed_evaluation(tmp_path):
+    search, store, demand, _ = build(tmp_path, templates=(MOMENTUM,))
+    request_matches(store, demand, (M_A, "reg-1", ["carry"]))
+    ev = result(search.run(demand))["match_evaluations"][M_A]
+    assert ev["reason"] == "no_registered_template_for_families:carry"
+
+
+def test_retry_updates_original_match_even_when_persona_sends_another_match(tmp_path):
+    registrar = Registrar(fail_times=1)
+    search, store, demand, sent = build(tmp_path, registrar=registrar, templates=(MOMENTUM,))
+    request_matches(store, demand, (M_A, "reg-1", ["momentum"]))
+    first = result(search.run(demand))
+    assert first["match_evaluations"][M_A]["status"] == "admitted_unregistered"
+    request_matches(store, demand, (M_B, "reg-2", ["volume"]))  # next cycle no longer sends A
+    sent.clear()
+    second = result(search.run(demand))
+    assert second["match_evaluations"][M_A]["status"] == "registered"
+    assert all(rec["match_evaluations"][M_A]["status"] in ("admitted_unregistered", "registered") for rec in sent)
+    assert sent[0]["match_evaluations"][M_A]["status"] == "registered"  # updated at the retry write itself
+    assert len(registrar.calls) == 2
+
+
+def test_terminal_match_is_not_retried_on_replay_but_legacy_attempts_are(tmp_path):
+    registrar = Registrar(fail_times=1)
+    search, store, demand, _ = build(tmp_path, registrar=registrar, templates=(MOMENTUM, "qlib_alpha158:ROC10"))
+    request_matches(store, demand, (M_A, "reg-1", ["momentum"]))
+    first = result(search.run(demand))  # first attempt fails registration, second one registers the match
+    assert first["match_evaluations"][M_A]["status"] == "registered"
+    calls = len(registrar.calls)
+    search.run(demand)
+    search.run(demand)
+    assert len(registrar.calls) == calls  # the failed sibling is not retried once its match is terminal

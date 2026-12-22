@@ -4,16 +4,39 @@
   "reviewer": "Codex",
   "original_card": "POOL-REFILL-MATCH-REGISTRATION-20261222",
   "source_increment": "63823a6e217cbf41e76305c5b12ee4c28ea01f95..76321b06c4ecacb3687761f2b1c12bbfefaafa69, template_demand_search.py only, rebased on origin/dev e66292edce (file identical to 63823a6e21 on dev)",
-  "delivered_files": ["services/research/template_demand_search.py", "services/research/tests/test_template_match_receipts.py"],
-  "change": "A match outcome is derived only from attempts stamped with that match_id at evaluation time (receipt.match_ids). Family-only claiming over merged historical attempts is removed. Decided evaluations are carried in every persisted record by this file (no research_demand.py change).",
+  "delivered_files": [
+    "services/research/template_demand_search.py",
+    "services/research/tests/test_template_match_receipts.py"
+  ],
+  "change": "A match outcome is derived only from attempts stamped with that match_id at evaluation time (receipt.match_ids). Family-only claiming over merged historical attempts is removed. Decided evaluations are carried in every persisted record by this file (no research_demand.py change). Review round 2: an attempt binds to exactly one match (lowest match_id among pending matches asking its family, request-order independent); pending set now also carries still-open evaluations so retries update the original match at the retry write; attempts whose bound matches are all terminal are not retried; 'no_registered_template_for_families:' is restored for families without any eligible template, 'no_unbound_evaluation_for_families:' only when templates exist but were consumed by another match.",
   "reproduced_before_fix": "same-family earlier approval made a new match for another object 'registered'; unbound retry of an old attempt also registered a match",
-  "tests": "test_template_match_receipts.py 9 passed; test_template_demand_search/test_research_demand/test_candidate_registration: 95 passed total, 20 skipped",
-  "bounds": {"match_requests": 8, "match_evaluations_per_demand": 16, "match_ids_per_attempt": 8, "attempts_per_evaluation": 8},
+  "tests": "test_template_match_receipts.py 16 passed (7 new red on previous commit); test_template_demand_search 94 passed, test_research_demand 8 passed, test_candidate_registration 4 passed",
+  "bounds": {
+    "match_requests": 8,
+    "match_evaluations_per_demand": 16,
+    "match_ids_per_attempt": 8,
+    "attempts_per_evaluation": 8
+  },
   "no_storage_write_change": true,
   "manifest_sync_required": false,
   "reconnect_notes": [
     "Original card must not re-apply template_demand_search.py from 76321b06c4; take this merged version.",
     "research_demand.py MATCH_EVALUATION_LIMIT merge on the original card is now redundant for carry-forward but harmless; keep decision with original card.",
-    "_compact_attempts_copy keeps only listed keys, so match_ids of long-closed compacted attempts are dropped; terminal match_evaluations are kept. Persistence, end-to-end and hosted acceptance remain with the original card."
-  ]
+    "_compact_attempts_copy keeps only listed keys, so match_ids of long-closed compacted attempts are dropped; terminal match_evaluations are kept. Persistence, end-to-end and hosted acceptance remain with the original card.",
+    "Original card test_template_demand_search.py:2559 expected 'no_registered_template_for_families:carry'; this version restores that reason for families with no eligible template (offline replay of the original test should pass). Reconnect point: original card takes this merged template_demand_search.py unchanged."
+  ],
+  "writer_growth": {
+    "writer": "existing store.record_template_search (no new writer, no new file, no schema/index change)",
+    "new_fields": [
+      "template_search.match_evaluations",
+      "template_search.attempts[*].match_ids"
+    ],
+    "write_frequency": "unchanged: one record_template_search per attempt/registration outcome per demand run; match_evaluations rides in the same record, no extra write",
+    "size_bound": "match_evaluations <=16 entries per demand, each attempts<=8 ids; match_ids <=1 id per attempt; offline 30-request test keeps the full record <20000 bytes JSON; typical added bytes ~0.3-1 KB per demand (estimate from test shapes, not a hosted measurement)",
+    "hosted_count_and_bytes": "not measured here (offline task); hosted object count/bytes remain to be read by the original card's hosted acceptance",
+    "daily_growth": "no new objects; bytes grow only inside existing demand records, bounded by the 16-entry cap, so daily growth is ~0 once a demand holds 16 decided evaluations",
+    "compression": "none added; existing demand store behaviour unchanged",
+    "retention_cleanup": "evaluations ride the demand record and follow its existing lifecycle/_compact_attempts_copy; oldest evaluations beyond 16 are dropped by the cap"
+  },
+  "manifest_note": "No new storage path or writer; docs/operations/storage-manifest.json not modified. Existing writer's new fields documented above."
 }
