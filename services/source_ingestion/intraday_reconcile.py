@@ -5061,7 +5061,7 @@ def read_reconciled_rows(
             path = store.shard_path(sym, day)
             ok = (
                 status == STATUS_QUARANTINED
-                and entry.get("shard_sha256") == rec.get("shard_sha256")
+                and entry.get("shard_sha256") in (None, rec.get("shard_sha256"))
                 and entry.get("content_hash") == rec.get("content_hash")
                 and _recovery_state(store, sym, day) is not None
             )

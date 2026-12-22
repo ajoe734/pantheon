@@ -7228,3 +7228,161 @@ def test_round26_release_binding_effective_at_lifecycle_cli(tmp_path):
     assert rep["checks"]["chain:c1"]["reason"] == "release_binding_effective_after_grading", rep["checks"]["chain:c1"]
     assert rep["checks"]["live_intraday"]["status"] == "unproven", rep["checks"]["live_intraday"]
     assert rep["checks"]["live_intraday"]["reason"] == "live_observation_not_traceable", rep["checks"]["live_intraday"]
+
+
+def test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_refused(root, tmp_path):
+    """Real 2026-12-21 shape quarantined under legacy official_total, re-judged once with immutable
+    originals and append-only resolution sidecar: probe accepts it and refuses tampering/waivers."""
+    import hashlib
+    import shutil
+    from decimal import Decimal
+
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+    from services.source_ingestion.intraday_reconcile import (
+        BASIS_OFFICIAL_TOTAL,
+        REJUDGE_FAIL_RESOLUTION,
+        REJUDGE_RESOLUTION,
+        ClosingReportRow,
+        rejudge_quarantined_symbol_day,
+        resolution_path,
+    )
+
+    def _edit_json(path, fn):
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        fn(obj)
+        path.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+
+    day = "2026-12-21"
+    sym = "2330"
+    total_lots = 25_754  # real 2026-12-21 2330 minute total: 25,754,000 shares
+    min_shares = Decimal(total_lots * 1000)
+    off_shares = Decimal(28_841_692)  # real 2026-12-21 2330 official total (-10.7%)
+    base_lot, rem = divmod(total_lots, 271)
+    fetched = f"{day}T08:00:00Z"
+    q_ts = datetime.fromisoformat(f"{day}T09:00:00+00:00")
+    rj_ts = datetime.fromisoformat("2026-12-22T15:00:00+00:00")
+    eval_now = datetime.fromisoformat("2026-12-22T16:00:00+00:00")
+
+    raw_rows = []
+    for i in range(271):
+        hh, mm = divmod(9 * 60 + i, 60)
+        raw_rows.append({
+            "stock_id": sym, "date": day, "minute": f"{hh:02d}:{mm:02d}:00",
+            "open": 100.0 if i == 0 else 102.0,
+            "high": 105.0 if i == 5 else 102.0,
+            "low": 99.0 if i == 7 else 102.0,
+            "close": 104.0 if i == 270 else 102.0,
+            "volume": base_lot + (1 if i < rem else 0),
+        })
+    adapter = FinMindTaiwanKBarAdapter()
+    norm = adapter.normalize_kbar_payload(raw_rows, symbol=sym, session_date=day, fetched_at=fetched)
+    envelope = {
+        "dataset": "TaiwanStockKBar", "symbol": sym, "session_date": day,
+        "fetched_at": fetched, "response_content_hash": norm.response_content_hash,
+        "raw_row_count": norm.raw_row_count, "kept_bars": norm.kept_bars,
+        "dropped_outside_session": norm.dropped_outside_session,
+        "dropped_malformed": norm.dropped_malformed,
+        "quota_meta": {"fetched_at": fetched},
+        "raw_rows": [dict(r) for r in norm.raw_rows],
+    }
+    norm_rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+
+    store_dir = tmp_path / "base_store"
+    shutil.copytree(root / "store", store_dir)
+    store = IntradayStore(store_dir, usage_fn=lambda _: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    store.put_symbol_day(sym, day, norm_rows, raw_envelope=envelope)
+
+    off_sha = hashlib.sha256(f"off-{sym}-{day}".encode()).hexdigest()
+    cr_sha = hashlib.sha256(f"cr-{sym}-{day}".encode()).hexdigest()
+    off_row = OfficialRow(
+        sym, day, Decimal("100.0"), Decimal("105.0"), Decimal("99.0"), Decimal("104.0"), off_shares,
+        datetime.fromisoformat(f"{day}T06:30:00+00:00"),
+        {"path": f"date={day}/official.jsonl", "line": 1, "line_sha256": off_sha, "source_id": "tw-official"},
+        market="TWSE", market_claims=("TWSE",),
+    )
+    legacy_cfg = CFG.__class__(**{**CFG.__dict__, "volume_basis": BASIS_OFFICIAL_TOTAL, "volume_basis_effective_from": None})
+    q_res = reconcile_symbol_day(store, OfficialDaily([off_row], [day]), sym, day, legacy_cfg, clock=lambda: q_ts)
+    assert q_res.outcome == "fail" and q_res.reason == "volume_outside_tolerance"
+
+    # Snapshot immutable originals before re-judgement.
+    immut = {
+        "q": store.quarantine_path(sym, day).read_bytes(),
+        "shard": store.shard_path(sym, day).read_bytes(),
+        "raw": store.raw_path(sym, day).read_bytes(),
+        "manifest": store.manifest_path(day).read_bytes(),
+    }
+
+    cr_row = ClosingReportRow(
+        symbol=sym, date=day, volume=min_shares, market="TWSE",
+        available_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
+        ref={
+            "path": f"date={day}/collector.jsonl", "line": 1, "line_sha256": cr_sha,
+            "source_id": f"collector:collector-tw-twse-price-history:{sym}:{day}",
+            "collector_source_id": "collector-tw-twse-price-history",
+            "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261221",
+            "bundle_sha256": "a" * 64,
+        },
+        market_claims=("TWSE",),
+    )
+    rj_res = rejudge_quarantined_symbol_day(
+        store, OfficialDaily([off_row], [day], closing_reports=[cr_row]), sym, day, CFG, clock=lambda: rj_ts
+    )
+    assert rj_res.outcome == "pass"
+    assert store.quarantine_path(sym, day).read_bytes() == immut["q"]
+    assert store.shard_path(sym, day).read_bytes() == immut["shard"]
+    assert store.raw_path(sym, day).read_bytes() == immut["raw"]
+    assert store.manifest_path(day).read_bytes() == immut["manifest"]
+
+    sessions = probe.check_sessions(store_dir, eval_now)
+    assert day in sessions["sessions"], sessions["rejected_symbol_days"]
+    assert {"date": day, "symbol": sym, "resolution": REJUDGE_RESOLUTION} in sessions["readmitted"]
+    assert not any(b.get("date") == day for b in sessions["rejected_symbol_days"])
+
+    def _run_mut(tag, fn):
+        cdir = tmp_path / f"mut_{tag}"
+        shutil.copytree(store_dir, cdir)
+        fn(cdir)
+        return probe.check_sessions(cdir, eval_now)
+
+    def _edit_res(cdir, fn):
+        rp = cdir / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.resolution.jsonl"
+        obj = json.loads(rp.read_text(encoding="utf-8").strip())
+        fn(obj)
+        rp.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+
+    neg_cases = [
+        ("missing_resolution", lambda d: (d / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.resolution.jsonl").unlink(), "readmit_quarantine_binding_mismatch"),
+        ("tampered_qrec", lambda d: _edit_json(d / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json", lambda o: o.__setitem__("reason", "reconciliation_fail")), "readmit_quarantine_binding_mismatch"),
+        ("qrec_resolved_set", lambda d: _edit_json(d / "normalized" / "tw_price_1m_quarantine" / day / f"{sym}.json", lambda o: o.__setitem__("resolved_at", "2026-12-22T15:00:00Z")), "readmit_quarantine_binding_mismatch"),
+        ("tampered_decision_date", lambda d: _edit_res(d, lambda o: o["basis_change"].__setitem__("decision_date", "2026-01-01")), "readmit_quarantine_binding_mismatch"),
+        ("res_waived_true", lambda d: _edit_res(d, lambda o: o.__setitem__("waived", True)), "waived_not_evidence"),
+        ("res_operator_waiver", lambda d: _edit_res(d, lambda o: o.__setitem__("resolution", "operator_waiver: manual")), "waived_not_evidence"),
+        ("basis_switched_official", lambda d: _edit_json(d / "normalized" / "tw_price_1m_reconciled" / day / f"{sym}.json", lambda o: o["source_refs"]["volume_basis"].__setitem__("basis", BASIS_OFFICIAL_TOTAL)), "volume_basis_invalid"),
+    ]
+    for tag, fn, want_reason in neg_cases:
+        out = _run_mut(tag, fn)
+        assert day not in out["sessions"], (tag, out)
+        reasons = {b["reason"] for b in out["rejected_symbol_days"] if b.get("date") == day}
+        assert want_reason in reasons, (tag, out["rejected_symbol_days"])
+
+    # Also verify a rejudge-fail sidecar remains counted as quarantined, never readmitted/passed.
+    fail_dir = tmp_path / "fail_case"
+    shutil.copytree(root / "store", fail_dir)
+    f_store = IntradayStore(fail_dir, usage_fn=lambda _: SimpleNamespace(free=10**13), clock=lambda: q_ts)
+    f_store.put_symbol_day(sym, day, norm_rows, raw_envelope=envelope)
+    reconcile_symbol_day(f_store, OfficialDaily([off_row], [day]), sym, day, legacy_cfg, clock=lambda: q_ts)
+    bad_cr = ClosingReportRow(
+        symbol=sym, date=day, volume=Decimal(20_000_000), market="TWSE",
+        available_at=datetime.fromisoformat(f"{day}T06:49:00+00:00"),
+        ref=cr_row.ref, market_claims=("TWSE",),
+    )
+    f_rj = rejudge_quarantined_symbol_day(
+        f_store, OfficialDaily([off_row], [day], closing_reports=[bad_cr]), sym, day, CFG, clock=lambda: rj_ts
+    )
+    assert f_rj.outcome == "fail"
+    f_entries = [json.loads(ln) for ln in resolution_path(f_store, sym, day).read_text().splitlines() if ln.strip()]
+    assert len(f_entries) == 1 and f_entries[0]["resolution"] == REJUDGE_FAIL_RESOLUTION
+    f_out = probe.check_sessions(fail_dir, eval_now)
+    assert day not in f_out["sessions"]
+    assert any(q["date"] == day and q["symbol"] == sym for q in f_out["quarantined"])
+    assert not any(r["date"] == day and r["symbol"] == sym for r in f_out["readmitted"])

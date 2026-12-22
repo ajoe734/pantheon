@@ -1,0 +1,357 @@
+{
+  "task_id": "INTRADAY-VOLUME-CLOSING-REPORT-BASIS-20261222",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "delivery_state": "source_implemented_pending_review",
+  "hosted_evidence": false,
+  "hosted_acceptance_owner": "INTRADAY-HOSTED-ACCEPTANCE-20261111",
+  "operator_decision_date": "2026-12-22",
+  "effective_from": "2026-12-15",
+  "volume_basis": "closing_report_provisional",
+  "legacy_volume_basis_preserved": "official_total",
+  "tolerances_unchanged": true,
+  "config_hash": "9c3acdea6256ccd312dc05a9d9c1503a8b6a58b43cebafeee3c32ad5cd8878eb",
+  "tolerances": {
+    "price_pct": "0.001",
+    "price_ticks": 1,
+    "volume_pct": "0.02",
+    "min_coverage": "0.95",
+    "max_gap_minutes": 10,
+    "auto_widen_tolerance": false
+  },
+  "closing_report_lookback_trading_days": 5,
+  "runtime_budget": {
+    "new_job": false,
+    "new_recurring_writer": false,
+    "records_per_day_at_hosted_scale": "unchanged (3 symbols/day: 0050, 2317, 2330)",
+    "one_time_rejudgement_sidecars": {
+      "path_pattern": "normalized/tw_price_1m_quarantine/<session_date>/<SYMBOL>.resolution.jsonl",
+      "mode": "append-only one-time sidecar; existing minute shards, raw files, manifests, and quarantine JSON files are never rewritten",
+      "count_in_simulation": 17,
+      "size_bytes_min": 578,
+      "size_bytes_max": 590,
+      "size_bytes_total": 9898,
+      "growth_per_day_steady_state": "0 bytes/day",
+      "cleanup_note": "See residual_findings (IntradayStore.prune() globs *.json and does not yet prune expired .resolution.jsonl sidecars)."
+    },
+    "manifest_sync_required": false
+  },
+  "rejudgement_simulation": {
+    "description": "Offline hosted-shape simulation covering 17 eligible quarantined symbol-days (2026-12-15..2026-12-22 for 0050, 2317, 2330; 2317 on 2026-12-18 already reconciled pass). Hosted volumes cited in the task brief are explicitly marked; remaining fill figures are synthetic.",
+    "hosted_evidence": false,
+    "rejudged_count": 17,
+    "already_reconciled_untouched": [
+      {
+        "session_date": "2026-12-18",
+        "symbol": "2317"
+      }
+    ],
+    "all_immutable_bytes_identical": true,
+    "reconciled_rows_per_symbol_day": 271,
+    "resolution_bytes_min": 578,
+    "resolution_bytes_max": 590,
+    "resolution_bytes_total": 9898,
+    "rows": [
+      {
+        "session_date": "2026-12-15",
+        "symbol": "0050",
+        "prior_quarantine_reason": "no_official_row",
+        "observed_volume_shares": 187225000,
+        "official_total_volume_shares": 195000000,
+        "closing_report_volume_shares": 187225000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 590,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed & closing report volume 187,225 lots (187,225,000 shares) from brief; official total volume synthetic in simulation"
+      },
+      {
+        "session_date": "2026-12-15",
+        "symbol": "2317",
+        "prior_quarantine_reason": "no_official_row",
+        "observed_volume_shares": 25411000,
+        "official_total_volume_shares": 26100000,
+        "closing_report_volume_shares": 25411000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 590,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed & closing report volume 25,411 lots (25,411,000 shares) from brief; official total volume synthetic in simulation"
+      },
+      {
+        "session_date": "2026-12-15",
+        "symbol": "2330",
+        "prior_quarantine_reason": "no_official_row",
+        "observed_volume_shares": 32245000,
+        "official_total_volume_shares": 35400000,
+        "closing_report_volume_shares": 32245000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 590,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed & closing report volume 32,245 lots (32,245,000 shares) from brief; official total volume synthetic in simulation"
+      },
+      {
+        "session_date": "2026-12-16",
+        "symbol": "0050",
+        "prior_quarantine_reason": "no_official_row",
+        "observed_volume_shares": 140000000,
+        "official_total_volume_shares": 147000000,
+        "closing_report_volume_shares": 140000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 590,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-16",
+        "symbol": "2317",
+        "prior_quarantine_reason": "no_official_row",
+        "observed_volume_shares": 22000000,
+        "official_total_volume_shares": 23500000,
+        "closing_report_volume_shares": 22000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 590,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-16",
+        "symbol": "2330",
+        "prior_quarantine_reason": "no_official_row",
+        "observed_volume_shares": 30000000,
+        "official_total_volume_shares": 33000000,
+        "closing_report_volume_shares": 30000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 590,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-17",
+        "symbol": "0050",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 135000000,
+        "official_total_volume_shares": 142000000,
+        "closing_report_volume_shares": 135000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-17",
+        "symbol": "2317",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 21000000,
+        "official_total_volume_shares": 22500000,
+        "closing_report_volume_shares": 21000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-17",
+        "symbol": "2330",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 29000000,
+        "official_total_volume_shares": 31800000,
+        "closing_report_volume_shares": 29000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-18",
+        "symbol": "0050",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 148241000,
+        "official_total_volume_shares": 153891949,
+        "closing_report_volume_shares": 148241000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed 148,241,000 vs official 153,891,949 (-3.7%) from brief; closing report matches observed"
+      },
+      {
+        "session_date": "2026-12-18",
+        "symbol": "2330",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 48878000,
+        "official_total_volume_shares": 54350348,
+        "closing_report_volume_shares": 48878000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed 48,878,000 vs official 54,350,348 (-10.1%) from brief; closing report matches observed"
+      },
+      {
+        "session_date": "2026-12-21",
+        "symbol": "0050",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 131314000,
+        "official_total_volume_shares": 137785525,
+        "closing_report_volume_shares": 131314000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed 131,314,000 vs official 137,785,525 (-4.7%) from brief; closing report matches observed"
+      },
+      {
+        "session_date": "2026-12-21",
+        "symbol": "2317",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 32640000,
+        "official_total_volume_shares": 33359668,
+        "closing_report_volume_shares": 32640000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed 32,640,000 vs official 33,359,668 (-2.2%) from brief; closing report matches observed"
+      },
+      {
+        "session_date": "2026-12-21",
+        "symbol": "2330",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 25754000,
+        "official_total_volume_shares": 28841692,
+        "closing_report_volume_shares": 25754000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "hosted_brief_shape",
+        "note": "observed 25,754,000 vs official 28,841,692 (-10.7%) from brief; closing report matches observed"
+      },
+      {
+        "session_date": "2026-12-22",
+        "symbol": "0050",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 128000000,
+        "official_total_volume_shares": 134000000,
+        "closing_report_volume_shares": 128000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-22",
+        "symbol": "2317",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 26000000,
+        "official_total_volume_shares": 27100000,
+        "closing_report_volume_shares": 26000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      },
+      {
+        "session_date": "2026-12-22",
+        "symbol": "2330",
+        "prior_quarantine_reason": "volume_outside_tolerance",
+        "observed_volume_shares": 27000000,
+        "official_total_volume_shares": 29500000,
+        "closing_report_volume_shares": 27000000,
+        "volume_basis": "closing_report_provisional",
+        "outcome": "pass",
+        "resolution": "volume_basis_closing_report_rejudged_pass",
+        "resolution_bytes": 578,
+        "reconciled_rows": 271,
+        "data_origin": "synthetic_hosted_shape_fill"
+      }
+    ]
+  },
+  "verification": {
+    "guards": {
+      "commands": [
+        "git diff --check",
+        "python3 scripts/ci_test_inventory.py check",
+        "python3 scripts/check_test_wall_clock.py check"
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0
+      ]
+    },
+    "suites": {
+      "test_intraday_volume_basis": {
+        "command": "pytest -q services/source_ingestion/tests/test_intraday_volume_basis.py",
+        "exit_code": 0,
+        "result": "14 passed in 12.62s"
+      },
+      "test_intraday_reconcile": {
+        "command": "pytest -q services/source_ingestion/tests/test_intraday_reconcile.py",
+        "exit_code": 0,
+        "result": "88 passed, 1 warning in 41.81s"
+      },
+      "lean_and_research_intraday": {
+        "command": "pytest -q services/execution/lean_runtime/test_intraday_paper_grading.py services/research/tests/test_intraday_bars.py services/research/tests/test_vectorbt_intraday.py",
+        "exit_code": 0,
+        "result": "108 passed in 77.00s"
+      },
+      "acceptance_combined_pre_import_fix": {
+        "command": "pytest -q acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_native_records.py acceptance/test_intraday_hosted_market_identity.py",
+        "exit_code": 1,
+        "result": "1 failed, 492 passed in 381.17s (only failure: missing local imports in new test_rejudged_closing_report_resolution_accepted_and_tampering_or_waiver_refused; fixed and rerun below)"
+      },
+      "test_intraday_hosted_native_records_rerun": {
+        "command": "pytest -q acceptance/test_intraday_hosted_native_records.py",
+        "exit_code": 0,
+        "result": "102 passed in 329.68s (0:05:29)"
+      },
+      "sibling_source_ingestion_intraday": {
+        "command": "pytest -q services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_pending_official_recheck.py services/source_ingestion/tests/test_intraday_official_market_identity.py services/source_ingestion/tests/test_intraday_readmission_timestamps.py services/source_ingestion/tests/test_intraday_reconciliation_market_result.py services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py services/source_ingestion/tests/test_intraday_report_symbol_universe.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py",
+        "exit_code": 0,
+        "result": "1175 passed, 1 warning in 1421.29s (0:23:41)"
+      }
+    }
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-INTRADAY-PRUNE-RESOLUTION-SIDECAR",
+      "file": "services/source_ingestion/intraday_store.py",
+      "summary": "IntradayStore.prune() globs *.json under normalized/tw_price_1m_quarantine/<day>/ and does not yet prune 90-day-expired .resolution.jsonl sidecars (~15-17 one-time files / ~9.9 KiB total). Outside declared scoped artifacts; no edit made.",
+      "severity": "low"
+    }
+  ]
+}
