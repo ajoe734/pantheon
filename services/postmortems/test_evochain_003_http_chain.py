@@ -66,7 +66,15 @@ def _wait_for_items(
     )
 
 
-def _start_service(module: str, port: int, env: dict[str, str]) -> subprocess.Popen:
+def _start_service(
+    module: str,
+    port: int,
+    env: dict[str, str],
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.Popen:
+    if extra_env:
+        # Private copy for this child only: other services and the pytest process keep ``env``.
+        env = {**env, **extra_env}
     return subprocess.Popen(
         [
             sys.executable,
@@ -198,7 +206,13 @@ def test_real_http_resolve_publish_and_replay_chain(tmp_path):
             _start_service("services.evolution.main:app", evolution_port, env)
         )
         processes.append(
-            _start_service("services.postmortems.main:app", postmortem_port, env)
+            _start_service(
+                "services.postmortems.main:app",
+                postmortem_port,
+                env,
+                # Legacy anonymous-read chain: opt in for the Postmortems subprocess only.
+                extra_env={"POSTMORTEMS_READ_AUTH": "legacy_anonymous"},
+            )
         )
         processes.append(
             _start_service("services.incidents.main:app", incident_port, env)
