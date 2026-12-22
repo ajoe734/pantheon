@@ -75,7 +75,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from services.deployment.auth import (
-    AUTHENTICATED_SERVICE_ROLES, AuthError, TenantBoundaryError, authenticate_tenant,
+    AUTHENTICATED_SERVICE_ROLES, AuthError, TenantBoundaryError, authenticate_tenant, claimed_tenants,
 )
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
@@ -284,16 +284,21 @@ def _read_auth_required() -> bool:
 
 def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str], roles=_READ_ROLES) -> str:
     try:
-        return authenticate_tenant(
+        verified = authenticate_tenant(
             authorization=authorization,
             tenant_id=x_tenant_id,
             service_prefix="POSTMORTEMS",
             required_roles=roles,
-        ).tenant_id
+        )
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except TenantBoundaryError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if not claimed_tenants(verified.auth.claims):
+        # Covers the permissive mode's unsigned ``actor:role`` bearer: with no tenant claim the
+        # tenant would be whatever the caller typed in X-Tenant-Id.
+        raise HTTPException(status_code=403, detail="Bearer token carries no tenant claim")
+    return verified.tenant_id
 
 
 def read_tenant(
@@ -328,7 +333,11 @@ def _legacy_unscoped(payload: Any, tenant: Optional[str], response: Optional[Res
     """A tenant-scoped read attests ``tenant_id``; a legacy anonymous read keeps the pre-scoping shape
     (no tenant_id key) and never invents a tenant."""
     if tenant is not None:
+        if response is not None:
+            response.headers["X-Tenant-Id"] = tenant
         return payload
+    if payload is None:
+        return None
     def _dump(item: Any) -> Any:
         d = item.model_dump()
         d.pop("tenant_id", None)
@@ -765,9 +774,9 @@ def list_postmortems(
     summary="Get a single Postmortem",
 )
 def get_postmortem(
-    postmortem_id: str, tenant: Optional[str] = Depends(read_tenant)
+    postmortem_id: str, response: Response, tenant: Optional[str] = Depends(read_tenant)
 ) -> Any:
-    return _legacy_unscoped(_to_response(_get_or_404(postmortem_id, tenant)), tenant)
+    return _legacy_unscoped(_to_response(_get_or_404(postmortem_id, tenant)), tenant, response)
 
 
 @app.get(
@@ -776,7 +785,7 @@ def get_postmortem(
     summary="Operator payload: enriched postmortem view with incident context",
 )
 def get_operator_payload(
-    postmortem_id: str, tenant: Optional[str] = Depends(read_tenant)
+    postmortem_id: str, response: Response, tenant: Optional[str] = Depends(read_tenant)
 ) -> Any:
     """Return a postmortem payload shaped for operator post-incident review."""
     pm = _get_or_404(postmortem_id, tenant)
@@ -802,6 +811,7 @@ def get_operator_payload(
             incident_resolved_at=incident.resolved_at,
         ),
         tenant,
+        response,
     )
 
 
@@ -1277,17 +1287,16 @@ def link_evolution_decision(
     summary="Find the postmortem for an incident (at most one)",
 )
 def get_postmortem_for_incident(
-    incident_id: str, tenant: Optional[str] = Depends(read_tenant)
-) -> Optional[PostmortemResponse]:
+    incident_id: str, response: Response, tenant: Optional[str] = Depends(read_tenant)
+) -> Any:
     """Return the Postmortem associated with an IncidentCase, or null.
 
     At most one Postmortem may exist per incident.  Returns HTTP 200 with
     null body when no postmortem exists yet.
     """
     pm = store.find_postmortem_for_incident(incident_id)
-    if pm is None or not _visible(pm, tenant):
-        return None
-    return _to_response(pm)
+    visible = pm is not None and _visible(pm, tenant)
+    return _legacy_unscoped(_to_response(pm) if visible else None, tenant, response)
 
 
 # ---------------------------------------------------------------------------

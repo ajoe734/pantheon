@@ -2507,6 +2507,14 @@ def test_tenant_scoped_task_and_run_reads_carry_independent_totals(monkeypatch: 
                        headers=headers("tenant-a"))
     assert other.json() == []
 
+    # Totals, ownership and matches come from one store snapshot, so a concurrent write cannot split them.
+    reads, list_runs = [], module.store.list_runs
+    with monkeypatch.context() as patch:
+        patch.setattr(module.store, "list_runs", lambda: reads.append(1) or list_runs())
+        assert client.get("/api/research-orchestrator/runs", params={"task_id": a1["task"]},
+                          headers=headers("tenant-a")).status_code == 200
+    assert len(reads) == 1
+
     # An orphan run (its parent task removed) has no knowable owner: the read fails, never shrinks.
     import json
     module.store.tasks_path.write_text(json.dumps({

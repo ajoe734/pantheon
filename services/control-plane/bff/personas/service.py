@@ -2884,6 +2884,7 @@ def _list_persona_records(
                 payload=record.request_payload,
                 owner=str(record.request_payload.get("requested_by") or "pantheon-bff"),
                 existing=records_by_id.get(record.persona_id),
+                read_store=read_store,
             )
         except ProvisioningConflict:
             # A ledger row cannot relabel a different canonical owner record.
@@ -7432,6 +7433,7 @@ def _persona_record_for_provisioning(
     owner: str,
     mutate_store: bool = False,
     existing: Optional[Dict[str, Any]] = None,
+    read_store: Optional[Any] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     from ..persona_provisioning_coordinator import PersonaProvisioningCoordinator as ProfileProvenance
 
@@ -7495,11 +7497,13 @@ def _persona_record_for_provisioning(
         traits=traits,
         lifecycle_state=lifecycle_state,
     )
-    _active_writer = _get_active_write_owner()
+    # A read-only projection never needs, or asks for, the write owner.
+    _active_writer = _get_active_write_owner() if mutate_store else None
     creator = getattr(_active_writer, "create_persona", None) if _active_writer else None
     updater = getattr(_active_writer, "update_persona", None) if _active_writer else None
     if existing is None:
-        existing = _get_active_read_store().get_persona(record.persona_id)
+        active_store = read_store if read_store is not None else _get_active_read_store()
+        existing = active_store.get_persona(record.persona_id)
     # The OpenClaw agent status is recorded on the owner Persona after create;
     # every later readback/lifecycle rebuild of this metadata must carry it.
     _prior_meta = (existing or {}).get("metadata") if isinstance(existing, Mapping) else None

@@ -1046,3 +1046,59 @@ def test_consumed_resolved_incident_draft_is_stamped_with_the_configured_tenant(
     pm_id = r.json()["postmortem_id"]
     assert client.get(f"/api/postmortems/{pm_id}", headers=_tenant_headers("tenant-a")).status_code == 200
     assert client.get(f"/api/postmortems/{pm_id}", headers=_tenant_headers("tenant-b")).status_code == 404
+
+
+_SINGLE_READS = ("/api/postmortems/pm-inc-ta-1", "/api/postmortems/pm-inc-ta-1/operator-payload",
+                 "/api/incidents/inc-ta-1/postmortem")
+
+
+@pytest.mark.parametrize("path", _SINGLE_READS)
+def test_single_reads_mark_their_tenant_and_refuse_anonymous_or_foreign_callers(strict_auth, monkeypatch, path):
+    _seed_tenant_postmortems()
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH", raising=False)
+    mine = client.get(path, headers=_tenant_headers("tenant-a"))
+    assert mine.status_code == 200
+    assert mine.headers["X-Tenant-Id"] == mine.json()["tenant_id"] == "tenant-a"
+    assert mine.json()["postmortem_id"] == "pm-inc-ta-1"
+
+    foreign = client.get(path, headers=_tenant_headers("tenant-b"))
+    if path.startswith("/api/incidents/"):
+        # "No postmortem" is this route's 200/null; it is still an answer for the caller's tenant only.
+        assert foreign.status_code == 200 and foreign.json() is None
+        assert foreign.headers["X-Tenant-Id"] == "tenant-b"
+    else:
+        assert foreign.status_code == 404
+    assert "tenant-a" not in foreign.text
+    for headers in ({}, {"X-Tenant-Id": "tenant-a"}):
+        denied = client.get(path, headers=headers)
+        assert denied.status_code == 401 and "X-Tenant-Id" not in denied.headers
+
+
+@pytest.mark.parametrize("path", _SINGLE_READS)
+def test_legacy_anonymous_single_reads_keep_the_pre_scoping_shape(strict_auth, path):
+    _seed_tenant_postmortems()
+    for route in (path, path.replace("pm-inc-ta-1", "pm-legacy").replace("inc-ta-1", "inc-legacy")):
+        legacy = client.get(route, headers={"X-Tenant-Id": "tenant-a"})
+        assert legacy.status_code == 200 and legacy.json()["postmortem_id"]
+        assert "tenant_id" not in legacy.json() and "X-Tenant-Id" not in legacy.headers
+
+
+def test_legacy_anonymous_incident_without_a_postmortem_is_still_null():
+    _seed_incident("inc-none")
+    missing = client.get("/api/incidents/inc-none/postmortem")
+    assert missing.status_code == 200 and missing.json() is None
+
+
+def test_a_bearer_without_a_tenant_claim_cannot_choose_its_tenant(strict_auth, monkeypatch):
+    _seed_tenant_postmortems()
+    # An unconfigured deployment falls back to permissive mode, which accepts an unsigned actor:role bearer.
+    for name in ("AUTH_MODE", "JWT_SECRET", "JWT_ISSUER", "JWT_AUDIENCE"):
+        for prefix in ("POSTMORTEMS", "BFF", "RUNTIME"):
+            monkeypatch.delenv(f"PANTHEON_{prefix}_{name}", raising=False)
+    headers = {"Authorization": "Bearer anyone:operator", "X-Tenant-Id": "tenant-a"}
+    for path in ("/api/postmortems", *_SINGLE_READS):
+        denied = client.get(path, headers=headers)
+        assert denied.status_code == 403 and "pm-inc-ta-1" not in denied.text, path
+    _seed_incident("inc-forged")
+    payload = {**_PM_PAYLOAD, "postmortem_id": "pm-forged", "incident_id": "inc-forged"}
+    assert client.post("/api/postmortems", json=payload, headers=headers).status_code == 403

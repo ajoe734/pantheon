@@ -4501,8 +4501,9 @@ def list_runs(
         mine = _tenant_runs(rows, _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id)
         _export_total_headers(response, len(mine), len(rows))
         return mine
+    every = store.list_runs()  # one snapshot: totals, ownership and matches describe the same rows
     matches = (
-        r for r in store.list_runs()
+        r for r in every
         if (not task_id or r.get("task_id") == task_id)
         and (not status or str(r.get("status") or "").lower() == status.lower())
     )
@@ -4510,7 +4511,6 @@ def list_runs(
         if not authenticated:
             return list(matches)
         # A verified read keeps the same tenant scope with or without a status/task_id filter.
-        every = list(store.list_runs())
         mine = _tenant_runs(every, _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id)
         _export_total_headers(response, len(mine), len(every))
         wanted = {r.get("run_id") for r in matches}

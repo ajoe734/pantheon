@@ -1,9 +1,11 @@
 """Only synthetic reads. DEV-4's fixture builds the DEV-3 sample in a child process."""
 from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -453,17 +455,12 @@ def test_collect_reads_builds_the_capture_from_scoped_owner_reads(raw):
     assert "personas" not in reads
 
 
-def test_collect_reads_chains_the_persona_lineage_directory(raw):
-    tenant = raw["tasks"]["tenant_id"]
+def test_collect_reads_rejects_a_persona_count_that_disagrees_with_its_rows(raw):
     fetch, _ = _scoped_fetch(raw)
-    records = list(raw["personas"]["body"])
-    reads = builder.collect_reads("https://research.internal/", "read-token", tenant, fetch=fetch,
-                                  personas=lambda t: (records if t == tenant else [], len(records)))
-    assert reads["personas"]["total"] == len(records) and reads["personas"]["tenant_id"] == tenant
-    assert builder.build_export(reads, tenant)["tasks"]["excluded_unscoped_count"] == 1
-    with pytest.raises(ValueError):
-        builder.collect_reads("https://research.internal/", "read-token", tenant, fetch=fetch,
-                              personas=lambda t: (records, len(records) + 1))
+    records = raw["personas"]["body"]
+    with pytest.raises(ValueError, match="personas.total"):
+        builder.collect_reads("https://research.internal/", "read-token", "tenant-a", fetch=fetch,
+                              personas=lambda _: (records, len(records) + 1))
 
 
 @pytest.mark.parametrize("fault", ["no_total_header", "wrong_total", "bad_status", "no_excluded", "no_export_total",
@@ -495,3 +492,116 @@ def test_collect_reads_fails_closed(raw, fault):
         token = ""
     with pytest.raises(ValueError):
         builder.collect_reads(url, token, tenant, fetch=faulty)
+
+
+# ``psycopg.connect`` is the only seam: the ledger store, the Persona HTTP owner port, the directory
+# snapshot and the CLI itself all run for real, in the isolated interpreter the hosted command uses.
+_CLI_WITH_LEDGER = """
+import runpy, sys
+script, root = sys.argv[1:3]
+del sys.argv[1:3]
+sys.path.insert(0, root)
+import psycopg
+from services.control_plane.bff.persona_provisioning import ProvisioningRecord
+from services.control_plane.bff.tests.test_persona_directory_ledger_reuse import _SQLDouble
+def row(pid, tenant):
+    return ProvisioningRecord(
+        tenant_id=tenant, idempotency_key=pid, request_hash=pid, normalized_name=pid, persona_id=pid,
+        request_payload={"name": pid, "tenant_id": tenant, "requested_by": "operator"}, state="succeeded",
+        current_step="authoritative_readback", references={}, created_at="2026-11-10T00:00:00Z",
+        updated_at="2026-11-10T00:00:00Z")
+psycopg.connect = _SQLDouble([row("ledger-only", "tenant-a"), row("ledger-foreign", "other")]).connect
+sys.path.pop(0)
+sys.argv[0] = script
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+@pytest.fixture
+def owners(raw):
+    """Loopback Research and Persona owners. ``faults`` maps a path to a status or a replacement body."""
+    fetch, seen = _scoped_fetch(raw)
+    faults, tenants = {}, []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path, headers = self.path.split("?")[0], {}
+            if path == "/api/personas/ledger-only":
+                status, body = 404, {"detail": "not found"}  # no owner row: the durable ledger's own record
+            elif path == "/api/personas":
+                tenants.append(self.headers.get("X-Tenant-Id"))
+                status, body = 200, raw["personas"]["body"] + [dict(persona_id="foreign", tenant_id="other")]
+            else:
+                status, headers, body = fetch("https://research.internal" + path,
+                                              self.headers["Authorization"].removeprefix("Bearer "),
+                                              self.headers["X-Tenant-Id"])
+            status = faults.get(path, status)
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            for key, value in {**headers, "Content-Length": str(len(data))}.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", faults, seen, tenants
+    server.shutdown()
+    server.server_close()
+
+
+def _collect_cli(url, cwd, *, joined=False, ledger=True, **env):
+    script = str(Path(builder.__file__).resolve())
+    head = [sys.executable, "-I", "-B"]
+    head += ["-c", _CLI_WITH_LEDGER, script, str(Path(script).parents[1])] if ledger else [script]
+    return subprocess.run(
+        head + ["--authorized", "--tenant-id", "tenant-a", "--served-pair", "a" * 40, "b" * 40]
+        + (["--collect-url=" + url] if joined else ["--collect-url", url]),
+        input="read-token\n", text=True, cwd=cwd, timeout=60, capture_output=True,
+        env={"GIT_SHA": "a" * 40, "BFF_DATA_DIR": str(cwd / "bff"), "PANTHEON_PERSONA_API_URL": url,
+             "PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND": "postgres",
+             "PANTHEON_PERSONA_PROVISIONING_STORE_DSN": "host=127.0.0.1 port=1 connect_timeout=2", **env})
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_collect_cli_reads_the_real_persona_directory(owners, raw, tmp_path, joined):
+    url, _, seen, tenants = owners
+    result = _collect_cli(url, tmp_path, joined=joined)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    # The Persona owner's rows and the durable ledger's, for this tenant only.
+    assert {p["persona_id"] for p in out["personas"]["body"]} == {"probe", "test", "ledger-only"}
+    assert out["personas"]["total"] == 3
+    assert out["tasks"]["total"] == 7 and out["runs"]["total"] == 3
+    assert {(token, tenant) for _, token, tenant in seen} == {("read-token", "tenant-a")}
+    assert set(tenants) == {"tenant-a"}
+    assert "private" not in result.stdout and "read-token" not in result.stdout + result.stderr
+    # Either spelling keeps the container's data directory instead of the offline mode's cwd.
+    assert {p.name for p in tmp_path.iterdir()} <= {"bff"}
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("persona_down", "persona_directory_unavailable.PersonaWriteOwnerUnavailable"),
+    ("persona_unconfigured", "persona_directory_unavailable.PersonaWriteOwnerUnavailable"),
+    ("ledger_down", "persona_directory_unavailable.HTTPException|persona_directory_unavailable.OperationalError"),
+    ("ledger_in_memory", "persona_directory_not_durable"),
+    ("research_denied", "owner_read_http_403"),
+])
+def test_collect_cli_names_the_failure_and_prints_no_export(owners, tmp_path, fault, reason):
+    url, faults, _, _ = owners
+    env = {}
+    if fault == "persona_down":
+        faults["/api/personas"] = 503
+    elif fault == "persona_unconfigured":
+        env["PANTHEON_PERSONA_API_URL"] = ""
+    elif fault == "ledger_in_memory":
+        env["PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND"] = "memory"
+    elif fault == "research_denied":
+        faults[builder.SOURCES["runs"]] = 403
+    result = _collect_cli(url, tmp_path, ledger=not fault.startswith("ledger"), **env)
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr.strip().splitlines()[-1] in {"invalid owner capture: " + r for r in reason.split("|")}
+    assert "Traceback" not in result.stderr and "read-token" not in result.stderr

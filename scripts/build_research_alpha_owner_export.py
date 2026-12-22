@@ -20,7 +20,7 @@ if __name__ == "__main__":
     # Importing the directory predicates initializes a store whose constructor
     # ensures its parent exists. Use the existing cwd, never a runtime data dir.
     # The served --collect-url path reads the BFF's own persona directory, so it keeps the real data dir.
-    if "--collect-url" not in sys.argv:
+    if not any(arg.split("=", 1)[0] == "--collect-url" for arg in sys.argv[1:]):
         os.environ["BFF_DATA_DIR"] = "."
 
 if not __package__:
@@ -259,11 +259,47 @@ def _count_header(headers, header, name):
     return value
 
 
-def served_persona_records(tenant):
-    """The tenant's persona lineage directory from this same served image, with its independent count."""
-    from services.control_plane.bff.personas.service import _get_persona_directory_snapshot
+class _PersonaReadStore:
+    """Only the two persona reads of the container's configured Persona owner.
 
-    snapshot = _get_persona_directory_snapshot(tenant, snapshot_at=datetime.now(timezone.utc))
+    The BFF's composite read surface turns an owner failure into an empty list; this read must raise.
+    """
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    def list_personas(self, **filters):
+        return self._owner.list_personas(**filters)
+
+    def get_persona(self, persona_id):
+        return self._owner.get_persona(persona_id)
+
+
+def served_persona_records(tenant):
+    """The tenant's persona lineage directory from this same served image, with its independent count.
+
+    This process never composes the BFF app, so the read store is built here from the container's own
+    Persona configuration. Any failure is a named refusal, never an empty or partial directory.
+    """
+    try:
+        from services.control_plane.bff.core.owner_reads import selected_tenant
+        from services.control_plane.bff.persona_provisioning import MemoryPersonaProvisioningStore
+        from services.control_plane.bff.personas import service
+        from services.control_plane.bff.ports import create_persona_registry_write_owner
+
+        # A memory ledger belongs to the BFF process; from here it would only ever look empty.
+        check.require(not isinstance(service._persona_provisioning_store(), MemoryPersonaProvisioningStore),
+                      "persona_directory_not_durable")
+        scope = selected_tenant.set(tenant)
+        try:
+            snapshot = service._get_persona_directory_snapshot(
+                tenant, read_store=_PersonaReadStore(create_persona_registry_write_owner()))
+        finally:
+            selected_tenant.reset(scope)
+    except check.Invalid:
+        raise
+    except Exception as exc:  # owner HTTP, ledger and configuration errors share no base class
+        raise check.Invalid("persona_directory_unavailable." + type(exc).__name__) from None
     return list(snapshot.records_by_id.values()), snapshot.total
 
 
