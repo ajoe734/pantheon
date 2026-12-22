@@ -26,12 +26,12 @@
     {
       "id": "unknown_field_consistency",
       "file": "services/source_ingestion/hypothesis_compiler.py",
-      "change": "removed the screen_idea-only branch: unknown field of a known dataset is not_expressible with or without screen_idea; only an unknown dataset is needs_data"
+      "change": "unknown field of a known dataset keeps its dataset.field ref (missing_data_ref) through finalize_card/stamped_card_testability/compile, so screen_idea and top-level signal_inputs both close needs_data with the field evidence; demand report stays dataset-level (need_demand_dataset)"
     },
     {
       "id": "needs_data_check",
       "file": "services/source_ingestion/hypothesis_card.py + hypothesis_compiler.py",
-      "change": "verify_declared_need checks model-declared needs_data (dataset or dataset.field) and card-declared needs_data:<ref> against the catalogue: served -> not missing (model path not_expressible needs_data_dataset_in_catalogue; card path testable); empty/unparsable -> unverifiable, never counted as demand (needs_data_dataset_unspecified / unparsable_signal_input / declared_need_not_missing); dataset.field with absent field -> demand names the dataset"
+      "change": "verify_declared_need checks model-declared needs_data (dataset or dataset.field) and card-declared needs_data:<ref> against the catalogue: served -> not missing (model path not_expressible needs_data_dataset_in_catalogue; card path testable); empty/unparsable -> unverifiable, never counted as demand (needs_data_dataset_unspecified / unparsable_signal_input / declared_need_not_missing); dataset.field with absent field -> outcome keeps the full dataset.field ref, so retire_misjudged_needs_data does not treat a real missing field as a misjudged cache (second compile hits the cache)"
     },
     {
       "id": "no_hypothesis_split",
@@ -46,7 +46,12 @@
     {
       "id": "replay_tool",
       "file": "services/source_ingestion/discovery_summary.py",
-      "change": "replay_closed_item(skip_reason, card) -> real_rejection | system_misjudgment | indeterminate; offline, zero model calls, no writes; for the coordinator to run on an authorized read-only snapshot"
+      "change": "replay_closed_item(skip_reason, card, model_called) -> real_rejection | system_misjudgment | indeterminate; offline, zero model calls, no writes. Re-derives needs_data from the stored card (a bare dataset in the reason may hide a missing field, e.g. sector card lacking tw_sector_flows.net_inflow is a real rejection); no_hypothesis is split by the ledger call record, unknown when absent"
+    },
+    {
+      "id": "extractor_answered",
+      "file": "distillation_worker.py",
+      "change": "_tick_extractor_answered is no longer set by pre-call (no_model_call) or reused answers, so extractor-unavailable stops retrying correctly"
     }
   ],
   "classification_of_closed_reasons": {
@@ -65,13 +70,13 @@
     "note": "This worker has no hosted/snapshot access, so per-row counts per reason are NOT established. Run replay_closed_item over the 24h closed rows (skip_reason + stored card) from an authorized read-only snapshot or coordinator-provided rows; 16 hypothesis_extraction_failed rows are indeterminate offline unless they match a fixed defect (model answer not retained)."
   },
   "reclaim_policy": {
-    "method": "No shared data was modified. Closed outbox rows are not retried automatically: the coordinator re-enqueues the source versions that replay_closed_item labels system_misjudgment. On re-enqueue the fixed code recomputes testability from the stored card (stale unparsable sentinel not kept) and retires a cached needs_data outcome the catalogue contradicts, so even an empty or stale CompilerStore reaches the proposer; genuinely missing datasets keep their cached needs_data. Verified by test_misclassified_close_is_reclaimed_on_reenqueue_with_empty_or_stale_store.",
-    "keep_closed": "no_hypothesis_not_called / real model abstentions / l2_* / hypothesis_rejected stay closed (real verdicts or never model-eligible)."
+    "method": "Existing supported flow (not enqueue_source_record, which is idempotent and leaves a skipped row skipped): new FixedDefectOutcome l2_compiler_unparsable_builtin_alias_20261222 (compiler-only, reuses the retained ledger card, no extraction call) matches skipped 'hypothesis_needs_data: unparsable_signal_input' rows; reattempt_fixed_defect_records re-opens each newest version once, within the daily cap and per-record limits. Verified on an isolated queue by test_unparsable_alias_close_is_reclaimed_once_on_isolated_queue (one compile call, reattempt marker recorded, second pass no-op; real missing dataset not reopened). No shared data modified.",
+    "keep_closed": "Bare-dataset hypothesis_needs_data rows (text cannot tell a real missing field from a misjudgment), no_hypothesis_not_called, real model abstentions, l2_*, hypothesis_rejected stay closed with reason recorded; replay_closed_item with the stored card decides any of them case by case."
   },
-  "tests": "394 passed (compiler, extraction, wiring) + 519 passed (compiler, wiring, distillation_worker, discovery_summary, feature_catalogue, l2_relevance, acceptance day) after fixes",
+  "tests": "local: compiler+extraction 358 passed; distillation_worker 144 passed; discovery_summary 21 passed; wiring/feature_catalogue/l2_relevance/acceptance day 216 passed",
   "pending": [
-    "acceptance 1 row-level replay on authorized snapshot (coordinator)",
-    "acceptance 7 hosted discovery-pipeline after deploy",
+    "acceptance 1 row-level counts: coordinator to run replay_closed_item (with stored card and ledger call record) over an authorized read-only snapshot of the 24h closed rows, or authorize this worker a read-only snapshot; per-reason real/misjudged/indeterminate counts and total reconciliation are NOT yet established (no hosted access here)",
+    "acceptance 7 hosted discovery-pipeline after deploy (coordinator)",
     "acceptance 8 independent review/CI"
   ],
   "manifest_sync_required": false

@@ -767,17 +767,23 @@ def read_discovery_summary(
     }
 
 
-def replay_closed_item(skip_reason: str | None, card: Optional[Mapping[str, Any]] = None) -> dict[str, str]:
+def replay_closed_item(
+    skip_reason: str | None,
+    card: Optional[Mapping[str, Any]] = None,
+    model_called: Optional[bool] = None,
+) -> dict[str, str]:
     """Classify one closed outbox row offline: zero model calls, no store writes.
 
     Returns ``{"class": real_rejection | system_misjudgment | indeterminate,
     "why": <short reason>}``. ``card`` is the stored hypothesis card (ledger
-    ``cards``/``input_answers``) when the row has one; without it a row whose
-    verdict depends on the card is ``indeterminate``, never assumed real.
+    ``cards``/``input_answers``) when the row has one; ``model_called`` is the
+    ledger's call record (None when unknown). Evidence that is missing makes
+    the row ``indeterminate``; it is never assumed real or misjudged.
     """
     from services.source_ingestion.hypothesis_card import (
         UNPARSABLE_SIGNAL_INPUT,
         fixed_defect_for_skip_reason,
+        idea_missing_datasets,
         signal_input_missing_datasets,
         verify_declared_need,
     )
@@ -785,8 +791,10 @@ def replay_closed_item(skip_reason: str | None, card: Optional[Mapping[str, Any]
     text = str(skip_reason or "").strip()
     code, _, detail = text.partition(":")
     detail = detail.strip()
-    if code == "no_hypothesis_not_called" or (code == "no_hypothesis" and detail in {"not_extractable_record_kind", "no_text"}):
-        return {"class": "real_rejection", "why": "closed before any model call (label only; not a model verdict)"}
+    if code == "no_hypothesis_not_called" or (code == "no_hypothesis" and model_called is False):
+        return {"class": "real_rejection", "why": "closed before any model call (not a model verdict)"}
+    if code == "no_hypothesis" and model_called is None:
+        return {"class": "indeterminate", "why": "no call record: cannot tell model abstention from a pre-call close"}
     if code in {"no_hypothesis", "no_hypothesis_reused"}:
         defect = fixed_defect_for_skip_reason(text)
         if defect is not None:
@@ -800,9 +808,20 @@ def replay_closed_item(skip_reason: str | None, card: Optional[Mapping[str, Any]
             if not signal_input_missing_datasets(card):
                 return {"class": "system_misjudgment", "why": "signal_inputs are built-in aliases or catalogue fields"}
             return {"class": "real_rejection", "why": "signal_inputs genuinely unparsable"}
+        if card is not None:
+            # Recompute from the stored card: a bare dataset in the reason may hide a missing field.
+            if sorted(set(idea_missing_datasets(card) + signal_input_missing_datasets(card))):
+                return {"class": "real_rejection", "why": "stored card references data the catalogue lacks"}
+            if str(card.get("testability") or "").startswith("needs_data:"):
+                state, _ = verify_declared_need(str(card["testability"]).split(":", 1)[1])
+                if state == "missing":
+                    return {"class": "real_rejection", "why": "card-declared need is absent from catalogue"}
+            return {"class": "system_misjudgment", "why": "stored card's data is all served by the catalogue"}
         state, _ = verify_declared_need(dataset)
-        if state == "met":
+        if state == "met" and "." in dataset:
             return {"class": "system_misjudgment", "why": f"catalogue already serves {dataset}"}
+        if state == "met":
+            return {"class": "indeterminate", "why": f"{dataset} is catalogued; field not recorded and no stored card"}
         if state == "unverifiable":
             return {"class": "system_misjudgment", "why": "needs_data with no verifiable dataset"}
         return {"class": "real_rejection", "why": f"dataset {dataset} absent from catalogue"}

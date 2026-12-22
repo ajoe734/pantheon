@@ -2998,3 +2998,44 @@ def test_reopen_and_redrive_use_step_aware_can_attempt_at_compile_reserve_bounda
     assert ledger.reserve_attempt("src-compile-6", step="compile") == hc.RESERVED
     assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == []
     assert queue.get("src-compile-6").status == DistillationJobStatus.SKIPPED
+
+
+def test_unparsable_alias_close_is_reclaimed_once_on_isolated_queue(tmp_path):
+    from services.source_ingestion.hypothesis_card import (
+        COMPILER_UNPARSABLE_ALIAS_DEFECT, ExtractionLedger, HypothesisExtractor, fixed_defect_for_skip_reason,
+    )
+    from services.source_ingestion.hypothesis_compiler import CompilerStore, HypothesisCompiler
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClient
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+    from services.source_ingestion.tests.test_hypothesis_extraction import _card, _source
+
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    seeds = StrategySpecSeedStore(tmp_path / "s.jsonl")
+    reason = "hypothesis_needs_data: unparsable_signal_input"
+    assert fixed_defect_for_skip_reason(reason).code == COMPILER_UNPARSABLE_ALIAS_DEFECT
+    # A real missing dataset is never reopened.
+    assert fixed_defect_for_skip_reason("hypothesis_needs_data: tw_unlisted_orders") is None
+    job = queue.enqueue_source_record(_source("alias"), enqueued_at=100)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=?,processed_at=100 WHERE job_id=?",
+                  (reason, job.job_id))
+    ledger.put_card("alias", job.source_digest, _card(
+        sid="alias", testability="needs_data:unparsable_signal_input", signal_inputs=["close", "tw_price_daily.volume"]))
+    calls = []
+
+    def propose(*_):
+        calls.append(1)
+        return _proposal()
+
+    def card_transport(_):
+        pytest.fail("compiler-only retry must reuse the retained card")
+
+    worker = DistillationWorker(
+        queue, seeds,
+        hypothesis_extractor=HypothesisExtractor(SemanticExtractionClient(transport_fn=card_transport), ledger),
+        hypothesis_compiler=HypothesisCompiler(propose, CompilerStore(), ledger))
+    result = worker.run_pending()
+    assert result.defect_reattempted == 1 and len(calls) == 1
+    assert next(reversed(queue.get("alias").defect_reattempts)) == COMPILER_UNPARSABLE_ALIAS_DEFECT
+    assert worker.run_pending().processed == 0 and len(calls) == 1

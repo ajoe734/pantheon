@@ -254,7 +254,7 @@ def test_sector_then_quality_idea_is_needs_data(tmp_path):
     assert "then ranks quality" in card["screen_idea"]["statement"]
     # Extraction retains the idea, but stamps the remaining unsupported field.
     assert card["screen_idea"] == recording["sector_card"]["screen_idea"]
-    assert card["testability"] == "needs_data:tw_sector_flows"
+    assert card["testability"] == "needs_data:tw_sector_flows.net_inflow"
 
 
 @pytest.mark.parametrize("part", ["screen_idea", "entry_idea"])
@@ -2475,7 +2475,7 @@ def test_prompt_carries_shared_complete_catalogue_within_input_budget():
     ("src-1", ["Close"], "unparsable_signal_input"),
     ("src-1", ["tw_price_daily."], "unparsable_signal_input"),
     ("src-1", ["bad name.close"], "unparsable_signal_input"),
-    ("src-1", ["tw_price_daily.unknown_field"], "tw_price_daily"),
+    ("src-1", ["tw_price_daily.unknown_field"], "tw_price_daily.unknown_field"),
 ])
 def test_top_level_testability_is_checked_against_catalogue(tmp_path, sid, inputs, missing):
     transport = _Transport({"is_abstained": False, "hypothesis_card":

@@ -363,6 +363,30 @@ def finalize_card(
 UNPARSABLE_SIGNAL_INPUT = "unparsable_signal_input"
 
 
+def missing_data_ref(dataset: str, field_name: str) -> str:
+    """Name an unmet requirement without losing the field evidence.
+
+    An absent dataset is named by itself; a catalogued dataset that lacks the
+    field is named ``dataset.field`` so later checks still see it as missing.
+    """
+    from services.registry.factor_rule import list_feature_definitions
+
+    if any(d.dataset == dataset for d in list_feature_definitions()):
+        return f"{dataset}.{field_name}"
+    return dataset
+
+
+def need_demand_dataset(ref: str) -> str:
+    """Dataset-level demand key for a missing ref (``dataset.field`` -> ``dataset``)."""
+    from services.registry.factor_rule import list_feature_definitions
+
+    if "." in ref:
+        head = ref.rsplit(".", 1)[0]
+        if any(d.dataset == head for d in list_feature_definitions()):
+            return head
+    return ref
+
+
 def signal_input_missing_datasets(card: Mapping[str, Any]) -> list[str]:
     """Read legacy top-level strings as dataset.field, failing closed on bad names."""
     from services.registry.factor_rule import BUILT_IN_PRICE_VOLUME_FIELDS, get_feature_definition
@@ -378,7 +402,7 @@ def signal_input_missing_datasets(card: Mapping[str, Any]) -> list[str]:
         if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", dataset) or not feature or feature != feature.strip():
             missing.add(UNPARSABLE_SIGNAL_INPUT)
         elif get_feature_definition(dataset, feature) is None:
-            missing.add(dataset)
+            missing.add(missing_data_ref(dataset, feature))
     return sorted(missing)
 
 
@@ -410,7 +434,7 @@ def verify_declared_need(ref: str) -> tuple[str, str]:
             return "unverifiable", ""
         if get_feature_definition(dataset, field_name) is not None:
             return "met", dataset
-        return "missing", dataset
+        return "missing", missing_data_ref(dataset, field_name)
     return "missing", ref
 
 
@@ -439,7 +463,7 @@ def idea_missing_datasets(card: Mapping[str, Any]) -> list[str]:
     from services.registry.factor_rule import get_feature_definition
 
     return sorted({
-        item["dataset"]
+        missing_data_ref(item["dataset"], item["field"])
         for name in ("screen_idea", "entry_idea") if name in card
         for item in card[name]["signal_inputs"]
         if get_feature_definition(item["dataset"], item["field"]) is None
@@ -1289,7 +1313,9 @@ COMPILER_NULL_EMPTY_MARKET_DEFECT = "l2_compiler_null_abstention_empty_nodes_mar
 COMPILER_FIXED_NUMBERS_DEFECT = "l2_compiler_fixed_numbers_as_point_range_controls_20261201"
 COMPILER_FIXED_NUMBERS_REASON = "must be a mutable control, not in immutable_parameters"
 COMPILER_GOVERNED_INPUT_LAG_DEFECT = "l2_compiler_governed_input_lag_owned_20261201"
+COMPILER_UNPARSABLE_ALIAS_DEFECT = "l2_compiler_unparsable_builtin_alias_20261222"
 COMPILER_ONLY_DEFECTS = frozenset({
+    COMPILER_UNPARSABLE_ALIAS_DEFECT,
     COMPILER_CONTRACT_DEFECT,
     COMPILER_NULL_EMPTY_MARKET_DEFECT,
     COMPILER_FIXED_NUMBERS_DEFECT,
@@ -1302,6 +1328,17 @@ COMPILER_EMPTY_MARKET_PREFIXES = (
 
 
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
+    FixedDefectOutcome(
+        code=COMPILER_UNPARSABLE_ALIAS_DEFECT,
+        fix="DISCOVERY-CLOSE-REASON-REPLAY-FIX-20261222",
+        description=(
+            "signal_inputs listing a prompt-declared built-in price alias (close, volume, ...) "
+            "was closed hypothesis_needs_data: unparsable_signal_input before the compiler ran"
+        ),
+        required_substrings=(UNPARSABLE_SIGNAL_INPUT,),
+        prefix="hypothesis_needs_data:",
+        skip_reason_prefix="hypothesis_needs_data:",
+    ),
     FixedDefectOutcome(
         code=COMPILER_GOVERNED_INPUT_LAG_DEFECT,
         fix="L2-COMPILER-GOVERNED-INPUT-LAG-OWNED-20261201",

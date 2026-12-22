@@ -825,7 +825,9 @@ class HypothesisCompiler:
         market, market_reason = attribute_market(card, source_metadata)
 
         def count_need(dataset: str) -> None:
-            self._store.count_needs_data(dataset, key, tenant_id=tenant, market=market, market_reason=market_reason)
+            from services.source_ingestion.hypothesis_card import need_demand_dataset
+
+            self._store.count_needs_data(need_demand_dataset(dataset), key, tenant_id=tenant, market=market, market_reason=market_reason)
 
         for prediction in card.get("predictions", ()):
             dataset = prediction_missing_dataset(prediction)

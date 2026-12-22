@@ -1005,6 +1005,7 @@ class DistillationJobQueue:
             or "hypothesis_compiler_failed:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_rejected:%" not in str(defect_idx["sql"] or "")
             or "hypothesis_not_expressible:%" not in str(defect_idx["sql"] or "")
+            or "hypothesis_needs_data:%" not in str(defect_idx["sql"] or "")
             or "defect_reattempted" in str(defect_idx["sql"] or "")
         ):
             connection.execute("DROP INDEX IF EXISTS distillation_outbox_defect_reattempt_idx")
@@ -1032,7 +1033,8 @@ class DistillationJobQueue:
                       OR skip_reason LIKE 'no_hypothesis_reused:%'
                       OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                       OR skip_reason LIKE 'hypothesis_rejected:%'
-                      OR skip_reason LIKE 'hypothesis_not_expressible:%')""",
+                      OR skip_reason LIKE 'hypothesis_not_expressible:%'
+                      OR skip_reason LIKE 'hypothesis_needs_data:%')""",
             # Exact (source_id, source_digest) readbacks (get/claim/due_tenants)
             # would otherwise scan the whole outbox for every lookup.
             """CREATE INDEX IF NOT EXISTS distillation_outbox_source_version_idx
@@ -3190,6 +3192,7 @@ class DistillationJobQueue:
                             OR skip_reason LIKE 'hypothesis_compiler_failed:%'
                             OR skip_reason LIKE 'hypothesis_rejected:%'
                             OR skip_reason LIKE 'hypothesis_not_expressible:%'
+                            OR skip_reason LIKE 'hypothesis_needs_data:%'
                             OR skip_reason LIKE 'l2_extraction_attempts_exhausted:%'))
                             OR (status = 'retry_wait' AND deferred_since IS NOT NULL
                                 AND last_error = 'attempts_deferred'))
@@ -4592,7 +4595,10 @@ class DistillationWorker:
                     return "deferred", DEFERRAL_EXTRACTION_UNAVAILABLE
                 if outcome.status == "unavailable":
                     self._tick_extractor_unavailable = True
-                elif outcome.status in ("card", "no_hypothesis", "rejected", "failed") and outcome.detail != "cached":
+                elif (outcome.status in ("card", "no_hypothesis", "rejected", "failed") and outcome.detail != "cached"
+                      and not (outcome.extra or {}).get("no_model_call")
+                      and "reused_event_id" not in (outcome.extra or {})):
+                    # Only a real model answer proves the extractor is reachable.
                     self._tick_extractor_answered = True
                 if outcome.card is None:
                     if outcome.status in (DEFERRAL_BUDGET_EXHAUSTED, DEFERRAL_ATTEMPTS_DEFERRED):

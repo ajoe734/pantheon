@@ -854,6 +854,17 @@ def test_replay_closed_item_splits_real_rejections_from_misjudgments():
     assert replay("hypothesis_needs_data: tw_price_daily.close")["class"] == "system_misjudgment"
     assert replay("hypothesis_needs_data: tw_unlisted_orders")["class"] == "real_rejection"
     assert replay("hypothesis_extraction_failed: invalid_schema: x")["class"] == "indeterminate"
-    assert replay("no_hypothesis: model_abstained")["class"] == "real_rejection"
+    assert replay("no_hypothesis: model_abstained", model_called=True)["class"] == "real_rejection"
+    # Existing sector card lacking tw_sector_flows.net_inflow is a correct needs_data close.
+    sector = {"signal_inputs": [], "testability": "needs_data:tw_sector_flows",
+              "screen_idea": {"signal_inputs": [{"dataset": "tw_sector_flows", "field": "net_inflow"}]}}
+    assert replay("hypothesis_needs_data: tw_sector_flows", sector)["class"] == "real_rejection"
+    assert replay("hypothesis_needs_data: tw_sector_flows")["class"] == "indeterminate"
+    assert replay("hypothesis_needs_data: tw_sector_flows.net_inflow")["class"] == "real_rejection"
+    # no_text with a recorded model call is a model verdict; without a record the class is unknown.
+    assert replay("no_hypothesis: no_text", model_called=True)["class"] == "real_rejection"
+    assert "model call" not in replay("no_hypothesis: no_text", model_called=True)["why"]
+    assert replay("no_hypothesis: no_text")["class"] == "indeterminate"
+    assert "before any model call" in replay("no_hypothesis: no_text", model_called=False)["why"]
     assert replay("l2_irrelevant: no_finance_signal")["class"] == "real_rejection"
     assert replay("something_new")["class"] == "indeterminate"

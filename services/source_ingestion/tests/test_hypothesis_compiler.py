@@ -270,7 +270,7 @@ def test_sector_screen_current_catalogue_counts_only_unsupported_field():
     c = HypothesisCompiler(lambda *_: seen.append(True), CompilerStore())
     for _ in range(2):
         out = c.compile(card)
-        assert out.status == NEEDS_DATA and out.dataset == "tw_sector_flows"
+        assert out.status == NEEDS_DATA and out.dataset == "tw_sector_flows.net_inflow"
         assert out.artifact is None
     assert c.store.needs_data_report() == [{"dataset": "tw_sector_flows", "count": 1}]
     assert seen == [] and c.store.drafts() == []
@@ -1815,9 +1815,9 @@ def test_needs_data_dotted_field_and_unspecified_are_verified():
     # dataset.field the catalogue already serves is not missing data.
     kind, reason, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_price_daily.close", "reason": "x"})
     assert kind == NOT_EXPRESSIBLE and dataset == ""
-    # A real dataset with an absent field: the demand names the dataset.
+    # A real dataset with an absent field keeps the field evidence.
     kind, _, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_price_daily.no_such_field", "reason": "x"})
-    assert kind == NEEDS_DATA and dataset == "tw_price_daily"
+    assert kind == NEEDS_DATA and dataset == "tw_price_daily.no_such_field"
     # Empty or missing dataset cannot be confirmed: never counted as missing data.
     for proposal in ({"outcome": NEEDS_DATA, "reason": "x"}, {"outcome": NEEDS_DATA, "dataset": "", "reason": "x"}):
         kind, reason, dataset, _ = hc.validate_proposal(proposal)
@@ -1866,3 +1866,41 @@ def test_misclassified_close_is_reclaimed_on_reenqueue_with_empty_or_stale_store
     comp.store.record_outcome(hc.card_key(real), NEEDS_DATA, "x", "tw_unlisted_orders")
     out = comp.compile(real)
     assert not calls and out.status == NEEDS_DATA
+
+
+def test_missing_field_evidence_survives_finalize_and_compile_consistently():
+    from services.source_ingestion.hypothesis_card import stamped_card_testability
+
+    card = _screen_entry_recording()["sector_card"]
+    base = {k: v for k, v in card.items() if k not in ("screen_idea", "entry_idea")}
+    # Declared full ref stays missing through re-stamping (no collapse to the bare dataset).
+    declared = {**base, "testability": "needs_data:tw_price_daily.unlisted"}
+    assert stamped_card_testability(declared) == "needs_data:tw_price_daily.unlisted"
+    # Same unlisted field as a top-level signal input: needs_data, not testable/not_expressible.
+    top = {**base, "testability": "testable", "signal_inputs": ["tw_price_daily.unlisted"]}
+    assert stamped_card_testability(top) == "needs_data:tw_price_daily.unlisted"
+    seen = []
+    c = HypothesisCompiler(lambda *_: seen.append(True), CompilerStore())
+    out = c.compile(top)
+    assert out.status == NEEDS_DATA and out.dataset == "tw_price_daily.unlisted" and seen == []
+    assert c.store.needs_data_report() == [{"dataset": "tw_price_daily", "count": 1}]
+
+
+def test_model_needs_data_for_missing_field_is_cached_not_recompiled():
+    card = {**_screen_entry_recording()["sector_card"]}
+    for k in ("screen_idea", "entry_idea"):
+        card.pop(k, None)
+    card["testability"] = "testable"
+    card["signal_inputs"] = ["tw_price_daily.close"]
+    calls = []
+
+    def proposer(*_):
+        calls.append(1)
+        return {"outcome": NEEDS_DATA, "dataset": "tw_price_daily.no_such_field", "reason": "x"}
+
+    c = HypothesisCompiler(proposer, CompilerStore())
+    first = c.compile(card)
+    second = c.compile(card)
+    assert first.status == second.status == NEEDS_DATA
+    assert first.dataset == "tw_price_daily.no_such_field"
+    assert len(calls) == 1 and second.extra.get("cached") is True
