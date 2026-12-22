@@ -1,0 +1,17 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222-DEV",
+  "parent_task": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+  "base": "95ad18ff728672812d65380eb25183d4aa7f6809",
+  "candidate_commit": "2ca60ebedd4fbd422c9a3f0055986a520bf56675",
+  "reproduction": {
+    "full_chain": "test_evochain_003_full_chain.py anonymous GET /api/postmortems returned 401 (assert status 200 at line 132 in candidate tree)",
+    "http_chain": "test_evochain_003_http_chain.py anonymous GET /api/postmortems?incident_id=... never returned 200; _wait_for_items timed out (uvicorn installed so test ran, not skipped)"
+  },
+  "fix": "full_chain clean_chain monkeypatch.setenv POSTMORTEMS_READ_AUTH=legacy_anonymous; http_chain passes it only via a private env copy to the Postmortems subprocess",
+  "verification": "candidate tree (2ca60ebe, extracted via git archive) + this patch: pytest services/postmortems -> 73 passed, including default-deny and tenant-isolation tests in test_main_routes.py",
+  "conftest_shared_changed": false,
+  "service_config_changed": false,
+  "manifest_sync_required": false,
+  "reconnect": "merge into dev, then original card syncs dev; no conftest.py change needed for these two tests",
+  "ci_note": "PR #9146 run 50961175417: only failure was services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds (8s concurrent-index budget exhausted, timing flake); all postmortems tests passed and this change does not touch trade_journey. Re-pushed head to obtain a fresh CI run."
+}
