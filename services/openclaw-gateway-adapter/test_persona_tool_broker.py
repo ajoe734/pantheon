@@ -17,6 +17,7 @@ import pytest
 from integrations.openclaw.persona_agent_sync import (
     PERSONA_AGENT_TOOL_PROFILE,
     PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+    PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
     PERSONA_BROKERED_TOOLS,
     persona_agent_runtime_policy,
 )
@@ -382,6 +383,190 @@ def test_wrapped_proposal_respects_profile_and_rejects_forged_identity(env, rest
     assert call(broker, submit, PROPOSAL).status_code == 403
     assert _wrap_proposal(broker, PROPOSAL).status_code == 403
     assert broker.run_record(ref)["proposals"] == []
+
+
+CHILD_AGENT = f"{ALPHA}-research-child"
+CORE_SPAWN, CORE_YIELD = "openclaw:core:sessions_spawn", "openclaw:core:sessions_yield"
+SPAWN_ARGS = {"agentId": CHILD_AGENT, "task": "Check momentum", "label": "momentum"}
+
+
+def _delegating_broker(tmp_path, **kwargs):
+    child = {"tenant_id": "tenant-dev", "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE)}
+    agents = {
+        ALPHA: {"id": ALPHA, "tenant_id": "tenant-dev", "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)},
+        CHILD_AGENT: {**child, "id": CHILD_AGENT, "parent_persona_id": ALPHA},
+        "other-child": {**child, "id": "other-child", "parent_persona_id": BETA},
+        "foreign-child": {**child, "id": "foreign-child", "parent_persona_id": ALPHA, "tenant_id": "tenant-b"},
+        BETA: {"id": BETA, "tenant_id": "tenant-dev", "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)},
+    }
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0, state_path=str(tmp_path / "b.sqlite3")),
+        agent_lookup=agents.get, memory_get=Memory(), **kwargs)
+    return broker, agents
+
+
+def _hook(broker, tool, params, call_id, *, agent=ALPHA, run_id="run-a", session_key=SESSION_KEY):
+    return broker.handle(authorization=f"Bearer {TOKEN}", authorize_only=True, body={
+        "tool": tool, "params": params, "agent_id": agent, "run_id": run_id,
+        "session_key": session_key, "tool_call_id": call_id})
+
+
+def _wrap(broker, target, args, call_id="call_1", **kwargs):
+    return _hook(broker, "tool_call", {"id": target, "args": args}, call_id, **kwargs)
+
+
+def _inner_id(outer, sequence=1):
+    return f"tool_search_code:{outer}:sessions_spawn:{sequence}"
+
+
+def _delegations(broker, ref):
+    return [e["payload"] for e in broker._store.list_child_events_for_run(ref) if e["kind"] == "_child_delegation"]
+
+
+def test_wrapped_spawn_reserves_correlates_and_returns_once(tmp_path):
+    def owner_read(persona_id, **query):
+        return {**{k: query[k] for k in ("ticket_id", "kind", "artifact_id")}, "checksum": "a" * 64}
+
+    broker, _ = _delegating_broker(tmp_path, action_evidence_get=owner_read)
+    ref = broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev")["run_ref"]
+    outer = _wrap(broker, CORE_SPAWN, SPAWN_ARGS)
+    assert outer.status_code == 200 and outer.body["resolved_tool_target"] == "sessions_spawn"
+    assert _delegations(broker, ref) == [] and "spawn_label" not in outer.body
+    inner = _hook(broker, "sessions_spawn", SPAWN_ARGS, _inner_id("call_1"))
+    again = _hook(broker, "sessions_spawn", SPAWN_ARGS, _inner_id("call_1"))
+    assert inner.status_code == again.status_code == 200 and inner.body["spawn_label"] == again.body["spawn_label"]
+    (row,) = _delegations(broker, ref)
+    assert (row["parent_run_ref"], row["spawn_outer_tool_call_id"], row["spawn_tool_call_id"]) == (
+        ref, "call_1", _inner_id("call_1"))
+
+    event = {"child_run_id": "child-1", "child_session_key": f"agent:{CHILD_AGENT}:subagent:u1",
+             "requester_session_key": SESSION_KEY}
+    # Neither the only open reservation nor its timing identifies a child: the label token must match.
+    for label, reason in (("momentum", "child_delegation_correlation_required"),
+                          ("[pantheon_spawn:ptsp-0000000000000000]", "child_delegation_not_found")):
+        with pytest.raises(BrokerRefusal) as refused:
+            broker.correlate_native_child_spawn(**event, child_agent_id=CHILD_AGENT, label=label)
+        assert refused.value.reason == reason
+    with pytest.raises(BrokerRefusal):
+        broker.correlate_native_child_end(**event)
+    assert [d["spawn_correlated"] for d in _delegations(broker, ref)] == [False]
+    broker.correlate_native_child_spawn(**event, child_agent_id=CHILD_AGENT, label=inner.body["spawn_label"])
+    end = {**event, "outcome": "ok", "artifact_id": "art-42", "checksum": "a" * 64}
+    assert broker.correlate_native_child_end(**end)["adopted"] is True
+
+    # The gateway replays the announce to a restarted broker on the same store.
+    broker, _ = _delegating_broker(tmp_path, action_evidence_get=owner_read)
+    replay = broker.correlate_native_child_end(**end)
+    assert (replay["status"], replay["adopted"], replay["can_close_research_work"]) == ("duplicate_ignored", False, False)
+    segment = {"ticket_id": "rt-1", "kind": "research_artifact", "artifact_id": "art-42", "checksum": "a" * 64}
+    assert call(broker, "read_action_evidence_segment", segment).status_code == 200
+    record = broker.run_record(ref)
+    assert [record[k] for k in ("child_spawn", "child_announce", "child_completion", "child_artifact_readback_ok")] == [1] * 4
+    assert len(_delegations(broker, ref)) == 1
+
+
+@pytest.mark.parametrize("case", ["no_outer", "other_args", "other_outer", "second_inner", "other_session", "expired"])
+def test_wrapped_spawn_without_its_own_outer_call_records_nothing(tmp_path, case):
+    now = [1_800_000_000.0]
+    broker, _ = _delegating_broker(tmp_path, clock=lambda: now[0])
+    ref = broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev")["run_ref"]
+    other_ref = broker.register_run(ALPHA, "daily_cycle", "s2", tenant_id="tenant-dev")["run_ref"]
+    if case != "no_outer":
+        assert _wrap(broker, CORE_SPAWN, SPAWN_ARGS).status_code == 200
+    args, inner, kwargs = SPAWN_ARGS, _inner_id("call_1"), {}
+    if case == "other_args":
+        args = {**SPAWN_ARGS, "task": "Something else"}
+    elif case == "other_outer":
+        inner = _inner_id("call_2")
+    elif case == "second_inner":
+        assert _hook(broker, "sessions_spawn", args, inner).status_code == 200
+        # A model-chosen child_run_id must not make a second call look like a replay of the first.
+        args, inner = {**args, "child_run_id": inner}, _inner_id("call_1", 2)
+    elif case == "other_session":
+        kwargs = {"session_key": f"agent:{ALPHA}:openai-user:s2", "run_id": "run-b"}
+    elif case == "expired":
+        now[0] += 601
+    before = _delegations(broker, ref)
+    refused = _hook(broker, "sessions_spawn", args, inner, **kwargs)
+    assert (refused.status_code, refused.body["reason"]) == (403, "child_delegation_correlation_required")
+    assert _delegations(broker, ref) == before and _delegations(broker, other_ref) == []
+
+
+@pytest.mark.parametrize("args,reason", [
+    ({"agentId": ALPHA}, "spawn_target_not_approved_research_child"),
+    ({"agentId": "ghost"}, "spawn_target_not_approved_research_child"),
+    ({"agentId": "other-child"}, "spawn_target_not_approved_research_child"),
+    ({"agentId": "foreign-child"}, "cross_tenant_spawn_forbidden"),
+    ({"tenantId": "tenant-b"}, "cross_tenant_spawn_forbidden"),
+    ({"depth": 2}, "child_depth_limit_exceeded"),
+    ({"allowedTools": ["persona_proposal_submit"]}, None),
+])
+def test_wrapped_spawn_is_refused_where_the_direct_call_is(tmp_path, args, reason):
+    broker, _ = _delegating_broker(tmp_path)
+    ref = broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev")["run_ref"]
+    params = {**SPAWN_ARGS, **args}
+    direct = _hook(broker, "sessions_spawn", params, "tc-direct")
+    wrapped = _wrap(broker, CORE_SPAWN, params)
+    assert direct.status_code == wrapped.status_code == 403
+    assert direct.body["reason"] == wrapped.body["reason"]
+    assert reason is None or wrapped.body["reason"] == reason
+    assert _delegations(broker, ref) == []
+
+
+def test_wrapped_spawn_shares_the_concurrency_cap_and_requires_a_tenant(tmp_path):
+    broker, _ = _delegating_broker(tmp_path)
+    ref = broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev")["run_ref"]
+    # Three outer calls authorized before any dispatch still yield only two children.
+    assert [_wrap(broker, CORE_SPAWN, SPAWN_ARGS, f"call_{n}").status_code for n in range(3)] == [200] * 3
+    results = [_hook(broker, "sessions_spawn", SPAWN_ARGS, _inner_id(f"call_{n}")) for n in range(3)]
+    assert [r.status_code for r in results[:2]] == [200, 200]
+    assert results[2].body["reason"] == "child_concurrency_limit_exceeded"
+    assert _wrap(broker, CORE_SPAWN, SPAWN_ARGS, "call_9").body["reason"] == "child_concurrency_limit_exceeded"
+    assert len(_delegations(broker, ref)) == 2
+    broker.register_run(ALPHA, "daily_cycle", "s2")
+    no_tenant = _wrap(broker, CORE_SPAWN, SPAWN_ARGS, session_key=f"agent:{ALPHA}:openai-user:s2", run_id="run-b")
+    assert no_tenant.body["reason"] == "cross_tenant_spawn_forbidden"
+
+
+@pytest.mark.parametrize("target,args", [(CORE_SPAWN, SPAWN_ARGS), (CORE_YIELD, {})])
+def test_wrapped_spawn_and_yield_follow_purpose_profile_and_owner(tmp_path, target, args):
+    owner = {"persona_id": ALPHA, "tenant_id": "tenant-dev", "run_purpose": "daily_cycle", "status": "allowed",
+             "executable": True, "access_status": "active", "can_mutate_trading_state": False,
+             "can_be_assigned": False, "can_receive_persona_action": False, "snapshot_id": "snap-1",
+             "effective_tools": list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]), "revoked_tools": []}
+    broker, agents = _delegating_broker(tmp_path, capability_get=lambda *a, **k: copy.deepcopy(owner))
+    name = target.rpartition(":")[2]
+    ref = broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev", snapshot_id="snap-1")["run_ref"]
+    assert _wrap(broker, target, args).body["resolved_tool_target"] == name
+    assert _wrap(broker, name, args, "call_2").status_code == 200
+    for bad in (f"mcp:bundle-mcp:{name}", f"openclaw:pantheon-persona-tools:{name}",
+                f"evil__{name}", f"mcp:bundle-mcp:evil__{name}"):
+        assert _wrap(broker, bad, args).body["reason"] == "unauthorized_tool_namespace"
+
+    broker.register_run(ALPHA, "panel_interpretation", "panel", tenant_id="tenant-dev")
+    panel = _wrap(broker, target, args, session_key=f"agent:{ALPHA}:openai-user:panel", run_id="run-p")
+    assert panel.body["reason"] == "tool_not_allowed_for_purpose"
+    broker.register_run(CHILD_AGENT, "research_child", "child", tenant_id="tenant-dev")
+    nested = _wrap(broker, target, args, agent=CHILD_AGENT,
+                   session_key=f"agent:{CHILD_AGENT}:openai-user:child", run_id="run-c")
+    assert nested.body["reason"] == "tool_not_allowed_for_purpose"
+
+    owner["effective_tools"].remove(name)
+    assert _wrap(broker, target, args).body["reason"] == "tool_not_authorized_by_owner"
+    agents[ALPHA]["tools"]["deny"].append(name)
+    assert _wrap(broker, target, args).status_code == 403
+    assert _delegations(broker, ref) == []
+
+
+@pytest.mark.parametrize("tool", [
+    "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search", "subagents",
+    "agents_list", "tool_search", "tool_describe", "tool_call", "place_order", "runtime_binding_update",
+])
+def test_other_native_tools_stay_refused_through_tool_call(tmp_path, tool):
+    broker, _ = _delegating_broker(tmp_path)
+    broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev")
+    for target in (tool, f"openclaw:core:{tool}"):
+        assert _wrap(broker, target, {}).body["reason"] == "forbidden_tool_target"
 
 
 def test_meeting_action_uses_existing_proposal_tool_and_panel_remains_read_only(env):
@@ -5833,10 +6018,10 @@ def test_p0c_native_tool_search_child_intersection_panel_isolation_and_restart_o
         assert "tool_search" in resp.body["allowed_native_tools"]
         assert "sessions_spawn" in resp.body["allowed_native_tools"]
 
-    # Dispatch cannot recurse, delegate, mutate the workspace or reach trading tools.
+    # Dispatch cannot recurse, spawn without a target, mutate the workspace or reach trading tools.
     for bad_target in ("", "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
                        "subagents", "agents_list", "tool_search", "tool_describe", "tool_call", "order_place",
-                       "runtime_binding_update", "sessions_spawn", "sessions_yield"):
+                       "runtime_binding_update", "sessions_spawn"):
         bad = broker.handle(
             authorization=auth,
             authorize_only=True,
@@ -12034,7 +12219,7 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
         ({"id": "openclaw:core:persona_proposal_submit"}, "unauthorized_tool_namespace"),
         ({"id": "mcp:bundle-mcp:persona_proposal_submit"}, "unauthorized_tool_namespace"),
         ({"id": "persona_proposal_submit", "name": "persona_memory_recall"}, "ambiguous_tool_call_target"),
-        ({"id": "openclaw:core:sessions_spawn"}, "forbidden_tool_target"),
+        ({"id": "openclaw:core:sessions_spawn"}, "spawn_target_not_approved_research_child"),
         ({"id": "openclaw:core:tool_call"}, "forbidden_tool_target"),
         ({"id": "openclaw:core:exec"}, "forbidden_tool_target"),
         ({"id": "client:client:persona_memory_recall"}, "unauthorized_tool_namespace"),

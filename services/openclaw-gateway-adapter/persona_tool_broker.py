@@ -769,8 +769,6 @@ _EXPLICIT_ALLOWED_BROKER_TOOLS = frozenset({
     *PERSONA_BROKERED_TOOLS,
     *GRANTABLE_PERSONA_BROKERED_TOOLS,
 })
-# Native spawn/yield are reachable only by core catalog id or bare name, never by an MCP prefix.
-_TOOL_CALL_NATIVE_TARGETS = _EXPLICIT_ALLOWED_BROKER_TOOLS | NATIVE_SPAWN_TOOLS
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Pantheon-owned static governance descriptors only (effect class, data scope, human summary).
@@ -2714,7 +2712,7 @@ def _parse_single_tool_call_target(raw_value: str) -> tuple[str, Optional[str]]:
         canonical = _canonicalize_tool_alias(tool_part)
         if (
             canonical in _TOOL_CALL_DISALLOWED_TARGETS
-            or canonical not in _TOOL_CALL_NATIVE_TARGETS
+            or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
             or _is_forbidden_capability(canonical)
         ):
             raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
@@ -2773,7 +2771,7 @@ def _parse_single_tool_call_target(raw_value: str) -> tuple[str, Optional[str]]:
     canonical = _canonicalize_tool_alias(clean)
     if (
         canonical in _TOOL_CALL_DISALLOWED_TARGETS
-        or canonical not in _TOOL_CALL_NATIVE_TARGETS
+        or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
         or _is_forbidden_capability(canonical)
     ):
         raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")

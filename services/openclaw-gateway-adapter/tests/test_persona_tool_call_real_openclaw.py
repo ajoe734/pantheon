@@ -61,12 +61,14 @@ STEPS = [
 ]
 
 
-def _delegating_parent(child_returned):
+def _delegating_parent(child_returned, found):
     """Find sessions_spawn, spawn, wait for the child's own answer, read its artifact, propose, yield."""
     def tool_call(target, args):
         return "tool_call", {"id": target, "args": args}
 
     yield "tool_search", {"query": "spawn a research child session"}
+    messages = yield "tool_search", {"query": "yield until the child returns"}
+    found += [json.dumps(m["content"]) for m in messages if m["role"] == "tool"]
     messages = yield tool_call(SPAWN, {"agentId": CHILD, "task": "Check momentum", "label": "momentum"})
     for _ in range(25):
         answer = re.search(r"artifact_id: (\S+), checksum: ([0-9a-f]{64})", json.dumps(
@@ -212,6 +214,13 @@ def _gateway(plugin, agent, model_url, broker_url, broker_token, child=None):
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=20)
 
 
+def _in_child_sessions(container, command):
+    return subprocess.check_output([
+        "docker", "exec", container, "sh", "-ec",
+        f"mkdir -p ~/.openclaw/agents/{CHILD}/sessions && cd ~/.openclaw/agents/{CHILD}/sessions && {command}",
+    ], text=True, timeout=10)
+
+
 def _local_memory(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
     monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
@@ -288,7 +297,7 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
              "tools": PERSONA_NATIVE_AGENT_TOOL_PROFILE}
     child = {"id": CHILD, "tenant_id": "tenant-dev", "parent_persona_id": AGENT, "model": "local-openai/script",
              "tools": PERSONA_RESEARCH_CHILD_TOOL_PROFILE}
-    offered, events, reads, use = [], [], [], {}
+    offered, events, reads, found, use = [], [], [], [], {}
 
     def owner_read(persona_id, **query):
         reads.append((persona_id, query["tenant_id"], query["artifact_id"], query["checksum"]))
@@ -298,7 +307,7 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     def child_returned():
         return any(name == "correlate_native_child_end" for name, _ in events)
 
-    model = _scripted_model(offered, _delegating_parent(child_returned))
+    model = _scripted_model(offered, _delegating_parent(child_returned, found))
     with _serve(memory.app) as memory_url, _serve(model) as model_url:
         config, broker = _broker(tmp_path, memory_url, {AGENT: agent, CHILD: child}, action_evidence_get=owner_read)
         hooks = _observe_hooks(broker, monkeypatch)
@@ -314,15 +323,19 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
                                                 turn_runner=runner, tool_broker=broker)
             controller.owners = SimpleNamespace(
                 run_capability_binding=lambda persona, run_purpose: {"tenant_id": "tenant-dev"})
+            # One finished child from 31 days ago: the next spawn's store write must remove its files.
+            stale = str(uuid.uuid4())
+            entry = {"sessionId": stale, "updatedAt": int((time.time() - 31 * 86400) * 1000), "spawnDepth": 1}
+            _in_child_sessions(runner.container, f"touch {stale}.jsonl {stale}.trajectory.jsonl && echo '"
+                               + json.dumps({f"agent:{CHILD}:subagent:{stale}": entry}) + "' > sessions.json")
             try:
                 controller._brokered_turn({"persona_id": AGENT}, "Delegate one check and propose.", use)
             except ToolRecordError as exc:
                 pytest.fail(f"{exc.reason}, refused={[(h['params'].get('id'), why) for h, why in hooks if why]}")
-            files = subprocess.check_output([
-                "docker", "exec", runner.container, "sh", "-c",
-                f"cd ~/.openclaw/agents/{CHILD}/sessions && find . -type f -printf '%s %f\\n'"], text=True, timeout=10)
+            files = _in_child_sessions(runner.container, "find . -type f -printf '%s %f\\n'").splitlines()
 
     assert [(h["params"].get("id", h["tool"]), why) for h, why in hooks if why] == []
+    assert SPAWN in found[0] and YIELD in found[1]
     spawns = [h for h, _ in hooks if h["tool"] == "sessions_spawn" or h["params"].get("id") == SPAWN]
     outer, inner = (h["tool_call_id"] for h in spawns)
     assert re.fullmatch(rf"tool_search_code:{outer}:sessions_spawn:\d+", inner)
@@ -340,7 +353,9 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     counters = {k: use[k] for k in ("child_spawn", "child_completion", "child_artifact_readback_ok")}
     assert counters == {"child_spawn": 1, "child_completion": 1, "child_artifact_readback_ok": 1}
     assert use["proposals_recorded"] == 1 and use["tool_call_by_target"]["sessions_spawn"] == 1
+    assert sum(name.endswith(".trajectory.jsonl") for name in files) == 1
+    assert not any(name.endswith((f"{stale}.jsonl", f"{stale}.trajectory.jsonl")) for name in files)
     with capsys.disabled():
         print("OpenClaw 2026.7.1 research child via tool_call:", json.dumps(counters), flush=True)
         print("Spawn event", json.dumps(spawned), flush=True)
-        print("Research-child session files (bytes, name):", files.split("\n"), flush=True)
+        print("Research-child session files (bytes, name):", files, flush=True)
