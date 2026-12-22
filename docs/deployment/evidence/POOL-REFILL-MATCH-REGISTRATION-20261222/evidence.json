@@ -1,0 +1,12 @@
+{
+  "task_id": "POOL-REFILL-MATCH-REGISTRATION-20261222",
+  "design": "Persona cycle records bounded structured match_requests (create_research_ticket matches) in the demand discovery last_run. Research TemplateDemandSearch evaluates matched-family templates first through the unchanged evaluate_template_candidate gate and register_passed_attempt, and records one terminal match_evaluations outcome per match (registered | gate_rejected | no_eligible_template; non-terminal: pending, admitted_unregistered). Terminal matches are never re-evaluated. No second registration path; no threshold change.",
+  "legacy_rt_demand_tickets": "Left open as audit records. Their matches are re-matched on the next persona cycle because match_requests is rewritten every run (not read from ticket text), then evaluated by Research.",
+  "storage": {
+    "new_writer": false,
+    "manifest_sync_required": false,
+    "growth": "Existing demand store row only: match_requests <= 8 rows x ~200 B (replaced every run); match_evaluations <= 16 entries x ~400 B (oldest dropped). Cleaned with the demand (expiry/compaction)."
+  },
+  "tests": ["services/research/tests/test_template_demand_search.py", "services/persona/test_pool_autonomy_cycle.py"],
+  "hosted_readback": "pending: coordinator runs persona-pool-refill after deploy"
+}

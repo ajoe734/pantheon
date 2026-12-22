@@ -2482,3 +2482,78 @@ def test_attach_market_fundamentals_read_error_and_restatement_preservation(tmp_
     assert tuple(pref_0601.values[: pref_0601.size]) == (10.0,)
     pref_0616 = idx.at(cutoff_0616)
     assert tuple(pref_0616.values[: pref_0616.size]) == (25.0,)
+
+
+# --- POOL-REFILL-MATCH-REGISTRATION-20261222: persona match requests reach the unchanged gate and registrar ---
+
+class _PassGate:
+    def __init__(self, passed=True):
+        self.counts, self.passed, self.families = {}, passed, []
+    def get_family_total_trial_count(self, family):
+        return self.counts.get(family, 0)
+    def record_family_trial(self, family):
+        self.counts[family] = self.counts.get(family, 0) + 1
+    def evaluate_candidate(self, request):
+        family = request.research_handoff['family_id']
+        self.families.append(family)
+        self.record_family_trial(family)
+        return SimpleNamespace(passed=self.passed,
+                               admission_status=SimpleNamespace(value='admitted' if self.passed else 'rejected'),
+                               to_dict=lambda: {'candidate_id': request.candidate_id})
+
+
+class _Registrar:
+    def __init__(self):
+        self.calls = []
+    def register_passed_attempt(self, *, demand, template, artifact, receipt, backtest_evaluation=None):
+        self.calls.append(artifact['artifact_id'])
+        return {'status': 'approved', 'registry_id': artifact['artifact_id'], 'approval_decision_id': 'apv-1'}
+
+
+def _request_match(store, demand, families, match_id='psm-5680a0e3ec85675f'):
+    store.record_discovery('tenant-a', demand['demand_id'], {
+        'run_at': '2026-12-22T00:00:00Z', 'actions': [],
+        'match_requests': [{'match_id': match_id, 'matched_object_type': 'strategy_spec',
+                            'matched_object_id': 'reg-1', 'score': 55, 'families': families}]})
+
+
+def test_mid_score_match_is_evaluated_family_first_and_registered_with_a_receipt(tmp_path):
+    gate, registrar = _PassGate(), _Registrar()
+    search, store, demand, _ = setup_search(tmp_path, gate=gate, run_budget=1,
+                                            templates=entries('qlib_alpha158:KMID', 'qlib_alpha158:ROC5'))
+    search.registrar = registrar
+    _request_match(store, demand, ['momentum'])
+    row = search.run(demand)
+    result = row['discovery']['template_search']
+    assert gate.families == ['template:qlib_alpha158:momentum']  # the matched family ran first, not registry order
+    (aid, receipt), = result['attempts'].items()
+    assert receipt['registration']['status'] == 'approved' and registrar.calls == [aid]
+    evaluation = result['match_evaluations']['psm-5680a0e3ec85675f']
+    assert evaluation['status'] == 'registered' and evaluation['registered'] == [aid]
+    row = search.run(demand)  # a decided match is neither re-evaluated nor re-prioritised
+    assert row['discovery']['template_search']['match_evaluations']['psm-5680a0e3ec85675f']['status'] == 'registered'
+    assert registrar.calls == [aid, registrar.calls[1]] and len(set(registrar.calls)) == 2
+
+
+def test_match_that_fails_the_gate_gets_a_terminal_reason_and_is_not_retried(tmp_path):
+    gate, registrar = _PassGate(passed=False), _Registrar()
+    search, store, demand, _ = setup_search(tmp_path, gate=gate, run_budget=5, family_budget=500,
+                                            templates=entries('qlib_alpha158:ROC5'))
+    search.registrar = registrar
+    _request_match(store, demand, ['momentum'])
+    row = search.run(demand)
+    evaluation = row['discovery']['template_search']['match_evaluations']['psm-5680a0e3ec85675f']
+    assert evaluation['status'] == 'gate_rejected' and evaluation['reason'] == 'gate_not_passed:1_attempts'
+    assert not registrar.calls
+    search.run(demand)
+    assert len(gate.families) == 1  # same template never re-spent a trial
+
+
+def test_match_without_a_registered_template_family_is_closed_with_an_explicit_reason(tmp_path):
+    search, store, demand, _ = setup_search(tmp_path, gate=_PassGate(), run_budget=1,
+                                            templates=entries('qlib_alpha158:KMID'))
+    _request_match(store, demand, ['carry'])
+    row = search.run(demand)
+    evaluation = row['discovery']['template_search']['match_evaluations']['psm-5680a0e3ec85675f']
+    assert evaluation['status'] == 'no_eligible_template'
+    assert evaluation['reason'] == 'no_registered_template_for_families:carry'

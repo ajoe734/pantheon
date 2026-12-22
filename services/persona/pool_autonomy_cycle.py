@@ -394,6 +394,10 @@ class PoolAutonomyCycle:
                 record = {"run_at": self.now(), "matched": len(found["matches"]), "excluded": found["excluded"],
                           "candidates_considered": found["candidates_considered"], "reason": found.get("reason"),
                           "actions": actions}
+                # Mid-score matches are handed to Research as structured requests (replaced every run, so a
+                # ticket opened before this field existed is re-matched, not stranded). Research evaluates them
+                # through its template gate and registrar; the ticket stays an audit record only.
+                record["match_requests"] = self._match_requests(found["matches"])
                 if found.get("spec_read"):
                     record["spec_read"] = found["spec_read"]
                 if found.get("partial"):
@@ -412,6 +416,25 @@ class PoolAutonomyCycle:
             entry.update(matched=record["matched"], reason=record["reason"],
                          actions=[{k: a.get(k) for k in ("action", "match_id", "status")} for a in record["actions"]])
             out.append(entry)
+        return out
+
+    MATCH_REQUEST_LIMIT = 8
+
+    @classmethod
+    def _match_requests(cls, matches) -> list[dict[str, Any]]:
+        """Compact, bounded (<= 8 rows, ~200 B each) research requests for create_research_ticket matches."""
+        out = []
+        for m in matches:
+            if (m.get("recommended_action") or {}).get("type") != "create_research_ticket" or not m.get("match_id"):
+                continue
+            families = sorted({tok.strip().lower() for f in m.get("matched_fields") or []
+                               if isinstance(f, Mapping) and f.get("field") == "strategy_family"
+                               for tok in str(f.get("strategy_value") or "").split(",") if tok.strip()})
+            out.append({"match_id": m["match_id"], "matched_object_type": m.get("matched_object_type"),
+                        "matched_object_id": m.get("matched_object_id"), "score": m.get("score"),
+                        "families": families[:8]})
+            if len(out) >= cls.MATCH_REQUEST_LIMIT:
+                break
         return out
 
     def _execute_match(self, persona, demand, match) -> dict[str, Any]:
