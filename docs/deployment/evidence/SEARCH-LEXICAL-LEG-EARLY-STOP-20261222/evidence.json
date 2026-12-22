@@ -61,7 +61,8 @@
   "ci_return": {
     "failed_check": "Service suites (postgres) on b949e2c2cb, job 157866968889",
     "cause": "All 3 pulls of public.ecr.aws/docker/library/postgres:16-alpine were refused with 'toomanyrequests: Data limit exceeded'. Checkout was skipped and no test ran, so the failure says nothing about this code.",
-    "action": "Merged dev 4e580dcec0, reran the tests listed under tests, pushed a new head. No product or test code changed since b949e2c2cb."
+    "action": "Merged dev, reran the Search suite and the storage manifest tests, pushed a new head. No product or test code of this task changed since b949e2c2cb.",
+    "next_head_99dcef660f": "Service suites (postgres) passed. Smoke acceptance failed in 2 of 2 attempts because 'Run source ingestion tests' reached its 25 minute limit without reporting any test result. Dev 4e580dcec0 failed the same way (run 51123630315), as did other task branches; passing runs that day took about 15-23 minutes. services/source_ingestion does not reference pg_retrieval."
   },
   "security_note": "The function runs as the table owner, which bypasses RLS on hosted (retrieval_owner is the container superuser), so it repeats the tenant policy itself. Its ids only select which rows the caller then reads under RLS with the full eligibility filter. If the owner did not bypass RLS, the function would be slower but not wider. Reviewer: please check this boundary specifically.",
   "offline_measurement": {
@@ -103,7 +104,7 @@
       "exit_code": 0
     },
     {
-      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py (with dev 4e580dcec0 merged, jieba and qdrant_client installed)",
+      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py (with dev 072efc8ec6 merged, jieba and qdrant_client installed)",
       "result": "618 passed, 84 skipped, 0 failed. The skips need a database DSN, the packaged model or ranx.",
       "exit_code": 0
     },
@@ -134,6 +135,7 @@
     "Item 5: the next 10:00Z persona cycle has evidence ok for all three personas and probe:case-file-research-evidence passes."
   ],
   "residual_findings": [
+    "Shared CI, outside this task's artifacts: the source ingestion step in .github/workflows/branch-ci.yml has too little margin under its 25 minute limit and also fails on dev. On a timeout the shard logs are not printed, so the slow test is not known.",
     "keyword and full_text modes still rank every matching row, because they order by text score over all matches. They have the same cost on a common term; the case file does not use them.",
     "idx_search_retrieval_tsv covers all rows although only active rows are searched (14,705 of 84,315 on hosted). A partial index would be much smaller, but building it could exceed the 10 s schema statement limit.",
     "New GIN entries wait in a pending list (at most 4 MB, 512 pages, by PostgreSQL default) that every lookup reads until autovacuum merges it. At the hosted cold rate that adds at most about 0.17 s (estimate)."
