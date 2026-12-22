@@ -1,0 +1,196 @@
+{
+ "task_id": "TEMPLATE-SEARCH-SCREEN-REPLAY-REUSE-20261222",
+ "owner": "Claude2",
+ "code_head_sha": "c16683f038ed0866e7ab06718c9f678043af14d3",
+ "base_sha": "4a98f211c6c48e1ddaf0fa5245b6be76158fc43a",
+ "change": "One screened evaluation (run_replication_backtest_protocol) runs inside candidate_pool.screen_reuse_scope. Replays of an equal artifact and market (equality, not identity: each window deep-copies the market) share one _ReuseState: the validated screened rule, member artifacts/lookbacks, each session's candidate pool snapshot, and fr.RuleEvalReuse (validated member rule once per distinct member artifact; per (symbol, session) the final-bar values of signal, long/short/flat entry, exit and strength nodes, or the validation error they raised). Position decisions are replayed per window exactly as before.",
+ "acceptance_1_validate_once": {
+  "tests": [
+   "services/registry/test_candidate_pool.py::test_replay_validates_each_distinct_artifact_once (<=2 validate_factor_rule_logic calls per replay: screened artifact + its member)",
+   "services/registry/test_factor_rule.py::test_rule_eval_reuse_validates_once_and_replays_position_per_call",
+   "services/registry/test_factor_rule.py::test_rule_eval_reuse_replays_the_same_validation_error"
+  ],
+  "note": "A failing validation is never memoised: it raises again from the same call site with the same type and message."
+ },
+ "acceptance_2_reused_values": {
+  "reused": [
+   "session candidate pool snapshot (candidate_pool.py build_candidate_pool_snapshot, lookup line ~999 and store ~1134): computed from artifact screen/parameters, market and decision day only; no argument carries a position",
+   "member rule values for a symbol and session (candidate_pool.py _member_view reuse_key=(symbol, cutoff) ~1191; factor_rule.py RuleEvalReuse.last_bar, _prefix ~3439): signal, entry long/short, exit flat, strength and max_holding_bars are evaluated from env/parameters before any use of current_direction or holding_bars",
+   "validated rule and member artifacts/lookbacks"
+  ],
+  "not_reused_replayed_per_window": "the loop in factor_rule.evaluate_factor_rule_view that uses current_direction, holding_bars, entries, exits and max_holding (position state machine), plus positions/holding_bars bookkeeping in vectorbt_adapter._screened_artifact_replay and the post-processing in candidate_pool._member_view (exit_reason, exit_without_position, left_candidate_pool).",
+  "guard": "factor_rule.py position_given (~3498): reuse applies only when current_direction and holding_bars are supplied, i.e. only the final bar is decided, so caching the last-bar values is exact.",
+  "scope": "contextvar set by screen_reuse_scope() around one run_replication_backtest_protocol call; released on exit; no file, table or cross-evaluation state. The entry-only control is its own protocol call (own scope, different artifact); sharing across the screened and control protocols would need a scope in gate.py, outside this task's scoped artifacts (residual)."
+ },
+ "acceptance_3_equality": {
+  "harness": "measure/equality.py (+common.py): 60 symbols x 487 days of the public TWSE export, 0050 kept, its 7 missing bars carried forward (previous bar re-dated); base and head run in separate fresh processes, same image, one process per case.",
+  "removed_fields": [
+   "every dict key 'timestamp' and 'created_at'",
+   "dict key 'gate_run_id'",
+   "dict key 'checksum' directly under 'registry_entry' (hash over generated run ids)",
+   "string matches of vbt-real-<12 hex> (generated backtest run ids: backtest_run_id, run_id, producer_run_id, source_run_ids) replaced by <RUN_ID>"
+  ],
+  "cases": {
+   "alpha101:#12": {
+    "base_digest": "ddbfdfa2f17b5bf97416733cddce31c618b3c224a6bbe8a30b103f31c9f212c1",
+    "head_digest": "ddbfdfa2f17b5bf97416733cddce31c618b3c224a6bbe8a30b103f31c9f212c1",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#23": {
+    "base_digest": "e7ad54324ea088ab5425e92337f3148add9994c4c107f0c72c9bf26865b10ac5",
+    "head_digest": "e7ad54324ea088ab5425e92337f3148add9994c4c107f0c72c9bf26865b10ac5",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#46": {
+    "base_digest": "5266d4565eb5090af47ab8dfb09db7a1069b08c3638d73e906fc8099744ae0ed",
+    "head_digest": "5266d4565eb5090af47ab8dfb09db7a1069b08c3638d73e906fc8099744ae0ed",
+    "equal": true,
+    "entry_only_control": {
+     "base_digest": "82b06502fbb909752ffc920fff056b31e47cd34d15ab762ec8cbe07a35721f8d",
+     "head_digest": "82b06502fbb909752ffc920fff056b31e47cd34d15ab762ec8cbe07a35721f8d",
+     "equal": true
+    },
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#6": {
+    "base_digest": "0c6d92df411cef05bc042fa09dfa216b0b7375b44144a64dbc44a01a26210271",
+    "head_digest": "0c6d92df411cef05bc042fa09dfa216b0b7375b44144a64dbc44a01a26210271",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#7": {
+    "base_digest": "c4ce7bba1e740caada8fcf190e1c050e353f7c96d6ac37d5ffdc674fed1a3939",
+    "head_digest": "c4ce7bba1e740caada8fcf190e1c050e353f7c96d6ac37d5ffdc674fed1a3939",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "alpha101:#9": {
+    "base_digest": "52b7481c3147bf0d5d3cb55664fba75e7a3d39a2b0ba53ab03377cfe4ea5cf67",
+    "head_digest": "52b7481c3147bf0d5d3cb55664fba75e7a3d39a2b0ba53ab03377cfe4ea5cf67",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   },
+   "qlib_alpha158:KMID": {
+    "base_digest": "63f3d0553df2c6ea42bdea83b386b16592c7e56340954cdbd7d30a6fe0e26d01",
+    "head_digest": "63f3d0553df2c6ea42bdea83b386b16592c7e56340954cdbd7d30a6fe0e26d01",
+    "equal": true,
+    "removed_counts": {
+     "gate_run_id": 1,
+     "run_id_strings_masked": 4,
+     "timestamp": 11
+    }
+   }
+  },
+  "all_equal": true,
+  "note": "All seven evaluations end admission_status=rejected on both base and head; the digest covers every gate result and backtest block."
+ },
+ "acceptance_4_speed": {
+  "harness": "measure/timing.py, taskset one CPU each, no profiler, 3 fresh processes per case per side (six concurrent pinned cores 0-5 per side)",
+  "timing": {
+   "alpha101:#46": {
+    "base_seconds": [
+     171.37,
+     171.65,
+     178.61
+    ],
+    "head_seconds": [
+     38.73,
+     40.27,
+     35.27
+    ],
+    "base_median": 171.65,
+    "head_median": 38.73,
+    "speedup_median": 4.43,
+    "required": 3
+   },
+   "alpha101:#12": {
+    "base_seconds": [
+     66.75,
+     62.25,
+     64.66
+    ],
+    "head_seconds": [
+     28.48,
+     23.79,
+     24.45
+    ],
+    "base_median": 64.66,
+    "head_median": 24.45,
+    "speedup_median": 2.64,
+    "required": 2
+   }
+  },
+  "peak_rss_mib": {
+   "base_max": 522.9,
+   "head_max": 525.5,
+   "increment_over_base_mib": 2.6,
+   "limit_mib_over_base": 32,
+   "cold_reserve_mib": 640
+  },
+  "numba_compile": "measured with a numba.core.event listener in each fresh process: 0 compile events / 0 s on both base and head (the screened evaluation does not compile numba functions on this path). numba and cache settings untouched."
+ },
+ "acceptance_5_probe": {
+  "script": "scripts/probe_template_search_timing.py",
+  "tests": "scripts/test_probe_template_search_timing.py (4 passed)",
+  "definition": "start_to_gate = run created_at to template_search.run_at; gate = per fresh attempt, gate.timestamp minus previous attempt's gate.timestamp (first: minus run_at); gate_to_done = last gate.timestamp to completed_at/updated_at. Exit 0 only if median<=60 s, max<=150 s, and at least one gate measured.",
+  "hosted_acceptance": "coordinator, first trading day after deploy"
+ },
+ "acceptance_6_runtime_budget": {
+  "new_recurring_job": false,
+  "new_emitter": false,
+  "persistent_writer": false,
+  "storage_manifest": {
+   "manifest_sync_required": false,
+   "reason": "no write path, no store"
+  },
+  "in_memory_bound": "snapshots <= sessions (487) and rule entries <= 60 symbols x sessions (29,220) per distinct artifact in one evaluation",
+  "measured": {
+   "snapshots": 487,
+   "rule_entries": 25581,
+   "pickled_bytes": 2280179,
+   "peak_rss_increment_vs_base_mib": 2.6
+  }
+ },
+ "acceptance_7_validation": {
+  "head_sha_tested": "c16683f038ed0866e7ab06718c9f678043af14d3 (tests were run on the working tree identical to this commit)",
+  "commands": [
+   "python3 -X faulthandler -m pytest -q -p no:cacheprovider services/registry  -> 781 passed, 62 skipped",
+   "python3 -m pytest -q -p no:cacheprovider -n 12 --dist=loadfile services/research/alpha_replication services/research/replication services/research/vectorbt  -> 425 passed (includes services/research/vectorbt/test_adapter.py)",
+   "services/research/tests, one process per file (xargs -P12): 792 passed, 0 failed (test_card_admission_production_integration.py: 6 passed in 538 s)",
+   "services/research remaining dirs and top-level tests, -n 12 --dist=loadfile: 548 passed, 1 skipped, 2 failed (services/research/mlflow/test_security_boundary.py, ModuleNotFoundError: No module named 'mlflow' in this worker venv; unrelated to this change)",
+   "services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/research/vectorbt/test_adapter.py -> 206 passed before new tests, new tests pass; scripts/test_probe_template_search_timing.py 4 passed"
+  ],
+  "note": "The branch-ci research command uses -n 4 in one invocation; it exceeded the 10-minute tool bound here, so the suite was run in bounded batches above with the same flags otherwise."
+ },
+ "residual_findings": [
+  "Control protocol does not share member signals with the screened protocol (different artifact, own scope); a scope around gate.evaluate_candidate (gate.py) would remove that too.",
+  "Each window still deep-copies candidate_pool_market in _slice_prepared_dataset; sharing the reference would save more but changes mutation isolation and is out of scope.",
+  "Shared snapshot objects appear by reference in views of several windows; consumers read only (checked: vectorbt_adapter bundle builder, gate)."
+ ]
+}
