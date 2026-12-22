@@ -948,6 +948,12 @@ def _tenant_headers(tenant: str, roles=("viewer",)):
     return {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
 
 
+@pytest.fixture(autouse=True)
+def _legacy_anonymous_reads(monkeypatch):
+    """Pre-existing route tests read anonymously; tenant tests delete this to exercise the secure default."""
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+
+
 @pytest.fixture
 def strict_auth(monkeypatch):
     monkeypatch.setenv("PANTHEON_POSTMORTEMS_AUTH_MODE", "strict")
@@ -1003,13 +1009,31 @@ def test_tenant_reads_are_isolated_and_marked(strict_auth):
                                                    "X-Tenant-Id": "tenant-a"}).status_code == 401
 
 
-def test_read_auth_required_refuses_anonymous_reads(strict_auth, monkeypatch):
+def test_read_auth_is_required_by_default_with_an_explicit_legacy_opt_out(strict_auth, monkeypatch):
     _seed_tenant_postmortems()
-    assert client.get("/api/postmortems").status_code == 200  # legacy default keeps in-cluster callers working
-    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "required")
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH", raising=False)
+    # Default path: no anonymous cross-tenant read.
     assert client.get("/api/postmortems").status_code == 401
     assert client.get("/api/postmortems/pm-legacy").status_code == 401
+    assert client.get("/api/postmortems", headers={"X-Tenant-Id": "tenant-a"}).status_code == 401
     assert client.get("/api/postmortems", headers=_tenant_headers("tenant-a")).status_code == 200
+    # A deployment may opt older in-cluster callers back in, explicitly.
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+    assert client.get("/api/postmortems").status_code == 200
+    assert client.get("/api/postmortems/pm-legacy").status_code == 200
+
+
+def test_read_only_roles_cannot_write_and_never_stamp(strict_auth, monkeypatch):
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH", raising=False)
+    _seed_incident("inc-ro")
+    payload = {**_PM_PAYLOAD, "postmortem_id": "pm-ro", "incident_id": "inc-ro"}
+    for role in ("viewer", "view_only", "reviewer"):
+        denied = client.post("/api/postmortems", json=payload, headers=_tenant_headers("tenant-a", (role,)))
+        assert denied.status_code == 403, (role, denied.status_code)
+        assert client.get("/api/postmortems/pm-ro", headers=_tenant_headers("tenant-a")).status_code == 404
+    assert client.post("/api/postmortems", json=payload,
+                       headers=_tenant_headers("tenant-a", ("operator",))).status_code == 201
+    assert client.get("/api/postmortems/pm-ro", headers=_tenant_headers("tenant-a")).status_code == 200
 
 
 def test_consumed_resolved_incident_draft_is_stamped_with_the_configured_tenant(strict_auth, monkeypatch):

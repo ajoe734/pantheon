@@ -73,7 +73,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Response
-from services.deployment.auth import AuthError, TenantBoundaryError, authenticate_tenant
+from services.deployment.auth import (
+    AUTHENTICATED_SERVICE_ROLES, AuthError, TenantBoundaryError, authenticate_tenant,
+)
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
 import asyncio
@@ -269,17 +271,23 @@ _READ_ROLES = (
 )
 
 
+# Writes never accept the read-only roles: a viewer/reviewer token may read but not stamp records.
+_WRITE_ROLES = AUTHENTICATED_SERVICE_ROLES
+
+
 def _read_auth_required() -> bool:
-    return os.getenv("POSTMORTEMS_READ_AUTH", "").strip().lower() in {"required", "token", "strict", "true", "1"}
+    """Anonymous reads are refused by default. ``POSTMORTEMS_READ_AUTH=legacy_anonymous`` is the explicit,
+    deployment-chosen opt-out for in-cluster callers that predate tenant scoping."""
+    return os.getenv("POSTMORTEMS_READ_AUTH", "").strip().lower() not in {"legacy_anonymous", "legacy", "anonymous"}
 
 
-def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str]) -> str:
+def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str], roles=_READ_ROLES) -> str:
     try:
         return authenticate_tenant(
             authorization=authorization,
             tenant_id=x_tenant_id,
             service_prefix="POSTMORTEMS",
-            required_roles=_READ_ROLES,
+            required_roles=roles,
         ).tenant_id
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -294,8 +302,8 @@ def read_tenant(
     """The verified tenant a read is scoped to.
 
     A bearer always engages verification and scoping: the caller then sees only
-    postmortems stamped with its tenant. Anonymous reads are refused when ``POSTMORTEMS_READ_AUTH=required``;
-    otherwise they keep the legacy unscoped behavior for in-cluster callers that predate tenant scoping.
+    postmortems stamped with its tenant. Anonymous reads are refused unless the deployment explicitly sets
+    ``POSTMORTEMS_READ_AUTH=legacy_anonymous`` for in-cluster callers that predate tenant scoping.
     """
     if authorization is None:
         if _read_auth_required():
@@ -308,7 +316,7 @@ def _write_tenant(authorization: Optional[str], x_tenant_id: Optional[str]) -> O
     """Stamp new records with the verified writer tenant; anonymous writers (legacy) stamp nothing."""
     if authorization is None:
         return None
-    return _verified_tenant(authorization, x_tenant_id)
+    return _verified_tenant(authorization, x_tenant_id, _WRITE_ROLES)
 
 
 def _visible(pm: Postmortem, tenant: Optional[str]) -> bool:
