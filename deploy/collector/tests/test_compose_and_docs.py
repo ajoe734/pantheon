@@ -235,40 +235,86 @@ def test_pack_service_caps_reach_the_packer_and_fit_the_systemd_timeout(tmp_path
     assert timeout > call["max_seconds"], "systemd must not kill a run that is still inside its own cap"
 
 
-def test_pack_service_changes_nothing_with_the_committed_policy(tmp_path, monkeypatch, capsys) -> None:
-    """Packing stays off until COLLECTOR-MARKET-BUNDLE-PACK-20261222 has wired and verified a raw.zip reader."""
-    source = "collector-tw-twse-price-history"
-    raw_policy = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
-    assert not {"archive_sources", "archive_after_days", "archive_retention_days"} & raw_policy.keys()
-    bundle_dir = BundleWriter(tmp_path / "data").write_bundle(
-        policy=load_collector_config(DEFAULT_POLICY_PATH, env={}).get_source(source),
-        run_id="run-1", run_date="2026-10-01", status="complete",
-        started_at="2026-10-01T08:00:00Z", finished_at="2026-10-01T08:01:00Z",
-        items=[CollectedItem(
-            item_id="row-1", url="https://example.invalid/x", fetched_at="2026-10-01T08:00:00Z", published_at=None,
-            text=None, lang="zh-TW", hashed_author=None, raw_extension="json", raw_bytes=b'{"close": "10.5"}',
-        )],
-    ).bundle_dir
-    # A Sunday, so the close window is not what keeps the bundle loose.
+def test_pack_service_packs_only_market_bundles_with_the_committed_policy(tmp_path, monkeypatch, capsys) -> None:
+    policies = load_collector_config(DEFAULT_POLICY_PATH, env={})
+
+    def write(source: str, day: str) -> Path:
+        return BundleWriter(tmp_path).write_bundle(
+            policy=policies.get_source(source), run_id="run-1", run_date=day, status="complete",
+            started_at=f"{day}T08:00:00Z", finished_at=f"{day}T08:01:00Z",
+            items=[CollectedItem(
+                item_id="row-1", url="https://example.invalid/x", fetched_at=f"{day}T08:00:00Z", published_at=None,
+                text=None, lang="zh-TW", hashed_author=None, raw_extension="json", raw_bytes=b'{"close": "10.5"}',
+            )],
+        ).bundle_dir
+
+    old, recent = write("collector-tw-twse-price-history", "2026-11-19"), write("collector-tw-twse-t86", "2026-11-20")
+    others = [write(source, "2026-10-01") for source in ("collector-news-rss", "collector-papers")]
+    # A Sunday, so the close window is not what keeps a bundle loose.
     monkeypatch.setattr(cli, "_utcnow", lambda: datetime(2026, 12, 20, 2, 0, tzinfo=timezone.utc))
-
-    def tree() -> dict[str, tuple[int, bytes]]:
-        return {
-            str(p.relative_to(tmp_path)): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else b"")
-            for p in tmp_path.rglob("*")
-        }
-
-    before = tree()
-    assert cli.main(_pack_cli_args(tmp_path / "data", DEFAULT_POLICY_PATH)) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "disabled"
-    assert tree() == before
-
-    # Control: the same command packs this same bundle once a policy lists its source.
-    listed = tmp_path / "listed-policy.json"
-    listed.write_text(json.dumps({**raw_policy, "archive_sources": [source]}), encoding="utf-8")
-    assert cli.main(_pack_cli_args(tmp_path / "data", listed)) == 0
+    assert cli.main(_pack_cli_args(tmp_path, DEFAULT_POLICY_PATH)) == 0
     assert json.loads(capsys.readouterr().out)["packed_count"] == 1
-    assert is_packed(bundle_dir)
+    assert is_packed(old)
+    assert not any(map(is_packed, [recent, *others]))
+
+
+def _compose_service(name: str) -> str:
+    compose = (COLLECTOR_DIR / "docker-compose.yml").read_text(encoding="utf-8")
+    return re.search(rf"^  {name}:\n((?:(?:    .*)?\n)+)", compose, flags=re.MULTILINE).group(1)
+
+
+def test_bundle_reader_is_internal_read_only_and_is_what_caddy_asks(monkeypatch) -> None:
+    reader = _compose_service("bundle-reader")
+    worker = _compose_service("collector-worker")
+    image = re.search(r"^    image: (\S+)$", worker, flags=re.MULTILINE).group(1)
+    assert f"    image: {image}\n" in reader
+    assert "ports:" not in reader and "secrets" not in reader.lower()
+    assert "    read_only: true\n" in reader
+    volumes = re.search(r"    volumes:\n((?:      .*\n)+)", reader).group(1).splitlines()
+    assert volumes and all(line.endswith(":ro") for line in volumes)
+
+    # The compose command is accepted by the real CLI and listens where the Caddyfile sends packed raw files.
+    from collector_stack import bundle_server
+
+    class Served:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def serve_forever(self):
+            return None
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(bundle_server, "make_http_server",
+                        lambda server, *, host, port: calls.append((str(server.root_dir), host, port)) or Served())
+    monkeypatch.setenv("COLLECTOR_BUNDLE_TOKEN", "test-bearer-token-32-chars-minimum-length")
+    command = json.loads(re.search(r"^    command: (\[.*\])$", reader, flags=re.MULTILINE).group(1))
+    assert cli.main([str(DEFAULT_POLICY_PATH) if arg == "/app/fetch-policy.json" else arg for arg in command]) == 0
+    assert calls == [("/srv/collector", "0.0.0.0", 8081)]
+    assert any(line.endswith(":/srv/collector/bundles:ro") for line in volumes)
+
+    caddy = (COLLECTOR_DIR / "Caddyfile").read_text(encoding="utf-8")
+    assert "reverse_proxy @raw_file bundle-reader:8081" in caddy
+    order = [caddy.index(part) for part in ("@write_methods", "@missing_or_bad_token", "file_server {", "reverse_proxy")]
+    assert order == sorted(order)
+
+
+def test_pack_service_refuses_to_start_without_the_reader() -> None:
+    service = _unit("pantheon-collector-pack.service")["Service"]
+    assert service["ExecStartPre"] == "/usr/bin/docker compose exec -T bundle-reader true"
+
+
+def test_readme_verifies_the_reader_before_it_enables_packing() -> None:
+    readme = (COLLECTOR_DIR / "README.md").read_text(encoding="utf-8")
+    enable = "systemctl enable --now pantheon-collector-pack.timer"
+    assert readme.count(enable) == 1, "one place enables packing, after the reader check"
+    section = readme.split("## Packing old market bundles", 1)[1].split("\n## ", 1)[0]
+    steps = ["docker tag pantheon-collector-worker:1.0.0", "build collector-worker", "up -d bundle-reader",
+             "--force-recreate bundle-server", "systemctl start pantheon-collector-pack.service", enable]
+    positions = [section.index(step) for step in steps]
+    assert positions == sorted(positions)
 
 
 def test_no_secret_or_real_token_is_committed() -> None:

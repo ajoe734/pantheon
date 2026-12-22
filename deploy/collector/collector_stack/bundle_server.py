@@ -14,6 +14,19 @@ from .bundle import RAW_ARCHIVE_NAME, BundleIntegrityError, BundleRawReader
 
 logger = logging.getLogger("collector_stack.bundle_server")
 
+# What Caddy's file_server sends for a loose raw file, so a file keeps its Content-Type once it is packed.
+_RAW_CONTENT_TYPES = {
+    ".json": "application/json",
+    ".html": "text/html; charset=utf-8",
+    ".xml": "text/xml; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".zip": "application/zip",
+    ".xls": "application/vnd.ms-excel",
+    ".pdf": "application/pdf",
+}
+
 
 @dataclass(frozen=True)
 class BundleHttpResponse:
@@ -107,8 +120,9 @@ class ReadOnlyBundleServer:
         if hidden or not str(target).startswith(str(self.root_dir) + "/"):
             return self._not_found()
 
+        is_raw = len(posix.parts) == 6 and posix.parts[4] == "raw"
         try:
-            if len(posix.parts) == 6 and posix.parts[4] == "raw":
+            if is_raw:
                 # bundles/<source>/<date>/<run>/raw/<file>: the loose file, else from the archive.
                 raw, raw_path = self._raw_reader(target.parent.parent), f"raw/{target.name}"
                 data = b"" if verb == "HEAD" else raw.read(raw_path)
@@ -130,7 +144,9 @@ class ReadOnlyBundleServer:
             )
 
         content_type = "application/octet-stream"
-        if target.name.endswith(".json"):
+        if is_raw:
+            content_type = _RAW_CONTENT_TYPES.get(target.suffix, content_type)
+        elif target.name.endswith(".json"):
             content_type = "application/json; charset=utf-8"
         elif target.name.endswith(".jsonl"):
             content_type = "application/x-ndjson; charset=utf-8"

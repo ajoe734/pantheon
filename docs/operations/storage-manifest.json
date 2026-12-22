@@ -8601,6 +8601,51 @@
    "readers": [
     "scripts/measure_hosted_storage.py"
    ]
+  },
+  {
+   "name": "Collector host bundles",
+   "path": "collector host /var/lib/pantheon-collector/bundles/<source_id>/<date>/<run_id>/",
+   "kind": "runtime_budget",
+   "owner": "market-data domain cb4f6795 / collector_stack",
+   "task": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+   "register_class": "RC3",
+   "bound_status": "unbounded",
+   "writer": "deploy/collector/collector_stack/bundle.py BundleWriter: manifest.json, items.jsonl and raw/<sha256>.<ext>",
+   "cadence": "about 55 market and macro bundles a day (381 in 2026-12-15..21) plus the social, news and paper sources",
+   "count_at_hosted_scale": "39,863 MB on 2026-12-22, of which market and macro 38,987 MB on disk for about 16.7 GB of content (read-only host measurement from the task card)",
+   "size": "loose market bundles use about 2.3 times their content because each raw file of about 1 KB takes a 4 KiB block",
+   "growth_per_day": "506 MB on disk before packing (measured 12-15..12-22), about 481 MB of it market. Once packed, a market day keeps about 143 MB: 134 MB manifest.json and items.jsonl plus about 10 MB raw.zip (offline estimate)",
+   "cap": "By age only, no byte cap: 30 days loose, then 730 days packed for the 14 archive_sources; 90 days for every other source. Estimated steady state for market bundles about 115 GB, which is MORE than the 78 GB host disk. Estimated full about late summer 2027 instead of February 2027. An unpacked bundle of a listed source is never deleted, only reported",
+   "cleanup": "pantheon-collector-prune.timer (daily 03:30) calls prune_bundles; pantheon-collector-pack.timer (daily 04:30) removes loose raw files after verification",
+   "readers": [
+    "deploy/collector/Caddyfile",
+    "deploy/collector/collector_stack/bundle_server.py",
+    "services/source_ingestion/connectors/collector_bundle.py"
+   ]
+  },
+  {
+   "name": "Collector packed raw archives",
+   "path": "collector host bundles/<source_id>/<date>/<run_id>/raw.zip; state/bundle-pack.lock and state/close-capture.lock (one empty file each, reused)",
+   "kind": "runtime_budget",
+   "owner": "market-data domain cb4f6795 / collector_stack",
+   "task": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+   "register_class": "RC3",
+   "bound_status": "planned",
+   "writer": "deploy/collector/collector_stack/bundle.py pack_bundles, run by pantheon-collector-pack.service. Not installed on 2026-12-22",
+   "cadence": "daily 04:30 host time, at most 200 bundles and 3600 seconds per run, nice 19 and idle IO, not during the close capture",
+   "count_at_hosted_scale": "0 now; about 55 a day once enabled, at most about 38,500 (55 x 700 days)",
+   "size": "offline, full-size bundles: TWSE page 205,455 B for 1,389 files (6.3x); T86-shaped 143,934 B (10.9x); TPEx-shaped 138,266 B for 1,000 files (5.6x) and 985,385 B for 10,000 files with warrants (7.7x)",
+   "growth_per_day": "about 10 MB (72 MB raw content a day / 7.5)",
+   "cap": "730 days (ARCHIVE_RETENTION_DAYS, also the maximum the config accepts), about 7 GB. First catch-up frees about 16 GB of the 23.3 GB held by market bundles older than 2026-11-22",
+   "cleanup": "prune_bundles after archive_retention_days; at most one .raw.zip.partial per interrupted bundle, overwritten or removed by the rerun",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/bundle.py",
+    "contains": "archive_cutoff = (today - timedelta(days=archive_retention_days))"
+   },
+   "readers": [
+    "deploy/collector/collector_stack/bundle_server.py",
+    "deploy/collector/collector_stack/bundle.py"
+   ]
   }
  ]
 }

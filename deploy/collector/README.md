@@ -14,7 +14,8 @@ This directory contains the self-contained configuration, container stack, syste
    - Collection purpose is fixed to `"aggregate market attention and sentiment research"`.
    - Author handles are replaced on the collector host by `HMAC-SHA256(salt, platform + "+" + handle)` using a host-local salt (`/etc/pantheon-collector/author_hmac.salt`) that never leaves the host.
    - Display names, avatars, follower lists, and profile pages are stripped and never written to disk.
-   - Raw bundles older than 90 days are automatically pruned (`pantheon-collector-prune.timer`).
+   - Raw bundles older than 90 days are automatically pruned (`pantheon-collector-prune.timer`). Only the market and
+     macro sources in `archive_sources` differ, none of which holds personal data: see "Packing old market bundles".
 6. **Automatic Source Pause**: HTTP `429` pauses immediately for at least 24 hours (or a longer provider `Retry-After`), with `retry_at` in host status; the next timer after that boundary retries automatically. HTTP `403`, login redirects and other repeated blocks still pause after two runs and require a policy change. Legacy pauses caused solely by missing GDELT export files recover automatically; a missing quarter-hour export now emits `partial` with `missing_export_404:<file>` and is skipped without an access-block counter. Independent paper containers serialize arXiv requests and wait three seconds before releasing the shared request lock.
 
 ---
@@ -95,8 +96,8 @@ cd /opt/pantheon-collector
 sudo docker compose build collector-worker
 sudo docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config
 
-# Start the unmodified RSSHub container and the HTTPS Caddy bundle server
-sudo docker compose up -d rsshub bundle-server
+# Start the unmodified RSSHub container, the reader of packed raw files and the HTTPS Caddy bundle server
+sudo docker compose up -d rsshub bundle-reader bundle-server
 ```
 
 > **Changing the Caddyfile:** `bundle-server` bind-mounts `Caddyfile` as a single file, which pins the old inode.
@@ -127,6 +128,9 @@ source has exactly one active source timer.
 
 GDELT still fetches only the single latest 15-minute export per run; hourly
 scheduling does not provide backfill or full coverage of all 15-minute exports.
+
+The copy below also installs `pantheon-collector-pack.timer`. Do not enable it here: follow
+"Packing old market bundles", which checks the reader first.
 
 ```bash
 sudo cp /opt/pantheon-collector/systemd/pantheon-collector*.service /etc/systemd/system/
@@ -200,6 +204,76 @@ All spiders, pollers, manifest hashers, HMAC scrubbers, start-up safety checks, 
 PANTHEON_PY="$(python3 scripts/dev/provision_python_distribution.py --print-python)"
 "$PANTHEON_PY" -m pytest -q deploy/collector
 ```
+
+## Packing old market bundles (operator decision 2026-12-22)
+
+Bundles of the 14 market and macro sources in `archive_sources` (`fetch-policy.json`) that are older than 30 days get
+their `raw/` files moved into one `raw.zip`, verified file by file against the manifest before any loose file is
+removed. `manifest.json` and `items.jsonl` stay as they are. Every symbol is kept, expired warrants included. Packed
+bundles are kept 730 days. All other sources keep the 90-day rule.
+
+- **Reading.** URLs do not change. Caddy serves the loose file when there is one, otherwise it asks `bundle-reader`
+  (the worker image running `serve-bundles`, internal network only, read-only) after its own method and token checks.
+  Body, `Content-Type` and `Content-Length` are the same; `ETag`, `Last-Modified` and range requests exist only for
+  loose files (the dev intake uses none of them). If `bundle-reader` is down, packed raw files answer 502.
+- **Job.** `pantheon-collector-pack.timer`, daily 04:30 host time, one hour after the pruner: at most 200 bundles and
+  3600 seconds per run, nice 19 and idle IO. It stops itself on weekdays 14:40-23:05 Taipei and while a close capture
+  runs, and does not start while `bundle-reader` is not running.
+- **Failures.** A bundle that does not verify stays loose, is listed in the job output and makes the unit fail (exit 2).
+  The pruner never deletes an unpacked bundle of a listed source; it reports it as `unpacked_retained_paths`.
+
+**Install on the host (needs its own operator approval; the timer is the switch).** Run from a checkout of the merged
+commit, outside weekdays 14:40-23:05 Taipei. Compare host-local changes to `fetch-policy.json` before copying over them.
+
+```bash
+# 1. Keep the current files and image for rollback, then copy the new files and build
+sudo docker tag pantheon-collector-worker:1.0.0 pantheon-collector-worker:previous
+sudo cp -a /opt/pantheon-collector "/opt/pantheon-collector.before-pack-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo cp -a deploy/collector/. /opt/pantheon-collector/
+cd /opt/pantheon-collector
+sudo docker compose build collector-worker
+sudo docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config
+
+# 2. Start the reader first, then recreate Caddy so that it loads the new Caddyfile
+sudo docker compose up -d bundle-reader
+sudo docker compose up -d --no-deps --force-recreate bundle-server
+
+# 3. Pack one bundle by hand, then read one of its raw files over HTTPS (needs jq). The last command must print OK.
+df -m /var/lib/pantheon-collector
+sudo docker compose run --rm collector-worker --policy-file /app/fetch-policy.json --root-dir /data \
+  pack-bundles --max-bundles 1
+cd /var/lib/pantheon-collector
+PACKED="$(dirname "$(find bundles -name raw.zip | head -n 1)")"
+RAW="$(jq -r '.items[0].raw_path' "$PACKED/manifest.json")"
+SUM="$(jq -r '.items[0].content_sha256' "$PACKED/manifest.json")"
+curl -fsS -H "Authorization: Bearer ${BUNDLE_TOKEN}" "https://${COLLECTOR_DOMAIN}/$PACKED/$RAW" -o /tmp/packed-raw
+echo "$SUM  /tmp/packed-raw" | sha256sum -c -
+
+# 4. Only after OK: install the units, do one full run, then enable the daily timer
+sudo cp /opt/pantheon-collector/systemd/pantheon-collector-pack.* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start pantheon-collector-pack.service
+sudo journalctl -u pantheon-collector-pack.service -n 60 --no-pager
+sudo systemctl enable --now pantheon-collector-pack.timer
+```
+
+If step 3 does not print `OK`, stop: do not enable the timer. The one packed bundle is intact in its `raw.zip`. Record
+from the first run: `packed_count`, `freed_disk_bytes`, `failed_count` with `failures`, and `df -m` before and after.
+`status: stopped` with `bundle_limit` or `time_limit` is normal while the backlog is worked off over several days.
+
+After every later image build also run `sudo docker compose up -d --force-recreate bundle-reader`.
+
+**Turning it off.** `sudo systemctl disable --now pantheon-collector-pack.timer` stops packing. Once anything is packed,
+keep `bundle-reader`, the Caddyfile and `archive_sources` in place: without the first two, packed raw files cannot be
+read, and a pruner without `archive_sources` (also one from an older image) deletes packed bundles after 90 days.
+
+**Runtime budget** (offline measurement on full-size bundles plus the 2026-12-22 host figures; not a host measurement).
+About 55 market bundles and 206 MB of content a day. About 65% of that content is `manifest.json` and `items.jsonl`,
+which stay uncompressed (134 MB a day). The raw part compresses 5.6 to 10.9 times, to about 10 MB of `raw.zip` a day.
+A packed day therefore keeps about 143 MB instead of about 481 MB on disk, and the first catch-up frees about 16 GB.
+**730 days of this is about 115 GB, more than the 78 GB disk**: packing postpones the full disk from February 2027 to
+roughly late summer 2027, it does not remove it. Compressing the two metadata files as well would bring it to about
+30 GB; that changes the bundle layout and needs its own decision.
 
 ## Warrants: collected while listed, skipped and deleted at expiry
 
