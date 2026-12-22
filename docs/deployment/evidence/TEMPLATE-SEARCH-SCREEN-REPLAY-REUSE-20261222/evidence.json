@@ -5,7 +5,7 @@
  "reviewer": "Antigravity2",
  "code_head_sha": "34d7d047c6b99db648836f8ad6cbc710a5c78858",
  "core_code_sha": "c16683f038ed0866e7ab06718c9f678043af14d3",
- "base_sha": "81289e693a5dc5e059f0270f847809ef72633bcc",
+ "base_sha": "3c2aef6d65c08cb85f9d4f59a0bae90b4426d4b0",
  "measurement_base_sha": "4a98f211c6c48e1ddaf0fa5245b6be76158fc43a",
  "sha_note": "base_sha is the origin/dev commit this branch contains and is reviewed against. The equality and timing runs compared core_code_sha with its parent measurement_base_sha. services/registry and services/research have no other change between measurement_base_sha and base_sha, and candidate_pool.py, factor_rule.py and vectorbt_adapter.py are unchanged from core_code_sha to code_head_sha, so the full equality and timing runs were not repeated.",
  "change": "One screened evaluation (run_replication_backtest_protocol) runs inside candidate_pool.screen_reuse_scope. Replays of an equal artifact and market (equality, not identity: each window deep-copies the market) share one _ReuseState: the validated screened rule, member artifacts/lookbacks, each session's candidate pool snapshot, and fr.RuleEvalReuse (validated member rule once per distinct member artifact; per (symbol, session) the final-bar values of signal, long/short/flat entry, exit and strength nodes, or the validation error they raised). Position decisions are replayed per window exactly as before.",
@@ -132,7 +132,7 @@
     ]
    }
   },
-  "recheck_after_harness_fold": "At code_head_sha the committed harness was run once more for alpha101:#12, on a clean export of base_sha and on this branch, in separate processes: both digests equal the ones recorded below (ddbfdfa2...)."
+  "recheck_after_harness_fold": "At code_head_sha the committed harness was run once more for alpha101:#12, on a clean export of dev 81289e693a5dc5e059f0270f847809ef72633bcc and on this branch, in separate processes: both digests equal the ones recorded below (ddbfdfa2...)."
  },
  "acceptance_4_speed": {
   "harness": "measure/timing.py, taskset one CPU each, no profiler, 3 fresh processes per case per side (six concurrent pinned cores 0-5 per side)",
@@ -203,7 +203,7 @@
   }
  },
  "acceptance_7_validation": {
-  "head_sha_tested": "34d7d047c6b99db648836f8ad6cbc710a5c78858 (the commit after it changes only this file)",
+  "head_sha_tested": "34d7d047c6b99db648836f8ad6cbc710a5c78858. Later commits change this file and merge dev 3c2aef6d65, which touches nothing under services/registry or services/research. After the merge the probe tests and the three core test files were run again: 221 passed (probe, test_candidate_pool.py, test_factor_rule.py, vectorbt/test_adapter.py).",
   "commands": [
    "python -m pytest -q -p no:cacheprovider scripts/test_probe_template_search_timing.py -> 8 passed",
    "python -X faulthandler -m pytest -q -p no:cacheprovider -n 4 --dist=loadfile services/registry -> 781 passed, 62 skipped",
@@ -218,6 +218,6 @@
   "Control protocol does not share member signals with the screened protocol (different artifact, own scope); a scope around gate.evaluate_candidate (gate.py) would remove that too.",
   "Each window still deep-copies candidate_pool_market in _slice_prepared_dataset; sharing the reference would save more but changes mutation isolation and is out of scope.",
   "Shared snapshot objects appear by reference in views of several windows; consumers read only (checked: vectorbt_adapter bundle builder, gate).",
-  "Pre-existing test-order dependence: when 45 of the services/research/tests files share xdist workers (-n 9 --dist=loadfile), both tests of test_template_pass_governance_wiring.py end in a setup error (ModuleNotFoundError: approval_decision). A clean export of base_sha gives the same result (701 passed, 117 skipped, 2 errors on both); the file passes in its own process."
+  "Pre-existing test-order dependence: when 45 of the services/research/tests files share xdist workers (-n 9 --dist=loadfile), both tests of test_template_pass_governance_wiring.py end in a setup error (ModuleNotFoundError: approval_decision). A clean export of dev 81289e693a5dc5e059f0270f847809ef72633bcc gives the same result (701 passed, 117 skipped, 2 errors on both); the file passes in its own process."
  ]
 }
