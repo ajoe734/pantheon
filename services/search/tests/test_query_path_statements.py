@@ -474,6 +474,43 @@ def test_rarer_term_reads_only_its_matches_and_at_most_about_one_window(lexical_
     assert [h.id for h in hits] == expected
 
 
+def _lookup_plan(conn: psycopg.Connection, term: str) -> dict[str, Any]:
+    """The plan search_lexical_match_ids itself ran for the retrieval role (auto_explain, not a copy of its SQL)."""
+    messages: list[str] = []
+    handler = lambda diagnostic: messages.append(diagnostic.message_primary)
+    conn.execute("LOAD 'auto_explain'")
+    for name, value in (("log_min_duration", "0"), ("log_analyze", "on"), ("log_buffers", "on"),
+                        ("log_format", "json"), ("log_nested_statements", "on")):
+        conn.execute("SELECT set_config(%s, %s, false)", (f"auto_explain.{name}", value))
+    conn.execute("SELECT set_config('pantheon.current_tenant', %s, false)", (LEX_TENANT,))
+    conn.execute("SET client_min_messages = log")
+    conn.execute("SET ROLE pantheon_retrieval")
+    conn.add_notice_handler(handler)
+    try:
+        conn.execute("SELECT id FROM search_lexical_match_ids(plainto_tsquery('simple', %s)) AS id", (term,)).fetchall()
+    finally:
+        conn.remove_notice_handler(handler)
+        conn.execute("RESET ROLE")
+    logged = [json.loads(m.split("plan:", 1)[1]) for m in messages if "plan:" in m]
+    (plan,) = [entry["Plan"] for entry in logged if "tsv @@ match" in entry["Query Text"]]
+    return plan
+
+
+@pytest.mark.parametrize("term", ["台積電", "冷門詞", "聯電", "舊聞", "不存在"])
+def test_lexical_lookup_uses_the_gin_index_and_never_detoasts_every_active_row(lexical_dsn, term):
+    with psycopg.connect(lexical_dsn, autocommit=True) as conn:
+        plan = _lookup_plan(conn, term)
+        (heap_pages,) = conn.execute(
+            "SELECT pg_relation_size('search_retrieval_index') / current_setting('block_size')::int").fetchone()
+    assert "idx_search_retrieval_tsv" in [n.get("Index Name") for n in _nodes(plan)]
+    (scan,) = [n for n in _nodes(plan) if n.get("Relation Name") == "search_retrieval_index"]
+    assert scan["Node Type"] == "Bitmap Heap Scan" and scan.get("Rows Removed by Index Recheck", 0) == 0
+    assert scan.get("Rows Removed by Filter", 0) == 0  # superseded matches (舊聞) are skipped by index too
+    # Each heap page at most once, new GIN entries not yet merged by vacuum (at most 4 MB = 512 pages)
+    # and a few index pages. Detoasting tsv for all 6,000 active rows takes about 24,000 pages.
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] <= heap_pages + 512 + 60
+
+
 def test_start_adds_the_lexical_access_paths_to_an_existing_schema_once(lexical_dsn):
     backend = pg_retrieval.PostgresRetrievalBackend(lexical_dsn, embedding_engine=_CountingEmbedder())
     with psycopg.connect(lexical_dsn, autocommit=True) as conn:  # the database as the previous release left it

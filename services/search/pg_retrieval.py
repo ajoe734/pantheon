@@ -75,6 +75,9 @@ _PRIMARY_KEY_MIGRATION_SQL = """
 # set means no rows). It returns nothing but ids of the caller's own active rows, newest first; the
 # caller still reads those rows under RLS with the full eligibility filter. More ids than the limit
 # means a common term (and an arbitrary subset of its matches): use the newest-first scan.
+# cpu_tuple_cost: the planner does not count detoasting tsv, so it could pick a btree index alone and
+# filter every active row. At 1000 per fetched row the GIN index is always worth its pages, and it
+# is still combined with an active-row index, which skips the heap pages of superseded matches.
 LEXICAL_RARE_MATCH_LIMIT = 2000
 _LEXICAL_ACCESS_PATH_SQL = f"""
     CREATE INDEX IF NOT EXISTS idx_search_retrieval_active_recent
@@ -84,6 +87,7 @@ _LEXICAL_ACCESS_PATH_SQL = f"""
     SET search_path = pg_catalog, public, pg_temp
     SET enable_seqscan = off
     SET enable_indexscan = off
+    SET cpu_tuple_cost = 1000
     AS $fn$
         SELECT id FROM (
             SELECT id, updated_at FROM search_retrieval_index
