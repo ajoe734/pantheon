@@ -69,6 +69,12 @@
       "result": "558 passed, 6 skipped"
     }
   ],
+  "ci_red_return": {
+    "failure": "PR #9178 head d5a8ccce7f, run 51158248625 attempt 1: Smoke acceptance step 'Run source ingestion tests' hit its 25 minute limit. No test failure was reported.",
+    "cause": "Not this branch. The shard weights in scripts/ci_source_ingestion_test_shards.py are stale, so one shard is overloaded; the step also timed out on dev (run 51138897309) and on other task branches. DEV-FIX-58633D8AD6292628 (PR #9177) owns the fix.",
+    "result": "Attempt 2 on the same head, no code change: every check passed. The step can time out again until PR #9177 merges.",
+    "after_return": "dev merged again; parser, spider and tests unchanged."
+  },
   "test_sample": "Seven rows copied verbatim from the EW page of 2026-12-18, with totalCount set to 7, and the complete empty page of 2026-12-20. The foreign-dealer test uses an altered row, because every official row read had zero foreign-dealer shares.",
   "limits": [
     "An empty page looks the same for a holiday and for a day not yet published. no_data_confirmed is true for both, as in the T86 and price spiders. The caller must not ask for a day before it is published.",
