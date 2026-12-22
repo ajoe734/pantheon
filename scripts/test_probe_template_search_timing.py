@@ -43,8 +43,59 @@ def test_fails_when_median_or_max_exceeds_limit():
 def test_no_runs_or_no_gates_is_not_a_pass():
     assert "no_template_search_runs" in probe.audit(DAY, {})["errors"]
     empty = run("2026-12-23T01:00:00Z", "2026-12-23T01:00:00Z", [], None)
-    errors = probe.audit(DAY, {"r": empty})["errors"]
-    assert {"no_gate_measured": "r"} in errors and "no_gate_seconds" in errors
+    assert probe.audit(DAY, {"r": empty})["errors"] == ["no_gate_seconds"]
+
+
+def reuse_only():
+    # A demand's attempts are cumulative: receipts of its earlier searches ride along with this run's reuse.
+    row = run("2026-12-23T02:00:00Z", "2026-12-23T02:00:05Z",
+              ["2026-12-22T01:00:40Z", "2026-12-23T01:00:40Z"], "2026-12-23T02:00:06Z", reused=[0, 1])
+    for index in (0, 1):  # as stored by the search: a reused receipt has no gate
+        del row["template_search"]["attempts"][f"r{index}"]["gate"]
+    row["template_search"]["attempts"]["undated"] = {"attempt_day": "2026-12-22"}
+    row["template_search"]["templates_attempted"] = 0
+    return row
+
+
+def fresh():
+    row = run("2026-12-23T01:00:00Z", "2026-12-23T01:00:10Z", ["2026-12-23T01:00:50Z"], "2026-12-23T01:01:00Z")
+    row["template_search"]["templates_attempted"] = 1
+    return row
+
+
+def test_mixed_day_of_reuse_and_fresh_evaluation_passes():
+    report = probe.audit(DAY, {"fresh": fresh(), "reuse": reuse_only()})
+    assert report["errors"] == []
+    assert [(r["run_id"], r["gate"], r["gate_to_done"]) for r in report["runs"]] == [
+        ("fresh", [40.0], 10.0), ("reuse", [], None)]
+
+
+def test_day_of_reuse_only_fails_with_no_gate_seconds():
+    assert probe.audit(DAY, {"r": reuse_only()})["errors"] == ["no_gate_seconds"]
+
+
+def test_new_attempt_without_gate_seconds_fails():
+    counted = reuse_only()
+    counted["template_search"]["templates_attempted"] = 1
+    assert {"no_gate_measured": "bad"} in probe.audit(DAY, {"ok": fresh(), "bad": counted})["errors"]
+    # Without the counter, an unreused receipt of this day that carries no gate time is enough.
+    for receipt in ({"attempt_day": "2026-12-23"}, {"gate": {}}):
+        uncounted = reuse_only()
+        del uncounted["template_search"]["templates_attempted"]
+        uncounted["template_search"]["attempts"]["new"] = receipt
+        assert probe.audit(DAY, {"ok": fresh(), "bad": uncounted})["errors"] == [{"no_gate_measured": "bad"}]
+
+
+def test_day_is_run_at_and_falls_back_to_created_at():
+    closed = {"parameters": {"action_type": "template_search"}, "created_at": "2026-12-23T03:00:00Z",
+              "template_search": {"reason": "demand_closed"}}
+    crossed = fresh()
+    crossed["created_at"] = "2026-12-22T23:59:50Z"
+    next_day = run("2026-12-23T23:59:50Z", "2026-12-24T00:00:10Z", ["2026-12-24T00:09:00Z"], None)
+    report = probe.audit(DAY, {"closed": closed, "crossed": crossed, "next_day": next_day})
+    assert [r["run_id"] for r in report["runs"]] == ["closed", "crossed"]
+    assert report["errors"] == []
+    assert probe.audit(date(2026, 12, 22), {"closed": closed, "crossed": crossed})["runs"] == []
 
 
 def test_main_exit_codes(tmp_path, capsys):

@@ -3,8 +3,9 @@
 
 docker compose exec -T research-orchestrator-svc python -B - 2026-12-23 < scripts/probe_template_search_timing.py
 
-Only research_runs.json is opened. No service calls or credentials. For each template_search run created
-on the day it prints, in seconds:
+Only research_runs.json is opened. No service calls or credentials. A run belongs to the UTC day of its
+template_search.run_at, or of created_at when run_at is missing (as in probe_template_search_same_day_reuse.py).
+For each template_search run of the day it prints, in seconds:
 
   start_to_gate  run created_at -> template_search.run_at (queue and set-up before the first backtest)
   gate           one value per freshly evaluated attempt: the attempt's gate.timestamp minus the previous
@@ -12,7 +13,8 @@ on the day it prints, in seconds:
   gate_to_done   the last gate.timestamp -> the run's completed_at (or updated_at)
 
 then the median and maximum gate seconds over the day. Exit 0 only when the median is at most 60 s, the
-maximum at most 150 s, and at least one gate was measured.
+maximum at most 150 s, at least one gate was measured, and every run that evaluated something new has gate
+times. A run that only reused receipts has none and is not an error.
 """
 import argparse
 from datetime import date, datetime, timezone
@@ -37,17 +39,30 @@ def seconds(later, earlier):
     return None if later is None or earlier is None else round((later - earlier).total_seconds(), 3)
 
 
+def evaluated_without_time(day, result):
+    """Whether a run without gate times evaluated something new.
+
+    attempts is the demand's cumulative snapshot, so a dated receipt of an earlier search is no evidence of
+    work in this run: only the run's own counter, or an unreused receipt of this day without a gate time, is.
+    """
+    return (result.get("templates_attempted") or 0) > 0 or any(
+        "reused_from" not in receipt
+        and not (receipt.get("gate") or {}).get("timestamp")
+        and receipt.get("attempt_day") in (None, day.isoformat())
+        for receipt in (result.get("attempts") or {}).values())
+
+
 def audit(day, runs):
     rows, gates, errors = [], [], []
     for run_id in sorted(runs):
         run = runs[run_id]
         if (run.get("parameters") or {}).get("action_type") != "template_search":
             continue
-        created = instant(run.get("created_at"))
-        if created is None or created.date() != day:
-            continue
         result = run.get("template_search") or {}
-        run_at = instant(result.get("run_at"))
+        created, run_at = instant(run.get("created_at")), instant(result.get("run_at"))
+        started = run_at or created
+        if started is None or started.date() != day:
+            continue
         stamps = sorted(
             stamp for receipt in (result.get("attempts") or {}).values()
             if "reused_from" not in receipt
@@ -59,9 +74,9 @@ def audit(day, runs):
             if previous is not None:
                 durations.append(seconds(stamp, previous))
             previous = stamp
-        if not stamps:
+        if not stamps and evaluated_without_time(day, result):
             errors.append({"no_gate_measured": run_id})
-        elif run_at is None:
+        elif stamps and run_at is None:
             errors.append({"gate_without_run_at": run_id})
         gates.extend(durations)
         rows.append({"run_id": run_id, "start_to_gate": seconds(run_at, created), "gate": durations,
