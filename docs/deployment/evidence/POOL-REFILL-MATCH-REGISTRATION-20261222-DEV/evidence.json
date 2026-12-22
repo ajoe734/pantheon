@@ -1,0 +1,19 @@
+{
+  "task_id": "POOL-REFILL-MATCH-REGISTRATION-20261222-DEV",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "original_card": "POOL-REFILL-MATCH-REGISTRATION-20261222",
+  "source_increment": "63823a6e217cbf41e76305c5b12ee4c28ea01f95..76321b06c4ecacb3687761f2b1c12bbfefaafa69, template_demand_search.py only, rebased on origin/dev e66292edce (file identical to 63823a6e21 on dev)",
+  "delivered_files": ["services/research/template_demand_search.py", "services/research/tests/test_template_match_receipts.py"],
+  "change": "A match outcome is derived only from attempts stamped with that match_id at evaluation time (receipt.match_ids). Family-only claiming over merged historical attempts is removed. Decided evaluations are carried in every persisted record by this file (no research_demand.py change).",
+  "reproduced_before_fix": "same-family earlier approval made a new match for another object 'registered'; unbound retry of an old attempt also registered a match",
+  "tests": "test_template_match_receipts.py 9 passed; test_template_demand_search/test_research_demand/test_candidate_registration: 95 passed total, 20 skipped",
+  "bounds": {"match_requests": 8, "match_evaluations_per_demand": 16, "match_ids_per_attempt": 8, "attempts_per_evaluation": 8},
+  "no_storage_write_change": true,
+  "manifest_sync_required": false,
+  "reconnect_notes": [
+    "Original card must not re-apply template_demand_search.py from 76321b06c4; take this merged version.",
+    "research_demand.py MATCH_EVALUATION_LIMIT merge on the original card is now redundant for carry-forward but harmless; keep decision with original card.",
+    "_compact_attempts_copy keeps only listed keys, so match_ids of long-closed compacted attempts are dropped; terminal match_evaluations are kept. Persistence, end-to-end and hosted acceptance remain with the original card."
+  ]
+}
