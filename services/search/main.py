@@ -13,6 +13,7 @@ from typing import Any, Callable, Sequence
 
 from fastapi import Body, FastAPI, Header, HTTPException, Response
 from fastapi.responses import JSONResponse
+from psycopg.errors import QueryCanceled
 from pydantic import BaseModel, Field, model_validator
 
 from services.runtime_auth_inbound import AuthContext, AuthError, validate_request_auth
@@ -1240,6 +1241,9 @@ def create_app(
                 _record_served_query(retrieval_backend, gateway.retrieval_backend, request, response, context, body,
                                      (_clock() - started) * 1000.0)
             return payload
+        except QueryCanceled as exc:
+            # Both retrieval and the evidence point reads use the same read budget.
+            raise HTTPException(status_code=504, detail="search_timeout") from exc
         except SearchCapabilityUnavailableError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except (EvidenceValidationError, SearchPolicyError, ValueError) as exc:
@@ -1300,6 +1304,8 @@ def create_app(
             _refresh_evidence()
             gateway = _build_gateway(durable_repository)
             return gateway.resolve_citation(request, context).to_dict()
+        except QueryCanceled as exc:
+            raise HTTPException(status_code=504, detail="search_timeout") from exc
         except Exception as exc:
             raise HTTPException(status_code=503, detail="search_evidence_repository_unavailable") from exc
 
