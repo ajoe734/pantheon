@@ -2781,3 +2781,165 @@ def test_pantheon_peer_same_relpath_does_not_conflict_with_execute_plans(sandbox
     assert saved["tasks"][0]["status"] == "in_progress"
     assert saved["tasks"][0]["generation"] == 2
     assert saved["blockers"][0]["status"] == "resolved"
+
+
+AGENT_SYNC = "integrations/openclaw/persona_agent_sync.py"
+AGENT_SYNC_TEST = "integrations/openclaw/test_persona_agent_sync.py"
+
+
+def merged_child(key="consumer-DEV-2", **changes):
+    """One completed development child with its own PR, review and landed receipt."""
+    child = awaiting_hosted(key)
+    for field in ("waiting_for", "completion_tracks"):
+        child.pop(field)
+    child["artifacts"] = [AGENT_SYNC, AGENT_SYNC_TEST, child["review_file"]]
+    return child | dict(status="done", terminal_outcome="completed", development_for="consumer") | changes
+
+
+def settlement(sandbox, monkeypatch, *children, additions=(AGENT_SYNC, AGENT_SYNC_TEST), peers=None, requested_at=None):
+    """Archive the children through the native outbox, after the parent's request."""
+    original = ["integrations/openclaw/broker_reader.py"]
+    task, issue, changes = engineering_request(monkeypatch, original, list(additions))
+    issue["created_at"] = requested_at or "2026-01-01T00:00:00Z"
+    if peers is None:
+        peers = [row("open-writer", artifacts=[AGENT_SYNC, AGENT_SYNC_TEST])]
+    journal = sandbox(task, *peers, *children, blockers=[issue])
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q",
+                    "--allow-empty", "-m", "archive base"], check=True, timeout=10)
+    with transaction() as (state, _):
+        for child in children:
+            api.archive_terminal_task_from_state(state, api.get_task(state, child["id"]))
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    assert not {c["id"] for c in children} & {t["id"] for t in saved["tasks"]}
+    assert {c["id"] for c in children} <= saved["archive_receipts"].keys()
+    return journal, task, changes
+
+
+def test_merged_child_settles_request_without_write_grant(sandbox, monkeypatch):
+    journal, task, changes = settlement(sandbox, monkeypatch, merged_child())
+    before = store.load_snapshot(journal)["state"]
+    with transaction() as (state, events):
+        revise(state, changes | {"next": "Sync dev"}, resolve_scope=True)
+        event, = events
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    current = saved["tasks"][0]
+    assert current["artifacts"] == task["artifacts"] and "artifacts" not in event["changes"]
+    assert current["status"] == "in_progress" and "waiting_for" not in current
+    assert current["generation"] == 2 and current["next"] == "Sync dev"
+    assert saved["blockers"][0]["status"] == "resolved"
+    assert saved["tasks"][1:] == before["tasks"][1:]
+    receipt = before["archive_receipts"]["consumer-DEV-2"]
+    assert event["scope_deliveries"] == [
+        dict(path=path, task_id="consumer-DEV-2", task_generation=4, pr=37, head_sha="a" * 40,
+             merge_commit_sha="b" * 40, snapshot_sha256=receipt["snapshot_sha256"])
+        for path in (AGENT_SYNC, AGENT_SYNC_TEST)]
+
+
+def test_settlement_needs_no_next_step(sandbox, monkeypatch):
+    _, task, changes = settlement(sandbox, monkeypatch, merged_child())
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert state["tasks"][0]["artifacts"] == task["artifacts"] and len(events) == 1
+
+
+def test_mixed_request_grants_only_the_undelivered_file(sandbox, monkeypatch):
+    extra = "tests/test_extra.py"
+    _, task, changes = settlement(sandbox, monkeypatch, merged_child(), additions=[AGENT_SYNC, extra])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        assert state["tasks"][0]["artifacts"] == task["artifacts"] + [extra]
+        assert [d["path"] for d in events[0]["scope_deliveries"]] == [AGENT_SYNC]
+
+
+@pytest.mark.parametrize("extra,peers", [
+    ("src/program.py", []),
+    ("scripts/ai_status.py", []),
+    ("services/broker/test_main.py", []),
+    ("tests/test_extra.py", [row("open-writer", artifacts=["tests/test_extra.py"], status="in_progress")]),
+])
+def test_mixed_request_keeps_every_check_for_undelivered_files(sandbox, monkeypatch, extra, peers):
+    journal, _, changes = settlement(sandbox, monkeypatch, merged_child(),
+                                     additions=[AGENT_SYNC, extra], peers=peers)
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("path,value", [
+    ("integration_receipt", None), ("integration_receipt.merge_commit_sha", ""),
+    ("integration_receipt.head_sha", "e" * 40), ("integration_receipt.repository", "another/project"),
+    ("integration_receipt.task_generation", 3), ("generation", 5), ("delivery_binding.task_generation", 3),
+    ("review_binding", None), ("github_review_bridge", None), ("github_review_bridge.decision", "reopen"),
+    ("github_review_bridge.actor", "Codex"), ("operator_acceptance", {"pr": 37}),
+    ("development_for", "another"), ("development_for", None), ("terminal_outcome", "superseded"),
+    ("artifacts", ["integrations/openclaw/", "docs/deployment/evidence/consumer-DEV-2/evidence.json"]),
+    ("artifacts", [AGENT_SYNC_TEST, "docs/deployment/evidence/consumer-DEV-2/evidence.json"]),
+])
+def test_unproven_child_cannot_settle_request(sandbox, monkeypatch, path, value):
+    child = merged_child()
+    fields = path.split(".")
+    record = child
+    for field in fields[:-1]:
+        record = record[field]
+    if value is None:
+        del record[fields[-1]]
+    else:
+        record[fields[-1]] = value
+    journal, _, changes = settlement(sandbox, monkeypatch, child, peers=[])
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("case", ["snapshot", "missing_snapshot", "receipt", "root", "fact", "live_twin", "unarchived"])
+def test_settlement_needs_canonical_archive(sandbox, monkeypatch, case):
+    journal, _, changes = settlement(sandbox, monkeypatch, merged_child(), peers=[])
+    state = store.load_snapshot(journal)["state"]
+    key = "consumer-DEV-2"
+    archive = api.task_archive_module.archive_task_path(key)
+    if case == "snapshot":
+        snapshot = json.loads(archive.read_text())
+        snapshot["task"]["title"] = "Rewritten"
+        archive.write_text(json.dumps(snapshot))
+    elif case == "missing_snapshot":
+        archive.unlink()
+    elif case == "receipt":
+        del state["archive_receipts"][key]
+    elif case == "root":
+        state["archive_receipts"][key]["archive_root"] = "/another/ai-task-archive"
+    elif case == "fact":
+        state["terminal_facts"][key]["generation"] = 5
+    elif case == "live_twin":
+        state["tasks"].append(row(key, artifacts=[]))
+    elif case == "unarchived":
+        del state["archive_receipts"][key], state["terminal_facts"][key]
+        state["tasks"].append(merged_child())
+    store.append_state_commit(journal, state, source="isolated-test")
+    api.STATUS_FILE.write_text(json.dumps(state))
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("requested_at,merged_at", [
+    ("2099-01-01T00:00:00Z", None), ("2026-01-01T00:00:00Z", "2025-12-31T23:59:59Z")])
+def test_delivery_before_the_request_does_not_answer_it(sandbox, monkeypatch, requested_at, merged_at):
+    child = merged_child()
+    if merged_at:
+        child["integration_receipt"]["observed_at"] = merged_at
+    journal, _, changes = settlement(sandbox, monkeypatch, child, peers=[], requested_at=requested_at)
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("case", ["subset", "prose", "manual_hold", "external_acceptance", "sensitive"])
+def test_settlement_keeps_request_and_hold_checks(sandbox, monkeypatch, case):
+    journal, task, changes = settlement(sandbox, monkeypatch, merged_child(), peers=[])
+    state = store.load_snapshot(journal)["state"]
+    if case == "subset":
+        changes["artifacts"].pop()
+    elif case == "prose":
+        issue = state["blockers"][0]
+        issue["message"] = " ".join(issue.pop("requested_artifacts"))
+    elif case in {"manual_hold", "external_acceptance"}:
+        state["tasks"][0][case] = {"check": "hosted"}
+    elif case == "sensitive":
+        state["tasks"][0]["work_class"] = "live"
+    store.append_state_commit(journal, state, source="isolated-test")
+    api.STATUS_FILE.write_text(json.dumps(state))
+    refused(journal, changes, resolve_scope=True)
