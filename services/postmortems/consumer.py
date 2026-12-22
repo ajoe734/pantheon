@@ -41,9 +41,8 @@ class ResolvedIncidentDraftResult:
 class ResolvedIncidentPostmortemDraftConsumer:
     """Create or refresh a draft Postmortem from a resolved IncidentCase."""
 
-    def __init__(self, *, incident_store: IncidentStore, tenant_id: str | None = None) -> None:
+    def __init__(self, *, incident_store: IncidentStore) -> None:
         self._store = incident_store
-        self._tenant_id = (tenant_id or "").strip() or None
 
     def consume(self, payload: Mapping[str, Any]) -> ResolvedIncidentDraftResult:
         incident = self._incident_from_payload(payload)
@@ -52,7 +51,7 @@ class ResolvedIncidentPostmortemDraftConsumer:
                 f"IncidentCase {incident.incident_id!r} is not resolved or closed"
             )
 
-        draft = build_postmortem_draft_from_incident(incident, tenant_id=self._tenant_id)
+        draft = build_postmortem_draft_from_incident(incident)
         existing = self._store.find_postmortem_for_incident(incident.incident_id)
         if existing is None:
             try:
@@ -101,7 +100,6 @@ def build_postmortem_draft_from_incident(
     incident: IncidentCase,
     *,
     created_at: str | None = None,
-    tenant_id: str | None = None,
 ) -> Postmortem:
     """Build the canonical draft content for a resolved IncidentCase."""
     created = created_at or _utc_now()
@@ -162,7 +160,6 @@ def build_postmortem_draft_from_incident(
         incident_cluster_id=incident.incident_cluster_id,
         incident_evidence_summary=incident.evidence_summary,
         lineage_ref=incident.lineage_ref,
-        tenant_id=tenant_id,
     )
 
 

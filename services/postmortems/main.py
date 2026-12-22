@@ -63,6 +63,7 @@ match the referenced IncidentCase.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import secrets
@@ -536,7 +537,7 @@ def consume_resolved_incident(
     draft_tenant = _write_tenant(authorization, x_tenant_id) or (
         os.getenv("POSTMORTEMS_DEFAULT_TENANT_ID", "").strip() or None
     )
-    consumer = ResolvedIncidentPostmortemDraftConsumer(incident_store=store, tenant_id=draft_tenant)
+    consumer = ResolvedIncidentPostmortemDraftConsumer(incident_store=store)
     try:
         result = consumer.consume(body)
     except PostmortemDraftConsumerRetryableError as exc:
@@ -554,6 +555,18 @@ def consume_resolved_incident(
 
     if not result.created:
         response.status_code = 200
+    if draft_tenant and result.postmortem.tenant_id is None and result.postmortem.status == PostmortemStatus.DRAFT.value:
+        # Stamp an unstamped draft so tenant-scoped reads can see it (drafts are the only mutable state).
+        try:
+            stamped = store.update_postmortem_draft(
+                dataclasses.replace(result.postmortem, tenant_id=draft_tenant),
+                expected_snapshot=result.postmortem.to_dict(),
+            )
+        except (IncidentConcurrencyError, IncidentError) as exc:
+            if event is not None and reservation is not None:
+                inbox_store.release_reservation(event, reservation)
+            raise HTTPException(status_code=503, detail="postmortem tenant stamp awaiting retry") from exc
+        result = dataclasses.replace(result, postmortem=stamped)
 
     if event is not None:
         try:

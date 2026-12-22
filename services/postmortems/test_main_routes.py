@@ -1010,3 +1010,15 @@ def test_read_auth_required_refuses_anonymous_reads(strict_auth, monkeypatch):
     assert client.get("/api/postmortems").status_code == 401
     assert client.get("/api/postmortems/pm-legacy").status_code == 401
     assert client.get("/api/postmortems", headers=_tenant_headers("tenant-a")).status_code == 200
+
+
+def test_consumed_resolved_incident_draft_is_stamped_with_the_configured_tenant(strict_auth, monkeypatch):
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", "tenant-a")
+    _seed_incident("inc-consume", status=IncidentStatus.RESOLVED.value,
+                   resolved_at="2026-12-22T00:00:00Z")
+    r = client.post("/api/postmortems/consume-resolved-incident", json={"incident_id": "inc-consume"})
+    assert r.status_code == 201, r.text
+    assert r.json()["tenant_id"] == "tenant-a"
+    pm_id = r.json()["postmortem_id"]
+    assert client.get(f"/api/postmortems/{pm_id}", headers=_tenant_headers("tenant-a")).status_code == 200
+    assert client.get(f"/api/postmortems/{pm_id}", headers=_tenant_headers("tenant-b")).status_code == 404

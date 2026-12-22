@@ -1,0 +1,48 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+  "manifest_sync_required": false,
+  "storage_manifest_note": "No new store, path or volume. Postmortem records gain one optional tenant_id field inside the existing incident/postmortem payload; no new runtime budget.",
+  "product_changes": {
+    "research": {
+      "GET /api/research-orchestrator/tasks": "With a verified bearer + X-Tenant-Id returns only that tenant's stamped tasks; headers X-Total-Count (tenant rows), X-Export-Total-Count (pre-filter source rows), X-Excluded-Unscoped-Count (unstamped rows). Anonymous call keeps the legacy bare list and exposes no counts.",
+      "GET /api/research-orchestrator/runs": "Same contract for the unpaged export read; a run belongs to its task's tenant and a disagreeing own stamp fails closed (503).",
+      "GET /api/research-orchestrator/alpha-replication/entries": "Already tenant-scoped with X-Total-Count; unchanged.",
+      "persona directory": "PersonaDirectorySnapshot.total = independent count of the tenant's own persona records (catalog defaults excluded)."
+    },
+    "postmortems": {
+      "reads": "GET list / by id / operator-payload / by incident: a verified bearer scopes to the X-Tenant-Id (must be within token tenant claims); other tenants' and unstamped legacy rows are invisible (404 / empty). Responses carry tenant_id (page body, rows, X-Tenant-Id header) and X-Total-Count is the tenant total.",
+      "writes_stamp": "POST /api/postmortems stamps the verified writer tenant; consume-resolved-incident stamps the verified writer or POSTMORTEMS_DEFAULT_TENANT_ID (incidents carry no tenant).",
+      "anonymous": "Anonymous reads keep legacy unscoped behavior unless POSTMORTEMS_READ_AUTH=required, which refuses them (401). A bare X-Tenant-Id never scopes or attests anything."
+    },
+    "capture": "scripts/build_research_alpha_owner_export.py --collect-url reads the three Research owner sources inside the served BFF image (token on stdin only), requires matching server totals, reduces and prints the DEV-3 export; scripts/dev_acceptance_stage.py uses it when RESEARCH_ALPHA_OWNER_CAPTURE is unset and the Research read URL and token are configured. RESEARCH_ALPHA_OWNER_CAPTURE (a pre-captured VM file) remains supported.",
+    "evolution": "No code change: authenticate_tenant token mode already scopes /api/evolution; the recount verifier already sends Authorization and X-Tenant-Id."
+  },
+  "operator_required_configuration": {
+    "note": "Names and scopes only. The worker created and printed no credential. All are read-only and tenant-bound; none reuses another service's credential. Set on the GitHub environment dev.",
+    "variables": [
+      {"name": "RESEARCH_ALPHA_OWNER_TENANT_ID", "state": "already set", "scope": "tenant alias the viewer token must belong to"},
+      {"name": "RESEARCH_OWNER_READ_URL", "scope": "Research service base URL reachable from the operator-bff container (http://host:port)"},
+      {"name": "EVOLUTION_RECOUNT_OWNER_URL", "scope": "Evolution service base URL reachable from the runner path used by the recount probe"},
+      {"name": "EVOLUTION_RECOUNT_POSTMORTEMS_URL", "scope": "Postmortems service base URL reachable from the same path"}
+    ],
+    "secrets": [
+      {"name": "RESEARCH_OWNER_READ_TOKEN", "scope": "Research service only: read role on GET tasks, runs and alpha-replication/entries for the single tenant RESEARCH_ALPHA_OWNER_TENANT_ID (viewer or read-only service role; no retry, cancel or write role)"},
+      {"name": "EVOLUTION_RECOUNT_OWNER_TOKEN", "scope": "Evolution service only: EVOLUTION_AUTH_TOKEN-mode bearer, GET /api/evolution/* for the same single tenant (EVOLUTION_AUTH_ALLOWED_TENANTS must list it; no wildcard)"},
+      {"name": "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN", "scope": "Postmortems service only: bearer valid under PANTHEON_POSTMORTEMS_* auth with a read role, claimed tenant = the same single tenant"}
+    ],
+    "optional_hardening": "Set POSTMORTEMS_READ_AUTH=required and POSTMORTEMS_DEFAULT_TENANT_ID=<tenant> on the postmortems service after in-cluster callers (persona learning bridge, BFF lifecycle port) send bearer tokens. Not changed here; deployment is out of scope."
+  },
+  "tests": {
+    "research": "services/research/tests/test_research_orchestrator_http_service.py::test_tenant_scoped_task_and_run_reads_carry_independent_totals",
+    "persona_total": "services/control-plane/bff/tests/test_persona_directory_ledger_reuse.py",
+    "postmortems": "services/postmortems/test_main_routes.py (tenant isolation, read-auth required, consume stamp); services/incident/test_incident.py (index tenant filter)",
+    "capture": "scripts/test_build_research_alpha_owner_export.py (collect_reads fail-closed, scoped capture); scripts/test_dev_acceptance_stage.py (stdin-only token, unconfigured, invalid); scripts/test_acceptance_workflows_truthful.py"
+  },
+  "known_limits": [
+    "Persona directory rows are not collected by the Research capture: a hosted tenant with rapid_eval tasks makes the builder fail closed (personas.missing_lineage) until a persona directory read is wired.",
+    "Anonymous in-cluster Postmortems and Research reads remain unscoped by default for existing callers.",
+    "services/incident/test_pg_store_integration.py needs a live Postgres and was not run; the Postgres index projection gained a tenant_id column in the same order as its field tuple.",
+    "RC2 evolution/research register row was not edited (docs/operations/problem-register.md is outside this task's scoped artifacts).",
+    "Acceptance 5 (hosted evolution-research-owner-readback green) is for the coordinator after operator configuration and deployment."
+  ]
+}

@@ -403,3 +403,75 @@ exec "$@"
     assert statuses == expected, row
     assert row["exit_code"] == (0 if case == "match" else 1)
     assert verdict["acceptance"] == ("passed" if case == "match" else "failed")
+
+
+def test_tenant_scoped_capture_reports_its_own_unscoped_count(raw):
+    """A collector reading the tenant-scoped owner API cannot see unstamped rows; it reports their count."""
+    tenant = raw["tasks"]["tenant_id"]
+    tasks = raw["tasks"]
+    tasks["body"] = [r for r in tasks["body"] if r.get("task_id") not in ("unscoped", "external")]
+    tasks.update(total=len(tasks["body"]), export_total=len(tasks["body"]), excluded_unscoped_count=3)
+    runs = raw["runs"]
+    runs["body"] = [r for r in runs["body"] if r["run_id"] != "outside"]
+    runs.update(total=len(runs["body"]), export_total=len(runs["body"]))
+    out = builder.build_export(raw, tenant)
+    assert out["tasks"]["excluded_unscoped_count"] == 3
+    assert all(r.get("tenant_id") in (None, tenant) for r in out["tasks"]["body"])
+    tasks["excluded_unscoped_count"] = -1
+    with pytest.raises(ValueError):
+        builder.build_export(raw, tenant)
+
+
+def _scoped_fetch(raw):
+    tenant = raw["tasks"]["tenant_id"]
+    served = {builder.SOURCES[n]: raw[n] for n in ("tasks", "runs", "entries")}
+    seen = []
+
+    def fetch(url, token, requested_tenant):
+        path = url[len("https://research.internal"):]
+        seen.append((path, token, requested_tenant))
+        capture = served[path]
+        body = [r for r in capture["body"] if r.get("tenant_id") in (None, tenant)
+                and r.get("task_id") not in ("unscoped", "external") and r.get("run_id") != "outside"]
+        headers = {"X-Total-Count": str(len(body)), "X-Excluded-Unscoped-Count": "1"}
+        return 200, headers, body
+
+    return fetch, seen
+
+
+def test_collect_reads_builds_the_capture_from_scoped_owner_reads(raw):
+    tenant = raw["tasks"]["tenant_id"]
+    fetch, seen = _scoped_fetch(raw)
+    reads = builder.collect_reads("https://research.internal/", "read-token", tenant, fetch=fetch)
+    assert {p for p, *_ in seen} == set(builder.SOURCES[n] for n in ("tasks", "runs", "entries"))
+    assert {(t, x) for _, t, x in seen} == {("read-token", tenant)}
+    assert reads["tasks"]["export_total"] == reads["tasks"]["total"] == len(reads["tasks"]["body"])
+    assert reads["tasks"]["excluded_unscoped_count"] == 1
+    reads["personas"] = raw["personas"]
+    assert builder.build_export(reads, tenant)["tasks"]["excluded_unscoped_count"] == 1
+
+
+@pytest.mark.parametrize("fault", ["no_total_header", "wrong_total", "bad_status", "no_excluded", "bad_url", "bad_token"])
+def test_collect_reads_fails_closed(raw, fault):
+    tenant = raw["tasks"]["tenant_id"]
+    fetch, _ = _scoped_fetch(raw)
+    url, token = "https://research.internal", "read-token"
+
+    def faulty(u, t, x):
+        status, headers, body = fetch(u, t, x)
+        if fault == "no_total_header":
+            headers.pop("X-Total-Count")
+        elif fault == "wrong_total":
+            headers["X-Total-Count"] = str(len(body) + 1)
+        elif fault == "bad_status":
+            status = 204
+        elif fault == "no_excluded":
+            headers.pop("X-Excluded-Unscoped-Count")
+        return status, headers, body
+
+    if fault == "bad_url":
+        url = "file:///etc/passwd"
+    if fault == "bad_token":
+        token = ""
+    with pytest.raises(ValueError):
+        builder.collect_reads(url, token, tenant, fetch=faulty)
