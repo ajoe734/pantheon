@@ -16,6 +16,7 @@ from services.registry.regime.evaluator import input_digest, session_complete
 from services.research.regime.features import TAIEX_ENTITY, load_governed_observations, read_series
 from services.source_ingestion import candidate_pool_market_feed as feed
 from services.source_ingestion.connectors import collector_bundle as cb
+from services.source_ingestion.feature_catalogue import read_feature_series
 from services.source_ingestion.market_data_storage import MarketDataStorageWriter, measure_stored_history_depth
 from services.source_ingestion.pipeline import collector_market_bundle_records
 from services.source_ingestion.tests import test_collector_bundle_connector as fixtures
@@ -296,24 +297,49 @@ def test_candidate_pool_reader_never_serves_an_index_row_before_its_publication(
     assert {o["available_time"][10:] for o in series} == {"T10:00:00Z"}
 
 
-def test_no_catalogue_reader_can_serve_the_collector_t86_rows_yet(hosted_shape):
-    """Not a success: the corrected rows are stored, but the reader does not know the collector's field names.
+def flows(root: Path, decision: str) -> list[int]:
+    """Values the catalogue serves per collector field, all symbols and days, at ``decision``."""
+    observed = feed._read_observations(feed._partitions(root, T86), "tw_institutional_flows")
+    fields = ("foreign_net_shares", "trust_net_shares", "dealer_net_shares")
+    return [sum(len(read_feature_series(series, "tw_institutional_flows", field, decision_time=decision))
+                for key, series in observed.items() if key.startswith(field + "\x00")) for field in fields]
 
-    When feature_catalogue.py maps them this test fails, and the reader must then use the stored 20:00 and not its
-    18:00 default, which would be two hours before the publication.
-    """
+
+def test_t86_rows_are_hidden_before_2000_taipei_and_visible_from_2000_after_the_correction(hosted_shape):
     root, _ = hosted_shape
+    first, second = T86_DAYS
+    late = "2026-11-11T11:59:59Z"  # one second before the capture time of the old version
+    assert flows(root, late) == [0, 0, 0]
+    now = flows(root, "2027-01-01T00:00:00Z")
     apply(root)
-    paths = feed._partitions(root, T86)
-    assert any(p.name.startswith(pv.VERSION) for p in paths)
-    rows = [r for p in paths if p.name.startswith(pv.VERSION) for r in feed._iter_normalized_rows(p)]
-    assert len(rows) == 2698
-    assert {r["metadata"]["available_time"] for r in rows} == {f"{d}T12:00:00Z" for d in T86_DAYS}
-    for dataset in ("tw_institutional_flows", "tpex_institutional_flows"):  # sector features read the first one
-        assert feed._read_observations(paths, dataset) == {}
+    assert flows(root, f"{first}T18:00:00+08:00") == flows(root, f"{first}T19:59:59+08:00") == [0, 0, 0]
+    assert flows(root, f"{first}T20:00:00+08:00") == [1349, 1349, 1349]
+    assert flows(root, f"{second}T19:59:59+08:00") == [1349, 1349, 1349]
+    assert flows(root, f"{second}T20:00:00+08:00") == flows(root, late) == [2698, 2698, 2698]
+    # With both versions stored a day still counts once, and the current read does not change.
+    assert flows(root, "2027-01-01T00:00:00Z") == now == [2698, 2698, 2698]
+    # The market-level series accepts only the official row format: it serves none of these rows.
     observations, notes = load_governed_observations(root)
     assert notes["tw_market_institutional_flows"]["rows"] == 0
     assert not [o for o in observations if "institutional" in o["dataset"]]
+
+
+def test_candidate_pool_market_does_not_find_the_t86_rows_under_the_catalogue_name(hosted_shape):
+    """Not a success: the pool builder looks in normalized/tw_institutional_flows, the rows are in tw_institutional_flow.
+
+    It reports needs_data, so nothing is served early. Replace this test when the builder maps the name.
+    """
+    root, _ = hosted_shape
+    apply(root)
+    bar = {"date": "2024-11-13", "symbol_canonical": "2330.TW", "close": 1000.0, "volume": 1,
+           "available_time": "2024-11-13T06:30:00Z"}
+    path = root / "normalized" / "tw_price_daily" / "date=2024-11-13" / "run-p.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"dataset": "tw_price_daily", "metadata": {"normalized_row": bar}}) + "\n")
+    assert feed._partitions(root, T86)
+    with pytest.raises(feed.CandidatePoolMarketNeedsData, match="tw_institutional_flows has no stored partitions"):
+        feed.build_candidate_pool_market(
+            root, [{"name": "foreign", "dataset": "tw_institutional_flows", "field": "foreign_net_shares"}])
 
 
 def test_keyed_reader_mode_keeps_the_capture_time(hosted_shape, monkeypatch):
