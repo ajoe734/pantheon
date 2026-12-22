@@ -870,8 +870,9 @@ def test_backfilled_market_rows_use_their_own_trade_date_as_event_time(tmp_path,
         assert all(r.metadata["available_time"] == r.metadata["event_time"] for r in records)
         assert all(r.metadata["collector_capture_time"] == FETCHED for r in records)
     else:
-        assert all(r.metadata["available_time"] == FETCHED for r in records)
-        assert all("collector_capture_time" not in r.metadata for r in records)
+        # T86 with block trades is produced at 20:00 Taipei (TWSE e-shop), later than the collector's 16:30 label.
+        assert [r.metadata["available_time"] for r in records] == ["2024-11-12T12:00:00Z", "2025-03-04T12:00:00Z"]
+        assert all(r.metadata["collector_capture_time"] == FETCHED for r in records)
     assert [r.metadata["trade_date"] for r in records] == ["2024-11-12", "2025-03-04"]
 
 
@@ -4357,3 +4358,38 @@ def test_news_item_availability_stays_the_capture_time(tmp_path):
     assert records
     assert all(r.metadata["available_time"] == FETCHED != r.metadata["event_time"] for r in records)
     assert all("collector_capture_time" not in r.metadata for r in records)
+
+
+# SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222: index closes and TWSE T86 are available from publication.
+@pytest.mark.parametrize("source_id,dataset,event,capture,available", [
+    ("collector-tw-twse-index-breadth", "tw_index_daily", "06:30", "2026-11-15T01:00", "2025-01-02T06:30"),
+    ("collector-tw-twse-taiex-history", "tw_index_daily", "05:45", "2026-11-15T01:00", "2025-01-02T06:00"),
+    ("collector-tw-twse-taiex-history", "tw_index_daily", "05:45", "2025-01-02T05:45", "2025-01-02T05:45"),
+    ("collector-tw-twse-t86", "tw_institutional_flow", "08:30", "2026-11-11T09:00", "2025-01-02T12:00"),
+    ("collector-tw-twse-t86", "tw_institutional_flow", "08:30", "2025-01-02T09:00", "2025-01-02T09:00"),
+    ("collector-tw-twse-t86", "tw_institutional_flow", "05:00", "2026-11-11T09:00", None),  # before the close
+    ("collector-tw-twse-t86", "tw_institutional_flow", "08:30", "2025-01-02T08:00", None),  # after the capture
+    ("collector-tw-twse-t86", "tw_index_daily", "08:30", "2026-11-11T09:00", None),  # not this source's dataset
+    ("collector-tw-twse-index-breadth", "tw_market_breadth_daily", "06:30", "2026-11-15T01:00", None),
+])
+def test_publication_available_time_is_never_before_the_official_time_nor_after_the_fetch(
+        source_id, dataset, event, capture, available):
+    from services.source_ingestion.connectors.collector_bundle import publication_available_time
+
+    def utc(text):
+        return datetime.fromisoformat(text + ":00+00:00")
+
+    got = publication_available_time(source_id, dataset, "2025-01-02", utc(f"2025-01-02T{event}"), utc(capture))
+    assert got == (utc(available) if available else None)
+
+
+def test_index_rows_take_publication_time_and_breadth_rows_keep_the_capture_time(tmp_path, monkeypatch):
+    files = regime_collector_files(tmp_path / "real")
+    records = [r for s in _REGIME_SOURCES for r in pull_regime_records(files, tmp_path, monkeypatch, s)[1]]
+    index = [r.metadata for r in records if r.metadata["dataset"] == "tw_index_daily"]
+    breadth = [r.metadata for r in records if r.metadata["dataset"] == "tw_market_breadth_daily"]
+    assert len(index) == 71 and len(breadth) == 1
+    for md in index:
+        assert md["available_time"] == md["event_time"] == f"{md['trade_date']}T06:30:00Z"
+        assert md["available_time"] < md["collector_capture_time"]
+    assert "collector_capture_time" not in breadth[0] and breadth[0]["available_time"] > breadth[0]["event_time"]
