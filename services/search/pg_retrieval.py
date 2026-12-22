@@ -1257,18 +1257,27 @@ class PostgresRetrievalBackend:
             params["lex_weight"] = 1.0
             params["sem_weight"] = 1.0
             params["candidate_limit"] = max(60, actual_top_k * 5)
+            # A broad term can match thousands of large, toasted vectors. Rank a
+            # recent, deterministic window of eligible matches, oversampling the
+            # RRF leg so lexical relevance can still beat recency within it.
+            params["lexical_window"] = min(1000, 4 * params["candidate_limit"])
             sql = f"""
-            WITH lexical_raw AS (
-                SELECT id,
-                       ts_rank_cd(tsv, {tsquery_sql}) AS lex_score
+            WITH lexical_candidates AS MATERIALIZED (
+                SELECT id, updated_at, tsv
                 FROM search_retrieval_index
                 WHERE {where_clause}
                   AND tsv @@ {tsquery_sql}
-                ORDER BY lex_score DESC, updated_at DESC
+                ORDER BY updated_at DESC, id
+                LIMIT %(lexical_window)s
+            ),
+            lexical_raw AS (
+                SELECT id, updated_at, ts_rank_cd(tsv, {tsquery_sql}) AS lex_score
+                FROM lexical_candidates
+                ORDER BY lex_score DESC, updated_at DESC, id
                 LIMIT %(candidate_limit)s
             ),
             lexical AS (
-                SELECT id, lex_score, ROW_NUMBER() OVER (ORDER BY lex_score DESC) AS lex_rank
+                SELECT id, lex_score, ROW_NUMBER() OVER (ORDER BY lex_score DESC, updated_at DESC, id) AS lex_rank
                 FROM lexical_raw
             ),
             semantic_raw AS (

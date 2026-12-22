@@ -209,12 +209,14 @@ def _native_v3_enabled_for_revision(
     """True when a derived profile must keep the P0-C v3 native tools (grant/revoke/rollback transitions).
 
     Honors the single rollback switch; otherwise v3 survives when the persona is enrolled or the
-    source revision already carried the full native tool set / native revision prefix.
+    source revision already carried the full native tool set.
     """
     if persona_native_v3_rollback_active():
         return False
     if persona_native_v3_enabled_for_persona(persona_id, persona):
         return True
+    if persona and (persona.get("metadata") or {}).get("native_tool_profile_v3_enabled") is False:
+        return False
     if not isinstance(revision, Mapping):
         return False
     allowed = {str(t) for t in (revision.get("allowed_tools") or [])}
@@ -1234,7 +1236,9 @@ class PersistentToolProfileRevisionOwner:
                 try:
                     new_profile = build_governed_persona_tool_profile(
                         extra_granted_tools=extra_tools,
-                        enable_native_search_and_subagent=_native_v3_enabled_for_revision(base_rev, persona_id),
+                        enable_native_search_and_subagent=_native_v3_enabled_for_revision(
+                            base_rev, persona_id, cur.model_dump(mode="json"),
+                        ),
                     )
                 except ValueError as exc:
                     raise ToolProfileRevisionError("profile_validation_failed", 422, str(exc)) from exc
@@ -1561,7 +1565,9 @@ class PersistentToolProfileRevisionOwner:
                 try:
                     new_profile = build_governed_persona_tool_profile(
                         extra_granted_tools=extra_tools,
-                        enable_native_search_and_subagent=_native_v3_enabled_for_revision(base_rev, persona_id),
+                        enable_native_search_and_subagent=_native_v3_enabled_for_revision(
+                            base_rev, persona_id, cur.model_dump(mode="json"),
+                        ),
                     )
                 except ValueError as exc:
                     raise ToolProfileRevisionError("profile_validation_failed", 422, str(exc)) from exc
@@ -2018,7 +2024,9 @@ class PersistentToolProfileRevisionOwner:
             safe_grants[clean_tool] = copy.deepcopy(dict(pin))
         fallback_profile = build_governed_persona_tool_profile(
             extra_granted_tools=sorted(safe_grants.keys()),
-            enable_native_search_and_subagent=_native_v3_enabled_for_revision(active_revision, persona_id),
+            enable_native_search_and_subagent=_native_v3_enabled_for_revision(
+                active_revision, persona_id, persona.model_dump(mode="json"),
+            ),
         )
         fallback_digest = persona_tool_profile_config_digest(fallback_profile)
         fallback_rev_id = f"{cur_rev_id}:quarantine:{fallback_digest[:12]}"
@@ -2643,7 +2651,7 @@ class PersistentToolProfileRevisionOwner:
         extra_exclude_tools: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Retry and verify snapshot, Gateway rollback/sync, and revoked P1 requests for an active revision."""
-        persona = self.personas.get(persona_id)
+        persona = self._require_ordinary_active_persona(persona_id, tenant_id)
         state = self._ensure_state_dict(persona)
         cur_active = _find_revision(state, state.get("active_revision"))
         if cur_active is None:
@@ -2654,7 +2662,11 @@ class PersistentToolProfileRevisionOwner:
             state=state,
             revision=cur_active,
         )
-        if not force and not needs_repair:
+        # A verified Gateway receipt and matching snapshot can both describe
+        # the old v2 profile. Rebuild through the same live grant checks and CAS.
+        if not force and not needs_repair and not self._active_revision_has_invalid_grants_local(
+            persona_id=persona_id, tenant_id=tenant_id, state=state, revision=cur_active, now_dt=self.now(),
+        ):
             return {
                 "gateway_sync_status": "synced" if _is_revision_gateway_verified(cur_active) else "not_needed",
                 "active_revision": cur_active["revision_id"],
@@ -2889,9 +2901,12 @@ class PersistentToolProfileRevisionOwner:
                 return True
         expected_profile = build_governed_persona_tool_profile(
             extra_granted_tools=sorted(grants.keys()),
-            enable_native_search_and_subagent=_native_v3_enabled_for_revision(revision, persona_id),
+            enable_native_search_and_subagent=_native_v3_enabled_for_revision(
+                revision, persona_id, self.personas.get(persona_id).model_dump(mode="json"),
+            ),
         )
-        if set(revision.get("allowed_tools") or []) != set(expected_profile["allow"]):
+        if (set(revision.get("allowed_tools") or []) != set(expected_profile["allow"])
+                or revision.get("tool_search") != expected_profile.get("toolSearch")):
             return True
         if check_governance and grants:
             _, newly_revoked_map, extra_excluded_decisions, _ = self._verify_surviving_grants_live(
@@ -5142,7 +5157,9 @@ class PersistentToolProfileRevisionOwner:
                         )
                         safe_profile = build_governed_persona_tool_profile(
                             extra_granted_tools=sorted(surviving_grants.keys()),
-                            enable_native_search_and_subagent=_native_v3_enabled_for_revision(prev_active_rev, persona_id),
+                            enable_native_search_and_subagent=_native_v3_enabled_for_revision(
+                                prev_active_rev, persona_id, cur.model_dump(mode="json"),
+                            ),
                         )
                         raw_prev_grants = (
                             dict(prev_active_rev.get("active_grants") or {})
@@ -5153,6 +5170,7 @@ class PersistentToolProfileRevisionOwner:
                         prev_rev_stale = (
                             surviving_grants != raw_prev_grants
                             or set(prev_allowed) != set(safe_profile["allow"])
+                            or prev_active_rev.get("tool_search") != safe_profile.get("toolSearch")
                         )
                         if active_affected or prev_rev_stale:
                             if prev_rev_stale and prev_active_rev.get("state") == "effective":
@@ -6403,7 +6421,9 @@ class PersistentToolProfileRevisionOwner:
                 )
                 safe_profile = build_governed_persona_tool_profile(
                     extra_granted_tools=sorted(surviving_grants.keys()),
-                    enable_native_search_and_subagent=_native_v3_enabled_for_revision(target, persona_id),
+                    enable_native_search_and_subagent=_native_v3_enabled_for_revision(
+                        target, persona_id, cur.model_dump(mode="json"),
+                    ),
                 )
                 prev_allowed = list((prev_active_rev or {}).get("allowed_tools") or [])
                 prev_gs = (

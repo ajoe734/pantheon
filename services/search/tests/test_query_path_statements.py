@@ -241,6 +241,8 @@ def _case_query(client, monkeypatch, case_reader, decision, *, tenant=TENANT):
         assert body["source_types"] == list(cf.CASE_FILE_SEARCH_SOURCE_TYPES)
         assert body["access_context"]["tenant_id"] == body["workspace_id"] == tenant
         response = client.post(request.selector, content=request.data, headers=dict(request.header_items()))
+        if response.status_code == 504:
+            assert response.json() == {"detail": "search_timeout"}
         statuses.append(response.status_code)
         stream = io.BytesIO(response.content)
         if response.is_error:
@@ -295,10 +297,27 @@ def test_case_search_outcomes(stack, case_reader, monkeypatch, decision, outcome
         assert not backend.search_calls and not table.statements
     else:
         failure.assert_called_once()
-    assert status == {"foreign": 403, "capability": 501, "log": 501, "schema": 503}.get(outcome, 500)
+    assert status == {"foreign": 403, "capability": 501, "log": 501, "schema": 503,
+                      "retrieval": 504, "evidence": 504}[outcome]
     assert group["status"] == "unavailable" and not group["items"]
-    reason = "http_503:timeout" if outcome == "schema" else f"http_{status}"
+    reason = {503: "http_503:timeout", 504: "owner_timeout:http_504"}.get(status, f"http_{status}")
     assert group["unavailable"] == [{"owner": "search_gateway", "reason": reason}]
+
+
+def test_exact_citation_cancellation_is_a_timeout(stack, case_reader, monkeypatch):
+    _, backend, build, _ = stack
+    failure = Mock(side_effect=psycopg.errors.QueryCanceled("private database details"))
+    monkeypatch.setattr(pg_store.PostgresStreamingEvidenceRepository, "_query", failure)
+    with build() as client:
+        response = client.post(
+            "/api/search/v2/citations/resolve",
+            headers={"Authorization": f"Bearer {case_reader.search.token}"},
+            json={"knowledge_object_id": "news-2330-1", "evidence_bundle_id": "b-news-2330-1",
+                  "access_context": _body()["access_context"], "persona_id": "p1", "workspace_id": TENANT},
+        )
+    failure.assert_called_once()
+    assert response.status_code == 504 and response.json() == {"detail": "search_timeout"}
+    assert not backend.search_calls and not backend.recorded
 
 
 def test_case_search_with_pgvector_and_streaming_evidence(pgvector_dsn, tmp_path, monkeypatch, case_reader):

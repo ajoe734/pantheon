@@ -389,6 +389,8 @@ def _parse_iso_instant(raw: Any) -> datetime | None:
 def _extract_effective_profile_grants(
     persona: Mapping[str, Any],
     now: datetime,
+    *,
+    daily_v3: bool = False,
 ) -> dict[str, Any]:
     """Read ONLY effective (synced & verified) Governance-backed grants from persona.metadata.tool_profile_state.
 
@@ -430,6 +432,16 @@ def _extract_effective_profile_grants(
     effective_grant_pins: dict[str, dict[str, Any]] = {}
     revoked_or_expired_tools: set[str] = set()
 
+    # A profile diff can include a v2/v3 baseline change alongside a grant.
+    # Only discount that change when the current effective profile independently
+    # supplies the same tools. Explicit pins and active revocations still win.
+    baseline = set()
+    if daily_v3 and active_rev and active_rev.get("state") == "effective":
+        from integrations.openclaw.persona_agent_sync import unpinned_v3_baseline
+
+        baseline = unpinned_v3_baseline(active_rev)
+        by_id = {r["revision_id"]: r for r in revisions if isinstance(r, Mapping) and r.get("revision_id")}
+
     # Collect tools from any revoked, replaced, or rolled-back revisions so old sessions lose them immediately.
     for rev in revisions:
         if not isinstance(rev, Mapping):
@@ -438,8 +450,15 @@ def _extract_effective_profile_grants(
         binding = rev.get("grant_binding") if isinstance(rev.get("grant_binding"), Mapping) else {}
         bid = str(binding.get("decision_id") or "").strip()
         delta = rev.get("approved_delta") if isinstance(rev.get("approved_delta"), Mapping) else {}
-        added = [str(t).strip() for t in (delta.get("added_tools") or []) if str(t).strip()]
-        removed = [str(t).strip() for t in (delta.get("removed_tools") or []) if str(t).strip()]
+        added = {str(t).strip() for t in (delta.get("added_tools") or []) if str(t).strip()}
+        removed = {str(t).strip() for t in (delta.get("removed_tools") or []) if str(t).strip()}
+        if baseline and rev is not active_rev:
+            added -= baseline & unpinned_v3_baseline(rev)
+            source = by_id.get(rev.get("base_revision_id"))
+            if removed and source and rev.get("tool_search") is None:
+                prior_baseline = unpinned_v3_baseline(source)
+                if prior_baseline <= removed:
+                    removed -= baseline & prior_baseline
         if rstate in {"revoked", "rolled_back", "replaced"} or (bid and bid in revoked_decisions):
             revoked_or_expired_tools.update(added)
         if removed:
@@ -570,7 +589,8 @@ def _evaluate_single_snapshot_action_capability(
         except (ValueError, TypeError):
             return deny("expired_access", "capability_expiry_invalid")
 
-    profile_grants = _extract_effective_profile_grants(persona, eval_now)
+    v3_active = run_purpose == "daily_cycle" and persona_native_v3_enabled_for_persona(str(pid or ""), persona)
+    profile_grants = _extract_effective_profile_grants(persona, eval_now, daily_v3=v3_active)
     revoked_tools: set[str] = set()
     advisory_receipt = False
     workflow: Mapping[str, Any] | None = None
@@ -591,10 +611,6 @@ def _evaluate_single_snapshot_action_capability(
         # ceiling derives from the broker profile, the active harness and owner
         # policy below. Explicit restrictions/expiry above and below still apply.
         advisory_receipt = meta.get("scope") == "paper_advisory" and run_purpose == "daily_cycle"
-        v3_active = (
-            run_purpose == "daily_cycle"
-            and persona_native_v3_enabled_for_persona(str(pid or ""), persona)
-        )
         base_profile = PERSONA_NATIVE_AGENT_TOOL_PROFILE if v3_active else PERSONA_AGENT_TOOL_PROFILE
         base_ceiling = set(base_profile["allow"])
         effective_ceiling = base_ceiling | set(profile_grants["effective_granted_tools"])

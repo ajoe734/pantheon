@@ -1175,6 +1175,11 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
                 with mock.patch.object(cf.urllib.request, "urlopen", side_effect=TimeoutError("secret-timeout")):
                     with self.assertRaisesRegex(ValueError, "^search_source_read_budget_exceeded$"):
                         cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
+                with mock.patch.object(cf.urllib.request, "urlopen", side_effect=HTTPError(
+                    "http://search.invalid", 504, "Gateway Timeout", None, io.BytesIO(b"private")
+                )):
+                    with self.assertRaisesRegex(ValueError, "^search_source_read_budget_exceeded$"):
+                        cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
                 with mock.patch.object(cf.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (cf.CITATION_RESOLVE_MAX_REPLY_BYTES + 1))):
                     with self.assertRaisesRegex(ValueError, "^search_source_response_budget_exceeded$"):
                         cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
