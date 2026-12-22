@@ -23,7 +23,7 @@
   "scope": "contextvar set by screen_reuse_scope() around one run_replication_backtest_protocol call; released on exit; no file, table or cross-evaluation state. The entry-only control is its own protocol call (own scope, different artifact); sharing across the screened and control protocols would need a scope in gate.py, outside this task's scoped artifacts (residual)."
  },
  "acceptance_3_equality": {
-  "harness": "measure/equality.py (+common.py): 60 symbols x 487 days of the public TWSE export, 0050 kept, its 7 missing bars carried forward (previous bar re-dated); base and head run in separate fresh processes, same image, one process per case.",
+  "harness": "measure/equality.py (fixture builder included; timing.py imports it): 60 symbols x 487 days of the public TWSE export, 0050 kept, its 7 missing bars carried forward (previous bar re-dated); base and head run in separate fresh processes, same image, one process per case.",
   "removed_fields": [
    "every dict key 'timestamp' and 'created_at'",
    "dict key 'gate_run_id'",

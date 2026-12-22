@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-import common
+import equality as common
 
 compile_times = []
 page = os.sysconf("SC_PAGE_SIZE")
