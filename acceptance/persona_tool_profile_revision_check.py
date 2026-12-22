@@ -5,14 +5,22 @@ Pure read-only verification over injected GET callables. It FAILS (never passes 
     (the daily ``ensure`` reset grants to baseline), or from the active profile lineage;
   * the live Gateway agent profile (adapter readback) lacks the active revision or the granted tools;
   * a revoked grant is still effective in either the owner snapshot or the Gateway profile.
-A persona with no grant-bound revision at all is ``not_applicable`` (there is nothing to verify),
-which the probe runner reports as a skip, not a pass.
+V3 cohorts must retain the baseline in the revision, daily offer and configured Gateway.
+A clean check with no grant-bound revision still skips the P1-B grant verdict.
 """
 from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
+from integrations.openclaw.persona_agent_sync import (
+    PERSONA_AGENT_TOOL_PROFILE,
+    PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+    persona_native_v3_enabled_for_persona,
+    unpinned_v3_baseline,
+)
+
+_V3_TOOLS = set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) - set(PERSONA_AGENT_TOOL_PROFILE["allow"])
 Get = Callable[[str], dict[str, Any]]
 APPROVED_OUTCOMES = frozenset({"approved", "approved_with_conditions"})
 
@@ -61,10 +69,24 @@ def verify_profile_revision_readback(
     if active_rev.get("state") != "effective":
         failures.append("active_revision_not_effective")
 
-    # Nothing grant-bound anywhere in the lineage and none requested: nothing to verify.
-    if not decision_id and not _grant_bound(revisions):
-        report.update({"not_applicable": True, "reason": "no_grant_bound_revision"})
+    v3 = persona_native_v3_enabled_for_persona(persona_id)
+    no_grant = not decision_id and not _grant_bound(revisions)
+    if no_grant and not v3:
+        if not failures:
+            report.update({"not_applicable": True, "reason": "no_grant_bound_revision"})
         return report
+
+    def check_v3(layer, allowed, denied=()):
+        missing = _V3_TOOLS - (set(allowed) - set(denied))
+        if "*" in denied:
+            missing = _V3_TOOLS
+        if missing:
+            failures.append(f"{layer}_missing_v3_tools:{','.join(sorted(missing))}")
+
+    if v3:
+        check_v3("active_revision", active_rev.get("allowed_tools") or [], active_rev.get("denied_tools") or [])
+        if active_rev.get("tool_search") != {"mode": "tools"}:
+            failures.append("active_revision_missing_tool_search_mode")
 
     try:
         action_cap = persona_get(f"/api/personas/{pid}/action-capability?run_purpose=daily_cycle")
@@ -75,6 +97,35 @@ def verify_profile_revision_readback(
     if str(action_cap.get("active_profile_revision") or "") != active_rev_id:
         failures.append("action_capability_revision_mismatch")
     eff_tools = {str(t) for t in (action_cap.get("effective_tools") or [])}
+
+    if v3:
+        check_v3("daily_cycle", eff_tools, action_cap.get("revoked_tools") or [])
+
+    gateway_profile: Mapping[str, Any] | None = None
+    if gateway_get is not None:
+        try:
+            body = gateway_get(f"/api/openclaw-adapter/agents/persona/{pid}/tool-profile")
+            gateway_profile = body.get("profile") if isinstance(body.get("profile"), Mapping) else None
+        except Exception as exc:
+            failures.append(f"gateway_profile_read_failed:{type(exc).__name__}")
+        else:
+            if gateway_profile is None:
+                failures.append("gateway_profile_missing")
+    gw_allow: set[str] = set()
+    if gateway_profile is not None:
+        tools = gateway_profile.get("tools") if isinstance(gateway_profile.get("tools"), Mapping) else {}
+        gw_allow = {str(t) for t in (tools.get("allow") or [])}
+        if str(gateway_profile.get("profile_revision") or "") != active_rev_id:
+            failures.append("gateway_profile_revision_mismatch")
+        if v3:
+            check_v3("gateway", gw_allow, tools.get("deny") or [])
+            if tools.get("toolSearch") != {"mode": "tools"}:
+                failures.append("gateway_missing_tool_search_mode")
+
+    if no_grant:
+        if not failures:
+            report.update({"not_applicable": True, "reason": "no_grant_bound_revision"})
+        return report
 
     target_rev: Mapping[str, Any] | None = active_rev
     if decision_id:
@@ -92,6 +143,9 @@ def verify_profile_revision_readback(
     report["request_id"] = request_id
     delta = target_rev.get("approved_delta") if isinstance(target_rev.get("approved_delta"), Mapping) else {}
     added = {str(t) for t in (delta.get("added_tools") or [])}
+
+    if v3:
+        added -= unpinned_v3_baseline(target_rev)
 
     try:
         gov = governance_get(f"/api/governance/approvals/{quote(decision_id, safe='')}")
@@ -112,23 +166,6 @@ def verify_profile_revision_readback(
     revoked = gov.get("decision_state") == "revoked" or bool(gov.get("revoked_at"))
     approved = (not revoked and gov.get("decision_state") == "decided"
                 and str(gov.get("decision") or "").lower() in APPROVED_OUTCOMES)
-    gateway_profile: Mapping[str, Any] | None = None
-    if gateway_get is not None:
-        try:
-            body = gateway_get(f"/api/openclaw-adapter/agents/persona/{pid}/tool-profile")
-            gateway_profile = body.get("profile") if isinstance(body.get("profile"), Mapping) else None
-        except Exception as exc:
-            failures.append(f"gateway_profile_read_failed:{type(exc).__name__}")
-        else:
-            if gateway_profile is None:
-                failures.append("gateway_profile_missing")
-    gw_allow: set[str] = set()
-    if gateway_profile is not None:
-        tools = gateway_profile.get("tools") if isinstance(gateway_profile.get("tools"), Mapping) else {}
-        gw_allow = {str(t) for t in (tools.get("allow") or [])}
-        if str(gateway_profile.get("profile_revision") or "") != active_rev_id:
-            failures.append("gateway_profile_revision_mismatch")
-
     if revoked:
         if added & eff_tools:
             failures.append("revoked_grant_still_in_effective_tools")
