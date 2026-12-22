@@ -170,11 +170,21 @@ def _build_spawn_correlation_label(raw_label: Any, token: str) -> str:
 # tool_call authorizes discovery/dispatch only. The plugin still needs its own
 # hook authorization and /call for a proposal to be validated and recorded.
 _TOOL_CALL_DISALLOWED_TARGETS = frozenset({
-    *NATIVE_SUBAGENT_TOOLS,
     *NATIVE_TOOL_SEARCH_TOOLS,
     "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
     "subagents", "agents_list",
 })
+# OpenClaw 2026.7.1 gives the call dispatched by tool_call the id
+# `tool_search_code:<outer call id>:<tool>:<n>`; the outer part is sanitized as below.
+_TOOL_SEARCH_CALL_PREFIX = "tool_search_code:"
+
+
+def _tool_search_spawn_key(outer_tool_call_id: str) -> str:
+    """The inner sessions_spawn call id, without its sequence number, for one outer tool_call."""
+    outer = re.sub(r"[^A-Za-z0-9_.:-]+", "_", outer_tool_call_id.strip())[:120] or "call"
+    return f"{_TOOL_SEARCH_CALL_PREFIX}{outer}:sessions_spawn"
+
+
 _TOOL_CALL_TARGET_KEYS = ("id", "toolId", "name", "tool", "tool_name", "capability_id")
 _TOOL_CALL_ARGUMENT_KEYS = ("args", "input", "arguments")
 _TOOL_CALL_FORBIDDEN_IDENTITY_KEYS = frozenset({
@@ -759,6 +769,8 @@ _EXPLICIT_ALLOWED_BROKER_TOOLS = frozenset({
     *PERSONA_BROKERED_TOOLS,
     *GRANTABLE_PERSONA_BROKERED_TOOLS,
 })
+# Native spawn/yield are reachable only by core catalog id or bare name, never by an MCP prefix.
+_TOOL_CALL_NATIVE_TARGETS = _EXPLICIT_ALLOWED_BROKER_TOOLS | NATIVE_SPAWN_TOOLS
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Pantheon-owned static governance descriptors only (effect class, data scope, human summary).
@@ -2702,16 +2714,16 @@ def _parse_single_tool_call_target(raw_value: str) -> tuple[str, Optional[str]]:
         canonical = _canonicalize_tool_alias(tool_part)
         if (
             canonical in _TOOL_CALL_DISALLOWED_TARGETS
-            or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+            or canonical not in _TOOL_CALL_NATIVE_TARGETS
             or _is_forbidden_capability(canonical)
         ):
             raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
-        if canonical == "read":
+        if canonical == "read" or canonical in NATIVE_SPAWN_TOOLS:
             if (source, source_name) != ("openclaw", "core"):
                 raise BrokerRefusal(
                     403,
                     "unauthorized_tool_namespace",
-                    f"core tool read cannot be called under namespace {source}:{source_name}",
+                    f"core tool {canonical} cannot be called under namespace {source}:{source_name}",
                 )
             return canonical, None
         if canonical in PERSONA_PLUGIN_BROKERED_TOOLS:
@@ -2761,7 +2773,7 @@ def _parse_single_tool_call_target(raw_value: str) -> tuple[str, Optional[str]]:
     canonical = _canonicalize_tool_alias(clean)
     if (
         canonical in _TOOL_CALL_DISALLOWED_TARGETS
-        or canonical not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+        or canonical not in _TOOL_CALL_NATIVE_TARGETS
         or _is_forbidden_capability(canonical)
     ):
         raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
@@ -5031,12 +5043,17 @@ class PersonaToolBroker:
             spawned_correlation_token: Optional[str] = None
             spawned_label: Optional[str] = None
             resolved_tool_call_target: Optional[str] = None
+            # Set for a direct sessions_spawn and for a tool_call that targets it: same checks for both.
+            spawn_params: Optional[Mapping[str, Any]] = params if authorize_only and tool == "sessions_spawn" else None
             if authorize_only and tool == "tool_call":
                 target, explicit_server_id = _resolve_tool_call_target(params)
                 nested_args = _extract_tool_call_nested_args(params)
                 if run["purpose"] == PURPOSE_RESEARCH_CHILD and target not in RESEARCH_CHILD_ALLOWED_TOOLS:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"research_child cannot invoke {target}")
-                if target == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL and run["purpose"] != PURPOSE_DAILY_CYCLE:
+                if (
+                    target in {PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, *NATIVE_SPAWN_TOOLS}
+                    and run["purpose"] != PURPOSE_DAILY_CYCLE
+                ):
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"{target} is allowed only for daily_cycle")
                 deny_set = {str(t) for t in (agent["profile"].get("deny") or [])}
                 if target in deny_set or "*" in deny_set:
@@ -5134,12 +5151,14 @@ class PersonaToolBroker:
                         runtime_hint=body_plugin_runtime if isinstance(body_plugin_runtime, Mapping) else None,
                     )
                 resolved_tool_call_target = target
-            if authorize_only and tool == "sessions_spawn":
+                if target == "sessions_spawn":
+                    spawn_params = nested_args
+            if spawn_params is not None:
                 target_agent_id = str(
-                    params.get("agentId") or params.get("agent_id")
-                    or params.get("targetAgentId") or params.get("target_agent_id")
-                    or params.get("childAgentId") or params.get("child_agent_id")
-                    or params.get("agent") or ""
+                    spawn_params.get("agentId") or spawn_params.get("agent_id")
+                    or spawn_params.get("targetAgentId") or spawn_params.get("target_agent_id")
+                    or spawn_params.get("childAgentId") or spawn_params.get("child_agent_id")
+                    or spawn_params.get("agent") or ""
                 ).strip()
                 if not target_agent_id:
                     raise BrokerRefusal(403, "spawn_target_not_approved_research_child", "target agentId/agent_id required")
@@ -5177,24 +5196,24 @@ class PersonaToolBroker:
                         "parent agent tenant differs from registered run tenant",
                     )
                 target_tenant = str(target_agent.get("tenant_id") or "").strip()
-                param_tenant_key = "tenantId" if "tenantId" in params else ("tenant_id" if "tenant_id" in params else None)
-                if param_tenant_key is not None and params.get(param_tenant_key) is not None:
-                    if not isinstance(params.get(param_tenant_key), str) or not params[param_tenant_key].strip():
+                param_tenant_key = "tenantId" if "tenantId" in spawn_params else ("tenant_id" if "tenant_id" in spawn_params else None)
+                if param_tenant_key is not None and spawn_params.get(param_tenant_key) is not None:
+                    if not isinstance(spawn_params.get(param_tenant_key), str) or not spawn_params[param_tenant_key].strip():
                         raise BrokerRefusal(
                             403,
                             "cross_tenant_spawn_forbidden",
                             "requested tenant_id must be a non-empty string matching parent tenant",
                         )
-                    req_param_tenant = params[param_tenant_key].strip()
+                    req_param_tenant = spawn_params[param_tenant_key].strip()
                     if req_param_tenant != parent_tenant or (target_tenant and req_param_tenant != target_tenant):
                         raise BrokerRefusal(
                             403,
                             "cross_tenant_spawn_forbidden",
                             "requested tenant_id differs from verified parent or target agent tenant",
                         )
-                budget = params.get("budget") if isinstance(params.get("budget"), Mapping) else {}
+                budget = spawn_params.get("budget") if isinstance(spawn_params.get("budget"), Mapping) else {}
                 req_tools_raw = (
-                    params.get("allowed_tools") or params.get("allowedTools")
+                    spawn_params.get("allowed_tools") or spawn_params.get("allowedTools")
                     or budget.get("allowed_tools") or budget.get("allowedTools")
                 )
                 req_tools = [str(t) for t in req_tools_raw] if isinstance(req_tools_raw, list) else None
@@ -5208,15 +5227,15 @@ class PersonaToolBroker:
                     )
                     else 1
                 )
-                raw_depth = params.get("depth", params.get("childDepth", server_depth))
+                raw_depth = spawn_params.get("depth", spawn_params.get("childDepth", server_depth))
                 effective_depth = max(server_depth, raw_depth) if type(raw_depth) is int else 99
                 raw_max_calls = budget.get(
                     "max_calls",
-                    budget.get("maxCalls", params.get("max_calls", params.get("maxCalls"))),
+                    budget.get("maxCalls", spawn_params.get("max_calls", spawn_params.get("maxCalls"))),
                 )
                 raw_deadline = budget.get(
                     "deadline_seconds",
-                    budget.get("deadlineSeconds", params.get("deadline_seconds", params.get("deadlineSeconds"))),
+                    budget.get("deadlineSeconds", spawn_params.get("deadline_seconds", spawn_params.get("deadlineSeconds"))),
                 )
                 effective_limits = self.config.limits if isinstance(self.config.limits, Mapping) and self.config.limits else DEFAULT_RUN_LIMITS
                 parent_total_budget = max(1, sum(int(v) for v in effective_limits.values()))
@@ -5237,10 +5256,24 @@ class PersonaToolBroker:
                     depth=effective_depth,
                     active_children=self._active_child_count(run["run_ref"]),
                 )
+            if tool == "tool_call" and spawn_params is not None:
+                # Only the dispatched inner call reserves a delegation; it must match this outer call.
+                if not clean_tool_call_id:
+                    raise BrokerRefusal(
+                        403, "child_delegation_correlation_required", "tool_call id required for sessions_spawn"
+                    )
+                self._store.add_authorization(
+                    agent_id, session_key, _tool_search_spawn_key(clean_tool_call_id), tool, run_id,
+                    self._clock(), AUTHORIZATION_TTL_SECONDS, MAX_AUTHORIZATIONS,
+                    runtime_meta=json.dumps({"outer": clean_tool_call_id, "digest": _digest(nested_args)}),
+                )
+            elif spawn_params is not None:
                 # Enforce concurrency & durable delegation recovery on native sessions_spawn authorization
                 # so active_children increments immediately and survives 1h run TTL.
+                via_tool_call = clean_tool_call_id.startswith(_TOOL_SEARCH_CALL_PREFIX)
                 spawn_child_run_id = str(
-                    params.get("child_run_id") or params.get("childRunId")
+                    # A wrapped call is identified only by its host call id, never by a model-chosen one.
+                    (not via_tool_call and (params.get("child_run_id") or params.get("childRunId")))
                     or clean_tool_call_id
                     or f"spawn-{uuid.uuid4().hex[:16]}"
                 ).strip()
@@ -5261,6 +5294,20 @@ class PersonaToolBroker:
                     ),
                     None,
                 )
+                spawn_outer_call_id = ""
+                if existing_spawn is None and via_tool_call:
+                    outer_auth = self._store.consume_authorization_with_runtime(
+                        agent_id, session_key, clean_tool_call_id.rpartition(":")[0], "tool_call",
+                        spawn_now, AUTHORIZATION_TTL_SECONDS,
+                    )
+                    outer_meta = json.loads(outer_auth[1]) if outer_auth and outer_auth[0] == run_id else {}
+                    if outer_meta.get("digest") != digest:
+                        raise BrokerRefusal(
+                            403,
+                            "child_delegation_correlation_required",
+                            "sessions_spawn does not match an authorized tool_call",
+                        )
+                    spawn_outer_call_id = outer_meta["outer"]
                 spawn_correlation_token = (
                     str(existing_spawn.get("spawn_correlation_token") or "").strip()
                     if isinstance(existing_spawn, Mapping)
@@ -5282,6 +5329,7 @@ class PersonaToolBroker:
                     "child_run_id": spawn_child_run_id,
                     "reservation_id": spawn_child_run_id,
                     "spawn_tool_call_id": clean_tool_call_id,
+                    "spawn_outer_tool_call_id": spawn_outer_call_id,
                     "spawn_correlation_token": spawn_correlation_token,
                     "spawn_label": spawn_label,
                     "child_session_key": "",
