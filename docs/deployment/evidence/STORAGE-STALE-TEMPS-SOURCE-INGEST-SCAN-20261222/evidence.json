@@ -1,0 +1,102 @@
+{
+  "task_id": "STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+  "branch": "task/STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "delivery_state": "pr_ready_for_review",
+  "hosted_acceptance_note": "Acceptance item 4 (next Dev Storage Budget run on hosted has no orphan temp finding >24h in the five listed directories and no unreadable_data_mount for pantheon_source-ingest-data) is read back on hosted by the coordinator after deploy. No hosted files were deleted or modified by hand.",
+  "register_classes": [
+    "RC3 JSON-STORE-STALE-TEMP-SWEEP-20261125",
+    "RC3 WP3.3 DEV-STORAGE-BUDGET-MOUNT-COVERAGE-20261204"
+  ],
+  "summary": {
+    "part_a_stale_temp_sweep": {
+      "foundation_helper": "services/foundation/reliable_delivery.py: added _is_stale_temp_candidate matching deterministic, 8-char NamedTemporaryFile ([a-z0-9_]{8}), and hex/pid+hex temp siblings; verified stat.S_ISREG on every candidate before keep/unlink; logged path and byte size on both removed (INFO) and kept-newer (WARNING); added sweep_locked_stale_temp_siblings (fast-path scandir avoids creating lock files when clean, O_NOFOLLOW, optional nonblocking); invoked sweep_locked_stale_temp_siblings(json_path, keep_newer=True) from build_record_store(backend='postgres') for legacy JSON stores migrated to Postgres.",
+      "service_entrypoints": [
+        "services/incidents/main.py: sweep_legacy_store_stale_temps called in existing @app.on_event('startup') handler for incidents_outbox.json, incidents.json, delivered_suggestions.json, and downstream_pending_work.json under their existing .<name>.lock locks (no new scheduler).",
+        "services/evolution/main.py: replaced NamedTemporaryFile write in _EvolutionProposalInbox._write_unlocked with atomic_write_text; added sweep_evolution_stale_temps on FastAPI startup for decisions.json (.decisions.json.lock), proposal_delivery_inbox.json (.proposal_delivery_inbox.json.lock), and programs.json (.programs.json.flock).",
+        "services/deployment/service.py: added sweep_deployment_stale_temps on FastAPI startup for deployment_outbox_leases.json under its exact lock deployment_outbox_leases.json.lock (no leading dot).",
+        "services/reconciliation-drift/store.py: ReconciliationDriftStore.sweep_stale_temps called in __init__ for all 6 JSON store paths under their .<name>.lock locks (also covers PostgresReconciliationDriftStore via super().__init__).",
+        "services/reconciliation-drift/consumer.py: ConsumerWorkerState.sweep_stale_temps called in __init__ for consumer-worker-state.json under .<name>.lock.",
+        "services/paper_fleet_reconciler/paper_fleet_reconciler.py: added _sweep_inactive_binding_stale_temps invoked once per leadership epoch inside _reconcile_once over a single non-recursive scandir of _performance_state_root; skips active/desired bindings and paper-account-* ledgers; uses nonblocking locked sweep for .member-books.json."
+      ],
+      "no_new_scheduler": true
+    },
+    "part_b_source_ingest_measurement": {
+      "script": "scripts/measure_hosted_storage.py",
+      "approach": "When /data/source-ingest/market_data_store is a directory (not a symlink) and python3 is available inside the container, REMOTE_SCRIPT prunes market_data_store from the per-file find/walk pass and performs a metadata-only parallel os.scandir/lstat walk (ThreadPoolExecutor max_workers=8, split depth 3, -xdev, never follows symlinks, never opens file bodies, hardlink dedup only when st_nlink > 1). Orphan temps older than 24h inside market_data_store are emitted as individual lines (not double-counted) so red orphan_temp_files remains enforced. All other regular files aggregate into one compact @tree line. Unreadable directories exit 13/1 and fail closed (unreadable_data_mount, files=None, bytes=None).",
+      "reporting": "parse_collection parses and inode-deduplicates @tree summaries across alias mounts; _mount_usage attributes deduplicated files and tree summaries to each backing mount_key; mount_findings reports per-mount files and bytes (None when unreadable); build_report includes tree_summaries and counts aggregated files in coverage.files_seen and measurements['runtime_budget:Source-ingest market_data_store tree']."
+    }
+  },
+  "manifest_sync_required": false,
+  "storage_manifest_entries_added": [
+    {
+      "name": "Source-ingest market_data_store tree",
+      "section": "runtime_budgets",
+      "path": "/data/source-ingest/market_data_store",
+      "kind": "runtime_budget",
+      "bound_status": "unbounded",
+      "owner": "source_ingestion (market-data)",
+      "register_class": "RC3",
+      "note": "Daily read-only measurement probe is bounded (240 s per-mount / 360 s total scan budget; 1 JSON report artifact/day kept 30 days in CI). Global file-count cap for market_data_store remains an open growth question for the market-data owner."
+    },
+    {
+      "name": "Startup/reconcile stale JSON-store temp sweep",
+      "section": "runtime_budgets",
+      "kind": "runtime_budget",
+      "bound_status": "bounded",
+      "owner": "foundation / incidents / evolution / deployment / reconciliation-drift / paper-fleet-reconciler",
+      "register_class": "RC3",
+      "cadence": "Once at service start or once per reconciler leadership epoch; no new scheduler.",
+      "count_at_hosted_scale": "5 hosted directories (~16 pre-existing orphan temp files, ~52 MB total on 2026-12-22); 0 new persistent files created.",
+      "growth_per_day": "0 B/day net (reclaims stale orphan temps).",
+      "cap": "Single-directory non-recursive scandir per owned store; never follows symlinks; keeps and reports temps newer than real file.",
+      "cleanup": "Removes matching stale *.tmp siblings older than or equal to the real store file under exclusive lock (or leader fence for retired paper bindings)."
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "market-data-store-file-count-growth",
+      "owner": "market-data / source_ingestion",
+      "register_class": "RC3",
+      "summary": "/data/source-ingest/market_data_store holds >2,157,651 files (observed 2026-12-22); bounding or compacting market_data_store file count is outside this task's scope and remains a growth question for the market-data owner."
+    }
+  ],
+  "verification": {
+    "commands": [
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed: true, 398 entries, 4 waivers, 0 failures"
+      },
+      {
+        "command": "git diff --check && forbidden-substring guard check on scripts.measure_hosted_storage.REMOTE_SCRIPT",
+        "exit_code": 0,
+        "result": "clean diff, forbidden_hits: []"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/incidents/test_stale_temp_sweep.py services/reconciliation-drift/test_stale_temp_sweep.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py scripts/test_measure_hosted_storage.py scripts/test_check_storage_manifest.py",
+        "exit_code": 1,
+        "result": "203 passed, 2 failed (fixture setup only in 2 newly added tests in services/incidents/test_stale_temp_sweep.py), 2 skipped, 28 subtests passed; other 5 suites passed 193 tests"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/incidents/test_stale_temp_sweep.py (after fixture fixes)",
+        "exit_code": 0,
+        "result": "12 passed in 11.65s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/deployment/test_service.py services/deployment/test_outbox_consumer_worker.py",
+        "exit_code": 0,
+        "result": "151 passed in 38.77s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/evolution/test_evolution_service.py",
+        "exit_code": 0,
+        "result": "204 passed in 84.91s"
+      }
+    ],
+    "total_unique_passed": 560,
+    "skipped": 2,
+    "subtests_passed": 28
+  }
+}

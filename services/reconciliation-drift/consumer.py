@@ -18,7 +18,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from services.foundation.reliable_delivery import atomic_temp_path, sweep_stale_temp_siblings
+from services.foundation.reliable_delivery import (
+    atomic_temp_path,
+    sweep_locked_stale_temp_siblings,
+    sweep_stale_temp_siblings,
+)
 from services.background_worker_health import (
     healthcheck as check_worker_health,
     write_health,
@@ -600,6 +604,20 @@ class ConsumerWorkerState:
         self._held_lease_token: str | None = None
         self._held_lease_seconds: float | None = None
         self.reload()
+        try:
+            self.sweep_stale_temps()
+        except OSError:
+            pass
+
+    def sweep_stale_temps(self) -> list[Path]:
+        """Remove stale temp siblings for this consumer state file under lock."""
+        if self.path is None:
+            return []
+        return sweep_locked_stale_temp_siblings(
+            self.path,
+            lock_path=self.path.parent / f".{self.path.name}.lock",
+            keep_newer=True,
+        )
 
     @contextlib.contextmanager
     def _locked(self):

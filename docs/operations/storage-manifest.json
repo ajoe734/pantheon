@@ -8558,6 +8558,47 @@
    "readers": [
     "services/source_ingestion/research_store/publish.py"
    ]
+  },
+  {
+   "name": "Source-ingest market_data_store tree",
+   "kind": "runtime_budget",
+   "path": "/data/source-ingest/market_data_store",
+   "owner": "source_ingestion (market-data)",
+   "task": "STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+   "register_class": "RC3",
+   "bound_status": "unbounded",
+   "writer": "Existing market_data_store writers under /data/source-ingest/market_data_store; scripts/measure_hosted_storage.py measures this subtree read-only via in-container metadata-only parallel os.scandir/lstat aggregation (no file body opens, no new scheduler, 0 writes on hosted)",
+   "cadence": "Daily read-only measurement in .github/workflows/dev-storage-budget.yml (cron 17 3 * * * plus workflow_dispatch); no new scheduler or hosted writer",
+   "count_at_hosted_scale": ">2,157,651 files observed on hosted dev 2026-12-22 (find stopped at 40 s, du did not finish in 40 s); emitted as one compact @tree summary line plus any individual orphan temp files older than 24 h",
+   "size": "Unmeasured prior to this change because the 60 s per-mount scan exited 124; exact file count and bytes are now reported per daily run in report.mounts and report.measurements",
+   "growth_per_day": "Tracked daily via report.measurements['runtime_budget:Source-ingest market_data_store tree'].growth_per_day once measured; reducing market_data_store file count is a residual growth question for the market-data owner",
+   "cap": "No global file-count cap verified in code for market_data_store (residual for market-data owner). The daily measurement probe itself is bounded to 240 s per-mount / 360 s total scan budget and writes 1 JSON report artifact per day kept 30 days in CI",
+   "cleanup": "None by the read-only measurement probe (never modifies hosted data). Existing dataset-specific retention policies remain owned by source_ingestion",
+   "readers": [
+    "scripts/measure_hosted_storage.py"
+   ]
+  },
+  {
+   "name": "Startup/reconcile stale JSON-store temp sweep",
+   "kind": "runtime_budget",
+   "owner": "foundation / incidents / evolution / deployment / reconciliation-drift / paper-fleet-reconciler",
+   "task": "STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "services/foundation/reliable_delivery.py sweep_stale_temp_siblings / sweep_locked_stale_temp_siblings invoked once at service start (incidents, evolution, deployment, reconciliation-drift store/consumer) or once per leader epoch (paper-fleet-reconciler); no new scheduler",
+   "cadence": "Once at service start (FastAPI startup / store init) or once per reconciler leadership epoch; no recurring timer or new scheduler",
+   "count_at_hosted_scale": "5 hosted directories (~16 pre-existing orphan temp files, ~52 MB total on 2026-12-22); 0 new persistent files created; lock file opened only when a matching regular non-symlink temp sibling exists",
+   "size": "0 B persistent footprint; logs path and byte size of removed (INFO) and kept-newer (WARNING) temp siblings to existing stdout/logging",
+   "growth_per_day": "0 B/day net (reclaims stale orphan temp files instead of growing)",
+   "cap": "Bounded single-directory non-recursive os.scandir per owned store; never follows symlinks; never touches real store files; keeps and reports temps newer than the real file (or any temp when the real file is absent)",
+   "cleanup": "Removes matching stale *.tmp siblings older than or equal to the real store file under the store's exclusive lock (or leader fence for retired paper bindings)",
+   "bound_proof": {
+    "file": "services/foundation/reliable_delivery.py",
+    "contains": "def sweep_locked_stale_temp_siblings"
+   },
+   "readers": [
+    "scripts/measure_hosted_storage.py"
+   ]
   }
  ]
 }
