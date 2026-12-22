@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 HYPOTHESIS_CARD_SCHEMA_VERSION = "hypothesis_card.v1"
 DEFAULT_DAILY_CALL_CAP = 400  # O-7
@@ -363,12 +363,47 @@ def finalize_card(
 UNPARSABLE_SIGNAL_INPUT = "unparsable_signal_input"
 
 
+def missing_data_ref(dataset: str, field_name: str) -> str:
+    """Name an unmet requirement without losing the field evidence.
+
+    An absent dataset is named by itself; a catalogued dataset that lacks the
+    field is named ``dataset.field`` so later checks still see it as missing.
+    """
+    from services.registry.factor_rule import list_feature_definitions
+
+    ref = f"{dataset}.{field_name}" if any(d.dataset == dataset for d in list_feature_definitions()) else dataset
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", ref):
+        # A name the card contract cannot carry (spaces, free text, too long) is an unreadable
+        # input, never a data demand; one rule for top-level and screen/entry inputs.
+        return UNPARSABLE_SIGNAL_INPUT
+    return ref
+
+
+def first_missing_ref(missing: Sequence[str]) -> str:
+    """Prefer a real demand over the unparsable sentinel; '' when nothing is missing."""
+    real = [m for m in missing if m != UNPARSABLE_SIGNAL_INPUT]
+    return real[0] if real else (missing[0] if missing else "")
+
+
+def need_demand_dataset(ref: str) -> str:
+    """Dataset-level demand key for a missing ref (``dataset.field`` -> ``dataset``)."""
+    from services.registry.factor_rule import list_feature_definitions
+
+    if "." in ref:
+        head = ref.rsplit(".", 1)[0]
+        if any(d.dataset == head for d in list_feature_definitions()):
+            return head
+    return ref
+
+
 def signal_input_missing_datasets(card: Mapping[str, Any]) -> list[str]:
     """Read legacy top-level strings as dataset.field, failing closed on bad names."""
-    from services.registry.factor_rule import get_feature_definition
+    from services.registry.factor_rule import BUILT_IN_PRICE_VOLUME_FIELDS, get_feature_definition
 
     missing = set()
     for item in card.get("signal_inputs", ()):
+        if isinstance(item, str) and item in BUILT_IN_PRICE_VOLUME_FIELDS:
+            continue  # prompt-listed built-in alias (close, volume, ...), served by every price-volume dataset
         if not isinstance(item, str) or "." not in item:
             missing.add(UNPARSABLE_SIGNAL_INPUT)
             continue
@@ -376,15 +411,60 @@ def signal_input_missing_datasets(card: Mapping[str, Any]) -> list[str]:
         if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", dataset) or not feature or feature != feature.strip():
             missing.add(UNPARSABLE_SIGNAL_INPUT)
         elif get_feature_definition(dataset, feature) is None:
-            missing.add(dataset)
+            missing.add(missing_data_ref(dataset, feature))
     return sorted(missing)
+
+
+def verify_declared_need(ref: str) -> tuple[str, str]:
+    """Check a declared data need against the catalogue: (state, dataset).
+
+    state is ``missing`` (the catalogue really lacks it; dataset is the missing
+    dataset), ``met`` (the catalogue serves it, so it is not a data demand) or
+    ``unverifiable`` (empty/unparsable: never counted as missing data).
+    ``ref`` is a dataset name, ``dataset.field`` or a built-in price alias.
+    """
+    from services.registry.factor_rule import (
+        BUILT_IN_PRICE_VOLUME_FIELDS,
+        get_feature_definition,
+        list_feature_definitions,
+    )
+
+    ref = str(ref or "")
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", ref) or ref == UNPARSABLE_SIGNAL_INPUT:
+        return "unverifiable", ""
+    if ref in BUILT_IN_PRICE_VOLUME_FIELDS:
+        return "met", ""
+    definitions = list_feature_definitions()
+    if any(d.dataset == ref for d in definitions):
+        return "met", ref
+    if "." in ref:
+        dataset, field_name = ref.rsplit(".", 1)
+        if not dataset or not field_name:
+            return "unverifiable", ""
+        if get_feature_definition(dataset, field_name) is not None:
+            return "met", dataset
+        return "missing", missing_data_ref(dataset, field_name)
+    return "missing", ref
 
 
 def stamped_card_testability(card: Mapping[str, Any]) -> str:
     """Retain abstention/declared unmet requirements; never trust model testable alone."""
     declared = str(card.get("testability") or "")
     missing = sorted(set(idea_missing_datasets(card) + signal_input_missing_datasets(card)))
-    return f"needs_data:{missing[0]}" if missing and declared != "not_testable" else declared
+    if missing and declared != "not_testable":
+        return f"needs_data:{first_missing_ref(missing)}"
+    if declared == f"needs_data:{UNPARSABLE_SIGNAL_INPUT}":
+        # Derived sentinel stored by an earlier build: recomputed above from the
+        # card's own signal_inputs, so a stale one (e.g. a built-in alias) is not kept.
+        return "testable"
+    if declared.startswith("needs_data:"):
+        # A declared need is only kept when the catalogue really lacks it.
+        state, dataset = verify_declared_need(declared.split(":", 1)[1])
+        if state == "met":
+            return "testable"
+        # Unverifiable stays as declared: the compiler closes it as not_expressible, never as demand.
+        return f"needs_data:{dataset}" if state == "missing" else declared
+    return declared
 
 
 def idea_missing_datasets(card: Mapping[str, Any]) -> list[str]:
@@ -392,7 +472,7 @@ def idea_missing_datasets(card: Mapping[str, Any]) -> list[str]:
     from services.registry.factor_rule import get_feature_definition
 
     return sorted({
-        item["dataset"]
+        missing_data_ref(item["dataset"], item["field"])
         for name in ("screen_idea", "entry_idea") if name in card
         for item in card[name]["signal_inputs"]
         if get_feature_definition(item["dataset"], item["field"]) is None
@@ -1242,7 +1322,9 @@ COMPILER_NULL_EMPTY_MARKET_DEFECT = "l2_compiler_null_abstention_empty_nodes_mar
 COMPILER_FIXED_NUMBERS_DEFECT = "l2_compiler_fixed_numbers_as_point_range_controls_20261201"
 COMPILER_FIXED_NUMBERS_REASON = "must be a mutable control, not in immutable_parameters"
 COMPILER_GOVERNED_INPUT_LAG_DEFECT = "l2_compiler_governed_input_lag_owned_20261201"
+COMPILER_UNPARSABLE_ALIAS_DEFECT = "l2_compiler_unparsable_builtin_alias_20261222"
 COMPILER_ONLY_DEFECTS = frozenset({
+    COMPILER_UNPARSABLE_ALIAS_DEFECT,
     COMPILER_CONTRACT_DEFECT,
     COMPILER_NULL_EMPTY_MARKET_DEFECT,
     COMPILER_FIXED_NUMBERS_DEFECT,
@@ -1255,6 +1337,17 @@ COMPILER_EMPTY_MARKET_PREFIXES = (
 
 
 FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
+    FixedDefectOutcome(
+        code=COMPILER_UNPARSABLE_ALIAS_DEFECT,
+        fix="DISCOVERY-CLOSE-REASON-REPLAY-FIX-20261222",
+        description=(
+            "signal_inputs listing a prompt-declared built-in price alias (close, volume, ...) "
+            "was closed hypothesis_needs_data: unparsable_signal_input before the compiler ran"
+        ),
+        required_substrings=(UNPARSABLE_SIGNAL_INPUT,),
+        prefix="hypothesis_needs_data:",
+        skip_reason_prefix="hypothesis_needs_data:",
+    ),
     FixedDefectOutcome(
         code=COMPILER_GOVERNED_INPUT_LAG_DEFECT,
         fix="L2-COMPILER-GOVERNED-INPUT-LAG-OWNED-20261201",
@@ -1404,6 +1497,9 @@ def fixed_defect_for_skip_reason(skip_reason: str | None) -> Optional[FixedDefec
     untraced citation-rejected and unfixed schema/JSON failures never match.
     """
     text = str(skip_reason or "").strip()
+    if text.startswith("no_hypothesis_reused:"):
+        # Reused model answers are the same abstention; only the counting label differs.
+        text = "no_hypothesis:" + text.removeprefix("no_hypothesis_reused:")
     # Before #8167 validate_proposal retained only 90 machine-reason chars.
     # Accept only exact historical truncations, anchored before model text.
     # Reconstruct the known reason, never infer a match from narrative context.
@@ -1613,10 +1709,10 @@ class HypothesisExtractor:
         meta = source.metadata
         origin = extraction_origin(source.source_type.value, meta)
         if origin is None or origin == "social_post":
-            return self._done(sid, "no_hypothesis", "not_extractable_record_kind")
+            return self._done(sid, "no_hypothesis", "not_extractable_record_kind", {"no_model_call": True})
         text = stored_text(meta)
         if not text:
-            return self._done(sid, "no_hypothesis", "no_text")
+            return self._done(sid, "no_hypothesis", "no_text", {"no_model_call": True})
         # Deterministic finance relevance comes before admission and budget.
         relevance = assess_source_relevance(source)
         if not relevance.relevant:
