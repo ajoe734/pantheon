@@ -14,9 +14,13 @@ symbol with its own recorded reason.  A missing dataset or catalogued field is
 The work is bounded per completed daily bar: results are memoised on the
 partition signature (file count, size, newest mtime) so a 60 second tick re-reads
 nothing until a new partition lands.
+
+The per-symbol institutional-flow datasets hold the whole market every day, so they are served only for
+declared ``symbols`` (at most ``MAX_FLOW_SYMBOLS``) and only over the newest ``MAX_BARS_PER_SYMBOL`` sessions.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -39,11 +43,17 @@ SCHEMA_VERSION = "candidate_pool_market.v1"
 SCOPE = "all_governed_tw"
 DAILY_BAR_DATASET = "tw_price_daily"
 _FUNDAMENTALS = frozenset({"tw_monthly_revenue", "tw_quarterly_statements"})
+_FLOW_DATASETS = frozenset({"tw_institutional_flows", "tpex_institutional_flows"})
 MAX_BARS_PER_SYMBOL = 504
+MAX_FLOW_SYMBOLS = 60
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _CACHE_LIMIT = 8
+# Flow series only (never the bars), keyed by symbols and window. The bound is on the stored values because their
+# number per request varies (fields, revisions): four full requests of 60 symbols x 504 sessions x 3 fields.
+_FLOW_CACHE: dict[tuple[Any, ...], dict[tuple[str, str], dict[str, list[dict[str, Any]]]]] = {}
+_FLOW_CACHE_MAX_VALUES = 4 * MAX_FLOW_SYMBOLS * MAX_BARS_PER_SYMBOL * 3
 
 
 class CandidatePoolMarketNeedsData(RuntimeError):
@@ -53,6 +63,10 @@ class CandidatePoolMarketNeedsData(RuntimeError):
         super().__init__(detail)
         self.dataset = dataset
         self.detail = detail
+
+
+class CandidatePoolMarketSymbolsError(ValueError):
+    """The requested ``symbols`` are malformed or more than the per-symbol flow bound."""
 
 
 def _aux_keyed_manifest_paths(root: Path, dataset: str) -> list[Path]:
@@ -71,7 +85,7 @@ def _run_file_partitions(root: Path, dataset: str) -> list[Path]:
 
 
 def _storage_dataset(dataset: str) -> str:
-    if dataset in _FUNDAMENTALS:
+    if dataset in _FUNDAMENTALS or dataset in _FLOW_DATASETS:
         from .feature_catalogue import get_dataset_spec
 
         return get_dataset_spec(dataset).normalized_dataset
@@ -766,8 +780,19 @@ def _parse_stored_available_time(value: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _with_stored_available_time(dataset: str, nrow: Mapping[str, Any], meta: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The collector stores a T86 row's availability beside normalized_row, not in it. Without a
+    usable stored time the catalogue applies the 20:00 publication, never its 18:00 default."""
+    from .feature_catalogue import is_collector_flow_row
+
+    if (is_collector_flow_row(dataset, nrow) and not nrow.get("available_time")
+            and _parse_stored_available_time(meta.get("available_time")) is not None):
+        return {**nrow, "available_time": meta["available_time"]}
+    return nrow
+
+
 def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[dict[str, Any]]]:
-    from .feature_catalogue import FeatureCatalogueError, is_collector_flow_row, observations_from_row, parse_time
+    from .feature_catalogue import FeatureCatalogueError, observations_from_row, parse_time
 
     out: dict[str, list[dict[str, Any]]] = {}
     # Each fundamentals run repeats history. Hold one latest-ingest version per
@@ -792,11 +817,7 @@ def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[di
             ingest = meta.get("ingest_time")
             if not fundamental:
                 ingest = ingest or meta.get("available_time")
-                if (is_collector_flow_row(dataset, nrow) and not nrow.get("available_time")
-                        and _parse_stored_available_time(meta.get("available_time")) is not None):
-                    # The collector stores a T86 row's availability beside normalized_row, not in it. Without a
-                    # usable stored time the catalogue applies the 20:00 publication, never its 18:00 default.
-                    nrow = {**nrow, "available_time": meta["available_time"]}
+                nrow = _with_stored_available_time(dataset, nrow, meta)
             try:
                 observations = observations_from_row(dataset, nrow, ingest_time=str(ingest) if ingest else None)
                 if not fundamental:
@@ -832,6 +853,188 @@ def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[di
     return out
 
 
+def _requested_symbols(symbols: Any) -> tuple[str, ...]:
+    """Canonical, distinct, sorted symbols; the bound applies after duplicates are removed."""
+    if symbols is None:
+        return ()
+    if not isinstance(symbols, (list, tuple, set, frozenset)):
+        raise CandidatePoolMarketSymbolsError("symbols must be a list of Taiwan equity symbols")
+    out = set()
+    for raw in symbols:
+        symbol = _canonical(raw.strip()) if isinstance(raw, str) else None
+        if symbol is None:
+            raise CandidatePoolMarketSymbolsError(f"not a venue-qualified Taiwan equity symbol: {str(raw)[:40]!r}")
+        out.add(symbol)
+    if len(out) > MAX_FLOW_SYMBOLS:
+        raise CandidatePoolMarketSymbolsError(f"{len(out)} distinct symbols; at most {MAX_FLOW_SYMBOLS} are served")
+    return tuple(sorted(out))
+
+
+def _flow_partitions(paths: Sequence[Path], first_session: str, coverage: str) -> list[Path]:
+    """The flow files that can hold a value of the window, chosen by partition date without opening any.
+
+    The writer names a partition by the row's trade date, else by its event or available date. None of those is
+    before the trade date, so a partition older than the first session holds no session of the window. One newer
+    than ``coverage`` holds either a later trade date or a row that became available after the calendar this market
+    covers. Between the two, a partition that is not a session is still opened: its rows state their own trade date.
+    """
+    out = []
+    for path in paths:
+        day = path.parent.name.removeprefix("date=")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and not first_session <= day <= coverage:
+            continue
+        out.append(path)
+    return out
+
+
+_ROW_SYMBOL = re.compile(rb'"symbol(?:_canonical)?"\s*:\s*"?\s*([0-9A-Za-z]+)')
+
+
+def _iter_flow_rows(path: Path, codes: frozenset[bytes]) -> Iterable[dict[str, Any]]:
+    """Rows of ``path`` that may belong to ``codes`` (bare, upper case); other symbols are skipped before parsing.
+
+    A line is skipped only when it names symbols and none has a wanted code in any spelling (``2330``,
+    ``2330.TW``, ``2330.TWSE``). A line without a readable symbol or with escaped characters is parsed.
+    """
+    with (gzip.open if path.suffix == ".gz" else open)(path, "rb") as handle:
+        for line in handle:
+            if b"\\u00" not in line:
+                named = _ROW_SYMBOL.findall(line)
+                if named and not any(code.upper() in codes for code in named):
+                    continue
+            if line.strip():
+                yield json.loads(line)
+
+
+def _read_flow_series(
+    paths: Sequence[Path], fields: Sequence[tuple[str, str]], symbols: Sequence[str], sessions: Iterable[str],
+) -> dict[tuple[str, str], dict[str, list[dict[str, Any]]]]:
+    """``{(dataset, field): {symbol: rows}}`` of the symbols and sessions; rows by session, then by revision.
+
+    Several stored copies of one value (an old file beside one with a corrected available time) become one row
+    with the earliest available time. A changed value is a revision and stays, also when it changes back.
+    No value is visible before 20:00 Taipei of its trade date, when the exchange publishes the final report: the
+    official adapter stores 18:00 for a row whose source gave no time, which is not evidence of publication.
+    """
+    from .feature_catalogue import (
+        _COLLECTOR_FLOW_HOUR,
+        FeatureCatalogueError,
+        default_available_time,
+        observations_from_row,
+        parse_time,
+    )
+
+    wanted = frozenset(symbols)
+    codes = frozenset(symbol.partition(".")[0].encode() for symbol in symbols)
+    published = {day: parse_time(default_available_time(day, 0, hour=_COLLECTOR_FLOW_HOUR)) for day in sessions}
+    declared = frozenset(fields)
+    datasets = sorted({dataset for dataset, _ in fields})
+    versions: dict[tuple[tuple[str, str], str, str], list[tuple[datetime, datetime, str, float]]] = {}
+    for path in sorted(paths):
+        for row in _iter_flow_rows(path, codes):
+            meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+            nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+            ingest = meta.get("ingest_time") or meta.get("available_time")
+            for dataset in datasets if nrow else ():
+                source = _with_stored_available_time(dataset, nrow, meta)
+                try:
+                    observations = observations_from_row(dataset, source, ingest_time=str(ingest) if ingest else None)
+                except FeatureCatalogueError:
+                    continue
+                if not observations:
+                    continue
+                day, symbol = observations[0]["event_time"], _canonical(observations[0]["entity"])
+                if symbol not in wanted or day not in published:
+                    continue
+                stored = parse_time(observations[0]["available_time"])
+                exact = _parse_stored_available_time(source.get("available_time"))
+                if exact is not None and exact > stored:
+                    stored = exact  # the catalogue drops the fraction of a second of an official row
+                available = max(stored, published[day])
+                for obs in observations:
+                    if (dataset, obs["field"]) in declared:
+                        versions.setdefault(((dataset, obs["field"]), symbol, day), []).append(
+                            (available, stored, obs["ingest_time"], obs["value"]))
+    out: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {field: {} for field in fields}
+    texts: dict[datetime, str] = {}  # one string per instant: a day's rows share it
+    for key in sorted(versions):
+        field, symbol, day = key
+        rows = out[field].setdefault(symbol, [])
+        previous = None
+        for available, _, _, value in sorted(versions.pop(key), key=lambda v: v[:3]):
+            if previous is not None and value == previous:
+                continue
+            previous = value
+            text = texts.setdefault(available, available.isoformat().replace("+00:00", "Z"))
+            rows.append({"event_time": day, "available_time": text, "value": value})
+    return out
+
+
+def _flow_series(
+    root: Path, fields: tuple[tuple[str, str], ...], symbols: tuple[str, ...], paths: Sequence[Path],
+    sessions: Sequence[str], coverage: str,
+) -> dict[tuple[str, str], dict[str, list[dict[str, Any]]]]:
+    """``_read_flow_series`` over the window, memoised within ``_FLOW_CACHE_MAX_VALUES`` stored values."""
+    key = (str(root), paths[0].parent.parent.as_posix(), fields, symbols, tuple(sessions), coverage, _signature(paths))
+    with _CACHE_LOCK:
+        cached = _FLOW_CACHE.get(key)
+    if cached is not None:
+        return cached
+    series = _read_flow_series(_flow_partitions(paths, sessions[0], coverage), fields, symbols, sessions)
+
+    def size(entry: Mapping[Any, Mapping[str, Sequence[Any]]]) -> int:
+        return sum(len(rows) for by_symbol in entry.values() for rows in by_symbol.values())
+
+    with _CACHE_LOCK:
+        _FLOW_CACHE.pop(key, None)
+        if size(series) <= _FLOW_CACHE_MAX_VALUES:
+            while _FLOW_CACHE and (len(_FLOW_CACHE) >= _CACHE_LIMIT or size(series) + sum(
+                    size(entry) for entry in _FLOW_CACHE.values()) > _FLOW_CACHE_MAX_VALUES):
+                _FLOW_CACHE.pop(next(iter(_FLOW_CACHE)))
+            _FLOW_CACHE[key] = series
+    return series
+
+
+def _build_with_flows(
+    root: Path, inputs: Sequence[Mapping[str, Any]], decision_day: str | None, symbols: tuple[str, ...],
+) -> dict[str, Any]:
+    """The market of the other inputs, with the declared flow series added to the requested symbols."""
+    from .feature_catalogue import FeatureCatalogueError, get_field
+
+    declared = sorted({(str(i["name"]), str(i["dataset"]), str(i["field"]))
+                       for i in inputs if str(i["dataset"]) in _FLOW_DATASETS})
+    if not symbols:
+        dataset = declared[0][1]
+        raise CandidatePoolMarketNeedsData(
+            dataset, f"{dataset} is served per symbol: symbols (1 to {MAX_FLOW_SYMBOLS}) must be given")
+    for _, dataset, field in declared:
+        try:
+            get_field(dataset, field)
+        except FeatureCatalogueError as exc:
+            raise CandidatePoolMarketNeedsData(dataset, str(exc)) from exc
+    base = build_candidate_pool_market(
+        root, [i for i in inputs if str(i["dataset"]) not in _FLOW_DATASETS], decision_day=decision_day)
+    paths = _partitions(root, declared[0][1])  # both datasets are views of one stored dataset
+    if not paths:
+        raise CandidatePoolMarketNeedsData(
+            declared[0][1], f"governed dataset {declared[0][1]} has no stored partitions")
+    series = _flow_series(root, tuple(sorted({(d, f) for _, d, f in declared})), symbols, paths,
+                          base["trading_sessions"][-MAX_BARS_PER_SYMBOL:], base["calendar_coverage_through"])
+    # The bars are shared with the cached base market; only the entries that gain features are new.
+    market_symbols = dict(base["symbols"])
+    for name, dataset, field in declared:
+        by_symbol = series[(dataset, field)]
+        if not by_symbol:
+            raise CandidatePoolMarketNeedsData(
+                dataset, f"catalogued field {dataset}.{field} has no stored observations for the requested symbols")
+        for symbol, rows in by_symbol.items():
+            if symbol in market_symbols:
+                entry = market_symbols[symbol]
+                market_symbols[symbol] = {**entry, "features": {**entry.get("features", {}), name: rows}}
+    refs = dict.fromkeys([*base["source_refs"], *(f"normalized/{_storage_dataset(d)}" for _, d, _ in declared)])
+    return {**base, "source_refs": list(refs), "symbols": market_symbols}
+
+
 def _weekdays_between(after: date, before: date) -> list[date]:
     out, day = [], after + timedelta(days=1)
     while day < before:
@@ -843,6 +1046,7 @@ def _weekdays_between(after: date, before: date) -> list[date]:
 
 def build_candidate_pool_market(
     root: str | Path, inputs: Sequence[Mapping[str, Any]], *, decision_day: str | None = None,
+    symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Return ``candidate_pool_market.v1`` for the declared catalogue ``inputs``.
 
@@ -854,7 +1058,14 @@ def build_candidate_pool_market(
 
     ``inputs`` are the rule's ``{name, dataset, field}`` entries.  Raises
     ``CandidatePoolMarketNeedsData`` naming the dataset when anything is absent.
+
+    ``symbols`` is needed only for the per-symbol institutional-flow datasets and limits only their values: the
+    market itself always holds every symbol. Malformed or too many symbols raise ``CandidatePoolMarketSymbolsError``.
     """
+    flow_symbols = _requested_symbols(symbols)
+    if any(str(i["dataset"]) in _FLOW_DATASETS for i in inputs):
+        return _build_with_flows(Path(root), inputs, decision_day, flow_symbols)
+
     from .feature_catalogue import FeatureCatalogueError, get_dataset_spec, get_field
 
     root = Path(root)
@@ -916,7 +1127,8 @@ def build_candidate_pool_market(
         _apply_status_observations(price_captures, status_observations)
     if not bars:
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"{DAILY_BAR_DATASET} holds no usable daily bars")
-    symbols: dict[str, dict[str, Any]] = {s: {"dataset": DAILY_BAR_DATASET, "bars": rows} for s, rows in bars.items()}
+    market_symbols: dict[str, dict[str, Any]] = {
+        s: {"dataset": DAILY_BAR_DATASET, "bars": rows} for s, rows in bars.items()}
     for dataset in feature_datasets:
         observed = _read_observations(paths_by_dataset[dataset], dataset)
         fields = [(name, field) for name, d, field in declared if d == dataset]
@@ -927,11 +1139,11 @@ def build_candidate_pool_market(
         for key, series in observed.items():
             field, _, entity = key.partition("\x00")
             symbol = _canonical(entity)
-            if symbol not in symbols:
+            if symbol not in market_symbols:
                 continue
             for name, wanted in fields:
                 if wanted == field:
-                    symbols[symbol].setdefault("features", {}).setdefault(name, []).extend(
+                    market_symbols[symbol].setdefault("features", {}).setdefault(name, []).extend(
                         {"event_time": o["event_time"], "available_time": o["available_time"], "value": o["value"]}
                         for o in series)
     ordered = sorted(sessions)
@@ -971,7 +1183,7 @@ def build_candidate_pool_market(
         "source_refs": source_refs,
         "trading_sessions": ordered,
         "calendar_coverage_through": coverage,
-        "symbols": symbols,
+        "symbols": market_symbols,
         "includes_delisted": attestation["includes_delisted"],
         "includes_suspended": attestation["includes_suspended"],
         "survivorship_attestation": attestation,
