@@ -440,7 +440,7 @@ def _extract_effective_profile_grants(
         from integrations.openclaw.persona_agent_sync import unpinned_v3_baseline
 
         baseline = unpinned_v3_baseline(active_rev)
-        by_id = {r.get("revision_id"): r for r in revisions if isinstance(r, Mapping)}
+        by_id = {r["revision_id"]: r for r in revisions if isinstance(r, Mapping) and r.get("revision_id")}
 
     # Collect tools from any revoked, replaced, or rolled-back revisions so old sessions lose them immediately.
     for rev in revisions:
@@ -450,13 +450,15 @@ def _extract_effective_profile_grants(
         binding = rev.get("grant_binding") if isinstance(rev.get("grant_binding"), Mapping) else {}
         bid = str(binding.get("decision_id") or "").strip()
         delta = rev.get("approved_delta") if isinstance(rev.get("approved_delta"), Mapping) else {}
-        added = [str(t).strip() for t in (delta.get("added_tools") or []) if str(t).strip()]
-        removed = [str(t).strip() for t in (delta.get("removed_tools") or []) if str(t).strip()]
+        added = {str(t).strip() for t in (delta.get("added_tools") or []) if str(t).strip()}
+        removed = {str(t).strip() for t in (delta.get("removed_tools") or []) if str(t).strip()}
         if baseline and rev is not active_rev:
-            added = set(added) - (baseline & unpinned_v3_baseline(rev))
+            added -= baseline & unpinned_v3_baseline(rev)
             source = by_id.get(rev.get("base_revision_id"))
-            if removed and source and not rev.get("tool_search"):
-                removed = set(removed) - (baseline & unpinned_v3_baseline(source))
+            if removed and source and rev.get("tool_search") is None:
+                prior_baseline = unpinned_v3_baseline(source)
+                if prior_baseline <= removed:
+                    removed -= baseline & prior_baseline
         if rstate in {"revoked", "rolled_back", "replaced"} or (bid and bid in revoked_decisions):
             revoked_or_expired_tools.update(added)
         if removed:

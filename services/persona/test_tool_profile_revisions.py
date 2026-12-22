@@ -5238,7 +5238,7 @@ def test_p03_round15_multi_grant_quarantine_preserves_verified_and_recovers(
             }
 
 
-@pytest.mark.parametrize("transition", ["revoke", "rollback", "repair"])
+@pytest.mark.parametrize("transition", ["revoke", "rollback", "repair", "reenroll"])
 def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, transition):
     """Exercise owner, immutable snapshot, Gateway and the broker's actual per-run offer."""
     from integrations.openclaw.persona_agent_sync import PERSONA_NATIVE_AGENT_TOOL_PROFILE
@@ -5249,7 +5249,7 @@ def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, trans
     scope = dict(persona_id=pid, tenant_id="tenant-alpha")
     write = dict(**scope, actor_id="admin-1")
     monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
-    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "true" if transition == "reenroll" else "false")
     env = _build_stack(tmp_path, monkeypatch, pid=pid)
     owner = env["profile_owner"]
     headers = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": scope["tenant_id"]}
@@ -5272,9 +5272,14 @@ def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, trans
         return applied, decision
 
     r2, market_decision = grant(market, env["base_rev"])
-    if transition != "repair":
+    if transition == "reenroll":
+        monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    elif transition != "repair":
         monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED")
     r3, pricing_decision = grant("pricing_run_analytics", r2["revision_id"])
+    if transition == "reenroll":
+        assert "tool_call" in r3["approved_delta"]["removed_tools"]
+        monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED")
     if transition == "rollback":
         owner.rollback_to_safe_revision(**write, target_revision_id=r2["revision_id"], reason="drill")
     else:
@@ -5293,7 +5298,8 @@ def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, trans
         owner.reconcile_pending_active_gateway_sync(**write)
         assert owner.get_profile_state(**scope)["active_revision"] == f"ptp-{pid}-r5:f513417c7f6b"
     else:
-        assert expected <= set(r3["allowed_tools"])
+        if transition != "reenroll":
+            assert expected <= set(r3["allowed_tools"])
         assert r4["revision_id"] == f"ptp-{pid}-r4:f513417c7f6b"
     state = owner.get_profile_state(**scope)
     active = state["revisions"][-1]
@@ -5322,3 +5328,40 @@ def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, trans
     assert record["profile_revision"] == state["active_revision"]
     assert record["granted_tools"] == [market]
     assert set(record["allowed_tools"]) == expected
+
+    for target, status in (("persona_memory_recall", 200), ("persona_capability_snapshot", 200),
+                           ("pricing_run_analytics", 403)):
+        response = broker.handle(
+            authorization="Bearer test", authorize_only=True,
+            body={"tool": "tool_call", "agent_id": pid, "run_id": "run-r4",
+                  "session_key": f"agent:{pid}:openresponses-user:sess-1", "params": {"id": target, "args": {}}},
+        )
+        assert response.status_code == status, response.body
+        if status == 200:
+            assert response.body["resolved_tool_target"] == target
+
+    def read(path):
+        resp = env["persona_client"].get(path, headers=headers)
+        assert resp.status_code == 200
+        return resp.json()
+
+    report = verify_profile_revision_readback(
+        **scope, persona_get=read,
+        governance_get=lambda path: env["gov_client"].get(
+            path, headers={"Authorization": f"Bearer {env['viewer_token']}"},
+        ).json(),
+        gateway_get=lambda _: {"profile": env["gw"].lookup(pid)},
+    )
+    assert report["passed"], report
+
+    if transition == "revoke":
+        # A real native grant on the historical decision remains revoked. The
+        # other five unpinned v3 tools still belong to the daily baseline.
+        persona = env["persona_owner"].get(pid).model_dump(mode="json")
+        snapshot = env["cap_owner"].get(active["snapshot_id"]).model_dump(mode="json")
+        historical = persona["metadata"]["tool_profile_state"]["revisions"][2]
+        pin = historical["active_grants"]["pricing_run_analytics"]
+        historical["active_grants"]["tool_call"] = pin
+        historical["approved_delta"]["tool_pins"]["tool_call"] = pin
+        evaluated = evaluate_participant_action_capability(persona, snapshot, run_purpose="daily_cycle")
+        assert set(evaluated["effective_tools"]) == expected - {"tool_call"}

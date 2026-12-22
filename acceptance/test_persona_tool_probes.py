@@ -474,6 +474,9 @@ def test_v3_profile_probe_checks_missing_native_before_grant_skip(monkeypatch, l
         assert code == 1
         assert f"{layer}_missing_v3_tools:{tool}" in report["reports"][0]["failures"]
         rows[layer].append(tool)
+    daily["tool_pins"] = {"tool_call": {"pin_conflict": "schema_digest_mismatch"}}
+    assert "daily_cycle_missing_v3_tools:tool_call" in verify(pid)["failures"]
+    daily.pop("tool_pins")
     monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
     rows[layer].remove("tool_call")
     assert support.run_per_persona("p", cfg, verify)[0] == (0 if granted else support.SKIP_EXIT)

@@ -99,7 +99,12 @@ def verify_profile_revision_readback(
     eff_tools = {str(t) for t in (action_cap.get("effective_tools") or [])}
 
     if v3:
-        check_v3("daily_cycle", eff_tools, action_cap.get("revoked_tools") or [])
+        pins = action_cap.get("tool_pins")
+        conflicts = (
+            {name for name, pin in pins.items() if isinstance(pin, Mapping) and pin.get("pin_conflict")}
+            if isinstance(pins, Mapping) else set()
+        )
+        check_v3("daily_cycle", eff_tools, conflicts.union(action_cap.get("revoked_tools") or []))
 
     gateway_profile: Mapping[str, Any] | None = None
     if gateway_get is not None:
