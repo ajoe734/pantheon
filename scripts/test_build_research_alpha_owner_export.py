@@ -433,7 +433,8 @@ def _scoped_fetch(raw):
         capture = served[path]
         body = [r for r in capture["body"] if r.get("tenant_id") in (None, tenant)
                 and r.get("task_id") not in ("unscoped", "external") and r.get("run_id") != "outside"]
-        headers = {"X-Total-Count": str(len(body)), "X-Excluded-Unscoped-Count": "1"}
+        headers = {"X-Total-Count": str(len(body)), "X-Export-Total-Count": str(len(capture["body"])),
+                   "X-Excluded-Unscoped-Count": "1"}
         return 200, headers, body
 
     return fetch, seen
@@ -445,13 +446,28 @@ def test_collect_reads_builds_the_capture_from_scoped_owner_reads(raw):
     reads = builder.collect_reads("https://research.internal/", "read-token", tenant, fetch=fetch)
     assert {p for p, *_ in seen} == set(builder.SOURCES[n] for n in ("tasks", "runs", "entries"))
     assert {(t, x) for _, t, x in seen} == {("read-token", tenant)}
-    assert reads["tasks"]["export_total"] == reads["tasks"]["total"] == len(reads["tasks"]["body"])
+    assert reads["tasks"]["total"] == len(reads["tasks"]["body"])
+    assert reads["tasks"]["source_total"] == len(raw["tasks"]["body"]) > reads["tasks"]["export_total"] == 7
+    assert reads["runs"]["source_total"] == len(raw["runs"]["body"]) > reads["runs"]["export_total"] == 3
     assert reads["tasks"]["excluded_unscoped_count"] == 1
-    reads["personas"] = raw["personas"]
+    assert "personas" not in reads
+
+
+def test_collect_reads_chains_the_persona_lineage_directory(raw):
+    tenant = raw["tasks"]["tenant_id"]
+    fetch, _ = _scoped_fetch(raw)
+    records = list(raw["personas"]["body"])
+    reads = builder.collect_reads("https://research.internal/", "read-token", tenant, fetch=fetch,
+                                  personas=lambda t: (records if t == tenant else [], len(records)))
+    assert reads["personas"]["total"] == len(records) and reads["personas"]["tenant_id"] == tenant
     assert builder.build_export(reads, tenant)["tasks"]["excluded_unscoped_count"] == 1
+    with pytest.raises(ValueError):
+        builder.collect_reads("https://research.internal/", "read-token", tenant, fetch=fetch,
+                              personas=lambda t: (records, len(records) + 1))
 
 
-@pytest.mark.parametrize("fault", ["no_total_header", "wrong_total", "bad_status", "no_excluded", "bad_url", "bad_token"])
+@pytest.mark.parametrize("fault", ["no_total_header", "wrong_total", "bad_status", "no_excluded", "no_export_total",
+                                   "export_below_scoped", "bad_url", "bad_token"])
 def test_collect_reads_fails_closed(raw, fault):
     tenant = raw["tasks"]["tenant_id"]
     fetch, _ = _scoped_fetch(raw)
@@ -467,6 +483,10 @@ def test_collect_reads_fails_closed(raw, fault):
             status = 204
         elif fault == "no_excluded":
             headers.pop("X-Excluded-Unscoped-Count")
+        elif fault == "no_export_total" and "runs" in u:
+            headers.pop("X-Export-Total-Count")
+        elif fault == "export_below_scoped" and "tasks" in u:
+            headers["X-Export-Total-Count"] = str(len(body) - 1)
         return status, headers, body
 
     if fault == "bad_url":

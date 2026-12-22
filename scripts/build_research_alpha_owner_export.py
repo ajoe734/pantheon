@@ -19,7 +19,9 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     # Importing the directory predicates initializes a store whose constructor
     # ensures its parent exists. Use the existing cwd, never a runtime data dir.
-    os.environ["BFF_DATA_DIR"] = "."
+    # The served --collect-url path reads the BFF's own persona directory, so it keeps the real data dir.
+    if "--collect-url" not in sys.argv:
+        os.environ["BFF_DATA_DIR"] = "."
 
 if not __package__:
     # Direct execution puts scripts/ on the path, but the persona classifiers
@@ -49,6 +51,8 @@ def _capture(raw, name, tenant):
     unscoped = name in ("tasks", "runs")
     if unscoped:
         fields.add("export_total")
+        if isinstance(raw, dict) and "source_total" in raw:
+            fields.add("source_total")
     # A tenant-scoped owner read cannot show unstamped rows, so it reports their count itself.
     reported_excluded = name == "tasks" and isinstance(raw, dict) and "excluded_unscoped_count" in raw
     if reported_excluded:
@@ -59,6 +63,9 @@ def _capture(raw, name, tenant):
     check.require(check.number(raw["total"], name) == len(body), name + ".total")
     total = check.number(raw["export_total"], name) if unscoped else raw["total"]
     check.require(total > 0, name + ".empty")
+    if "source_total" in fields:
+        # Pre-filter source count from the scoped read: never below the tenant's own count.
+        check.require(check.number(raw["source_total"], name) >= total, name + ".source_total")
     if reported_excluded:
         check.number(raw["excluded_unscoped_count"], name)
     return {k: raw[k] for k in ("tenant_id", "captured_at", "http_status", "request")} | {
@@ -243,7 +250,24 @@ def _http_get(url, token, tenant):
         raise check.Invalid("owner_read_unavailable") from None
 
 
-def collect_reads(base_url, token, tenant, fetch=_http_get, now=None):
+def _count_header(headers, header, name):
+    try:
+        value = int(headers[header])
+    except (KeyError, TypeError, ValueError):
+        raise check.Invalid("%s.%s_missing" % (name, header.lower())) from None
+    check.require(value >= 0, name + "." + header.lower())
+    return value
+
+
+def served_persona_records(tenant):
+    """The tenant's persona lineage directory from this same served image, with its independent count."""
+    from services.control_plane.bff.personas.service import _get_persona_directory_snapshot
+
+    snapshot = _get_persona_directory_snapshot(tenant, snapshot_at=datetime.now(timezone.utc))
+    return list(snapshot.records_by_id.values()), snapshot.total
+
+
+def collect_reads(base_url, token, tenant, fetch=_http_get, now=None, personas=None):
     """Read the three Research owner sources as ``tenant`` and return the capture ``build_export`` reduces.
 
     Uses only the Research service's own tenant-scoped read credential. A missing or disagreeing server
@@ -259,21 +283,29 @@ def collect_reads(base_url, token, tenant, fetch=_http_get, now=None):
         captured_at = (now() if now else datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         check.require(status == 200, name + ".http_status")
         rows = check.rows(body, name)
-        try:
-            server_total = int(headers["X-Total-Count"])
-        except (KeyError, TypeError, ValueError):
-            raise check.Invalid(name + ".total_header_missing") from None
-        check.require(server_total == len(rows), name + ".total_header")
+        scoped = _count_header(headers, "X-Total-Count", name)
+        check.require(scoped == len(rows), name + ".total_header")
         capture = {"source": SOURCES[name], "tenant_id": tenant, "captured_at": captured_at,
                    "http_status": status, "request": {}, "total": len(rows), "body": rows}
         if name in ("tasks", "runs"):
-            capture["export_total"] = server_total
+            # The tenant count and the pre-filter source count are separate headers; neither is inferred
+            # from the other. The source count is carried so build_export can bound it.
+            capture["export_total"] = scoped
+            capture["source_total"] = _count_header(headers, "X-Export-Total-Count", name)
+            check.require(capture["source_total"] >= scoped, name + ".source_total")
         if name == "tasks":
-            try:
-                capture["excluded_unscoped_count"] = int(headers["X-Excluded-Unscoped-Count"])
-            except (KeyError, TypeError, ValueError):
-                raise check.Invalid("tasks.excluded_header_missing") from None
+            capture["excluded_unscoped_count"] = _count_header(headers, "X-Excluded-Unscoped-Count", name)
+            check.require(capture["excluded_unscoped_count"] <= capture["source_total"] - scoped,
+                          "tasks.excluded_unscoped_count")
         reads[name] = capture
+    if personas is not None:
+        # Same tenant, same image version and the same capture window as the three HTTP reads.
+        records, total = personas(tenant)
+        check.require(isinstance(records, list) and total == len(records), "personas.total")
+        reads["personas"] = {
+            "source": SOURCES["personas"], "tenant_id": tenant,
+            "captured_at": (now() if now else datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "http_status": 200, "request": {}, "total": total, "body": records}
     return reads
 
 
@@ -294,7 +326,8 @@ def main():
             backend, frontend = args.served_pair
             check.require(all(re.fullmatch("[0-9a-f]{40}", sha) for sha in args.served_pair)
                           and os.environ.get("GIT_SHA") == backend, "image_revision")
-            raw = collect_reads(args.collect_url, sys.stdin.readline().rstrip("\r\n"), args.tenant_id)
+            raw = collect_reads(args.collect_url, sys.stdin.readline().rstrip("\r\n"), args.tenant_id,
+                                personas=served_persona_records)
         elif args.served_pair:
             backend, frontend = args.served_pair
             check.require(all(re.fullmatch("[0-9a-f]{40}", sha) for sha in args.served_pair)
