@@ -34,8 +34,8 @@ TARGETS = ("services/source_ingestion/tests", "services/source_ingestion/test_*.
 DEFAULT_SHARDS = 4
 DEFAULT_MAX_TEST_SECONDS = 300.0
 # Whole run, collection included. The CI step is killed at 1500s without output;
-# the 180s gap covers STOP_GRACE_SECONDS plus printing logs.
-DEFAULT_MAX_TOTAL_SECONDS = 1320.0
+# the 100s gap covers STOP_GRACE_SECONDS plus printing logs.
+DEFAULT_MAX_TOTAL_SECONDS = 1400.0
 STOP_GRACE_SECONDS = 30.0
 DEFAULT_WEIGHT = 2.0
 # Measured seconds per file (4 shards, DEV-FIX-58633D8AD6292628 evidence). Files

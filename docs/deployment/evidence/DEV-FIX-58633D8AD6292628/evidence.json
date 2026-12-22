@@ -300,7 +300,7 @@
     ]
   },
   "diagnosability": {
-    "max_total_seconds": 1320,
+    "max_total_seconds": 1400,
     "step_limit_seconds": 1500,
     "stop_grace_seconds": 30,
     "behaviour": "SIGINT so pytest prints its traceback and junit, SIGKILL of the shard's process group after the grace period, log tails and unfinished shards with their files, exit 1. SIGTERM to the runner also kills the shards. Shard logs print as each shard ends, and every run prints its slowest files next to their weights."
@@ -375,9 +375,29 @@
       "services/source_ingestion/tests/test_collector_outcome_truth.py": 11.5,
       "services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py": 11.5
     },
-    "follow_up": "This run showed test_finmind_fundamentals_gate_coverage.py (new in dev) unlisted at 70.6s, and two PostgreSQL files under-weighted. Weights 103, 26 and 24 were added afterwards: CI seconds times 1.46, the local/CI ratio of this run. The later head's timings are in its own CI run."
+    "follow_up": "This run showed test_finmind_fundamentals_gate_coverage.py (new in dev) unlisted at 70.6s, and two PostgreSQL files under-weighted. Weights 103, 26 and 24 were added afterwards: CI seconds times 1.46, the local/CI ratio of this run. See second_run.",
+    "second_run": {
+      "head": "9687e53389c6b814607671165b5b1c8d74c9b029",
+      "run": 51160307230,
+      "conclusion": "success, all Branch CI jobs",
+      "step_started": "2026-12-22T20:27:23Z",
+      "step_completed": "2026-12-22T20:47:44Z",
+      "step_seconds": 1221,
+      "collected": 5850,
+      "ran": 5850,
+      "skipped": 12,
+      "shard_seconds": [
+        1047,
+        1110,
+        1166,
+        1116
+      ],
+      "total_seconds": 1172,
+      "slowest_over_average": 1.05,
+      "comparison": "Slow runner: 4439 summed shard seconds, like job 157852528735 of the old table (4429 summed, 1360s total, 1408s step) with 63 fewer tests."
+    }
   },
-  "residual_risk": "Hosted runners vary about 2x (2195 to 4429 summed shard seconds). On the slowest one seen a balanced shard is about 1110s, against the 1320s limit. The runner's own test file runs in the CI test sweep, which picks up unlisted test files by default.",
+  "residual_risk": "Hosted runners vary about 2x (2195 to 4429 summed shard seconds). On the slowest seen, balanced shards still need a 1221s step (81% of 1500s), so imbalance is fixed but total volume is the next limit: about 280s of step time left on such a runner. The limit was raised from 1320s to 1400s after that run so a slow but healthy run is not cut. Options when volume grows, none taken here: cut cost in the five heaviest files (about 42% of all test time: intraday_official_market_identity, intraday_snapshot_symbol_identity, snapshot_current_record_store, snapshot_read_lock_free, retention), or move part of the suite to a second CI job in branch-ci.yml. The runner's own test file runs in the CI test sweep, which picks up unlisted test files by default.",
   "validation": [
     "python -m pytest -q scripts/test_ci_source_ingestion_test_shards.py scripts/test_branch_ci_gate_selection.py scripts/test_branch_ci_postgres_images.py: 60 passed"
   ],

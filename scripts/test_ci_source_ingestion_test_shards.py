@@ -55,7 +55,7 @@ class ShardPlanTests(unittest.TestCase):
         workflow = (sh.REPO_ROOT / ".github/workflows/branch-ci.yml").read_text()
         step = workflow.split("- name: Run source ingestion tests", 1)[1]
         step_limit = 60 * int(re.search(r"timeout-minutes: (\d+)", step).group(1))
-        self.assertLessEqual(sh.DEFAULT_MAX_TOTAL_SECONDS + sh.STOP_GRACE_SECONDS + 120, step_limit)
+        self.assertLessEqual(sh.DEFAULT_MAX_TOTAL_SECONDS + sh.STOP_GRACE_SECONDS + 60, step_limit)
 
 
 class RunnerTests(unittest.TestCase):
