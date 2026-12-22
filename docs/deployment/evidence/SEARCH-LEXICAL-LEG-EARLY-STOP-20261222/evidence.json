@@ -1,6 +1,6 @@
 {
   "task_id": "SEARCH-LEXICAL-LEG-EARLY-STOP-20261222",
-  "owner": "Claude2",
+  "owner": "Claude",
   "reviewer": "Antigravity2",
   "class": "RC4 case-file research evidence is repaired one symptom at a time, instance 2026-12-22 (R2 after SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222)",
   "hosted_acceptance_claimed": false,
@@ -62,7 +62,8 @@
     "failed_check": "Service suites (postgres) on b949e2c2cb, job 157866968889",
     "cause": "All 3 pulls of public.ecr.aws/docker/library/postgres:16-alpine were refused with 'toomanyrequests: Data limit exceeded'. Checkout was skipped and no test ran, so the failure says nothing about this code.",
     "action": "Merged dev, reran the Search suite and the storage manifest tests, pushed a new head. No product or test code of this task changed since b949e2c2cb.",
-    "next_head_99dcef660f": "Service suites (postgres) passed. Smoke acceptance failed in 2 of 2 attempts because 'Run source ingestion tests' reached its 25 minute limit without reporting any test result. Dev 4e580dcec0 failed the same way (run 51123630315), as did other task branches; passing runs that day took about 15-23 minutes. services/source_ingestion does not reference pg_retrieval."
+    "next_head_99dcef660f": "Service suites (postgres) passed. Smoke acceptance failed in 2 of 2 attempts because 'Run source ingestion tests' reached its 25 minute limit without reporting any test result. Dev 4e580dcec0 failed the same way (run 51123630315), as did other task branches; passing runs that day took about 15-23 minutes. services/source_ingestion does not reference pg_retrieval.",
+    "next_head_e08fca6390": "Service suites (postgres) passed (job 157941504437), which confirms the original failure was the refused image pull. The later return named the same check again; the code needed no repair. Dev 46a7c4dfd5 was merged for the new review head, with no change to this task's product or test code."
   },
   "security_note": "The function runs as the table owner, which bypasses RLS on hosted (retrieval_owner is the container superuser), so it repeats the tenant policy itself. Its ids only select which rows the caller then reads under RLS with the full eligibility filter. If the owner did not bypass RLS, the function would be slower but not wider. Reviewer: please check this boundary specifically.",
   "offline_measurement": {
@@ -104,7 +105,7 @@
       "exit_code": 0
     },
     {
-      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py (with dev 072efc8ec6 merged, jieba and qdrant_client installed)",
+      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py (with dev 46a7c4dfd5 merged, jieba and qdrant_client installed)",
       "result": "618 passed, 84 skipped, 0 failed. The skips need a database DSN, the packaged model or ranx.",
       "exit_code": 0
     },
