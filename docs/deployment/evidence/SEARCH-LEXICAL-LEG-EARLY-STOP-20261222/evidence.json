@@ -11,13 +11,56 @@
   ],
   "changes": {
     "common_term": "New partial btree idx_search_retrieval_active_recent (tenant_id, updated_at DESC, id) WHERE is_active. The unchanged candidate query walks it newest first and stops at lexical_window eligible matches. record_kind is not in the index so that searches without a kind stop early too.",
-    "rare_term": "New function search_lexical_match_ids(tsquery): SECURITY DEFINER, owned by the schema owner, fixed search_path, EXECUTE only for pantheon_retrieval. It uses the GIN index and returns at most 2001 ids of active rows of pantheon.current_tenant, no other data; an unset or empty tenant returns nothing. Up to 2000 ids: they are read by primary key newest first until the window is full. 2001 ids: the common-term path is used and the ids are discarded.",
+    "rare_term": "New function search_lexical_match_ids(tsquery): SECURITY DEFINER, owned by the schema owner, fixed search_path, EXECUTE only for pantheon_retrieval. It finds matches in the GIN index (see review_round_2) and returns at most 2001 ids of active rows of pantheon.current_tenant, no other data; an unset or empty tenant returns nothing. Up to 2000 ids: they are read by primary key newest first until the window is full. 2001 ids: the common-term path is used and the ids are discarded.",
     "final_join": "fused is MATERIALIZED and each fused id is read by primary key.",
     "schema_path": "The index and function are applied by PostgresRetrievalBackend.setup_schema after the schema file, in the same transaction and under the same advisory lock, and are part of the marker digest, so the next search-svc start applies them once to an existing database. retrieval_index.sql is unchanged: the statements sit beside the existing primary-key migration constant, because test_retrieval_schema_on_start.py (outside this task's artifacts) pins that file's text.",
     "unchanged": "Eligibility predicates, RLS policies, RRF weights and ranks, window and candidate limits, the 6000 ms query and 10000 ms index statement limits, the HNSW leg and its planner settings, keyword / full_text / semantic modes."
   },
+  "review_round_2": {
+    "finding": "Antigravity2 on c36a2d2cc0: search_lexical_match_ids could use a btree index alone and detoast tsv of every active row. Reproduced: all 5 terms of the test fixture used idx_search_retrieval_kind_active only.",
+    "cause": "The planner does not count detoasting tsv, and it does count the GIN pending list (456 pages on the fixture), so on a small table the btree index alone looked cheaper. enable_seqscan and enable_indexscan do not affect bitmap scans.",
+    "fix": "The function sets cpu_tuple_cost = 1000 for its own query only. Each fetched row then outweighs the GIN pages, so a plan that filters every active row loses. The tenant and active conditions, privileges and search_path are unchanged.",
+    "why_not_the_suggested_case_expression": "Tried and measured. It forces GIN, but it also stops PostgreSQL from combining GIN with an active-row index, so heap pages of superseded matches are read. Pages read by the function after a restart on the hosted-size table, CASE form against this fix: oldnews (408 active of 35,215 matches) 16,691 against 525; middle (1,837 of 10,539) 9,926 against 1,950.",
+    "guarantee_limit": "This is a cost-based choice, not a syntactic one. The GIN index was used in all 50 checked combinations: 5 terms, generic and custom plans, and 5 table states (analyzed or without statistics, each with the pending list full or merged, plus all rows active). Highest count: 771 pages, against 24,259-25,078 reported in the review.",
+    "test": "test_lexical_lookup_uses_the_gin_index_and_never_detoasts_every_active_row reads the plan the function itself ran (auto_explain, as pantheon_retrieval) and bounds its pages. It fails for 5 of 5 terms on c36a2d2cc0 and passes here.",
+    "hosted_size_recheck": {
+      "fixture": "New disposable pgvector 0.8.0-pg16, 1 GB memory: 84,315 synthetic rows, 14,700 active, heap 132 MB, TOAST 2.0 GB, GIN 211 MB, tsv 11.3 KB on average.",
+      "function_pages_read_after_restart": {
+        "common_9261_active": 2001,
+        "middle_1837_active": 1950,
+        "oldnews_408_active": 525,
+        "rare_5_active": 114,
+        "no_match": 3
+      },
+      "whole_search_seconds_after_restart": {
+        "common": [
+          0.18,
+          0.183
+        ],
+        "middle": [
+          0.222,
+          0.289
+        ],
+        "oldnews": [
+          0.186,
+          0.157
+        ],
+        "rare": [
+          0.112,
+          0.109
+        ],
+        "no_match": [
+          0.101,
+          0.108
+        ]
+      },
+      "dev_code_without_the_new_index": "Common term 0.90 s and 0.89 s after restart. The operating system cache was warm, so unlike the earlier measurement below it did not reach the 6 s limit.",
+      "ranking_equivalence": "28 of 28 hybrid searches identical to dev code in ids, scores and component scores (26 with hits)."
+    }
+  },
   "security_note": "The function runs as the table owner, which bypasses RLS on hosted (retrieval_owner is the container superuser), so it repeats the tenant policy itself. Its ids only select which rows the caller then reads under RLS with the full eligibility filter. If the owner did not bypass RLS, the function would be slower but not wider. Reviewer: please check this boundary specifically.",
   "offline_measurement": {
+    "measured_at": "c36a2d2cc0, before review round 2. The function used the same index combination at this size then as now.",
     "fixture": "Disposable pgvector/pgvector:0.8.0-pg16, 1 GB memory, default shared_buffers. 84,315 synthetic rows, 14,663 active, random updated_at order, tsv 11.4 KB and metadata 2.1 KB on average, table 1.66 GB, GIN 233 MB. Common term in 63% of active rows. Same request shape as the hosted case file (top_k 8, window 240). Synthetic rows only; nothing read from hosted.",
     "dev_code": "Common term: canceled at 6 s in 2 of 2 runs, which reproduces the 504.",
     "this_branch_seconds_after_postgres_restart": {
@@ -51,23 +94,18 @@
   "tests": [
     {
       "command": "python -m pytest -q services/search/tests/test_query_path_statements.py",
-      "result": "45 passed (7 new, on real PostgreSQL + pgvector with EXPLAIN ANALYZE row counts, no wall-clock assertions). No existing test was changed.",
+      "result": "50 passed (12 new in this task, on real PostgreSQL + pgvector with plan, row and page counts, no wall-clock assertions). No existing test was changed.",
       "exit_code": 0
     },
     {
-      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py --ignore services/search/tests/test_qdrant_backend.py",
-      "result": "610 passed, 80 skipped, 3 failed. The 3 failures are test_zh_segmentation.py: jieba is not installed in the worker interpreter. test_qdrant_backend.py cannot be collected here (qdrant_client not installed).",
-      "exit_code": 1
-    },
-    {
-      "command": "Same services/search run with jieba 0.42.1 and its bundled dictionary, and PANTHEON_RETRIEVAL_INTEGRATION_DSN set",
-      "result": "614 passed, 67 skipped, 1 failed: test_search_memory_bound.py::test_streaming_drain_peak_memory_depends_on_batch_not_row_count. It did not fail again: it passed in the other full run and in 2 of 2 isolated runs with jieba on both this branch and dev. It uses a fake store and does not call pg_retrieval.search. Cause not established.",
-      "exit_code": 1
-    },
-    {
-      "command": "test_pg_retrieval.py with PANTHEON_SEARCH_POSTGRES_DSN, jieba and a deterministic stand-in for the embedding model",
-      "result": "21 passed, 6 skipped. The 6 integration-DSN tests passed in the run above.",
+      "command": "python -m pytest -q services/search scripts/test_check_storage_manifest.py (with dev 486f3059ff merged, jieba and qdrant_client installed)",
+      "result": "618 passed, 84 skipped, 0 failed. The skips need a database DSN, the packaged model or ranx.",
       "exit_code": 0
+    },
+    {
+      "command": "The test files that use PANTHEON_SEARCH_POSTGRES_DSN or PANTHEON_RETRIEVAL_INTEGRATION_DSN, on a disposable pgvector, with jieba's bundled dictionary and a deterministic stand-in for the embedding model",
+      "result": "169 passed, 33 skipped, 2 failed. All 27 tests of test_pg_retrieval.py ran and passed. The 2 failures are the fixed-thread-count tests in test_embedding_cpu_bound.py, which test the engine the stand-in replaces; they pass in the full run above. Without the stand-ins 4 tests fail because this host has no dict.txt.big and no embedding model.",
+      "exit_code": 1
     },
     {
       "command": "python3 scripts/check_storage_manifest.py",
@@ -92,6 +130,7 @@
   ],
   "residual_findings": [
     "keyword and full_text modes still rank every matching row, because they order by text score over all matches. They have the same cost on a common term; the case file does not use them.",
-    "idx_search_retrieval_tsv covers all rows although only active rows are searched (14,705 of 84,315 on hosted). A partial index would be much smaller, but building it could exceed the 10 s schema statement limit."
+    "idx_search_retrieval_tsv covers all rows although only active rows are searched (14,705 of 84,315 on hosted). A partial index would be much smaller, but building it could exceed the 10 s schema statement limit.",
+    "New GIN entries wait in a pending list (at most 4 MB, 512 pages, by PostgreSQL default) that every lookup reads until autovacuum merges it. At the hosted cold rate that adds at most about 0.17 s (estimate)."
   ]
 }
