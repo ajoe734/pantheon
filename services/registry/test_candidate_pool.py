@@ -896,3 +896,89 @@ def test_feature_cursor_breaks_equal_availability_and_ingest_ties_by_original_ro
                 else:
                     expected_members = [] if day == "2025-04-02" else expected_may_members
                     assert ref["members"] == expected_members
+
+
+# --- one evaluation's replays share the position-independent work ------------------------------
+
+from services.registry.candidate_pool import screen_reuse_scope  # noqa: E402
+
+
+def _replay_window(artifact, market, days, collect):
+    positions = {s: {"current_direction": "FLAT", "holding_bars": 0} for s in market["symbols"]}
+
+    def roll(_day):
+        for position in positions.values():
+            if position["current_direction"] != "FLAT":
+                position["holding_bars"] += 1
+
+    def after(day, views):
+        collect.append((day, copy.deepcopy(views)))
+        for symbol, view in views.items():
+            positions[symbol] = {"current_direction": view.get("target_direction", positions[symbol]["current_direction"]),
+                                 "holding_bars": view.get("holding_bars", positions[symbol]["holding_bars"])}
+
+    replay_screened_views(artifact, market, days, positions, before_day=roll, after_day=after)
+
+
+def test_replay_validates_each_distinct_artifact_once(monkeypatch):
+    artifact, market = screen_artifact(), recorded_market()
+    calls = {"n": 0}
+    original = fr.validate_factor_rule_logic
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fr, "validate_factor_rule_logic", counted)
+    _replay_window(artifact, market, market["trading_sessions"], [])
+    # the screened artifact once, its screen-free member artifact once (per dataset): never per symbol or session
+    assert calls["n"] <= 2, calls
+
+
+def test_windows_inside_a_reuse_scope_equal_unscoped_replays_and_reuse_the_work(monkeypatch):
+    artifact, market = screen_artifact(), recorded_market()
+    days = market["trading_sessions"]
+    windows = [days, days[:25], days[25:], days[10:30]]
+    expected = []
+    for window in windows:
+        out = []
+        _replay_window(artifact, copy.deepcopy(market), window, out)
+        expected.append(out)
+
+    rules = {"n": 0}
+    original_prefix = fr.RuleEvalReuse.last_bar
+
+    def counted_last_bar(self, key, compute):
+        def counting():
+            rules["n"] += 1
+            return compute()
+        return original_prefix(self, key, counting)
+
+    monkeypatch.setattr(fr.RuleEvalReuse, "last_bar", counted_last_bar)
+    scoped = []
+    with screen_reuse_scope():
+        for window in windows:
+            out = []
+            _replay_window(artifact, copy.deepcopy(market), window, out)  # equal, not identical, market
+            scoped.append(out)
+    assert scoped == expected
+    # each (symbol, session) rule evaluation ran at most once across all four windows
+    assert rules["n"] <= len(market["symbols"]) * len(days)
+    assert rules["n"] < sum(len(w) for w in windows) * len(market["symbols"])
+
+
+def test_reuse_scope_is_released_and_never_crosses_different_inputs():
+    artifact, market = screen_artifact(), recorded_market()
+    days = market["trading_sessions"][:30]
+    with screen_reuse_scope():
+        first = []
+        _replay_window(artifact, market, days, first)
+        other = copy.deepcopy(market)
+        other["symbols"]["2330.TW"]["bars"][5]["close"] *= 3  # different market content: no reuse
+        changed = []
+        _replay_window(artifact, other, days, changed)
+    fresh = []
+    _replay_window(artifact, other, days, fresh)
+    assert changed == fresh
+    from services.registry import candidate_pool as cp
+    assert cp._REUSE_SCOPE.get() is None
