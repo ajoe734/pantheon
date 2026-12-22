@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import shutil
 import threading
-import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -1478,6 +1477,7 @@ def test_slow_boundary_times_out_to_active_only_without_mutating_cursor_and_reus
     real_build_boundary = gmd.build_market_boundary
     started = threading.Event()
     release = threading.Event()
+    boundary_finished = threading.Event()
     calls = {"n": 0}
     calls_lock = threading.Lock()
 
@@ -1485,24 +1485,26 @@ def test_slow_boundary_times_out_to_active_only_without_mutating_cursor_and_reus
         with calls_lock:
             calls["n"] += 1
         started.set()
-        release.wait(timeout=5.0)
-        return real_build_boundary(*args, **kwargs)
+        release.wait(timeout=30.0)
+        try:
+            return real_build_boundary(*args, **kwargs)
+        finally:
+            boundary_finished.set()
 
     with patch.object(gmd, "build_market_boundary", side_effect=_slow_boundary):
         try:
             monkeypatch.setattr(au, "FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS", 0.05)
 
-            # 1. Slow boundary times out rapidly into active-only fallback.
-            t0 = time.monotonic()
+            # 1. Slow boundary times out into active-only fallback while boundary is still blocked.
             r1 = client.post(
                 "/api/source-ingest/active-universe/schedule",
                 json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
                 headers=headers,
             )
-            elapsed = time.monotonic() - t0
             assert r1.status_code == 200, r1.text
-            assert elapsed < 1.0, f"expected bounded timeout fallback, took {elapsed:.3f}s"
-            assert started.wait(timeout=1.0)
+            assert started.wait(timeout=5.0)
+            assert not release.is_set()
+            assert not boundary_finished.is_set()
             job1 = r1.json()["jobs"][0]
             assert job1["symbols"] == list(ACTIVE_INPUT)
             gc1 = job1["gate_coverage"]
@@ -1664,3 +1666,41 @@ def test_gate_universe_cache_delta_active_and_lru_bound(
             assert len(au._GATE_UNIVERSE_CACHE) == 2
         finally:
             clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+def test_gate_universe_thread_start_failure_clears_active_flight(
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    real_start = threading.Thread.start
+    attempts = {"n": 0}
+
+    def _fail_once(self: threading.Thread) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    try:
+        with patch.object(threading.Thread, "start", _fail_once):
+            res1 = resolve_finmind_gate_filer_universe(
+                store_root,
+                active_symbols=ACTIVE_INPUT,
+                run_date=RUN_DATE,
+                top_n=5,
+            )
+            assert res1["status"] == "fallback_active_only"
+            assert str(res1["reason"]).startswith("market_boundary_unavailable:")
+            assert au._GATE_UNIVERSE_ACTIVE_FLIGHT is None
+
+            res2 = resolve_finmind_gate_filer_universe(
+                store_root,
+                active_symbols=ACTIVE_INPUT,
+                run_date=RUN_DATE,
+                top_n=5,
+            )
+            assert res2["status"] == "ok"
+            assert res2["gate_filers"]
+    finally:
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)

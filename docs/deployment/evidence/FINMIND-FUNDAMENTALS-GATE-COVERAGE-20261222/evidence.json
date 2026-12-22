@@ -6,23 +6,13 @@
   "review_independence": "Antigravity2 (Antigravity family) -> Claude2 (Claude family)",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "7914d4f035b32d5a3327640dcdd13c7702a48fb7",
+  "base_commit": "ec25fed0e6f03964653b9fa8f9cac7998e9b842f",
   "hosted_writes": false,
   "new_schedulers_jobs_or_writers": false,
   "manifest_sync_required": true,
   "prior_merged_deliveries": [
-    {
-      "task_id": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222-DEV",
-      "pr_number": 9169,
-      "merge_commit": "486f3059ffc9bdcde832ceefb3ca3f793e19c229",
-      "scope": "request.symbol_history_starts, fail-closed max_records=500, refresh_coverage.per_symbol (including missing_datasets), and MarketDataStorageWriter._drop_unchanged_fundamentals rerun deduplication"
-    },
-    {
-      "task_id": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222-DEV-2",
-      "pr_number": 9175,
-      "merge_commit": "7914d4f035b32d5a3327640dcdd13c7702a48fb7",
-      "scope": "Gate filer rotation in single mixed frontier job per connector, v1 JSON cursor with incomplete/deferral tracking, per-symbol isolation of rotation fetches, and record ordering"
-    }
+    {"task_id": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222-DEV", "pr_number": 9169, "merge_commit": "486f3059ffc9bdcde832ceefb3ca3f793e19c229", "scope": "request.symbol_history_starts, fail-closed max_records=500, refresh_coverage.per_symbol (missing_datasets), and _drop_unchanged_fundamentals rerun dedup"},
+    {"task_id": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222-DEV-2", "pr_number": 9175, "merge_commit": "7914d4f035b32d5a3327640dcdd13c7702a48fb7", "scope": "Gate filer rotation in single mixed frontier job per connector, v1 JSON cursor with incomplete/deferral tracking, per-symbol fetch isolation, and record ordering"}
   ],
   "changed_files": [
     "services/source_ingestion/active_universe.py",
@@ -46,31 +36,12 @@
       "services.research.template_demand_search._fundamental_universe"
     ],
     "no_second_listing_reader_or_copy": true,
-    "gate_policy_unchanged": {
-      "MAX_DATASET_SYMBOLS": 60,
-      "min_history_bars": 480,
-      "min_history_calendar_days": 730,
-      "fundamentals_expansion_top_n": 120
-    },
     "active_symbols_preserved_first": true,
-    "hosted_readonly_measurement": {
-      "measured_at": "2026-12-22T18:16Z",
-      "host_state": "idle, real data",
-      "total_seconds": 11.3,
-      "build_market_boundary_seconds": 9.5,
-      "policy_select_listing_seconds": 1.8,
-      "peak_rss_mb": 204,
-      "filers_of_120": 112
-    },
+    "gate_policy_unchanged": {"MAX_DATASET_SYMBOLS": 60, "min_history_bars": 480, "min_history_calendar_days": 730, "fundamentals_expansion_top_n": 120},
+    "hosted_readonly_measurement": {"measured_at": "2026-12-22T18:16Z", "host_state": "idle, real data", "total_seconds": 11.3, "build_market_boundary_seconds": 9.5, "policy_select_listing_seconds": 1.8, "peak_rss_mb": 204, "filers_of_120": 112},
     "schedule_path_bound": {
       "caller_http_timeout_seconds": 30.0,
-      "caller_refs": [
-        "scripts/deploy_nonprod_vm.sh:4083",
-        "scripts/deploy_nonprod_vm.sh:4346",
-        "scripts/deploy_nonprod_vm.sh:4448",
-        "scripts/finmind_kbar_1m_run.py:37",
-        "scripts/finmind_kbar_1m_run.py:87"
-      ],
+      "caller_refs": ["scripts/deploy_nonprod_vm.sh:4083", "scripts/deploy_nonprod_vm.sh:4346", "scripts/deploy_nonprod_vm.sh:4448", "scripts/finmind_kbar_1m_run.py:37", "scripts/finmind_kbar_1m_run.py:87"],
       "ranking_timeout_seconds": 18.0,
       "headroom_above_idle_hosted_seconds": 6.7,
       "headroom_above_idle_hosted_ratio": 1.59,
@@ -80,69 +51,21 @@
       "cache_key": "(resolved_root, run_date, top_n, store_fingerprint(security-listing.jsonl + daily_bars/_manifest), helper_ids)",
       "cache_max_entries": 16,
       "cache_storage": "in-memory OrderedDict LRU only (< 100 KB total, zero disk writes)",
-      "timeout_fallback": {
-        "status": "fallback_active_only",
-        "mode": "fallback_active_only",
-        "reason": "gate_universe_timeout",
-        "page_symbols": [],
-        "rotation": null,
-        "mutates_or_defers_cursor": false
-      },
-      "delta_active_classification": "On cache hit, any extra active symbol not yet classified calls _fundamental_universe for only the delta within remaining timeout budget and merges into the cached entry."
+      "timeout_fallback": {"status": "fallback_active_only", "mode": "fallback_active_only", "reason": "gate_universe_timeout", "page_symbols": [], "rotation": null, "mutates_or_defers_cursor": false},
+      "thread_start_failure": "Clears _GATE_UNIVERSE_ACTIVE_FLIGHT, signals flight.done, and returns fallback_active_only (market_boundary_unavailable) on RuntimeError/OSError (including delta active classification).",
+      "delta_active_classification": "On cache hit, extra unclassified active symbols call _fundamental_universe for only the delta within remaining timeout budget and merge into the cached entry."
     }
   },
   "brief_item_2_history_and_rotating_cursor": {
     "backfill_start": "2022-01",
-    "paging_strategy": "Page joiners across existing Taiwan refresh runs using the v1 JSON cursor in SourceWatermark.value under existing fail-closed max_records=500 (no new job or scheduler; FinMind requests per symbol are unchanged by the row cap; resumes cleanly after failures; idempotent by key).",
+    "paging_strategy": "Page joiners across existing Taiwan refresh runs using v1 JSON cursor in SourceWatermark.value under fail-closed max_records=500 (no new job/scheduler; FinMind requests/symbol unchanged; resumable; idempotent by key).",
     "cursor_storage": "Existing SourceWatermark.value (committed only after storage write succeeds)",
-    "cursor_caps": {
-      "FINMIND_CURSOR_MAX_BACKFILLED": 500,
-      "FINMIND_CURSOR_MAX_INCOMPLETE": 200,
-      "FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS": 3,
-      "FINMIND_INCOMPLETE_DEFER_DAYS": 30,
-      "FINMIND_CURSOR_REASON_MAX_CHARS": 64
-    },
-    "hosted_active_symbols_observed": {
-      "source_workflow_run_id": 51125437353,
-      "observed_at": "2026-12-22T18:04:05Z",
-      "raw_active_symbols": ["2330.TW", "2330.TWSE", "2317.TWSE", "0050.TWSE"],
-      "canonical_active_count": 3,
-      "active_filers": ["2330.TWSE", "2317.TWSE"],
-      "active_non_filers": ["0050.TWSE"]
-    },
+    "cursor_caps": {"FINMIND_CURSOR_MAX_BACKFILLED": 500, "FINMIND_CURSOR_MAX_INCOMPLETE": 200, "FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS": 3, "FINMIND_INCOMPLETE_DEFER_DAYS": 30, "FINMIND_CURSOR_REASON_MAX_CHARS": 64},
+    "hosted_active_symbols_observed": {"source_workflow_run_id": 51125437353, "observed_at": "2026-12-22T18:04:05Z", "raw_active_symbols": ["2330.TW", "2330.TWSE", "2317.TWSE", "0050.TWSE"], "canonical_active_count": 3, "active_filers": ["2330.TWSE", "2317.TWSE"], "active_non_filers": ["0050.TWSE"]},
     "worst_case_rows_per_run": {
       "max_records_cap": 500,
-      "tw_monthly_revenue": {
-        "normal_rows_per_symbol": 38,
-        "backfill_rows_per_symbol_2022_01": 61,
-        "maintenance_rows_per_symbol_14m": 16,
-        "day_1_joiners": 7,
-        "day_1_worst_rows": 465,
-        "steady_non_active_joiners_per_run": 6,
-        "steady_backfill_worst_rows": 480,
-        "estimated_backfill_trading_days_112_filers": 19,
-        "estimated_backfill_trading_days_120_filers": 20,
-        "maintenance_page_cap": 24,
-        "maintenance_worst_rows": 498,
-        "maintenance_cycle_trading_days": 5
-      },
-      "tw_financial_statement": {
-        "normal_rows_per_symbol": 9,
-        "normal_rows_per_symbol_dec31": 10,
-        "backfill_rows_per_symbol_2022_01": 20,
-        "backfill_rows_per_symbol_2022_01_dec31": 21,
-        "maintenance_rows_per_symbol_4q": 5,
-        "maintenance_rows_per_symbol_4q_dec31": 6,
-        "day_1_joiners": 20,
-        "day_1_worst_rows": 409,
-        "steady_non_active_joiners_per_run": 20,
-        "steady_backfill_worst_rows": 427,
-        "estimated_backfill_trading_days_112_filers": 6,
-        "estimated_backfill_trading_days_120_filers": 6,
-        "maintenance_page_cap": 30,
-        "maintenance_worst_rows": 177,
-        "maintenance_cycle_trading_days": 4
-      }
+      "tw_monthly_revenue": {"normal_rows_per_symbol": 38, "backfill_rows_per_symbol_2022_01": 61, "maintenance_rows_per_symbol_14m": 16, "day_1_joiners": 7, "day_1_worst_rows": 465, "steady_non_active_joiners_per_run": 6, "steady_backfill_worst_rows": 480, "estimated_backfill_trading_days_112_filers": 19, "estimated_backfill_trading_days_120_filers": 20, "maintenance_page_cap": 24, "maintenance_worst_rows": 498, "maintenance_cycle_trading_days": 5},
+      "tw_financial_statement": {"normal_rows_per_symbol": 9, "normal_rows_per_symbol_dec31": 10, "backfill_rows_per_symbol_2022_01": 20, "backfill_rows_per_symbol_2022_01_dec31": 21, "maintenance_rows_per_symbol_4q": 5, "maintenance_rows_per_symbol_4q_dec31": 6, "day_1_joiners": 20, "day_1_worst_rows": 409, "steady_non_active_joiners_per_run": 20, "steady_backfill_worst_rows": 427, "estimated_backfill_trading_days_112_filers": 6, "estimated_backfill_trading_days_120_filers": 6, "maintenance_page_cap": 30, "maintenance_worst_rows": 177, "maintenance_cycle_trading_days": 4}
     }
   },
   "brief_item_3_budget_storage_and_memory": {
@@ -151,138 +74,46 @@
       "account_limit_requests_per_rolling_hour": 6000,
       "shared_ledger_path": "market_data_store/progress/finmind_request_budget.json",
       "shared_ledger_class": "FinMindSharedRequestBudget (flock-serialized, durable reservation before I/O)",
-      "source_refs": [
-        "services/source_ingestion/connectors/finmind_taiwan.py:66",
-        "services/source_ingestion/connectors/finmind_taiwan.py:989",
-        "services/source_ingestion/finmind_broker_backfill.py:64",
-        "docs/operations/storage-manifest.json:7233"
-      ]
+      "source_refs": ["services/source_ingestion/connectors/finmind_taiwan.py:66", "services/source_ingestion/connectors/finmind_taiwan.py:989", "services/source_ingestion/finmind_broker_backfill.py:64", "docs/operations/storage-manifest.json:7233"]
     },
     "other_finmind_consumers": {
-      "kbar_1m": {
-        "connector_id": "tw-finmind-kbar-1m",
-        "hourly_self_limit": 4500,
-        "share_of_plan_limit_pct": 75.0,
-        "headroom_requests_per_hour": 1500,
-        "max_symbols_per_session": 200,
-        "typical_requests_per_day": "<= 400 (<= 200 session + <= 200 pending recheck; 6.7% of 1h cap)",
-        "window": "post-close after 15:50 Asia/Taipei (afternoon crons / manual dispatch)"
-      },
-      "broker_windows": {
-        "connector_id": "tw-finmind-broker-daily-report",
-        "dedicated_windows_weekdays_utc": ["11:30Z", "13:30Z"],
-        "hourly_self_limit": 2400,
-        "share_of_plan_limit_pct": 40.0,
-        "min_interval_seconds": 1.5,
-        "scheduled_requests_cap": "<= 1,600 per window x 2 = <= 3,200/day (typical whole-market session 2,000-2,600 req)",
-        "isolation_from_fundamentals": "Fundamentals run only in 10:30Z / 12:30Z crons and ordinary workflow_dispatch (REFRESH_SLOT != 'broker_window'), serialized by the shared dev environment lease."
-      }
+      "kbar_1m": {"connector_id": "tw-finmind-kbar-1m", "hourly_self_limit": 4500, "share_of_plan_limit_pct": 75.0, "headroom_requests_per_hour": 1500, "max_symbols_per_session": 200, "typical_requests_per_day": "<= 400 (<= 200 session + <= 200 pending recheck; 6.7% of 1h cap)", "window": "post-close after 15:50 Asia/Taipei"},
+      "broker_windows": {"connector_id": "tw-finmind-broker-daily-report", "dedicated_windows_weekdays_utc": ["11:30Z", "13:30Z"], "hourly_self_limit": 2400, "share_of_plan_limit_pct": 40.0, "min_interval_seconds": 1.5, "scheduled_requests_cap": "<= 1,600/window x 2 = <= 3,200/day (typical 2,000-2,600)", "isolation": "Fundamentals run only in 10:30Z/12:30Z crons and ordinary dispatch (REFRESH_SLOT != 'broker_window'), serialized by dev env lease."}
     },
     "fundamentals_requests": {
-      "per_symbol_per_run": {
-        "tw_monthly_revenue": 1,
-        "tw_financial_statement": 2,
-        "tw_financial_statement_datasets": ["TaiwanStockFinancialStatements", "TaiwanStockBalanceSheet"]
-      },
-      "one_time_backfill": {
-        "hosted_112_filers": 336,
-        "max_120_filers": 360
-      },
-      "per_run_backfill_at_hosted_3_canonical_active": {
-        "tw_monthly_revenue": 9,
-        "tw_financial_statement": 46,
-        "total": 55,
-        "pct_of_hourly_plan_limit": 0.92
-      },
-      "per_run_maintenance_at_hosted_3_canonical_active": {
-        "tw_monthly_revenue": 27,
-        "tw_financial_statement": 66,
-        "total": 93,
-        "pct_of_hourly_plan_limit": 1.55
-      },
-      "monthly_steady_state_21_trading_days": {
-        "tw_monthly_revenue": 567,
-        "tw_financial_statement": 1386,
-        "total": 1953,
-        "additional_per_3_to_6_monthly_joiners": "9 to 18"
-      }
+      "per_symbol_per_run": {"tw_monthly_revenue": 1, "tw_financial_statement": 2, "datasets": ["TaiwanStockFinancialStatements", "TaiwanStockBalanceSheet"]},
+      "one_time_backfill": {"hosted_112_filers": 336, "max_120_filers": 360},
+      "per_run_backfill_3_canonical_active": {"tw_monthly_revenue": 9, "tw_financial_statement": 46, "total": 55, "pct_of_hourly_plan_limit": 0.92},
+      "per_run_maintenance_3_canonical_active": {"tw_monthly_revenue": 27, "tw_financial_statement": 66, "total": 93, "pct_of_hourly_plan_limit": 1.55},
+      "monthly_steady_state_21_trading_days": {"tw_monthly_revenue": 567, "tw_financial_statement": 1386, "total": 1953, "additional_per_3_to_6_monthly_joiners": "9 to 18"}
     },
     "bytes_and_storage_growth": {
       "measured_5y_per_symbol_from_pr_9169": {
-        "tw_monthly_revenue_60m": {
-          "normalized_bytes": 136324,
-          "raw_gz_bytes": 49804,
-          "total_bytes": 186128,
-          "bytes_per_row_avg": 3102.13
-        },
-        "tw_financial_statement_20q": {
-          "normalized_bytes": 47904,
-          "raw_gz_bytes": 17787,
-          "total_bytes": 65691,
-          "bytes_per_row_avg": 3284.55
-        }
+        "tw_monthly_revenue_60m": {"normalized_bytes": 136324, "raw_gz_bytes": 49804, "total_bytes": 186128, "bytes_per_row_avg": 3102.13},
+        "tw_financial_statement_20q": {"normalized_bytes": 47904, "raw_gz_bytes": 17787, "total_bytes": 65691, "bytes_per_row_avg": 3284.55}
       },
-      "one_time_backfill_total_bytes": {
-        "hosted_112_filers": 28203728,
-        "max_120_filers": 30218280
-      },
+      "one_time_backfill_total_bytes": {"hosted_112_filers": 28203728, "max_120_filers": 30218280},
       "first_maintenance_pass_extra_revision_rows": {
-        "mechanism": "FINMIND_FUNDAMENTAL_MAINTENANCE_MONTHS=14 lacks year-earlier comparison months for the earliest 12 months in the maintenance window, so normalize_month_revenue_rows emits yoy=None (and mom=None on month 1), changing the content hash relative to backfill rows (yoy != None). _drop_unchanged_fundamentals therefore writes 12 extra revision rows per non-active filer on the first maintenance pass.",
-        "hosted_112_filers_110_non_active": {
-          "extra_rows": 1320,
-          "estimated_bytes": 4094816
-        },
-        "max_120_filers_118_non_active": {
-          "extra_rows": 1416,
-          "estimated_bytes": 4392621
-        },
+        "mechanism": "FINMIND_FUNDAMENTAL_MAINTENANCE_MONTHS=14 lacks year-earlier months for earliest 12 rows, so normalize_month_revenue_rows emits yoy=None (and mom=None on month 1), changing hash vs backfill rows; _drop_unchanged_fundamentals writes 12 extra revision rows per non-active filer once.",
+        "hosted_112_filers_110_non_active": {"extra_rows": 1320, "estimated_bytes": 4094816},
+        "max_120_filers_118_non_active": {"extra_rows": 1416, "estimated_bytes": 4392621},
         "same_month_maintenance_rerun_bytes": 0,
-        "monthly_window_slide_ongoing": {
-          "rows_per_non_active_filer_per_month": 3,
-          "note": "1 newly published month + 2 edge-month hash transitions as the 14-month window slides by 1 month",
-          "estimated_bytes_per_month_110_non_active": 1023704,
-          "estimated_bytes_per_month_118_non_active": 1098155
-        },
+        "monthly_window_slide_ongoing": {"rows_per_non_active_filer_per_month": 3, "note": "1 new month + 2 edge-month hash transitions", "estimated_bytes_per_month_110_non_active": 1023704, "estimated_bytes_per_month_118_non_active": 1098155},
         "quarterly_statements_extra_revision_rows": 0,
-        "quarterly_steady_state_bytes_per_quarter_112_filers": 367870,
-        "quarterly_steady_state_bytes_per_quarter_120_filers": 394146,
+        "quarterly_steady_state_bytes_per_quarter": {"hosted_112_filers": 367870, "max_120_filers": 394146},
         "active_symbols_unchanged_rerun_bytes": 0
       },
-      "watermark_cursor_bytes": {
-        "n120_inc0": 1535,
-        "n120_inc10": 2970,
-        "n500_inc0": 6095,
-        "n500_inc200_hard_cap": 34510,
-        "journal_growth_per_day_estimate": "3-6 KB/day append-only lines across both connectors, compacted by existing journal retention"
-      },
-      "cap_and_cleanup": {
-        "per_run_record_cap": 500,
-        "raw_retention_days": 2555,
-        "raw_retention_policy_ref": "market-data://raw-retention/tw-finmind-7y",
-        "normalized_sweeper_status": "Pending serialized storage-manifest registration (manifest_sync_required=true)"
-      }
+      "watermark_cursor_bytes": {"n120_inc0": 1535, "n120_inc10": 2970, "n500_inc0": 6095, "n500_inc200_hard_cap": 34510, "journal_growth_per_day": "3-6 KB/day across both connectors, compacted by existing journal retention"},
+      "cap_and_cleanup": {"per_run_record_cap": 500, "raw_retention_days": 2555, "raw_retention_policy_ref": "market-data://raw-retention/tw-finmind-7y", "normalized_sweeper": "Pending serialized storage-manifest registration (manifest_sync_required=true)"}
     },
     "ranking_memory_bound": {
       "hosted_peak_rss_mb": 204,
       "source_ingest_container_limit_gib": 6,
       "pct_of_container_limit": 3.3,
-      "structural_bounds": {
-        "governed_market_dataset_LISTING_BATCH_DAYS": 8,
-        "governed_market_dataset_READ_CHUNK_symbols": 20,
-        "columns_read": ["symbol", "trade_date", "traded_value"],
-        "security_listing_MAX_STATE_BYTES": 20971520,
-        "single_flight_max_concurrent_ranking_threads": 1,
-        "in_memory_cache_max_entries": 16,
-        "in_memory_cache_estimated_bytes": "< 100 KB"
-      }
+      "structural_bounds": {"LISTING_BATCH_DAYS": 8, "READ_CHUNK_symbols": 20, "columns": ["symbol", "trade_date", "traded_value"], "security_listing_MAX_STATE_BYTES": 20971520, "single_flight_threads": 1, "in_memory_cache_max_entries": 16, "in_memory_cache_bytes": "< 100 KB"}
     }
   },
-  "brief_item_4_point_in_time": {
-    "available_time_basis": "statutory publication deadline (unchanged on every row)",
-    "value_revision_marker": "provider_latest_revision_not_first_release",
-    "reruns_write_duplicates": false,
-    "dedup_key": "(dataset_slug, canonical_symbol, event_date, canonical_available_time)"
-  },
+  "brief_item_4_point_in_time": {"available_time_basis": "statutory publication deadline (unchanged on every row)", "value_revision_marker": "provider_latest_revision_not_first_release", "reruns_write_duplicates": false, "dedup_key": "(dataset_slug, canonical_symbol, event_date, canonical_available_time)"},
   "brief_item_5_readback_and_hosted_acceptance": {
     "local_hosted_shape_fixture_verification": "test_completed_backfill_satisfies_gate_market_fundamental_coverage_gaps verifies gate_market_fundamental_coverage_gaps == [] including a symbol entering top-60 between two runs.",
     "hosted_acceptance_owner": "Coordinator (after deploy)",
@@ -290,129 +121,84 @@
     "hosted_acceptance_criterion": "covered filers == filers for both datasets on two consecutive search days (expected after ~19-20 trading days at ~6 revenue joiners/run)."
   },
   "runtime_budget": {
-    "cadence": "Existing daily_after_close Taiwan refresh runs only (10:30Z, 12:30Z, ordinary dispatch); no new scheduler, timer, workflow, or disk writer introduced.",
-    "count_at_hosted_scale": "Reuses existing normalized/{tw_monthly_revenue,tw_financial_statement} JSONL + raw gz writers and existing SourceWatermark JSONL journal (2 connector entries). In-memory LRU ranking cache holds <= 16 entries (< 100 KB, zero disk writes).",
-    "size": "One-time backfill ~28.20 MB (112 hosted filers) / ~30.22 MB (120 max); first maintenance pass extra revenue revision rows ~4.09 MB (110 non-active) / ~4.39 MB (118 non-active); cursor 1,535 B to 34,510 B max cap.",
-    "growth_per_day": "0 B/day on unchanged same-month reruns; ~1.02 MB/month (110 non-active) / ~1.10 MB/month (118 non-active) ongoing monthly revenue window-slide + new filing; ~368 KB/quarter (112 filers) quarterly statements; ~3-6 KB/day watermark journal lines.",
+    "cadence": "Existing daily_after_close Taiwan refresh runs only (10:30Z, 12:30Z, ordinary dispatch); no new scheduler, timer, workflow, or disk writer.",
+    "count_at_hosted_scale": "Reuses normalized/{tw_monthly_revenue,tw_financial_statement} JSONL + raw gz writers and SourceWatermark JSONL journal (2 connector entries). In-memory LRU ranking cache <= 16 entries (< 100 KB, zero disk writes).",
+    "size": "One-time backfill ~28.20 MB (112 filers) / ~30.22 MB (120 max); first maintenance pass extra revenue revisions ~4.09 MB (110 non-active) / ~4.39 MB (118 non-active); cursor 1,535-34,510 B max cap.",
+    "growth_per_day": "0 B/day on same-month unchanged reruns; ~1.02 MB/month (110 non-active) / ~1.10 MB/month (118 non-active) ongoing revenue slide; ~368 KB/quarter (112 filers) statements; ~3-6 KB/day watermark journal.",
     "cap": "max_records=500 fail-closed; FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS=18.0; FINMIND_GATE_UNIVERSE_CACHE_MAX_ENTRIES=16; FINMIND_CURSOR_MAX_BACKFILLED=500; FINMIND_CURSOR_MAX_INCOMPLETE=200; MAX_STATE_BYTES=20 MiB.",
-    "cleanup": "Existing raw 2555-day retention policy metadata; existing JsonlIngestScheduleStore compaction (scripts/migrate_ingest_receipts.py); normalized sweeper pending serialized storage-manifest sync."
+    "cleanup": "Raw 2555-day retention policy metadata; JsonlIngestScheduleStore compaction (scripts/migrate_ingest_receipts.py); normalized sweeper pending serialized storage-manifest sync."
   },
   "proposed_storage_manifest_entries": [
     {
-      "name": "normalized/tw_monthly_revenue/date=*/<run>.jsonl + raw/<connector>/tw_monthly_revenue/date=*/<run>.jsonl.gz (FinMind monthly revenue)",
+      "name": "normalized/tw_monthly_revenue/date=*/<run>.jsonl + raw/<connector>/tw_monthly_revenue/date=*/<run>.jsonl.gz",
       "kind": "jsonl",
       "owner": "market-data domain cb4f6795 / source_ingestion",
       "task": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222",
       "register_class": "RC2",
-      "writer": "MarketDataStorageWriter.write_run (_drop_unchanged_fundamentals) in services/source_ingestion/market_data_storage.py via existing tw-finmind-monthly-revenue refresh",
+      "writer": "MarketDataStorageWriter.write_run (_drop_unchanged_fundamentals) via tw-finmind-monthly-revenue",
       "bound_status": "unreviewed_pending_manifest_sync",
-      "cadence": "Existing daily_after_close Taiwan refresh runs (10:30Z/12:30Z); identical reruns write 0 bytes",
-      "count_at_hosted_scale": "1 row per (symbol, month_end, available_time); 60 rows/symbol for 2022-01..2026-12 across ~112-120 filers (+12 revision rows per non-active filer on first 14m maintenance pass)",
-      "size": "186,128 B/symbol for 60m (~20.85 MB at 112 filers / ~22.34 MB at 120 filers); first maintenance pass adds ~4.09 MB (110 non-active) / ~4.39 MB (118 non-active)",
-      "growth_per_day": "0 B/day on same-month unchanged reruns; ~1.02 MB/month (110 non-active) / ~1.10 MB/month (118 non-active) on monthly window slide",
-      "cap": "max_records=500 fail-closed; raw retention_days=2555 metadata; normalized sweeper pending registration",
-      "cleanup": "Existing 2555d raw retention policy metadata; dedup prevents duplicate writes",
-      "readers": [
-        "services/source_ingestion/candidate_pool_market_feed.py _read_observations",
-        "services/source_ingestion/market_data_storage.py measure_stored_history_depth"
-      ],
-      "bound_proof": {
-        "file": "services/source_ingestion/market_data_storage.py",
-        "contains": "FUNDAMENTAL_DEDUP_DATASETS = frozenset({\"tw_monthly_revenue\", \"tw_financial_statement\"})"
-      }
+      "cadence": "runtime_budget.cadence (0 B/day unchanged same-month reruns)",
+      "count_at_hosted_scale": "1 row/(symbol, month_end, available_time); 60 rows/symbol for 112-120 filers (+12 rev rows/non-active on first 14m maint pass)",
+      "size": "186,128 B/symbol (~20.85 MB @112 / ~22.34 MB @120) + ~4.09 MB @110 / ~4.39 MB @118 first maint pass",
+      "growth_per_day": "0 B/day unchanged; ~1.02 MB/mo @110 / ~1.10 MB/mo @118 window slide",
+      "cap": "max_records=500; raw retention_days=2555 metadata; normalized sweeper pending sync",
+      "cleanup": "2555d raw retention policy metadata; dedup prevents duplicate writes",
+      "readers": ["services/source_ingestion/candidate_pool_market_feed.py _read_observations", "services/source_ingestion/market_data_storage.py measure_stored_history_depth"],
+      "bound_proof": {"file": "services/source_ingestion/market_data_storage.py", "contains": "FUNDAMENTAL_DEDUP_DATASETS = frozenset({\"tw_monthly_revenue\", \"tw_financial_statement\"})"}
     },
     {
-      "name": "normalized/tw_financial_statement/date=*/<run>.jsonl + raw/<connector>/tw_financial_statement/date=*/<run>.jsonl.gz (FinMind quarterly statements)",
+      "name": "normalized/tw_financial_statement/date=*/<run>.jsonl + raw/<connector>/tw_financial_statement/date=*/<run>.jsonl.gz",
       "kind": "jsonl",
       "owner": "market-data domain cb4f6795 / source_ingestion",
       "task": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222",
       "register_class": "RC2",
-      "writer": "MarketDataStorageWriter.write_run (_drop_unchanged_fundamentals) in services/source_ingestion/market_data_storage.py via existing tw-finmind-quarterly-statements refresh",
+      "writer": "MarketDataStorageWriter.write_run (_drop_unchanged_fundamentals) via tw-finmind-quarterly-statements",
       "bound_status": "unreviewed_pending_manifest_sync",
-      "cadence": "Existing daily_after_close Taiwan refresh runs (10:30Z/12:30Z); identical reruns write 0 bytes",
-      "count_at_hosted_scale": "1 row per (symbol, quarter_end, available_time); 20 rows/symbol for 2022-Q1..2026-Q4 across ~112-120 filers (0 extra maintenance revision rows)",
-      "size": "65,691 B/symbol for 20q (~7.36 MB at 112 filers / ~7.88 MB at 120 filers)",
-      "growth_per_day": "0 B/day on unchanged reruns; ~368 KB/quarter (112 filers) / ~394 KB/quarter (120 filers)",
-      "cap": "max_records=500 fail-closed; raw retention_days=2555 metadata; normalized sweeper pending registration",
-      "cleanup": "Existing 2555d raw retention policy metadata; dedup prevents duplicate writes",
-      "readers": [
-        "services/source_ingestion/candidate_pool_market_feed.py _read_observations",
-        "services/source_ingestion/market_data_storage.py measure_stored_history_depth"
-      ],
-      "bound_proof": {
-        "file": "services/source_ingestion/market_data_storage.py",
-        "contains": "FUNDAMENTAL_DEDUP_DATASETS = frozenset({\"tw_monthly_revenue\", \"tw_financial_statement\"})"
-      }
+      "cadence": "runtime_budget.cadence (0 B/day unchanged reruns)",
+      "count_at_hosted_scale": "1 row/(symbol, quarter_end, available_time); 20 rows/symbol for 112-120 filers (0 extra maint rows)",
+      "size": "65,691 B/symbol (~7.36 MB @112 / ~7.88 MB @120)",
+      "growth_per_day": "0 B/day unchanged; ~368 KB/quarter @112 / ~394 KB/quarter @120",
+      "cap": "max_records=500; raw retention_days=2555 metadata; normalized sweeper pending sync",
+      "cleanup": "2555d raw retention policy metadata; dedup prevents duplicate writes",
+      "readers": ["services/source_ingestion/candidate_pool_market_feed.py _read_observations", "services/source_ingestion/market_data_storage.py measure_stored_history_depth"],
+      "bound_proof": {"file": "services/source_ingestion/market_data_storage.py", "contains": "FUNDAMENTAL_DEDUP_DATASETS = frozenset({\"tw_monthly_revenue\", \"tw_financial_statement\"})"}
     },
     {
-      "name": "source_watermark JSON cursor for tw-finmind-monthly-revenue and tw-finmind-quarterly-statements",
+      "name": "source_watermark JSON cursor (tw-finmind-monthly-revenue, tw-finmind-quarterly-statements)",
       "kind": "jsonl",
       "owner": "market-data domain cb4f6795 / source_ingestion",
       "task": "FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222",
       "register_class": "RC2",
       "writer": "ConfiguredConnectorFetcher._advance_finmind_gate_cursor -> IngestPipelineService.run_job -> JsonlIngestScheduleStore.update_watermark",
       "bound_status": "bounded",
-      "cadence": "At most once per scheduled run of tw-finmind-monthly-revenue / tw-finmind-quarterly-statements (committed only after storage write succeeds)",
+      "cadence": "At most once per scheduled run (committed only after storage write succeeds)",
       "count_at_hosted_scale": "2 connector watermark entries",
       "size": "1,535 B (n=120, inc=0) to 34,510 B max cap (n=500, inc=200)",
-      "growth_per_day": "~3-6 KB/day append-only journal lines across both connectors (compacted by existing journal retention)",
+      "growth_per_day": "~3-6 KB/day append-only journal lines across both connectors",
       "cap": "FINMIND_CURSOR_MAX_BACKFILLED=500; FINMIND_CURSOR_MAX_INCOMPLETE=200",
       "cleanup": "Existing JsonlIngestScheduleStore compaction / scripts/migrate_ingest_receipts.py",
-      "readers": [
-        "services/source_ingestion/routers/catalog_controller.py",
-        "services/source_ingestion/active_universe.py parse_finmind_fundamental_cursor"
-      ],
-      "bound_proof": {
-        "file": "services/source_ingestion/active_universe.py",
-        "contains": "FINMIND_CURSOR_MAX_INCOMPLETE = 200"
-      }
+      "readers": ["services/source_ingestion/routers/catalog_controller.py", "services/source_ingestion/active_universe.py parse_finmind_fundamental_cursor"],
+      "bound_proof": {"file": "services/source_ingestion/active_universe.py", "contains": "FINMIND_CURSOR_MAX_INCOMPLETE = 200"}
     }
   ],
   "verification": {
     "status": "passed",
     "runs": [
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py",
-        "exit_code": 0,
-        "summary": "114 passed, 3 warnings in 135.35s (0:02:15)"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"finmind_fundamentals or active_universe\"",
-        "exit_code": 0,
-        "summary": "4 passed, 351 deselected in 47.97s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"finmind_fundamentals or finmind_refresh\"",
-        "exit_code": 0,
-        "summary": "2 passed, 267 deselected in 1.73s"
-      }
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py", "exit_code": 0, "summary": "115 passed, 3 warnings in 133.91s (0:02:13)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"finmind_fundamentals or finmind_refresh\"", "exit_code": 0, "summary": "2 passed, 267 deselected in 1.91s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"finmind_fundamentals or active_universe\"", "exit_code": 0, "summary": "4 passed, 351 deselected in 46.69s"},
+      {"command": "python3 scripts/check_test_wall_clock.py check", "exit_code": 0, "summary": "test wall-clock check: ok"},
+      {"command": "python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test inventory ok"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_diff_budget.py scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py", "exit_code": 0, "summary": "57 passed, 2 subtests passed in 5.71s"},
+      {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "summary": "evidence.json under 400-line cap (see PR CI for exact merge-base table)"}
     ]
   },
   "residual_findings": [
-    {
-      "category": "duplicate_max_records_constant",
-      "location": "services/source_ingestion/active_universe.py:178",
-      "disposition": "Not fixed here; hard-coded FINMIND_FUNDAMENTALS_MAX_RECORDS=500 duplicates fetch.max_records (and adapter max_records)."
-    },
-    {
-      "category": "transient_provider_errors_count_as_missing_data_strikes",
-      "location": "services/source_ingestion/configured.py:1170",
-      "disposition": "Not fixed here; transient provider errors (for example HTTP 503) record failure_reason='fetch_error' and count toward FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS=3, so 3 failing runs defer a page of healthy companies for 30 days (FINMIND_INCOMPLETE_DEFER_DAYS=30)."
-    },
-    {
-      "category": "storage_manifest_sync_required",
-      "location": "docs/operations/storage-manifest.json",
-      "disposition": "Not fixed here; manifest_sync_required=true. A single serialized manifest sync task must register the two fundamental dataset entries (noting first-maintenance-pass extra revision rows) and the SourceWatermark JSON cursor entry."
-    },
-    {
-      "category": "point_in_time_restatement_lookahead",
-      "location": "docs/operations/problem-register.md",
-      "disposition": "Not decided or fixed here; brief item 4 restatement look-ahead question (value_revision=provider_latest_revision_not_first_release) remains tracked in problem-register.md RC2."
-    },
-    {
-      "category": "hosted_acceptance_coordinator_owned",
-      "location": "scripts/probe_gate_market_fundamentals.py",
-      "disposition": "Owned by coordinator after deploy: two consecutive search days with covered filers == filers for both datasets (expected after ~19-20 trading days at ~6 revenue joiners/run)."
-    }
+    {"category": "duplicate_max_records_constant", "location": "services/source_ingestion/active_universe.py:178", "disposition": "Not fixed here; hard-coded FINMIND_FUNDAMENTALS_MAX_RECORDS=500 duplicates fetch.max_records (and adapter max_records)."},
+    {"category": "transient_provider_errors_count_as_missing_data_strikes", "location": "services/source_ingestion/configured.py:1170", "disposition": "Not fixed here; transient provider errors (e.g. HTTP 503) record failure_reason='fetch_error' and count toward FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS=3, deferring healthy companies 30 days."},
+    {"category": "storage_manifest_sync_required", "location": "docs/operations/storage-manifest.json", "disposition": "Not fixed here; manifest_sync_required=true. A single serialized manifest sync task must register the two fundamental dataset entries (noting first-maint-pass extra revision rows) and the SourceWatermark cursor entry."},
+    {"category": "point_in_time_restatement_lookahead", "location": "docs/operations/problem-register.md", "disposition": "Not decided or fixed here; brief item 4 restatement look-ahead (value_revision=provider_latest_revision_not_first_release) remains tracked in problem-register.md RC2."},
+    {"category": "hosted_acceptance_coordinator_owned", "location": "scripts/probe_gate_market_fundamentals.py", "disposition": "Owned by coordinator after deploy: two consecutive search days with covered filers == filers for both datasets (expected after ~19-20 trading days at ~6 revenue joiners/run)."},
+    {"category": "ranking_timeout_on_loaded_host_monitoring", "location": "services/source_ingestion/active_universe.py:resolve_finmind_gate_filer_universe", "disposition": "Not changed here; if boundary ranking exceeds 18.0 s on a loaded host, the first scheduled connector gets active-only (no backfill progress that run) and a changed store fingerprint forces a fresh ranking next run, so repeated gate_universe_timeout could stall coverage. Coordinator should monitor gate_coverage.reason after deploy."}
   ]
 }

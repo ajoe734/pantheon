@@ -610,7 +610,7 @@ def resolve_finmind_gate_filer_universe(
                 timeout_seconds=remaining,
                 name="finmind-gate-universe-delta",
             )
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             return _fallback_gate_universe_result(f"market_boundary_unavailable:{exc}", active_list, top_n)
         if not finished:
             return _timeout_fallback()
@@ -719,7 +719,23 @@ def resolve_finmind_gate_filer_universe(
             continue
         assert flight is not None
         if thread_to_start is not None:
-            thread_to_start.start()
+            try:
+                thread_to_start.start()
+            except BaseException as exc:
+                with _GATE_UNIVERSE_LOCK:
+                    if _GATE_UNIVERSE_ACTIVE_FLIGHT is flight:
+                        _GATE_UNIVERSE_ACTIVE_FLIGHT = None
+                if isinstance(exc, (OSError, RuntimeError)):
+                    flight.result = _fallback_gate_universe_result(
+                        f"market_boundary_unavailable:{exc}",
+                        active_list,
+                        top_n,
+                    )
+                    flight.done.set()
+                    return {**flight.result, "target_symbols": list(active_list)}
+                flight.error = exc
+                flight.done.set()
+                raise
         finished = flight.done.wait(timeout=max(0.0, deadline - time.monotonic()))
         if not finished:
             return _timeout_fallback()
