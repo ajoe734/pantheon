@@ -12,5 +12,6 @@
   "conftest_shared_changed": false,
   "service_config_changed": false,
   "manifest_sync_required": false,
-  "reconnect": "merge into dev, then original card syncs dev; no conftest.py change needed for these two tests"
+  "reconnect": "merge into dev, then original card syncs dev; no conftest.py change needed for these two tests",
+  "ci_note": "PR #9146 run 50961175417: only failure was services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds (8s concurrent-index budget exhausted, timing flake); all postmortems tests passed and this change does not touch trade_journey. Re-pushed head to obtain a fresh CI run."
 }
