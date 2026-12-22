@@ -1071,6 +1071,121 @@ def _registration_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}:{str(exc)[:200]}"
 
 
+MATCH_REQUEST_LIMIT = 8
+MATCH_EVALUATION_LIMIT = 16  # per demand: a demand lives days and a persona re-matches at most a few specs
+TERMINAL_MATCH_STATUSES = ("registered", "gate_rejected", "no_eligible_template")
+
+
+def _family_key(family_id):
+    family = str(family_id or "")
+    return family.rsplit(":", 1)[-1].lower() if family.startswith("template:") else ""
+
+
+def _pending_match_requests(demand, evaluations):
+    """Match requests without a terminal outcome: this cycle's requests plus still-open ones carried in evaluations.
+
+    A carried open match keeps its original binding even when the persona no longer sends it.
+    """
+    last = ((demand.get("discovery") or {}).get("last_run") or {})
+    rows = last.get("match_requests") if isinstance(last, Mapping) else None
+    out, seen_ids = [], set()
+
+    def add(mid, obj_type, obj_id, fams):
+        if not isinstance(mid, str) or not mid or mid in seen_ids or len(out) >= MATCH_REQUEST_LIMIT:
+            return
+        if (evaluations.get(mid) or {}).get("status") in TERMINAL_MATCH_STATUSES:
+            return  # decided once: never evaluated or retried again
+        seen_ids.add(mid)
+        families = sorted({str(f).lower() for f in fams or [] if isinstance(f, str) and f})
+        out.append({"match_id": mid, "matched_object_type": obj_type,
+                    "matched_object_id": obj_id, "families": families})
+    for row in (rows if isinstance(rows, list) else [])[:MATCH_REQUEST_LIMIT]:
+        if isinstance(row, Mapping):
+            add(row.get("match_id"), row.get("matched_object_type"), row.get("matched_object_id"),
+                row.get("families"))
+    for mid, ev in evaluations.items():
+        if isinstance(ev, Mapping):
+            add(mid, ev.get("matched_object_type"), ev.get("matched_object_id"), ev.get("families"))
+    return out
+
+
+def _bind_match_ids(pending, family_id):
+    """The one pending match this actual evaluation answers.
+
+    An attempt is one evaluation of one template for the demand, so it belongs to exactly one match: the lowest
+    match_id among those that asked for the family (independent of request order). Other matches of the same
+    family get no shared outcome from it.
+    """
+    key = _family_key(family_id)
+    asked = sorted(req["match_id"] for req in pending if key and key in req["families"])
+    return asked[:1]
+
+
+def _closed_matches_only(receipt, evaluations):
+    """True when every match this receipt was bound to already has a terminal outcome (nothing left to retry for)."""
+    ids = receipt.get("match_ids") or []
+    return bool(ids) and all((evaluations.get(m) or {}).get("status") in TERMINAL_MATCH_STATUSES for m in ids)
+
+
+def _match_evaluations(requests, attempts, entries, tenant_id, seen, tried, excluded):
+    """One outcome per match request, from only the attempts bound to that request when they were evaluated.
+
+    Attempts of the same family made for another match, an earlier run or no match at all never count.
+    """
+    skipped = {item.get("template_id") for item in excluded if item.get("template_id")}
+
+    def untried(family):
+        for view in entries:
+            entry = view["entry"]
+            tpl = (entry.get("metadata") or {}).get("alpha_template") or {}
+            if (entry.get("artifact_type") != "alpha_template" or str(tpl.get("family") or "").lower() != family
+                    or entry.get("owner_tenant") not in (tenant_id, "__builtin__")
+                    or tpl.get("scope") != "time_series" or tpl.get("status") in ("retired", "rejected")
+                    or tpl.get("template_id") in seen or tpl.get("template_id") in skipped):
+                continue
+            if f"template:{(tpl.get('origin') or {}).get('library')}:{tpl.get('family')}" not in tried:
+                return True
+        return False
+
+    def has_template(family):
+        for view in entries:
+            entry = view["entry"]
+            tpl = (entry.get("metadata") or {}).get("alpha_template") or {}
+            if (entry.get("artifact_type") == "alpha_template" and str(tpl.get("family") or "").lower() == family
+                    and entry.get("owner_tenant") in (tenant_id, "__builtin__")
+                    and tpl.get("scope") == "time_series" and tpl.get("status") not in ("retired", "rejected")):
+                return True
+        return False
+
+    out = {}
+    for req in requests:
+        mid, fams = req["match_id"], req["families"]
+        rows = {aid: a for aid, a in attempts.items()
+                if isinstance(a, Mapping) and mid in (a.get("match_ids") or ())}
+        base = {"matched_object_type": req["matched_object_type"], "matched_object_id": req["matched_object_id"],
+                "families": fams, "attempts": sorted(rows)[:8]}
+        approved = [aid for aid, a in rows.items() if (a.get("registration") or {}).get("status") == "approved"]
+        admitted = [aid for aid, a in rows.items() if a.get("status") == "admitted"]
+        if approved:
+            out[mid] = {**base, "status": "registered", "registered": sorted(approved)[:8]}
+        elif admitted:
+            out[mid] = {**base, "status": "admitted_unregistered",
+                        "reason": "registration_pending_retry"}  # retried first on the next run
+        elif not fams:
+            out[mid] = {**base, "status": "no_eligible_template", "reason": "match_without_family"}
+        elif any(untried(f) for f in fams):
+            out[mid] = {**base, "status": "pending", "reason": "templates_awaiting_evaluation"}
+        elif rows:
+            out[mid] = {**base, "status": "gate_rejected", "reason": f"gate_not_passed:{len(rows)}_attempts"}
+        elif not any(has_template(f) for f in fams):
+            out[mid] = {**base, "status": "no_eligible_template",
+                        "reason": "no_registered_template_for_families:" + ",".join(fams)}
+        else:  # templates exist but every evaluation of them was bound to another match or to none
+            out[mid] = {**base, "status": "no_eligible_template",
+                        "reason": "no_unbound_evaluation_for_families:" + ",".join(fams)}
+    return out
+
+
 class TemplateDemandSearch:
     """One bounded search, using the same durable gate counters as replication."""
 
@@ -1129,10 +1244,21 @@ class TemplateDemandSearch:
         record = {"run_at": timestamp, "attempts": {}, "templates_attempted": 0,
                   "excluded": [], "excluded_by_reason": {}, "paper_only": True}
         tried = set(demand["tried_families"])
+        previous_evaluations = dict(((demand.get("discovery") or {}).get("template_search") or {})
+                                    .get("match_evaluations") or {})
+        pending_requests, match_state = [], {"entries": None}
+        if previous_evaluations:  # decided outcomes ride along in every persisted record of this run
+            record["match_evaluations"] = dict(list(previous_evaluations.items())[-MATCH_EVALUATION_LIMIT:])
         capturing_gate = TemplateProofCapturingGate(self.gate)
         new_attempts = 0
 
         def persist():
+            if pending_requests and match_state["entries"] is not None:
+                evaluations = _match_evaluations(
+                    pending_requests, {**previous, **record["attempts"]}, match_state["entries"],
+                    demand["tenant_id"], seen, tried, record["excluded"])
+                merged = {**previous_evaluations, **evaluations}
+                record["match_evaluations"] = dict(list(merged.items())[-MATCH_EVALUATION_LIMIT:])
             # Demand receipts are cumulative; this count belongs only to this run.
             record["excluded_by_reason"] = dict(sorted(Counter(
                 item["reason"] for item in record["excluded"]
@@ -1165,10 +1291,13 @@ class TemplateDemandSearch:
                 return persist()
             entries = context["templates"]
             gate_digest = _gate_digest(self.gate)
+            pending_requests[:] = _pending_match_requests(demand, previous_evaluations)
+            match_state["entries"] = entries
             if self.registrar is not None:
                 for prev_aid, prev_receipt in previous.items():
                     if (isinstance(prev_receipt, Mapping)
                             and prev_receipt.get("status") == "admitted"
+                            and not _closed_matches_only(prev_receipt, previous_evaluations)
                             and (prev_receipt.get("registration") or {}).get("status") != "approved"
                             and isinstance(prev_receipt.get("artifact"), Mapping)):
                         tid = prev_receipt.get("template_id")
@@ -1192,7 +1321,14 @@ class TemplateDemandSearch:
                                            baseline_ref=reg["approval_decision_id"])
                         record["attempts"][prev_aid] = updated
                         persist()
-            for view in sorted(entries, key=lambda v: v["entry"]["registry_id"]):
+            # Persona match requests (mid-score seed/spec matches) steer which registered templates are evaluated
+            # first; the evaluation, gate and registrar are the unchanged template path below.
+            priority = {fam for req in pending_requests for fam in req["families"]}
+
+            def _order(view):
+                tpl = (view["entry"].get("metadata") or {}).get("alpha_template") or {}
+                return (0 if str(tpl.get("family") or "").lower() in priority else 1, view["entry"]["registry_id"])
+            for view in sorted(entries, key=_order):
                 entry = view["entry"]
                 if entry.get("artifact_type") != "alpha_template":
                     continue
@@ -1270,6 +1406,7 @@ class TemplateDemandSearch:
                 if self.gate.get_family_total_trial_count(family) == before:
                     self.gate.record_family_trial(family)
                 total = self.gate.get_family_total_trial_count(family)
+                bound = _bind_match_ids(pending_requests, family)
                 receipt = {**identity, "reuse_key": key, "family_trial_count": total,
                            "template_checksum": entry["checksum"],
                            "persona_id": demand["persona_id"],
@@ -1277,6 +1414,8 @@ class TemplateDemandSearch:
                            "boundary_symbols": len(usable),
                            "symbols_without_inputs": len(dropped),
                            "status": response.admission_status.value, "gate": response.to_dict()}
+                if bound:
+                    receipt["match_ids"] = bound  # this attempt is the evaluation those matches asked for
                 if response.passed:
                     receipt.update(artifact=artifact, mechanism_status="mechanism_untested",
                                    mechanism_support=None)

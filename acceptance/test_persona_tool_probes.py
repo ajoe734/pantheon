@@ -102,7 +102,7 @@ def test_p1a_header_and_empty_env_skip():
 # ---------------------------------------------------------------- P1-B
 def _p1b(*, eff, gw_rev="r2", gw_allow=("tool_search",), gov_state="decided", decision="approved", rev_state="effective",
          gateway=True, grants=True):
-    revisions = [{"revision_id": "r1", "state": "superseded"}]
+    revisions = [{"revision_id": "r1", "state": "superseded" if grants else "effective"}]
     if grants:
         revisions.append({"revision_id": "r2", "state": rev_state, "approved_delta": {"added_tools": ["tool_search"]},
                           "grant_binding": {"request_id": R, "decision_id": D, "content_digest": DIGEST}})
@@ -437,3 +437,46 @@ def test_p2c_fails_when_registry_unreachable_or_enforcement_missing(registry):
     assert lax["passed"] is False
     assert {"cross_tenant_resolution_not_refused", "tampered_checksum_not_refused",
             "tampered_strategy_spec_not_refused"} <= set(lax["failures"])
+
+@pytest.mark.parametrize("layer", ["active_revision", "daily_cycle", "gateway"])
+@pytest.mark.parametrize("granted", [True, False])
+def test_v3_profile_probe_checks_missing_native_before_grant_skip(monkeypatch, layer, granted):
+    from integrations.openclaw.persona_agent_sync import PERSONA_NATIVE_AGENT_TOOL_PROFILE
+
+    pid = "persona-2448c7053e33ea48da47"
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
+    market = "market_data_get_snapshot"
+    full = PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"] + ([market] if granted else [])
+    rev = {"state": "effective", "revision_id": "r4", "allowed_tools": list(full), "tool_search": {"mode": "tools"}}
+    if granted:
+        rev.update(grant_binding={"decision_id": D}, approved_delta={"added_tools": [market]})
+    state = {"tenant_id": T, "persona_id": pid, "active_revision": "r4", "revisions": [rev]}
+    daily = {"active_profile_revision": "r4", "effective_tools": list(full)}
+    gateway = {"allow": list(full), "toolSearch": {"mode": "tools"}}
+    gov = {"decision_id": D, "tenant_id": T, "persona_id": pid, "target_type": "tool_capability_request",
+           "decision_state": "decided", "decision": "approved"}
+
+    def verify(_pid):
+        return verify_profile_revision_readback(
+            persona_id=_pid, tenant_id=T, governance_get=lambda _: gov,
+            persona_get=_routes({f"/api/personas/{pid}/tool-profile": state,
+                                 f"/api/personas/{pid}/action-capability": daily}),
+            gateway_get=lambda _: {"profile": {"profile_revision": "r4", "tools": gateway}},
+        )
+
+    cfg = {"persona_ids": [pid]}
+    assert support.run_per_persona("p", cfg, verify)[0] == (0 if granted else support.SKIP_EXIT)
+    rows = {"active_revision": rev["allowed_tools"], "daily_cycle": daily["effective_tools"], "gateway": gateway["allow"]}
+    for tool in ("tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield", "read_action_evidence_segment"):
+        rows[layer].remove(tool)
+        code, report = support.run_per_persona("p", cfg, verify)
+        assert code == 1
+        assert f"{layer}_missing_v3_tools:{tool}" in report["reports"][0]["failures"]
+        rows[layer].append(tool)
+    daily["tool_pins"] = {"tool_call": {"pin_conflict": "schema_digest_mismatch"}}
+    assert "daily_cycle_missing_v3_tools:tool_call" in verify(pid)["failures"]
+    daily.pop("tool_pins")
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    rows[layer].remove("tool_call")
+    assert support.run_per_persona("p", cfg, verify)[0] == (0 if granted else support.SKIP_EXIT)

@@ -1759,3 +1759,16 @@ def test_demand_evidence_ref_round_trips_the_compiler_added_datasets():
     assert ref == "ooda://pk1#data_need=a,b" and recorded_data_needs(ref) == ["a", "b"]
     assert demand_evidence_ref("pk1", []) == "ooda://pk1" and recorded_data_needs("ooda://pk1") == []
     assert recorded_data_needs(None) == []
+
+
+def test_mid_score_matches_become_bounded_structured_research_requests():
+    matches = [{"match_id": f"psm-{i}", "matched_object_type": "strategy_spec", "matched_object_id": f"reg-{i}",
+                "score": 50, "recommended_action": {"type": "create_research_ticket"},
+                "matched_fields": [{"field": "strategy_family", "persona_value": "x", "strategy_value": "Momentum, reversal"},
+                                   {"field": "risk_profile", "strategy_value": "medium"}]} for i in range(12)]
+    matches.append({"match_id": "psm-seed", "recommended_action": {"type": "promote_seed_candidate"}, "matched_fields": []})
+    rows = PoolAutonomyCycle._match_requests(matches)
+    assert len(rows) == PoolAutonomyCycle.MATCH_REQUEST_LIMIT
+    assert rows[0] == {"match_id": "psm-0", "matched_object_type": "strategy_spec", "matched_object_id": "reg-0",
+                       "score": 50, "families": ["momentum", "reversal"]}
+    assert all(r["match_id"] != "psm-seed" for r in rows)
