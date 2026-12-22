@@ -254,7 +254,7 @@
       ]
     }
   },
-  "weights": "78 files at 4s or more carry the before-run seconds. test_collector_market_provenance_bound.py is the exception: 98 = 16s local plus its PostgreSQL tests from CI job 157833916451 (45s) scaled by the local/CI ratio 1.84.",
+  "weights": "79 files. All at 4s or more carry the before-run seconds, except three set from hosted_ci (see its follow_up) and test_collector_market_provenance_bound.py: 98 = 16s local plus its PostgreSQL tests from CI job 157833916451 (45s) scaled by the local/CI ratio 1.84.",
   "ci_before": {
     "note": "Runs of the old table. Local per-file seconds identify the slowest shard correctly in all six runs.",
     "shard_seconds_by_job": {
@@ -313,9 +313,71 @@
     "test selection"
   ],
   "hosted_ci": {
-    "status": "pending first hosted run of this PR"
+    "head": "a12212c9d6fb073f207143159a9a66a8d67aa08c",
+    "run": 51152211791,
+    "job": 157976139065,
+    "step": "Run source ingestion tests",
+    "conclusion": "success",
+    "step_started": "2026-12-22T19:48:14Z",
+    "step_completed": "2026-12-22T20:03:06Z",
+    "step_seconds": 892,
+    "collected": 5850,
+    "ran": 5850,
+    "skipped": 12,
+    "shard_seconds": [
+      711,
+      724,
+      843,
+      696
+    ],
+    "total_seconds": 852,
+    "average_shard_seconds": 743.5,
+    "slowest_over_average": 1.13,
+    "per_file_seconds_top": {
+      "services/source_ingestion/tests/test_intraday_official_market_identity.py": 284.7,
+      "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": 280.9,
+      "services/source_ingestion/tests/test_snapshot_current_record_store.py": 240.1,
+      "services/source_ingestion/tests/test_snapshot_read_lock_free.py": 225.6,
+      "services/source_ingestion/tests/test_retention.py": 209.3,
+      "services/source_ingestion/tests/test_scheduled_connector.py": 99.7,
+      "services/source_ingestion/tests/test_daily_bars_store.py": 79.2,
+      "services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py": 73.5,
+      "services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py": 70.6,
+      "services/source_ingestion/tests/test_collector_bundle_connector.py": 70.5,
+      "services/source_ingestion/tests/test_history_availability.py": 68.0,
+      "services/source_ingestion/tests/test_collector_market_provenance_bound.py": 61.8,
+      "services/source_ingestion/tests/test_intraday_pending_official_recheck.py": 49.4,
+      "services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py": 46.4,
+      "services/source_ingestion/tests/test_hypothesis_extraction.py": 44.9,
+      "services/source_ingestion/tests/test_taiwan_official_connectors.py": 43.7,
+      "services/source_ingestion/tests/test_controller_worker.py": 42.4,
+      "services/source_ingestion/tests/test_snapshot_min_closes_window.py": 40.9,
+      "services/source_ingestion/tests/test_distillation_queue_lifetime.py": 40.6,
+      "services/source_ingestion/tests/test_industry_classification_storage_guard.py": 40.1,
+      "services/source_ingestion/tests/test_collector_bundle_whole_market_day.py": 39.9,
+      "services/source_ingestion/tests/test_collector_newest_session_progress.py": 35.6,
+      "services/source_ingestion/tests/test_refresh_connector_reregistration.py": 33.9,
+      "services/source_ingestion/tests/test_distillation_controller.py": 27.7,
+      "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py": 27.5,
+      "services/source_ingestion/tests/test_daily_bars_reader.py": 25.7,
+      "services/source_ingestion/tests/test_datasets_keyed_write.py": 24.2,
+      "services/source_ingestion/tests/test_steady_tick_overhead.py": 22.2,
+      "services/source_ingestion/tests/test_distillation_worker.py": 21.6,
+      "services/source_ingestion/test_service.py": 20.6,
+      "services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py": 19.8,
+      "services/source_ingestion/tests/test_discovery_summary.py": 19.2,
+      "services/source_ingestion/tests/test_cold_start_construction_stages.py": 17.8,
+      "services/source_ingestion/tests/test_intraday_reconcile.py": 17.8,
+      "services/source_ingestion/tests/test_l12_dist_001_transactional_distillation.py": 17.0,
+      "services/source_ingestion/test_postgres_store.py": 16.5,
+      "services/source_ingestion/tests/test_collector_market_early_fetch_pit.py": 16.2,
+      "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py": 12.0,
+      "services/source_ingestion/tests/test_collector_outcome_truth.py": 11.5,
+      "services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py": 11.5
+    },
+    "follow_up": "This run showed test_finmind_fundamentals_gate_coverage.py (new in dev) unlisted at 70.6s, and two PostgreSQL files under-weighted. Weights 103, 26 and 24 were added afterwards: CI seconds times 1.46, the local/CI ratio of this run. The later head's timings are in its own CI run."
   },
-  "residual_risk": "Hosted runners vary about 2x (2195 to 4429 summed shard seconds). On the slowest one seen a balanced shard is about 1110s, against the 1320s limit. The runner's own test file is not listed in branch-ci.yml, which this task may not edit, so it runs only locally.",
+  "residual_risk": "Hosted runners vary about 2x (2195 to 4429 summed shard seconds). On the slowest one seen a balanced shard is about 1110s, against the 1320s limit. The runner's own test file runs in the CI test sweep, which picks up unlisted test files by default.",
   "validation": [
     "python -m pytest -q scripts/test_ci_source_ingestion_test_shards.py scripts/test_branch_ci_gate_selection.py scripts/test_branch_ci_postgres_images.py: 60 passed"
   ],

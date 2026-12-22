@@ -83,6 +83,12 @@ class RunnerTests(unittest.TestCase):
             rc = sh.main(["--shards", "2", "--report", str(report), *argv])
         return rc, out.getvalue(), json.loads(report.read_text())
 
+    def run_limited(self, *names):
+        # Collection is stubbed so the limit covers only the shards.
+        counts = {f"services/source_ingestion/tests/{n}": 1 for n in names}
+        with mock.patch.object(sh, "collect", return_value=counts):
+            return self.run_main("--max-total-seconds", "15")
+
     def test_normal_run_passes_and_runs_every_test_once(self):
         self.write("test_a.py", "def test_1(): pass\ndef test_2(): pass\n")
         self.write("test_b.py", "def test_3(): pass\n")
@@ -106,14 +112,12 @@ class RunnerTests(unittest.TestCase):
             import subprocess, sys, time
             from pathlib import Path
             def test_stuck():
-                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
                 Path(__file__).with_name("child.pid").write_text(str(child.pid))
                 print("reached the stuck test")
-                time.sleep(120)
+                time.sleep(600)
         """)
-        began = time.monotonic()
-        rc, out, report = self.run_main("--max-total-seconds", "12")
-        self.assertLess(time.monotonic() - began, 40)
+        rc, out, report = self.run_limited("test_a.py", "test_b.py")
         self.assertEqual(rc, 1)
         self.assertEqual(report["unfinished_shards"], [1])
         self.assertRegex(out, r"shard 0 \(exit 0")
@@ -127,10 +131,10 @@ class RunnerTests(unittest.TestCase):
             import signal, time
             def test_deaf():
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
-                time.sleep(120)
+                time.sleep(600)
         """)
         with mock.patch.object(sh, "STOP_GRACE_SECONDS", 1.0):
-            rc, out, report = self.run_main("--max-total-seconds", "8")
+            rc, out, report = self.run_limited("test_a.py")
         self.assertEqual(rc, 1)
         self.assertEqual(report["shards"][0]["exit"], -signal.SIGKILL)
         self.assertIn("did not finish", out)
@@ -141,7 +145,7 @@ class RunnerTests(unittest.TestCase):
             from pathlib import Path
             def test_slow():
                 Path(__file__).with_name("shard.pid").write_text(str(os.getpid()))
-                time.sleep(120)
+                time.sleep(600)
         """)
         code = ("import sys; from pathlib import Path; from scripts import ci_source_ingestion_test_shards as s; "
                 "s.REPO_ROOT = Path(sys.argv[1]); s.main(['--shards', '1'])")
