@@ -495,7 +495,7 @@ class TestSemanticCandidateHnswQueryShape(unittest.TestCase):
 
     @staticmethod
     def _extract_cte(sql: str, cte_name: str) -> str:
-        match = re.search(rf"\b{cte_name}\s+AS\s*\(", sql)
+        match = re.search(rf"\b{cte_name}\s+AS(?:\s+MATERIALIZED)?\s*\(", sql)
         if not match:
             raise AssertionError(f"CTE {cte_name!r} not found in SQL:\n{sql}")
         start = match.end()
@@ -526,7 +526,7 @@ class TestSemanticCandidateHnswQueryShape(unittest.TestCase):
         hyb_order_match = re.search(r"ORDER BY\s+([^\n]+)", semantic_raw)
         self.assertIsNotNone(hyb_order_match, semantic_raw)
         self.assertEqual(hyb_order_match.group(1).strip(), "(embedding <=> %(query_vector)s::vector) ASC")
-        # Lexical branch and fused post-LIMIT tie-break remain unchanged.
+        # Both post-LIMIT orderings still break ties by update time.
         lexical_raw = self._extract_cte(hyb_sql, "lexical_raw")
         self.assertIn("ORDER BY lex_score DESC, updated_at DESC", lexical_raw)
         self.assertIn("ORDER BY f.raw_rrf DESC, p.updated_at DESC", hyb_sql)
@@ -560,7 +560,7 @@ class TestSemanticCandidateHnswQueryShape(unittest.TestCase):
             self.assertFalse(any("enable_sort" in stmt.lower() for stmt in executed), lex_mode)
             self.assertIn("ORDER BY lex_score DESC, updated_at DESC", executed[-1])
 
-    def test_semantic_where_clause_filters_unchanged(self):
+    def test_eligibility_precedes_both_candidate_limits(self):
         required_predicates = (
             "is_active = TRUE",
             "tenant_id = %(tenant_id)s::text",
@@ -581,10 +581,22 @@ class TestSemanticCandidateHnswQueryShape(unittest.TestCase):
             "include_test_origin",
             "index_test_origin_key",
         )
-        for mode, cte_name in (("semantic", "raw_sem"), ("hybrid", "semantic_raw")):
+        for mode, cte_name in (("semantic", "raw_sem"), ("hybrid", "semantic_raw"), ("hybrid", "lexical_candidates")):
             cte = self._extract_cte(self._capture_executed(mode)[-1], cte_name)
             for predicate in required_predicates:
-                self.assertIn(predicate, cte, f"{mode}/{cte_name} missing {predicate}")
+                self.assertIn(predicate, cte.split("LIMIT")[0], f"{mode}/{cte_name} missing {predicate}")
+
+    def test_hybrid_bounds_matching_rows_before_ranking(self):
+        sql = self._capture_executed("hybrid")[-1]
+        self.assertIn("lexical_candidates AS MATERIALIZED", sql)
+        window = self._extract_cte(sql, "lexical_candidates")
+        self.assertNotIn("ts_rank_cd", window)
+        self.assertIn("tsv @@ ", window)
+        self.assertTrue(" ".join(window.split()).endswith("ORDER BY updated_at DESC, id LIMIT %(lexical_window)s"))
+        ranked = self._extract_cte(sql, "lexical_raw")
+        self.assertIn("FROM lexical_candidates", ranked)
+        self.assertIn("ts_rank_cd", ranked)
+        self.assertIn("LIMIT %(candidate_limit)s", ranked)
 
 
 SENTENCE = "鴻海（2317）近期營收、股價動能與下跌風險"
@@ -627,7 +639,7 @@ class TestKeywordTermsAndQueryStatementLimit(unittest.TestCase):
                 statements.index(f"SET LOCAL statement_timeout = {QUERY_READ_STATEMENT_TIMEOUT_MS}"),
                 len(statements) - 1,
             )
-        self.assertLess(QUERY_READ_STATEMENT_TIMEOUT_MS, 8000)
+        self.assertEqual(QUERY_READ_STATEMENT_TIMEOUT_MS, 6000)
         # index writes and every other statement keep the connection-level limit they had
         import inspect
         import services.search.pg_retrieval as module
@@ -635,7 +647,12 @@ class TestKeywordTermsAndQueryStatementLimit(unittest.TestCase):
         self.assertIn("statement_timeout={INDEX_WRITE_STATEMENT_TIMEOUT_MS}", source)
         self.assertEqual(INDEX_WRITE_STATEMENT_TIMEOUT_MS, 10000)
 
-    def test_without_keyword_terms_the_keyword_leg_sql_is_unchanged(self):
+    def test_hybrid_case_file_window(self):
+        _, params = self._run("hybrid", keyword_terms=["鴻海", "2317"])[-1]
+        self.assertEqual(params["lexical_window"], 240)
+        self.assertEqual(params["candidate_limit"], 60)
+
+    def test_without_keyword_terms_the_keyword_leg_uses_the_query(self):
         for mode in ("keyword", "hybrid"):
             sql, params = self._run(mode)[-1]
             self.assertEqual(sql.count("plainto_tsquery('simple', %(lexical_query)s)"), 2)
@@ -755,6 +772,38 @@ class TestKeywordTermsOnRealPostgres(unittest.TestCase):
 
     def test_sentence_alone_matches_nothing_on_the_keyword_leg(self):
         self.assertEqual(self._search("keyword"), [])
+
+    def test_broad_hybrid_query_ranks_only_the_latest_eligible_matches(self):
+        # 7,161 matches, followed by newer denied matches and non-matches.
+        # A strong match just inside the window must outrank newer rows, and
+        # the even stronger one immediately outside must not reach RRF.
+        import psycopg
+
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("SELECT set_config('pantheon.current_tenant', %s, false)", (self.tenant,))
+            try:
+                conn.execute("""
+                    INSERT INTO search_retrieval_index
+                        (tenant_id, id, record_kind, source_type, license_scope, title,
+                         search_text, lexical_text, updated_at)
+                    SELECT %s, 'news-' || n, 'knowledge_object', 'news',
+                           CASE WHEN n BETWEEN 7162 AND 7461 THEN 'vendor' ELSE 'internal' END,
+                           'news', 'news',
+                           CASE WHEN n = 6921 THEN repeat('2330 ', 20)
+                                WHEN n = 6922 THEN repeat('2330 ', 10)
+                                WHEN n <= 7080 THEN '台積電'
+                                WHEN n <= 7461 THEN '2330' ELSE 'unrelated' END,
+                           now() + n * interval '1 second'
+                    FROM generate_series(1, 7761) n
+                """, (self.tenant,))
+                hits = self.backend.search(
+                    query="台積電 2330", mode="hybrid", context=self.context, top_k=8,
+                    filters=SearchFilters(source_types=("news",)), keyword_terms=["台積電", "2330"],
+                )
+                self.assertEqual([hit.id for hit in hits], ["news-6922", *(f"news-{i}" for i in range(7161, 7154, -1))])
+            finally:
+                conn.execute("DELETE FROM search_retrieval_index WHERE tenant_id = %s AND source_type = 'news'",
+                             (self.tenant,))
 
     def test_keyword_terms_find_the_revenue_row_and_every_filter_still_applies(self):
         hits = self._search("keyword", keyword_terms=["鴻海", "2317"])

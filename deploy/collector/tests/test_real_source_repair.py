@@ -311,6 +311,33 @@ def test_parse_error_writes_partial_bundle_with_parse_failed_and_url(tmp_path: P
     assert status["sources"]["collector-tw-ptt-stock"]["reason"] == "parse_failed"
 
 
+def test_udn_rss_description_is_plain_in_bundle_and_original_in_raw(tmp_path: Path, test_hasher) -> None:
+    from collector_stack.bundle import verify_bundle_directory
+
+    route = "/udn/news/breakingnews/11"
+    feed = """<rss version="2.0"><channel><item>
+        <title>股市快訊</title><link>https://udn.com/news/story/7251/8381299</link>
+        <description><![CDATA[<figure><img src="https://img.example/1101.jpg"></figure>
+        <style>.ad {color: red}</style><p>台<b>積</b>電（2330）&nbsp;法說會</p>
+        <div>營收 &amp; 展望<br><a href="/story/9999">閱讀全文</a></div>
+        <script>track(1234)</script>]]></description>
+        <pubDate>Wed, 25 Nov 2026 06:45:00 GMT</pubDate>
+        </item></channel></rss>""".encode()
+    runner = CollectorRunner(_config(), root_dir=tmp_path, hasher=test_hasher,
+                             transport=FixtureTransport({"http://rsshub:1200" + route: feed}))
+    outcome = runner.run_source(
+        "collector-news-rss", run_id="udn-description", started_at="2026-11-25T07:05:00Z",
+        finished_at="2026-11-25T07:05:05Z", collect_kwargs={"routes": [route]},
+    )
+    assert outcome.status == "complete"
+    manifest = verify_bundle_directory(outcome.bundle.bundle_dir)
+    row = json.loads(outcome.bundle.items_path.read_text(encoding="utf-8"))
+    assert row["text"] == "股市快訊 — 台積電（2330） 法說會 營收 & 展望 閱讀全文"
+    assert row["symbols"] == ["2330"]
+    raw = outcome.bundle.bundle_dir / manifest["items"][0]["raw_path"]
+    assert b"https://img.example/1101.jpg" in raw.read_bytes()
+
+
 def test_cna_finance_and_securities_recorded_feeds_parse_and_exclude_aall(
     fixtures_dir: Path, tmp_path: Path, test_hasher
 ) -> None:
@@ -376,6 +403,7 @@ def test_cna_finance_and_securities_recorded_feeds_parse_and_exclude_aall(
     assert by_route["/cna/asc"].item_id == "news-cna-202611250156-aspx"
     assert by_route["/cna/asc"].published_at == "2026-11-25T06:37:00Z"
     assert "2460" in by_route["/cna/asc"].extra_fields["symbols"]
+    assert "<p>" not in by_route["/cna/asc"].text
 
     runner = CollectorRunner(_config(), root_dir=tmp_path, hasher=test_hasher, transport=transport)
     outcome = runner.run_source(

@@ -270,7 +270,7 @@ def test_sector_screen_current_catalogue_counts_only_unsupported_field():
     c = HypothesisCompiler(lambda *_: seen.append(True), CompilerStore())
     for _ in range(2):
         out = c.compile(card)
-        assert out.status == NEEDS_DATA and out.dataset == "tw_sector_flows"
+        assert out.status == NEEDS_DATA and out.dataset == "tw_sector_flows.net_inflow"
         assert out.artifact is None
     assert c.store.needs_data_report() == [{"dataset": "tw_sector_flows", "count": 1}]
     assert seen == [] and c.store.drafts() == []
@@ -289,8 +289,8 @@ def test_declared_idea_cannot_be_silently_omitted_or_replaced():
     proposal = copy.deepcopy(r["proposal"])
     proposal["strategy_logic"]["inputs"].append({"name": "missing", "dataset": "tw_price_daily", "field": "unlisted", "availability_lag_days": 0})
     c = _compiler(proposal)
-    assert c.compile(card).status == NEEDS_DATA
-    assert c.store.needs_data_report() == [{"dataset": "tw_price_daily", "count": 1}]
+    assert c.compile(card).status == NOT_EXPRESSIBLE
+    assert c.store.needs_data_report() == []
 
 
 def test_malformed_pairing_and_unsafe_default_direction_fail_closed():
@@ -739,7 +739,11 @@ def test_live_captured_ab_answers_have_provenance_and_fail_with_named_reasons():
             assert kind == NOT_EXPRESSIBLE and reason.startswith("missing_inputs")
             rules.append(answer)
         elif answer["status"] == NEEDS_DATA:
-            assert kind == NEEDS_DATA
+            if reason.startswith("needs_data_dataset_in_catalogue:"):
+                # The catalogue already serves that dataset: not a data demand.
+                assert kind == NOT_EXPRESSIBLE
+            else:
+                assert kind == NEEDS_DATA
     assert len(rules) == 6
 
 
@@ -888,11 +892,12 @@ def test_null_or_absent_abstention_objects_pass_exact_adapter_check(monkeypatch)
             if include_nulls:
                 p.update(strategy_logic=None, parameters=None, mutation_surface=None, dataset=None)
             _validate_extraction_arguments(p, hc._PROPOSAL_SCHEMA)
-            assert hc.validate_proposal(p)[0] == outcome
+            # A needs_data claim naming no dataset cannot be verified as missing data.
+            assert hc.validate_proposal(p)[0] == NOT_EXPRESSIBLE
             if outcome == NEEDS_DATA:
                 compiler = _compiler(p)
                 result = compiler.compile(_card())
-                assert result.status == NEEDS_DATA and result.dataset == ""
+                assert result.status == NOT_EXPRESSIBLE and result.dataset == ""
                 assert compiler.store.needs_data_report() == []
             p["dataset"] = "missing_events"
             assert hc.validate_proposal(p)[0] == outcome
@@ -1792,3 +1797,143 @@ def test_need_rows_expire_and_stay_under_the_cap(monkeypatch):
         clock[0] += 1
         store.count_needs_data(f"d{i}", f"c{i}", tenant_id="t1", market="TW")
     assert [r[2] for r in _need_rows(store)] == ["d1", "d2"]
+
+
+def test_model_needs_data_for_catalogued_dataset_is_not_a_data_demand():
+    for ds in ("tw_price_daily", "close"):
+        kind, reason, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": ds, "reason": "x"})
+        assert kind == NOT_EXPRESSIBLE and dataset == ""
+        assert reason.startswith(f"needs_data_dataset_in_catalogue:{ds}")
+    kind, _, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_election_calendar", "reason": "x"})
+    assert kind == NEEDS_DATA and dataset == "tw_election_calendar"
+
+
+def test_needs_data_dotted_field_and_unspecified_are_verified():
+    import services.source_ingestion.hypothesis_compiler as hc
+    from services.source_ingestion.hypothesis_card import stamped_card_testability
+
+    # dataset.field the catalogue already serves is not missing data.
+    kind, reason, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_price_daily.close", "reason": "x"})
+    assert kind == NOT_EXPRESSIBLE and dataset == ""
+    # A real dataset with an absent field keeps the field evidence.
+    kind, _, dataset, _ = hc.validate_proposal({"outcome": NEEDS_DATA, "dataset": "tw_price_daily.no_such_field", "reason": "x"})
+    assert kind == NEEDS_DATA and dataset == "tw_price_daily.no_such_field"
+    # Empty or missing dataset cannot be confirmed: never counted as missing data.
+    for proposal in ({"outcome": NEEDS_DATA, "reason": "x"}, {"outcome": NEEDS_DATA, "dataset": "", "reason": "x"}):
+        kind, reason, dataset, _ = hc.validate_proposal(proposal)
+        assert kind == NOT_EXPRESSIBLE and reason.startswith("needs_data_dataset_unspecified")
+    # A card declaring a need the catalogue serves is testable; a real gap stays.
+    base = {"signal_inputs": [], "testability": "needs_data:tw_price_daily"}
+    assert stamped_card_testability(base) == "testable"
+    assert stamped_card_testability({**base, "testability": "needs_data:tw_price_daily.close"}) == "testable"
+    assert stamped_card_testability({**base, "testability": "needs_data:tw_unlisted_orders"}) == "needs_data:tw_unlisted_orders"
+
+
+def test_card_declared_unparsable_is_not_counted_as_missing_data():
+    comp = _compiler(_proposal())
+    card = _card()
+    card["signal_inputs"] = ["not a field"]
+    out = comp.compile(card)
+    assert out.status == NOT_EXPRESSIBLE and out.reason == "unparsable_signal_input"
+    assert comp.store.needs_data_report() == []
+
+
+def test_misclassified_close_is_reclaimed_on_reenqueue_with_empty_or_stale_store():
+    """A card stored as needs_data:unparsable_signal_input for a built-in alias recompiles."""
+    calls = []
+
+    def proposer(card, catalogue):
+        calls.append(card["claim"])
+        return {"outcome": NOT_EXPRESSIBLE, "reason": "model verdict"}
+
+    card = _card(testability="needs_data:unparsable_signal_input")
+    card["signal_inputs"] = ["close", "tw_price_daily.volume"]  # built-in alias + catalogue field
+    # Empty compiler store (stored card re-read from ledger cards / input_answers).
+    comp = HypothesisCompiler(proposer, CompilerStore())
+    out = comp.compile(card)
+    assert calls and out.status == NOT_EXPRESSIBLE and out.reason != "card_declared"
+    assert comp.store.needs_data_report() == []
+
+    # Stale cached needs_data for a dataset the catalogue serves is retired, not replayed.
+    calls.clear()
+    stale = _card(7)
+    comp.store.record_outcome(hc.card_key(stale), NEEDS_DATA, "tw_price_daily", "tw_price_daily")
+    out = comp.compile(stale)
+    assert calls and out.status == NOT_EXPRESSIBLE
+    # A genuinely missing dataset keeps its cached outcome (no new call).
+    calls.clear()
+    real = _card(8)
+    comp.store.record_outcome(hc.card_key(real), NEEDS_DATA, "x", "tw_unlisted_orders")
+    out = comp.compile(real)
+    assert not calls and out.status == NEEDS_DATA
+
+
+def test_missing_field_evidence_survives_finalize_and_compile_consistently():
+    from services.source_ingestion.hypothesis_card import stamped_card_testability
+
+    card = _screen_entry_recording()["sector_card"]
+    base = {k: v for k, v in card.items() if k not in ("screen_idea", "entry_idea")}
+    # Declared full ref stays missing through re-stamping (no collapse to the bare dataset).
+    declared = {**base, "testability": "needs_data:tw_price_daily.unlisted"}
+    assert stamped_card_testability(declared) == "needs_data:tw_price_daily.unlisted"
+    # Same unlisted field as a top-level signal input: needs_data, not testable/not_expressible.
+    top = {**base, "testability": "testable", "signal_inputs": ["tw_price_daily.unlisted"]}
+    assert stamped_card_testability(top) == "needs_data:tw_price_daily.unlisted"
+    seen = []
+    c = HypothesisCompiler(lambda *_: seen.append(True), CompilerStore())
+    out = c.compile(top)
+    assert out.status == NEEDS_DATA and out.dataset == "tw_price_daily.unlisted" and seen == []
+    assert c.store.needs_data_report() == [{"dataset": "tw_price_daily", "count": 1}]
+
+
+def test_model_needs_data_for_missing_field_is_cached_not_recompiled():
+    card = {**_screen_entry_recording()["sector_card"]}
+    for k in ("screen_idea", "entry_idea"):
+        card.pop(k, None)
+    card["testability"] = "testable"
+    card["signal_inputs"] = ["tw_price_daily.close"]
+    calls = []
+
+    def proposer(*_):
+        calls.append(1)
+        return {"outcome": NEEDS_DATA, "dataset": "tw_price_daily.no_such_field", "reason": "x"}
+
+    c = HypothesisCompiler(proposer, CompilerStore())
+    first = c.compile(card)
+    second = c.compile(card)
+    assert first.status == second.status == NEEDS_DATA
+    assert first.dataset == "tw_price_daily.no_such_field"
+    assert len(calls) == 1 and second.extra.get("cached") is True
+
+
+def test_cached_dataset_field_need_refreshes_with_the_same_demand_key():
+    store = CompilerStore()
+    comp = HypothesisCompiler(
+        lambda card, cat: {"outcome": NEEDS_DATA, "dataset": "tw_price_daily.no_such_field", "reason": "x"}, store)
+    card = {**_card(), "universe": "TWSE listed"}
+    assert comp.compile(card, tenant_id="t1").status == NEEDS_DATA
+    again = comp.compile(card, tenant_id="t1")
+    assert again.extra.get("cached") and again.status == NEEDS_DATA
+    rows = _need_rows(store)
+    assert [(r[0], r[2], r[4]) for r in rows] == [("t1", "tw_price_daily", "")]
+
+
+@pytest.mark.parametrize("field", ["70 個 x", "net inflow"])
+def test_unwritable_field_names_are_unparsable_with_or_without_screen_idea(field):
+    from services.source_ingestion.hypothesis_card import (
+        UNPARSABLE_SIGNAL_INPUT, hypothesis_card_contract_schema, stamped_card_testability,
+    )
+    import jsonschema
+
+    top = {**_card(), "signal_inputs": [f"tw_price_daily.{field}"]}
+    idea = {**_card(), "signal_inputs": [],
+            "screen_idea": {"signal_inputs": [{"dataset": "tw_price_daily", "field": field}]}}
+    for card in (top, idea):
+        stamped = stamped_card_testability(card)
+        assert stamped == f"needs_data:{UNPARSABLE_SIGNAL_INPUT}"
+        pattern = hypothesis_card_contract_schema()["properties"]["testability"]
+        jsonschema.validate(stamped, pattern)
+        comp = _compiler(_proposal())
+        out = comp.compile(card)
+        assert out.status == NOT_EXPRESSIBLE and out.reason == "unparsable_signal_input"
+        assert comp.store.needs_data_report() == []

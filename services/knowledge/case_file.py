@@ -1888,6 +1888,8 @@ def resolve_search_citation(
         with urllib.request.urlopen(request, timeout=effective_timeout) as response:
             raw = response.read(max_reply_bytes + 1)
     except urllib.error.HTTPError as exc:
+        if exc.code == 504:
+            raise ValueError("search_source_read_budget_exceeded") from None
         raise ValueError(f"search_source_owner_http_{exc.code}") from None
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -2350,7 +2352,10 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
         # Other HTTP detail can contain arbitrary owner text.
         reason = exc.reason
         code, _, detail = reason.partition(":")
-        if re.fullmatch(r"http_[0-9]{3}", code) and reason not in (
+        if reason == "http_504:search_timeout":
+            # The demand snapshot reader classifies by the first reason component.
+            reason = "owner_timeout:http_504"
+        elif re.fullmatch(r"http_[0-9]{3}", code) and reason not in (
             "http_401:credential_missing", "http_403:authz_denied",
         ):
             timed_out = "timeout" in detail.lower() or "timed out" in detail.lower()
