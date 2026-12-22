@@ -7,10 +7,16 @@ cheap baseline maintenance elsewhere.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
@@ -156,6 +162,887 @@ INTRADAY_MINUTE_JOB_CLASS = "intraday_minute_store_backfill"
 INTRADAY_MINUTE_RUNNER = "services.source_ingestion.intraday_backfill.run_backfill"
 INTRADAY_MINUTE_RECONCILER = "services.source_ingestion.intraday_reconcile.reconcile_day"
 INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION = 200
+
+FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS: dict[str, str] = {
+    "tw-finmind-monthly-revenue": "tw_monthly_revenue",
+    "tw-finmind-quarterly-statements": "tw_financial_statement",
+}
+FINMIND_GATE_UNIVERSE_TOP_N = 120
+# Hosted read-only measurement (2026-12-22 18:16Z, idle host, real data): 11.3 s total
+# (build_market_boundary 9.5 s), 204 MB peak RSS, 112 filers of 120. Callers of
+# POST /api/source-ingest/active-universe/schedule wait 30.0 s; 18.0 s leaves 6.7 s
+# headroom above idle hosted runtime and 12.0 s (40%) margin under the caller timeout.
+FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS: float = 18.0
+# In-memory LRU cache only (zero disk writes); bounds retained entries across dates/roots.
+FINMIND_GATE_UNIVERSE_CACHE_MAX_ENTRIES: int = 16
+FINMIND_FUNDAMENTALS_MAX_RECORDS = 500
+FINMIND_GATE_ROTATION_PAGE_CAPS: dict[str, dict[str, int]] = {
+    "tw_monthly_revenue": {"backfill": 8, "maintenance": 24},
+    "tw_financial_statement": {"backfill": 20, "maintenance": 30},
+}
+FINMIND_CURSOR_MAX_BACKFILLED = 500
+FINMIND_CURSOR_MAX_INCOMPLETE = 200
+FINMIND_CURSOR_MAX_INCOMPLETE_ATTEMPTS = 3
+FINMIND_INCOMPLETE_DEFER_DAYS = 30
+FINMIND_CURSOR_REASON_MAX_CHARS = 64
+
+
+def canonical_tw_fundamental_symbol(symbol: str) -> str:
+    """Normalize TW market suffixes to canonical ``.TWSE`` / ``.TPEX`` form."""
+    text = str(symbol or "").strip().upper()
+    if not text:
+        return ""
+    if "." in text:
+        code, _, suffix = text.rpartition(".")
+        if suffix in {"TW", "TWSE"}:
+            return f"{code}.TWSE"
+        if suffix in {"TWO", "TPEX"}:
+            return f"{code}.TPEX"
+    return text
+
+
+def parse_finmind_fundamental_cursor(watermark: str | None) -> dict[str, Any]:
+    """Parse a stored JSON rotation cursor, defaulting cleanly on None/legacy values."""
+    from .connectors.finmind_taiwan import FINMIND_FUNDAMENTAL_BACKFILL_START
+
+    default: dict[str, Any] = {
+        "v": 1,
+        "start": FINMIND_FUNDAMENTAL_BACKFILL_START,
+        "backfilled": [],
+        "incomplete": {},
+        "maint_after": None,
+        "last_run_date": None,
+    }
+    if not watermark or not isinstance(watermark, str):
+        return default
+    raw = watermark.strip()
+    if not raw.startswith("{"):
+        return default
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return default
+    if not isinstance(parsed, Mapping):
+        return default
+    if parsed.get("v") != 1 or str(parsed.get("start") or "") != FINMIND_FUNDAMENTAL_BACKFILL_START:
+        return default
+    backfilled = sorted(
+        {
+            canonical_tw_fundamental_symbol(item)
+            for item in (parsed.get("backfilled") or ())
+            if canonical_tw_fundamental_symbol(item)
+        }
+    )
+    backfilled_set = set(backfilled)
+    incomplete: dict[str, dict[str, Any]] = {}
+    raw_incomplete = parsed.get("incomplete")
+    if isinstance(raw_incomplete, Mapping):
+        for raw_key, raw_entry in raw_incomplete.items():
+            canon = canonical_tw_fundamental_symbol(str(raw_key))
+            if not canon or canon in backfilled_set or not isinstance(raw_entry, Mapping):
+                continue
+            try:
+                attempts = max(1, int(raw_entry.get("attempts") or 1))
+            except (TypeError, ValueError):
+                attempts = 1
+            incomplete[canon] = {
+                "attempts": attempts,
+                "last_attempt_date": str(raw_entry.get("last_attempt_date") or "")[:10] or None,
+                "deferred_until": str(raw_entry.get("deferred_until") or "")[:10] or None,
+                "reason": str(raw_entry.get("reason") or "incomplete")[:FINMIND_CURSOR_REASON_MAX_CHARS],
+            }
+    maint_after_raw = parsed.get("maint_after")
+    maint_after = (
+        canonical_tw_fundamental_symbol(str(maint_after_raw))
+        if maint_after_raw not in (None, "")
+        else None
+    )
+    last_run_date = str(parsed.get("last_run_date") or "")[:10] or None
+    return {
+        "v": 1,
+        "start": FINMIND_FUNDAMENTAL_BACKFILL_START,
+        "backfilled": backfilled,
+        "incomplete": incomplete,
+        "maint_after": maint_after,
+        "last_run_date": last_run_date,
+    }
+
+
+def serialize_finmind_fundamental_cursor(
+    cursor: Mapping[str, Any],
+    *,
+    target_universe: Sequence[str] = (),
+    max_backfilled: int = FINMIND_CURSOR_MAX_BACKFILLED,
+    max_incomplete: int = FINMIND_CURSOR_MAX_INCOMPLETE,
+) -> str:
+    """Serialize a bounded JSON rotation cursor keeping all current target-universe entries."""
+    from .connectors.finmind_taiwan import FINMIND_FUNDAMENTAL_BACKFILL_START
+
+    cap = max(1, int(max_backfilled))
+    incomplete_cap = max(0, int(max_incomplete))
+    target_canon = {
+        canonical_tw_fundamental_symbol(item)
+        for item in target_universe
+        if canonical_tw_fundamental_symbol(item)
+    }
+    backfilled_all = sorted(
+        {
+            canonical_tw_fundamental_symbol(item)
+            for item in (cursor.get("backfilled") or ())
+            if canonical_tw_fundamental_symbol(item)
+        }
+    )
+    in_target = [sym for sym in backfilled_all if sym in target_canon]
+    others = [sym for sym in backfilled_all if sym not in target_canon]
+    if len(in_target) >= cap:
+        kept = in_target
+    else:
+        kept = sorted([*in_target, *others[: cap - len(in_target)]])
+    kept_set = set(kept)
+    raw_incomplete = cursor.get("incomplete")
+    normalized_incomplete: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_incomplete, Mapping):
+        for raw_key, raw_entry in raw_incomplete.items():
+            canon = canonical_tw_fundamental_symbol(str(raw_key))
+            if not canon or canon in kept_set or not isinstance(raw_entry, Mapping):
+                continue
+            try:
+                attempts = max(1, int(raw_entry.get("attempts") or 1))
+            except (TypeError, ValueError):
+                attempts = 1
+            normalized_incomplete[canon] = {
+                "attempts": attempts,
+                "last_attempt_date": str(raw_entry.get("last_attempt_date") or "")[:10] or None,
+                "deferred_until": str(raw_entry.get("deferred_until") or "")[:10] or None,
+                "reason": str(raw_entry.get("reason") or "incomplete")[:FINMIND_CURSOR_REASON_MAX_CHARS],
+            }
+    kept_incomplete: dict[str, dict[str, Any]] = {}
+    if normalized_incomplete and incomplete_cap > 0:
+        inc_in_target = sorted(sym for sym in normalized_incomplete if sym in target_canon)
+        inc_others = sorted(
+            (sym for sym in normalized_incomplete if sym not in target_canon),
+            key=lambda sym: (normalized_incomplete[sym].get("last_attempt_date") or "", sym),
+            reverse=True,
+        )
+        chosen = sorted(inc_in_target + inc_others[: max(0, incomplete_cap - len(inc_in_target))])[:incomplete_cap]
+        if len(inc_in_target) >= incomplete_cap:
+            chosen = inc_in_target
+        kept_incomplete = {sym: normalized_incomplete[sym] for sym in chosen}
+    payload: dict[str, Any] = {
+        "v": 1,
+        "start": str(cursor.get("start") or FINMIND_FUNDAMENTAL_BACKFILL_START),
+        "backfilled": kept,
+        "maint_after": cursor.get("maint_after") or None,
+        "last_run_date": (str(cursor.get("last_run_date") or "")[:10] or None),
+    }
+    if kept_incomplete:
+        payload["incomplete"] = kept_incomplete
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _is_finmind_symbol_deferred(entry: Mapping[str, Any] | None, run_day: str) -> bool:
+    """True when an incomplete symbol's deferral window has not yet expired."""
+    if not isinstance(entry, Mapping):
+        return False
+    deferred_until = str(entry.get("deferred_until") or "")[:10]
+    if not deferred_until:
+        return False
+    return str(run_day or "")[:10] < deferred_until
+
+
+@dataclass(frozen=True)
+class _CachedGateUniverse:
+    selected: tuple[str, ...]
+    filer_canon: frozenset[str]
+    classified_canon: frozenset[str]
+    listing_date: str
+    window_end: str
+
+
+@dataclass
+class _InFlightGateRanking:
+    key: tuple[Any, ...]
+    done: threading.Event
+    cached: _CachedGateUniverse | None = None
+    result: dict[str, Any] | None = None
+    error: BaseException | None = None
+
+
+_GATE_UNIVERSE_LOCK = threading.Lock()
+_GATE_UNIVERSE_CACHE: OrderedDict[tuple[Any, ...], _CachedGateUniverse] = OrderedDict()
+_GATE_UNIVERSE_ACTIVE_FLIGHT: _InFlightGateRanking | None = None
+
+
+def clear_finmind_gate_universe_cache(*, wait_seconds: float = 0.0) -> None:
+    """Clear the in-memory gate filer universe cache and optionally wait for an active flight."""
+    with _GATE_UNIVERSE_LOCK:
+        _GATE_UNIVERSE_CACHE.clear()
+        flight = _GATE_UNIVERSE_ACTIVE_FLIGHT
+    if wait_seconds > 0 and flight is not None:
+        flight.done.wait(timeout=wait_seconds)
+
+
+def _finmind_gate_store_fingerprint(root_path: Path) -> tuple[Any, ...]:
+    """Return a cheap metadata fingerprint for listing state and daily_bars manifests."""
+    listing_fp: tuple[int, int] | None = None
+    try:
+        st = (root_path.parent / "security-listing.jsonl").stat()
+        listing_fp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        listing_fp = None
+
+    manifest_fp: tuple[int, str, int, int] | None = None
+    reader = None
+    try:
+        from .daily_bars_reader import DailyBarsReader
+
+        reader = DailyBarsReader(root_path)
+        if reader.manifest_dir.is_dir():
+            dates = reader.trade_dates()
+            max_mtime_ns = 0
+            total_size = 0
+            for trade_date in dates:
+                try:
+                    st = (reader.manifest_dir / f"date={trade_date}.json").stat()
+                    if st.st_mtime_ns > max_mtime_ns:
+                        max_mtime_ns = st.st_mtime_ns
+                    total_size += st.st_size
+                except OSError:
+                    pass
+            manifest_fp = (len(dates), dates[-1] if dates else "", max_mtime_ns, total_size)
+    except (ImportError, OSError):
+        manifest_fp = None
+    finally:
+        if reader is not None:
+            reader._pool.shutdown(wait=False)
+
+    return (listing_fp, manifest_fp)
+
+
+def _fallback_gate_universe_result(
+    reason: str,
+    active_list: list[str],
+    top_n: int,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": "fallback_active_only",
+        "reason": reason,
+        "gate_filers": [],
+        "active_filers": [],
+        "target_symbols": list(active_list),
+        "top_n": int(top_n),
+        "listing_date": None,
+    }
+    if extra:
+        payload.update(dict(extra))
+    return payload
+
+
+def _build_gate_universe_result(
+    cached: _CachedGateUniverse,
+    active_list: list[str],
+    top_n: int,
+    *,
+    cache_hit: bool,
+) -> dict[str, Any]:
+    active_canon = {canonical_tw_fundamental_symbol(s) for s in active_list}
+    gate_filers: list[str] = []
+    seen_gate: set[str] = set()
+    for sym in cached.selected:
+        canon = canonical_tw_fundamental_symbol(sym)
+        if canon in cached.filer_canon and canon not in seen_gate:
+            seen_gate.add(canon)
+            gate_filers.append(canon)
+    active_filers: list[str] = []
+    seen_active_filer: set[str] = set()
+    for sym in active_list:
+        canon = canonical_tw_fundamental_symbol(sym)
+        if canon in cached.filer_canon and canon not in seen_active_filer:
+            seen_active_filer.add(canon)
+            active_filers.append(sym)
+    target_symbols = list(active_list) + [sym for sym in gate_filers if sym not in active_canon]
+    return {
+        "status": "ok",
+        "reason": None,
+        "gate_filers": gate_filers,
+        "active_filers": active_filers,
+        "target_symbols": target_symbols,
+        "top_n": int(top_n),
+        "listing_date": cached.listing_date,
+        "window_end": cached.window_end,
+        "cache_hit": cache_hit,
+    }
+
+
+def _store_gate_universe_cache(key: tuple[Any, ...], value: _CachedGateUniverse) -> None:
+    max_entries = max(1, int(FINMIND_GATE_UNIVERSE_CACHE_MAX_ENTRIES))
+    with _GATE_UNIVERSE_LOCK:
+        _GATE_UNIVERSE_CACHE[key] = value
+        _GATE_UNIVERSE_CACHE.move_to_end(key)
+        while len(_GATE_UNIVERSE_CACHE) > max_entries:
+            _GATE_UNIVERSE_CACHE.popitem(last=False)
+
+
+def _universe_classification_sets(universe: Mapping[str, Any]) -> tuple[frozenset[str], frozenset[str]]:
+    filer_canon = frozenset(
+        canon
+        for sym in (universe.get("filers") or ())
+        if (canon := canonical_tw_fundamental_symbol(sym))
+    )
+    classified_canon = frozenset(
+        canon
+        for bucket in ("filers", "non_filers", "unknown_symbols")
+        for sym in (universe.get(bucket) or ())
+        if (canon := canonical_tw_fundamental_symbol(sym))
+    )
+    return filer_canon, classified_canon
+
+
+def _run_bounded_daemon(fn: Any, *, timeout_seconds: float, name: str) -> tuple[bool, Any, BaseException | None]:
+    """Run ``fn()`` in a daemon thread and return immediately if ``timeout_seconds`` elapses."""
+    done = threading.Event()
+    box: dict[str, Any] = {"value": None, "error": None}
+
+    def _target() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in caller
+            box["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_target, name=name, daemon=True)
+    thread.start()
+    if not done.wait(timeout=max(0.0, timeout_seconds)):
+        return False, None, None
+    return True, box["value"], box["error"]
+
+
+def resolve_finmind_gate_filer_universe(
+    market_data_storage_root: str | Path,
+    *,
+    active_symbols: Sequence[str] = (),
+    run_date: str | None = None,
+    top_n: int = FINMIND_GATE_UNIVERSE_TOP_N,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Resolve top-N liquidity-ranked ordinary-share filers using the gate's own helpers.
+
+    Caches successful rankings in memory per (storage root, run date, top_n, store fingerprint)
+    and bounds each lookup with a single-flight daemon thread so slow boundary reads fall back
+    to active-only without pushing callers past their HTTP timeout.
+    """
+    global _GATE_UNIVERSE_ACTIVE_FLIGHT
+
+    active_list = _unique_symbols(active_symbols)
+    if market_data_storage_root in (None, ""):
+        return _fallback_gate_universe_result("market_data_storage_root_missing", active_list, top_n)
+    root_path = Path(market_data_storage_root)
+    if not root_path.exists() or not root_path.is_dir():
+        return _fallback_gate_universe_result(
+            f"market_data_storage_root_missing:{root_path}",
+            active_list,
+            top_n,
+        )
+    try:
+        from services.research.governed_market_dataset import (
+            GovernedMarketDatasetError,
+            build_market_boundary,
+            refuse_stale_boundary,
+            select_market_symbols,
+            settled_market_policy,
+        )
+        from services.research.template_demand_search import _fundamental_universe
+    except ImportError as exc:
+        return _fallback_gate_universe_result(
+            f"gate_universe_helpers_unavailable:{type(exc).__name__}",
+            active_list,
+            top_n,
+        )
+
+    budget = (
+        float(FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS)
+        if timeout_seconds is None
+        else float(timeout_seconds)
+    )
+    end_day = str(run_date)[:10] if run_date else None
+    try:
+        root_key = str(root_path.resolve())
+    except OSError:
+        root_key = str(root_path)
+    fingerprint = _finmind_gate_store_fingerprint(root_path)
+    # Include helper identities so monkeypatched stubs in tests never reuse real cached entries.
+    cache_key = (
+        root_key,
+        end_day,
+        int(top_n),
+        fingerprint,
+        id(settled_market_policy),
+        id(build_market_boundary),
+        id(refuse_stale_boundary),
+        id(select_market_symbols),
+        id(_fundamental_universe),
+    )
+
+    deadline = time.monotonic() + max(0.0, budget)
+
+    def _timeout_fallback() -> dict[str, Any]:
+        return _fallback_gate_universe_result(
+            "gate_universe_timeout",
+            active_list,
+            top_n,
+            extra={"ranking_timeout_seconds": float(budget), "cache_hit": False},
+        )
+
+    def _serve_from_cache(cached: _CachedGateUniverse, *, cache_hit: bool) -> dict[str, Any]:
+        unclassified = [
+            s
+            for s in active_list
+            if (canon := canonical_tw_fundamental_symbol(s)) and canon not in cached.classified_canon
+        ]
+        if not unclassified:
+            return _build_gate_universe_result(cached, active_list, top_n, cache_hit=cache_hit)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _timeout_fallback()
+        try:
+            finished, universe, error = _run_bounded_daemon(
+                lambda: _fundamental_universe(unclassified, root_path),
+                timeout_seconds=remaining,
+                name="finmind-gate-universe-delta",
+            )
+        except (OSError, RuntimeError) as exc:
+            return _fallback_gate_universe_result(f"market_boundary_unavailable:{exc}", active_list, top_n)
+        if not finished:
+            return _timeout_fallback()
+        if error is not None:
+            if isinstance(error, (GovernedMarketDatasetError, OSError, ValueError, TypeError)):
+                return _fallback_gate_universe_result(f"market_boundary_unavailable:{error}", active_list, top_n)
+            raise error
+        if not isinstance(universe, Mapping) or not universe.get("listing_date"):
+            return _fallback_gate_universe_result("security_listing_unavailable", active_list, top_n)
+        new_filers, new_classified = _universe_classification_sets(universe)
+        updated = _CachedGateUniverse(
+            selected=cached.selected,
+            filer_canon=cached.filer_canon | new_filers,
+            classified_canon=cached.classified_canon | new_classified,
+            listing_date=str(universe["listing_date"]),
+            window_end=cached.window_end,
+        )
+        _store_gate_universe_cache(cache_key, updated)
+        return _build_gate_universe_result(updated, active_list, top_n, cache_hit=cache_hit)
+
+    while True:
+        with _GATE_UNIVERSE_LOCK:
+            cached = _GATE_UNIVERSE_CACHE.get(cache_key)
+            if cached is not None:
+                _GATE_UNIVERSE_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            return _serve_from_cache(cached, cache_hit=True)
+
+        remaining = deadline - time.monotonic()
+        if budget <= 0 or remaining <= 0:
+            return _timeout_fallback()
+
+        flight: _InFlightGateRanking | None = None
+        wait_other: _InFlightGateRanking | None = None
+        started = False
+        thread_to_start: threading.Thread | None = None
+        with _GATE_UNIVERSE_LOCK:
+            cached = _GATE_UNIVERSE_CACHE.get(cache_key)
+            if cached is not None:
+                _GATE_UNIVERSE_CACHE.move_to_end(cache_key)
+            elif _GATE_UNIVERSE_ACTIVE_FLIGHT is not None:
+                if _GATE_UNIVERSE_ACTIVE_FLIGHT.key == cache_key:
+                    flight = _GATE_UNIVERSE_ACTIVE_FLIGHT
+                else:
+                    wait_other = _GATE_UNIVERSE_ACTIVE_FLIGHT
+            else:
+                flight = _InFlightGateRanking(key=cache_key, done=threading.Event())
+                _GATE_UNIVERSE_ACTIVE_FLIGHT = flight
+                started = True
+                active_snapshot = list(active_list)
+
+                def _run_flight(
+                    target_flight: _InFlightGateRanking = flight,
+                    snapshot_active: list[str] = active_snapshot,
+                ) -> None:
+                    global _GATE_UNIVERSE_ACTIVE_FLIGHT
+                    try:
+                        policy = settled_market_policy()
+                        boundary = build_market_boundary(root_path, policy=policy, end_date=end_day)
+                        if end_day:
+                            refuse_stale_boundary(boundary, end_day)
+                        selected = select_market_symbols(boundary, int(top_n))
+                        combined = _unique_symbols([*selected, *snapshot_active])
+                        universe = _fundamental_universe(combined, root_path)
+                    except (GovernedMarketDatasetError, OSError, ValueError, TypeError) as exc:
+                        target_flight.result = _fallback_gate_universe_result(
+                            f"market_boundary_unavailable:{exc}",
+                            snapshot_active,
+                            top_n,
+                        )
+                    except BaseException as exc:  # noqa: BLE001 - re-raised in waiter
+                        target_flight.error = exc
+                    else:
+                        if not universe.get("listing_date"):
+                            target_flight.result = _fallback_gate_universe_result(
+                                "security_listing_unavailable",
+                                snapshot_active,
+                                top_n,
+                            )
+                        else:
+                            filer_canon, classified_canon = _universe_classification_sets(universe)
+                            cached_obj = _CachedGateUniverse(
+                                selected=tuple(selected),
+                                filer_canon=filer_canon,
+                                classified_canon=classified_canon,
+                                listing_date=str(universe["listing_date"]),
+                                window_end=str(boundary.window_end),
+                            )
+                            _store_gate_universe_cache(cache_key, cached_obj)
+                            target_flight.cached = cached_obj
+                    finally:
+                        with _GATE_UNIVERSE_LOCK:
+                            if _GATE_UNIVERSE_ACTIVE_FLIGHT is target_flight:
+                                _GATE_UNIVERSE_ACTIVE_FLIGHT = None
+                        target_flight.done.set()
+
+                thread_to_start = threading.Thread(
+                    target=_run_flight,
+                    name="finmind-gate-universe-ranker",
+                    daemon=True,
+                )
+        if cached is not None:
+            return _serve_from_cache(cached, cache_hit=True)
+        if wait_other is not None:
+            wait_other.done.wait(timeout=max(0.0, deadline - time.monotonic()))
+            continue
+        assert flight is not None
+        if thread_to_start is not None:
+            try:
+                thread_to_start.start()
+            except BaseException as exc:
+                with _GATE_UNIVERSE_LOCK:
+                    if _GATE_UNIVERSE_ACTIVE_FLIGHT is flight:
+                        _GATE_UNIVERSE_ACTIVE_FLIGHT = None
+                if isinstance(exc, (OSError, RuntimeError)):
+                    flight.result = _fallback_gate_universe_result(
+                        f"market_boundary_unavailable:{exc}",
+                        active_list,
+                        top_n,
+                    )
+                    flight.done.set()
+                    return {**flight.result, "target_symbols": list(active_list)}
+                flight.error = exc
+                flight.done.set()
+                raise
+        finished = flight.done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        if not finished:
+            return _timeout_fallback()
+        if flight.error is not None:
+            raise flight.error
+        if flight.cached is not None:
+            return _serve_from_cache(flight.cached, cache_hit=not started)
+        assert flight.result is not None
+        return {**flight.result, "target_symbols": list(active_list)}
+
+
+def _plan_finmind_gate_rotation(
+    *,
+    rule: SourceUpdateRule,
+    active_symbols: Sequence[str],
+    resolved: Mapping[str, Any],
+    watermark: str | None,
+    run_date: str,
+    max_records: int = FINMIND_FUNDAMENTALS_MAX_RECORDS,
+) -> dict[str, Any]:
+    """Compute Option B single mixed job symbols, history starts, and cursor metadata."""
+    from .connectors.finmind_taiwan import (
+        FINMIND_FUNDAMENTAL_BACKFILL_START,
+        finmind_fundamental_maintenance_start,
+        finmind_fundamental_windows,
+        finmind_fundamental_worst_case_rows,
+    )
+
+    dataset = rule.dataset
+    run_day = str(run_date)[:10]
+    active_list = _unique_symbols(active_symbols)
+    active_canon_order: dict[str, str] = {}
+    for sym in active_list:
+        canon = canonical_tw_fundamental_symbol(sym)
+        if canon and canon not in active_canon_order:
+            active_canon_order[canon] = sym
+    normal_start, normal_end = finmind_fundamental_windows(dataset, run_date)[-1]
+    normal_rows = finmind_fundamental_worst_case_rows(dataset, normal_start, normal_end)
+    backfill_start_iso = f"{FINMIND_FUNDAMENTAL_BACKFILL_START}-01"
+    backfill_rows = finmind_fundamental_worst_case_rows(dataset, backfill_start_iso, normal_end)
+    maint_start_iso = finmind_fundamental_maintenance_start(dataset, run_date)
+    maint_rows = finmind_fundamental_worst_case_rows(dataset, maint_start_iso, normal_end)
+    target_symbols = list(resolved.get("target_symbols") or active_list)
+    status = str(resolved.get("status") or "fallback_active_only")
+    reason = resolved.get("reason")
+    base_rows = len(active_canon_order) * normal_rows
+
+    if rule.max_symbols_per_run is not None and len(active_list) > int(rule.max_symbols_per_run):
+        return {
+            "status": status,
+            "mode": "active_only",
+            "reason": "active_exceeds_rule_batch_cap",
+            "job_symbols": list(active_list),
+            "page_symbols": [],
+            "symbol_history_starts": {},
+            "target_symbols": target_symbols,
+            "remaining_symbols": [],
+            "remaining_count": 0,
+            "unbackfilled_before_count": 0,
+            "deferred_symbols": [],
+            "deferred_count": 0,
+            "incomplete_symbols": {},
+            "incomplete_count": 0,
+            "worst_case_rows": base_rows,
+            "max_records": int(max_records),
+            "normal_rows_per_symbol": normal_rows,
+            "backfill_rows_per_symbol": backfill_rows,
+            "maintenance_rows_per_symbol": maint_rows,
+            "rotation": None,
+            "active_exceeds_cap": True,
+        }
+
+    if status != "ok":
+        return {
+            "status": status,
+            "mode": "fallback_active_only",
+            "reason": reason,
+            "job_symbols": list(active_list),
+            "page_symbols": [],
+            "symbol_history_starts": {},
+            "target_symbols": target_symbols,
+            "remaining_symbols": [],
+            "remaining_count": 0,
+            "unbackfilled_before_count": 0,
+            "deferred_symbols": [],
+            "deferred_count": 0,
+            "incomplete_symbols": {},
+            "incomplete_count": 0,
+            "worst_case_rows": base_rows,
+            "max_records": int(max_records),
+            "normal_rows_per_symbol": normal_rows,
+            "backfill_rows_per_symbol": backfill_rows,
+            "maintenance_rows_per_symbol": maint_rows,
+            "rotation": None,
+            "active_exceeds_cap": False,
+        }
+
+    cursor = parse_finmind_fundamental_cursor(watermark)
+    backfilled_set = set(cursor["backfilled"])
+    incomplete_map = dict(cursor.get("incomplete") or {})
+    active_filers: list[str] = []
+    seen_active_filer: set[str] = set()
+    for s in (resolved.get("active_filers") or ()):
+        canon = canonical_tw_fundamental_symbol(s)
+        if canon in active_canon_order and canon not in seen_active_filer:
+            seen_active_filer.add(canon)
+            active_filers.append(s)
+    non_active_filers = [
+        s for s in (resolved.get("gate_filers") or ()) if canonical_tw_fundamental_symbol(s) not in active_canon_order
+    ]
+    target_filer_canon = {
+        canonical_tw_fundamental_symbol(s)
+        for s in (*active_filers, *non_active_filers)
+        if canonical_tw_fundamental_symbol(s)
+    }
+    incomplete_report: dict[str, dict[str, Any]] = {}
+    deferred_symbols: list[str] = []
+    for canon in sorted(incomplete_map):
+        if canon not in target_filer_canon or canon in backfilled_set:
+            continue
+        entry = incomplete_map[canon]
+        is_def = _is_finmind_symbol_deferred(entry, run_day)
+        incomplete_report[canon] = {**entry, "deferred": is_def}
+        if is_def:
+            deferred_symbols.append(canon)
+    deferred_set = set(deferred_symbols)
+
+    eligible_active = [
+        s
+        for s in active_filers
+        if (c := canonical_tw_fundamental_symbol(s)) not in backfilled_set and c not in deferred_set
+    ]
+    eligible_non_active = [
+        s
+        for s in non_active_filers
+        if (c := canonical_tw_fundamental_symbol(s)) not in backfilled_set and c not in deferred_set
+    ]
+    ranked_unbackfilled: list[tuple[tuple[int, int, int], str]] = []
+    for idx, sym in enumerate(eligible_active):
+        canon = canonical_tw_fundamental_symbol(sym)
+        attempts = int((incomplete_map.get(canon) or {}).get("attempts") or 0)
+        ranked_unbackfilled.append(((attempts, 0, idx), sym))
+    for idx, sym in enumerate(eligible_non_active):
+        canon = canonical_tw_fundamental_symbol(sym)
+        attempts = int((incomplete_map.get(canon) or {}).get("attempts") or 0)
+        ranked_unbackfilled.append(((attempts, 1, idx), sym))
+    ranked_unbackfilled.sort(key=lambda item: item[0])
+    unbackfilled_all = [sym for _, sym in ranked_unbackfilled]
+
+    caps = FINMIND_GATE_ROTATION_PAGE_CAPS[dataset]
+    page_symbols: list[str] = []
+    symbol_history_starts: dict[str, str] = {}
+    used_rows = base_rows
+
+    if unbackfilled_all:
+        mode = "backfill"
+        page_cap = caps["backfill"]
+        for sym in unbackfilled_all:
+            if len(page_symbols) >= page_cap:
+                break
+            is_active = canonical_tw_fundamental_symbol(sym) in active_canon_order
+            delta = max(0, backfill_rows - normal_rows) if is_active else backfill_rows
+            if used_rows + delta > int(max_records):
+                continue
+            page_symbols.append(sym)
+            symbol_history_starts[sym] = FINMIND_FUNDAMENTAL_BACKFILL_START
+            used_rows += delta
+        page_set = set(page_symbols)
+        remaining_symbols = [sym for sym in unbackfilled_all if sym not in page_set]
+        if not page_symbols:
+            return {
+                "status": "degraded_row_budget",
+                "mode": "active_only",
+                "reason": "row_budget_insufficient_for_rotation_page",
+                "job_symbols": list(active_list),
+                "page_symbols": [],
+                "symbol_history_starts": {},
+                "target_symbols": target_symbols,
+                "remaining_symbols": remaining_symbols,
+                "remaining_count": len(remaining_symbols),
+                "unbackfilled_before_count": len(unbackfilled_all),
+                "deferred_symbols": deferred_symbols,
+                "deferred_count": len(deferred_symbols),
+                "incomplete_symbols": incomplete_report,
+                "incomplete_count": len(incomplete_report),
+                "worst_case_rows": base_rows,
+                "max_records": int(max_records),
+                "normal_rows_per_symbol": normal_rows,
+                "backfill_rows_per_symbol": backfill_rows,
+                "maintenance_rows_per_symbol": maint_rows,
+                "rotation": None,
+                "active_exceeds_cap": False,
+            }
+        maint_start_out = None
+    else:
+        mode = "maintenance"
+        page_cap = caps["maintenance"]
+        maint_candidates = sorted(
+            s for s in non_active_filers if canonical_tw_fundamental_symbol(s) in backfilled_set
+        )
+        maint_after = cursor.get("maint_after")
+        if maint_after:
+            ordered = [s for s in maint_candidates if s > maint_after] + [
+                s for s in maint_candidates if s <= maint_after
+            ]
+        else:
+            ordered = list(maint_candidates)
+        for sym in ordered:
+            if len(page_symbols) >= page_cap:
+                break
+            if used_rows + maint_rows > int(max_records):
+                break
+            page_symbols.append(sym)
+            symbol_history_starts[sym] = maint_start_iso
+            used_rows += maint_rows
+        if maint_candidates and not page_symbols:
+            return {
+                "status": "degraded_row_budget",
+                "mode": "active_only",
+                "reason": "row_budget_insufficient_for_rotation_page",
+                "job_symbols": list(active_list),
+                "page_symbols": [],
+                "symbol_history_starts": {},
+                "target_symbols": target_symbols,
+                "remaining_symbols": list(maint_candidates),
+                "remaining_count": len(maint_candidates),
+                "unbackfilled_before_count": 0,
+                "deferred_symbols": deferred_symbols,
+                "deferred_count": len(deferred_symbols),
+                "incomplete_symbols": incomplete_report,
+                "incomplete_count": len(incomplete_report),
+                "worst_case_rows": base_rows,
+                "max_records": int(max_records),
+                "normal_rows_per_symbol": normal_rows,
+                "backfill_rows_per_symbol": backfill_rows,
+                "maintenance_rows_per_symbol": maint_rows,
+                "rotation": None,
+                "active_exceeds_cap": False,
+            }
+        if not maint_candidates and deferred_symbols:
+            return {
+                "status": "ok",
+                "mode": "maintenance",
+                "reason": "all_non_active_filers_deferred",
+                "job_symbols": list(active_list),
+                "page_symbols": [],
+                "symbol_history_starts": {},
+                "target_symbols": target_symbols,
+                "remaining_symbols": [],
+                "remaining_count": 0,
+                "unbackfilled_before_count": 0,
+                "deferred_symbols": deferred_symbols,
+                "deferred_count": len(deferred_symbols),
+                "incomplete_symbols": incomplete_report,
+                "incomplete_count": len(incomplete_report),
+                "worst_case_rows": base_rows,
+                "max_records": int(max_records),
+                "normal_rows_per_symbol": normal_rows,
+                "backfill_rows_per_symbol": backfill_rows,
+                "maintenance_rows_per_symbol": maint_rows,
+                "rotation": None,
+                "active_exceeds_cap": False,
+            }
+        remaining_symbols = []
+        maint_start_out = maint_start_iso
+
+    job_symbols = list(active_list) + [
+        sym for sym in page_symbols if canonical_tw_fundamental_symbol(sym) not in active_canon_order
+    ]
+    rotation = {
+        "connector_id": rule.connector_id,
+        "dataset": dataset,
+        "mode": mode,
+        "backfill_start": FINMIND_FUNDAMENTAL_BACKFILL_START,
+        "run_date": run_day,
+        "page_symbols": list(page_symbols),
+        "active_symbols": list(active_list),
+        "target_union": list(target_symbols),
+        "remaining_before": len(unbackfilled_all),
+        "maint_start": maint_start_out,
+    }
+    return {
+        "status": status,
+        "mode": mode,
+        "reason": reason,
+        "job_symbols": job_symbols,
+        "page_symbols": page_symbols,
+        "symbol_history_starts": symbol_history_starts,
+        "target_symbols": target_symbols,
+        "remaining_symbols": remaining_symbols,
+        "remaining_count": len(remaining_symbols),
+        "unbackfilled_before_count": len(unbackfilled_all),
+        "deferred_symbols": deferred_symbols,
+        "deferred_count": len(deferred_symbols),
+        "incomplete_symbols": incomplete_report,
+        "incomplete_count": len(incomplete_report),
+        "worst_case_rows": used_rows,
+        "max_records": int(max_records),
+        "normal_rows_per_symbol": normal_rows,
+        "backfill_rows_per_symbol": backfill_rows,
+        "maintenance_rows_per_symbol": maint_rows,
+        "rotation": rotation,
+        "active_exceeds_cap": False,
+    }
 
 
 def is_intraday_minute_store_job(
@@ -682,12 +1569,41 @@ def build_active_universe_update_plan(
     personas: Sequence[Mapping[str, Any] | str] | None = None,
     runtime_bindings: Sequence[Mapping[str, Any]] | None = None,
     active_paper_symbols: Sequence[str] | None = None,
+    market_data_storage_root: str | Path | None = None,
+    connector_watermarks: Mapping[str, str | None] | None = None,
+    run_date: str | None = None,
+    _resolved_gate_universe: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     normalized_members = tuple(_member(member) for member in members)
     normalized_rules = tuple(_rule(rule) for rule in rules)
     members_by_tier: dict[str, list[str]] = {tier.value: [] for tier in UniverseTier}
     for member in normalized_members:
         members_by_tier[member.tier.value].append(member.symbol)
+
+    effective_run_date = (
+        str(run_date)[:10] if run_date else datetime.now(timezone.utc).date().isoformat()
+    )
+    resolved_gate = _resolved_gate_universe
+    if (
+        resolved_gate is None
+        and market_data_storage_root is not None
+        and any(
+            FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
+            for rule in normalized_rules
+        )
+    ):
+        gate_active_symbols = _unique_symbols(
+            member.symbol
+            for rule in normalized_rules
+            if FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
+            for member in normalized_members
+            if member.market == rule.market and member.tier in set(rule.eligible_tiers)
+        )
+        resolved_gate = resolve_finmind_gate_filer_universe(
+            market_data_storage_root,
+            active_symbols=gate_active_symbols,
+            run_date=effective_run_date,
+        )
 
     connector_updates: list[dict[str, Any]] = []
     skipped_archives: set[str] = set()
@@ -699,6 +1615,12 @@ def build_active_universe_update_plan(
         ]
         symbols = _unique_symbols(member.symbol for member in eligible)
         symbol_scope = str(rule.metadata.get("symbol_scope") or "").strip()
+        is_gate_fundamental = (
+            market_data_storage_root is not None
+            and resolved_gate is not None
+            and FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
+        )
+        gate_plan: dict[str, Any] | None = None
         if symbol_scope in {"global_no_symbol_filter", "market_context_no_symbol_filter"}:
             symbols = []
         elif symbol_scope == "active_tw_paper_persona_underlyings":
@@ -709,7 +1631,17 @@ def build_active_universe_update_plan(
                 active_paper_symbols=active_paper_symbols,
                 rule_metadata=rule.metadata,
             )
-        if rule.max_symbols_per_run is not None:
+        if is_gate_fundamental and resolved_gate is not None:
+            wm = (connector_watermarks or {}).get(rule.connector_id)
+            gate_plan = _plan_finmind_gate_rotation(
+                rule=rule,
+                active_symbols=symbols,
+                resolved=resolved_gate,
+                watermark=wm,
+                run_date=effective_run_date,
+            )
+            symbols = list(gate_plan["job_symbols"])
+        elif rule.max_symbols_per_run is not None:
             symbols = symbols[: int(rule.max_symbols_per_run)]
         for member in normalized_members:
             if member.market == rule.market and member.tier == UniverseTier.ARCHIVE:
@@ -728,6 +1660,25 @@ def build_active_universe_update_plan(
         }
         if symbol_scope == "active_tw_paper_persona_underlyings":
             update_entry["contracts"] = list(symbols)
+        if gate_plan is not None:
+            update_entry["gate_coverage"] = {
+                "status": gate_plan["status"],
+                "mode": gate_plan["mode"],
+                "reason": gate_plan["reason"],
+                "target_symbols": gate_plan["target_symbols"],
+                "page_symbols": gate_plan["page_symbols"],
+                "remaining_symbols": gate_plan["remaining_symbols"],
+                "remaining_count": gate_plan["remaining_count"],
+                "unbackfilled_before_count": gate_plan["unbackfilled_before_count"],
+                "deferred_symbols": gate_plan["deferred_symbols"],
+                "deferred_count": gate_plan["deferred_count"],
+                "incomplete_symbols": gate_plan["incomplete_symbols"],
+                "incomplete_count": gate_plan["incomplete_count"],
+                "worst_case_rows": gate_plan["worst_case_rows"],
+                "max_records": gate_plan["max_records"],
+            }
+            if gate_plan["symbol_history_starts"]:
+                update_entry["symbol_history_starts"] = dict(gate_plan["symbol_history_starts"])
         connector_updates.append(update_entry)
 
     return {
@@ -756,17 +1707,43 @@ def build_active_universe_job_fanout(
     personas: Sequence[Mapping[str, Any] | str] | None = None,
     runtime_bindings: Sequence[Mapping[str, Any]] | None = None,
     active_paper_symbols: Sequence[str] | None = None,
+    market_data_storage_root: str | Path | None = None,
+    connector_watermarks: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     if default_max_symbols_per_job < 1:
         raise ValueError("default_max_symbols_per_job must be >= 1")
     normalized_members = tuple(_member(member) for member in members)
     normalized_rules = tuple(_rule(rule) for rule in rules)
+    resolved_gate: dict[str, Any] | None = None
+    if (
+        market_data_storage_root is not None
+        and any(
+            FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
+            for rule in normalized_rules
+        )
+    ):
+        gate_active_symbols = _unique_symbols(
+            member.symbol
+            for rule in normalized_rules
+            if FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
+            for member in normalized_members
+            if member.market == rule.market and member.tier in set(rule.eligible_tiers)
+        )
+        resolved_gate = resolve_finmind_gate_filer_universe(
+            market_data_storage_root,
+            active_symbols=gate_active_symbols,
+            run_date=run_date,
+        )
     plan = build_active_universe_update_plan(
         normalized_members,
         rules=normalized_rules,
         personas=personas,
         runtime_bindings=runtime_bindings,
         active_paper_symbols=active_paper_symbols,
+        market_data_storage_root=market_data_storage_root,
+        connector_watermarks=connector_watermarks,
+        run_date=run_date,
+        _resolved_gate_universe=resolved_gate,
     )
 
     jobs: list[dict[str, Any]] = []
@@ -791,7 +1768,27 @@ def build_active_universe_job_fanout(
         )
         symbols = _unique_symbols(member.symbol for member in eligible)
         symbol_scope = str(rule.metadata.get("symbol_scope") or "").strip()
-        if symbol_scope in {"global_no_symbol_filter", "market_context_no_symbol_filter"}:
+        gate_plan: dict[str, Any] | None = None
+        if (
+            market_data_storage_root is not None
+            and resolved_gate is not None
+            and FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
+            and symbols
+        ):
+            wm = (connector_watermarks or {}).get(rule.connector_id)
+            gate_plan = _plan_finmind_gate_rotation(
+                rule=rule,
+                active_symbols=symbols,
+                resolved=resolved_gate,
+                watermark=wm,
+                run_date=run_date,
+            )
+            if gate_plan["active_exceeds_cap"]:
+                batch_size = int(rule.max_symbols_per_run or default_max_symbols_per_job)
+                batches = [symbols[index : index + batch_size] for index in range(0, len(symbols), batch_size)]
+            else:
+                batches = [list(gate_plan["job_symbols"])]
+        elif symbol_scope in {"global_no_symbol_filter", "market_context_no_symbol_filter"}:
             symbols = []
             batches = [[]]
         elif symbol_scope == "active_tw_paper_persona_underlyings":
@@ -855,6 +1852,27 @@ def build_active_universe_job_fanout(
             }
             if symbol_scope == "active_tw_paper_persona_underlyings":
                 job_entry["contracts"] = list(batch)
+            if gate_plan is not None:
+                job_entry["gate_coverage"] = {
+                    "status": gate_plan["status"],
+                    "mode": gate_plan["mode"],
+                    "reason": gate_plan["reason"],
+                    "target_symbols": gate_plan["target_symbols"],
+                    "page_symbols": gate_plan["page_symbols"],
+                    "remaining_symbols": gate_plan["remaining_symbols"],
+                    "remaining_count": gate_plan["remaining_count"],
+                    "unbackfilled_before_count": gate_plan["unbackfilled_before_count"],
+                    "deferred_symbols": gate_plan["deferred_symbols"],
+                    "deferred_count": gate_plan["deferred_count"],
+                    "incomplete_symbols": gate_plan["incomplete_symbols"],
+                    "incomplete_count": gate_plan["incomplete_count"],
+                    "worst_case_rows": gate_plan["worst_case_rows"],
+                    "max_records": gate_plan["max_records"],
+                }
+                if gate_plan["symbol_history_starts"]:
+                    job_entry["symbol_history_starts"] = dict(gate_plan["symbol_history_starts"])
+                if gate_plan["rotation"] is not None:
+                    job_entry["gate_coverage_rotation"] = dict(gate_plan["rotation"])
             jobs.append(job_entry)
 
     return {

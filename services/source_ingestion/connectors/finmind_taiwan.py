@@ -1969,6 +1969,9 @@ FINMIND_FUNDAMENTALS_HISTORY_DAYS = 730
 FINMIND_REVENUE_FETCH_DAYS = FINMIND_FUNDAMENTALS_HISTORY_DAYS + 366
 FINMIND_VALUATION_PAGE_DAYS = 60
 FINMIND_VALUATION_LATEST_DAYS = 5
+FINMIND_FUNDAMENTAL_BACKFILL_START = "2022-01"
+FINMIND_FUNDAMENTAL_MAINTENANCE_MONTHS = 14
+FINMIND_FUNDAMENTAL_MAINTENANCE_QUARTERS = 4
 # FinMind serves its latest revision of every figure; first-release values are not kept.
 FINMIND_FUNDAMENTALS_VALUE_REVISION = "provider_latest_revision_not_first_release"
 # FinMind reports revenue and statement amounts in NT$; the catalogue states TWD thousand.
@@ -2044,6 +2047,42 @@ def finmind_fundamental_windows(normalized_dataset: str, run_date: Any) -> tuple
 def finmind_fundamental_window(normalized_dataset: str, run_date: Any) -> tuple[str, str]:
     """The single history window of a run (valuation: its rotating history page)."""
     return finmind_fundamental_windows(normalized_dataset, run_date)[-1]
+
+
+def finmind_fundamental_maintenance_start(normalized_dataset: str, run_date: Any) -> str:
+    """Month-aligned short maintenance window start date for already-backfilled filers."""
+    end = date.fromisoformat(str(run_date)[:10])
+    if normalized_dataset == "tw_monthly_revenue":
+        months_back = FINMIND_FUNDAMENTAL_MAINTENANCE_MONTHS
+    elif normalized_dataset == "tw_financial_statement":
+        months_back = FINMIND_FUNDAMENTAL_MAINTENANCE_QUARTERS * 3
+    else:
+        raise ValueError(f"unsupported FinMind fundamentals maintenance dataset: {normalized_dataset}")
+    total_months = end.year * 12 + (end.month - 1) - months_back
+    year, month_idx = divmod(total_months, 12)
+    return f"{year:04d}-{month_idx + 1:02d}-01"
+
+
+def finmind_fundamental_worst_case_rows(normalized_dataset: str, start_date: Any, end_date: Any) -> int:
+    """Conservative upper bound on normalized rows emitted for one symbol in ``[start_date, end_date]``."""
+    start_raw = str(start_date)[:10]
+    if len(start_raw) == 7:
+        start_raw = f"{start_raw}-01"
+    start = date.fromisoformat(start_raw)
+    end = date.fromisoformat(str(end_date)[:10])
+    if end < start:
+        return 0
+    if normalized_dataset == "tw_monthly_revenue":
+        return max(1, (end.year - start.year) * 12 + (end.month - start.month) + 1) + 1
+    if normalized_dataset == "tw_financial_statement":
+        count = 0
+        for year in range(start.year, end.year + 1):
+            for qm, qd in ((3, 31), (6, 30), (9, 30), (12, 31)):
+                q_end = date(year, qm, qd)
+                if start <= q_end <= end:
+                    count += 1
+        return count + 1
+    raise ValueError(f"unsupported FinMind fundamentals row-bound dataset: {normalized_dataset}")
 
 
 def _fundamental_row(
@@ -2280,8 +2319,16 @@ class FinMindTaiwanFundamentalsAdapter(SourceConnectorProvider):
     def records_from_rows(
         self, rows: Sequence[Mapping[str, Any]], *, trace_id: str = "",
     ) -> tuple[SourceRecord, ...]:
+        ordered_rows = sorted(
+            rows,
+            key=lambda row: (
+                str(row.get("event_time") or "")[:10],
+                str(row.get("available_time") or ""),
+                str(row.get("symbol") or ""),
+            ),
+        )
         records: list[SourceRecord] = []
-        for row in rows:
+        for row in ordered_rows:
             dataset, symbol = str(row["dataset"]), str(row["symbol"])
             row_hash = _stable_hash({"dataset": dataset, "row": dict(row)})
             records.append(

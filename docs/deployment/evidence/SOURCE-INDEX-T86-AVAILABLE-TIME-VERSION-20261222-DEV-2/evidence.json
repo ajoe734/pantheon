@@ -1,0 +1,81 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222-DEV-2",
+  "development_for": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "ec25fed0e6f03964653b9fa8f9cac7998e9b842f",
+  "code_commit": "6bcc4262530ec71cfac62ab406bcb8239bd44630",
+  "hosted_reads": false,
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": false,
+  "changed_files": {
+    "services/source_ingestion/feature_catalogue.py": "0ba99f77d1d3f861db9750d047b45fa8ebae98ef",
+    "services/source_ingestion/candidate_pool_market_feed.py": "a2911f6ed2d2c8f805d55d41dd6bd7435fbdf9a4",
+    "services/source_ingestion/tests/test_feature_catalogue.py": "ce67d4850177c3f5297590fb89a648fbb678c281",
+    "services/source_ingestion/tests/test_candidate_pool_market_feed.py": "e791b78731f7eec2e93351e58989a9217c00014c"
+  },
+  "behaviour": {
+    "collector_format": "A tw_institutional_flows / tpex_institutional_flows row with trade_date, no date, and at least one *_net_shares name. Values, trade date and SYMBOL.<exchange> are mapped to the catalogue's names. A missing value stays missing; a row without an exchange keeps its bare symbol, no market is guessed; a non-ISO trade_date is refused.",
+    "available_time": "The feed uses the available_time stored in the row's metadata (normalized_row has none). Without a usable stored time, a collector row is available at 20:00 Taipei of the trade date, not the generic 18:00. A later stored capture time is kept as it is.",
+    "official_format": "Unchanged, including its 18:00 default for a date-only available_time."
+  },
+  "tests": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_candidate_pool_market_feed.py",
+    "runs": [
+      {
+        "source": "without the source change",
+        "result": "10 failed, 78 passed",
+        "note": "The 10 are the new collector-format tests; the two new official-format tests pass before and after."
+      },
+      {
+        "source": "names mapped only (18:00 default, stored time not read)",
+        "result": "7 failed, 81 passed",
+        "note": "Shows the tests catch the two-hour look-ahead."
+      },
+      {
+        "source": "this change",
+        "result": "88 passed"
+      }
+    ],
+    "existing_assertions": "None changed or removed; tests were only added.",
+    "consumers": {
+      "suites": "registry sector_features, factor_rule, regime; research regime, gate_market_fundamentals, card_admission_unserved_inputs; source_ingestion collector_index_row_event_time, taiwan_official_connectors, finmind_fundamentals_history_page; collector tw_suspension_holidays",
+      "result": "425 passed, 2 skipped"
+    }
+  },
+  "composition_with_original_branch": {
+    "how": "Temporary clone: d594d24ef8 merged with this code commit; the original's hosted-shape fixture (two 1,349-row T86 days through the real adapter, writer and publish tool). Not pushed.",
+    "foreign_net_shares_rows_visible_on_2024-11-12": {
+      "18:00:00": 0,
+      "19:59:00": 0,
+      "19:59:59": 0,
+      "20:00:00": 1349
+    },
+    "original_suite": "scripts/test_publish_index_t86_available_time_version.py: only test_no_catalogue_reader_can_serve_the_collector_t86_rows_yet fails, as that test says it must once the mapping exists."
+  },
+  "return_to_original_task": [
+    "After this PR is merged, sync the original branch with origin/dev. The merge SHA cannot be in this file, which is frozen before the merge; it is in the PR and the canonical task's closeout record.",
+    "Replace test_no_catalogue_reader_can_serve_the_collector_t86_rows_yet with a test that the corrected rows are hidden before 20:00 and visible from 20:00.",
+    "Update readers.t86_gap in the original evidence, then finish acceptance 5 and the whole-card review."
+  ],
+  "open_findings": [
+    {
+      "finding": "build_candidate_pool_market still reports tw_institutional_flows as needs_data. It looks for normalized/tw_institutional_flows, but the rows are stored in normalized/tw_institutional_flow (_storage_dataset maps only the two fundamentals datasets).",
+      "consequence": "The row reader is correct, but no card receives T86 through the candidate-pool market until that name is mapped.",
+      "why_not_changed": "Not in this card's steps, and it would switch hosted from needs_data to loading the full T86 history. Measured with synthetic 1,349-row days: 25 days 2.3 s and +42 MB peak RSS, 100 days 9.0 s and +166 MB. About linear, so roughly 500 days would need about 0.8 GB, and about twice that once corrected copies sit beside the old rows. These larger figures are extrapolated, not measured.",
+      "decision_needed": "Whether to map the name, together with a bound on the days or symbols read."
+    },
+    {
+      "finding": "foreign_net_shares differs in definition by source: the T86 collector adds foreign dealers when TWSE reports them separately; the official adapter takes the column that excludes them.",
+      "consequence": "Small level differences between TWSE and TPEx values of this field. Not changed here."
+    },
+    {
+      "finding": "market_chip_observations (tw_market_institutional_flows) still requires the official row format and withholds collector rows.",
+      "consequence": "The market-level series is unchanged."
+    }
+  ]
+}

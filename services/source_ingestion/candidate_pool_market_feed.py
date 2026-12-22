@@ -767,7 +767,7 @@ def _parse_stored_available_time(value: Any) -> datetime | None:
 
 
 def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[dict[str, Any]]]:
-    from .feature_catalogue import FeatureCatalogueError, observations_from_row, parse_time
+    from .feature_catalogue import FeatureCatalogueError, is_collector_flow_row, observations_from_row, parse_time
 
     out: dict[str, list[dict[str, Any]]] = {}
     # Each fundamentals run repeats history. Hold one latest-ingest version per
@@ -792,6 +792,11 @@ def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[di
             ingest = meta.get("ingest_time")
             if not fundamental:
                 ingest = ingest or meta.get("available_time")
+                if (is_collector_flow_row(dataset, nrow) and not nrow.get("available_time")
+                        and _parse_stored_available_time(meta.get("available_time")) is not None):
+                    # The collector stores a T86 row's availability beside normalized_row, not in it. Without a
+                    # usable stored time the catalogue applies the 20:00 publication, never its 18:00 default.
+                    nrow = {**nrow, "available_time": meta["available_time"]}
             try:
                 observations = observations_from_row(dataset, nrow, ingest_time=str(ingest) if ingest else None)
                 if not fundamental:
