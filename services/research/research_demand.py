@@ -34,6 +34,9 @@ _COMPACTED_ATTEMPT_KEYS = ("template_id", "family_id", "family_trial_count", "te
                            "mechanism_status", "attempt_day", "reused_from", "summary")
 
 
+MATCH_EVALUATION_LIMIT = 16
+
+
 class DemandError(ValueError):
     pass
 
@@ -322,7 +325,11 @@ class ResearchDemandStore:
                 previous = discovery.get("template_search") or {}
                 attempts = dict(previous.get("attempts") or {})
                 attempts.update(record.get("attempts") or {})
-                discovery["template_search"] = {**record, "attempts": attempts}
+                merged = {**record, "attempts": attempts}
+                evaluations = {**(previous.get("match_evaluations") or {}), **(record.get("match_evaluations") or {})}
+                if evaluations:  # bounded: only the newest outcomes of a demand are kept
+                    merged["match_evaluations"] = dict(list(evaluations.items())[-MATCH_EVALUATION_LIMIT:])
+                discovery["template_search"] = merged
                 row["discovery"] = discovery
                 row["tried_families"] = sorted(set(row["tried_families"]) | set(tried_families))
                 validate_demand(row)

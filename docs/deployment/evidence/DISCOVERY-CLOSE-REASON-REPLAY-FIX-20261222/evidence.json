@@ -1,0 +1,93 @@
+{
+  "task": "DISCOVERY-CLOSE-REASON-REPLAY-FIX-20261222",
+  "hosted_baseline": {
+    "probe_run": "Dev State Probes 50890809522",
+    "calls_today": 328,
+    "distinct_sources": 208,
+    "compile_calls": 44,
+    "cards_today": 0,
+    "closed_24h": {
+      "no_hypothesis": 217,
+      "l2_irrelevant": 157,
+      "hypothesis_needs_data": 62,
+      "hypothesis_not_expressible": 28,
+      "hypothesis_extraction_failed": 16,
+      "l2_admission_denied": 7,
+      "l2_extraction_attempts_exhausted": 3,
+      "hypothesis_rejected": 1
+    }
+  },
+  "code_fixes": [
+    {
+      "id": "alias",
+      "file": "services/source_ingestion/hypothesis_card.py",
+      "change": "bare built-in price-volume aliases (open/high/low/close/volume/vwap) in card signal_inputs no longer yield needs_data:unparsable_signal_input; other bare names still fail closed"
+    },
+    {
+      "id": "unknown_field_consistency",
+      "file": "services/source_ingestion/hypothesis_compiler.py",
+      "change": "unknown field of a known dataset keeps its dataset.field ref (missing_data_ref) through finalize_card/stamped_card_testability/compile, so screen_idea and top-level signal_inputs both close needs_data with the field evidence; demand report stays dataset-level (need_demand_dataset)"
+    },
+    {
+      "id": "needs_data_check",
+      "file": "services/source_ingestion/hypothesis_card.py + hypothesis_compiler.py",
+      "change": "verify_declared_need checks model-declared needs_data (dataset or dataset.field) and card-declared needs_data:<ref> against the catalogue: served -> not missing (model path not_expressible needs_data_dataset_in_catalogue; card path testable); empty/unparsable -> unverifiable, never counted as demand (needs_data_dataset_unspecified / unparsable_signal_input / declared_need_not_missing); dataset.field with absent field -> outcome keeps the full dataset.field ref, so retire_misjudged_needs_data does not treat a real missing field as a misjudged cache (second compile hits the cache)"
+    },
+    {
+      "id": "no_hypothesis_split",
+      "file": "hypothesis_card.py + distillation_worker.py",
+      "change": "classified from extractor facts, not text: extra.no_model_call (pre-call skip) -> no_hypothesis_not_called; extra.reused_event_id -> no_hypothesis_reused; otherwise a real model abstention stays no_hypothesis (a model abstention whose text is 'no_text' is still counted as a call). Reopen SQL/index and fixed_defect_for_skip_reason accept no_hypothesis_reused so ritual reattempt is unchanged"
+    },
+    {
+      "id": "reclaim_code",
+      "file": "hypothesis_compiler.py + hypothesis_card.py",
+      "change": "stamped_card_testability recomputes the derived needs_data:unparsable_signal_input sentinel from signal_inputs (stale stored value no longer sticks); compile retires a cached needs_data outcome whose dataset the catalogue serves (CompilerStore.retire_misjudged_needs_data) so a re-enqueued item recompiles with an empty or stale store"
+    },
+    {
+      "id": "replay_tool",
+      "file": "services/source_ingestion/discovery_summary.py",
+      "change": "replay_closed_item(skip_reason, card, model_called) -> real_rejection | system_misjudgment | indeterminate; offline, zero model calls, no writes. Re-derives needs_data from the stored card (a bare dataset in the reason may hide a missing field, e.g. sector card lacking tw_sector_flows.net_inflow is a real rejection); no_hypothesis is split by the ledger call record, unknown when absent"
+    },
+    {
+      "id": "extractor_answered",
+      "file": "distillation_worker.py",
+      "change": "_tick_extractor_answered is no longer set by pre-call (no_model_call) or reused answers, so extractor-unavailable stops retrying correctly"
+    }
+  ],
+  "classification_of_closed_reasons": {
+    "real_rejection": [
+      "l2_irrelevant",
+      "l2_admission_denied",
+      "hypothesis_rejected",
+      "l2_extraction_attempts_exhausted",
+      "no_hypothesis (model abstained)",
+      "hypothesis_not_expressible (model/validator verdict)"
+    ],
+    "suspected_system_misjudgment": [
+      "hypothesis_needs_data with unparsable_signal_input or catalogue-present dataset",
+      "no_hypothesis with detail not_extractable_record_kind/no_text (not a model verdict)"
+    ],
+    "note": "This worker has no hosted/snapshot access, so per-row counts per reason are NOT established. Run replay_closed_item over the 24h closed rows (skip_reason + stored card) from an authorized read-only snapshot or coordinator-provided rows; 16 hypothesis_extraction_failed rows are indeterminate offline unless they match a fixed defect (model answer not retained)."
+  },
+  "reclaim_policy": {
+    "method": "Existing supported flow (not enqueue_source_record, which is idempotent and leaves a skipped row skipped): new FixedDefectOutcome l2_compiler_unparsable_builtin_alias_20261222 (compiler-only, reuses the retained ledger card, no extraction call) matches skipped 'hypothesis_needs_data: unparsable_signal_input' rows; reattempt_fixed_defect_records re-opens each newest version once, within the daily cap and per-record limits. Verified on an isolated queue by test_unparsable_alias_close_is_reclaimed_once_on_isolated_queue (one compile call, reattempt marker recorded, second pass no-op; real missing dataset not reopened). No shared data modified.",
+    "keep_closed": "Bare-dataset hypothesis_needs_data rows (text cannot tell a real missing field from a misjudgment), no_hypothesis_not_called, real model abstentions, l2_*, hypothesis_rejected stay closed with reason recorded; replay_closed_item with the stored card decides any of them case by case."
+  },
+  "tests": "local batches (venv, bounded): extraction+compiler+wiring 397 passed; worker+compiler+discovery_summary 314 passed; extraction+wiring+l2_relevance+feature_catalogue+acceptance day 432 passed",
+  "pending": [
+    "acceptance 1 row-level counts: coordinator to run replay_closed_item (with stored card and ledger call record) over an authorized read-only snapshot of the 24h closed rows, or authorize this worker a read-only snapshot; per-reason real/misjudged/indeterminate counts and total reconciliation are NOT yet established (no hosted access here)",
+    "acceptance 7 hosted discovery-pipeline after deploy (coordinator)",
+    "acceptance 8 independent review/CI"
+  ],
+  "manifest_sync_required": false,
+  "review_round_3_fixes": [
+    "replay_closed_item merges close reason, stored card and optional compile_outcomes row; a reason dataset the catalogue lacks is real_rejection even when the card is clean; missing evidence stays indeterminate",
+    "refresh of cached dataset.field needs uses the dataset-level demand key (no spurious cached_need_scope_unproven; tenant/market scope still enforced)",
+    "reopening unparsable_signal_input requires the exact reason AND a retained card whose signal_inputs read cleanly; ['not a field'] stays closed, ['close'] reopens",
+    "field names the card contract cannot carry (spaces etc.) are unparsable_signal_input for both top-level and screen/entry inputs: not_expressible, never a data demand, testability always contract-valid"
+  ],
+  "coordinator_offline_replay_procedure": {
+    "inputs": "authorized read-only snapshot of distillation_outbox (24h skipped rows), ledger cards/input_answers/calls, CompilerStore.compile_outcomes",
+    "method": "for each closed row call discovery_summary.replay_closed_item(skip_reason, card, model_called, compile_outcome); zero model calls; record time window, per-reason x {real_rejection, system_misjudgment, indeterminate}, and total reconciled against baseline 491 (217+157+62+28+16+7+3+1); list indeterminate causes (no card / no call record / extraction answer not retained)"
+  }
+}

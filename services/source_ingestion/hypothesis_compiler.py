@@ -301,6 +301,23 @@ class CompilerStore:
                 return False
             return c.execute("DELETE FROM compile_outcomes WHERE card_key=?", (key,)).rowcount == 1
 
+    def retire_misjudged_needs_data(self, card_key: str) -> bool:
+        """Drop a cached needs_data outcome whose dataset the catalogue actually serves.
+
+        Only needs_data rows are touched; a genuinely missing dataset keeps its
+        cached outcome. Used when a closed item is re-enqueued, so an earlier
+        misjudgment is recompiled instead of replayed from cache.
+        """
+        from services.source_ingestion.hypothesis_card import verify_declared_need
+
+        with self._tx() as c:
+            row = c.execute("SELECT status,dataset FROM compile_outcomes WHERE card_key=?", (card_key,)).fetchone()
+            if row is None or row[0] != NEEDS_DATA:
+                return False
+            if verify_declared_need(row[1])[0] == "missing":
+                return False
+            return c.execute("DELETE FROM compile_outcomes WHERE card_key=?", (card_key,)).rowcount == 1
+
     def add_rule(self, fingerprint: str, artifact: Mapping[str, Any], card_key: str) -> tuple[bool, int]:
         """Commit the rule and its replay status together. Return (created, support_count).
 
@@ -420,6 +437,17 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
         ds = str(proposal.get("dataset") or "")
         if ds and not _DATASET_RE.fullmatch(ds):
             return NOT_EXPRESSIBLE, "needs_data_invalid_dataset_name", "", None
+        from services.source_ingestion.hypothesis_card import verify_declared_need
+
+        state, missing_ds = verify_declared_need(ds)
+        if state == "unverifiable":
+            # Empty/unparsable: the missing data cannot be confirmed, so it is not a data demand.
+            return NOT_EXPRESSIBLE, "needs_data_dataset_unspecified", "", None
+        if state == "met":
+            # The catalogue already serves this: the data is not missing, so the
+            # model's claim is a refusal, never a data demand.
+            return NOT_EXPRESSIBLE, f"needs_data_dataset_in_catalogue:{ds}"[:300], "", None
+        ds = missing_ds
         return NEEDS_DATA, reason, ds, None
     if outcome != "factor_rule":
         return NOT_EXPRESSIBLE, "unknown_outcome", "", None
@@ -486,8 +514,8 @@ def _validate_proposal(proposal: Any, *, card: Mapping[str, Any] | None = None) 
         if not isinstance(ds, str) or not isinstance(fld, str):
             return NOT_EXPRESSIBLE, "invalid_input_entry", "", None
         if get_feature_definition(ds, fld) is None:
-            if card and card.get("screen_idea") and _DATASET_RE.fullmatch(ds):
-                return NEEDS_DATA, f"unknown_screen_input:{ds}.{fld}", ds, None
+            # Same rule with or without a screen_idea: an unknown field of a
+            # known dataset is not_expressible; only an unknown dataset is needs_data.
             if _DATASET_RE.match(ds) and not any(d.dataset == ds for d in list_feature_definitions()):
                 return NEEDS_DATA, f"unknown_dataset:{ds}", ds, None
             return NOT_EXPRESSIBLE, f"unknown_field:{ds}.{fld}", "", None
@@ -797,7 +825,9 @@ class HypothesisCompiler:
         market, market_reason = attribute_market(card, source_metadata)
 
         def count_need(dataset: str) -> None:
-            self._store.count_needs_data(dataset, key, tenant_id=tenant, market=market, market_reason=market_reason)
+            from services.source_ingestion.hypothesis_card import need_demand_dataset
+
+            self._store.count_needs_data(need_demand_dataset(dataset), key, tenant_id=tenant, market=market, market_reason=market_reason)
 
         for prediction in card.get("predictions", ()):
             dataset = prediction_missing_dataset(prediction)
@@ -807,28 +837,53 @@ class HypothesisCompiler:
                 count_need(dataset)
         if testability == "not_testable":
             return CompileOutcome(SKIPPED, "not_testable")
+        from services.source_ingestion.hypothesis_card import UNPARSABLE_SIGNAL_INPUT, first_missing_ref
+
         missing = idea_missing_datasets(card)
         if missing:
-            for dataset in missing:
+            real = [m for m in missing if m != UNPARSABLE_SIGNAL_INPUT]
+            if not real:
+                # Same outcome as the top-level unparsable input: an unreadable name is no data demand.
+                self._store.record_outcome(key, NOT_EXPRESSIBLE, "unparsable_signal_input")
+                return CompileOutcome(NOT_EXPRESSIBLE, "unparsable_signal_input")
+            for dataset in real:
                 count_need(dataset)
-            self._store.record_outcome(key, NEEDS_DATA, "idea_input_unavailable", missing[0])
-            return CompileOutcome(NEEDS_DATA, "idea_input_unavailable", dataset=missing[0])
+            first = first_missing_ref(real)
+            self._store.record_outcome(key, NEEDS_DATA, "idea_input_unavailable", first)
+            return CompileOutcome(NEEDS_DATA, "idea_input_unavailable", dataset=first)
         if testability.startswith("needs_data:"):
             ds = testability.split(":", 1)[1]
             if not _DATASET_RE.match(ds):
                 self._store.record_outcome(key, NOT_EXPRESSIBLE, "needs_data_invalid_dataset_name")
                 return CompileOutcome(NOT_EXPRESSIBLE, "needs_data_invalid_dataset_name")
+            from services.source_ingestion.hypothesis_card import UNPARSABLE_SIGNAL_INPUT, verify_declared_need
+
+            if ds == UNPARSABLE_SIGNAL_INPUT:
+                # An input that cannot be read is not a demand for any dataset.
+                self._store.record_outcome(key, NOT_EXPRESSIBLE, "unparsable_signal_input")
+                return CompileOutcome(NOT_EXPRESSIBLE, "unparsable_signal_input")
+            state, verified = verify_declared_need(ds)
+            if state != "missing":
+                # Declared need the catalogue already serves (or cannot confirm): not missing data.
+                self._store.record_outcome(key, NOT_EXPRESSIBLE, "declared_need_not_missing")
+                return CompileOutcome(NOT_EXPRESSIBLE, "declared_need_not_missing")
+            ds = verified
             count_need(ds)
             self._store.record_outcome(key, NEEDS_DATA, "card_declared", ds)
             return CompileOutcome(NEEDS_DATA, "card_declared", dataset=ds)
         if testability != "testable":
             return CompileOutcome(SKIPPED, "unknown_testability")
         prior = self._store.get_outcome(key)
+        if prior is not None and prior["status"] == NEEDS_DATA and self._store.retire_misjudged_needs_data(key):
+            prior = None  # cached needs_data the catalogue contradicts: recompile under the corrected rules
         if prior is not None:
             # The cached outcome carries no tenant or market, so it can only
             # refresh a need this scope already recorded. Otherwise keep why.
+            from services.source_ingestion.hypothesis_card import need_demand_dataset
+
+            # Same demand key as count_need used on the first compile (dataset-level).
             if prior["status"] == NEEDS_DATA and prior["dataset"] and not self._store.refresh_need(
-                    prior["dataset"], key, tenant_id=tenant, market=market):
+                    need_demand_dataset(prior["dataset"]), key, tenant_id=tenant, market=market):
                 self._store.count_needs_data("", key, tenant_id=tenant, market_reason="cached_need_scope_unproven")
             draft = self._store.get_draft(prior["fingerprint"]) if prior["fingerprint"] else None
             return CompileOutcome(

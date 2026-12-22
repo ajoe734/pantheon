@@ -1,0 +1,87 @@
+{
+  "task_id": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "class": "RC4 case-file research evidence",
+  "base": "e66292edce1c280cfb5db8e719fe68fb87b907c2",
+  "incident": "Dev State Probes 50890809522 on BE 63823a6e21 / FE 7432061e40 reported 15 search_http_5xx among 25 question-aware case files and zero visible Search excerpts on demand citations. The stored HTTP outcomes alone do not identify which statements were canceled.",
+  "hosted_acceptance_claimed": false,
+  "changes": {
+    "ranking": "In hybrid only, apply all original eligibility, time, exclusion and match predicates before materializing up to min(1000, 4 * max(60, 5 * top_k)) matches ordered by updated_at DESC then id. For top 8, 240 recent matches compete by ts_rank_cd for 60 lexical RRF slots. Older rows outside this window can still enter via semantic retrieval. This trades global lexical recall for bounded scoring. Keyword and full-text only, HNSW, RLS, weights, budgets and schema are unchanged.",
+    "timeout": "A canceled query read (ranking, evidence validation or exact citation resolution) returns 504 with only detail=search_timeout. The case-file group is unavailable with owner_timeout:http_504, recognized by both probes. The citation client reports search_source_read_budget_exceeded. Existing schema, capability and failed served-log paths remain distinct. Read statements retain 6000 ms, index connection 10000 ms and default case-file HTTP budget 8 s. No DDL or startup migration.",
+    "collector": "RSSHub news description HTML is parsed before symbol detection and bundle text emission. The UDN fixture covers inline formatting, blocks, entities, attributes, image, script and style. Raw XML remains separate. The existing connector maps the cleaned text to metadata.body. Existing bundles and indexed history are untouched. The collector worker image must include the poller change."
+  },
+  "isolated_pgvector": {
+    "environment": "scripts/disposable_container.py search-lexical-bounded 1 with pgvector/pgvector:0.8.0-pg16 on loopback, auto-removed on stop. Real schema and pantheon_retrieval role, jieba 0.42.1 bundled dictionary with TW terms and deterministic _CountingEmbedder vectors. No hosted reads, deployments or shared writes.",
+    "reproducible_regression": "PANTHEON_RETRIEVAL_INTEGRATION_DSN pointing to disposable pgvector and SEARCH_JIEBA_DICTIONARY configured, python -m pytest -q services/search/tests/test_pg_retrieval.py::TestKeywordTermsOnRealPostgres::test_broad_hybrid_query_ranks_only_the_latest_eligible_matches. 7161 matches plus 300 newer denied and 300 newer unrelated rows. A strong match at position 240 wins, an even stronger one at 241 stays outside the window.",
+    "scale_replay": "Separate offline fixture matching #9128 cardinality. Use generate_series(1,11770) news rows for one isolated tenant, updated_at=now()-n seconds. Research scope, collector_public_web license and news-research entitlement. lexical_text and search_text use 台積電 for 1..7080, 2330 for 7081..7161, unrelated otherwise. Append 1700 space-separated tokens z000001..z001700 to the first 3611, use array_fill(0.01::real,ARRAY[1024])::vector for the first 100 embeddings, then ANALYZE. Maximum pg_column_size(tsv) 16878 B. Restart disposable PG, call PostgresRetrievalBackend.search for the 2330 case question with both keyword terms, CASE_FILE_SEARCH_SOURCE_TYPES, knowledge_object, hybrid top 8. Measure wall time including connection and first tokenizer load. Replay the captured SQL and SET LOCAL statements with EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON).",
+    "matching_rows": 7161,
+    "after_pg_restart_seconds": [3.5511, 0.4088, 0.3962],
+    "hits_each": 8,
+    "warm_comparison": {
+      "method": "Repeat on the same warm fixture with the origin/dev pg_retrieval module and then this branch, in separate processes. Report EXPLAIN execution time after three queries each.",
+      "base": {"rank_input": 7161, "execution_ms": 448.024, "shared_hits": 37974},
+      "branch": {"rank_input": 240, "execution_ms": 226.093, "shared_hits": 21122},
+      "both": "60 lexical and 60 HNSW candidates using idx_search_retrieval_embedding for semantics. Zero shared reads in both warm plans. Broad lexical matching still scanned the fixture. This bounds ranking work, not total I/O. No OS cache flush, real model or hosted latency claim."
+    },
+    "forced_cancellation": "Reused test_query_path_statements _case_query and _seeded_repository with the real backend and streaming point reads on a disposable evidence table. research_demand control returned 200 and four items. Hold ACCESS EXCLUSIVE separately on search_retrieval_index and the evidence table in a second transaction (12 s idle ceiling), release after each call. At 6.030 and 6.050 s respectively the client observed 504, unavailable, owner_timeout:http_504. Exactly one served log for the three calls. Locks only simulate expiry."
+  },
+  "verification": {
+    "environment": "provision_python_distribution.py --venv-dir under mktemp in TMPDIR, plus pgvector 0.5.1 and jieba 0.42.1. All database tests isolated. Batches overlap.",
+    "batches": [
+      {
+        "command": "python -m pytest -q --tb=short -rs services/search/tests/test_pg_retrieval.py",
+        "result": "18 passed, 9 model-dependent tests skipped. Includes the new real PostgreSQL boundary test.",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q --tb=short -rs --disable-warnings services/search/tests/test_query_path_statements.py services/search/tests/test_citation_resolve.py services/knowledge/test_case_file.py acceptance/test_case_file_research_evidence.py",
+        "result": "162 passed, 45 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q --tb=short -rs --disable-warnings deploy/collector/tests/test_real_source_repair.py deploy/collector/tests/test_spiders_and_pollers.py services/source_ingestion/tests/test_collector_bundle_connector.py",
+        "result": "301 passed, 1 private RSS pack skipped. Separate rerun of test_udn_rss_description_is_plain_in_bundle_and_original_in_raw passed. Replayed its verified files through test_collector_bundle_connector.adapter_for and pull, exact 75-byte plain UTF-8 metadata.body confirmed.",
+        "exit_code": 0
+      },
+      {
+        "command": "python -m pytest -q --tb=short -rs --disable-warnings services/search/tests/test_pg_retrieval.py services/search/tests/test_query_path_statements.py services/search/tests/test_retrieval_schema_on_start.py services/search/tests/test_governed_search_v2.py services/search/tests/test_case_file_collector_grant.py services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_retrieval_activation.py services/search/test_postgres_store.py services/search/test_index_pipeline.py",
+        "result": "With PANTHEON_SEARCH_POSTGRES_DSN pointing to disposable PG, 182 passed, 10 skipped and test_pg_incremental_pipeline_refreshes_bundle_correction_and_probe_verdicts failed at initial indexing with embedding_model_unavailable. The offline production model was unavailable locally.",
+        "exit_code": 1
+      },
+      {
+        "command": "pytest.main with pytest.MonkeyPatch.context replacing pg_retrieval.LocalEmbeddingEngine by _CountingEmbedder on disposable PG for test_pg_retrieval.py::TestPostgresRetrievalBackend and test_e2e_eligibility_before_rank.py::{test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes,test_pg_incremental_pipeline_refreshes_bundle_correction_and_probe_verdicts}",
+        "result": "11 passed under simulation, including the preceding failure and skips. No production model quality inference.",
+        "exit_code": 0
+      },
+      {
+        "command": "Without PANTHEON_SEARCH_POSTGRES_DSN, python -m pytest -q --tb=short -rs --disable-warnings services/search/tests/test_query_path_statements.py services/search/tests/test_retrieval_schema_on_start.py services/search/tests/test_governed_search_v2.py services/search/tests/test_case_file_collector_grant.py services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_retrieval_activation.py services/search/test_postgres_store.py services/search/test_index_pipeline.py services/knowledge/test_case_file_integration.py",
+        "result": "171 passed, two DSN-dependent tests and one optional external Hindsight integration skipped.",
+        "exit_code": 0
+      }
+    ]
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "change": "Payload normalization in the existing RSS emitter. Zero additional jobs, files, tables or rows per run and no separate persistent growth. No new case-file writer or query log fields.",
+    "proposed_manifest_entry": {
+      "owner": "collector / source_ingestion",
+      "kind": "collector_bundle.v1",
+      "pattern": "bundles/collector-news-rss/<date>/<run>/items.jsonl",
+      "writer": "RssHubNewsPoller.collect via BundleWriter.write_bundle",
+      "cadence": "Existing hourly timer, 24 runs/day, four current routes",
+      "count_at_hosted_scale": "24 bundles/day with about 55-75 deduplicated items each, one text field per item",
+      "size": "Existing sizing estimate 120-200 KB per bundle including XML and manifest, from COLLECTOR-NEWS-POLICY-ROUTES-USED-20261125. Single UDN regression fixture measured 419 B JSONL, 570 B XML and 916 B manifest.",
+      "growth_per_day": "Existing estimate 2.9-4.8 MB/day before pruning, about 260-430 MB at 90 days. No duplicate output stream.",
+      "cap": "10 requests/run policy ceiling, raw_retention_days=90 (about 2160 scheduled bundles). Age limit only, no aggregate byte cap.",
+      "cleanup": "Existing daily pantheon-collector-prune.timer calls prune_expired_bundles.",
+      "bound_proof": {"file": "deploy/collector/collector_stack/bundle.py", "contains": "def prune_expired_bundles("}
+    }
+  },
+  "historical_disposition": "Choose owner-led recomposition. The case-file-research-evidence probe is cumulative over evidence_question.v1, without a deployment filter. A release alone cannot erase the 15 stored failures. The coordinator must identify the affected packet and meeting cases through their owners, retain original snapshots and provenance, and arrange authorized replay via services.knowledge.case_file.compose_case_file with the original subject, caller scope and question. Validate new digests, references and visibility through the owning projections. No manual edits, retroactive citation claims or fabricated demands. No replay writes authorized here. If owners cannot publish a corrected projection, report the unresolved historical cohort under RC4.",
+  "coordinator_acceptance": "After independent review, CI, merge and authorized deployment, verify the exact hosted manifest, steady service versions and collector worker image. Run acceptance/probes/case-file-research-evidence and acceptance/probes/case-file-research-demand-evidence against the hosted read surfaces. Require unchanged probe verdicts to pass, zero search_http_5xx and at least one visible non-test Search excerpt cited by a qualifying demand. A timeout is still a failure. Record both readbacks and the cohort cutoff. No hosted probe executed by this worker.",
+  "residual_findings": [
+    "RC4 historical evidence and old RSS bodies are not rewritten by this change. The existing cumulative probe cannot infer which release composed a case. Historical repair requires owner authorization.",
+    "Existing RSS retention is age-based. Serialized storage manifest sync is required for the changed payload."
+  ]
+}

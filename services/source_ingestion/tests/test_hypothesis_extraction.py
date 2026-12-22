@@ -254,7 +254,7 @@ def test_sector_then_quality_idea_is_needs_data(tmp_path):
     assert "then ranks quality" in card["screen_idea"]["statement"]
     # Extraction retains the idea, but stamps the remaining unsupported field.
     assert card["screen_idea"] == recording["sector_card"]["screen_idea"]
-    assert card["testability"] == "needs_data:tw_sector_flows"
+    assert card["testability"] == "needs_data:tw_sector_flows.net_inflow"
 
 
 @pytest.mark.parametrize("part", ["screen_idea", "entry_idea"])
@@ -1324,7 +1324,7 @@ def test_first_run_ritual_no_hypothesis_reattempted_once_and_genuine_abstention_
         assert not hypothesis_card.has_first_run_ritual_marker(v2_row.skip_reason)
     genuine_v2 = queue.get("genuine-abstained", refetch_jobs["genuine-abstained"].source_digest)
     assert genuine_v2.status == "skipped"
-    assert genuine_v2.skip_reason.startswith("no_hypothesis: reused L2 event ")
+    assert genuine_v2.skip_reason.startswith("no_hypothesis_reused: reused L2 event ")
     assert "cybersecurity requirements" in genuine_v2.skip_reason
     assert worker.run_pending().processed == 0
     assert called_ids == ["ritual-en", "ritual-zh"]
@@ -1625,7 +1625,7 @@ def test_unchanged_extraction_input_reuses_the_answer_without_a_call(tmp_path):
     assert len(ledger.events("src-1")) == 1  # a reuse writes no ledger event
     for job in (second, third):
         assert job.status == "skipped"
-        assert job.skip_reason.startswith(f"no_hypothesis: reused L2 event {first_event_id}")
+        assert job.skip_reason.startswith(f"no_hypothesis_reused: reused L2 event {first_event_id}")
     assert ledger.record_attempts("src-1")["total"] == 1
     assert ledger.summary()["calls_per_source"] == 1.0
 
@@ -1660,7 +1660,7 @@ def test_refetch_during_extraction_waits_for_answer_without_blocking_other_sourc
 
     restarted, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
     assert restarted.run_pending().skipped == 1
-    assert queue.get("src-1").skip_reason.startswith("no_hypothesis: reused L2 event") is (not changed)
+    assert queue.get("src-1").skip_reason.startswith("no_hypothesis_reused: reused L2 event") is (not changed)
     assert len(transport.calls) == ledger.calls_today() == 2 + int(changed)
     assert ledger.summary()["distinct_sources"] == 2
 
@@ -2008,7 +2008,7 @@ def test_abstention_reused_across_days_only_until_input_changes(tmp_path, monkey
     assert ledger.calls_today() == 1
     clock[0] += 86401
     repeat, = _process_each(worker, queue, _source(tenant_id="tenant-test", body=brief, revision=2))
-    assert repeat.skip_reason.startswith("no_hypothesis: reused L2 event ")
+    assert repeat.skip_reason.startswith("no_hypothesis_reused: reused L2 event ")
     assert ledger.calls_today() == 0 and not store.list_all()
     changed, = _process_each(worker, queue, _source(tenant_id="tenant-test", body=BODY, revision=3))
     assert changed.status == "done"
@@ -2471,9 +2471,11 @@ def test_prompt_carries_shared_complete_catalogue_within_input_budget():
 @pytest.mark.parametrize("sid,inputs,missing", HOSTED_CATALOGUE_INPUTS + [
     ("src-1", ["tw_monthly_revenue.yoy", "tw_price_daily.close"], ""),
     ("src-1", ["monthly_revenue_yoy"], "unparsable_signal_input"),
+    ("src-1", ["close", "volume", "tw_monthly_revenue.yoy"], ""),
+    ("src-1", ["Close"], "unparsable_signal_input"),
     ("src-1", ["tw_price_daily."], "unparsable_signal_input"),
     ("src-1", ["bad name.close"], "unparsable_signal_input"),
-    ("src-1", ["tw_price_daily.unknown_field"], "tw_price_daily"),
+    ("src-1", ["tw_price_daily.unknown_field"], "tw_price_daily.unknown_field"),
 ])
 def test_top_level_testability_is_checked_against_catalogue(tmp_path, sid, inputs, missing):
     transport = _Transport({"is_abstained": False, "hypothesis_card":
@@ -3315,7 +3317,10 @@ def test_collector_weekly_community_theme_handoff_admitted_while_raw_social_post
     for raw in raw_posts:
         assert [e["outcome"] for e in ledger.events(raw.source_id)] == ["no_hypothesis"]
         assert ledger.events(raw.source_id)[0]["detail"] == "not_extractable_record_kind"
-        assert "not_extractable_record_kind" in (queue.get(raw.source_id).skip_reason or "")
+        reason = queue.get(raw.source_id).skip_reason or ""
+        assert "not_extractable_record_kind" in reason
+        # Counted apart from a model abstention (no_hypothesis).
+        assert reason.startswith("no_hypothesis_not_called:")
 
     # The actual weekly community_theme SourceRecord produces a verified community_theme card.
     seeds = store.list_all()
@@ -3681,3 +3686,19 @@ def test_exhausted_extraction_closes_at_five_and_hard_limit_and_terminal_compile
     replay = compiler.compile(cached_card, source_id="src-refused", digest=j3.source_digest)
     assert replay.status == "not_expressible" and replay.extra.get("cached") is True
     assert (mode["extract"], mode["propose"]) == (5, 1)
+
+
+def test_no_hypothesis_close_is_classified_by_call_not_by_text(tmp_path):
+    """A model abstention whose text is "no_text" is still a model call; reuse is its own class."""
+    from services.source_ingestion.hypothesis_card import fixed_defect_for_skip_reason
+
+    stub = _Transport({"is_abstained": True, "abstention_reason": "no_text", "hypothesis_card": None})
+    worker, queue, _store, ledger = _worker(tmp_path, stub)
+    src = _source("abstain-no-text")
+    _run(worker, src)
+    assert len(stub.calls) == 1
+    assert queue.get(src.source_id).skip_reason.startswith("no_hypothesis: no_text")
+    # Reused label keeps first-run-ritual reattempt eligibility.
+    assert fixed_defect_for_skip_reason(
+        "no_hypothesis_reused: reused L2 event 1, extraction input unchanged; Who am I? Who are you?"
+    ) is not None
