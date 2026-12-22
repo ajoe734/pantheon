@@ -5,13 +5,13 @@
   "reviewer": "Antigravity2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "7914d4f035b32d5a3327640dcdd13c7702a48fb7",
-  "code_head": "ede617725b2dd8bc9a277a9a503232e600d7c9e3",
+  "base_commit": "ad33375f7219a3df06886d90bc21fe2b8007769b",
+  "code_head": "f533d8306e6c86057d7f03acadced30deb66141e",
   "hosted_reads": false,
   "hosted_writes": false,
   "new_schedulers_or_jobs": false,
   "manifest_sync_required": true,
-  "status": "Writer, tool and tests are complete. Acceptance 5 is NOT met for T86: no feature reader can use the collector's T86 rows, before or after this change (see readers.t86_gap).",
+  "status": "Writer, tool and tests are complete. The catalogue reader (PR #9180) serves the corrected T86 rows from 20:00 Taipei. Acceptance 5 is still open for one reader: build_candidate_pool_market does not find the T86 rows (readers.t86_gap).",
   "publication_rule": {
     "available_time": "min(max(event_time, official time), capture time); none is assigned when event_time is missing, on another Taipei date, before 13:30 or after the capture. The capture time is kept in metadata.collector_capture_time.",
     "tw_index_daily": {
@@ -39,13 +39,13 @@
   },
   "dry_run_on_hosted_shape": {
     "command": "python -m pytest -q -s -p no:cacheprovider scripts/test_publish_index_t86_available_time_version.py services/source_ingestion/tests/test_collector_index_row_event_time.py",
-    "result": "53 passed, exit 0",
+    "result": "54 passed, exit 0",
     "tested_content": "the working tree committed as code_head",
     "fixture": "Recorded TWSE index responses through the real collector, adapter and writer; two 1,349-row T86 days with generated symbols and identical values, so their compressed size is lower than real data.",
     "peak_rss_note": "peak_rss_mb is the whole pytest process, not the tool alone",
     "report": {
       "apply": false,
-      "bytes_to_write": 234673,
+      "bytes_to_write": 234688,
       "bytes_written": 0,
       "count_only": {
         "tw_margin_short_balance": {
@@ -63,7 +63,7 @@
       },
       "datasets": {
         "tw_index_daily": {
-          "bytes_to_write": 27424,
+          "bytes_to_write": 27386,
           "bytes_written": 0,
           "days_already_correct": 0,
           "days_before_publication": 0,
@@ -76,18 +76,18 @@
           "keyed_rows": 0,
           "keyed_rows_late": 0,
           "lines_of_other_sources": 0,
-          "max_day_bytes_to_write": 8331,
+          "max_day_bytes_to_write": 8329,
           "new_available_time": [
             "2012-01-02T06:30:00Z",
             "2026-11-10T06:30:00Z"
           ],
           "old_available_time": [
-            "2026-12-22T19:55:58Z",
-            "2026-12-22T19:55:58Z"
+            "2026-12-22T22:48:03Z",
+            "2026-12-22T22:48:03Z"
           ],
           "old_files_changed": 0,
           "old_files_hashed": 32,
-          "old_files_sha256": "ac69e8242ee524888ddcb4709283f2551c188c2f5a9c05fd512992ba6725fbfe",
+          "old_files_sha256": "2723880638e613843d4dbde854707d602a71ab13484d6f0941c85588dc8ffc55",
           "retained_lines_read": 71,
           "rows_already_correct": 0,
           "rows_before_publication": 0,
@@ -99,7 +99,7 @@
           "rows_without_valid_publication": 0
         },
         "tw_institutional_flow": {
-          "bytes_to_write": 207249,
+          "bytes_to_write": 207302,
           "bytes_written": 0,
           "days_already_correct": 0,
           "days_before_publication": 0,
@@ -112,7 +112,7 @@
           "keyed_rows": 2698,
           "keyed_rows_late": 2698,
           "lines_of_other_sources": 0,
-          "max_day_bytes_to_write": 103649,
+          "max_day_bytes_to_write": 103680,
           "new_available_time": [
             "2024-11-12T12:00:00Z",
             "2024-11-13T12:00:00Z"
@@ -123,7 +123,7 @@
           ],
           "old_files_changed": 0,
           "old_files_hashed": 8,
-          "old_files_sha256": "bc5c529a335112a68fbb4d4ceaf86e785c834752ab53c7bfc10c8847558afee3",
+          "old_files_sha256": "c18839039154d980370adc357e9f40512558e3f1a1b278e4c3cbc9e086729121",
           "retained_lines_read": 2698,
           "rows_already_correct": 0,
           "rows_before_publication": 0,
@@ -135,11 +135,11 @@
           "rows_without_valid_publication": 0
         }
       },
-      "elapsed_seconds": 1.0,
+      "elapsed_seconds": 0.7,
       "from": "2012-01-01",
       "late_means_days_after_trade_date": 7,
       "max_write_bytes": null,
-      "peak_rss_mb": 208.7,
+      "peak_rss_mb": 208.3,
       "problems": [],
       "root": "pytest temporary store",
       "schema_version": "index_t86_available_time_version_report.v1",
@@ -174,11 +174,11 @@
       {
         "reader": "services/source_ingestion/candidate_pool_market_feed.py _read_observations",
         "index": "18:00 Taipei of the trade date before and after, because it does not read metadata.available_time: later than publication, no look-ahead, but not the corrected 14:30",
-        "t86": "no observation (t86_gap)"
+        "t86": "with feature_catalogue.read_feature_series: 0 of 1,349 values at 19:59:59 and 1,349 at 20:00:00 Taipei of the trade date for each of foreign, trust and dealer; before the correction 0 until the 2026-11-11 capture; one value per day with both versions stored"
       },
       {
         "reader": "services/registry/sector_features.py",
-        "t86": "takes tw_institutional_flows observations from the reader above: none"
+        "t86": "takes tw_institutional_flows from build_candidate_pool_market: none while t86_gap is open"
       },
       {
         "reader": "PANTHEON_KEYED_DATASET_READER=keyed (default is run_files)",
@@ -196,6 +196,10 @@
       {
         "reader": "research_store/publish.py",
         "both": "earlier version unchanged, new version contains the new files"
+      },
+      {
+        "reader": "services/source_ingestion/candidate_pool_market_feed.py build_candidate_pool_market",
+        "t86": "needs_data: nothing is served, so nothing is served early (t86_gap)"
       }
     ],
     "read_in_code_not_tested": [
@@ -209,16 +213,43 @@
       }
     ],
     "t86_gap": {
-      "finding": "The collector's T86 normalized_row has foreign_net_shares, investment_trust_net_shares, dealer_net_shares, trade_date and a bare symbol. The catalogue reads foreign_net, investment_trust_net, dealer_net and date, and the feed needs a venue-qualified symbol. Every T86 row is skipped.",
-      "consequence": "Correcting the T86 times alone does not make T86 usable by any card.",
-      "look_ahead_risk": "If only the names are mapped, the feed would use its 18:00 default, two hours before the 20:00 publication. It must read the stored available_time.",
-      "paths_needed": [
-        "services/source_ingestion/feature_catalogue.py",
-        "services/source_ingestion/candidate_pool_market_feed.py",
-        "services/source_ingestion/tests/test_feature_catalogue.py",
-        "services/source_ingestion/tests/test_candidate_pool_market_feed.py"
-      ],
-      "guard": "test_no_catalogue_reader_can_serve_the_collector_t86_rows_yet fails when the mapping is added"
+      "closed_by_pr_9180": "The catalogue maps the collector's field names, trade_date and exchange, and the feed passes the stored available_time.",
+      "open": "build_candidate_pool_market looks in normalized/tw_institutional_flows; the rows are in normalized/tw_institutional_flow (_storage_dataset maps only the two fundamentals datasets).",
+      "guard": "test_candidate_pool_market_does_not_find_the_t86_rows_under_the_catalogue_name fails when the name is mapped",
+      "bounded_read_design": {
+        "paths_needed": [
+          "services/source_ingestion/candidate_pool_market_feed.py",
+          "services/source_ingestion/routers/ingest_operations.py",
+          "services/source_ingestion/tests/test_candidate_pool_market_feed.py"
+        ],
+        "change": [
+          "_storage_dataset maps the two per-symbol flow datasets to tw_institutional_flow.",
+          "build_candidate_pool_market and the route take an optional symbols list. For a flow dataset it is required and limited to 60; without it, or above 60, the answer stays needs_data. Other datasets are unchanged.",
+          "The flow read opens only date partitions of the carried sessions (at most 504), skips lines of other symbols before JSON parsing, and keeps one entry per symbol, field, day and value with the earliest available_time, so the old copy beside a corrected one adds nothing.",
+          "symbols is part of the cache key."
+        ],
+        "measured_with_a_prototype": {
+          "note": "Not committed. Synthetic store: 504 weekdays of 1,349 rows with random values in the real writer's line format, old and corrected copy of every day (1,008 files). Local machine, not hosted.",
+          "60_symbols": {
+            "added_peak_rss_mb": 40,
+            "kept_in_result_mb": 35,
+            "seconds": 18.8,
+            "observations": 90720,
+            "includes": "the output series of all three fields"
+          },
+          "all_1349_symbols": {
+            "added_peak_rss_mb": 505,
+            "seconds": 165.1,
+            "observations": 2039688,
+            "excludes": "the output series"
+          }
+        },
+        "memory_bound": "about 40 MB added at the peak of one read and about 35 MB kept per cached result. The market cache holds up to 8 results: about 280 MB if all 8 hold flows (calculated, not measured). Bars and other data of the builder are not included.",
+        "limits": [
+          "The route's only client (services/execution/lean_runtime/pool_market_inputs.py) sends no symbols, because a screen ranks the whole market. With this design it still gets needs_data for T86. An unbounded read would also exceed its 30 s timeout (165 s measured for the prototype).",
+          "The card gate (services/research/template_demand_search.py) does not use this builder. It serves monthly revenue and quarterly statements only, so T86 cards stay needs_data until that file attaches flows for its 60 symbols; it can use the same bounded read."
+        ]
+      }
     }
   },
   "runtime_budget": {
@@ -247,6 +278,11 @@
   "residual_findings": [
     "scripts/cleanup_market_run_files.py for tw_institutional_flow compares keys, not times: it could delete the corrected files once the keyed day verifies, leaving only capture times.",
     "Rows whose copies differ in a value are counted and left at the capture time.",
-    "tw_market_institutional_flows of the regime reader has no stored directory of that name."
-  ]
+    "tw_market_institutional_flows of the regime reader has no stored directory of that name.",
+    "The collector's foreign_net_shares includes foreign dealers; the official foreign_net excludes them. The coordinator's hosted read of 2026-12-22 found foreign-dealer shares 0 on every row checked (bundle dates 2026-12-12 and 12-15 to 12-19), so the values are equal today. foreign_net = total - trust - dealer would be safe by definition."
+  ],
+  "other_tests_after_sync_with_dev": {
+    "suites": "test_collector_bundle_connector, test_feature_catalogue, test_candidate_pool_market_feed",
+    "result": "274 passed, 1 skipped"
+  }
 }
