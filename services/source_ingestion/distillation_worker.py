@@ -47,6 +47,8 @@ from services.source_ingestion.seed_materializer import (
 from services.source_ingestion.hypothesis_card import (
     DAILY_CAP_REACHED,
     COMPILER_ONLY_DEFECTS,
+    COMPILER_UNPARSABLE_ALIAS_DEFECT,
+    UNPARSABLE_SIGNAL_INPUT,
     COMPILER_NULL_EMPTY_MARKET_DEFECT,
     ExtractionOutcome,
     FIXED_DEFECT_REATTEMPT_OUTCOMES,
@@ -3073,12 +3075,21 @@ class DistillationJobQueue:
                     if remaining_daily is not None and len(redriven) >= remaining_daily:
                         continue
                     digest = str(latest["source_digest"] or row["source_digest"] or "")
-                    has_card = (
-                        bool(digest)
-                        and ledger is not None
-                        and callable(getattr(ledger, "get_card", None))
-                        and ledger.get_card(source_id, digest) is not None
+                    stored_card = (
+                        ledger.get_card(source_id, digest)
+                        if digest and ledger is not None and callable(getattr(ledger, "get_card", None))
+                        else None
                     )
+                    has_card = stored_card is not None
+                    if defect is not None and defect.code == COMPILER_UNPARSABLE_ALIAS_DEFECT:
+                        # Reclaim only a proven alias misjudgment: the exact sentinel reason AND a retained
+                        # card whose signal_inputs now read cleanly. Truly unparsable inputs stay closed.
+                        from services.source_ingestion.hypothesis_card import signal_input_missing_datasets
+
+                        if (str(reason_text or "").strip() != "hypothesis_needs_data: unparsable_signal_input"
+                                or stored_card is None
+                                or UNPARSABLE_SIGNAL_INPUT in signal_input_missing_datasets(stored_card)):
+                            continue
                     if defect is not None and defect.code in COMPILER_ONLY_DEFECTS and not has_card:
                         continue
                     needed_step = "compile" if has_card else "extraction"
@@ -3253,12 +3264,21 @@ class DistillationJobQueue:
                         ).fetchone()
                         if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
                             continue
-                    has_card = (
-                        bool(digest)
-                        and ledger is not None
-                        and callable(getattr(ledger, "get_card", None))
-                        and ledger.get_card(source_id, digest) is not None
+                    stored_card = (
+                        ledger.get_card(source_id, digest)
+                        if digest and ledger is not None and callable(getattr(ledger, "get_card", None))
+                        else None
                     )
+                    has_card = stored_card is not None
+                    if code == COMPILER_UNPARSABLE_ALIAS_DEFECT:
+                        # Reclaim only a proven alias misjudgment: the exact sentinel reason AND a retained
+                        # card whose signal_inputs now read cleanly. Truly unparsable inputs stay closed.
+                        from services.source_ingestion.hypothesis_card import signal_input_missing_datasets
+
+                        if (str(reason or "").strip() != "hypothesis_needs_data: unparsable_signal_input"
+                                or stored_card is None
+                                or UNPARSABLE_SIGNAL_INPUT in signal_input_missing_datasets(stored_card)):
+                            continue
                     if code in COMPILER_ONLY_DEFECTS:
                         # Never spend another card call for a compiler-only defect.
                         if not has_card:

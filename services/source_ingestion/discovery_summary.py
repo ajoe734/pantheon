@@ -771,13 +771,16 @@ def replay_closed_item(
     skip_reason: str | None,
     card: Optional[Mapping[str, Any]] = None,
     model_called: Optional[bool] = None,
+    compile_outcome: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, str]:
     """Classify one closed outbox row offline: zero model calls, no store writes.
 
     Returns ``{"class": real_rejection | system_misjudgment | indeterminate,
     "why": <short reason>}``. ``card`` is the stored hypothesis card (ledger
     ``cards``/``input_answers``) when the row has one; ``model_called`` is the
-    ledger's call record (None when unknown). Evidence that is missing makes
+    ledger's call record (None when unknown). ``compile_outcome`` is the
+    compiler's stored outcome for the card (``status``/``dataset``), merged
+    with the close reason and the card. Evidence that is missing makes
     the row ``indeterminate``; it is never assumed real or misjudged.
     """
     from services.source_ingestion.hypothesis_card import (
@@ -808,6 +811,13 @@ def replay_closed_item(
             if not signal_input_missing_datasets(card):
                 return {"class": "system_misjudgment", "why": "signal_inputs are built-in aliases or catalogue fields"}
             return {"class": "real_rejection", "why": "signal_inputs genuinely unparsable"}
+        # Collect every independent piece of evidence about the need, then decide once.
+        reason_state, _ = verify_declared_need(dataset)
+        if reason_state == "missing":
+            return {"class": "real_rejection", "why": f"close reason names data the catalogue lacks: {dataset}"}
+        if compile_outcome is not None and str(compile_outcome.get("status") or "") == "needs_data":
+            if verify_declared_need(str(compile_outcome.get("dataset") or ""))[0] == "missing":
+                return {"class": "real_rejection", "why": "compiler outcome confirms data the catalogue lacks"}
         if card is not None:
             # Recompute from the stored card: a bare dataset in the reason may hide a missing field.
             if sorted(set(idea_missing_datasets(card) + signal_input_missing_datasets(card))):
@@ -816,7 +826,13 @@ def replay_closed_item(
                 state, _ = verify_declared_need(str(card["testability"]).split(":", 1)[1])
                 if state == "missing":
                     return {"class": "real_rejection", "why": "card-declared need is absent from catalogue"}
-            return {"class": "system_misjudgment", "why": "stored card's data is all served by the catalogue"}
+            if reason_state == "met" and "." in dataset:
+                return {"class": "system_misjudgment", "why": f"catalogue already serves {dataset}"}
+            if reason_state == "met":
+                # Bare catalogued dataset: the missing field may only be in the compiler outcome.
+                if compile_outcome is None:
+                    return {"class": "indeterminate", "why": f"{dataset} is catalogued; card is clean but no compile outcome to confirm the field"}
+            return {"class": "system_misjudgment", "why": "stored card's data and reason are all served by the catalogue"}
         state, _ = verify_declared_need(dataset)
         if state == "met" and "." in dataset:
             return {"class": "system_misjudgment", "why": f"catalogue already serves {dataset}"}

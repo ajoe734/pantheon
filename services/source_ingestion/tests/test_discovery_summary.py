@@ -868,3 +868,16 @@ def test_replay_closed_item_splits_real_rejections_from_misjudgments():
     assert "before any model call" in replay("no_hypothesis: no_text", model_called=False)["why"]
     assert replay("l2_irrelevant: no_finance_signal")["class"] == "real_rejection"
     assert replay("something_new")["class"] == "indeterminate"
+
+
+def test_replay_merges_close_reason_card_and_compile_outcome():
+    from services.source_ingestion.discovery_summary import replay_closed_item as replay
+
+    card = {"signal_inputs": ["tw_price_daily.close"], "testability": "testable"}
+    for reason in ("hypothesis_needs_data: tw_unlisted_orders",
+                   "hypothesis_needs_data: tw_price_daily.no_such_field"):
+        assert replay(reason, card)["class"] == "real_rejection"
+    outcome = {"status": "needs_data", "dataset": "tw_unlisted_orders"}
+    assert replay("hypothesis_needs_data: tw_price_daily", card, compile_outcome=outcome)["class"] == "real_rejection"
+    assert replay("hypothesis_needs_data: tw_price_daily", card)["class"] == "indeterminate"
+    assert replay("hypothesis_needs_data: tw_price_daily.close", card)["class"] == "system_misjudgment"

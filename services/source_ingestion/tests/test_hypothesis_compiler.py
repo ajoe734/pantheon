@@ -1904,3 +1904,36 @@ def test_model_needs_data_for_missing_field_is_cached_not_recompiled():
     assert first.status == second.status == NEEDS_DATA
     assert first.dataset == "tw_price_daily.no_such_field"
     assert len(calls) == 1 and second.extra.get("cached") is True
+
+
+def test_cached_dataset_field_need_refreshes_with_the_same_demand_key():
+    store = CompilerStore()
+    comp = HypothesisCompiler(
+        lambda card, cat: {"outcome": NEEDS_DATA, "dataset": "tw_price_daily.no_such_field", "reason": "x"}, store)
+    card = {**_card(), "universe": "TWSE listed"}
+    assert comp.compile(card, tenant_id="t1").status == NEEDS_DATA
+    again = comp.compile(card, tenant_id="t1")
+    assert again.extra.get("cached") and again.status == NEEDS_DATA
+    rows = _need_rows(store)
+    assert [(r[0], r[2], r[4]) for r in rows] == [("t1", "tw_price_daily", "")]
+
+
+@pytest.mark.parametrize("field", ["70 個 x", "net inflow"])
+def test_unwritable_field_names_are_unparsable_with_or_without_screen_idea(field):
+    from services.source_ingestion.hypothesis_card import (
+        UNPARSABLE_SIGNAL_INPUT, hypothesis_card_contract_schema, stamped_card_testability,
+    )
+    import jsonschema
+
+    top = {**_card(), "signal_inputs": [f"tw_price_daily.{field}"]}
+    idea = {**_card(), "signal_inputs": [],
+            "screen_idea": {"signal_inputs": [{"dataset": "tw_price_daily", "field": field}]}}
+    for card in (top, idea):
+        stamped = stamped_card_testability(card)
+        assert stamped == f"needs_data:{UNPARSABLE_SIGNAL_INPUT}"
+        pattern = hypothesis_card_contract_schema()["properties"]["testability"]
+        jsonschema.validate(stamped, pattern)
+        comp = _compiler(_proposal())
+        out = comp.compile(card)
+        assert out.status == NOT_EXPRESSIBLE and out.reason == "unparsable_signal_input"
+        assert comp.store.needs_data_report() == []

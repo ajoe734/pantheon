@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 HYPOTHESIS_CARD_SCHEMA_VERSION = "hypothesis_card.v1"
 DEFAULT_DAILY_CALL_CAP = 400  # O-7
@@ -371,9 +371,18 @@ def missing_data_ref(dataset: str, field_name: str) -> str:
     """
     from services.registry.factor_rule import list_feature_definitions
 
-    if any(d.dataset == dataset for d in list_feature_definitions()):
-        return f"{dataset}.{field_name}"
-    return dataset
+    ref = f"{dataset}.{field_name}" if any(d.dataset == dataset for d in list_feature_definitions()) else dataset
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", ref):
+        # A name the card contract cannot carry (spaces, free text, too long) is an unreadable
+        # input, never a data demand; one rule for top-level and screen/entry inputs.
+        return UNPARSABLE_SIGNAL_INPUT
+    return ref
+
+
+def first_missing_ref(missing: Sequence[str]) -> str:
+    """Prefer a real demand over the unparsable sentinel; '' when nothing is missing."""
+    real = [m for m in missing if m != UNPARSABLE_SIGNAL_INPUT]
+    return real[0] if real else (missing[0] if missing else "")
 
 
 def need_demand_dataset(ref: str) -> str:
@@ -443,7 +452,7 @@ def stamped_card_testability(card: Mapping[str, Any]) -> str:
     declared = str(card.get("testability") or "")
     missing = sorted(set(idea_missing_datasets(card) + signal_input_missing_datasets(card)))
     if missing and declared != "not_testable":
-        return f"needs_data:{missing[0]}"
+        return f"needs_data:{first_missing_ref(missing)}"
     if declared == f"needs_data:{UNPARSABLE_SIGNAL_INPUT}":
         # Derived sentinel stored by an earlier build: recomputed above from the
         # card's own signal_inputs, so a stale one (e.g. a built-in alias) is not kept.

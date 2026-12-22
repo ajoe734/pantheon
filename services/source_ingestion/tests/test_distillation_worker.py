@@ -3039,3 +3039,28 @@ def test_unparsable_alias_close_is_reclaimed_once_on_isolated_queue(tmp_path):
     assert result.defect_reattempted == 1 and len(calls) == 1
     assert next(reversed(queue.get("alias").defect_reattempts)) == COMPILER_UNPARSABLE_ALIAS_DEFECT
     assert worker.run_pending().processed == 0 and len(calls) == 1
+
+
+@pytest.mark.parametrize("inputs,reopened", [(["close"], True), (["not a field"], False), (["close", "not a field"], False)])
+def test_unparsable_close_is_reopened_only_when_the_retained_card_proves_the_alias(tmp_path, inputs, reopened):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger, HypothesisExtractor
+    from services.source_ingestion.hypothesis_compiler import CompilerStore, HypothesisCompiler
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClient
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+    from services.source_ingestion.tests.test_hypothesis_extraction import _card, _source
+
+    queue = DistillationJobQueue(tmp_path / "q.sqlite")
+    ledger = ExtractionLedger(tmp_path / "l.sqlite")
+    job = queue.enqueue_source_record(_source("quarantine"), enqueued_at=100)
+    with sqlite3.connect(queue.path) as c:
+        c.execute("UPDATE distillation_outbox SET status='skipped',skip_reason=?,processed_at=100 WHERE job_id=?",
+                  ("hypothesis_needs_data: unparsable_signal_input", job.job_id))
+    ledger.put_card("quarantine", job.source_digest, _card(sid="quarantine", signal_inputs=inputs, testability="testable"))
+    calls = []
+    worker = DistillationWorker(
+        queue, StrategySpecSeedStore(tmp_path / "s.jsonl"),
+        hypothesis_extractor=HypothesisExtractor(
+            SemanticExtractionClient(transport_fn=lambda _: pytest.fail("no card call")), ledger),
+        hypothesis_compiler=HypothesisCompiler(lambda *_: calls.append(1) or _proposal(), CompilerStore(), ledger))
+    result = worker.run_pending()
+    assert result.defect_reattempted == int(reopened) and len(calls) == int(reopened)

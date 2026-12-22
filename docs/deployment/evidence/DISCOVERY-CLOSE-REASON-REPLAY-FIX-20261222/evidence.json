@@ -73,11 +73,21 @@
     "method": "Existing supported flow (not enqueue_source_record, which is idempotent and leaves a skipped row skipped): new FixedDefectOutcome l2_compiler_unparsable_builtin_alias_20261222 (compiler-only, reuses the retained ledger card, no extraction call) matches skipped 'hypothesis_needs_data: unparsable_signal_input' rows; reattempt_fixed_defect_records re-opens each newest version once, within the daily cap and per-record limits. Verified on an isolated queue by test_unparsable_alias_close_is_reclaimed_once_on_isolated_queue (one compile call, reattempt marker recorded, second pass no-op; real missing dataset not reopened). No shared data modified.",
     "keep_closed": "Bare-dataset hypothesis_needs_data rows (text cannot tell a real missing field from a misjudgment), no_hypothesis_not_called, real model abstentions, l2_*, hypothesis_rejected stay closed with reason recorded; replay_closed_item with the stored card decides any of them case by case."
   },
-  "tests": "local: compiler+extraction 358 passed; distillation_worker 144 passed; discovery_summary 21 passed; wiring/feature_catalogue/l2_relevance/acceptance day 216 passed",
+  "tests": "local batches (venv, bounded): extraction+compiler+wiring 397 passed; worker+compiler+discovery_summary 314 passed; extraction+wiring+l2_relevance+feature_catalogue+acceptance day 432 passed",
   "pending": [
     "acceptance 1 row-level counts: coordinator to run replay_closed_item (with stored card and ledger call record) over an authorized read-only snapshot of the 24h closed rows, or authorize this worker a read-only snapshot; per-reason real/misjudged/indeterminate counts and total reconciliation are NOT yet established (no hosted access here)",
     "acceptance 7 hosted discovery-pipeline after deploy (coordinator)",
     "acceptance 8 independent review/CI"
   ],
-  "manifest_sync_required": false
+  "manifest_sync_required": false,
+  "review_round_3_fixes": [
+    "replay_closed_item merges close reason, stored card and optional compile_outcomes row; a reason dataset the catalogue lacks is real_rejection even when the card is clean; missing evidence stays indeterminate",
+    "refresh of cached dataset.field needs uses the dataset-level demand key (no spurious cached_need_scope_unproven; tenant/market scope still enforced)",
+    "reopening unparsable_signal_input requires the exact reason AND a retained card whose signal_inputs read cleanly; ['not a field'] stays closed, ['close'] reopens",
+    "field names the card contract cannot carry (spaces etc.) are unparsable_signal_input for both top-level and screen/entry inputs: not_expressible, never a data demand, testability always contract-valid"
+  ],
+  "coordinator_offline_replay_procedure": {
+    "inputs": "authorized read-only snapshot of distillation_outbox (24h skipped rows), ledger cards/input_answers/calls, CompilerStore.compile_outcomes",
+    "method": "for each closed row call discovery_summary.replay_closed_item(skip_reason, card, model_called, compile_outcome); zero model calls; record time window, per-reason x {real_rejection, system_misjudgment, indeterminate}, and total reconciled against baseline 491 (217+157+62+28+16+7+3+1); list indeterminate causes (no card / no call record / extraction answer not retained)"
+  }
 }

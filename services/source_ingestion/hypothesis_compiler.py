@@ -837,12 +837,20 @@ class HypothesisCompiler:
                 count_need(dataset)
         if testability == "not_testable":
             return CompileOutcome(SKIPPED, "not_testable")
+        from services.source_ingestion.hypothesis_card import UNPARSABLE_SIGNAL_INPUT, first_missing_ref
+
         missing = idea_missing_datasets(card)
         if missing:
-            for dataset in missing:
+            real = [m for m in missing if m != UNPARSABLE_SIGNAL_INPUT]
+            if not real:
+                # Same outcome as the top-level unparsable input: an unreadable name is no data demand.
+                self._store.record_outcome(key, NOT_EXPRESSIBLE, "unparsable_signal_input")
+                return CompileOutcome(NOT_EXPRESSIBLE, "unparsable_signal_input")
+            for dataset in real:
                 count_need(dataset)
-            self._store.record_outcome(key, NEEDS_DATA, "idea_input_unavailable", missing[0])
-            return CompileOutcome(NEEDS_DATA, "idea_input_unavailable", dataset=missing[0])
+            first = first_missing_ref(real)
+            self._store.record_outcome(key, NEEDS_DATA, "idea_input_unavailable", first)
+            return CompileOutcome(NEEDS_DATA, "idea_input_unavailable", dataset=first)
         if testability.startswith("needs_data:"):
             ds = testability.split(":", 1)[1]
             if not _DATASET_RE.match(ds):
@@ -871,8 +879,11 @@ class HypothesisCompiler:
         if prior is not None:
             # The cached outcome carries no tenant or market, so it can only
             # refresh a need this scope already recorded. Otherwise keep why.
+            from services.source_ingestion.hypothesis_card import need_demand_dataset
+
+            # Same demand key as count_need used on the first compile (dataset-level).
             if prior["status"] == NEEDS_DATA and prior["dataset"] and not self._store.refresh_need(
-                    prior["dataset"], key, tenant_id=tenant, market=market):
+                    need_demand_dataset(prior["dataset"]), key, tenant_id=tenant, market=market):
                 self._store.count_needs_data("", key, tenant_id=tenant, market_reason="cached_need_scope_unproven")
             draft = self._store.get_draft(prior["fingerprint"]) if prior["fingerprint"] else None
             return CompileOutcome(
