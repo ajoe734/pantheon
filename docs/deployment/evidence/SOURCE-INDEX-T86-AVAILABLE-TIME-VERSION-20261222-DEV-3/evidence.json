@@ -1,0 +1,126 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222-DEV-3",
+  "development_for": "SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "ad33375f7219a3df06886d90bc21fe2b8007769b",
+  "code_commit": "dd6bc8e4b9e9abe24cb325e272e276bff0be4890",
+  "hosted_reads": false,
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": false,
+  "changed_files": {
+    "services/source_ingestion/candidate_pool_market_feed.py": "78c9d67718ab40484bb4a706a19365b46bc50fd9",
+    "services/source_ingestion/routers/ingest_operations.py": "caf9afca0032c94aecdf3039a817bea0daba4544",
+    "services/source_ingestion/tests/test_candidate_pool_market_feed.py": "a06ffc8c4ad7744ba807d46a705adf53e13742f0"
+  },
+  "reproduction_before_the_change": {
+    "input": "One bar and one collector-format T86 row of 2330 on 2026-11-10 in normalized/tw_institutional_flow; build_candidate_pool_market with tw_institutional_flows.foreign_net_shares",
+    "result": "needs_data tw_institutional_flows: governed dataset tw_institutional_flows has no stored partitions"
+  },
+  "behaviour": {
+    "storage_name": "_storage_dataset maps tw_institutional_flows and tpex_institutional_flows through get_dataset_spec to tw_institutional_flow. _partitions, the cache signature and source_refs (listed once) follow it.",
+    "markets": "Series are keyed by the canonical symbol with its venue. tpex_institutional_flows serves only rows that state TPEx. A row without a venue is not served.",
+    "symbols": "Optional. Required only when a per-symbol flow dataset is declared: without it (or with an empty list) needs_data before any flow file is read. Venue-qualified spellings are canonicalised and de-duplicated, then limited to 60. More than 60 distinct, or a malformed value, is 422 invalid_symbols from the route. A bare code is malformed: no market is guessed. The market still holds every symbol; only the requested ones get flow values.",
+    "partition_date": {
+      "finding": "The writer names a partition by metadata trade_date, as_of_date, date, event_time, available_time, in that order. In the git history every connector version that stored a normalized flow row also stored its trade_date (collector) or date (official) in the metadata, so the partition is the trade date. Hosted files were not read to confirm it.",
+      "bound_used": "None of the fallback dates is before the trade date. So a partition older than the first of the newest 504 sessions is not opened. A partition later than calendar_coverage_through is not opened either: it holds a later trade date, or a row that became available after the calendar the market covers. A date between them that is not a session is opened, and each row's own trade date decides.",
+      "tested": "Files outside the bounds are not valid gzip, so opening one raises. A record without a trade date in its metadata goes through the real writer into a Sunday partition and is served by its row's trade date."
+    },
+    "skipping_other_symbols": "A line is skipped before JSON parsing only when it names symbols and none has a requested code. Lines with escaped characters or no readable symbol are parsed. The exact symbol check is made after parsing.",
+    "versions": "Per symbol, field and trade date, versions are ordered by available time, then stored time, then ingest time. A version equal to the one before it is dropped, so the earliest time of a value is kept; A, B, A stays three rows.",
+    "visible_from_2000": "In this reader no flow value is available before 20:00 Taipei of its trade date. This is stricter than the catalogue for official-format rows, for which the adapter stores 18:00 when the source gave no time. The catalogue and _read_observations are unchanged. A fraction of a second in a stored time is kept, not cut off.",
+    "other_inputs": "A call without a flow dataset runs the same code as before."
+  },
+  "cache": {
+    "decision": "Flow series have their own cache, bounded by stored values: 362,880, which is four full requests (60 symbols x 504 sessions x 3 fields), and at most 8 entries. The oldest entry leaves first; a result above the bound is served but not kept.",
+    "reason": "The number of values per request varies with fields and revisions, so a count of results is not a memory bound. The market without flows measured 379 MB in this store, so keeping one full market per set of symbols would cost far more than the flows. It is now built and cached once, and its bars are shared.",
+    "measured": "21.2 MB per full request, 84.8 MB with the cache full; it stayed there for the 5th and 6th request.",
+    "original_estimate": "About 280 MB for 8 results (35 MB each).",
+    "not_changed": "The existing cache of up to 8 markets without flows. symbols is not in its key because its content does not depend on them."
+  },
+  "measurement": {
+    "store": "Synthetic: 504 weekdays x 1,349 symbols, an old and a corrected copy of every day (1,008 files, 1,359,792 lines, 1.6 GB on disk). The line is one T86 row through the real adapter and writer (2,329 characters) with random values. Bars for all symbols and days in run-file mode.",
+    "host": "Shared development machine, not hosted. Timings vary with its load.",
+    "flow_read_60_symbols": {
+      "seconds_in_three_runs": [
+        17.2,
+        18.8,
+        32.9
+      ],
+      "added_peak_rss_mb": [
+        66.6,
+        67.2,
+        67.0
+      ],
+      "values": 90720,
+      "note": "Fresh process each, flow read only. 181,440 stored values became 90,720."
+    },
+    "six_requests_in_one_process": {
+      "seconds": [
+        29.5,
+        25.1,
+        17.6,
+        17.5,
+        17.3,
+        17.5
+      ],
+      "cached_repeat_seconds": 0.067,
+      "flow_cache_mb": [
+        21.2,
+        42.4,
+        63.6,
+        84.8,
+        84.8,
+        84.8
+      ],
+      "process_peak_rss_mb": 1088,
+      "note": "The process peak is mostly the bars. Building the market without flows took 22.8 s before the first request."
+    }
+  },
+  "tests": {
+    "required_suites": {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_feature_catalogue.py services/research/tests/test_gate_market_fundamentals.py services/research/tests/test_screen_survivorship_gate_integration.py",
+      "interpreter": "the worker test python (numpy, vectorbt, pyarrow installed)",
+      "result": "150 passed, exit 0"
+    },
+    "consumers": {
+      "suites": "scripts/test_cleanup_market_run_files.py, research test_candidate_pool_parity and test_governed_market_dataset, registry test_sector_features, source_ingestion test_tw_suspension_holidays_intake",
+      "result": "160 passed, exit 0"
+    },
+    "existing_assertions": "None changed or removed. The autouse fixture also clears the new cache.",
+    "deliberate_breaks": {
+      "note": "Each applied alone to a throwaway copy; test_candidate_pool_market_feed.py must fail.",
+      "failed_tests": {
+        "no 20:00 floor": 1,
+        "a value that changes back is dropped": 1,
+        "cache key without symbols": 2,
+        "no partition bounds": 2,
+        "only partitions named like a session": 1,
+        "no skipping before JSON parsing": 1
+      }
+    }
+  },
+  "composition_with_original_branch": {
+    "remote_head_checked": "88dca3700623a06811b0ed9f5b92f4a2baf7eccd",
+    "how": "Throwaway clone: this code commit merged with that head without conflict. Not pushed.",
+    "corrected_rows": "With the original's hosted-shape store, 60 requested symbols of 2024-11-12 have the one available time 2026-11-11T12:00:00Z before the publish tool runs and 2024-11-12T12:00:00Z after it.",
+    "original_suite": "16 passed, 1 failed: test_candidate_pool_market_does_not_find_the_t86_rows_under_the_catalogue_name, which the original says to replace once the name is mapped."
+  },
+  "return_to_original_task": [
+    "After this PR is merged, Claude2 syncs the original branch with origin/dev. The merge SHA is in the PR and the canonical closeout record.",
+    "Replace the failing guard test with one that requests symbols and checks the corrected rows are hidden at 19:59:59 and visible at 20:00:00.",
+    "Update readers.t86_gap in the original evidence. Antigravity2 then reviews the whole original card.",
+    "The hosted dry run stays with the coordinator; the write waits for the operator's decision on its numbers."
+  ],
+  "remaining_gaps": [
+    "Whole-market screens still cannot use institutional flows. services/execution/lean_runtime/pool_market_inputs.py sends no symbols, so it still gets needs_data.",
+    "That client's timeout is 30 s. A first flow request measured 17 to 33 s after the bars were cached, so a client that sends symbols needs a longer timeout or a warmed cache.",
+    "The card gate (services/research/template_demand_search.py) does not attach flows.",
+    "With PANTHEON_KEYED_DATASET_READER=keyed (not the default) the keyed store holds one version per row with its capture time, so corrected times are not seen there.",
+    "foreign_net_shares differs in definition between collector and official rows (foreign dealers), as recorded in DEV-2. If both are stored for one day with different values, they appear as revisions."
+  ]
+}
