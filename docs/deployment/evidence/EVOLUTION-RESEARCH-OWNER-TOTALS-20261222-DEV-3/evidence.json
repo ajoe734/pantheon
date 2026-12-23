@@ -1,0 +1,105 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222-DEV-3",
+  "parent_task": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+  "base": "a8bab64bc84fa855896eff7d568c2c3638629268",
+  "changes": {
+    "router": "GET /api/v1/postmortems/{report_id}: when no record comes back, the same service instance's get_surface_status is read. unavailable gives 503 DEPENDENCY_UNAVAILABLE through _bff_error with a fixed message; otherwise the original 404 is unchanged. No switch or alternative branch.",
+    "service": "get_surface_status applies the port's _last_postmortems_error only when the store does not name its own source. Without this, a store that serves detail itself inherited an earlier list failure and smoke_test_incident.py::test_in04_postmortem_not_found changed from 404 to 503.",
+    "service_effect_on_production": "None observed. ReadSurfacePorts.dataset_source('postmortems') already comes from the port: flag false gives service_client/ok, flag true gives unavailable. The list route shares this method; its result can differ only for a store that names a source not derived from the port, such as the smoke test store."
+  },
+  "reproduction_on_base": {
+    "method": "Loopback Owner in test_postmortem_owner_auth_headers.py, GET /api/v1/postmortems/pm-1",
+    "no_credential": "Owner 401, route 404",
+    "wrong_credential": "Owner 401, route 404",
+    "tenant_mismatch": "Owner 403, route 404",
+    "after_change": "503 DEPENDENCY_UNAVAILABLE in all three"
+  },
+  "verification": {
+    "new_and_extended_tests": {
+      "files": [
+        "services/control-plane/bff/tests/test_postmortem_router.py",
+        "services/control-plane/bff/tests/test_postmortem_owner_auth_headers.py"
+      ],
+      "base_source": "9 failed, 31 passed. The 9 are new cases; the new cases that also pass on base are the explicit 404 and the store that names its own source.",
+      "after_change": "40 passed",
+      "covers": [
+        "401 without credential",
+        "401 wrong credential",
+        "403 tenant mismatch",
+        "500",
+        "503",
+        "connection refused",
+        "explicit 404",
+        "failure then success",
+        "failure then 404",
+        "credential absent from response and captured logs, with an Owner body that echoes it"
+      ]
+    },
+    "existing_tests_unmodified": {
+      "files": [
+        "services/control-plane/bff/tests/test_postmortem_owner_read.py",
+        "services/control-plane/bff/tests/test_lifecycle_telemetry_governance_ports.py"
+      ],
+      "base_source": "54 passed, 1 failed",
+      "after_change": "54 passed, 1 failed (same test)",
+      "failure": "test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat: Capital binding reader credential unavailable, as DEV-2 recorded"
+    },
+    "smoke_test_incident": "21 passed on base and after the change",
+    "related_suites": "Incident router, incidents real source, read-surface cutover and migration, read_store incident, w3 surfaces, case file views: 158 passed, 1 failed. The failure, test_read_surface_caller_migration.py::test_main_py_all_read_store_attributes_are_inventoried_and_mapped (23 != 25), is the same on the base source.",
+    "owner_recount": "scripts/test_verify_evolution_owner_recount.py -k 'postmortem or draft or router': 9 passed",
+    "ci_gates_run_locally": "test_bff_test_architecture.py and test_tenant_fallback_audit.py: 179 passed, 1 skipped",
+    "not_completed": "One batch of 42 further test files that mention postmortems hit its 400 s limit and was killed. It is not counted as passed."
+  },
+  "residual_findings": [
+    {
+      "finding": "Concurrent reads can still be misjudged. _last_postmortems_error belongs to the shared port, so another read finishing between this request's Owner read and its status check replaces the outcome. Sequential reads are correct.",
+      "observed": [
+        "Owner answers A=404 while B=503: route A gives 503",
+        "Owner answers A=503 while B=200: route A gives 404",
+        "Owner answers A=503 while B=404: route A gives 404"
+      ],
+      "fix_needed": "ports/lifecycle_telemetry_governance.py must return or raise the outcome per read. That file is outside this task and was not changed.",
+      "reproduce": "Save the lines as a file and run it with the provisioned test Python.",
+      "script": [
+        "\"\"\"Shared _last_postmortems_error: read B lands between A's owner read and A's status check.\"\"\"",
+        "import io, sys, urllib.error",
+        "from fastapi import FastAPI",
+        "from fastapi.testclient import TestClient",
+        "from services.control_plane.bff.ports.lifecycle_telemetry_governance import DomainIncidentPort",
+        "from services.control_plane.bff.postmortems.router import create_postmortem_router",
+        "from services.control_plane.bff.postmortems.service import PostmortemService",
+        "answers={\"/a\":None,\"/b\":None}",
+        "def opener(req, timeout):",
+        "    code=answers[\"/\"+req.full_url[-1]]",
+        "    if code==200:",
+        "        return io.BytesIO(b'{\"postmortem_id\":\"b\"}')",
+        "    raise urllib.error.HTTPError(req.full_url, code, \"x\", {}, None)",
+        "for a,b in ((404,503),(503,200),(503,404)):",
+        "    answers.update({\"/a\":a,\"/b\":b})",
+        "    port=DomainIncidentPort(postmortems_api_url=\"http://owner\", opener=opener)",
+        "    svc=PostmortemService(port); real=svc.get_surface_status",
+        "    def interleaved():",
+        "        port.get_postmortem(\"b\"); return real()",
+        "    svc.get_surface_status=interleaved",
+        "    app=FastAPI(); app.include_router(create_postmortem_router(postmortem_service=svc))",
+        "    print(f\"owner answers A={a}, concurrent B={b}: route A ->\", TestClient(app).get(\"/api/v1/postmortems/a\").status_code)"
+      ]
+    },
+    {
+      "finding": "A blank report id is never sent to the Owner, so it does not refresh the flag: after a failed read it gives 503 until the next real read, otherwise 404. Found by reading the port; not tested."
+    },
+    {
+      "finding": "Multi-tenant isolation is not complete; the DEV-2 finding still stands."
+    }
+  ],
+  "not_changed": [
+    "PR #9144 branch and files",
+    "compose files",
+    "POSTMORTEMS_READ_AUTH default",
+    "credentials",
+    "deployment",
+    "ports/lifecycle_telemetry_governance.py"
+  ],
+  "manifest_sync_required": false,
+  "reconnect": "After merge, the original card EVOLUTION-RESEARCH-OWNER-TOTALS-20261222 syncs dev into its existing branch (PR #9144) and runs these tests together with the authorization-side tests. This delivery does not mean PR #9144 can be merged."
+}

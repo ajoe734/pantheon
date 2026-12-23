@@ -34,6 +34,7 @@ class Owner:
     def __init__(self) -> None:
         self.token = TOKEN
         self.anonymous_ok = False
+        self.forced_status: Optional[int] = None  # answer every read with this status
         self.requests: List[Dict[str, Optional[str]]] = []
         outer = self
 
@@ -52,7 +53,9 @@ class Owner:
                     status = 400
                 else:
                     status = 200 if tenant == ROW["tenant_id"] else 403
-                body: Any = {"detail": "refused"}
+                if outer.forced_status is not None:
+                    status = outer.forced_status
+                body: Any = {"detail": f"refused {auth}"}  # an upstream body that echoes the credential
                 if status == 200:
                     body = ROW if self.path.startswith("/api/postmortems/") else {
                         "items": [ROW], "total": 1, "page_size": 50, "next_page_token": None}
@@ -197,3 +200,76 @@ def test_credential_file_is_read_per_request_and_fails_closed_when_missing(owner
     assert port.get_postmortem("pm-1") is None
     assert port.dataset_source("postmortems") == "unavailable"
     assert len(owner.requests) == sent
+
+
+UNAVAILABLE = {
+    "code": "DEPENDENCY_UNAVAILABLE",
+    "message": "Postmortems source unavailable",
+    "reason": "The postmortems source could not be read, so whether this report exists is unknown",
+}
+NOT_FOUND = {
+    "code": "RESOURCE_NOT_FOUND",
+    "message": "Postmortem report not found",
+    "reason": "Postmortem pm-1 does not exist",
+}
+
+
+def _assert_detail(client: TestClient, status: int, detail: Dict[str, str]) -> str:
+    response = client.get("/api/v1/postmortems/pm-1")
+    assert (response.status_code, response.json()) == (status, {"detail": detail})
+    return response.text
+
+
+@pytest.mark.parametrize("token,tenant,forced", [
+    (None, "tenant-a", None),  # 401, no credential
+    ("rejected-credential", "tenant-a", None),  # 401, wrong credential
+    (TOKEN, "tenant-b", None),  # 403, tenant the credential does not claim
+    (TOKEN, "tenant-a", 500),
+    (TOKEN, "tenant-a", 503),
+])
+def test_detail_answers_503_when_the_owner_refuses_or_fails(owner, monkeypatch, caplog, token, tenant, forced) -> None:
+    caplog.set_level(logging.DEBUG)
+    if token is not None:
+        _configure(monkeypatch, token=token, tenant=tenant)
+    owner.forced_status = forced
+
+    text = _assert_detail(_client(DomainIncidentPort(postmortems_api_url=owner.url)), 503, UNAVAILABLE)
+
+    assert len(owner.requests) == 1
+    if token is not None:
+        assert owner.requests[0]["authorization"] == f"Bearer {token}"
+        assert token not in text and token not in caplog.text
+
+
+def test_detail_answers_503_when_the_owner_cannot_be_reached(owner, monkeypatch, caplog) -> None:
+    caplog.set_level(logging.DEBUG)
+    _configure(monkeypatch)
+    closed = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    url = f"http://127.0.0.1:{closed.server_port}"
+    closed.server_close()
+
+    text = _assert_detail(_client(DomainIncidentPort(postmortems_api_url=url)), 503, UNAVAILABLE)
+    assert TOKEN not in text and TOKEN not in caplog.text
+
+
+def test_detail_keeps_404_when_the_owner_says_not_found(owner, monkeypatch) -> None:
+    _configure(monkeypatch)
+    owner.forced_status = 404
+    _assert_detail(_client(DomainIncidentPort(postmortems_api_url=owner.url)), 404, NOT_FOUND)
+
+
+def test_detail_does_not_reuse_an_earlier_failure(owner, monkeypatch) -> None:
+    _configure(monkeypatch)
+    client = _client(DomainIncidentPort(postmortems_api_url=owner.url))
+
+    owner.forced_status = 503
+    _assert_detail(client, 503, UNAVAILABLE)
+    owner.forced_status = None
+    recovered = client.get("/api/v1/postmortems/pm-1")
+    assert recovered.status_code == 200
+    assert recovered.json()["data"]["postmortem_id"] == "pm-1"
+
+    owner.forced_status = 503
+    _assert_detail(client, 503, UNAVAILABLE)
+    owner.forced_status = 404
+    _assert_detail(client, 404, NOT_FOUND)
