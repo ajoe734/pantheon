@@ -28,6 +28,7 @@ from services.control_plane.bff.core.owner_reads import cached_owner_call, selec
 from services.control_plane.bff.trade_journey_projection_store import (
     configured_projection_reader,
 )
+from services.service_token_file import configured_service_token
 
 
 def _utc_now_rfc3339() -> str:
@@ -294,6 +295,27 @@ class DomainIncidentPort:
     def is_available(self, dataset: str = "incidents") -> bool:
         return self.dataset_source(dataset) != "unavailable"
 
+    @staticmethod
+    def _postmortems_auth_headers() -> Dict[str, str]:
+        """Postmortems-only read credential plus the BFF's configured tenant.
+
+        The tenant comes from deployment settings, never from the caller's
+        unverified X-Tenant-Id. Without a credential the read stays anonymous.
+        """
+        token = configured_service_token("POSTMORTEMS_AUTH_TOKEN")
+        if not token:
+            return {}
+        if not token.isascii() or not token.isprintable() or " " in token:
+            # http.client would echo the whole header value in its own error.
+            raise RuntimeError("POSTMORTEMS_AUTH_TOKEN is malformed")
+        headers = {"Authorization": f"Bearer {token}"}
+        for variable in ("PANTHEON_BFF_TENANT_ID", "PANTHEON_BFF_DEFAULT_TENANT_ID", "PANTHEON_TENANT_ID"):
+            tenant = os.getenv(variable, "").strip()
+            if tenant:
+                headers["X-Tenant-Id"] = tenant
+                break
+        return headers
+
     def _postmortems_http_json(
         self,
         path: str,
@@ -306,8 +328,9 @@ class DomainIncidentPort:
             raise RuntimeError("PANTHEON_POSTMORTEMS_API_URL is unconfigured")
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data else {})}
-        req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
         try:
+            headers.update(self._postmortems_auth_headers())
+            req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
             with self._opener(req, timeout=5.0) as resp:
                 self._last_postmortems_error = False
                 return json.loads(resp.read().decode("utf-8"))
