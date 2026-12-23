@@ -4370,6 +4370,9 @@ def test_news_item_availability_stays_the_capture_time(tmp_path):
     ("collector-tw-twse-t86", "tw_institutional_flow", "05:00", "2026-11-11T09:00", None),  # before the close
     ("collector-tw-twse-t86", "tw_institutional_flow", "08:30", "2025-01-02T08:00", None),  # after the capture
     ("collector-tw-twse-t86", "tw_index_daily", "08:30", "2026-11-11T09:00", None),  # not this source's dataset
+    ("collector-tw-tpex-institutional-flow", "tw_institutional_flow", "08:30", "2026-12-23T03:00", "2025-01-02T12:15"),
+    ("collector-tw-tpex-institutional-flow", "tw_institutional_flow", "08:30", "2025-01-02T09:00", "2025-01-02T09:00"),
+    ("collector-tw-tpex-institutional-flow", "tw_institutional_flow", "05:00", "2026-12-23T03:00", None),
     ("collector-tw-twse-index-breadth", "tw_market_breadth_daily", "06:30", "2026-11-15T01:00", None),
 ])
 def test_publication_available_time_is_never_before_the_official_time_nor_after_the_fetch(
@@ -4393,3 +4396,148 @@ def test_index_rows_take_publication_time_and_breadth_rows_keep_the_capture_time
         assert md["available_time"] == md["event_time"] == f"{md['trade_date']}T06:30:00Z"
         assert md["available_time"] < md["collector_capture_time"]
     assert "collector_capture_time" not in breadth[0] and breadth[0]["available_time"] > breadth[0]["event_time"]
+
+
+# TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222: bundles of the real backfill entry -> intake -> normalized rows.
+from services.source_ingestion.tests.test_scheduled_connector import client as ingest_client  # noqa: E402,F401
+
+_TPEX_FLOW = "collector-tw-tpex-institutional-flow"
+_FLOW_DAYS = ("2024-11-11", "2024-11-12", "2026-11-13")
+_FLOW_ROWS = 882  # rows of the official page of 2026-12-18
+
+
+def _tpex_flow_history(tmp_path, monkeypatch, *, days=_FLOW_DAYS, fetched="2026-12-23T03:00:00+00:00", root="collector"):
+    """The bundle tree ``run_backfill`` writes, as {path: bytes}. The official sample rows are repeated under made-up
+    codes, with foreign-dealer trades added to every row; those values are not official data."""
+    deploy = Path(__file__).resolve().parents[3] / "deploy/collector"
+    monkeypatch.syspath_prepend(str(deploy))
+    monkeypatch.syspath_prepend(str(deploy / "tests"))
+    import test_tpex_institutional_history as page
+    from collector_stack.backfill import run_backfill
+    from collector_stack.privacy import AuthorHasher
+
+    salt = tmp_path / "salt"
+    salt.write_bytes(b"unit-test-salt-at-least-32-bytes-long")
+    pages = {d: page._dated_page(d, page.many_rows(_FLOW_ROWS)) for d in days}
+    out = tmp_path / root
+    result = run_backfill(page._runner(out, AuthorHasher.from_file(salt), page._transport(pages)), _TPEX_FLOW, list(days),
+                          sleep_fn=lambda _s: None, now_fn=lambda: datetime.fromisoformat(fetched))
+    assert result.complete and len(result.fetched) == len(days)
+    return {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+
+def _flow_adapter(files, tmp_path):
+    return CollectorBundleAdapter(
+        connector_id=_TPEX_FLOW, source_id=_TPEX_FLOW, source_type="market", dataset="tw_institutional_flow",
+        attribution_required=True, host=HOST, raw_root=str(tmp_path / "store"), transport=FakeTransport(files),
+        read_budget_seconds=None)
+
+
+def _flow_partitions(store):
+    return {d.name.removeprefix("date="): [json.loads(line) for f in sorted(d.glob("*.jsonl")) for line in f.open()]
+            for d in sorted((store / "normalized/tw_institutional_flow").glob("date=*"))}
+
+
+def test_tpex_flow_history_stores_each_day_whole_with_publication_and_capture_time(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from services.source_ingestion.feature_catalogue import observations_from_row
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    files = _tpex_flow_history(tmp_path, monkeypatch)
+    manifests = [p for p in files if p.endswith("/manifest.json")]
+    assert len(manifests) == 3 and {p.split("/")[2] for p in manifests} == {"2026-12-23"}  # one collection date
+    adapter, store, cursor = _flow_adapter(files, tmp_path), tmp_path / "market", None
+    writer = MarketDataStorageWriter(store)
+    for n in range(10):
+        result = adapter.pull(cursor=cursor)  # the default cap of 500 rows a pull
+        assert 0 < len(result.records) <= 500
+        writer.write_run(result=SimpleNamespace(records=list(result.records), run=SimpleNamespace(ingest_run_id=f"r{n}")),
+                         connector=adapter.connector())
+        cursor = result.next_cursor
+        if result.complete:
+            break
+    assert result.complete
+    partitions = _flow_partitions(store)
+    assert tuple(partitions) == _FLOW_DAYS
+    for day, lines in partitions.items():
+        rows = [line["metadata"]["normalized_row"] for line in lines]
+        assert len(rows) == len({r["symbol"] for r in rows}) == _FLOW_ROWS
+        for line, row in zip(lines, rows):
+            meta = line["metadata"]
+            assert meta["trade_date"] == row["trade_date"] == day
+            assert (row["market"], row["venue"], row["exchange"]) == ("TPEX", "TPEx", "TPEX")
+            assert row["symbol_canonical"] == f"{row['symbol']}.TPEX"
+            assert meta["available_time"] == f"{day}T12:15:00Z"
+            assert meta["collector_capture_time"] == "2026-12-23T03:00:00Z"
+            assert row["foreign_dealer_net_shares"] != 0
+            assert (row["foreign_net_shares"] + row["investment_trust_net_shares"] + row["dealer_net_shares"]
+                    == row["total_institutional_net_shares"])
+        stored = {**rows[0], "available_time": lines[0]["metadata"]["available_time"]}
+        for dataset in ("tw_institutional_flows", "tpex_institutional_flows"):
+            observed = observations_from_row(dataset, stored, ingest_time="2026-12-23T03:00:00Z")
+            assert {(o["entity"], o["event_time"], o["available_time"]) for o in observed} == {
+                (rows[0]["symbol_canonical"], day, f"{day}T12:15:00Z")}
+    assert writer.keyed_errors == {}
+
+
+def test_tpex_flow_intake_refuses_a_row_of_another_exchange(tmp_path, monkeypatch):
+    files = _tpex_flow_history(tmp_path, monkeypatch, days=_FLOW_DAYS[:1])
+    [path] = [p for p in files if p.endswith("/items.jsonl")]
+    files[path] = files[path].replace(b'"exchange": "TPEX"', b'"exchange": "TWSE"', 1)
+    assert b'"exchange": "TWSE"' in files[path]
+    with pytest.raises(SourceEvidenceError, match="not a TPEx institutional-flow row"):
+        _flow_adapter(files, tmp_path).pull()
+
+
+def test_tpex_flow_history_through_the_ingest_api_stores_a_resent_bundle_once(ingest_client, tmp_path, monkeypatch):  # noqa: F811
+    """The README steps: register the one-time connector, post jobs until complete. No schedule, no desired state."""
+    http, data_dir, module = ingest_client
+    files = _tpex_flow_history(tmp_path, monkeypatch, days=_FLOW_DAYS[:2])
+    status = json.loads(files["status.json"])["sources"]
+    assert (status[_TPEX_FLOW] if isinstance(status, dict) else status) is not None
+    transport = FakeTransport(files)
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: transport)
+    adapter = CollectorBundleAdapter(connector_id=_TPEX_FLOW, source_id=_TPEX_FLOW, source_type="market",
+                                     dataset="tw_institutional_flow", attribution_required=True, max_records=1000)
+
+    def configure(**request):
+        full = adapter.connector().to_dict()
+        connector = {k: full[k] for k in (
+            "connector_id", "source_type", "provider", "license_scope", "auth_type", "supported_modes", "auth_policy",
+            "rate_limit_policy", "license_policy", "source_metadata", "metadata")}
+        connector["metadata"] = {**connector["metadata"], "tenant_id": "tenant-a"}
+        fetch = {**adapter.fetch_config(), "request": request}
+        fetch["adapter_config"] = {**fetch["adapter_config"], "source_type": "market", "dataset": "tw_institutional_flow",
+                                   "attribution_required": True}
+        response = http.post("/api/source-ingest/connectors", json={"connector": connector, "fetch": fetch})
+        assert response.status_code == 201, response.text
+
+    def drain(label):
+        for n in range(10):
+            response = http.post("/api/source-ingest/jobs", json={"connector_id": _TPEX_FLOW, "trace_id": f"{label}-{n}"})
+            assert response.status_code == 201 and response.json()["run"]["status"] == "completed", response.text
+            state = http.get(f"/api/source-ingest/connectors/{_TPEX_FLOW}").json()["state"]
+            if state["collector_outcome"]["complete"]:
+                return n + 1
+        raise AssertionError("intake did not finish")
+
+    store = module.runtime.market_data_storage_writer.root
+    configure()
+    assert drain("first") >= 2
+    first = _flow_partitions(store)
+    assert {day: len({r["source_id"] for r in rows}) for day, rows in first.items()} == dict.fromkeys(_FLOW_DAYS[:2], 882)
+    assert all(len(rows) == 882 for rows in first.values())
+
+    configure(cursor="2000-01-01T00:00:00Z#")  # read the same bundles again from the start
+    response = http.post("/api/source-ingest/jobs", json={"connector_id": _TPEX_FLOW, "trace_id": "again"})
+    assert response.status_code == 201, response.text
+    assert http.get(f"/api/source-ingest/connectors/{_TPEX_FLOW}").json()["state"]["collector_outcome"]["bundle_count"] >= 1
+    assert _flow_partitions(store) == first
+
+    # The same pages collected again on another day are the same rows.
+    again = _tpex_flow_history(tmp_path, monkeypatch, days=_FLOW_DAYS[:2], fetched="2026-12-25T03:00:00+00:00", root="again")
+    transport.files = again
+    configure()
+    drain("collected-again")
+    assert _flow_partitions(store) == first

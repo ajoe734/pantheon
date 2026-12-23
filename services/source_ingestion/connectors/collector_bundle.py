@@ -2599,6 +2599,12 @@ class CollectorBundleAdapter:
                 # official closes land on one symbol series and can be compared.
                 market_row.setdefault("symbol_canonical", f"{str(market_row['symbol']).strip().upper()}.{exchange}")
                 market_row.setdefault("market", "TW")
+            if self.source_id == TPEX_FLOW_SOURCE_ID and market_row.get("dataset") == "tw_institutional_flow":
+                if exchange != "TPEX" or not market_row.get("symbol"):
+                    raise SourceEvidenceError(f"collector item {item_id} is not a TPEx institutional-flow row")
+                # Same identity as the daily official TPEx row (``3105.TPEX``), so history and daily rows are one series.
+                market_row.update(market="TPEX", venue="TPEx",
+                                  symbol_canonical=f"{str(market_row['symbol']).strip().upper()}.TPEX")
             if market_row.get("dataset") in REGIME_INDEX_BREADTH_DATASETS:
                 market_row = self._regime_market_row(item_id, market_row, metadata)
                 metadata["dataset"] = market_row["dataset"]
@@ -3957,19 +3963,25 @@ _BEARISH_LABELS = frozenset({"bearish", "bear", "negative", "short", "看空", "
 #   (https://eshop.twse.com.tw/zh/product/detail/c4c87ac184e44896a05fcab5a9d544ec). The collected website report states
 #   that it includes block trades (鉅額), so 20:00 applies and not the collector's conventional 16:30 label.
 PUBLICATION_TIME_TAIPEI: dict[str, tuple[int, int]] = {TW_INDEX_DATASET: (14, 30), "tw_institutional_flow": (20, 0)}
+# TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222: no production time printed by TPEx is on record. Its OpenAPI file with the
+# day's figures was modified at 20:00:17 Taipei (sessions 2026-11-13, 11-17 and 11-18), after 20:00, so the history rows
+# take the 20:15 that ``chip_publication_schedule`` declares for the daily TPEx rows of this dataset.
+TPEX_FLOW_SOURCE_ID = "collector-tw-tpex-institutional-flow"
+PUBLICATION_TIME_TAIPEI_OF_SOURCE: dict[str, tuple[int, int]] = {TPEX_FLOW_SOURCE_ID: (20, 15)}
 PUBLICATION_DATASET_OF_SOURCE: dict[str, str] = {
     "collector-tw-twse-index-breadth": TW_INDEX_DATASET,
     "collector-tw-twse-taiex-history": TW_INDEX_DATASET,
     "collector-tw-twse-t86": "tw_institutional_flow",
+    TPEX_FLOW_SOURCE_ID: "tw_institutional_flow",
 }
 
 
 def publication_available_time(
     source_id: str, dataset: str, trade_date: str, event_time: datetime, capture: datetime,
 ) -> datetime | None:
-    """Availability of one index or TWSE T86 row: its publication, never after the fetch that proves it existed.
+    """Availability of one index, TWSE T86 or TPEx flow row: its publication, never after the fetch that proves it.
 
-    The later of the row's event time and ``PUBLICATION_TIME_TAIPEI``, bounded by the capture time. None when the
+    The later of the row's event time and the publication time of its source or dataset, bounded by the capture time. None when the
     row is not covered by the rule or its event time is not a usable publication time (another Taipei date, before
     the 13:30 close, after the capture): no time is invented.
     """
@@ -3981,7 +3993,8 @@ def publication_available_time(
         return None
     if not valid_price_publication_time(event_time, day.isoformat(), capture):
         return None
-    official = datetime(day.year, day.month, day.day, *PUBLICATION_TIME_TAIPEI[dataset], tzinfo=_TAIPEI_TZ)
+    hour_minute = PUBLICATION_TIME_TAIPEI_OF_SOURCE.get(source_id, PUBLICATION_TIME_TAIPEI[dataset])
+    official = datetime(day.year, day.month, day.day, *hour_minute, tzinfo=_TAIPEI_TZ)
     return min(max(event_time, official), capture).astimezone(timezone.utc)
 
 

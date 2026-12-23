@@ -319,6 +319,21 @@ def _dated_page(day, rows=OFFICIAL_ROWS):
     return _page(rows, date=day.replace("-", ""), roc_date=f"{int(year) - 1911}/{month}/{dom}", subtitle="")
 
 
+def many_rows(count):
+    """The official sample repeated under made-up codes, each row with a foreign dealer buying 3,000 and selling 1,000
+    (also counted in the dealer figures, as the page note says). Not official data."""
+    rows = []
+    for index in range(count):
+        row = [cell.replace(",", "") for cell in OFFICIAL_ROWS[index % len(OFFICIAL_ROWS)]]
+        row[0] = f"{1000 + index}"
+        for buy in (5, 8, 14, 20):
+            for column, added in ((buy, 3000), (buy + 1, 1000), (buy + 2, 2000)):
+                row[column] = str(int(row[column]) + added)
+        row[23] = str(int(row[23]) + 2000)
+        rows.append(row)
+    return rows
+
+
 def _enabled_policy():
     """The committed policy with this source switched on, as the README tells the operator to do."""
     raw = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
@@ -412,3 +427,18 @@ def test_codes_missing_from_the_current_listing_are_kept(tmp_path, test_hasher):
     _, rows = _bundle_rows(tmp_path, DAY)
     assert [r["symbol"] for r in rows] == [r[0] for r in OFFICIAL_ROWS]
     assert unlisted <= {r["symbol"] for r in rows}
+
+
+def test_one_run_puts_all_dates_under_one_collection_date_with_every_row(tmp_path, test_hasher):
+    days = ["2024-11-11", "2024-11-12", "2026-11-13"]
+    transport = _transport({d: _dated_page(d, many_rows(882)) for d in days})
+    assert run_backfill(_runner(tmp_path, test_hasher, transport), SOURCE, days, sleep_fn=lambda _s: None).complete
+    assert len({p.parent.name for p in (tmp_path / "bundles" / SOURCE).glob("*/backfill-*")}) == 1
+    for day in days:
+        manifest, rows = _bundle_rows(tmp_path, day)
+        assert len(manifest["items"]) == len({r["symbol"] for r in rows}) == 882
+        assert {r["trade_date"] for r in rows} == {day}
+        for row in rows:
+            assert row["foreign_dealer_net_shares"] == 2000
+            assert (row["foreign_net_shares"] + row["investment_trust_net_shares"] + row["dealer_net_shares"]
+                    == row["total_institutional_net_shares"])
