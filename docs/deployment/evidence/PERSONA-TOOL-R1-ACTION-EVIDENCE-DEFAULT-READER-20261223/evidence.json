@@ -2,7 +2,9 @@
   "task_id": "PERSONA-TOOL-R1-ACTION-EVIDENCE-DEFAULT-READER-20261223",
   "owner": "Claude",
   "reviewer": "Antigravity2",
-  "base_sha": "13419c8b7f",
+  "base_sha": "3ad952939a",
+  "merged_base_head": "277d3beac1",
+  "merged_base_note": "origin/dev advanced by docs/operations/problem-register.md only; both suites rerun on the merge head with the same pass counts.",
   "code_head": "15c4bdfdb2",
   "code_head_note": "Source and test head. The commit adding this file changes no code.",
   "changes": {
