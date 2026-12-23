@@ -12,6 +12,10 @@ Covers:
 """
 from __future__ import annotations
 
+import json
+import os
+import re
+import subprocess
 import sys
 import uuid
 from dataclasses import replace
@@ -29,6 +33,7 @@ from fastapi.testclient import TestClient
 from services.incident.reference_validation import CanonicalReferenceError, CanonicalReferenceValidator
 from services.incident.incident import IncidentCase, IncidentStatus, IncidentStore
 from services.postmortems.main import app, store
+from services.runtime_auth_inbound import encode_jwt_hs256
 
 
 # ---------------------------------------------------------------------------
@@ -1102,3 +1107,83 @@ def test_a_bearer_without_a_tenant_claim_cannot_choose_its_tenant(strict_auth, m
     _seed_incident("inc-forged")
     payload = {**_PM_PAYLOAD, "postmortem_id": "pm-forged", "incident_id": "inc-forged"}
     assert client.post("/api/postmortems", json=payload, headers=headers).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Compose delivery of the authorization settings (renders config; starts nothing)
+# ---------------------------------------------------------------------------
+
+_REPO = Path(__file__).resolve().parents[2]
+_AUTH_NAMES = (
+    "POSTMORTEMS_DEFAULT_TENANT_ID",
+    "PANTHEON_POSTMORTEMS_AUTH_MODE",
+    "PANTHEON_POSTMORTEMS_JWT_SECRET",
+    "PANTHEON_POSTMORTEMS_JWT_ISSUER",
+    "PANTHEON_POSTMORTEMS_JWT_AUDIENCE",
+)
+_INTERPOLATED = ("docker-compose.yml", "docker-compose.control.yml")
+_ENV_FILE = {
+    "deploy/staging/docker-compose.staging.yml": "STAGING_SECRETS_ENV_FILE",
+    "deploy/production/docker-compose.prod-control.yml": "PROD_SECRETS_ENV_FILE",
+}
+
+
+def _rendered_environments(compose: str, values: dict, tmp_path: Path) -> dict:
+    """``docker compose config`` with only ``values`` configured, delivered the way each file takes them."""
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
+    # Values the other services in these files require before anything renders.
+    env.update({
+        "PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL": "http://adapter.invalid",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN": "fixture",
+        "PANTHEON_PERSONA_SERVICE_TOKEN": "fixture",
+    })
+    if compose in _ENV_FILE:
+        secrets_file = tmp_path / "secrets.env"
+        secrets_file.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+        env[_ENV_FILE[compose]] = str(secrets_file)
+        required = re.findall(r"\$\{([A-Z0-9_]+):\?", (_REPO / compose).read_text())
+        for name in required:
+            env.setdefault(name, "18080" if name.endswith("_PORT") else "/fixture")
+    else:
+        env.update(values)
+    result = subprocess.run(
+        ["docker", "compose", "--profile", "*", "--env-file", "/dev/null", "-f", str(_REPO / compose),
+         "config", "--format", "json"],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    return {name: services[name]["environment"] for name in ("postmortems", "evolution")}
+
+
+@pytest.mark.parametrize("compose", [*_INTERPOLATED, *_ENV_FILE])
+def test_compose_delivers_authorization_settings(compose, tmp_path):
+    values = {name: f"fixture-{name.lower()}" for name in _AUTH_NAMES}
+    values["EVOLUTION_READ_AUTH_TOKEN"] = "fixture-read-token"
+    rendered = _rendered_environments(compose, values, tmp_path)
+    for name in _AUTH_NAMES:
+        assert rendered["postmortems"][name] == values[name]
+    assert rendered["evolution"]["EVOLUTION_READ_AUTH_TOKEN"] == "fixture-read-token"
+    assert rendered["postmortems"]["POSTMORTEMS_READ_AUTH"] == "legacy_anonymous"
+
+
+@pytest.mark.parametrize("compose", [*_INTERPOLATED, *_ENV_FILE])
+def test_compose_without_secrets_opens_nothing(compose, tmp_path, monkeypatch):
+    rendered = _rendered_environments(compose, {}, tmp_path)
+    container = rendered["postmortems"]
+    assert not container.get("PANTHEON_POSTMORTEMS_JWT_SECRET")
+    assert not rendered["evolution"].get("EVOLUTION_READ_AUTH_TOKEN")
+
+    for name in list(os.environ):
+        if name.startswith(("PANTHEON_", "POSTMORTEMS_")):
+            monkeypatch.delenv(name)
+    for name, value in container.items():
+        if name.startswith(("PANTHEON_", "POSTMORTEMS_")) and value is not None:
+            monkeypatch.setenv(name, value)
+    signed = encode_jwt_hs256(
+        {"sub": "x", "roles": ["admin"], "tenant_id": "tenant-a"}, secret="not-the-service-secret"
+    )
+    for token in (signed, "someone:admin"):
+        headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-a"}
+        response = client.get("/api/postmortems", headers=headers)
+        assert response.status_code in (401, 403, 500), response.text

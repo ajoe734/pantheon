@@ -61,7 +61,7 @@
           "kind": "variable",
           "service": "postmortems",
           "value": "legacy_anonymous",
-          "why": "The BFF (ports/lifecycle_telemetry_governance.py) and services/persona/learning_feedback_bridge.py read Postmortems with no bearer today. Without this setting they get 401 as soon as this version is deployed. It keeps anonymous in-cluster reads unscoped, as they are now; it can be removed once those callers send a tenant bearer."
+          "why": "The compose files now default this to legacy_anonymous, so no operator action is needed to keep today's anonymous in-cluster reads. Transitional: remove once the BFF and services/persona/learning_feedback_bridge.py are given POSTMORTEMS_AUTH_TOKEN (their code already sends it, but no compose file passes it) and Postmortems can verify it."
         }
       ],
       "required_for_acceptance_5": [
@@ -84,7 +84,12 @@
           "why": "stamps drafts consumed from resolved incidents, whose delivery is anonymous; unstamped rows stay invisible to tenant-scoped reads"
         }
       ],
-      "delivery_gap": "At this head no compose file passes any of these names into the postmortems or evolution container (docker-compose.yml, docker-compose.control.yml, deploy/staging/docker-compose.staging.yml, deploy/production/docker-compose.prod-control.yml), so setting them on the host or in GitHub has no effect. Those files are outside this task's artifact contract."
+      "compose_delivery": {
+        "dev_and_control": "docker-compose.yml and docker-compose.control.yml interpolate POSTMORTEMS_READ_AUTH (default legacy_anonymous), POSTMORTEMS_DEFAULT_TENANT_ID, PANTHEON_POSTMORTEMS_AUTH_MODE (default strict), JWT_SECRET/ISSUER/AUDIENCE (empty) into postmortems and EVOLUTION_READ_AUTH_TOKEN (empty) into evolution.",
+        "staging_and_production": "postmortems and evolution already load STAGING_SECRETS_ENV_FILE / PROD_SECRETS_ENV_FILE through env_file, so the secret and JWT names reach the containers from that file. They are deliberately not listed under environment: compose gives environment priority, which would replace the file's value with an empty one. Only POSTMORTEMS_READ_AUTH is listed there (default legacy_anonymous); it is set through compose interpolation, not the secrets file. AUTH_MODE unset there stays permissive, which still refuses every bearer without a verified tenant claim.",
+        "correction": "The earlier statement that no compose file delivered these names was wrong for staging and production.",
+        "dev_host": "scripts/deploy_nonprod_vm.sh and nonprod-deploy.yml do not forward these names from the GitHub environment; on the dev host they must be in the host .env that compose reads."
+      }
     }
   },
   "tests": {
@@ -93,7 +98,8 @@
     "postmortems": "services/postmortems/test_main_routes.py (tenant isolation, tenant header on every single-record read, anonymous refusal, legacy shape, refusal of a bearer without a tenant claim, read-only roles cannot write, consume stamp)",
     "capture": "scripts/test_build_research_alpha_owner_export.py (split totals, fail-closed; test_collect_cli_* run the real CLI under python3 -I -B in both --collect-url spellings against loopback Research and Persona owners, with psycopg.connect as the only double on the success path); scripts/test_dev_acceptance_stage.py; scripts/test_acceptance_workflows_truthful.py",
     "evolution": "services/evolution/test_evolution_service.py::test_read_only_token_reads_but_cannot_write_and_must_differ_from_the_write_token",
-    "counterexamples_on_04e41e077f": "The new tests were run against the rejected head's code: 6 CLI, 4 postmortem route, 1 persona directory and 1 research snapshot test failed there; all pass here."
+    "counterexamples_on_04e41e077f": "The new tests were run against the rejected head's code: 6 CLI, 4 postmortem route, 1 persona directory and 1 research snapshot test failed there; all pass here.",
+    "compose_delivery": "services/postmortems/test_main_routes.py::test_compose_delivers_authorization_settings and ::test_compose_without_secrets_opens_nothing (four files, docker compose config only, no service started)"
   },
   "known_limits": [
     "services/incident/test_pg_store_integration.py needs a live Postgres and was not run.",
@@ -119,5 +125,8 @@
     },
     "manifest_sync_required": true
   },
-  "ci_on_04e41e077f": "The one failing check was 'Pantheon canonical review gate' (run 51090306890), which reports the reviewer's reopen decision. Every build and test job on that head succeeded."
+  "verification_after_compose": {
+    "passed": "services/postmortems 89; services/evolution/test_evolution_service.py 205; scripts/test_dev_acceptance_stage.py 454 (385 in a run stopped by the 540s limit, the other 69 in a second run); test_build_research_alpha_owner_export.py 119; test_acceptance_workflows_truthful.py 24; test_dev_deployment_tenant.py 1; test_compose_memory_limits.py 8; test_persona_provisioning_compose_contract.py 14",
+    "failed_same_names_on_origin_dev": "scripts/test_deploy_nonprod_env_parity.py: 3 failed, 13 passed, both here and on an export of origin/dev"
+  }
 }
