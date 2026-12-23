@@ -1,0 +1,132 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+  "manifest_sync_required": true,
+  "storage_manifest_note": "No new store, path or volume, but two runtime budgets change; docs/operations/storage-manifest.json is outside this task's contract, so the entries below are proposals for the single task that registers them.",
+  "product_changes": {
+    "research": {
+      "GET /api/research-orchestrator/tasks": "With a verified bearer + X-Tenant-Id returns only that tenant's stamped tasks; headers X-Total-Count (tenant rows), X-Export-Total-Count (pre-filter source rows), X-Excluded-Unscoped-Count (unstamped rows). Anonymous call keeps the legacy bare list and exposes no counts.",
+      "GET /api/research-orchestrator/runs": "Same contract for the unpaged export read and for verified task_id/status-filtered reads (same tenant scope and totals). A run belongs to its task's tenant (task and query-plan stores); an orphan run, or one stamped differently from its parent, fails the whole read closed (503) instead of shrinking the tenant's count. Unstamped parents' runs are excluded, not rejected. Filtered reads take rows, matches and totals from one run-store snapshot.",
+      "GET /api/research-orchestrator/alpha-replication/entries": "Already tenant-scoped with X-Total-Count; unchanged.",
+      "persona directory": "PersonaDirectorySnapshot.total = independent count of the tenant's own persona records (catalog defaults excluded). An explicit read_store is now honoured through the whole directory read, including ledger-only rows, and a read-only projection no longer asks for the persona write owner."
+    },
+    "postmortems": {
+      "reads": "GET list / by id / operator-payload / by incident: a verified bearer whose own tenant claim covers X-Tenant-Id scopes the read; other tenants' and unstamped legacy rows are invisible (404; null on the by-incident route; absent from the list). Every scoped 200 from these four routes carries the X-Tenant-Id response header, and rows carry tenant_id. The paged list body also carries tenant_id, and X-Total-Count is the tenant total.",
+      "writes_stamp": "POST /api/postmortems stamps the verified writer tenant using write roles only (operator, admin, approver, governance_reviewer, risk_owner, governance_committee, automated_gate, service, deployment_consumer, runtime_writer); viewer/view_only/reviewer tokens read but get 403 on writes. consume-resolved-incident stamps the verified writer or POSTMORTEMS_DEFAULT_TENANT_ID.",
+      "anonymous": "Anonymous reads are refused (401) by default. POSTMORTEMS_READ_AUTH=legacy_anonymous opts a deployment out: all four read routes then answer anonymous callers unscoped, in the pre-scoping shape (no tenant_id key, no X-Tenant-Id header). A bare X-Tenant-Id never scopes or attests anything.",
+      "tenant_claim_required": "A bearer with no tenant claim is refused (403) on reads and writes. Without it, the permissive auth mode an unconfigured service falls back to accepted an unsigned 'actor:role' bearer and trusted whatever X-Tenant-Id the caller typed."
+    },
+    "capture": "scripts/build_research_alpha_owner_export.py --collect-url reads the three Research owner sources over HTTP and the same-tenant persona lineage directory in-process from the same served BFF image (same version, same capture window; independent snapshot total), requires X-Total-Count (tenant rows) and X-Export-Total-Count (source rows, >= tenant rows) separately and fails on missing or contradictory values; token on stdin only. dev_acceptance_stage.py uses it when RESEARCH_ALPHA_OWNER_CAPTURE is unset and the Research read URL and token are configured.",
+    "evolution": "services/evolution/main.py: optional EVOLUTION_READ_AUTH_TOKEN is a second bearer accepted for GET/HEAD only (403 on any other method), same tenant allowlist; it must differ from EVOLUTION_AUTH_TOKEN or the service answers 503. The write token is unchanged.",
+    "capture_persona_directory": "The CLI runs outside the BFF app, so it builds its own read-only persona store (list_personas/get_persona only) from the container's configured Persona owner and reads the durable provisioning ledger. An owner, ledger or configuration failure exits 1 with 'invalid owner capture: persona_directory_unavailable.<ErrorType>' (or persona_directory_not_durable for an in-memory ledger) and prints no export. Opening the ledger store runs its existing idempotent CREATE ... IF NOT EXISTS / CREATE OR REPLACE bootstrap, the same one each BFF start runs; no row is changed. --collect-url URL and --collect-url=URL behave the same."
+  },
+  "operator_required_configuration": {
+    "note": "Names and scopes only. The worker created and printed no credential. All are read-only and tenant-bound; none reuses another service's credential. Set on the GitHub environment dev.",
+    "variables": [
+      {
+        "name": "RESEARCH_ALPHA_OWNER_TENANT_ID",
+        "state": "already set",
+        "scope": "tenant alias the viewer token must belong to"
+      },
+      {
+        "name": "RESEARCH_OWNER_READ_URL",
+        "scope": "Research service base URL reachable from the operator-bff container (http://host:port)"
+      },
+      {
+        "name": "EVOLUTION_RECOUNT_OWNER_URL",
+        "scope": "Evolution service base URL reachable from the runner path used by the recount probe"
+      },
+      {
+        "name": "EVOLUTION_RECOUNT_POSTMORTEMS_URL",
+        "scope": "Postmortems service base URL reachable from the same path"
+      }
+    ],
+    "secrets": [
+      {
+        "name": "RESEARCH_OWNER_READ_TOKEN",
+        "scope": "Research service only: read role on GET tasks, runs and alpha-replication/entries for the single tenant RESEARCH_ALPHA_OWNER_TENANT_ID (viewer or read-only service role; no retry, cancel or write role)"
+      },
+      {
+        "name": "EVOLUTION_RECOUNT_OWNER_TOKEN",
+        "scope": "Evolution service only: the value of EVOLUTION_READ_AUTH_TOKEN (read-only bearer, GET/HEAD only), for the single tenant listed in EVOLUTION_AUTH_ALLOWED_TENANTS (no wildcard); never the write EVOLUTION_AUTH_TOKEN"
+      },
+      {
+        "name": "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN",
+        "scope": "Postmortems service only: bearer valid under PANTHEON_POSTMORTEMS_* auth with a read role (viewer) and a tenant claim naming the same single tenant (a token without one is refused); cannot write"
+      }
+    ],
+    "service_side_settings": {
+      "required_before_or_with_deployment": [
+        {
+          "name": "POSTMORTEMS_READ_AUTH",
+          "kind": "variable",
+          "service": "postmortems",
+          "value": "legacy_anonymous",
+          "why": "The compose files now default this to legacy_anonymous, so no operator action is needed to keep today's anonymous in-cluster reads. Transitional: remove once the BFF and services/persona/learning_feedback_bridge.py are given POSTMORTEMS_AUTH_TOKEN (their code already sends it, but no compose file passes it) and Postmortems can verify it."
+        }
+      ],
+      "required_for_acceptance_5": [
+        {
+          "name": "PANTHEON_POSTMORTEMS_AUTH_MODE / PANTHEON_POSTMORTEMS_JWT_SECRET / PANTHEON_POSTMORTEMS_JWT_ISSUER / PANTHEON_POSTMORTEMS_JWT_AUDIENCE",
+          "kind": "variables, except JWT_SECRET (secret)",
+          "service": "postmortems",
+          "why": "strict mode; the service cannot verify EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN without them"
+        },
+        {
+          "name": "EVOLUTION_READ_AUTH_TOKEN",
+          "kind": "secret",
+          "service": "evolution",
+          "why": "read-only bearer, GET/HEAD only; must differ from EVOLUTION_AUTH_TOKEN"
+        },
+        {
+          "name": "POSTMORTEMS_DEFAULT_TENANT_ID",
+          "kind": "variable",
+          "service": "postmortems",
+          "why": "stamps drafts consumed from resolved incidents, whose delivery is anonymous; unstamped rows stay invisible to tenant-scoped reads"
+        }
+      ],
+      "compose_delivery": {
+        "dev_and_control": "docker-compose.yml and docker-compose.control.yml interpolate POSTMORTEMS_READ_AUTH (default legacy_anonymous), POSTMORTEMS_DEFAULT_TENANT_ID, PANTHEON_POSTMORTEMS_AUTH_MODE (default strict), JWT_SECRET/ISSUER/AUDIENCE (empty) into postmortems and EVOLUTION_READ_AUTH_TOKEN (empty) into evolution.",
+        "staging_and_production": "postmortems and evolution already load STAGING_SECRETS_ENV_FILE / PROD_SECRETS_ENV_FILE through env_file, so the secret and JWT names reach the containers from that file. They are deliberately not listed under environment: compose gives environment priority, which would replace the file's value with an empty one. Only POSTMORTEMS_READ_AUTH is listed there (default legacy_anonymous); it is set through compose interpolation, not the secrets file. AUTH_MODE unset there stays permissive, which still refuses every bearer without a verified tenant claim.",
+        "correction": "The earlier statement that no compose file delivered these names was wrong for staging and production.",
+        "dev_host": "scripts/deploy_nonprod_vm.sh and nonprod-deploy.yml do not forward these names from the GitHub environment; on the dev host they must be in the host .env that compose reads."
+      }
+    }
+  },
+  "tests": {
+    "research": "services/research/tests/test_research_orchestrator_http_service.py::test_tenant_scoped_task_and_run_reads_carry_independent_totals (totals, filtered reads, orphan run)",
+    "persona_total": "services/control-plane/bff/tests/test_persona_directory_ledger_reuse.py::test_explicit_read_store_projects_ledger_rows_without_a_composed_service",
+    "postmortems": "services/postmortems/test_main_routes.py (tenant isolation, tenant header on every single-record read, anonymous refusal, legacy shape, refusal of a bearer without a tenant claim, read-only roles cannot write, consume stamp)",
+    "capture": "scripts/test_build_research_alpha_owner_export.py (split totals, fail-closed; test_collect_cli_* run the real CLI under python3 -I -B in both --collect-url spellings against loopback Research and Persona owners, with psycopg.connect as the only double on the success path); scripts/test_dev_acceptance_stage.py; scripts/test_acceptance_workflows_truthful.py",
+    "evolution": "services/evolution/test_evolution_service.py::test_read_only_token_reads_but_cannot_write_and_must_differ_from_the_write_token",
+    "counterexamples_on_04e41e077f": "The new tests were run against the rejected head's code: 6 CLI, 4 postmortem route, 1 persona directory and 1 research snapshot test failed there; all pass here.",
+    "compose_delivery": "services/postmortems/test_main_routes.py::test_compose_delivers_authorization_settings and ::test_compose_without_secrets_opens_nothing (four files, docker compose config only, no service started)"
+  },
+  "known_limits": [
+    "services/incident/test_pg_store_integration.py needs a live Postgres and was not run.",
+    "services/postmortems/conftest.py sets POSTMORTEMS_READ_AUTH=legacy_anonymous by default for the older route tests, which read anonymously; the tenant tests remove it to exercise the secure default. test_evochain_003_full_chain.py and test_evochain_003_http_chain.py set it themselves (PR #9146).",
+    "RC2 evolution/research register row was not edited (docs/operations/problem-register.md is outside the scoped artifacts).",
+    "Acceptance 5 (hosted evolution-research-owner-readback green) is for the coordinator after operator configuration and deployment.",
+    "BFF tests that read the Postmortems owner anonymously (test_postmortem_owner_read.py autouse, test_bff_b3_evolution_journal.py, test_lifecycle_telemetry_governance_ports.py) set POSTMORTEMS_READ_AUTH=legacy_anonymous, matching how the BFF calls it in production; see operator_required_configuration.service_side_settings.",
+    "The capture's success path against a live Postgres ledger was not run; it is covered with a SQL double, and the unreachable-database path with a real psycopg connection."
+  ],
+  "runtime_budget": {
+    "scheduled_collection": {
+      "trigger": "Dev State Probes workflow evolution-research-owner-readback (scheduled and dispatch), one collection per run, never concurrent with itself",
+      "reads_per_run": "3 Research HTTP GETs (tasks, runs, alpha-replication/entries) + 1 in-process persona directory snapshot for the tenant",
+      "bounds": "each GET <= 30s and <= 64 MiB body; whole builder exec <= 45s; stdout export <= 8 MiB; nothing is written to disk and the token is stdin-only",
+      "persisted_output": "none (stdout of the stage only); evidence of the run is the existing probe artifact",
+      "manifest_proposal": "register the owner collection as a read-only, non-persisting consumer of research tasks/runs/entries and persona records (no new writer, no retention)"
+    },
+    "persisted_tenant_field": {
+      "store": "postmortem / incident case JSON and the Postgres incident index",
+      "change": "one optional tenant_id string per postmortem record (<= 128 chars, identifier charset); Postgres index gains one nullable tenant_id column in the existing field tuple",
+      "growth": "<= ~130 bytes per postmortem; no new rows, no new files, existing retention applies",
+      "manifest_proposal": "extend the existing postmortem store entry's field list with tenant_id; no budget increase beyond the per-record bytes"
+    },
+    "manifest_sync_required": true
+  },
+  "verification_after_compose": {
+    "passed": "services/postmortems 89; services/evolution/test_evolution_service.py 205; scripts/test_dev_acceptance_stage.py 454 (385 in a run stopped by the 540s limit, the other 69 in a second run); test_build_research_alpha_owner_export.py 119; test_acceptance_workflows_truthful.py 24; test_dev_deployment_tenant.py 1; test_compose_memory_limits.py 8; test_persona_provisioning_compose_contract.py 14",
+    "failed_same_names_on_origin_dev": "scripts/test_deploy_nonprod_env_parity.py: 3 failed, 13 passed, both here and on an export of origin/dev"
+  }
+}

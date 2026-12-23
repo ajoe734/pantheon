@@ -369,6 +369,10 @@ class Postmortem:
     published_event_id: Optional[str] = None
     linked_evolution_decision_id: Optional[str] = None  # set after EVO-003
 
+    # Owning tenant, stamped at write time from the verified caller. Records written before
+    # tenant stamping carry None and are never returned by a tenant-scoped read.
+    tenant_id: Optional[str] = None
+
     def __post_init__(self) -> None:
         try:
             PostmortemStatus(self.status)
@@ -587,8 +591,11 @@ def page_postmortem_index(
     hide_infrastructure: bool = True,
     offset: int = 0,
     limit: Optional[int] = None,
+    tenant_id: Optional[str] = None,
 ) -> tuple:
     """Filter, count and page narrow postmortem index rows (dicts).
+
+    With ``tenant_id`` only rows stamped with exactly that tenant are visible (unstamped rows never are).
 
     Returns ``(page_rows, total, hidden_infrastructure_count)`` where ``total``
     counts the visible rows exactly. Rows only need the fields the filters and
@@ -598,6 +605,8 @@ def page_postmortem_index(
     visible: list = []
     hidden = 0
     for row in index_rows:
+        if tenant_id is not None and row.get("tenant_id") != tenant_id:
+            continue
         if incident_id and row.get("incident_id") != incident_id:
             continue
         if binding_id and row.get("binding_id") != binding_id:
@@ -1879,6 +1888,7 @@ class IncidentStore:
         offset: int = 0,
         limit: Optional[int] = None,
         q_sql_needle: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> tuple:
         """``(page_postmortems, total, hidden_infrastructure_count)``, exact."""
         self._refresh_from_disk()
@@ -1888,6 +1898,7 @@ class IncidentStore:
         page, total, hidden = page_postmortem_index(
             rows, incident_id=incident_id, binding_id=binding_id, statuses=statuses,
             hide_infrastructure=hide_infrastructure, offset=offset, limit=limit,
+            tenant_id=tenant_id,
         )
         return [self._postmortems[r["postmortem_id"]] for r in page], total, hidden
 

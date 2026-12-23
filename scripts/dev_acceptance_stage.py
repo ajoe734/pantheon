@@ -221,8 +221,12 @@ OWNER_INPUTS = ("RESEARCH_ALPHA_OWNER_EXPORT", "EVOLUTION_RECOUNT_OWNER_URL",
                 "EVOLUTION_RECOUNT_OWNER_TOKEN", "EVOLUTION_RECOUNT_POSTMORTEMS_URL",
                 "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN")
 OWNER_CAPTURE = "RESEARCH_ALPHA_OWNER_CAPTURE"
+# Repo-controlled capture: the served builder reads the Research owner API itself with this dedicated,
+# Research-only, tenant-bound read-only credential (never another service's token). No capture file exists.
+OWNER_READ_URL = "RESEARCH_OWNER_READ_URL"
+OWNER_READ_TOKEN = "RESEARCH_OWNER_READ_TOKEN"
 OWNER_TENANT = "RESEARCH_ALPHA_OWNER_TENANT_ID"
-PRIVATE_INPUTS = {*OWNER_INPUTS, PERSONA_IDS, OWNER_CAPTURE, OWNER_TENANT}
+PRIVATE_INPUTS = {*OWNER_INPUTS, PERSONA_IDS, OWNER_CAPTURE, OWNER_TENANT, OWNER_READ_URL, OWNER_READ_TOKEN}
 
 
 def redact(text: str, env: dict) -> str:
@@ -683,9 +687,16 @@ def _research_export(env, identity, transport):
     """Reduce the protected VM capture inside the served BFF image. Never log either stream."""
     path = env.get(OWNER_CAPTURE, "")
     tenant = env.get(OWNER_TENANT, "")
-    if not path or not tenant:
+    read_url = env.get(OWNER_READ_URL, "").strip()
+    read_token = env.get(OWNER_READ_TOKEN, "").strip()
+    collect = not path and bool(read_url and read_token)
+    if not (path or collect) or not tenant:
         return None, "owner_capture_unconfigured"
-    if not (re.fullmatch(r"/[A-Za-z0-9_./-]+\.json", path) and OWNER_RE.fullmatch(tenant)):
+    if collect:
+        if not (re.fullmatch(r"https?://[A-Za-z0-9_.-]+(:[0-9]{1,5})?", read_url.rstrip("/"))
+                and OWNER_RE.fullmatch(tenant)):
+            return None, "owner_capture_invalid"
+    elif not (re.fullmatch(r"/[A-Za-z0-9_./-]+\.json", path) and OWNER_RE.fullmatch(tenant)):
         return None, "owner_capture_invalid"
     # The existing viewer establishes only the comparison tenant. No viewer
     # token or projection goes to the builder or supplies any owner field.
@@ -697,22 +708,27 @@ def _research_export(env, identity, transport):
             return None, "owner_tenant_mismatch"
     except Exception:
         return None, "owner_tenant_unverified"
-    command = build_container_remote_command(
-        "operator-bff", timeout=45,
-        exec_argv=["python3", "-I", "-B", "/workspace/scripts/build_research_alpha_owner_export.py",
-                   "--authorized", "--tenant-id", tenant, "--served-pair",
-                   identity["backend_sha"], identity["frontend_sha"]],
-    )
-    # Accept only a private regular file owned by the pinned deployment user.
-    # Redirect on the host so even unscoped owner rows never reach the runner.
-    command = (
-        'IFS= read -r file && [ -f "$file" ] && [ -O "$file" ] && '
-        '[ "$(realpath -e -- "$file")" = "$file" ] || exit 1; '
-        'case "$(stat -c %a -- "$file")" in 400|600) ;; *) exit 1 ;; esac; '
-        + command + ' < "$file"'
-    )
+    argv = ["python3", "-I", "-B", "/workspace/scripts/build_research_alpha_owner_export.py",
+            "--authorized", "--tenant-id", tenant, "--served-pair",
+            identity["backend_sha"], identity["frontend_sha"]]
+    if collect:
+        # The read token travels only on stdin, never in a command line or the remote environment.
+        command = build_container_remote_command(
+            "operator-bff", timeout=45, exec_argv=argv + ["--collect-url", read_url.rstrip("/")])
+        stdin_text = read_token + "\n"
+    else:
+        command = build_container_remote_command("operator-bff", timeout=45, exec_argv=argv)
+        # Accept only a private regular file owned by the pinned deployment user.
+        # Redirect on the host so even unscoped owner rows never reach the runner.
+        command = (
+            'IFS= read -r file && [ -f "$file" ] && [ -O "$file" ] && '
+            '[ "$(realpath -e -- "$file")" = "$file" ] || exit 1; '
+            'case "$(stat -c %a -- "$file")" in 400|600) ;; *) exit 1 ;; esac; '
+            + command + ' < "$file"'
+        )
+        stdin_text = path + "\n"
     try:
-        code, output, _ = transport(command, stdin_text=path + "\n", env=_ssh_transport_env(env), timeout=45)
+        code, output, _ = transport(command, stdin_text=stdin_text, env=_ssh_transport_env(env), timeout=45)
         if not code and 0 < len(output.encode()) <= 8 * 1024 * 1024:
             sections = json.loads(output)
             if (isinstance(sections, dict) and {"tasks", "runs", "entries"} <= sections.keys()
@@ -1350,7 +1366,7 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
         if reason:
             return {}, None, reason
         export, reason = _research_export(owner_env, identity, container_transport)
-        if owner_env.get(OWNER_CAPTURE) and owner_env.get(OWNER_TENANT):
+        if (owner_env.get(OWNER_CAPTURE) or owner_env.get(OWNER_READ_URL)) and owner_env.get(OWNER_TENANT):
             pair_error = owner_pair_error()
             if pair_error:
                 return {}, None, pair_error

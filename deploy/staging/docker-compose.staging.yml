@@ -431,6 +431,13 @@ services:
       PANTHEON_TELEMETRY_URL: http://telemetry:8083
       EVOLUTION_URL: http://evolution:8093
       POSTMORTEM_STORE_BACKEND: postgres
+      # TRANSITIONAL: legacy_anonymous only keeps today's anonymous in-cluster reads.
+      # Remove once the BFF and learning_feedback_bridge have POSTMORTEMS_AUTH_TOKEN
+      # and this service can verify it (PANTHEON_POSTMORTEMS_* from the secrets env file).
+      POSTMORTEMS_READ_AUTH: ${POSTMORTEMS_READ_AUTH:-legacy_anonymous}
+      # POSTMORTEMS_DEFAULT_TENANT_ID and PANTHEON_POSTMORTEMS_AUTH_MODE/JWT_SECRET/
+      # JWT_ISSUER/JWT_AUDIENCE arrive from the secrets env file (env_file). Do not list
+      # them here: `environment` would override the file, with "" when unset.
     volumes:
       - ${STAGING_DATA_MOUNT:?staging data disk mount required}/product/incidents:/data/incidents
     depends_on:
@@ -456,6 +463,8 @@ services:
       EVOLUTION_STORE_BACKEND: postgres
       EVOLUTION_PROGRAM_STORE_BACKEND: postgres
       EVOLUTION_AUTH_MODE: token
+      # EVOLUTION_READ_AUTH_TOKEN (optional, GET/HEAD only) arrives from the secrets env
+      # file (env_file). Listing it here would override the file.
       EVOLUTION_AUTH_ALLOWED_TENANTS: ${STAGING_TENANT_ID:?staging tenant id required}
       EVOLUTION_DEFAULT_TENANT_ID: ${STAGING_TENANT_ID:?staging tenant id required}
       INCIDENT_STORE_BACKEND: postgres
