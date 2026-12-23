@@ -278,13 +278,18 @@ def test_blocker_beyond_whole_bound_fails_closed_then_repairs(
 
 
 def _bootstrap_release_after_old_cutoff(dsn: str, schema: str) -> None:
-    """Budget 8 s, lock_timeout 3 s: blocker ends at ~6.5 s, past the old 5 s SQL cutoff."""
+    """Budget 50 s, lock_timeout 25 s: blocker ends past the old 25 s SQL cutoff.
+
+    The old cutoff was budget - min(lock_timeout, budget / 2), so never before half the
+    budget. Holding 25.5 s from the first observed wait is past it, and leaves about 24 s
+    (less the time taken to reach that wait) to finish every index on a loaded host.
+    """
     store = ProjectionStore(
         dsn,
         schema=schema,
         bootstrap=False,
-        migration_statement_timeout_seconds=8,
-        migration_lock_timeout_seconds=3,
+        migration_statement_timeout_seconds=50,
+        migration_lock_timeout_seconds=25,
     )
     blocker = _OldSnapshot(dsn, schema)
     errors: list[BaseException] = []
@@ -292,7 +297,7 @@ def _bootstrap_release_after_old_cutoff(dsn: str, schema: str) -> None:
     worker.start()
     try:
         _wait_until_waiting(dsn)
-        time.sleep(6.5)
+        time.sleep(25.5)
         assert worker.is_alive(), errors
     finally:
         blocker.release()
