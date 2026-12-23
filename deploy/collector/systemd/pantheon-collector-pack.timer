@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Pantheon Collector Market Bundle Packer Timer (one hour after the pruner)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+Unit=pantheon-collector-pack.service
+
+[Install]
+WantedBy=timers.target

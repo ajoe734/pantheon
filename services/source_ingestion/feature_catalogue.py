@@ -470,6 +470,45 @@ def _row_value(spec: DatasetSpec, field: CatalogueField, row: Mapping[str, Any])
     return _number(row.get(field.source_field))
 
 
+# The collector's TWSE T86 rows name the same measures differently from the official-adapter rows.
+_COLLECTOR_FLOW_FIELDS = {
+    "foreign_net": "foreign_net_shares",
+    "investment_trust_net": "investment_trust_net_shares",
+    "dealer_net": "dealer_net_shares",
+    "total_net": "total_institutional_net_shares",
+}
+# TWSE produces T86 including block trades at 20:00 Taipei (the 18:00 file excludes them).
+_COLLECTOR_FLOW_HOUR = 20
+
+
+def is_collector_flow_row(dataset: str, row: Mapping[str, Any]) -> bool:
+    """True for a per-symbol institutional-flow row in the collector format (``trade_date``, ``*_net_shares``)."""
+    return (dataset in ("tw_institutional_flows", "tpex_institutional_flows")
+            and not row.get("date") and bool(row.get("trade_date"))
+            and any(name in row for name in _COLLECTOR_FLOW_FIELDS.values()))
+
+
+def _collector_flow_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The collector row under the catalogue's names; a value or a venue it does not state stays absent."""
+    day = str(row["trade_date"])
+    try:
+        valid = date.fromisoformat(day).isoformat() == day
+    except ValueError:
+        valid = False
+    if not valid:
+        raise FeatureCatalogueError(f"invalid trade_date: {day!r}")
+    out = {**row, "date": day}
+    for name, collector_name in _COLLECTOR_FLOW_FIELDS.items():
+        if out.get(name) is None:
+            out[name] = row.get(collector_name)
+    venue = str(row.get("venue") or row.get("exchange") or "").upper()
+    if venue in ("TWSE", "TPEX"):
+        out["venue"] = venue
+        if not row.get("symbol_canonical") and row.get("symbol"):
+            out["symbol_canonical"] = f"{str(row['symbol']).strip().upper()}.{venue}"
+    return out
+
+
 def observations_from_row(
     dataset: str,
     row: Mapping[str, Any],
@@ -484,6 +523,9 @@ def observations_from_row(
     spec = get_dataset_spec(dataset)
     if dataset in MARKET_CHIP_DATASETS:
         raise FeatureCatalogueError("market chip observations require market_chip_observations completeness checks")
+    collector_flow = is_collector_flow_row(dataset, row)
+    if collector_flow:
+        row = _collector_flow_row(row)
     if spec.venue and str(row.get("venue") or "").upper() != spec.venue.upper():
         return []
     if row.get("dataset") not in (None, spec.normalized_dataset, dataset):
@@ -520,7 +562,7 @@ def observations_from_row(
         if isinstance(row_lag, int) and not isinstance(row_lag, bool) and row_lag > lag:
             lag = row_lag
         avail = parse_time(avail_raw) if (avail_raw and len(str(avail_raw)) > 10) else None
-        floor = parse_time(default_available_time(event_date, lag))
+        floor = parse_time(default_available_time(event_date, lag, hour=_COLLECTOR_FLOW_HOUR if collector_flow else 18))
         statutory = statutory_available_time(dataset, event_date)
         if statutory is not None and statutory > floor:
             floor = statutory
@@ -533,7 +575,7 @@ def observations_from_row(
                 "field": f.field,
                 "entity": entity,
                 "event_time": event_date,
-                "available_time": avail.isoformat().replace("+00:00", "Z") if dataset == "tw_industry_classification" else iso_utc(avail),
+                "available_time": avail.isoformat().replace("+00:00", "Z") if collector_flow or dataset == "tw_industry_classification" else iso_utc(avail),
                 "ingest_time": str(ingest),
                 "availability_lag_days": lag,
                 "value": value,

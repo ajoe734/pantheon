@@ -1,0 +1,67 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV-3",
+  "development_for": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+  "previous_delivery": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV-2 (merge 0df5c12b29)",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "development_base_commit": "0df5c12b29",
+  "code_commit": "128b516d58 (on dev ec7db5e3a4)",
+  "hosted_writes": false,
+  "network_fetches_of_source": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": false,
+  "manifest_note": "Nothing registers or runs this class, so nothing new is written.",
+  "change": {
+    "where": "deploy/collector/collector_stack/spiders.py parse_tpex_institutional_payload",
+    "foreign_net_shares": {"before": "column 10, 外資及陸資 (includes foreign dealers)", "after": "column 4, 外資及陸資(不含外資自營商)"},
+    "foreign_dealer_net_shares": {"before": "not stored", "after": "column 7, 外資自營商"},
+    "unchanged": "investment_trust_net_shares (13), dealer_net_shares (22), total_institutional_net_shares (23)",
+    "result": "foreign + investment trust + dealer = total. foreign_dealer_net_shares is already inside the dealer figure and must not be added again.",
+    "collected_item": "collect needed no change: the new field reaches metrics through its _net_shares suffix and extra_fields through the row. The foreign figure in the summary text uses the new definition; the text does not print the foreign-dealer figure.",
+    "supersedes": "The foreign_net_shares column mapping and the matching limit recorded in the DEV-2 evidence"
+  },
+  "tests": [
+    {
+      "when": "new tests on the parser of 0df5c12b29",
+      "command": "cd deploy/collector && python -m pytest -q tests/test_tpex_institutional_history.py",
+      "result": "4 failed, 51 passed. The case with foreign-dealer and dealer trades failed on the value: 7581671 instead of 7579671. The page passed its own sum checks."
+    },
+    {
+      "when": "after the change, on the tree with dev ec7db5e3a4",
+      "command": "cd deploy/collector && python -m pytest -q tests/test_tpex_institutional_history.py",
+      "result": "55 passed"
+    },
+    {
+      "when": "after the change, on the tree with dev ec7db5e3a4",
+      "command": "cd deploy/collector && python -m pytest -q tests",
+      "result": "560 passed, 6 skipped"
+    }
+  ],
+  "test_changes": {
+    "rewritten": "test_foreign_dealer_shares_count_as_foreign_but_not_in_the_total is now test_foreign_net_excludes_foreign_dealer_shares_which_are_kept_apart: foreign -45000 -> -47000, foreign dealer 2000",
+    "added": [
+      "test_foreign_trust_and_dealer_add_up_to_the_total_with_foreign_dealer_trades",
+      "test_item_carries_foreign_dealer_shares_apart_from_foreign"
+    ],
+    "official_rows": "The seven rows and their expected values are unchanged; one assertion was added that their foreign-dealer figure is 0. No rejection test was changed.",
+    "altered_sample": "The non-zero case is an altered 3105 row and says so. No official row read so far has foreign-dealer trades."
+  },
+  "remaining_findings": [
+    "TWSE T86 is unchanged: TwseT86DailySpider (spiders.py, foreign_primary + foreign_dealer) stores foreign_net_shares including foreign dealers when it reads the official T86 columns. The same field therefore differs between TWSE and TPEx on rows with foreign-dealer trades.",
+    "services/source_ingestion/connectors/taiwan_official.py reads the figure without foreign dealers for T86 columns, the definition used here."
+  ],
+  "handoff_to_original_task": {
+    "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+    "resume_from": "the dev merge commit of this task's PR, once the original task's two prerequisites are done",
+    "remaining_work": "source registration, available-time wiring and documents. Wiring positions are listed in the DEV-2 evidence.",
+    "collector_bundle": "services/source_ingestion/connectors/collector_bundle.py lists the kept market fields by name in two places (lines 2489 and 2555 at ec7db5e3a4). foreign_dealer_net_shares is in neither. Decide there whether to keep it; if so, add it to both.",
+    "merge_sha": "Not known before the merge. The owner records it with the test results in the done message, because a commit after approval would void the review."
+  },
+  "untouched": [
+    "fetch-policy.json", "backfill.py", "collector_bundle.py", "README.md", "storage-manifest.json",
+    "real_parsers.py", "TwseT86DailySpider", "the original task and its candidate"
+  ]
+}

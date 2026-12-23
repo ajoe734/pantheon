@@ -27,8 +27,16 @@
         @allowed_paths path /status.json /bundles/*
         handle @allowed_paths {
             root * /srv/collector
-            file_server {
-                hide .*
+            route {
+                file_server {
+                    hide .*
+                    pass_thru
+                }
+                # No loose file: an old market bundle keeps its raw files in raw.zip, which only bundle-reader can
+                # read. The loose file is tried first, so a file being packed right now is found in one of the two.
+                @raw_file path_regexp ^/bundles/[^/.][^/]*/[^/.][^/]*/[^/.][^/]*/raw/[^/.][^/]*$
+                reverse_proxy @raw_file bundle-reader:8081
+                error 404
             }
         }
 

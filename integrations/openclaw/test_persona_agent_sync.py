@@ -1500,3 +1500,135 @@ def test_chain_reconcile_keeps_the_tool_profile_revision_readback(tmp_path, monk
     after = sync.readback_agent_tool_profile(runner, "persona-crypto")
     assert before["profile_revision"] and after["profile_revision"] == before["profile_revision"]
     assert after == before and sidecar.read_bytes() == before_sidecar
+
+
+V3_PID = sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS[0]
+V3_PERSONA = {"persona_id": V3_PID, "name": "Cohort", "mandate": "TW equity"}
+V2_PERSONA = {"persona_id": "persona-other-v2", "name": "Other", "mandate": "TW equity"}
+
+
+@_pytest_chain.fixture
+def grant_gateway(tmp_path, monkeypatch):
+    """Fake gateway with every agents.list write counted."""
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
+    state: Dict[str, Any] = {"agents": [{"id": "main"}], "writes": 0}
+
+    def runner(args: List[str]):
+        if args[:3] == ["openclaw", "agents", "add"]:
+            state["agents"].append({"id": args[3], "model": "gw-a/one"})
+        elif args[:3] == ["openclaw", "agents", "list"] or args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            return _cp(json.dumps(state["agents"]))
+        elif args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps({"primary": "gw-a/one", "fallbacks": []}))
+        elif args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return _cp(json.dumps({"gw-a/one": {"agentRuntime": {"id": "openclaw"}}}))
+        elif args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            state["agents"] = json.loads(args[4])
+            state["writes"] += 1
+        return _cp("{}")
+
+    def ensure(persona, policy=None, scope="ordinary"):
+        report = sync.sync_persona_agents(
+            [persona], runner=runner, soul_writer=lambda *_: None,
+            runtime_policy=policy or sync.persona_agent_runtime_policy(), profile_scope=scope,
+        )
+        assert not report.failed, report.failed
+        return next(a for a in state["agents"] if a["id"] == persona["persona_id"])
+
+    state["runner"], state["ensure"] = runner, ensure
+    return state
+
+
+def _verified_sync(gateway, persona, profile, revision):
+    receipt = sync.sync_and_verify_persona_tool_profile(
+        persona, tool_profile=profile, expected_revision=revision, tenant_id="tenant-alpha",
+        runner=gateway["runner"], soul_writer=lambda *_: None,
+    )
+    return receipt, next(a for a in gateway["agents"] if a["id"] == persona["persona_id"])
+
+
+def test_new_v3_agent_may_spawn_only_its_own_research_child(grant_gateway):
+    entry = grant_gateway["ensure"](V3_PERSONA)
+    assert "sessions_spawn" in entry["tools"]["allow"]
+    assert entry["subagents"] == {"allowAgents": [f"{V3_PID}-research-child"]}
+    writes = grant_gateway["writes"]
+    assert grant_gateway["ensure"](V3_PERSONA) == entry
+    assert grant_gateway["writes"] == writes
+
+
+@_pytest_chain.mark.parametrize("stale", [
+    None, {}, {"allowAgents": []}, {"allowAgents": ["*"]}, {"allowAgents": ["persona-x-research-child"]},
+    {"allowAgents": [f"{V3_PID}-research-child", "main"]},
+])
+def test_existing_v3_agent_converges_in_one_sync(grant_gateway, stale):
+    """Only ``subagents`` is off, so the write has to come from that field alone."""
+    entry = grant_gateway["ensure"](V3_PERSONA)
+    entry.pop("subagents", None)
+    if stale is not None:
+        entry["subagents"] = {**stale, "thinking": "low"}
+    kept = {"thinking": "low"} if stale is not None else {}
+    writes = grant_gateway["writes"]
+    for _ in range(2):
+        entry = grant_gateway["ensure"](V3_PERSONA)
+        assert entry["subagents"] == {**kept, "allowAgents": [f"{V3_PID}-research-child"]}
+        assert grant_gateway["writes"] == writes + 1
+
+
+@_pytest_chain.mark.parametrize("others", [{}, {"requireAgentId": True, "thinking": "low"}])
+def test_v3_rollback_removes_only_the_grant(grant_gateway, monkeypatch, others):
+    entry = grant_gateway["ensure"](V3_PERSONA)
+    entry["subagents"] = {**entry.get("subagents", {}), "allowAgents": [f"{V3_PID}-research-child"], **others}
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    writes = grant_gateway["writes"]
+    for _ in range(2):
+        entry = grant_gateway["ensure"](V3_PERSONA)
+        assert "sessions_spawn" not in entry["tools"]["allow"]
+        assert entry.get("subagents", {}) == others
+        assert grant_gateway["writes"] == writes + 1
+
+
+def test_v2_persona_loses_a_stray_grant_and_other_agents_are_left_alone(grant_gateway):
+    grant_gateway["ensure"](V2_PERSONA)["subagents"] = {"allowAgents": ["*"]}
+    grant_gateway["agents"][0]["subagents"] = {"allowAgents": ["helper"]}
+    assert "subagents" not in grant_gateway["ensure"](V2_PERSONA)
+    assert grant_gateway["agents"][0]["subagents"] == {"allowAgents": ["helper"]}
+
+
+@_pytest_chain.mark.parametrize("scope, policy", [
+    ("research_readonly", sync.persona_research_readonly_runtime_policy()),
+    ("research_child", sync.persona_research_child_runtime_policy()),
+    # The scope alone withholds the grant, even if such a policy ever carried the tool.
+    ("research_child", {"tools": {"allow": ["sessions_spawn"], "deny": []}}),
+])
+def test_research_scopes_never_hold_the_grant(grant_gateway, scope, policy):
+    assert "subagents" not in grant_gateway["ensure"](V2_PERSONA, policy, scope)
+    grant_gateway["agents"][-1]["subagents"] = {"allowAgents": ["*"], "thinking": "low"}
+    assert grant_gateway["ensure"](V2_PERSONA, policy, scope)["subagents"] == {"thinking": "low"}
+
+
+def test_verified_profile_sync_grants_and_revokes_without_moving_digests(grant_gateway):
+    granted = sync.build_governed_persona_tool_profile(extra_granted_tools=["sessions_spawn"])
+    receipt, entry = _verified_sync(grant_gateway, V2_PERSONA, granted, "ptp-persona-other-v2-r2:aa")
+    assert entry["subagents"] == {"allowAgents": ["persona-other-v2-research-child"]}
+
+    # The grant is not part of the tool profile: digest, revision and sidecar stay those of the tools.
+    assert receipt["config_digest"] == sync.persona_tool_profile_config_digest(granted)
+    assert receipt["profile_revision"] == "ptp-persona-other-v2-r2:aa"
+    assert sync.load_governance_metadata()["agents"]["persona-other-v2"] == {
+        "profile_revision": "ptp-persona-other-v2-r2:aa", "tenant_id": "tenant-alpha", "pantheon_tool_grants": {},
+        "openclaw_tools_digest": sync.openclaw_tools_digest(sync.deny_tool_search_controls(granted)),
+        "tool_search": None,
+    }
+
+    entry["subagents"]["thinking"] = "low"
+    denied = {**granted, "deny": [*granted["deny"], "sessions_spawn"]}
+    _, entry = _verified_sync(grant_gateway, V2_PERSONA, denied, "ptp-persona-other-v2-r3:bb")
+    assert entry["subagents"] == {"thinking": "low"}
+
+    _, entry = _verified_sync(grant_gateway, V2_PERSONA, granted, "ptp-persona-other-v2-r4:cc")
+    assert entry["subagents"] == {"thinking": "low", "allowAgents": ["persona-other-v2-research-child"]}
+    revoked = sync.build_governed_persona_tool_profile()
+    _, entry = _verified_sync(grant_gateway, V2_PERSONA, revoked, "ptp-persona-other-v2-r5:dd")
+    assert entry["subagents"] == {"thinking": "low"}
