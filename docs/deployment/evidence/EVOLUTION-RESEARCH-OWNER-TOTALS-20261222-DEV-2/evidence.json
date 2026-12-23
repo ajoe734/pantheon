@@ -1,0 +1,53 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222-DEV-2",
+  "parent_task": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+  "base": "9803752d90d5c9775851dd27980d550b0b75e508",
+  "contract_source": {
+    "pr": 9144,
+    "head": "15051d2f2d26737fb20b9deaffd1528e92622d8f",
+    "access": "read only; that branch was neither changed nor pushed",
+    "read_contract": "services/postmortems/main.py read_tenant: Authorization 'Bearer <token>' and X-Tenant-Id. No bearer: 401 unless POSTMORTEMS_READ_AUTH=legacy_anonymous. Bearer without X-Tenant-Id: 400. Tenant not in the bearer's claims, or a bearer without a tenant claim: 403. Another tenant's record: 404."
+  },
+  "changes": {
+    "bff": "DomainIncidentPort._postmortems_http_json (list, detail, by-incident) adds Authorization and X-Tenant-Id when POSTMORTEMS_AUTH_TOKEN is configured.",
+    "bridge": "learning_feedback_bridge adds the same headers to GET /api/postmortems?status=published.",
+    "no_credential": "Neither header is sent; the request is the same as before this change.",
+    "malformed_credential": "A credential with whitespace, control or non-ASCII characters is refused before sending with a message that does not contain it (http.client would echo the header value)."
+  },
+  "caller_variables": {
+    "note": "Names and scope only. No credential was created. PR #9144 defines no variable name for these two callers, so POSTMORTEMS_AUTH_TOKEN is named here after EVOLUTION_AUTH_TOKEN.",
+    "bff": [
+      {"name": "POSTMORTEMS_AUTH_TOKEN (or POSTMORTEMS_AUTH_TOKEN_FILE)", "kind": "secret", "scope": "Postmortems service only; read role (viewer), GET list and detail; tenant claim naming the BFF's configured tenant; cannot write"},
+      {"name": "PANTHEON_BFF_TENANT_ID, then PANTHEON_BFF_DEFAULT_TENANT_ID, then PANTHEON_TENANT_ID", "kind": "existing variable", "scope": "trusted deployment tenant sent as X-Tenant-Id; no hard-coded default"}
+    ],
+    "learning_feedback_bridge": [
+      {"name": "POSTMORTEMS_AUTH_TOKEN (or POSTMORTEMS_AUTH_TOKEN_FILE)", "kind": "secret", "scope": "Postmortems service only; read role (viewer), GET published list; tenant claim naming POSTMORTEMS_DEFAULT_TENANT_ID; cannot write"},
+      {"name": "POSTMORTEMS_DEFAULT_TENANT_ID", "kind": "variable", "scope": "tenant sent as X-Tenant-Id; same name PR #9144 uses in the Postmortems service for its default tenant"}
+    ],
+    "file_variant": "POSTMORTEMS_AUTH_TOKEN_FILE uses the existing services/service_token_file.py helper: mode 0600 or stricter, read per request, and a missing file fails the read instead of falling back to the environment value."
+  },
+  "verification": {
+    "new_tests": {
+      "files": ["services/control-plane/bff/tests/test_postmortem_owner_auth_headers.py", "services/persona/test_learning_feedback_bridge_postmortem_auth.py"],
+      "before_change": "16 failed, 8 passed on the base commit. The 8 are the unchanged-behaviour cases: anonymous reads and 401 with no credential.",
+      "after_change": "24 passed"
+    },
+    "existing_tests_unmodified": {
+      "files": ["services/control-plane/bff/tests/test_postmortem_owner_read.py", "services/control-plane/bff/tests/test_lifecycle_telemetry_governance_ports.py", "services/research/tests/test_memory_writeback_wiring.py"],
+      "after_change": "90 passed, 1 failed",
+      "base_commit": "90 passed, 1 failed (same test)",
+      "failure": "test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat: 'Capital binding reader credential unavailable'. The test configures no Capital credential; the Postmortems read itself succeeds. Not caused by this change and not modified."
+    },
+    "ci_gates_run_locally": "test_bff_test_architecture.py and test_tenant_fallback_audit.py: 179 passed, 1 skipped",
+    "other_failures_seen": "scripts/test_bff_package_boundary_prerequisite.py: 5 failed, 4 passed on the base commit in the local environment; the same 5 fail with this change.",
+    "joint_check_with_pr_9144": "In a discarded copy of head 15051d2f2d with these two callers overlaid, the real Postmortems app ran on loopback in strict JWT mode without legacy_anonymous. BFF: no credential gives unavailable; a tenant-a credential lists and reads only tenant-a's record; a mismatched tenant gives unavailable. Bridge: the published read succeeded; the row was then rejected at Capital attribution because the fixture had no binding. Not committed; the original card still has to run the joint tests."
+  },
+  "residual_findings": [
+    "Multi-tenant isolation is NOT complete. The port has no verified request tenant (selected_tenant is the raw X-Tenant-Id header), so every BFF caller reads the one configured tenant's postmortems, whatever tenant the caller belongs to.",
+    "GET /api/v1/postmortems/{id} answers 404 when the owner refuses with 401 or 403. The port marks the source unavailable, but postmortems/router.py does not check it on the detail route. This predates the change and the file is outside this task's artifacts.",
+    "No compose file passes POSTMORTEMS_AUTH_TOKEN to the BFF or the bridge, or POSTMORTEMS_DEFAULT_TENANT_ID to the bridge. Until the original card settles its compose scope, both callers stay anonymous."
+  ],
+  "not_changed": ["compose files", "POSTMORTEMS_READ_AUTH default", "credentials", "deployment", "PR #9144"],
+  "manifest_sync_required": false,
+  "reconnect": "After merge, the original card syncs dev into task/EVOLUTION-RESEARCH-OWNER-TOTALS-20261222 (PR #9144) and runs the owner and caller tests together. Its compose scope and default-value rulings remain open; this delivery does not mean PR #9144 can be merged."
+}
