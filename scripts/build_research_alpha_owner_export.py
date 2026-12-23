@@ -19,7 +19,9 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     # Importing the directory predicates initializes a store whose constructor
     # ensures its parent exists. Use the existing cwd, never a runtime data dir.
-    os.environ["BFF_DATA_DIR"] = "."
+    # The served --collect-url path reads the BFF's own persona directory, so it keeps the real data dir.
+    if not any(arg.split("=", 1)[0] == "--collect-url" for arg in sys.argv[1:]):
+        os.environ["BFF_DATA_DIR"] = "."
 
 if not __package__:
     # Direct execution puts scripts/ on the path, but the persona classifiers
@@ -49,12 +51,23 @@ def _capture(raw, name, tenant):
     unscoped = name in ("tasks", "runs")
     if unscoped:
         fields.add("export_total")
+        if isinstance(raw, dict) and "source_total" in raw:
+            fields.add("source_total")
+    # A tenant-scoped owner read cannot show unstamped rows, so it reports their count itself.
+    reported_excluded = name == "tasks" and isinstance(raw, dict) and "excluded_unscoped_count" in raw
+    if reported_excluded:
+        fields.add("excluded_unscoped_count")
     check.require(isinstance(raw, dict) and set(raw) == fields and raw["source"] == SOURCES[name]
                   and raw["tenant_id"] == tenant and raw["request"] == {}, name + ".source")
     body = check.rows(raw["body"], name)
     check.require(check.number(raw["total"], name) == len(body), name + ".total")
     total = check.number(raw["export_total"], name) if unscoped else raw["total"]
     check.require(total > 0, name + ".empty")
+    if "source_total" in fields:
+        # Pre-filter source count from the scoped read: never below the tenant's own count.
+        check.require(check.number(raw["source_total"], name) >= total, name + ".source_total")
+    if reported_excluded:
+        check.number(raw["excluded_unscoped_count"], name)
     return {k: raw[k] for k in ("tenant_id", "captured_at", "http_status", "request")} | {
         "total": total, "body": [],
     }
@@ -144,6 +157,8 @@ def _research(raw, export, tenant):
             excluded += 1
         elif owner == tenant:
             export["tasks"]["body"].append(_research_row(row, task=True))
+    if "excluded_unscoped_count" in raw["tasks"]:
+        excluded = raw["tasks"]["excluded_unscoped_count"]
     export["tasks"]["excluded_unscoped_count"] = excluded
     for row in runs:
         tid = check.identifier(row["task_id"], "run.task_id")
@@ -215,16 +230,141 @@ def build_export(raw, tenant):
     return export
 
 
+def _http_get(url, token, tenant):
+    """One bounded GET with the Research read credential. Returns (status, headers, parsed JSON)."""
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/json", "Authorization": "Bearer " + token, "X-Tenant-Id": tenant,
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - http(s) checked by caller
+            data = response.read(MAX_CAPTURE_BYTES + 1)
+            check.require(len(data) <= MAX_CAPTURE_BYTES, "capture_size")
+            return response.status, response.headers, json.loads(
+                data, object_pairs_hook=check.unique_object, parse_constant=check.invalid_constant)
+    except urllib.error.HTTPError as exc:
+        raise check.Invalid("owner_read_http_%d" % exc.code) from None
+    except (urllib.error.URLError, OSError, TimeoutError):
+        raise check.Invalid("owner_read_unavailable") from None
+
+
+def _count_header(headers, header, name):
+    try:
+        value = int(headers[header])
+    except (KeyError, TypeError, ValueError):
+        raise check.Invalid("%s.%s_missing" % (name, header.lower())) from None
+    check.require(value >= 0, name + "." + header.lower())
+    return value
+
+
+class _PersonaReadStore:
+    """Only the two persona reads of the container's configured Persona owner.
+
+    The BFF's composite read surface turns an owner failure into an empty list; this read must raise.
+    """
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    def list_personas(self, **filters):
+        return self._owner.list_personas(**filters)
+
+    def get_persona(self, persona_id):
+        return self._owner.get_persona(persona_id)
+
+
+def served_persona_records(tenant):
+    """The tenant's persona lineage directory from this same served image, with its independent count.
+
+    This process never composes the BFF app, so the read store is built here from the container's own
+    Persona configuration. Any failure is a named refusal, never an empty or partial directory.
+    """
+    try:
+        from services.control_plane.bff.core.owner_reads import selected_tenant
+        from services.control_plane.bff.persona_provisioning import MemoryPersonaProvisioningStore
+        from services.control_plane.bff.personas import service
+        from services.control_plane.bff.ports import create_persona_registry_write_owner
+
+        # A memory ledger belongs to the BFF process; from here it would only ever look empty.
+        check.require(not isinstance(service._persona_provisioning_store(), MemoryPersonaProvisioningStore),
+                      "persona_directory_not_durable")
+        scope = selected_tenant.set(tenant)
+        try:
+            snapshot = service._get_persona_directory_snapshot(
+                tenant, read_store=_PersonaReadStore(create_persona_registry_write_owner()))
+        finally:
+            selected_tenant.reset(scope)
+    except check.Invalid:
+        raise
+    except Exception as exc:  # owner HTTP, ledger and configuration errors share no base class
+        raise check.Invalid("persona_directory_unavailable." + type(exc).__name__) from None
+    return list(snapshot.records_by_id.values()), snapshot.total
+
+
+def collect_reads(base_url, token, tenant, fetch=_http_get, now=None, personas=None):
+    """Read the three Research owner sources as ``tenant`` and return the capture ``build_export`` reduces.
+
+    Uses only the Research service's own tenant-scoped read credential. A missing or disagreeing server
+    total is a failure, never an empty or partial success.
+    """
+    check.require(isinstance(base_url, str) and re.fullmatch(r"https?://[^\s/?#]+(?::\d+)?", base_url.rstrip("/")),
+                  "research_url")
+    check.require(isinstance(token, str) and token and token == token.strip(), "research_token")
+    base = base_url.rstrip("/")
+    reads = {}
+    for name in ("tasks", "runs", "entries"):
+        status, headers, body = fetch(base + SOURCES[name], token, tenant)
+        captured_at = (now() if now else datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        check.require(status == 200, name + ".http_status")
+        rows = check.rows(body, name)
+        scoped = _count_header(headers, "X-Total-Count", name)
+        check.require(scoped == len(rows), name + ".total_header")
+        capture = {"source": SOURCES[name], "tenant_id": tenant, "captured_at": captured_at,
+                   "http_status": status, "request": {}, "total": len(rows), "body": rows}
+        if name in ("tasks", "runs"):
+            # The tenant count and the pre-filter source count are separate headers; neither is inferred
+            # from the other. The source count is carried so build_export can bound it.
+            capture["export_total"] = scoped
+            capture["source_total"] = _count_header(headers, "X-Export-Total-Count", name)
+            check.require(capture["source_total"] >= scoped, name + ".source_total")
+        if name == "tasks":
+            capture["excluded_unscoped_count"] = _count_header(headers, "X-Excluded-Unscoped-Count", name)
+            check.require(capture["excluded_unscoped_count"] <= capture["source_total"] - scoped,
+                          "tasks.excluded_unscoped_count")
+        reads[name] = capture
+    if personas is not None:
+        # Same tenant, same image version and the same capture window as the three HTTP reads.
+        records, total = personas(tenant)
+        check.require(isinstance(records, list) and total == len(records), "personas.total")
+        reads["personas"] = {
+            "source": SOURCES["personas"], "tenant_id": tenant,
+            "captured_at": (now() if now else datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "http_status": 200, "request": {}, "total": total, "body": records}
+    return reads
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--authorized", action="store_true", required=True,
                         help="confirm authorization for these previously captured owner reads")
     parser.add_argument("--tenant-id", required=True)
+    parser.add_argument("--collect-url", metavar="RESEARCH_URL",
+                        help="read the owner sources from the Research service; the read-only token is the "
+                             "first stdin line (never an argument or environment value)")
     parser.add_argument("--served-pair", nargs=2, metavar=("BACKEND", "FRONTEND"),
                         help="require the deployed image revision and a pair-bound authorized capture")
     args = parser.parse_args()
     try:
-        if args.served_pair:
+        if args.collect_url:
+            check.require(args.served_pair is not None, "collect_requires_served_pair")
+            backend, frontend = args.served_pair
+            check.require(all(re.fullmatch("[0-9a-f]{40}", sha) for sha in args.served_pair)
+                          and os.environ.get("GIT_SHA") == backend, "image_revision")
+            raw = collect_reads(args.collect_url, sys.stdin.readline().rstrip("\r\n"), args.tenant_id,
+                                personas=served_persona_records)
+        elif args.served_pair:
             backend, frontend = args.served_pair
             check.require(all(re.fullmatch("[0-9a-f]{40}", sha) for sha in args.served_pair)
                           and os.environ.get("GIT_SHA") == backend, "image_revision")

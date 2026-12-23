@@ -69,6 +69,13 @@ from services.memory.persona_memory_store import PersonaMemoryStore
 from services.persona.learning_feedback_bridge import run_learning_feedback_bridge
 import services.postmortems.main as pm_owner_main
 
+
+@pytest.fixture(autouse=True)
+def _owner_legacy_anonymous_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The BFF port reads the owner anonymously; the owner refuses that by default now, so these
+    # tests opt in explicitly (the documented per-deployment POSTMORTEMS_READ_AUTH setting).
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+
 REAL_POSTMORTEM_23_KEYS = frozenset(
     {
         "action_items",

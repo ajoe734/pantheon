@@ -151,7 +151,8 @@ def test_state_probe_job_is_read_only_same_stage_state_mode():
     assert "DEV_ACCEPTANCE_READ_TOKEN" not in text
     secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", text))
     assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET", "DEV_DEPLOY_SSH_PRIVATE_KEY",
-                       "EVOLUTION_RECOUNT_OWNER_TOKEN", "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN"}
+                       "EVOLUTION_RECOUNT_OWNER_TOKEN", "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN",
+                       "RESEARCH_OWNER_READ_TOKEN"}
     state = yaml.safe_load(text)
     assert state["permissions"] == {"contents": "read"}
     job = state["jobs"]["state-probes"]
@@ -190,6 +191,7 @@ def test_state_workflow_isolated_profile_inputs_static_contract():
         "DEV_DEPLOY_SSH_PRIVATE_KEY",
         "EVOLUTION_RECOUNT_OWNER_TOKEN",
         "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN",
+        "RESEARCH_OWNER_READ_TOKEN",
     }
     job = state["jobs"]["state-probes"]
     step = next(s for s in job["steps"] if s.get("id") == "state")

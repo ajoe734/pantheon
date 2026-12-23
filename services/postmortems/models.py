@@ -92,6 +92,7 @@ class PostmortemResponse(BaseModel):
     published_at: Optional[str] = None
     published_event_id: Optional[str] = None
     linked_evolution_decision_id: Optional[str] = None
+    tenant_id: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -130,5 +131,6 @@ class OperatorPostmortemPayload(BaseModel):
     incident_evidence_summary: Optional[str] = None
     lineage_ref: Optional[str] = None
     linked_evolution_decision_id: Optional[str] = None
+    tenant_id: Optional[str] = None
 
     model_config = {"from_attributes": True}

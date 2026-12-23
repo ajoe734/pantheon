@@ -973,10 +973,10 @@ def mount_bff_routers(
             return surface._service.list_records("postmortems", include_snapshot_fallback=False)
         if hasattr(surface, "list_records"):
             return surface.list_records("postmortems")
-        rows = list(surface.list_postmortems() or []) if hasattr(surface, "list_postmortems") else []
-        ds_fn = getattr(surface, "dataset_source", None)
-        src = ds_fn("postmortems") if callable(ds_fn) else "store"
-        return (src not in ("missing", "unavailable"), rows)
+        if not hasattr(surface, "list_postmortems"):
+            return False, []
+        # A failed read raises; the read model reports it as unavailable.
+        return True, list(surface.list_postmortems() or [])
 
     app.include_router(
         create_management_read_models_router(

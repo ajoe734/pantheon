@@ -54,6 +54,7 @@ from services.control_plane.bff.core.owner_reads import management_read_deadline
 from .service import ManagementService, _MANAGEMENT_STORE_OVERRIDE, _human_inbox_contributors_for_source_type
 
 from services.control_plane.bff.management_read_models.cockpit_read_model import cockpit_key
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import PostmortemsUnavailableError
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.operations_read_model import OperationsReadModelEnvelope
 
@@ -952,9 +953,7 @@ def get_postmortems_read_model(
                 available, service_records = store.list_records("postmortems")
             elif hasattr(store, "list_postmortems") and callable(store.list_postmortems):
                 service_records = list(store.list_postmortems() or [])
-                ds_fn = getattr(store, "dataset_source", None)
-                src = ds_fn("postmortems") if callable(ds_fn) else "store"
-                available = src not in ("missing", "unavailable")
+                available = True
         except Exception:
             available, service_records = False, []
 
@@ -1049,6 +1048,8 @@ def get_postmortem_detail_read_model(
     if store is not None and hasattr(store, "get_postmortem") and callable(store.get_postmortem):
         try:
             direct = store.get_postmortem(postmortem_id)
+        except PostmortemsUnavailableError:
+            return {"source": "unavailable", "item": None}
         except Exception:
             direct = None
         if isinstance(direct, dict):
@@ -1589,10 +1590,7 @@ def create_management_read_models_router(
         if hasattr(store, "list_records"):
             return store.list_records("postmortems")
         if hasattr(store, "list_postmortems") and callable(store.list_postmortems):
-            rows = list(store.list_postmortems() or [])
-            ds_fn = getattr(store, "dataset_source", None)
-            src = ds_fn("postmortems") if callable(ds_fn) else "store"
-            return (src not in ("missing", "unavailable"), rows)
+            return True, list(store.list_postmortems() or [])
         return False, []
 
     _effective_postmortems_reader = postmortems_reader

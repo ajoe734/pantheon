@@ -2621,6 +2621,7 @@ def test_bounded_postmortem_owner_read_with_2027_real_draft_postmortems_and_no_o
     asked for every postmortem on each page read, body size and owner calls are
     bounded for the default view and view=history, and no record is mutated.
     """
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
     from pathlib import Path
     from services.control_plane.bff.ports.lifecycle_telemetry_governance import (
         CompositeLifecycleTelemetryGovernancePort,

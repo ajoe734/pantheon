@@ -34,6 +34,7 @@ from ..models import (
     safe_redact_scalar_ref,
     EVIDENCE_CAPABILITY_MAP,
 )
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import PostmortemsUnavailableError
 
 
 class ApprovalQueueReaderPort(Protocol):
@@ -984,9 +985,13 @@ class GovernanceService:
         linked_incident_id = str(decision.get("linked_incident_id") or "").strip()
         linked_incident = self._call("get_incident", linked_incident_id, default=None) if linked_incident_id else None
         linked_postmortem_id = str(decision.get("linked_postmortem_id") or "").strip()
-        linked_postmortem = (
-            self._call("get_postmortem", linked_postmortem_id, default=None) if linked_postmortem_id else None
-        )
+        try:
+            linked_postmortem = (
+                self._call("get_postmortem", linked_postmortem_id, default=None) if linked_postmortem_id else None
+            )
+        except PostmortemsUnavailableError:
+            # A linked report that cannot be read makes the surface unavailable.
+            linked_postmortem = None
         return decision, approval_decision, linked_incident, linked_postmortem
 
     def _mutation_review_roles_for(self, risk_level: str, *, action: str) -> set:
