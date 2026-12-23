@@ -1,0 +1,31 @@
+{
+  "task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV",
+  "parent_task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_date": "2026-12-23",
+  "prior_delivery_check": "No session-store branch found locally or in remote refs; gh pr list found only #9199 (problem register entry) for this work; scripts/measure_hosted_storage.py had no /home/node/.openclaw measurement.",
+  "output_fields": {
+    "report.openclaw_sessions.mount_path": "/home/node/.openclaw",
+    "report.openclaw_sessions.status": "available | unavailable",
+    "report.openclaw_sessions.unavailable_reason": "null | not_collected | collection_incomplete | mount_not_found | mount_discovery_failed | multiple_volumes | mount_path_missing | agents_directory_missing | unreadable | scan_timeout | scan_failed | malformed_output",
+    "report.openclaw_sessions.exit_code": "scan exit code or null",
+    "report.openclaw_sessions.agents[]": "agent, files, bytes, archived_files, archived_bytes (files and bytes include archived; null when unavailable)",
+    "report.openclaw_sessions.totals": "files, bytes, archived_files, archived_bytes (null when unavailable)",
+    "report.findings[]": "openclaw_sessions_unavailable, severity warning"
+  },
+  "archive_name_rule": "A file whose name contains .jsonl.deleted. , .jsonl.reset. or .jsonl.bak. counts as archived. The .deleted. shape was observed on hosted (problem register, 2026-12-23); .reset. and .bak. are included defensively and were not observed.",
+  "verification": [
+    {
+      "command": "python3 -m unittest scripts.test_measure_hosted_storage",
+      "result": "exit 0, 63 tests OK"
+    }
+  ],
+  "not_done": [
+    "No VM connection; no hosted reading. The real gateway container and its find/awk have not been exercised.",
+    "No cap, red light, cleanup, or change to storage-manifest, compose or configure scripts."
+  ],
+  "manifest_sync_required": false,
+  "manifest_note": "No new job, emitter or persistent writer. The existing daily report grows by one per-agent row per day under its current artifact retention.",
+  "return_to_parent": "After merge, give the parent task the merge SHA and the output_fields above. Cap values and over-cap red findings stay with the parent task after L2."
+}

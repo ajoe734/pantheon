@@ -296,6 +296,11 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "action_evidence_unavailable",
 ]);
 
+// A reason may carry a ":<detail>" suffix (e.g. action_evidence_unavailable:ImportError); match on the code.
+function isSingleToolDenial(reason: string): boolean {
+  return SINGLE_TOOL_DENIAL_REASONS.has(reason.split(":", 1)[0]!);
+}
+
 const NON_PERSONA_AGENT_REASONS = new Set([
   "not_a_persona_agent",
   "unregistered_agent",
@@ -1026,7 +1031,7 @@ export function createPlugin(deps: PluginDeps = {}) {
           cacheKey &&
           agentId &&
           sessionKey &&
-          !SINGLE_TOOL_DENIAL_REASONS.has(reason) &&
+          !isSingleToolDenial(reason) &&
           (isKnownPersonaSession || !NON_PERSONA_AGENT_REASONS.has(reason))
         ) {
           // Revocation, expiry, or owner/broker outage learned at /authorize or /call persists
@@ -1630,7 +1635,7 @@ export function createPlugin(deps: PluginDeps = {}) {
                 // NOT evicting on activation_deferred / stub_worker_forbidden / forbidden_capability /
                 // invalid_parameters: those refuse one call's parameters (e.g. worker=qlib), not the grant, and
                 // evicting would block every later valid call locally.
-                if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read") && (evictsToolFromCache || tool === "read")) {
+                if (isSingleToolDenial(reason) && (known || tool === "read") && (evictsToolFromCache || tool === "read")) {
                   const nextTools = known ? [...known.tools].filter((t) => t !== tool && t !== canonicalTool) : [];
                   const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
                   rememberSessionTools(
