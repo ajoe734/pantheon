@@ -142,8 +142,18 @@ def create_postmortem_router(
         identity = _extract_identity(authorization)
         _require_read_role(identity)
 
-        postmortem = _get_service().get_postmortem(report_id)
+        svc = _get_service()
+        postmortem = svc.get_postmortem(report_id)
         if not postmortem:
+            # A refused or failed source read also yields no record; only an
+            # available source can say the report does not exist.
+            if svc.get_surface_status().get("status") == "unavailable":
+                raise _bff_error(
+                    503,
+                    ErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "Postmortems source unavailable",
+                    "The postmortems source could not be read, so whether this report exists is unknown",
+                )
             raise _bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,

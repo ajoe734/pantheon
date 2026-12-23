@@ -472,6 +472,42 @@ cfg_node -e '
   }
 ' "$structured_agents_b64" "$memory_agents_b64"
 
+# Persona agents carry their own copy of the chain, written only by an ensure.
+# Move every pool-default one (and its research child) onto the chain just
+# written, through the adapter's governed route, before the restart below loads
+# the config. Advisory: a failure is reported per agent and never fails the
+# configure step or rolls the deploy back. The service token is read inside the
+# adapter container and never printed.
+IFS= read -r -d '' persona_chain_script <<'PERSONA_CHAIN_PY' || true
+import json, os, sys, urllib.request
+request = urllib.request.Request(
+    "http://127.0.0.1:" + os.environ.get("PORT", "8104")
+    + "/api/openclaw-adapter/agents/persona/model-chain/reconcile",
+    data=b"{}", method="POST",
+    headers={"Content-Type": "application/json",
+             "X-Pantheon-Service-Token": os.environ.get("PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN", "")})
+try:
+    # Outlasts one 60 s owner-read budget, one 60 s config write and a lock wait.
+    receipt = json.load(urllib.request.urlopen(request, timeout=240))["receipt"]
+except Exception as exc:
+    print("PERSONA_MODEL_CHAIN_RECONCILE status=request_failed reason=%s code=%s"
+          % (type(exc).__name__, getattr(exc, "code", "")))
+    sys.exit(1)
+print("PERSONA_MODEL_CHAIN_RECONCILE " + json.dumps(
+    {key: receipt[key] for key in ("status", "reason", "chain", "counts")}, sort_keys=True))
+for row in receipt["agents"]:
+    print("PERSONA_MODEL_CHAIN_RECONCILE_AGENT " + json.dumps(row, sort_keys=True))
+sys.exit(0 if receipt["status"] == "ok" else 1)
+PERSONA_CHAIN_PY
+persona_chain_rc=0
+compose exec -T openclaw-gateway-adapter python3 -I -c "$persona_chain_script" || persona_chain_rc=$?
+persona_chain_status=passed
+[[ "$persona_chain_rc" -eq 0 ]] || persona_chain_status=failed
+# Same record the deploy script's advisory checks print; the workflow summary collects it.
+jq -n -c -r --arg s "$persona_chain_status" --arg rc "$persona_chain_rc" \
+  '"ADVISORY_CHECK_RESULT " + ({check:"persona_agent_model_chain",status:$s,mode:"advisory",
+    reason:(if $s == "passed" then "" else "exit_" + $rc end),scope:"configure_script"} | tojson)'
+
 # OpenClaw reports that a restart is required after config mutation. Apply it
 # here so deployment never advertises routes that only exist on disk.
 compose restart openclaw-gateway

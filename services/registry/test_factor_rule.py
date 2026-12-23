@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from services.registry import factor_rule as fr
+
 from services.registry.factor_rule import (
     CROSS_SECTIONAL_OPERATORS,
     DESIGN_9_2_OPERATORS,
@@ -1082,3 +1084,66 @@ def test_validity_reason_enum_and_warmup_count_helper() -> None:
     )
     assert fr.compute_warmup_count(pts) == 1
     assert fr.compute_warmup_count(pts[1:]) == 0
+
+
+def _price_only_artifact():
+    artifact = _sample_factor_rule_artifact()
+    artifact["strategy_logic"] = {
+        "kind": "factor_rule_v1",
+        "inputs": [{"name": "price", "dataset": "tw_price_daily", "field": "close", "availability_lag_days": 0}],
+        "signal": {"ref": "price"},
+        "entry": {"long_when": {"op": "gt", "args": [{"ref": "signal"}, {"const_param": "entry_z"}]},
+                  "short_when": None},
+        "exit": {"max_holding_bars": {"const_param": "hold_bars"}, "flat_when": None},
+        "strength": {"op": "clip01", "args": [{"ref": "signal"}]},
+    }
+    return artifact
+
+
+NOW = "2026-06-01T08:00:00Z"
+
+
+def test_rule_eval_reuse_validates_once_and_replays_position_per_call():
+    artifact = _price_only_artifact()
+    calls = {"n": 0}
+    reuse = fr.RuleEvalReuse()
+    original = fr.validate_factor_rule_logic
+    closes = [100.0 + i for i in range(60)]
+
+    def run(direction, held, reuse_key="k"):
+        return fr.evaluate_factor_rule_view(
+            artifact, closes, decision_time=NOW, current_direction=direction, holding_bars=held,
+            include_position_state=True, _reuse=reuse, _reuse_key=reuse_key)
+
+    import unittest.mock as mock
+    with mock.patch.object(fr, "validate_factor_rule_logic", side_effect=lambda *a, **k: (
+            calls.__setitem__("n", calls["n"] + 1), original(*a, **k))[1]):
+        results = [run("FLAT", 0), run("LONG", 3), run("SHORT", 1), run("FLAT", 0)]
+    assert calls["n"] == 1
+    for (direction, held), got in zip([("FLAT", 0), ("LONG", 3), ("SHORT", 1), ("FLAT", 0)], results):
+        assert got == fr.evaluate_factor_rule_view(
+            artifact, closes, decision_time=NOW, current_direction=direction, holding_bars=held, include_position_state=True)
+
+
+def test_rule_eval_reuse_does_not_apply_without_a_supplied_position():
+    artifact = _price_only_artifact()
+    closes = [100.0 + i for i in range(60)]
+    reuse = fr.RuleEvalReuse()
+    got = fr.evaluate_factor_rule_view(artifact, closes, decision_time=NOW, _reuse=reuse, _reuse_key="k", include_position_state=True)
+    assert got == fr.evaluate_factor_rule_view(artifact, closes, decision_time=NOW, include_position_state=True)
+    assert not reuse.has_last_bar("k")
+
+
+def test_rule_eval_reuse_replays_the_same_validation_error():
+    artifact = _price_only_artifact()
+    reuse = fr.RuleEvalReuse()
+    short = [100.0, float("nan")]
+    messages = []
+    for _ in range(2):
+        with pytest.raises(fr.FactorRuleValidationError) as caught:
+            fr.evaluate_factor_rule_view(artifact, short, decision_time=NOW, current_direction="FLAT", holding_bars=0,
+                                         _reuse=reuse, _reuse_key="k")
+        messages.append(str(caught.value))
+    with pytest.raises(fr.FactorRuleValidationError) as direct:
+        fr.evaluate_factor_rule_view(artifact, short, decision_time=NOW, current_direction="FLAT", holding_bars=0)
+    assert messages == [str(direct.value)] * 2

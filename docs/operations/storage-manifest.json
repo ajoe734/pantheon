@@ -4069,17 +4069,19 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "cap": "whole table: none verified in code. Index idx_search_retrieval_active_recent (SEARCH-LEXICAL-LEG-EARLY-STOP-20261222): exactly one entry per active row (partial, WHERE is_active), no history; no separate byte cap, it is bounded by the active row count (about 87 B per active row freshly built, so about 87 MB per million active rows)",
+   "cleanup": "whole table: none found by the static inventory. Index idx_search_retrieval_active_recent: a row leaves it when it is superseded, retired or deleted; PostgreSQL autovacuum reclaims the dead entries. Dropping the index loses no data (derived, rebuilt by the next schema apply)",
+   "growth_driver": "rows inserted by the owner service (CREATE TABLE); idx_search_retrieval_active_recent gets one entry per new active row and per change of updated_at on an active row",
+   "growth_per_day": "whole table unmeasured: no hosted measurement yet (RC3 WP3.3). Index idx_search_retrieval_active_recent: about 87 B per net new active row, i.e. about 0.14 MB/day if all of the roughly 1,300-1,800 RSS items/day became new active rows (estimate from the collector sizing, not a hosted measurement)",
    "kind": "table",
    "name": "search_retrieval_index",
    "owner": "search",
    "readers": [
-    "services/search/sql/retrieval_index.sql"
+    "services/search/sql/retrieval_index.sql",
+    "services/search/pg_retrieval.py"
    ],
    "register_class": "RC3",
+   "size": "hosted 2026-12-22: 84,315 rows (14,705 active), heap 147 MB, TOAST 2.3 GB, idx_search_retrieval_tsv 210 MB. idx_search_retrieval_active_recent: 1.27 MB when built on a local table of 84,315 rows with 14,663 active, 2.2 MB after 6,000 later updates of active rows; about 1.3-2.5 MB expected on hosted, not yet read back there",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
@@ -7705,6 +7707,29 @@
    }
   },
   {
+   "name": "OpenClaw research-child session directories (/home/node/.openclaw/agents/<persona>-research-child/sessions)",
+   "kind": "gateway_session_directory",
+   "owner": "openclaw-gateway",
+   "task": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
+   "register_class": "R1",
+   "bound_status": "bounded",
+   "writer": "OpenClaw 2026.7.1 Gateway: one transcript, one trajectory, one trajectory pointer and one sessions.json entry per research child spawned by a persona daily cycle through sessions_spawn; no new scheduler",
+   "cadence": "event driven; 3 personas, 1 cycle per trading day, planned at 2 children per run",
+   "count_at_hosted_scale": "0 on 2026-12-22 (three empty directories); planned 6 children per trading day, about 132 retained. The broker limits concurrent children per run to 2, not the total per run, so the count cap below is the hard bound",
+   "size": "93,379 bytes per child in the real OpenClaw test with a one-answer child (trajectory 83,284; transcript 1,634; pointer 268; sessions.json 8,193) plus one shared 4,874-byte file per agent; hosted bytes unmeasured, a child with real tool calls writes more",
+   "growth_driver": "research children spawned by ordinary persona daily cycles",
+   "growth_per_day": "about 560 KB per trading day at 6 children of the measured size; about 12.3 MB at the 30-day steady state",
+   "cap": "OpenClaw session.maintenance defaults: 500 entries per agent (about 140 MB for 3 agents at the measured size) and 30 days; no byte budget (maxDiskBytes) is set",
+   "cleanup": "OpenClaw session.maintenance (mode enforce by default) runs on writes of the child agent's session store and removes entries over 30 days or over 500 with their trajectory; a removed transcript is kept as *.deleted.<time> for up to 30 more days. The real OpenClaw test seeds a 31-day-old child and asserts that the next spawn removes it. An agent that stops spawning is not pruned and does not grow",
+   "bound_proof": {
+    "file": "services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py",
+    "contains": "One finished child from 31 days ago"
+   },
+   "readers": [
+    "OpenClaw Gateway"
+   ]
+  },
+  {
    "kind": "runtime_budget",
    "task": "RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221",
    "register_class": "RC3",
@@ -8557,6 +8582,137 @@
    "cleanup": "rows not seen in a complete run are deleted after it; over the cap the oldest rows are deleted; the file may be deleted at any time and costs only the re-hash time",
    "readers": [
     "services/source_ingestion/research_store/publish.py"
+   ]
+  },
+  {
+   "name": "Source-ingest market_data_store tree",
+   "kind": "runtime_budget",
+   "path": "/data/source-ingest/market_data_store",
+   "owner": "source_ingestion (market-data)",
+   "task": "STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+   "register_class": "RC3",
+   "bound_status": "unbounded",
+   "writer": "Existing market_data_store writers under /data/source-ingest/market_data_store; scripts/measure_hosted_storage.py measures this subtree read-only via in-container metadata-only multi-process forked os.scandir/lstat aggregation (no file body opens, no new scheduler, 0 writes on hosted)",
+   "cadence": "Daily read-only measurement in .github/workflows/dev-storage-budget.yml (cron 17 3 * * * plus workflow_dispatch); no new scheduler or hosted writer",
+   "count_at_hosted_scale": ">2,157,651 files observed on hosted dev 2026-12-22 (find stopped at 40 s, du did not finish in 40 s); emitted as one compact @tree summary line plus any individual orphan temp files older than 24 h",
+   "size": "Unmeasured prior to this change because the 240 s per-mount scan for /data/source-ingest exited 124 on run 51030824057 (head 4a98f211c6; Collect step took 294 s while streaming per-file find -printf lines); exact file count and bytes are now reported per daily run in report.mounts and report.measurements",
+   "growth_per_day": "Tracked daily via report.measurements['runtime_budget:Source-ingest market_data_store tree'].growth_per_day once measured; reducing market_data_store file count is a residual growth question for the market-data owner",
+   "cap": "No global file-count cap verified in code for market_data_store (residual for market-data owner). The daily measurement probe itself is bounded to 240 s per-mount / 360 s total scan budget and writes 1 JSON report artifact per day kept 30 days in CI",
+   "cleanup": "None by the read-only measurement probe (never modifies hosted data). Existing dataset-specific retention policies remain owned by source_ingestion",
+   "readers": [
+    "scripts/measure_hosted_storage.py"
+   ]
+  },
+  {
+   "name": "Startup/reconcile stale JSON-store temp sweep",
+   "kind": "runtime_budget",
+   "owner": "foundation / incidents / evolution / deployment / reconciliation-drift / paper-fleet-reconciler",
+   "task": "STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "services/foundation/reliable_delivery.py sweep_stale_temp_siblings / sweep_locked_stale_temp_siblings invoked once at service start (incidents, evolution, deployment, reconciliation-drift store/consumer) or once per leader epoch (paper-fleet-reconciler); no new scheduler",
+   "cadence": "Once at service start (FastAPI startup / store init) or once per reconciler leadership epoch; no recurring timer or new scheduler",
+   "count_at_hosted_scale": "5 hosted directories (~16 pre-existing orphan temp files, ~52 MB total on 2026-12-22); 0 new persistent files created; lock file opened only when a matching regular non-symlink temp sibling exists",
+   "size": "0 B persistent footprint; logs path and byte size of removed (WARNING) and kept-newer (WARNING) temp siblings to existing stdout/stderr logging (visible even in services without logging.basicConfig)",
+   "growth_per_day": "0 B/day net (reclaims stale orphan temp files instead of growing)",
+   "cap": "Bounded single-directory non-recursive os.scandir per owned store; never follows symlinks; never touches real store files; keeps and reports temps newer than the real file (or any temp when the real file is absent)",
+   "cleanup": "Removes matching stale *.tmp siblings older than or equal to the real store file under the store's exclusive lock (or leader fence for retired paper bindings)",
+   "bound_proof": {
+    "file": "services/foundation/reliable_delivery.py",
+    "contains": "def sweep_locked_stale_temp_siblings"
+   },
+   "readers": [
+    "scripts/measure_hosted_storage.py"
+   ]
+  },
+  {
+   "name": "Collector host bundles",
+   "path": "collector host /var/lib/pantheon-collector/bundles/<source_id>/<date>/<run_id>/",
+   "kind": "runtime_budget",
+   "owner": "market-data domain cb4f6795 / collector_stack",
+   "task": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+   "register_class": "RC3",
+   "bound_status": "unbounded",
+   "writer": "deploy/collector/collector_stack/bundle.py BundleWriter: manifest.json, items.jsonl and raw/<sha256>.<ext>",
+   "cadence": "about 55 market and macro bundles a day (381 in 2026-12-15..21) plus the social, news and paper sources",
+   "count_at_hosted_scale": "39,863 MB on 2026-12-22, of which market and macro 38,987 MB on disk for about 16.7 GB of content (read-only host measurement from the task card)",
+   "size": "loose market bundles use about 2.3 times their content because each raw file of about 1 KB takes a 4 KiB block",
+   "growth_per_day": "506 MB on disk before packing (measured 12-15..12-22), about 481 MB of it market. Once packed, a market day keeps about 143 MB: 134 MB manifest.json and items.jsonl plus about 10 MB raw.zip (offline estimate)",
+   "cap": "By age only, no byte cap: 30 days loose, then 730 days packed for the 15 archive_sources; 90 days for every other source. Estimated steady state for market bundles about 115 GB, which is MORE than the 78 GB host disk. Estimated full about late summer 2027 instead of February 2027. An unpacked bundle of a listed source is never deleted, only reported",
+   "cleanup": "pantheon-collector-prune.timer (daily 03:30) calls prune_bundles; pantheon-collector-pack.timer (daily 04:30) removes loose raw files after verification",
+   "readers": [
+    "deploy/collector/Caddyfile",
+    "deploy/collector/collector_stack/bundle_server.py",
+    "services/source_ingestion/connectors/collector_bundle.py"
+   ]
+  },
+  {
+   "name": "Collector packed raw archives",
+   "path": "collector host bundles/<source_id>/<date>/<run_id>/raw.zip; state/bundle-pack.lock and state/close-capture.lock (one empty file each, reused)",
+   "kind": "runtime_budget",
+   "owner": "market-data domain cb4f6795 / collector_stack",
+   "task": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+   "register_class": "RC3",
+   "bound_status": "planned",
+   "writer": "deploy/collector/collector_stack/bundle.py pack_bundles, run by pantheon-collector-pack.service. Not installed on 2026-12-22",
+   "cadence": "daily 04:30 host time, at most 200 bundles and 3600 seconds per run, nice 19 and idle IO, not during the close capture",
+   "count_at_hosted_scale": "0 now; about 55 a day once enabled, at most about 38,500 (55 x 700 days)",
+   "size": "offline, full-size bundles: TWSE page 205,455 B for 1,389 files (6.3x); T86-shaped 143,934 B (10.9x); TPEx-shaped 138,266 B for 1,000 files (5.6x) and 985,385 B for 10,000 files with warrants (7.7x)",
+   "growth_per_day": "about 10 MB (72 MB raw content a day / 7.5)",
+   "cap": "730 days (ARCHIVE_RETENTION_DAYS, also the maximum the config accepts), about 7 GB. First catch-up frees about 16 GB of the 23.3 GB held by market bundles older than 2026-11-22",
+   "cleanup": "prune_bundles after archive_retention_days; at most one .raw.zip.partial per interrupted bundle, overwritten or removed by the rerun",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/bundle.py",
+    "contains": "archive_cutoff = (today - timedelta(days=archive_retention_days))"
+   },
+   "readers": [
+    "deploy/collector/collector_stack/bundle_server.py",
+    "deploy/collector/collector_stack/bundle.py"
+   ]
+  },
+  {
+   "name": "TPEx institutional-flow history bundles and resume ledger",
+   "path": "collector host bundles/collector-tw-tpex-institutional-flow/<collection date>/backfill-<trade date>/ and state/backfill/collector-tw-tpex-institutional-flow.json",
+   "kind": "runtime_budget",
+   "owner": "market-data domain cb4f6795 / collector_stack",
+   "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+   "register_class": "RC2",
+   "bound_status": "bounded",
+   "writer": "deploy/collector/collector_stack/backfill.py run_backfill, existing BundleWriter. The source is disabled in the committed policy; the coordinator runs it with a separate policy file",
+   "cadence": "one-time operator run, 490 dates (2024-11-11 to 2026-11-13); no timer",
+   "count_at_hosted_scale": "0 now; 490 bundles and one ledger file after the run, about 433,000 files while loose",
+   "size": "offline estimate per date (synthetic page of 882 rows): 2.2 MB content, 5.0 MB on disk loose, 1.3 MB packed; total about 2.5 GB loose or 0.7 GB packed",
+   "growth_per_day": "0 after the run",
+   "cap": "800 calendar days per call (backfill_max_span_days); no byte cap; packed bundles deleted after 730 days",
+   "cleanup": "existing pack and prune timers, counted from the collection date; while the pack timer is off the bundles stay loose and are only reported",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/backfill.py",
+    "contains": "more than backfill_max_span_days="
+   },
+   "readers": [
+    "deploy/collector/collector_stack/bundle_server.py",
+    "services/source_ingestion/connectors/collector_bundle.py"
+   ]
+  },
+  {
+   "name": "TPEx institutional-flow history on hosted (normalized and raw run files, raw bundle cache)",
+   "path": "market_data_store/normalized/tw_institutional_flow/date=*/<run>.jsonl, raw/collector-tw-tpex-institutional-flow/tw_institutional_flow/date=*/<run>.jsonl and raw/collector-tw-tpex-institutional-flow/tw_institutional_flow/date=<collection date>/bundle-backfill-<trade date>/",
+   "kind": "runtime_budget",
+   "owner": "source_ingestion (market-data)",
+   "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+   "register_class": "RC2 / RC3",
+   "bound_status": "unbounded",
+   "writer": "Existing MarketDataStorageWriter.write_run and CollectorBundleAdapter raw cache, fed by jobs the coordinator posts (deploy/collector/README.md). No schedule, definition or desired-state entry",
+   "cadence": "one-time, 490 trade dates, about 490 jobs of at most 1,000 rows",
+   "count_at_hosted_scale": "0 now; about 434,000 files after the run, 433,000 of them raw cache",
+   "size": "offline measurement per date (synthetic page of 882 rows): 3.08 MB normalized, 3.17 MB raw run files, 2.57 MB raw cache (3.95 MB on disk). Total for 490 dates: about 1.5 GB normalized and about 5.0 GB on disk",
+   "growth_per_day": "0 after the run; an identical row that is resent or collected again is not written again",
+   "cap": "No byte cap or expiry in code. Finite input: the 490 bundles of the one-time run",
+   "cleanup": "None automatic, the same as the other run files of this dataset",
+   "readers": [
+    "services/source_ingestion/candidate_pool_market_feed.py",
+    "services/source_ingestion/pipeline.py",
+    "services/source_ingestion/market_data_storage.py"
    ]
   }
  ]

@@ -1,0 +1,168 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "d3546bb789f56775e5a4ce22ca8a923d262afd6f",
+  "code_head": "f0c805631e0308764c69761c79c86ee0eb70f881",
+  "hosted_reads": false,
+  "hosted_writes": false,
+  "collector_host_access": false,
+  "network_fetches_of_source": false,
+  "new_schedulers_or_jobs": false,
+  "status": "Source, tests and README steps are complete. The collector install, the backfill and the hosted intake have not been run; the coordinator runs them after the merge.",
+  "merged_before": {
+    "#9174 (46a7c4dfd)": "symbol before market in the keyed copies, old partitions kept",
+    "#9178": "page parser and spider",
+    "#9182 (cac6aed271)": "foreign_net_shares without foreign dealers",
+    "#9189 (449d933d71)": "source registration, backfill entry, span limit, collector README steps",
+    "#9190": "T86 available-time rule"
+  },
+  "change": {
+    "collector_bundle.py": "Rows of collector-tw-tpex-institutional-flow get market TPEX, venue TPEx and symbol_canonical <code>.TPEX (the identity of the daily official TPEx row). A row of this source with another exchange is refused. available_time follows the T86 rule; the fetch time is kept in collector_capture_time.",
+    "not_changed": [
+      "day_budget_bytes and the section 6A design rows",
+      "keyed partitions",
+      "reader selection",
+      "fetch-policy.json (the source stays disabled)",
+      "runner.py, config.py, connector_definitions.py, default_desired_state.json"
+    ]
+  },
+  "publication_time": {
+    "rule": "min(max(event_time, 20:15 Taipei of the trade date), fetch time); none is assigned when the event time is on another date, before 13:30 or after the fetch",
+    "why_20_15": "No production time printed by TPEx was found in the repository. The TPEx OpenAPI file with the day's figures had Last-Modified 20:00:17 Taipei for 2026-11-13, 11-17 and 11-18 (chip_publication_schedule.py), so 20:00 would be 17 seconds too early. chip_publication_schedule.py declares 20:15 for the daily rows of the same dataset. T86 keeps 20:00.",
+    "limit": "The time was observed on the OpenAPI file, not on the website page the history comes from, and only for November 2026."
+  },
+  "reproduction": {
+    "input": "run_backfill over offline pages, two trade dates of 882 rows, one collection date 2026-12-23, then CollectorBundleAdapter.pull and MarketDataStorageWriter.write_run",
+    "before": {
+      "available_time": "2026-12-23T03:00:00Z for trade date 2024-11-11 (the fetch time)",
+      "collector_capture_time": "absent",
+      "market, venue, symbol_canonical": "absent",
+      "collected again on another day": "every row stored a second time, because the fetch time was part of its identity",
+      "already_correct": "882 rows of each day, stored under their own trade date; the 500-row pull cap continues in the next pull"
+    },
+    "after": {
+      "available_time": "2024-11-11T12:15:00Z",
+      "collector_capture_time": "2026-12-23T03:00:00Z",
+      "market, venue, symbol_canonical": "TPEX, TPEx, 1000.TPEX",
+      "collected again on another day": "no row written"
+    },
+    "tests_without_the_change": "5 of the new cases fail: two publication-time cases, the whole-day test, the wrong-exchange test and the API test in its first form. The README-script test replaced that API test afterwards and was run only with the change."
+  },
+  "acceptance": {
+    "1": "Merged in #9174, not redone. Hosted count by the coordinator, 2026-12-22 18:05Z: tw_margin_short_balance 25 old partitions, tw_institutional_flow 504. None is overwritten and the reader is not switched.",
+    "2": "Merged in #9178 and #9189. test_one_run_puts_all_dates_under_one_collection_date_with_every_row adds the shared collection date and 882 rows a day.",
+    "3": "test_collector_bundle_connector.py::test_tpex_flow_history_stores_each_day_whole_with_publication_and_capture_time (three trade dates in one collection date, 882 codes each, foreign + trust + dealer == total with non-zero foreign dealers), ::test_tpex_flow_intake_refuses_a_row_of_another_exchange, ::test_publication_available_time_is_never_before_the_official_time_nor_after_the_fetch, ::test_readme_intake_script_stores_the_history_and_a_resent_bundle_once",
+    "4": "runtime_budget and flow_read_effect below",
+    "5": "deploy/collector/README.md, TPEx institutional-flow history. The hosted script is executed by the README test against the real API with a fake bundle transport."
+  },
+  "runtime_budget": {
+    "basis": "Measured offline on synthetic pages of 882 rows (the official row count of 2026-12-18; official sample rows under made-up codes). Every 490-day total is that figure multiplied, not a measurement. The official page of 2024-11-11 has 843 rows.",
+    "requests": {
+      "per_trading_day": 1,
+      "total": 490,
+      "download_per_day_bytes": "about 182,000 to 203,000",
+      "download_total": "about 0.1 GB"
+    },
+    "days_to_finish": "490 x 5 s = 2,450 s, about 41 minutes or 0.03 day, plus the response time of the site (not measured)",
+    "collector_host": {
+      "per_day": "2.2 MB content, 5.0 MB on disk loose, 1.3 MB packed, 884 files",
+      "total": "about 2.5 GB loose or 0.7 GB packed, about 433,000 files",
+      "source": "DEV-4 evidence"
+    },
+    "hosted_per_day": {
+      "normalized_bytes": 3077550,
+      "raw_run_file_bytes": 3171924,
+      "raw_cache_bytes": 2569425,
+      "raw_cache_disk_bytes": 3945472,
+      "raw_cache_files": 883,
+      "measured": "four days through the ingest API, 1,000 rows a job"
+    },
+    "hosted_total": {
+      "normalized": "about 1.5 GB (the card estimated about 1 GB)",
+      "raw_run_files": "about 1.6 GB",
+      "raw_cache": "about 1.9 GB on disk, about 433,000 files",
+      "all": "about 5.0 GB on disk"
+    },
+    "hosted_intake_time": "About 490 jobs. With the 0.27 s per read that the existing throughput tests assume and 16 parallel reads, a day takes about 15 s to read, so about 2 to 3 hours. Not measured on hosted.",
+    "steady_daily_load": "unchanged",
+    "manifest_sync_required": false,
+    "manifest": "docs/operations/storage-manifest.json: two new runtime_budgets entries (collector bundles; hosted rows) and 14 archive_sources corrected to 15. PR #9168 was already in the base."
+  },
+  "keyed_days_not_written": {
+    "count": "about 480 of the 490 dates",
+    "derivation": "480 planned dates are on or after 2024-11-25, the first old partition. The hosted count of 504 old partitions through 2026-12-21 less the 26 weekdays from 2026-11-16 gives 478. The difference would be days without a stored T86 day; it was not checked on hosted.",
+    "written": "The 10 dates 2024-11-11 to 2024-11-22, about 81 KB each, under the 300,000-byte day budget",
+    "consequence": "Those days are complete in normalized/, which readers use, and not in keyed/."
+  },
+  "flow_read_effect": {
+    "reader": "candidate_pool_market_feed.py, 60 symbols over the newest 504 sessions (PR #9184)",
+    "now": "28.4 s for 2,646 MB (coordinator, 2026-12-22), 10.7 ms per MB; the client times out at 30 s",
+    "added": "479 of the 490 dates are in the window that starts 2024-11-26: 479 x 3.08 MB = about 1,470 MB, about 16 s",
+    "after": "about 44 s, above the 30 s timeout. If the T86 correction of PR #9190 is also written (16 to 20 s), about 60 to 64 s. Calculated, not measured.",
+    "who_is_affected_now": "Nobody according to the PR #9190 evidence: no caller sends symbols yet (its finding R1).",
+    "decision_needed": "The coordinator decides whether the hosted intake waits until that reader reads each day once or its client allows more time."
+  },
+  "install_notes": {
+    "span_limit": "A run from 2024-11-11 is accepted only up to an end date of 2027-01-19 (800 days). A longer range is split and the ledger resumes. The planned range ends 2026-11-13 and is not affected.",
+    "hosted_connector": "No hosted definition exists for this source, so the scheduled controller never pulls it. The README registers a one-time connector through the existing API and posts jobs. Its connector record stays, without a schedule."
+  },
+  "tests": [
+    {
+      "command": "python -m pytest -q deploy/collector/tests",
+      "result": "577 passed, 8 skipped"
+    },
+    {
+      "command": "test_collector_bundle_connector, test_collector_index_row_event_time, test_publish_index_t86_available_time_version, test_candidate_pool_market_feed, test_feature_catalogue, test_daily_bars_store, test_collector_source_alignment_contract",
+      "result": "423 passed, 1 skipped"
+    },
+    {
+      "command": "the other 14 test_collector_* files, test_taiwan_official_connectors, scripts/test_cleanup_market_run_files, scripts/test_check_storage_manifest",
+      "result": "515 passed, 4 skipped"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "passed, no failures"
+    },
+    {
+      "command": "After the merge of d3546bb789: deploy/collector/tests test_backfill, test_config_and_startup_guards, test_tpex_institutional_history",
+      "result": "183 passed"
+    },
+    {
+      "command": "After the merge of d3546bb789: services/source_ingestion/tests test_daily_bars_store, test_collector_bundle_connector",
+      "result": "269 passed, 1 skipped (private native RSS pack not provided)"
+    }
+  ],
+  "tests_note": "Unless a row says otherwise, local suites ran on the content of code_head. The later merges of origin/dev (#9193 problem register, #9192 and #9195 evolution owner totals) touch none of this task's files. Existing assertions were not changed; three cases were added to the publication-time test.",
+  "residual_findings": [
+    "The collector's TWSE T86 spider (spiders.py) stores foreign_net_shares including foreign dealers, while the TPEx history and the official daily rows exclude them. The coordinator found foreign-dealer shares 0 on every T86 row checked, so the values are equal today.",
+    "SD_STRATEGY_DISCOVERY_SOURCES_2026-11-10.md section 6.6 still names 14 archive sources; this source is the fifteenth. The file is not in this card and needs the operator.",
+    "Keyed writes of new full days are above day_budget_bytes for margin (about 475 KB against 200,000) and flow (about 420 KB against 300,000). They are refused and recorded only in keyed_errors, which nothing reads (coordinator's figures).",
+    "The daily official TPEx rows store market TW with venue TPEx; the history rows store market TPEX as this card requires. The canonical symbol is the same, and no reader of this dataset that was inspected filters on market.",
+    "An empty page looks the same for a holiday and for a day not yet published. The README requires --end-date and a check of holidays_confirmed.",
+    "scripts/test_dev_remote_watchdog.py::test_runtime_pause_still_triggers_at_pause_after_launch still fails intermittently in CI (see ci)."
+  ],
+  "ci": {
+    "scope": "Records of old heads only. They do not count for the head that contains this file; its run, attempt and result are in the handoff message.",
+    "old_heads": [
+      {
+        "head": "b65290d511768077a3b8de6a89ad9dee511d3b89",
+        "run": 51240580101,
+        "attempts": {
+          "1": "failed: Service suites (postgres), the image pull was refused with 'toomanyrequests: Data limit exceeded'",
+          "2": "failed: Service suites (postgres), services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds. This PR does not touch that file.",
+          "3": "success"
+        }
+      },
+      {
+        "head": "e3c0ac2057b1f578b03a8ec9c51cff287824d608",
+        "run": 51233259956,
+        "result": "All checks except the review gate passed. Test sweep shard 1 failed once and passed when only the failed jobs were rerun.",
+        "first_failure": "scripts/test_dev_remote_watchdog.py::test_runtime_pause_still_triggers_at_pause_after_launch, exit 75 instead of 0. This PR does not touch that file; it passed 3 of 3 runs locally. Cause not investigated."
+      }
+    ]
+  }
+}

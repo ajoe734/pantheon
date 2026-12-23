@@ -953,8 +953,13 @@ def test_market_chip_records_malformed_payloads_and_overflow_as_withheld():
 
 
 # REGIME-DATA-INDEX-BREADTH-INTAKE-20261114 ---------------------------------------------------------------
-def _regime_observations(tmp_path, monkeypatch):
-    """Point-in-time observations from real collector bundle rows read through the production pull."""
+def _regime_observations(tmp_path, monkeypatch, *, index_available_clock):
+    """Point-in-time observations from real collector bundle rows read through the production pull.
+
+    Index rows get an explicit available_time (their trade date at ``index_available_clock`` UTC), so the
+    reader is tested on the recorded value and not on whichever default the writer applies. Breadth rows
+    keep the writer's available_time.
+    """
     from services.source_ingestion.tests.test_collector_bundle_connector import (
         pull_regime_records, regime_collector_files,
     )
@@ -967,6 +972,8 @@ def _regime_observations(tmp_path, monkeypatch):
     for rec in records:
         row = {**rec.metadata["normalized_row"], "available_time": rec.metadata["available_time"],
                "ingest_time": rec.metadata["ingest_time"]}
+        if rec.metadata["dataset"] == "tw_index_daily":
+            row["available_time"] = f"{rec.metadata['trade_date']}T{index_available_clock}Z"
         out += fc.observations_from_row(rec.metadata["dataset"], row)
     return out
 
@@ -993,24 +1000,41 @@ def test_catalogue_declares_index_series_and_breadth_fields_mirrored_in_factor_r
 
 
 def test_read_feature_series_returns_point_in_time_index_and_breadth_values_from_real_rows(tmp_path, monkeypatch):
-    obs = _regime_observations(tmp_path, monkeypatch)
+    # 07:00Z is an arbitrary test value, not the official publication time.
+    obs = _regime_observations(tmp_path, monkeypatch, index_available_clock="07:00:00")
     taiex = "發行量加權股價指數"
-    # Real rows are acquired on the pull date: nothing is visible before that, whatever the event date.
-    acquired = max(o["available_time"] for o in obs)[:10]
-    assert fc.read_feature_series(obs, "tw_index_daily", "close", decision_time="2026-11-10", entity=taiex) == ()
-    series = fc.read_feature_series(obs, "tw_index_daily", "close", decision_time=acquired, entity=taiex)
+
+    def index_days(decision_time, entity=taiex):
+        seen = fc.read_feature_series(obs, "tw_index_daily", "close", decision_time=decision_time, entity=entity)
+        return [o["event_time"] for o in seen]
+
+    # A row is hidden until its recorded available_time and visible from that moment on.
+    assert index_days("2012-01-02T06:59:59Z", entity=None) == []
+    assert index_days("2012-01-02T07:00:00Z") == ["2012-01-02"]
+    published = "2026-11-10T07:00:00Z"
+    before = index_days("2026-11-10T06:59:59Z")
+    assert before and "2026-11-10" not in before
+    assert index_days(published) == [*before, "2026-11-10"]
+    series = fc.read_feature_series(obs, "tw_index_daily", "close", decision_time=published, entity=taiex)
+    assert all(o["available_time"] == f"{o['event_time']}T07:00:00Z" for o in series)
     by_day = {o["event_time"]: o["value"] for o in series}
     assert by_day["2026-11-10"] == 42711.92 and by_day["2012-01-02"] == 6952.21
     assert [o["event_time"] for o in series] == sorted(by_day)
     assert all(o["entity"] == taiex and o["availability_lag_days"] == 0 for o in series)
     # open/high/low only where the source states them (the OHLC history), never filled for MI_INDEX days.
-    opens = fc.read_feature_series(obs, "tw_index_daily", "open", decision_time=acquired, entity=taiex)
+    opens = fc.read_feature_series(obs, "tw_index_daily", "open", decision_time=published, entity=taiex)
     assert {o["event_time"] for o in opens} == {o["event_time"] for o in series} - {"2026-11-10"}
     assert next(o for o in opens if o["event_time"] == "2012-01-02")["value"] == 7071.35
-    # Other indices are separate series; a decision time before a day is acquired hides it.
+    # Other indices are separate series, hidden and shown by the same recorded time.
     sectors = {o["entity"] for o in obs if o["dataset"] == "tw_index_daily"}
     assert taiex in sectors and len(sectors) >= 56
-    assert fc.read_feature_series(obs, "tw_index_daily", "close", decision_time="2012-01-05") == ()
+    for decision_time, visible in (("2026-11-10T06:59:59Z", {taiex}), (published, sectors)):
+        seen = fc.read_feature_series(obs, "tw_index_daily", "close", decision_time=decision_time)
+        assert {o["entity"] for o in seen} == visible
+    # Breadth stays available from acquisition (the pull date): nothing is visible on the event date.
+    acquired = max(o["available_time"] for o in obs if o["dataset"] == "tw_market_breadth_daily")[:10]
+    assert fc.read_feature_series(obs, "tw_market_breadth_daily", "whole_market_advancers",
+                                  decision_time="2026-11-10") == ()
     breadth = fc.read_feature_series(obs, "tw_market_breadth_daily", "whole_market_advancers", decision_time=acquired)
     assert [(o["entity"], o["event_time"]) for o in breadth] == [("TW", "2026-11-10")]
     assert isinstance(breadth[0]["value"], float) and breadth[0]["value"] > 0
@@ -1055,3 +1079,63 @@ def test_tx_daily_withholds_unpriced_front_month_and_partial_open_interest():
     assert fc.market_chip_observations('taifex_market_tx_daily', rows, truncated=True)['reason'] == 'record_cap_prevents_complete_market'
     mixed = [rows[0], {**rows[1], 'date': '2026-11-12'}]
     assert fc.market_chip_observations('taifex_market_tx_daily', mixed)['reason'] == 'mixed_session_rows'
+
+
+# Collector T86 normalized_row as stored: *_net_shares names, trade_date, bare symbol plus exchange, no available_time.
+_T86_ROW = {
+    "dataset": "tw_institutional_flow", "exchange": "TWSE", "source_dataset": "T86", "symbol": "2330",
+    "security_name": "台積電", "trade_date": "2026-11-10", "foreign_net_shares": 6500000,
+    "investment_trust_net_shares": 900000, "dealer_net_shares": -450000, "total_institutional_net_shares": 6950000,
+}
+_T86_VALUES = {"foreign_net_shares": 6500000.0, "trust_net_shares": 900000.0, "dealer_net_shares": -450000.0}
+
+
+@pytest.mark.parametrize("available", [
+    "2026-11-10T20:00:00+08:00",  # stored publication time
+    None,                         # not stored: the T86 publication hour, not the generic 18:00 default
+    "2026-11-10",                 # a date is not a time
+])
+def test_collector_t86_row_is_read_and_hidden_until_2000_taipei(available):
+    row = dict(_T86_ROW) if available is None else {**_T86_ROW, "available_time": available}
+    observations = fc.observations_from_row("tw_institutional_flows", row, ingest_time="2026-11-11T12:00:00Z")
+    assert {o["field"]: o["value"] for o in observations} == _T86_VALUES
+    assert {(o["entity"], o["event_time"], o["available_time"]) for o in observations} == {
+        ("2330.TWSE", "2026-11-10", "2026-11-10T12:00:00Z")}
+
+    def seen(clock):
+        return {field: [o["value"] for o in fc.read_feature_series(
+            observations, "tw_institutional_flows", field,
+            decision_time=f"2026-11-10T{clock}+08:00", entity="2330.TWSE")] for field in _T86_VALUES}
+
+    for hidden in ("18:00:00", "19:59:00", "19:59:59"):
+        assert seen(hidden) == {field: [] for field in _T86_VALUES}
+    assert seen("20:00:00") == {field: [value] for field, value in _T86_VALUES.items()}
+
+
+def test_collector_t86_row_keeps_a_later_stored_time_to_the_microsecond():
+    row = {**_T86_ROW, "available_time": "2026-11-11T12:00:00.250000Z"}
+    observations = fc.observations_from_row("tw_institutional_flows", row, ingest_time=INGEST)
+    assert {o["available_time"] for o in observations} == {"2026-11-11T12:00:00.250000Z"}
+
+
+def test_collector_t86_row_is_not_tpex_and_missing_or_bad_input_is_not_invented():
+    assert fc.observations_from_row("tpex_institutional_flows", _T86_ROW, ingest_time=INGEST) == []
+    partial = {k: v for k, v in _T86_ROW.items() if k != "dealer_net_shares"}
+    assert {o["field"] for o in fc.observations_from_row("tw_institutional_flows", partial, ingest_time=INGEST)} == {
+        "foreign_net_shares", "trust_net_shares"}
+    with pytest.raises(fc.FeatureCatalogueError):
+        fc.observations_from_row("tw_institutional_flows", {**_T86_ROW, "trade_date": "20261110"}, ingest_time=INGEST)
+    unknown_venue = {k: v for k, v in _T86_ROW.items() if k not in ("exchange", "source_dataset")}
+    assert {o["entity"] for o in fc.observations_from_row(
+        "tw_institutional_flows", unknown_venue, ingest_time=INGEST)} == {"2330"}  # no market is guessed
+
+
+def test_official_institutional_row_format_is_unchanged():
+    row = next(r for r in _recorded_chip_rows("tw_institutional_flow", "TPEx") if r["foreign_net"])
+    day = row["date"]
+    for dataset in ("tw_institutional_flows", "tpex_institutional_flows"):
+        observations = fc.observations_from_row(dataset, {**row, "available_time": day})
+        assert {o["field"]: o["value"] for o in observations} == {
+            f.field: float(row[f.source_field]) for f in fc.catalogue_fields() if f.dataset == dataset}
+        assert {(o["entity"], o["event_time"], o["available_time"]) for o in observations} == {
+            (row["symbol_canonical"], day, f"{day}T10:00:00Z")}  # the 18:00 Taipei default of this format

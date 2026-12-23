@@ -24,6 +24,7 @@ from collector_stack.spiders import TwseDailyPriceHistorySpider
 TWSE = "collector-tw-twse-price-history"
 TPEX = "collector-tw-tpex-price-history"
 T86 = "collector-tw-twse-t86"
+TPEX_FLOW = "collector-tw-tpex-institutional-flow"
 NO_DATA = {"stat": "很抱歉，沒有符合條件的資料!"}
 
 
@@ -111,6 +112,25 @@ def test_t86_and_cli_dry_run(tmp_path: Path, capsys) -> None:
     plan = json.loads(capsys.readouterr().out)
     assert 470 <= plan["requests"] <= 500
     assert plan["min_interval_seconds"] == 5.0
+
+
+def test_institutional_flow_plan_covers_the_requested_history(tmp_path: Path, capsys) -> None:
+    code = cli_main(["--root-dir", str(tmp_path), "backfill", "--source", TPEX_FLOW,
+                     "--start-date", "2024-11-11", "--end-date", "2026-11-13", "--dry-run"])
+    assert code == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert (plan["first_date"], plan["last_date"], plan["requests"]) == ("2024-11-11", "2026-11-13", 490)
+    assert (plan["min_interval_seconds"], plan["estimated_wall_seconds"]) == (5.0, 2450.0)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_backfill_refuses_a_span_over_the_policy_limit_before_any_request(tmp_path: Path, test_hasher) -> None:
+    transport = FixtureTransport()
+    runner = _runner(tmp_path, test_hasher, transport)
+    assert runner.config.get_source(TPEX_FLOW).raw_config["backfill_max_span_days"] == 800
+    with pytest.raises(ValueError, match="spans 801 days"):
+        run_backfill(runner, TPEX_FLOW, ["2024-11-11", "2027-01-20"], sleep_fn=lambda _s: None)
+    assert transport.calls == []
 
 
 def test_daily_run_fetches_only_newest_published_trading_day(fixtures_dir: Path) -> None:

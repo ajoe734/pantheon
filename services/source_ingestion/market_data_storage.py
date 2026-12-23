@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import gzip
+import hashlib
 import logging
 import os
 import re
@@ -278,10 +280,13 @@ class MarketDataStorageManifest:
     schema_version: str = "market_data_storage_manifest.v1"
     skipped_not_listed_count: int = 0
     unchanged_company_profile_venues: tuple[str, ...] = ()
+    skipped_unchanged_fundamentals_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         unchanged = {"unchanged_company_profile_venues": list(self.unchanged_company_profile_venues)} \
             if self.unchanged_company_profile_venues else {}
+        skipped_fund = {"skipped_unchanged_fundamentals_count": self.skipped_unchanged_fundamentals_count} \
+            if self.skipped_unchanged_fundamentals_count else {}
         return {
             "schema_version": self.schema_version,
             "ingest_run_id": self.ingest_run_id,
@@ -296,6 +301,7 @@ class MarketDataStorageManifest:
                 "normalized_row_count": sum(int(ref.get("row_count") or 0) for ref in self.normalized_refs),
                 "skipped_not_listed_count": self.skipped_not_listed_count,
                 **unchanged,
+                **skipped_fund,
             },
         }
 
@@ -313,6 +319,105 @@ def _compact_keyed_record(record: SourceRecord, dataset: str) -> dict[str, Any]:
 
 
 INDUSTRY_CLASSIFICATION_DATASET = "tw_industry_classification"
+
+FUNDAMENTAL_DEDUP_DATASETS = frozenset({"tw_monthly_revenue", "tw_financial_statement"})
+_FUNDAMENTAL_VOLATILE_FIELDS = frozenset({
+    "ingest_time",
+    "ingest_run_id",
+    "fetched_at",
+    "observed_at",
+    "created_at",
+    "raw_ref",
+    "content_ref",
+    "refresh_coverage",
+    "ingest_job",
+    "as_of_date",
+    "body",
+})
+
+
+def _canonical_fundamental_symbol(row: Mapping[str, Any], meta: Mapping[str, Any]) -> str | None:
+    raw = row.get("symbol_canonical") or meta.get("symbol_canonical") or row.get("symbol") or meta.get("symbol")
+    text = str(raw or "").strip().upper()
+    if not text:
+        return None
+    if "." in text:
+        code, _, suffix = text.rpartition(".")
+        if suffix in {"TW", "TWSE"}:
+            return f"{code}.TWSE"
+        if suffix in {"TWO", "TPEX"}:
+            return f"{code}.TPEX"
+        return text
+    venue = str(row.get("venue") or meta.get("venue") or "").strip().upper()
+    if venue in {"TWSE", "TW"}:
+        return f"{text}.TWSE"
+    if venue in {"TPEX", "TWO"}:
+        return f"{text}.TPEX"
+    return text
+
+
+def _canonical_fundamental_available_time(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) == 10 and "T" not in text and "t" not in text and " " not in text:
+        try:
+            return date.fromisoformat(text).isoformat()
+        except ValueError:
+            return None
+    if text[-1] in "zZ":
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    utc = dt.astimezone(timezone.utc)
+    if utc.microsecond:
+        return utc.isoformat().replace("+00:00", "Z")
+    return utc.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_ingest_stamp(row: Mapping[str, Any], meta: Mapping[str, Any]) -> datetime:
+    raw = row.get("ingest_time") or meta.get("ingest_time")
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text[-1] in "zZ":
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is not None and dt.utcoffset() is not None:
+                return dt.astimezone(timezone.utc)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _fundamental_key_and_hash(
+    dataset_slug: str,
+    meta: Mapping[str, Any],
+) -> tuple[tuple[str, str, str, str], str] | None:
+    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else meta
+    sym = _canonical_fundamental_symbol(row, meta)
+    event = str(row.get("event_time") or row.get("date") or meta.get("event_time") or meta.get("date") or "").strip()[:10]
+    avail = _canonical_fundamental_available_time(row.get("available_time") or meta.get("available_time"))
+    if not sym or len(event) != 10 or not avail:
+        return None
+    cleaned = {k: v for k, v in row.items() if k not in _FUNDAMENTAL_VOLATILE_FIELDS}
+    cleaned["symbol_canonical"] = sym
+    cleaned["event_time"] = event
+    cleaned["available_time"] = avail
+    for field_name in ("value_revision", "source_dataset"):
+        val = row.get(field_name) or meta.get(field_name)
+        if val not in (None, ""):
+            cleaned[field_name] = val
+    content_hash = hashlib.sha256(
+        json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return (dataset_slug, sym, event, avail), content_hash
 
 
 def _industry_row(record: SourceRecord) -> Mapping[str, Any]:
@@ -452,6 +557,7 @@ class MarketDataStorageWriter:
         # Dual write (SD_MARKET_DATA_ONE_WRITE_PER_DAY T1): nothing reads it yet except tests.
         self.daily_bars_store = daily_bars_store if daily_bars_store is not None else DailyBarsStore(self.root)
         self._completion_guard = threading.Lock()
+        self._fundamentals_lock = threading.Lock()
         self._completion_running = False
         self._completion_last = -1e9
         self.last_daily_bars_completion: dict[str, Any] | None = None
@@ -504,6 +610,90 @@ class MarketDataStorageWriter:
                 dropped.update(id(r) for r in venue_records)
                 unchanged.append(venue)
         return [r for r in records if id(r) not in dropped], tuple(unchanged)
+
+    def _latest_stored_fundamental_hashes(
+        self,
+        dataset_slug: str,
+        symbols: set[str],
+    ) -> dict[tuple[str, str, str, str], tuple[datetime, str]]:
+        """Map (dataset, canonical_symbol, event_date, canonical_available_time) -> (ingest_stamp, content_hash).
+
+        Scans existing normalized run files in sorted path order so the tie-breaking rule matches
+        ``candidate_pool_market_feed._read_observations`` (latest ingest_time wins; first sorted
+        file wins an exact tie).
+        """
+        base = self.root / "normalized" / dataset_slug
+        if not symbols or not base.is_dir():
+            return {}
+        latest: dict[tuple[str, str, str, str], tuple[datetime, str]] = {}
+        for path in sorted(base.glob("date=*/*.jsonl*")):
+            try:
+                for row in _iter_normalized_rows(path):
+                    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+                    row_obj = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else meta
+                    sym = _canonical_fundamental_symbol(row_obj, meta)
+                    if sym is None or sym not in symbols:
+                        continue
+                    parsed = _fundamental_key_and_hash(dataset_slug, meta)
+                    if parsed is None:
+                        continue
+                    key, content_hash = parsed
+                    stamp = _parse_ingest_stamp(row_obj, meta)
+                    held = latest.get(key)
+                    if held is None or stamp > held[0]:
+                        latest[key] = (stamp, content_hash)
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning("unreadable fundamental run file %s: %s", path, type(exc).__name__)
+                continue
+        return latest
+
+    def _drop_unchanged_fundamentals(
+        self,
+        records: list[SourceRecord],
+        connector: SourceConnector,
+    ) -> tuple[list[SourceRecord], int]:
+        """Drop identical fundamental rows already stored under the same (dataset, symbol, event_time, available_time).
+
+        Content changes at the same or a distinct ``available_time`` are always kept so version
+        and restatement history remain intact.
+        """
+        symbols_by_dataset: dict[str, set[str]] = {}
+        for record in records:
+            dataset_slug = _slug(_dataset_for_record(record, connector))
+            if dataset_slug not in FUNDAMENTAL_DEDUP_DATASETS:
+                continue
+            row_obj = record.metadata.get("normalized_row") if isinstance(record.metadata.get("normalized_row"), Mapping) else record.metadata
+            sym = _canonical_fundamental_symbol(row_obj, record.metadata)
+            if sym is not None:
+                symbols_by_dataset.setdefault(dataset_slug, set()).add(sym)
+        if not symbols_by_dataset:
+            return records, 0
+        latest_by_dataset = {
+            dataset_slug: self._latest_stored_fundamental_hashes(dataset_slug, syms)
+            for dataset_slug, syms in symbols_by_dataset.items()
+        }
+        kept: list[SourceRecord] = []
+        skipped = 0
+        for record in records:
+            dataset_slug = _slug(_dataset_for_record(record, connector))
+            if dataset_slug not in FUNDAMENTAL_DEDUP_DATASETS:
+                kept.append(record)
+                continue
+            parsed = _fundamental_key_and_hash(dataset_slug, record.metadata)
+            if parsed is None:
+                kept.append(record)
+                continue
+            key, content_hash = parsed
+            latest = latest_by_dataset.setdefault(dataset_slug, {})
+            row_obj = record.metadata.get("normalized_row") if isinstance(record.metadata.get("normalized_row"), Mapping) else record.metadata
+            stamp = _parse_ingest_stamp(row_obj, record.metadata)
+            held = latest.get(key)
+            if held is not None and held[1] == content_hash:
+                skipped += 1
+                continue
+            kept.append(record)
+            latest[key] = (max(stamp, held[0]) if held is not None else stamp, content_hash)
+        return kept, skipped
 
     def _corporate_action_run_file_entries(self, *, source: str) -> tuple[list[tuple[int, int, Path]], bool]:
         """List existing corporate-action raw/normalized JSONL run files only (never SQLite or bundles)."""
@@ -810,167 +1000,175 @@ class MarketDataStorageWriter:
         if str(getattr(getattr(result.run, "status", None), "value", "")) not in ("failed", "rejected"):  # a failed fetch keeps its own typed failure
             self._refuse_incomplete_company_profiles(records, connector)
         records, unchanged_venues = self._drop_unchanged_company_profiles(records, connector)
-        if not records:
-            return MarketDataStorageManifest(
-                ingest_run_id=result.run.ingest_run_id, skipped_not_listed_count=skipped_not_listed,
-                unchanged_company_profile_venues=unchanged_venues,
-            )
-
-        grouped: dict[tuple[str, str], list[SourceRecord]] = {}
-        for record in records:
-            grouped.setdefault((_dataset_for_record(record, connector), _date_for_record(record)), []).append(record)
-
-        raw_refs: list[dict[str, Any]] = []
-        normalized_refs: list[dict[str, Any]] = []
-        feature_refs: list[dict[str, Any]] = []
-        source = _slug(connector.connector_id)
-        has_corporate_action = any(
-            _slug(dataset) in CORPORATE_ACTION_RUN_FILE_DATASETS for dataset, _ in grouped
+        has_fundamentals = any(
+            _slug(_dataset_for_record(r, connector)) in FUNDAMENTAL_DEDUP_DATASETS for r in records
         )
-        if has_corporate_action:
-            self._check_corporate_action_batch_budget(
-                grouped, source=source, ingest_run_id=result.run.ingest_run_id, connector=connector
-            )
-        protected_corporate_action_paths: set[Path] = set()
-        skip_daily_run_files = not tw_price_daily_run_files_enabled()
-        keyed_mode = keyed_datasets_write_mode()
-        from .daily_bars_store import KEYED_DATASETS
+        skipped_fundamentals = 0
+        with self._fundamentals_lock if has_fundamentals else contextlib.nullcontext():
+            if has_fundamentals:
+                records, skipped_fundamentals = self._drop_unchanged_fundamentals(records, connector)
+            if not records:
+                return MarketDataStorageManifest(
+                    ingest_run_id=result.run.ingest_run_id, skipped_not_listed_count=skipped_not_listed,
+                    unchanged_company_profile_venues=unchanged_venues,
+                    skipped_unchanged_fundamentals_count=skipped_fundamentals,
+                )
 
-        # Keyed-only batch write for the three survivorship auxiliary datasets (when not explicitly
-        # rolled back to run_files): stops whole-history run-file copies while keeping global defaults intact.
-        aux_handled_slugs: set[str] = set()
-        if keyed_mode != "run_files":
-            aux_by_dataset: dict[str, list[tuple[str, str, list[SourceRecord]]]] = {}
+            grouped: dict[tuple[str, str], list[SourceRecord]] = {}
+            for record in records:
+                grouped.setdefault((_dataset_for_record(record, connector), _date_for_record(record)), []).append(record)
+
+            raw_refs: list[dict[str, Any]] = []
+            normalized_refs: list[dict[str, Any]] = []
+            feature_refs: list[dict[str, Any]] = []
+            source = _slug(connector.connector_id)
+            has_corporate_action = any(
+                _slug(dataset) in CORPORATE_ACTION_RUN_FILE_DATASETS for dataset, _ in grouped
+            )
+            if has_corporate_action:
+                self._check_corporate_action_batch_budget(
+                    grouped, source=source, ingest_run_id=result.run.ingest_run_id, connector=connector
+                )
+            protected_corporate_action_paths: set[Path] = set()
+            skip_daily_run_files = not tw_price_daily_run_files_enabled()
+            keyed_mode = keyed_datasets_write_mode()
+            from .daily_bars_store import KEYED_DATASETS
+
+            # Keyed-only batch write for the three survivorship auxiliary datasets (when not explicitly
+            # rolled back to run_files): stops whole-history run-file copies while keeping global defaults intact.
+            aux_handled_slugs: set[str] = set()
+            if keyed_mode != "run_files":
+                aux_by_dataset: dict[str, list[tuple[str, str, list[SourceRecord]]]] = {}
+                for (dataset, run_date), dataset_records in sorted(grouped.items()):
+                    dataset_slug = _slug(dataset)
+                    if dataset_slug in SURVIVORSHIP_AUX_KEYED_DATASETS and dataset_slug in KEYED_DATASETS:
+                        aux_by_dataset.setdefault(dataset_slug, []).append((dataset, run_date, dataset_records))
+                for dataset_slug, date_groups in sorted(aux_by_dataset.items()):
+                    all_records = [rec for _, _, recs in date_groups for rec in recs]
+                    out = self._write_keyed(
+                        dataset_slug, "", all_records, ingest_run_id=result.run.ingest_run_id, fail_closed=True,
+                    )
+                    part_refs = (out or {}).get("partition_refs") or {}
+                    for dataset, run_date, dataset_records in date_groups:
+                        ref_info = part_refs.get(run_date)
+                        if ref_info is not None:
+                            normalized_refs.append(
+                                {
+                                    "ref_type": "normalized_rows",
+                                    "dataset": dataset,
+                                    "date": run_date,
+                                    "uri": ref_info["uri"],
+                                    "row_count": len(dataset_records),
+                                    "schema_hash": _schema_hash(dataset_records, connector),
+                                    "storage_mode": "keyed",
+                                    "content_digest": ref_info["content_digest"],
+                                }
+                            )
+                    aux_handled_slugs.add(dataset_slug)
+
             for (dataset, run_date), dataset_records in sorted(grouped.items()):
                 dataset_slug = _slug(dataset)
-                if dataset_slug in SURVIVORSHIP_AUX_KEYED_DATASETS and dataset_slug in KEYED_DATASETS:
-                    aux_by_dataset.setdefault(dataset_slug, []).append((dataset, run_date, dataset_records))
-            for dataset_slug, date_groups in sorted(aux_by_dataset.items()):
-                all_records = [rec for _, _, recs in date_groups for rec in recs]
-                out = self._write_keyed(
-                    dataset_slug, "", all_records, ingest_run_id=result.run.ingest_run_id, fail_closed=True,
-                )
-                part_refs = (out or {}).get("partition_refs") or {}
-                for dataset, run_date, dataset_records in date_groups:
-                    ref_info = part_refs.get(run_date)
-                    if ref_info is not None:
-                        normalized_refs.append(
-                            {
-                                "ref_type": "normalized_rows",
-                                "dataset": dataset,
-                                "date": run_date,
-                                "uri": ref_info["uri"],
-                                "row_count": len(dataset_records),
-                                "schema_hash": _schema_hash(dataset_records, connector),
-                                "storage_mode": "keyed",
-                                "content_digest": ref_info["content_digest"],
-                            }
-                        )
-                aux_handled_slugs.add(dataset_slug)
+                if dataset_slug in aux_handled_slugs:
+                    continue
+                if skip_daily_run_files and dataset_slug == _slug(_DAILY_BAR_DATASET):
+                    continue  # daily_bars (dual write below) is the only store of this dataset
 
-        for (dataset, run_date), dataset_records in sorted(grouped.items()):
-            dataset_slug = _slug(dataset)
-            if dataset_slug in aux_handled_slugs:
-                continue
-            if skip_daily_run_files and dataset_slug == _slug(_DAILY_BAR_DATASET):
-                continue  # daily_bars (dual write below) is the only store of this dataset
-
-            if keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
-                self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id)
-                if keyed_mode == "keyed_only":
-                    continue  # the keyed store is the only store of this dataset
-            raw_policy = _raw_storage_policy(dataset_records, connector, dataset)
-            raw_suffix = ".jsonl.gz" if raw_policy.get("compression") == "gzip" else ".jsonl"
-            raw_path = self.root / "raw" / source / dataset_slug / f"date={run_date}" / f"{result.run.ingest_run_id}{raw_suffix}"
-            normalized_path = (
-                self.root
-                / "normalized"
-                / dataset_slug
-                / f"date={run_date}"
-                / f"{result.run.ingest_run_id}.jsonl"
-            )
-            _append_jsonl(
-                raw_path,
-                [record.to_dict() for record in dataset_records],
-                compression=str(raw_policy.get("compression") or "none"),
-            )
-            _append_jsonl(
-                normalized_path,
-                [
-                    {
-                        "source_id": record.source_id,
-                        "connector_id": record.connector_id,
-                        "dataset": dataset,
-                        "content_ref": record.content_ref,
-                        "metadata": dict(record.metadata),
-                    }
-                    for record in dataset_records
-                ],
-            )
-            if dataset_slug in CORPORATE_ACTION_RUN_FILE_DATASETS:
-                protected_corporate_action_paths.add(raw_path)
-                protected_corporate_action_paths.add(normalized_path)
-            raw_refs.append(
-                {
-                    "ref_type": "raw_object",
-                    "source": connector.connector_id,
-                    "dataset": dataset,
-                    "date": run_date,
-                    "uri": raw_path.as_posix(),
-                    "row_count": len(dataset_records),
-                    "compression": raw_policy.get("compression", "none"),
-                    "retention_days": raw_policy.get("retention_days"),
-                    "retention_policy_ref": raw_policy.get("retention_policy_ref"),
-                    "storage_class": raw_policy.get("storage_class"),
-                }
-            )
-            normalized_refs.append(
-                {
-                    "ref_type": "normalized_rows",
-                    "dataset": dataset,
-                    "date": run_date,
-                    "uri": normalized_path.as_posix(),
-                    "row_count": len(dataset_records),
-                    "schema_hash": _schema_hash(dataset_records, connector),
-                }
-            )
-            raw_only = {str(v) for v in (connector.metadata or {}).get("raw_only_datasets") or ()}
-            for feature_dataset in () if (dataset in raw_only or dataset_slug == INDUSTRY_CLASSIFICATION_DATASET
-                                          or not feature_files_enabled()) else _feature_targets(dataset_records, connector):
-                feature_path = (
+                if keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
+                    self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id)
+                    if keyed_mode == "keyed_only":
+                        continue  # the keyed store is the only store of this dataset
+                raw_policy = _raw_storage_policy(dataset_records, connector, dataset)
+                raw_suffix = ".jsonl.gz" if raw_policy.get("compression") == "gzip" else ".jsonl"
+                raw_path = self.root / "raw" / source / dataset_slug / f"date={run_date}" / f"{result.run.ingest_run_id}{raw_suffix}"
+                normalized_path = (
                     self.root
-                    / "features"
-                    / _slug(feature_dataset)
+                    / "normalized"
+                    / dataset_slug
                     / f"date={run_date}"
                     / f"{result.run.ingest_run_id}.jsonl"
                 )
                 _append_jsonl(
-                    feature_path,
+                    raw_path,
+                    [record.to_dict() for record in dataset_records],
+                    compression=str(raw_policy.get("compression") or "none"),
+                )
+                _append_jsonl(
+                    normalized_path,
                     [
                         {
                             "source_id": record.source_id,
                             "connector_id": record.connector_id,
-                            "source_dataset": dataset,
-                            "feature_dataset": feature_dataset,
-                            "feature_as_of_time": record.metadata.get("feature_as_of_time")
-                            or record.metadata.get("available_time")
-                            or record.metadata.get("event_time")
-                            or run_date,
+                            "dataset": dataset,
+                            "content_ref": record.content_ref,
+                            "metadata": dict(record.metadata),
                         }
                         for record in dataset_records
                     ],
                 )
-                feature_refs.append(
+                if dataset_slug in CORPORATE_ACTION_RUN_FILE_DATASETS:
+                    protected_corporate_action_paths.add(raw_path)
+                    protected_corporate_action_paths.add(normalized_path)
+                raw_refs.append(
                     {
-                        "ref_type": "feature_rows",
-                        "dataset": feature_dataset,
-                        "source_dataset": dataset,
+                        "ref_type": "raw_object",
+                        "source": connector.connector_id,
+                        "dataset": dataset,
                         "date": run_date,
-                        "uri": feature_path.as_posix(),
+                        "uri": raw_path.as_posix(),
                         "row_count": len(dataset_records),
-                        "feature_as_of_time": run_date,
+                        "compression": raw_policy.get("compression", "none"),
+                        "retention_days": raw_policy.get("retention_days"),
+                        "retention_policy_ref": raw_policy.get("retention_policy_ref"),
+                        "storage_class": raw_policy.get("storage_class"),
                     }
                 )
+                normalized_refs.append(
+                    {
+                        "ref_type": "normalized_rows",
+                        "dataset": dataset,
+                        "date": run_date,
+                        "uri": normalized_path.as_posix(),
+                        "row_count": len(dataset_records),
+                        "schema_hash": _schema_hash(dataset_records, connector),
+                    }
+                )
+                raw_only = {str(v) for v in (connector.metadata or {}).get("raw_only_datasets") or ()}
+                for feature_dataset in () if (dataset in raw_only or dataset_slug == INDUSTRY_CLASSIFICATION_DATASET
+                                              or not feature_files_enabled()) else _feature_targets(dataset_records, connector):
+                    feature_path = (
+                        self.root
+                        / "features"
+                        / _slug(feature_dataset)
+                        / f"date={run_date}"
+                        / f"{result.run.ingest_run_id}.jsonl"
+                    )
+                    _append_jsonl(
+                        feature_path,
+                        [
+                            {
+                                "source_id": record.source_id,
+                                "connector_id": record.connector_id,
+                                "source_dataset": dataset,
+                                "feature_dataset": feature_dataset,
+                                "feature_as_of_time": record.metadata.get("feature_as_of_time")
+                                or record.metadata.get("available_time")
+                                or record.metadata.get("event_time")
+                                or run_date,
+                            }
+                            for record in dataset_records
+                        ],
+                    )
+                    feature_refs.append(
+                        {
+                            "ref_type": "feature_rows",
+                            "dataset": feature_dataset,
+                            "source_dataset": dataset,
+                            "date": run_date,
+                            "uri": feature_path.as_posix(),
+                            "row_count": len(dataset_records),
+                            "feature_as_of_time": run_date,
+                        }
+                    )
 
         if protected_corporate_action_paths:
             protected_corporate_action_paths.update(extra_protected_corporate_action_paths)
@@ -986,6 +1184,7 @@ class MarketDataStorageWriter:
             feature_refs=tuple(feature_refs),
             skipped_not_listed_count=skipped_not_listed,
             unchanged_company_profile_venues=unchanged_venues,
+            skipped_unchanged_fundamentals_count=skipped_fundamentals,
         )
 
 

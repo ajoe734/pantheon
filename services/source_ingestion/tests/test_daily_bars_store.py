@@ -1232,3 +1232,171 @@ def test_rows_of_other_sources_keep_their_available_time(tmp_path):
     rows, _, _ = store.extract_rows([dbs_record(line)], ingest_run_id="r", default_market="TW")
     assert rows[0]["available_time"] == utc(CAPTURE)
     assert store.counters["capture_time_without_publication"] == 0
+
+
+# --- TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV: symbol before market, key version, frozen old partitions ---
+FLOW, MARGIN = "tw_institutional_flow", "tw_margin_short_balance"
+VERSIONED = (FLOW, MARGIN)
+OLD_SYMBOL_ALIASES = ("market", "symbol_canonical", "symbol", "stock_id", "code")
+
+
+def _official_records(dataset: str, count: int = 5, day: str = "1151118", bump: int = 0):
+    """TPEx rows through the real official normalizer (all ``market = TW``)."""
+    from datetime import timedelta
+
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+
+    connector = {FLOW: "tw-official-tpex-institutional-flow", MARGIN: "tw-official-tpex-margin-balances"}[dataset]
+    values = {FLOW: {"ForeignInvestorsIncludeMainlandAreaInvestors-TotalBuy": "10", "TotalDifference": str(7 + bump)},
+              MARGIN: {"MarginPurchase": "1", "MarginPurchaseBalance": str(10 + bump)}}[dataset]
+    payload = [{"Date": day, "SecuritiesCompanyCode": f"{3000 + i}", "CompanyName": f"T{i}", **values} for i in range(count)]
+    fetched = datetime(2026, 11, 19, 18, 50, tzinfo=timezone(timedelta(hours=8)))
+    return chip_profile_provider(connector).records_from_payload(dataset, "TPEx", payload, fetch_time=fetched, trace_id="t")
+
+
+def _official(dataset: str, *args, **kw) -> list[dict]:
+    """The same rows in the shape the keyed writer stores."""
+    from services.source_ingestion.market_data_storage import _compact_keyed_record
+
+    return [_compact_keyed_record(r, dataset) for r in _official_records(dataset, *args, **kw)]
+
+
+def _legacy_store(root: Path, dataset: str) -> dbs.KeyedDatasetStore:
+    """The writer as it was: ``market`` before the symbol and no key version in the manifest."""
+    from dataclasses import replace
+
+    decl = dbs.KEYED_DATASETS[dataset]
+    return dbs.KeyedDatasetStore(root, replace(
+        decl, key_aliases=(OLD_SYMBOL_ALIASES, *decl.key_aliases[1:]), key_fallback_aliases=(), key_version=None))
+
+
+def _keyed(root: Path, dataset: str) -> dbs.KeyedDatasetStore:
+    return dbs.KeyedDatasetStore(root, dbs.KEYED_DATASETS[dataset])
+
+
+def _symbols(store: dbs.KeyedDatasetStore, partition: str) -> list[str]:
+    return sorted(r["metadata"]["normalized_row"]["symbol"] for r in store.records(partition))
+
+
+@pytest.mark.parametrize("dataset", VERSIONED)
+def test_official_rows_of_one_market_keep_every_symbol(tmp_path, dataset):
+    records = _official(dataset)
+    assert {r["metadata"]["normalized_row"]["market"] for r in records} == {"TW"}
+    store = _keyed(tmp_path / "new", dataset)
+    store.write_records(records)
+    assert _symbols(store, "2026-11-18") == ["3000", "3001", "3002", "3003", "3004"]
+    legacy = _legacy_store(tmp_path / "old", dataset)  # the defect: the last row wins
+    legacy.write_records(records)
+    assert _symbols(legacy, "2026-11-18") == ["3004"]
+
+
+def test_rows_with_an_investor_class_keep_every_symbol_and_class(tmp_path):
+    records = []
+    for base in _official(FLOW, 3):
+        for cls in ("foreign", "trust"):
+            row = {**base["metadata"]["normalized_row"], "investor_class": cls}
+            records.append({**base, "metadata": {**base["metadata"], "normalized_row": row}})
+    store, legacy = _keyed(tmp_path / "new", FLOW), _legacy_store(tmp_path / "old", FLOW)
+    store.write_records(records)
+    legacy.write_records(records)
+    assert len(store.records("2026-11-18")) == 6 and len(legacy.records("2026-11-18")) == 2
+
+
+@pytest.mark.parametrize("dataset", VERSIONED)
+def test_symbol_in_any_source_beats_market_and_an_aggregate_row_stays_writable(tmp_path, dataset):
+    store = _keyed(tmp_path, dataset)
+    row = {"market": "TW", "date": DAY}
+
+    def symbol_of(record):
+        key, partition = store.key_of(record)
+        assert partition == DAY
+        return key[0]
+
+    assert symbol_of({"metadata": {"symbol_canonical": "6488.TPEX", "normalized_row": row}}) == "6488.TPEX"
+    assert symbol_of({"metadata": {"normalized_row": row, "raw_row": {"stock_id": "6488"}}}) == "6488"
+    assert symbol_of({"metadata": {"normalized_row": row, "raw_row": {"SecuritiesCompanyCode": "6488"}}}) == "6488"
+    # the compact record drops metadata.raw_row when normalized_row already holds the same one
+    assert symbol_of({"metadata": {"normalized_row": {**row, "raw_row": {"證券代號": "6488"}}}}) == "6488"
+    # a raw row never supplies the partition: an undated row stays rejected
+    assert store.key_of({"metadata": {"normalized_row": {"market": "TW", "raw_row": {"date": "1151113"}}}}) is None
+    aggregate = {"metadata": {"normalized_row": {**row, "total_net": 1}}}
+    assert symbol_of(aggregate) == "TW"
+    out = store.write_records([aggregate, {"metadata": {"normalized_row": {"date": DAY, "total_net": 2}}}])
+    assert out["partitions_written"] == [DAY] and out["rejected_no_key"] == 0
+    assert set(store.verify_partition(DAY)["keys"]) == {k + ("",) * (len(store.declaration.key_fields) - 2)
+                                                        for k in (("TW", DAY), ("", DAY))}
+
+
+def test_only_the_two_datasets_carry_a_key_version_and_other_keys_are_unchanged(tmp_path):
+    assert {d for d, decl in dbs.KEYED_DATASETS.items() if decl.key_version or decl.key_fallback_aliases} == set(VERSIONED)
+    for dataset in VERSIONED:
+        store = _keyed(tmp_path, dataset)
+        store.write_records(_official(dataset))
+        assert store.read_manifest("2026-11-18")["key_version"] == dbs.KEYED_DATASETS[dataset].key_version
+        assert store.verify_partition("2026-11-18")["verified"] is True
+    other = _keyed(tmp_path, "tw_market_breadth_daily")  # ``market`` is the key there
+    other.write_records([{"metadata": {"symbol": "X", "normalized_row": {"market": m, "date": DAY}}} for m in ("TWSE", "TPEx")])
+    manifest = other.read_manifest(DAY)
+    assert set(manifest) == {"schema_version", "dataset", "key_fields", "partition", "generation", "row_count", "bytes",
+                             "files", "content_digest"}
+    assert other.verify_partition(DAY)["keys"] == {("TWSE", DAY), ("TPEx", DAY)}
+
+
+@pytest.mark.parametrize("dataset", VERSIONED)
+def test_partition_without_the_marker_is_preserved_byte_for_byte_and_reported(tmp_path, dataset):
+    _legacy_store(tmp_path, dataset).write_records(_official(dataset))
+    store = _keyed(tmp_path, dataset)
+
+    def frozen():
+        return {p.relative_to(store.base).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in store.base.rglob("*2026-11-18*/*") if p.is_file()} | {
+                    "manifest": store._manifest_path("2026-11-18").read_bytes()}
+
+    before = frozen()
+    assert len(before) == 2
+    records = _official(dataset, bump=1) + _official(dataset, day="1151117") + _official(dataset, day="1151119")
+    out = store.write_records(records)
+    assert out["partitions_preserved"] == ["2026-11-18"] and out["partitions_preserved_count"] == 1
+    assert out["partitions_written"] == ["2026-11-17", "2026-11-19"] and out["partitions_unchanged"] == []
+    assert "2026-11-18" not in out["partition_refs"]  # nothing of this write is stored there
+    assert store.counters["days_preserved"] == 1 and store.counters["days_written"] == 2
+    assert len(store.records("2026-11-17")) == len(store.records("2026-11-19")) == 5
+    assert frozen() == before
+    verify = store.verify_partition("2026-11-18")
+    assert (verify["verified"], verify["reason"], verify["keys"]) == (False, "key_version_mismatch", set())
+    again = store.write_records(records)
+    assert again["partitions_preserved"] == ["2026-11-18"] and len(again["partitions_unchanged"]) == 2
+    assert frozen() == before
+
+
+def test_a_damaged_old_partition_is_preserved_without_being_read(tmp_path):
+    _legacy_store(tmp_path, MARGIN).write_records(_official(MARGIN))
+    store = _keyed(tmp_path, MARGIN)
+    part = next(store.base.glob("date=*/part-*"))
+    part.write_bytes(b"damaged")
+    assert store.write_records(_official(MARGIN))["partitions_preserved"] == ["2026-11-18"]
+    assert part.read_bytes() == b"damaged"
+
+
+@pytest.mark.parametrize("dataset", VERSIONED)
+def test_storage_run_writes_run_files_when_the_old_partition_is_preserved(tmp_path, dataset, monkeypatch):
+    from services.source_ingestion.connectors import SourceConnector
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    monkeypatch.delenv("PANTHEON_KEYED_DATASETS_WRITE", raising=False)
+    _legacy_store(tmp_path, dataset).write_records(_official(dataset))
+    writer = MarketDataStorageWriter(tmp_path)
+    writer.write_run(result=SimpleNamespace(records=_official_records(dataset), run=SimpleNamespace(ingest_run_id="run-1")),
+                     connector=SourceConnector(connector_id="c1", source_type="market", provider="t",
+                                               license_scope="internal", metadata={}))
+    assert writer.keyed_errors == {} and writer.keyed_counters["partitions_written"] == 0
+    lines = (tmp_path / "normalized" / dataset / "date=2026-11-18" / "run-1.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 5
+
+
+@pytest.mark.parametrize("dataset", VERSIONED)
+def test_retention_still_deletes_a_preserved_partition(tmp_path, dataset):
+    _legacy_store(tmp_path, dataset).write_records(_official(dataset))
+    store = _keyed(tmp_path, dataset)
+    out = store.delete_partition("2026-11-18")
+    assert out["deleted"] is True and out["rows"] == 1 and store.partitions() == []

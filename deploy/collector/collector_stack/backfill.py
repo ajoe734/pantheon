@@ -20,6 +20,7 @@ BACKFILL_SOURCES = frozenset(
     {
         "collector-tw-twse-price-history",
         "collector-tw-tpex-price-history",
+        "collector-tw-tpex-institutional-flow",
         "collector-tw-twse-t86",
         "collector-tw-twse-index-breadth",
         "collector-tw-twse-taiex-history",
@@ -330,6 +331,11 @@ def run_backfill(
     if status_only and source_id not in STATUS_SOURCES:
         raise ValueError("status recollection requires a TWSE/TPEx all-market price source")
     policy = runner.config.get_source(source_id)
+    max_span = policy.raw_config.get("backfill_max_span_days")
+    if max_span and dates:
+        span = (date.fromisoformat(max(dates)) - date.fromisoformat(min(dates))).days + 1
+        if span > int(max_span):
+            raise ValueError(f"{source_id} backfill spans {span} days, more than backfill_max_span_days={max_span}")
     interval = max(5.0, float(policy.min_interval_seconds)) if status_only else float(policy.min_interval_seconds)
     ledger = BackfillLedger(ledger_path or runner.root_dir / "state" / ("status-recollect" if status_only else "backfill") / f"{source_id}.json")
     if status_only and len(set(dates) | set(ledger.done)) > STATUS_MAX_DATES:

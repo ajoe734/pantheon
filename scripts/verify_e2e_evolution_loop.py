@@ -20,6 +20,9 @@ Failure semantics (CI-safe):
 Usage:
     BFF_BASE=https://...sslip.io BFF_TOKEN=op-dev:admin:mfa \\
         python3 scripts/verify_e2e_evolution_loop.py
+
+POSTMORTEMS_AUTH_TOKEN (or POSTMORTEMS_AUTH_TOKEN_FILE) and
+POSTMORTEMS_DEFAULT_TENANT_ID authorize the postmortem draft read only.
 """
 from __future__ import annotations
 
@@ -33,6 +36,14 @@ import datetime
 import urllib.error
 import urllib.request
 import urllib.parse
+from pathlib import Path
+
+# Run directly, sys.path[0] is scripts/, so `services` needs the repository root.
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from services.persona.learning_feedback_bridge import _postmortems_auth_headers  # noqa: E402
 
 
 def _ctx():
@@ -79,7 +90,7 @@ def _is_malformed_open_incident(inc) -> tuple[bool, str]:
     return False, ""
 
 
-def _http_request(url, headers=None, method="GET", data=None, ctx=None):
+def _http_request(url, headers=None, method="GET", data=None, ctx=None, unredirected_headers=None):
     if headers is None:
         headers = {}
     if data is not None:
@@ -91,6 +102,8 @@ def _http_request(url, headers=None, method="GET", data=None, ctx=None):
     else:
         body = None
     req = urllib.request.Request(url, headers=headers, method=method, data=body)
+    for name, value in (unredirected_headers or {}).items():
+        req.add_unredirected_header(name, value)  # urllib would otherwise forward it to a redirect target
     try:
         with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
             res_body = r.read().decode("utf-8")
@@ -213,6 +226,9 @@ def run_full_cycle_verification(base, token, ctx):
     capital_url = os.environ.get("CAPITAL_API_URL", "http://localhost:18092")
     governance_url = os.environ.get("GOVERNANCE_API_URL", "http://localhost:18082")
     runtime_manager_url = os.environ.get("RUNTIME_MANAGER_API_URL", "http://localhost:18081")
+
+    # Resolved first so that a malformed credential stops the run before anything is injected.
+    postmortems_read_headers = _postmortems_auth_headers()
 
     # Step 1: Get active runtime bindings
     print("[1/11] Fetching active runtimes from BFF...")
@@ -340,7 +356,17 @@ def run_full_cycle_verification(base, token, ctx):
     pm_draft = None
     for _ in range(15):
         time.sleep(1.0)
-        pm_status, pm_payload = _http_request(f"{postmortems_url}/api/postmortems?incident_id={incident_id}", ctx=ctx)
+        pm_status, pm_payload = _http_request(
+            f"{postmortems_url}/api/postmortems?incident_id={incident_id}",
+            ctx=ctx,
+            unredirected_headers=postmortems_read_headers,
+        )
+        if pm_status in (401, 403):
+            # The response body is left out: it could echo the credential.
+            raise RuntimeError(
+                f"Postmortems read authorization denied (HTTP {pm_status}) for incident {incident_id}; "
+                "check POSTMORTEMS_AUTH_TOKEN and POSTMORTEMS_DEFAULT_TENANT_ID"
+            )
         if pm_status == 200 and pm_payload:
             pm_draft = pm_payload[0]
             break

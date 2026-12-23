@@ -76,6 +76,21 @@ def _memory_headers() -> Dict[str, str]:
     ).headers()}
 
 
+def _postmortems_auth_headers() -> Dict[str, str]:
+    """Postmortems-only read credential and tenant; anonymous when no credential is set."""
+    token = configured_service_token("POSTMORTEMS_AUTH_TOKEN")
+    if not token:
+        return {}
+    if not token.isascii() or not token.isprintable() or " " in token:
+        # http.client would echo the whole header value in its own error.
+        raise RuntimeError("POSTMORTEMS_AUTH_TOKEN is malformed")
+    headers = {"Authorization": f"Bearer {token}"}
+    tenant = os.getenv("POSTMORTEMS_DEFAULT_TENANT_ID", "").strip()
+    if tenant:
+        headers["X-Tenant-Id"] = tenant
+    return headers
+
+
 def _resolve_capital_token() -> str:
     for variable in (
         "PANTHEON_CAPITAL_AUTH_TOKEN",
@@ -539,7 +554,8 @@ def run_learning_feedback_bridge(
     postmortems: List[Dict[str, Any]] = []
     try:
         url = f"{pm_url}/api/postmortems?status=published"
-        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        headers = {"Accept": "application/json", **_postmortems_auth_headers()}
+        req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             postmortems = json.loads(resp.read().decode("utf-8"))
         log.info("Fetched %d published postmortems from postmortem API %s", len(postmortems), pm_url)

@@ -76,6 +76,24 @@ apply_dev_plan(
 
 通過原有 CAS、簽署範圍、相依、寫入衝突及 runtime 檢查後，原生層在同一筆修訂中恢復 `in_progress`、解除該 blocker 並將世代加一。任一新增檔被拒絕或稽核緩衝失敗，整批不生效。此變更沒有修改現役 supervisor 設定、安裝版本或使用者權限。
 
+## 請求的檔案已由子卡合併
+
+原卡請求檔案後，工作可能改由子卡完成並合併。呼叫格式不變，仍以 `artifacts` 帶入全部請求檔案並設 `resolve_scope=True`。原生層逐檔判斷是否已交付。已交付的檔案視為請求已滿足，不寫入原卡 `artifacts`，原卡不會取得寫入權，也不參與新增範圍的寫入衝突檢查。其餘檔案照常新增並通過原有全部檢查。任一檔案不符時整筆拒絕。
+
+每個已交付檔案須同時符合下列條件。
+
+1. blocker 有結構化 `requested_artifacts`，且請求集合與本次帶入的檔案完全一致。文字請求不適用。
+2. 子卡封存快照的 `development_for` 等於原卡編號。快照的雜湊與封存根目錄須符合 TaskStore 的 `archive_receipts`，狀態、結果及世代須符合 `terminal_facts`，結果為 `completed`，且看板上沒有同編號任務。編號字尾、`brief` 或 `next` 的文字都不是依據。
+3. 子卡通過「已合併來源的目錄交接」第 2、3 項的同一組驗證，即凍結的 PR、獨立審查及當前世代的 `landed` 收據。操作員接受不能替代獨審。
+4. 子卡與原卡同倉庫，且 `artifacts` 明列該檔。只列上層目錄不算。這證明子卡的交付範圍含該檔，不另外比對合併內容。
+5. 封存與合併時間都晚於 blocker 的 `created_at`。較早的交付不能回答之後才提出的請求，原卡仍可依原規則申請該檔。
+
+多張子卡涵蓋同一檔案時，採用最近封存的一張。該卡的封存、獨審或合併證據不符時整筆拒絕，不改用較舊的子卡。沒有子卡涵蓋的檔案依原規則處理。所有請求檔案仍須先通過路徑檢查，因此敏感路徑與控制檔即使已由子卡合併，也不能由此入口結清。
+
+稽核事件 `dev_plan_revised` 以 `scope_deliveries` 逐檔記錄 `path`、`task_id`、`task_generation`、`pr`、`head_sha`、`merge_commit_sha` 及 `snapshot_sha256`。查詢只讀取請求之後封存的本機快照，不連線。
+
+外層呼叫端必須以原生結果的 `artifacts` 為準，不得把請求清單寫回原卡。要求結果與請求清單逐項相等的呼叫端會拒絕這類交易，須先配合調整。
+
 ## 已註冊 execute-plans Dev 倉庫與 Anchor PR 補範圍（WP-U3、WP-U4）
 
 原生 `dev_plan.py` 已將硬編碼的 `pantheon` 檢查改為讀取 live config 中 `coordination.repositories` 已註冊且滿足 `default_branch="dev"` 與 `environment="dev"`、`target_branch="dev"` 的白名單倉庫（`pantheon` → `ajoe734/pantheon`、`execute_plans` → `ajoe734/execute-plans`）。未明確宣告 `coordination.repositories` 時維持僅 `pantheon` 可用，確保既有設定相容。

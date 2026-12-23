@@ -7,8 +7,11 @@ import json
 import re
 import shlex
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
+from collector_stack import cli
+from collector_stack.bundle import BundleWriter, CollectedItem, PackResult, is_packed
 from collector_stack.config import DEFAULT_POLICY_PATH, load_collector_config
 
 COLLECTOR_DIR = Path(__file__).resolve().parent.parent
@@ -159,6 +162,159 @@ def test_daily_timer_unit_and_corporate_actions_readme() -> None:
         corp_flat,
         flags=re.IGNORECASE,
     ), "Corporate-action README section must explicitly warn never to enable the 6-hourly pantheon-collector@ timer"
+
+
+def _unit(name: str) -> configparser.ConfigParser:
+    unit = configparser.ConfigParser(interpolation=None)
+    unit.optionxform = str  # systemd keys are case-sensitive
+    assert unit.read(COLLECTOR_DIR / "systemd" / name, encoding="utf-8"), f"missing systemd unit {name}"
+    return unit
+
+
+def _pack_cli_args(root: Path, policy: Path) -> list[str]:
+    """The pack unit's own CLI arguments, with the container paths mapped to local ones."""
+    command = shlex.split(_unit("pantheon-collector-pack.service")["Service"]["ExecStart"])
+    args = command[command.index("collector_stack.cli") + 1:]
+    return [{"/app/fetch-policy.json": str(policy), "/data": str(root)}.get(arg, arg) for arg in args]
+
+
+def test_pack_service_runs_like_prune_at_low_priority_inside_the_container() -> None:
+    pack = _unit("pantheon-collector-pack.service")
+    prune = _unit("pantheon-collector-prune.service")
+    for key in ("Type", "WorkingDirectory", "User", "Group", "NoNewPrivileges"):
+        assert pack["Service"][key] == prune["Service"][key]
+    assert pack["Service"]["Type"] == "oneshot"
+    assert pack["Unit"]["Requires"] == prune["Unit"]["Requires"] == "docker.service"
+
+    # dockerd starts the container, so Nice=/IOSchedulingClass= would only reach the docker client.
+    # The priority has to wrap the image's own entrypoint.
+    dockerfile = (COLLECTOR_DIR / "Dockerfile").read_text(encoding="utf-8")
+    entrypoint = json.loads(re.search(r"^ENTRYPOINT (\[.*\])$", dockerfile, flags=re.MULTILINE).group(1))
+    assert shlex.split(pack["Service"]["ExecStart"]) == [
+        "/usr/bin/docker", "compose", "run", "--rm", "--entrypoint", "nice", "collector-worker",
+        "-n", "19", "ionice", "-c", "3", *entrypoint,
+        "--policy-file", "/app/fetch-policy.json", "--root-dir", "/data",
+        "pack-bundles", "--max-bundles", "200", "--max-seconds", "3600",
+    ]
+
+
+def test_pack_timer_is_daily_after_prune() -> None:
+    pack = _unit("pantheon-collector-pack.timer")
+    prune = _unit("pantheon-collector-prune.timer")
+
+    def daily_seconds(calendar: str) -> int:
+        # Same form for both, without a time zone: the two run on the same host clock.
+        match = re.fullmatch(r"\*-\*-\* (\d\d):(\d\d):(\d\d)", calendar)
+        assert match, f"expected one daily slot, got {calendar!r}"
+        hours, minutes, seconds = map(int, match.groups())
+        return hours * 3600 + minutes * 60 + seconds
+
+    assert daily_seconds(pack["Timer"]["OnCalendar"]) > daily_seconds(prune["Timer"]["OnCalendar"])
+    assert pack["Timer"]["Unit"] == "pantheon-collector-pack.service"
+    assert pack["Timer"].getboolean("Persistent")
+    assert pack["Install"]["WantedBy"] == "timers.target"
+    # After a reboot both missed runs start together, so the order must also hold between the services.
+    after = _unit("pantheon-collector-pack.service")["Unit"]["After"].split()
+    assert {"docker.service", "pantheon-collector-prune.service"} <= set(after)
+
+
+def test_pack_service_caps_reach_the_packer_and_fit_the_systemd_timeout(tmp_path, monkeypatch, capsys) -> None:
+    calls: list[dict] = []
+
+    def record(root, **kwargs):
+        calls.append(kwargs)
+        return PackResult("finished")
+
+    monkeypatch.setattr(cli, "pack_bundles", record)
+    monkeypatch.setattr(cli, "_close_capture_reason", lambda root: f"asked for {root}")
+    assert cli.main(_pack_cli_args(tmp_path, DEFAULT_POLICY_PATH)) == 0
+    [call] = calls
+    assert (call["max_bundles"], call["max_seconds"]) == (200, 3600)
+    assert call["stop_reason"]() == f"asked for {tmp_path}"  # the existing close-capture guard, no second one
+    timeout = int(_unit("pantheon-collector-pack.service")["Service"]["TimeoutStartSec"])
+    assert timeout > call["max_seconds"], "systemd must not kill a run that is still inside its own cap"
+
+
+def test_pack_service_packs_only_market_bundles_with_the_committed_policy(tmp_path, monkeypatch, capsys) -> None:
+    policies = load_collector_config(DEFAULT_POLICY_PATH, env={})
+
+    def write(source: str, day: str) -> Path:
+        return BundleWriter(tmp_path).write_bundle(
+            policy=policies.get_source(source), run_id="run-1", run_date=day, status="complete",
+            started_at=f"{day}T08:00:00Z", finished_at=f"{day}T08:01:00Z",
+            items=[CollectedItem(
+                item_id="row-1", url="https://example.invalid/x", fetched_at=f"{day}T08:00:00Z", published_at=None,
+                text=None, lang="zh-TW", hashed_author=None, raw_extension="json", raw_bytes=b'{"close": "10.5"}',
+            )],
+        ).bundle_dir
+
+    old, recent = write("collector-tw-twse-price-history", "2026-11-19"), write("collector-tw-twse-t86", "2026-11-20")
+    others = [write(source, "2026-10-01") for source in ("collector-news-rss", "collector-papers")]
+    # A Sunday, so the close window is not what keeps a bundle loose.
+    monkeypatch.setattr(cli, "_utcnow", lambda: datetime(2026, 12, 20, 2, 0, tzinfo=timezone.utc))
+    assert cli.main(_pack_cli_args(tmp_path, DEFAULT_POLICY_PATH)) == 0
+    assert json.loads(capsys.readouterr().out)["packed_count"] == 1
+    assert is_packed(old)
+    assert not any(map(is_packed, [recent, *others]))
+
+
+def _compose_service(name: str) -> str:
+    compose = (COLLECTOR_DIR / "docker-compose.yml").read_text(encoding="utf-8")
+    return re.search(rf"^  {name}:\n((?:(?:    .*)?\n)+)", compose, flags=re.MULTILINE).group(1)
+
+
+def test_bundle_reader_is_internal_read_only_and_is_what_caddy_asks(monkeypatch) -> None:
+    reader = _compose_service("bundle-reader")
+    worker = _compose_service("collector-worker")
+    image = re.search(r"^    image: (\S+)$", worker, flags=re.MULTILINE).group(1)
+    assert f"    image: {image}\n" in reader
+    assert "ports:" not in reader and "secrets" not in reader.lower()
+    assert "    read_only: true\n" in reader
+    volumes = re.search(r"    volumes:\n((?:      .*\n)+)", reader).group(1).splitlines()
+    assert volumes and all(line.endswith(":ro") for line in volumes)
+
+    # The compose command is accepted by the real CLI and listens where the Caddyfile sends packed raw files.
+    from collector_stack import bundle_server
+
+    class Served:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def serve_forever(self):
+            return None
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(bundle_server, "make_http_server",
+                        lambda server, *, host, port: calls.append((str(server.root_dir), host, port)) or Served())
+    monkeypatch.setenv("COLLECTOR_BUNDLE_TOKEN", "test-bearer-token-32-chars-minimum-length")
+    command = json.loads(re.search(r"^    command: (\[.*\])$", reader, flags=re.MULTILINE).group(1))
+    assert cli.main([str(DEFAULT_POLICY_PATH) if arg == "/app/fetch-policy.json" else arg for arg in command]) == 0
+    assert calls == [("/srv/collector", "0.0.0.0", 8081)]
+    assert any(line.endswith(":/srv/collector/bundles:ro") for line in volumes)
+
+    caddy = (COLLECTOR_DIR / "Caddyfile").read_text(encoding="utf-8")
+    assert "reverse_proxy @raw_file bundle-reader:8081" in caddy
+    order = [caddy.index(part) for part in ("@write_methods", "@missing_or_bad_token", "file_server {", "reverse_proxy")]
+    assert order == sorted(order)
+
+
+def test_pack_service_refuses_to_start_without_the_reader() -> None:
+    service = _unit("pantheon-collector-pack.service")["Service"]
+    assert service["ExecStartPre"] == "/usr/bin/docker compose exec -T bundle-reader true"
+
+
+def test_readme_verifies_the_reader_before_it_enables_packing() -> None:
+    readme = (COLLECTOR_DIR / "README.md").read_text(encoding="utf-8")
+    enable = "systemctl enable --now pantheon-collector-pack.timer"
+    assert readme.count(enable) == 1, "one place enables packing, after the reader check"
+    section = readme.split("## Packing old market bundles", 1)[1].split("\n## ", 1)[0]
+    steps = ["docker tag pantheon-collector-worker:1.0.0", "build collector-worker", "up -d bundle-reader",
+             "--force-recreate bundle-server", "systemctl start pantheon-collector-pack.service", enable]
+    positions = [section.index(step) for step in steps]
+    assert positions == sorted(positions)
 
 
 def test_no_secret_or_real_token_is_committed() -> None:

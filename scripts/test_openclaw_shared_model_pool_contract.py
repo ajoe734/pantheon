@@ -2,8 +2,10 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 
@@ -316,6 +318,11 @@ if "-e" in args:
     if "process.argv[1]" in expr:
         sys.exit(0 if os.environ.get("TEST_" + args[-1]) == "1" else 1)
     sys.exit(0 if os.environ["TEST_TOKEN_PRESENT"] == "1" else 1)
+if "model-chain/reconcile" in args[-1]:
+    # Run the real inline client the way the adapter container would.
+    proc = subprocess.run([sys.executable, *args[args.index("python3") + 1:]], env={
+        "PORT": os.environ.get("TEST_ADAPTER_PORT", "9"), "PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN": "adapter-token-sentinel"})
+    sys.exit(proc.returncode)
 if "dist/index.js" not in args:
     sys.exit(0)
 cli = args[args.index("dist/index.js") + 1:]
@@ -410,7 +417,7 @@ elif cli[:2] == ["config", "get"]:
             "ANTHROPIC_WORKSPACE_ID": "test-workspace-never-in-argv-or-output",
             **(extra_env or {}),
         },
-        capture_output=True, text=True, timeout=10, check=False,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     raw_log = command_log.read_text(encoding="utf-8")
     assert "test-secret-never-in-argv-or-output" not in raw_log + result.stdout + result.stderr
@@ -780,3 +787,66 @@ def test_route_without_key_has_its_profile_and_order_removed(tmp_path) -> None:
     assert set(result.final_auth_store) == {"anthropic-api:pantheon-env"}
     assert set(result.final_config["auth"]["profiles"]) == {"anthropic-api:pantheon-env"}
     assert set(result.final_config["auth"]["order"]) == {"anthropic-api"}
+
+
+def _run_with_adapter(tmp_path, receipt, **kwargs):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, self.headers.get("X-Pantheon-Service-Token")))
+            body = json.dumps({"status": receipt["status"], "receipt": receipt}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        extra_env = {"TEST_ADAPTER_PORT": str(server.server_port), **kwargs.pop("extra_env", {})}
+        result, calls = _run_model_pool_script(tmp_path, token_present=False, extra_env=extra_env, **kwargs)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert "adapter-token-sentinel" not in result.stdout + result.stderr + json.dumps(calls)
+    return result, calls, seen
+
+
+def _advisory(result):
+    lines = [l for l in result.stdout.splitlines() if l.startswith("ADVISORY_CHECK_RESULT ")]
+    assert len(lines) == 1
+    return json.loads(lines[0].split(" ", 1)[1])
+
+
+def test_persona_agents_are_reconciled_after_the_chain_write_and_before_the_restart(tmp_path) -> None:
+    rows = [{"agent_id": "persona-a", "result": "updated"}, {"agent_id": "persona-a-child", "result": "updated"}]
+    receipt = {"status": "ok", "reason": "", "chain": CHAIN, "counts": {"updated": 2}, "agents": rows}
+    result, calls, seen = _run_with_adapter(tmp_path, receipt)
+    assert result.returncode == 0, result.stderr
+    assert seen == [("/api/openclaw-adapter/agents/persona/model-chain/reconcile", "adapter-token-sentinel")]
+    reconcile = next(i for i, a in enumerate(calls) if "model-chain/reconcile" in a[-1])
+    assert max(i for i, a in enumerate(calls) if "set" in a) < reconcile
+    assert reconcile < next(i for i, a in enumerate(calls) if "restart" in a)
+    reported = [json.loads(l.split(" ", 1)[1]) for l in result.stdout.splitlines()
+                if l.startswith("PERSONA_MODEL_CHAIN_RECONCILE_AGENT ")]
+    assert reported == rows
+    assert _advisory(result) == {"check": "persona_agent_model_chain", "status": "passed", "reason": "",
+                                 "mode": "advisory", "scope": "configure_script"}
+
+
+def test_incomplete_or_unreachable_persona_reconcile_is_reported_and_never_fails_configure(tmp_path) -> None:
+    receipt = {"status": "incomplete", "reason": "1_agents_off_chain_unresolved", "chain": CHAIN,
+               "counts": {"updated": 0, "unresolved": 1}, "agents": [{"agent_id": "persona-a", "result": "unresolved"}]}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    result, _, _ = _run_with_adapter(tmp_path / "a", receipt)
+    assert result.returncode == 0 and _advisory(result)["status"] == "failed"
+    assert "1_agents_off_chain_unresolved" in result.stdout
+    result, calls = _run_model_pool_script(tmp_path / "b", token_present=False)  # nothing listens
+    assert result.returncode == 0 and _advisory(result)["status"] == "failed"
+    assert "PERSONA_MODEL_CHAIN_RECONCILE status=request_failed" in result.stdout
+    assert any("restart" in a for a in calls)

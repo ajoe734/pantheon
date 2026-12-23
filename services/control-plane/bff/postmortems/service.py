@@ -47,13 +47,17 @@ class PostmortemService:
             or getattr(store, "incidents", None)
             or (store if isinstance(store, DomainIncidentPort) else None)
         )
-        if getattr(inc_port, "_last_postmortems_error", False):
-            source = "unavailable"
-        elif source in ("typed_store", None) and inc_port is not None and hasattr(inc_port, "dataset_source"):
-            try:
-                source = inc_port.dataset_source("postmortems")
-            except TypeError:
-                source = inc_port.dataset_source()
+        # A store that names its own source is believed: the production store already
+        # derives it from the port, and a store that never reads through the port
+        # must not inherit an earlier port failure.
+        if source in ("typed_store", None):
+            if getattr(inc_port, "_last_postmortems_error", False):
+                source = "unavailable"
+            elif inc_port is not None and hasattr(inc_port, "dataset_source"):
+                try:
+                    source = inc_port.dataset_source("postmortems")
+                except TypeError:
+                    source = inc_port.dataset_source()
 
         if source in ("missing", "unavailable", None):
             return {

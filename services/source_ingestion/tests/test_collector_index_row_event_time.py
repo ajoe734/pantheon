@@ -32,6 +32,11 @@ DATASETS = {
 }
 LABEL = {"tw_index_daily": "06:30:00", "tw_index_ohlc_daily": "06:30:00",
          "tw_market_breadth_daily": "06:30:00", "tw_institutional_flow": "08:30:00"}
+# Breadth is available from the fetch. Every row stored as tw_index_daily, the OHLC history included, is available from
+# its publication (14:30 Taipei, or the fetch that saw it earlier). T86 rows of the T86 source are tested in
+# test_collector_bundle_connector.py; here (another source) only the bounds are checked.
+AVAILABLE_AT_FETCH = ("tw_market_breadth_daily",)
+AVAILABLE_AT_PUBLICATION = ("tw_index_daily", "tw_index_ohlc_daily")
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +110,14 @@ def test_same_day_fetch_after_close_is_bounded_by_fetch(tmp_path, dataset, fetch
     assert len(result.records) == 1
     rec = result.records[0]
     assert rec.metadata["event_time"] == event
-    assert rec.metadata["available_time"] == fetched
+    if dataset in AVAILABLE_AT_FETCH:
+        assert rec.metadata["available_time"] == fetched
+        assert "collector_capture_time" not in rec.metadata
+    if dataset in AVAILABLE_AT_PUBLICATION:
+        assert rec.metadata["dataset"] == "tw_index_daily"
+        assert rec.metadata["available_time"] == min(f"{DAY}T06:30:00Z", fetched)
+        assert rec.metadata["collector_capture_time"] == fetched
+    assert rec.metadata["available_time"] <= fetched
     assert rec.metadata["event_time"] <= rec.metadata["available_time"]
     assert rec.metadata["event_time"] >= CLOSE
     validate_external_source_record(rec, connector=a.connector(), force=True)  # PIT rule untouched
@@ -173,7 +185,8 @@ def test_same_trade_date_late_and_same_day_fetch_share_one_key(tmp_path, dataset
 def test_validation_error_names_source_item_and_both_times(tmp_path):
     a = adapter(tmp_path, "tw_index_daily", [make("tw_index_daily", [("r1", DAY, f"{DAY}T10:00:00Z")])])
     rec = a.pull().records[0]
-    bad = replace(rec, metadata={**rec.metadata, "event_time": f"{DAY}T11:00:00Z"})
+    bad = replace(rec, metadata={**rec.metadata, "event_time": f"{DAY}T11:00:00Z",
+                                 "available_time": f"{DAY}T10:00:00Z"})
     with pytest.raises(cb.SourceEvidenceError) as err:
         validate_external_source_record(bad, connector=a.connector(), force=True)
     text = str(err.value)
