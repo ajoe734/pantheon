@@ -55,6 +55,7 @@ EXCHANGE_WEBSITE_SOURCE_IDS = frozenset(
         "collector-tw-twse-t86",
         "collector-tw-twse-price-history",
         "collector-tw-tpex-price-history",
+        "collector-tw-tpex-institutional-flow",
     }
 )
 EXCHANGE_SURVIVORSHIP_SOURCE_IDS = frozenset(

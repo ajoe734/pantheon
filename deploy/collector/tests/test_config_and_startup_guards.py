@@ -42,7 +42,8 @@ def test_default_policy_loads_and_cli_validates(capsys: pytest.CaptureFixture[st
     assert "collector-tw-ptt-mirrors" in out["disabled_sources"]
     for sid in EXCHANGE_WEBSITE_SOURCE_IDS:
         src = config.get_source(sid)
-        assert src.enabled is True
+        # The institutional-flow source only loads history, so it has no daily schedule.
+        assert src.enabled is (sid != "collector-tw-tpex-institutional-flow")
         assert src.max_connections == 1
         assert src.min_interval_seconds >= 5.0
         assert src.raw_config["backfill_page_granularity"] == "per_date_all_stocks"
@@ -162,6 +163,9 @@ def test_cmoney_enabled_and_ptt_mirrors_disabled_by_default(
         ("collector-tw-twse-price-history", "min_interval_seconds", 1.0, "min_interval_seconds must be >= 5.0"),
         ("collector-tw-tpex-price-history", "max_connections", 2, "max_connections=1"),
         ("collector-tw-tpex-price-history", "min_interval_seconds", 2.0, "min_interval_seconds must be >= 5.0"),
+        ("collector-tw-tpex-institutional-flow", "max_connections", 2, "max_connections=1"),
+        ("collector-tw-tpex-institutional-flow", "min_interval_seconds", 4.9, "min_interval_seconds must be >= 5.0"),
+        ("collector-tw-tpex-institutional-flow", "backfill_page_granularity", "per_symbol", "per_date_all_stocks"),
         (
             "collector-tw-twse-price-history",
             "backfill_page_granularity",
@@ -360,7 +364,7 @@ def _policy_without_archive() -> dict:
 def test_committed_policy_archives_exactly_the_market_and_macro_sources() -> None:
     assert validate_collector_config(_policy_without_archive(), env={}).archive_sources == ()
     config = validate_collector_config(_raw_policy(), env={})
-    assert len(config.archive_sources) == 14
+    assert len(config.archive_sources) == 15
     assert set(config.archive_sources) == ARCHIVABLE_SOURCE_IDS
     assert (config.archive_after_days, config.archive_retention_days, config.raw_retention_days) == (30, 730, 90)
 

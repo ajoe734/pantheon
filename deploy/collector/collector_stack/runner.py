@@ -37,6 +37,7 @@ from .spiders import (
     PttStockSpider,
     ThreadsWebSpider,
     TpexDailyPriceHistorySpider,
+    TpexInstitutionalDailySpider,
     TwseDailyPriceHistorySpider,
     TwseIndexBreadthSpider,
     TaifexVixSpider,
@@ -70,6 +71,9 @@ class RunOutcome:
 
 LISTING_SOURCE_ID = "collector-tw-security-listing"
 
+# collector-tw-tpex-institutional-flow is left out on purpose. It loads history, and the listing only knows
+# shares seen since its first refresh, so shares delisted before that and every delisted ETF would be dropped.
+# Its page already excludes warrants, which are what this filter is for.
 LISTING_FILTERED_SOURCES = frozenset(
     {
         "collector-tw-twse-t86",
@@ -325,6 +329,10 @@ class CollectorRunner:
             )
         if sid == "collector-tw-tpex-price-history":
             return TpexDailyPriceHistorySpider(
+                policy, transport=self.transport, contact_user_agent=ua
+            )
+        if sid == TpexInstitutionalDailySpider.source_id:
+            return TpexInstitutionalDailySpider(
                 policy, transport=self.transport, contact_user_agent=ua
             )
         if sid in {TwseIndexBreadthSpider.source_id, TwseTaiexHistorySpider.source_id}:
