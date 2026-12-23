@@ -328,6 +328,7 @@ def test_t86_rows_are_hidden_before_2000_taipei_and_visible_from_2000_after_the_
 def test_candidate_pool_market_serves_corrected_t86_rows_from_2000_taipei_of_their_day(hosted_shape):
     """build_candidate_pool_market with symbols (PR #9184), read with the screen's own point-in-time rule."""
     from services.registry.factor_rule import _latest_visible_versions
+    from services.registry.sector_features import market_with_sector_features
 
     root, _ = hosted_shape
     codes = sorted({r["metadata"]["normalized_row"]["symbol"] for p in feed._partitions(root, T86)
@@ -339,7 +340,7 @@ def test_candidate_pool_market_serves_corrected_t86_rows_from_2000_taipei_of_the
         path.write_text("".join(json.dumps({"dataset": "tw_price_daily", "metadata": {"normalized_row": {
             "date": day, "symbol_canonical": symbol, "close": 1000.0, "volume": 1,
             "available_time": f"{day}T06:30:00Z"}}}) + "\n" for symbol in symbols))
-    inputs = [{"name": f, "dataset": "tw_institutional_flows", "field": f}
+    inputs = [{"name": f"flow_{f}", "dataset": "tw_institutional_flows", "field": f}
               for f in ("foreign_net_shares", "trust_net_shares", "dealer_net_shares")]
 
     def market():
@@ -364,6 +365,21 @@ def test_candidate_pool_market_serves_corrected_t86_rows_from_2000_taipei_of_the
             before, after = (m[symbol]["features"][i["name"]] for m in (old, new))
             assert [(r["event_time"], r["value"]) for r in after] == [(r["event_time"], r["value"]) for r in before]
             assert [r["available_time"] for r in after] == [f"{day}T12:00:00Z" for day in T86_DAYS]
+    # The sector totals (services/registry/sector_features.py) are built from this market: same boundary.
+    sector_inputs = [*inputs, {"name": "industry", "dataset": "tw_industry_classification", "field": "industry_code"},
+                     {"name": "sector", "dataset": "tw_sector_flows", "field": "net_shares"}]
+    industry = [{"event_time": "2024-11-11", "available_time": "2024-11-11T10:00:00Z", "value": 24}]
+
+    def sector_days(served, decision: str) -> set[str]:
+        given = {s: {**p, "features": {**p["features"], "industry": industry}} for s, p in served.items()}
+        out = market_with_sector_features(given, sector_inputs, decision_time=decision)
+        return {r["event_time"] for s in symbols for r in out[s]["features"]["sector"]}
+
+    first, second = T86_DAYS
+    assert sector_days(old, "2026-11-11T11:59:59Z") == set()
+    assert sector_days(new, f"{first}T19:59:59+08:00") == set()
+    assert sector_days(new, f"{first}T20:00:00+08:00") == sector_days(new, f"{second}T19:59:59+08:00") == {first}
+    assert sector_days(new, f"{second}T20:00:00+08:00") == {second}
     with pytest.raises(feed.CandidatePoolMarketNeedsData, match="symbols"):  # what a caller without symbols gets
         feed.build_candidate_pool_market(root, inputs)
 
