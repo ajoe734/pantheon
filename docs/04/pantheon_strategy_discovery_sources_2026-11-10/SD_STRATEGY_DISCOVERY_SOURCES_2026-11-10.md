@@ -366,8 +366,27 @@ bundles/<source_id>/<yyyy-mm-dd>/<run_id>/
   collector config and systemd units); the host is created by the operator under their own provider
   account (O-5). No provider credential is stored in this repository or on Pantheon hosts.
 * The only inbound port is 443 for the bundle server; SSH by key from the operator's machine.
-* Disk budget: bundles older than 90 days are pruned. The collector never learns what Pantheon
-  consumed (Pantheon only reads); Pantheon alarms when its cursor lags more than 7 days (§7.5).
+* Disk budget: bundles older than 90 days are pruned, except packed bundles of the market and macro
+  sources named below. The collector never learns what Pantheon consumed (Pantheon only reads);
+  Pantheon alarms when its cursor lags more than 7 days (§7.5).
+* Retention of market and macro bundles (operator decision, 2026-12-22): once a bundle of a named
+  source is older than 30 days, its raw files are packed into one verified `raw.zip`, and the packed
+  bundle is kept for 730 days. Every other source keeps the 90-day rule, and §6.4 is unchanged: no
+  source with personal data may be named. A named source's bundle that is not packed is reported, not
+  deleted.
+  * Sources that may be named: `collector-tw-twse-price-history`, `collector-tw-tpex-price-history`,
+    `collector-tw-twse-t86`, `collector-tw-twse-taiex-history`, `collector-tw-twse-index-breadth`,
+    `collector-tw-twse-openapi`, `collector-tw-taifex-vix`, `collector-tw-corporate-actions`,
+    `collector-tw-trading-suspension`, `collector-tw-trading-holidays`, `collector-tw-macro-cbc`,
+    `collector-tw-macro-ndc`, `collector-tw-macro-dgbas`, `collector-macro-dbnomics`.
+  * State on 2026-12-22: decided, **not active**. `archive_sources` in `fetch-policy.json` is unset, so
+    all sources still follow the 90-day rule. **Packing must not be enabled** (no `archive_sources`, no
+    `pantheon-collector-pack.timer`) until COLLECTOR-MARKET-BUNDLE-PACK-20261222 has wired a bundle
+    server that reads `raw.zip` and verified it on the host. The deployed Caddy `file_server` cannot
+    read it, so every packed `raw/<file>` URL would answer 404 to Pantheon.
+  * Schedule once enabled: `pantheon-collector-pack.timer`, daily at 04:30 host time, one hour after
+    the pruner, at most 200 bundles and 3600 seconds per run, lowest CPU and idle IO priority. The
+    command stops itself on weekdays 14:40-23:05 Taipei and while a close capture runs.
 * Health: the collector publishes `status.json` (per-source last run, status, paused reason) on the
   bundle server; Pantheon reads it into the existing source health surface.
 
