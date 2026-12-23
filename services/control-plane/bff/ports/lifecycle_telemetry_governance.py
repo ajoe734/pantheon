@@ -243,6 +243,14 @@ class LifecycleTelemetryGovernancePort(
 # Domain Adapters / Concrete Implementations
 # =====================================================================
 
+class PostmortemsUnavailableError(RuntimeError):
+    """This Postmortems read could not be completed, so its result is unknown.
+
+    Raised per read. A record the owner reports as not found is ``None``, not
+    this error.
+    """
+
+
 class DomainIncidentPort:
     """Incident owner reads/writes and Postmortem owner reads."""
 
@@ -273,7 +281,6 @@ class DomainIncidentPort:
         )
         self._opener = opener or urllib.request.urlopen
         self._last_error = False
-        self._last_postmortems_error = False
 
     def _get_postmortems_api_url(self) -> Optional[str]:
         if self._postmortems_api_url is not None:
@@ -289,7 +296,7 @@ class DomainIncidentPort:
     def dataset_source(self, dataset: str = "incidents") -> str:
         if dataset == "postmortems":
             url = self._get_postmortems_api_url()
-            return "unavailable" if not url or self._last_postmortems_error else "service_client"
+            return "service_client" if url else "unavailable"
         return "typed_store" if self._incidents is not None else ("unavailable" if not self._incidents_api_url or self._last_error else "service_client")
 
     def is_available(self, dataset: str = "incidents") -> bool:
@@ -324,25 +331,13 @@ class DomainIncidentPort:
     ) -> Any:
         base_url = self._get_postmortems_api_url()
         if not base_url:
-            self._last_postmortems_error = True
-            raise RuntimeError("PANTHEON_POSTMORTEMS_API_URL is unconfigured")
+            raise PostmortemsUnavailableError("PANTHEON_POSTMORTEMS_API_URL is unconfigured")
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data else {})}
-        try:
-            headers.update(self._postmortems_auth_headers())
-            req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
-            with self._opener(req, timeout=5.0) as resp:
-                self._last_postmortems_error = False
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                self._last_postmortems_error = False
-                raise
-            self._last_postmortems_error = True
-            raise
-        except Exception:
-            self._last_postmortems_error = True
-            raise
+        headers.update(self._postmortems_auth_headers())
+        req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+        with self._opener(req, timeout=5.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     @staticmethod
     def _normalize_owner_postmortem(
@@ -636,18 +631,7 @@ class DomainIncidentPort:
         effective_page_size = max(1, min(int(page_size), 200)) if page_size is not None else 50
         base_url = self._get_postmortems_api_url()
         if not base_url:
-            self._last_postmortems_error = True
-            return {
-                "items": [],
-                "total": 0,
-                "page_size": effective_page_size,
-                "next_page_token": None,
-                "page_info": {
-                    "total": 0,
-                    "page_size": effective_page_size,
-                    "next_page_token": None,
-                },
-            }
+            raise PostmortemsUnavailableError("PANTHEON_POSTMORTEMS_API_URL is unconfigured")
 
         params: List[Tuple[str, str]] = []
         if incident_id and incident_id.strip():
@@ -671,18 +655,8 @@ class DomainIncidentPort:
                 lambda: self._postmortems_http_json(path),
             )
         except Exception:
-            self._last_postmortems_error = True
-            return {
-                "items": [],
-                "total": 0,
-                "page_size": effective_page_size,
-                "next_page_token": None,
-                "page_info": {
-                    "total": 0,
-                    "page_size": effective_page_size,
-                    "next_page_token": None,
-                },
-            }
+            # ``from None``: the upstream error may echo the credential.
+            raise PostmortemsUnavailableError("Postmortems list read failed") from None
 
         if isinstance(fetched, dict):
             raw_items = (
@@ -761,8 +735,7 @@ class DomainIncidentPort:
             return None
         base_url = self._get_postmortems_api_url()
         if not base_url:
-            self._last_postmortems_error = True
-            return None
+            raise PostmortemsUnavailableError("PANTHEON_POSTMORTEMS_API_URL is unconfigured")
         path = f"/api/postmortems/{urllib.parse.quote(cid, safe='')}"
         try:
             fetched = cached_owner_call(
@@ -774,13 +747,10 @@ class DomainIncidentPort:
             return None
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                self._last_postmortems_error = False
                 return None
-            self._last_postmortems_error = True
-            return None
+            raise PostmortemsUnavailableError("Postmortem detail read failed") from None
         except Exception:
-            self._last_postmortems_error = True
-            return None
+            raise PostmortemsUnavailableError("Postmortem detail read failed") from None
 
     def get_postmortem_by_incident(self, incident_id: str) -> Optional[Dict[str, Any]]:
         cid = str(incident_id or "").strip()

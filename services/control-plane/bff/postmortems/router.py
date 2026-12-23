@@ -13,6 +13,9 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import APIRouter, Header, HTTPException, Query
 
 from services.control_plane.bff.models import ErrorCode
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import (
+    PostmortemsUnavailableError,
+)
 
 from .service import PostmortemService
 
@@ -91,15 +94,20 @@ def create_postmortem_router(
         _require_read_role(identity)
 
         svc = _get_service()
-        page = svc.list_postmortems_page(
-            time_range=time_range,
-            status=status,
-            q=q,
-            page_size=page_size,
-            page_token=page_token,
-            include_infrastructure=include_infrastructure,
-        )
-        surface = svc.get_surface_status()
+        try:
+            page = svc.list_postmortems_page(
+                time_range=time_range,
+                status=status,
+                q=q,
+                page_size=page_size,
+                page_token=page_token,
+                include_infrastructure=include_infrastructure,
+            )
+        except PostmortemsUnavailableError:
+            page = {}
+            surface = {"status": "unavailable", "source": "unavailable"}
+        else:
+            surface = svc.get_surface_status()
         if surface.get("status") == "unavailable":
             postmortems = []
             total = 0
@@ -143,17 +151,16 @@ def create_postmortem_router(
         _require_read_role(identity)
 
         svc = _get_service()
-        postmortem = svc.get_postmortem(report_id)
+        try:
+            postmortem = svc.get_postmortem(report_id)
+        except PostmortemsUnavailableError:
+            raise _bff_error(
+                503,
+                ErrorCode.DEPENDENCY_UNAVAILABLE,
+                "Postmortems source unavailable",
+                "The postmortems source could not be read, so whether this report exists is unknown",
+            )
         if not postmortem:
-            # A refused or failed source read also yields no record; only an
-            # available source can say the report does not exist.
-            if svc.get_surface_status().get("status") == "unavailable":
-                raise _bff_error(
-                    503,
-                    ErrorCode.DEPENDENCY_UNAVAILABLE,
-                    "Postmortems source unavailable",
-                    "The postmortems source could not be read, so whether this report exists is unknown",
-                )
             raise _bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,

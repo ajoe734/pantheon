@@ -37,6 +37,7 @@ from ..models import (
 )
 from .identity.scope import resolve_canonical_agora_scope
 
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import PostmortemsUnavailableError
 from services.control_plane.bff.ports import (
     OpenClawOpsClient,
     OpenClawOpsClientError,
@@ -475,7 +476,10 @@ class AgoraService:
         if dataset == "postmortems" and store is not None and hasattr(store, "list_postmortems") and callable(store.list_postmortems):
             data = getattr(store, "_data", None)
             if not (isinstance(data, dict) and "postmortems" in data):
-                records = [dict(item) for item in (store.list_postmortems() or []) if isinstance(item, dict)]
+                try:
+                    records = [dict(item) for item in (store.list_postmortems() or []) if isinstance(item, dict)]
+                except PostmortemsUnavailableError:
+                    return "unavailable", []
                 source_fn = getattr(store, "dataset_source", None)
                 source = source_fn("postmortems") if callable(source_fn) else "service_client"
                 return source, records

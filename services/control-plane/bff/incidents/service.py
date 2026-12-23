@@ -28,6 +28,7 @@ from services.control_plane.bff.models import (
     OperatorIdentity,
 )
 from services.control_plane.bff.core.display_names import annotate_subject_row, current_resolver
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import PostmortemsUnavailableError
 from services.incident.incident import derive_incident_summary_fields
 
 log = logging.getLogger(__name__)
@@ -567,6 +568,7 @@ class IncidentService:
         snapshot_at: Optional[str] = None,
         has_data: Optional[bool] = None,
         missing_message: Optional[str] = None,
+        read_failed: bool = False,
     ) -> Dict[str, Any]:
         now_ts = snapshot_at or self.now()
         store = self.get_read_store()
@@ -576,7 +578,7 @@ class IncidentService:
             src = "missing"
         elif dataset == "incidents" and getattr(inc_port, "_last_error", False):
             src = "unavailable"
-        elif dataset == "postmortems" and getattr(inc_port, "_last_postmortems_error", False):
+        elif read_failed:
             src = "unavailable"
         elif dataset in ("incidents", "postmortems") and store_src in ("typed_store", None) and inc_port is not None and hasattr(inc_port, "dataset_source"):
             try:
@@ -1190,7 +1192,13 @@ class IncidentService:
 
         snapshot_at = self.now()
         store = self.get_read_store()
-        postmortem = store.get_postmortem_by_incident(clean_id) if store and hasattr(store, "get_postmortem_by_incident") else None
+        postmortem = None
+        postmortem_read_failed = False
+        if store and hasattr(store, "get_postmortem_by_incident"):
+            try:
+                postmortem = store.get_postmortem_by_incident(clean_id)
+            except PostmortemsUnavailableError:
+                postmortem_read_failed = True
         evolution_decisions = store.get_evolution_decisions_by_incident(clean_id) if store and hasattr(store, "get_evolution_decisions_by_incident") else []
         artifact_id = incident.get("artifact_id")
         lineage_edges = store.list_lineage_edges(artifact_id=artifact_id) if artifact_id and store and hasattr(store, "list_lineage_edges") else []
@@ -1202,6 +1210,7 @@ class IncidentService:
                 snapshot_at=snapshot_at,
                 has_data=postmortem is not None,
                 missing_message="No postmortem report available yet",
+                read_failed=postmortem_read_failed,
             ),
             "evolution_decisions": self.get_surface_status("evolution_decisions", snapshot_at=snapshot_at),
             "lineage": self.get_surface_status(
