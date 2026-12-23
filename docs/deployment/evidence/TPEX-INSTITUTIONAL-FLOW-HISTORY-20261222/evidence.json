@@ -5,7 +5,7 @@
   "reviewer": "Antigravity2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "5fac1fa8ec1510b37e950ed40c04272969b60e65",
+  "base_commit": "9836a0bbe719e4bdf590106daf644c558faa30c6",
   "code_head": "f0c805631e0308764c69761c79c86ee0eb70f881",
   "hosted_reads": false,
   "hosted_writes": false,
@@ -128,12 +128,19 @@
       "result": "passed, no failures"
     }
   ],
-  "tests_note": "Run on the content of code_head. The later merge of origin/dev changes only docs/operations/problem-register.md. Existing assertions were not changed; three cases were added to the publication-time test.",
+  "tests_note": "Local suites ran on the content of code_head. The later merges of origin/dev (#9193 problem register, #9192 evolution owner totals) touch none of this task's files. Existing assertions were not changed; three cases were added to the publication-time test.",
   "residual_findings": [
     "The collector's TWSE T86 spider (spiders.py) stores foreign_net_shares including foreign dealers, while the TPEx history and the official daily rows exclude them. The coordinator found foreign-dealer shares 0 on every T86 row checked, so the values are equal today.",
     "SD_STRATEGY_DISCOVERY_SOURCES_2026-11-10.md section 6.6 still names 14 archive sources; this source is the fifteenth. The file is not in this card and needs the operator.",
     "Keyed writes of new full days are above day_budget_bytes for margin (about 475 KB against 200,000) and flow (about 420 KB against 300,000). They are refused and recorded only in keyed_errors, which nothing reads (coordinator's figures).",
     "The daily official TPEx rows store market TW with venue TPEx; the history rows store market TPEX as this card requires. The canonical symbol is the same, and no reader of this dataset that was inspected filters on market.",
-    "An empty page looks the same for a holiday and for a day not yet published. The README requires --end-date and a check of holidays_confirmed."
-  ]
+    "An empty page looks the same for a holiday and for a day not yet published. The README requires --end-date and a check of holidays_confirmed.",
+    "scripts/test_dev_remote_watchdog.py::test_runtime_pause_still_triggers_at_pause_after_launch still fails intermittently in CI (see ci)."
+  ],
+  "ci": {
+    "head": "e3c0ac2057b1f578b03a8ec9c51cff287824d608 (before the last dev merge)",
+    "run": 51233259956,
+    "result": "All checks except the review gate passed. Test sweep shard 1 failed once and passed when only the failed jobs were rerun.",
+    "first_failure": "scripts/test_dev_remote_watchdog.py::test_runtime_pause_still_triggers_at_pause_after_launch, exit 75 instead of 0. This PR does not touch that file; it passed 3 of 3 runs locally. Cause not investigated."
+  }
 }
