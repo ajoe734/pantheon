@@ -20,6 +20,10 @@ Two read-only measurement modes:
             /data mount cannot be read, or /data/source-ingest free space is below the source
             guard floor or unmeasured; 0 otherwise.
 
+The openclaw-data volume mounted at /home/node/.openclaw is measured separately: per agent bytes and
+file counts of agents/<agent>/sessions, with archived transcripts broken out. Metadata only, and only
+per agent totals leave the VM. No cap applies; an unavailable measurement is a warning, never zero.
+
 Separate local maintenance: sweep-local checks one named temporary sibling under the owner lock.
 Only explicit --apply removes an eligible file. This command has no SSH or collection path.
 
@@ -46,6 +50,9 @@ ORPHAN_TEMP_AGE_SECONDS = 86400
 # DISK_FLOOR_BYTES: refuse when free < floor); the test suite holds the two equal.
 SOURCE_STORE_PATH = "/data/source-ingest"
 SOURCE_DISK_FLOOR_BYTES = 20 * 1024 ** 3
+OPENCLAW_STATE_PATH = "/home/node/.openclaw"
+OPENCLAW_SCAN_REASONS = {2: "mount_path_missing", 3: "agents_directory_missing", 13: "unreadable",
+                         124: "scan_timeout", 137: "scan_timeout"}
 GB = 1000 ** 3
 MB = 1000 ** 2
 
@@ -130,6 +137,7 @@ done
 # @@mount_errors so reporting fails closed rather than certifying green coverage.
 mount_candidates=""
 mount_errors=""
+openclaw_candidates=""
 ps_out="$(docker ps -q --no-trunc 2>/dev/null)"
 ps_rc=$?
 if [ "$ps_rc" -ne 0 ]; then
@@ -158,6 +166,10 @@ else
       while [ "$dst" != "/" ] && [ "${dst%/}" != "$dst" ]; do
         dst="${dst%/}"
       done
+      if [ "$dst" = /home/node/.openclaw ]; then
+        okey="$(printf '%s|%s|%s' "$mtype" "$mname" "$msrc" | sha256sum | cut -c1-16)"
+        openclaw_candidates="${openclaw_candidates}${okey}|${c}"$'\n'
+      fi
       case "$dst" in
         /data|/data/*) ;;
         *) continue ;;
@@ -605,6 +617,51 @@ FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast');
 SQL
 fi
+# OpenClaw session directories, last so they never cost the results above. find reads metadata only;
+# only per agent totals are printed, and only after a complete listing.
+echo "@@openclaw_sessions"
+oc_status=mount_not_found
+oc_rc=-
+[ -z "$mount_errors" ] || oc_status=mount_discovery_failed
+if [ -n "$openclaw_candidates" ]; then
+  if [ "$(printf '%s' "$openclaw_candidates" | cut -d'|' -f1 | sort -u | grep -c .)" -gt 1 ]; then
+    oc_status=multiple_volumes
+  else
+    while IFS='|' read -r okey c; do
+      [ -n "$c" ] || continue
+      out="$(set -o pipefail; timeout -k 2 60 docker exec "$c" sh -c '
+        m="$1"
+        [ -d "$m" ] || exit 2
+        [ -r "$m" ] && [ -x "$m" ] || exit 13
+        [ -d "$m/agents" ] && [ ! -L "$m/agents" ] || exit 3
+        [ -r "$m/agents" ] && [ -x "$m/agents" ] || exit 13
+        exec find "$m/agents" -xdev -ignore_readdir_race -mindepth 2 -printf "%y\t%s\t%P\n"
+      ' sh /home/node/.openclaw 2>/dev/null | awk -F'\t' '
+        {
+          n = split($3, p, "/")
+          if (n < 2 || p[2] != "sessions") next
+          if (n == 2) { if ($1 == "d") seen[p[1]] = 1; next }
+          if ($1 != "f") next
+          seen[p[1]] = 1; files[p[1]]++; bytes[p[1]] += $2
+          if (p[n] ~ /\.jsonl\.(deleted|reset|bak)\./) { afiles[p[1]]++; abytes[p[1]] += $2 }
+        }
+        END { for (a in seen) printf "agent\t%s\t%.0f\t%.0f\t%.0f\t%.0f\n", a, files[a], bytes[a], afiles[a], abytes[a] }
+      ')"
+      oc_rc=$?
+      if [ "$oc_rc" -eq 0 ]; then
+        oc_status=ok
+        [ -z "$out" ] || printf '%s\n' "$out"
+        break
+      fi
+      oc_status=scan_failed
+      # A second view of the same volume would only repeat a timeout.
+      [ "$oc_rc" -ne 124 ] || break
+    done <<EOF_OPENCLAW
+$openclaw_candidates
+EOF_OPENCLAW
+  fi
+fi
+printf 'status|%s|%s\n' "$oc_status" "$oc_rc"
 echo "@@end"
 """
 
@@ -804,6 +861,43 @@ def memory_findings(rows: list[dict], previous: dict | None) -> tuple[list[dict]
             findings.append({**base, "finding": "memory_limit_missing", "peak": r["peak"],
                              "severity": "warning"})
     return table, findings
+
+
+def parse_openclaw_sessions(lines: list[str] | None) -> dict:
+    """Lines: agent<TAB>name<TAB>files<TAB>bytes<TAB>archived_files<TAB>archived_bytes, then status|state|exit_code.
+
+    files and bytes include the archived ones. Anything short of a complete successful listing keeps
+    agents and totals None: unknown is never zero."""
+    keys = ("files", "bytes", "archived_files", "archived_bytes")
+    agents, state, rc, malformed = [], None, None, False
+    for line in lines or []:
+        p = line.split("\t")
+        if p[0] == "agent":
+            values = [_int_or_none(v) for v in p[2:]]
+            if len(values) != len(keys) or None in values:
+                malformed = True
+                continue
+            agents.append({"agent": p[1], **dict(zip(keys, values))})
+        elif line.startswith("status|") and len(line.split("|")) == 3:
+            _, state, code = line.split("|")
+            rc = _int_or_none(code)
+    reason = None
+    if lines is None:
+        reason = "not_collected"
+    elif state is None:
+        reason = "collection_incomplete"
+    elif state == "scan_failed":
+        reason = OPENCLAW_SCAN_REASONS.get(rc, "scan_failed")
+    elif state != "ok":
+        reason = state
+    elif malformed:
+        reason = "malformed_output"
+    agents.sort(key=lambda a: a["agent"])
+    return {"mount_path": OPENCLAW_STATE_PATH,
+            "status": "unavailable" if reason else "available",
+            "unavailable_reason": reason, "exit_code": rc,
+            "agents": None if reason else agents,
+            "totals": None if reason else {k: sum(a[k] for a in agents) for k in keys}}
 
 
 def _is_data_path(path: str) -> bool:
@@ -1250,6 +1344,7 @@ def parse_collection(raw: str) -> dict:
     return {"collected_at": now, "container_memory": parse_memory(sec.get("memory", [])),
             "container_cpu": parse_cpu(sec.get("cpu", [])), "host": parse_host(sec.get("host", [])),
             "capacity": parse_capacity(sec["capacity"]) if "capacity" in sec else None,
+            "openclaw_sessions": parse_openclaw_sessions(sec.get("openclaw_sessions")),
             "mounts": mounts, "mount_errors": mount_errors, "diagnostics": diagnostics,
             "transport_exit": transport_exit, "files": files, "tree_summaries": tree_summaries,
             "line_counts": lines, "tables": tables,
@@ -1548,6 +1643,12 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
     findings += mount_f
     filesystems, source_capacity, capacity_f = capacity_report(data["capacity"], data["mounts"])
     findings += capacity_f
+    sessions = data["openclaw_sessions"]
+    # Legacy captures without the section stay replayable. No cap or red light is decided here.
+    if sessions["unavailable_reason"] not in (None, "not_collected"):
+        findings.append({"finding": "openclaw_sessions_unavailable", "path": OPENCLAW_STATE_PATH,
+                         "reason": sessions["unavailable_reason"], "exit_code": sessions["exit_code"],
+                         "register_class": "RC3", "severity": "warning"})
 
     for d in data["diagnostics"]:
         findings.append({"finding": "collection_stage_incomplete", "stage": d["stage"], "status": d["status"],
@@ -1579,6 +1680,7 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         ],
         "filesystems": filesystems,
         "source_capacity": source_capacity,
+        "openclaw_sessions": sessions,
         "container_memory": {r["name"]: r for r in mem_table},
         "container_cpu": {r["id"]: r for r in cpu_table},
         "cpu_table": cpu_table,

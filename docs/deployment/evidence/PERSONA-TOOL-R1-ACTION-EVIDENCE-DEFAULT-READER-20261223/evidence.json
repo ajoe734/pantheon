@@ -1,0 +1,45 @@
+{
+  "task_id": "PERSONA-TOOL-R1-ACTION-EVIDENCE-DEFAULT-READER-20261223",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base_sha": "3ad952939a",
+  "merged_base_head": "277d3beac1",
+  "merged_base_note": "origin/dev advanced by docs/operations/problem-register.md only; both suites rerun on the merge head with the same pass counts.",
+  "code_head": "15c4bdfdb2",
+  "code_head_note": "Source and test head. The commit adding this file changes no code.",
+  "changes": {
+    "default_reader": "services/persona/write_owner.py builds CycleOwners(persistent_owner, None) and calls read_action_evidence_segment; the previous HttpOwners import named a class that does not exist.",
+    "denial_match": "isSingleToolDenial() in the plugin matches the reason code before the first ':' and is used at both former Set lookups."
+  },
+  "diff_budget": {"source_lines_added": 9, "source_lines_removed": 4, "test_lines_added": 130, "test_lines_removed": 0},
+  "suffixed_single_tool_reason_producers": {
+    "method": "Scanned non-test services/**/*.py and integrations/**/*.ts for string literals starting with '<listed code>:' and read the broker's ActionEvidenceCallError relay.",
+    "refusal_reason_producers": [
+      {"where": "services/persona/write_owner.py, action-evidence-segment route", "reason": "action_evidence_unavailable:<ExceptionClass>", "covered_by_colon_match": true},
+      {"where": "services/openclaw-gateway-adapter/persona_tool_broker.py, HTTP reader URLError/timeout/OSError/ValueError path", "reason": "action_evidence_unavailable:<ExceptionClass>", "covered_by_colon_match": true},
+      {"where": "persona_tool_broker.py, relay of ActionEvidenceCallError into BrokerRefusal", "reason": "passes detail.reason from the persona service through, truncated to 120 characters", "covered_by_colon_match": true}
+    ],
+    "other_matches_not_refusal_reasons": [
+      "persona_tool_broker.py degraded_reasons entries schema_digest_mismatch:<tool>, server_identity_mismatch:<tool>, tool_version_mismatch:<tool>",
+      "exception message text in services/source_ingestion/strategy_seed_builder.py (sample_dataset_forbidden:) and services/research/alpha_templates/schedule.py (snapshot_not_reproducible:)"
+    ]
+  },
+  "tests": {
+    "head": [
+      {"command": "python -m pytest services/persona services/openclaw-gateway-adapter/test_persona_tool_broker.py -q -p no:cacheprovider -n 6 --timeout 120", "result": "1179 passed, 32 skipped, 256 warnings; exit 0"},
+      {"command": "npm test (integrations/openclaw/plugins/pantheon-persona-tools; tsc build then node --test)", "result": "tests 43, pass 43, fail 0"}
+    ],
+    "origin_dev_with_new_tests": [
+      {"test": "services/persona/test_action_evidence_segment_route.py", "result": "1 failed: 503 {\"detail\":{\"reason\":\"action_evidence_unavailable:ImportError\"}}"},
+      {"test": "plugin index.test.ts", "result": "pass 42, fail 1: action_evidence_unavailable:ImportError must refuse only the read tool"}
+    ],
+    "existing_assertions_weakened": false
+  },
+  "runtime_budget": {"new_writer": false, "new_recurring_job": false, "new_persistent_store": false, "manifest_sync_required": false},
+  "hosted_acceptance": "Not claimed. Owned by coordinator session 89ea7b2e from real 10:00Z cycles.",
+  "residual_findings": [
+    "Reason codes outside SINGLE_TOOL_DENIAL_REASONS that this read path can still return deny the whole session: evidence_not_resolved, unsupported_evidence_reference, unresolved_source_reference, ticket_identity_mismatch, owner_response_budget_exceeded, persona_not_eligible_for_action_evidence, action_evidence_response_invalid, persona_http_<status>.",
+    "The persona route returns str(ValueError) as the reason, so a malformed research owner JSON body (JSONDecodeError) would surface free text as a reason code and deny the session.",
+    "The persona route returns PersonaAuthorityError detail as a string, so the broker reports persona_http_<status> instead of the authority code."
+  ]
+}

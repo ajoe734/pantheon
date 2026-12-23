@@ -994,6 +994,56 @@ test("call-time revocation, expiry, and outage propagate to session denial past 
   assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-ce" }, mainCtx), undefined);
 });
 
+test("a suffixed single-tool reason refuses only that tool; reasons outside the list still deny the session", async () => {
+  let callReason: string | null = null;
+  const { hook, factory } = harness({
+    respond: (call) => {
+      if (call.url.endsWith("/authorize")) {
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            allowed_tools: [TOOL_ACTION_EVIDENCE_SEGMENT, TOOL_PROPOSAL],
+            allowed_native_tools: ["tool_call"],
+          },
+        };
+      }
+      if (callReason === "broker_unreachable_or_timed_out") return Promise.reject(new Error(callReason));
+      return { status: 503, body: { error: "refused", reason: callReason } };
+    },
+  });
+
+  for (const [reason, sessionDenied] of [
+    ["action_evidence_unavailable:ImportError", false],
+    ["capability_access_revoked", true],
+    ["capability_access_revoked:detail", true],
+    ["broker_unreachable_or_timed_out", true],
+  ] as const) {
+    const ctx = { ...HOOK_CTX, sessionKey: `agent:persona-alpha:openresponses-user:${reason}` };
+    const propose = (toolCallId: string) =>
+      hook({ toolName: "tool_call", params: { name: TOOL_PROPOSAL, arguments: {} }, toolCallId }, ctx);
+    assert.equal(await hook({ toolName: TOOL_ACTION_EVIDENCE_SEGMENT, params: {}, toolCallId: "tc-read" }, ctx), undefined);
+    assert.equal(await propose("tc-propose-before"), undefined);
+
+    callReason = reason;
+    const evidence = factory({ agentId: ctx.agentId, sessionKey: ctx.sessionKey }).find(
+      (t: any) => t.name === TOOL_ACTION_EVIDENCE_SEGMENT,
+    );
+    await assert.rejects(evidence.execute("tc-read", {}), new RegExp(reason));
+
+    // /authorize still answers "allowed", so only a remembered session denial can block here.
+    const later = await propose("tc-propose-after");
+    if (sessionDenied) {
+      assert.equal(later?.block, true, `${reason} must deny the session`);
+      assert.match(later.blockReason, new RegExp(reason));
+    } else {
+      assert.equal(later, undefined, `${reason} must refuse only the read tool`);
+    }
+  }
+});
+
 test("direct native read verifies current broker/owner authority without an intervening brokered refusal, including after 60001ms", async () => {
   type AuthMode =
     | "active"
