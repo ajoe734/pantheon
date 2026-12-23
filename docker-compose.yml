@@ -1634,6 +1634,16 @@ services:
       # Shares the incident owner schema; dev rollback remains JSON.
       POSTMORTEM_STORE_BACKEND: ${POSTMORTEM_STORE_BACKEND:-json}
       POSTMORTEM_STORE_DSN: ${POSTMORTEM_STORE_DSN:-}
+      # TRANSITIONAL: legacy_anonymous only keeps today's anonymous in-cluster reads.
+      # Remove once the BFF and learning_feedback_bridge have POSTMORTEMS_AUTH_TOKEN
+      # and this service can verify it (PANTHEON_POSTMORTEMS_* below).
+      POSTMORTEMS_READ_AUTH: ${POSTMORTEMS_READ_AUTH:-legacy_anonymous}
+      POSTMORTEMS_DEFAULT_TENANT_ID: ${POSTMORTEMS_DEFAULT_TENANT_ID:-}
+      # Strict with no secret refuses every bearer; no secret has a default.
+      PANTHEON_POSTMORTEMS_AUTH_MODE: ${PANTHEON_POSTMORTEMS_AUTH_MODE:-strict}
+      PANTHEON_POSTMORTEMS_JWT_SECRET: ${PANTHEON_POSTMORTEMS_JWT_SECRET:-}
+      PANTHEON_POSTMORTEMS_JWT_ISSUER: ${PANTHEON_POSTMORTEMS_JWT_ISSUER:-}
+      PANTHEON_POSTMORTEMS_JWT_AUDIENCE: ${PANTHEON_POSTMORTEMS_JWT_AUDIENCE:-}
     volumes:
       - incident-data:/data/incidents
     depends_on:
@@ -2890,6 +2900,8 @@ services:
       EVOLUTION_AUTH_MODE: ${EVOLUTION_AUTH_MODE:-token}
       EVOLUTION_AUTH_TOKEN: ${EVOLUTION_AUTH_TOKEN:-pantheon-local-evolution-service}
       EVOLUTION_AUTH_ALLOWED_TENANTS: ${EVOLUTION_AUTH_ALLOWED_TENANTS:-${PANTHEON_DEV_BFF_TENANT_ID:-pantheon-default}}
+      # Optional GET/HEAD-only bearer; empty leaves it disabled.
+      EVOLUTION_READ_AUTH_TOKEN: ${EVOLUTION_READ_AUTH_TOKEN:-}
       EVOLUTION_DEFAULT_TENANT_ID: ${EVOLUTION_DEFAULT_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-pantheon-default}}
       PANTHEON_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}

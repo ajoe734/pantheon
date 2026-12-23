@@ -1480,3 +1480,17 @@ if __name__ == "__main__":
     unittest.main()
 
 
+
+
+def test_page_postmortem_index_tenant_scope_excludes_other_and_unstamped_rows():
+    from services.incident.incident import page_postmortem_index
+
+    rows = [
+        {"postmortem_id": "pm-a", "status": "draft", "created_at": "1", "tenant_id": "tenant-a"},
+        {"postmortem_id": "pm-b", "status": "draft", "created_at": "2", "tenant_id": "tenant-b"},
+        {"postmortem_id": "pm-old", "status": "draft", "created_at": "3"},
+    ]
+    page, total, _ = page_postmortem_index(rows, tenant_id="tenant-a")
+    assert [r["postmortem_id"] for r in page] == ["pm-a"] and total == 1
+    _, unscoped_total, _ = page_postmortem_index(rows)
+    assert unscoped_total == 3

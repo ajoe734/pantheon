@@ -12751,7 +12751,8 @@ def test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step():
     step = next(s for s in job["steps"] if s.get("id") == "state")
     env = step["env"]
     prefix = "${{ github.ref == 'refs/heads/dev' && vars."
-    for key in (stage.OWNER_CAPTURE, stage.OWNER_TENANT, *stage.OWNER_INPUTS[1:]):
+    for key in (stage.OWNER_CAPTURE, stage.OWNER_TENANT, stage.OWNER_READ_URL, stage.OWNER_READ_TOKEN,
+                *stage.OWNER_INPUTS[1:]):
         if key.endswith("_TOKEN"):
             assert env[key] == prefix + key[:-6] + "_URL && secrets." + key + " || '' }}"
         else:
@@ -12866,3 +12867,34 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         assert verdict["probes"][0]["reason"].startswith("owner_capture_")
     else:
         assert not inputs and verdict["probes"][0]["reason"].startswith("input_")
+
+
+def test_owner_capture_is_collected_by_the_served_builder_with_a_stdin_only_read_token(monkeypatch):
+    import base64
+    claims = base64.urlsafe_b64encode(b'{"tenant_id":"tenant-a"}').decode()
+    monkeypatch.setattr(stage, "mint_viewer_token", lambda *_: f"h.{claims}.s")
+    identity = {"backend_sha": SHA_A, "frontend_sha": SHA_B, "bff_url": "bff", "fe_url": "fe"}
+    env = {stage.OWNER_TENANT: "tenant-a", stage.OWNER_READ_URL: "http://research:8000/",
+           stage.OWNER_READ_TOKEN: "research-read-secret",
+           "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer", "ACCEPTANCE_VIEWER_CLIENT_SECRET": "viewer-secret"}
+    calls = []
+    payload = json.dumps({k: {"tenant_id": "tenant-a"} for k in ("tasks", "runs", "entries")})
+
+    def transport(command, *, stdin_text, env, timeout):
+        calls.append((command, stdin_text))
+        return 0, payload, ""
+
+    export, reason = stage._research_export(env, identity, transport)
+    assert (export, reason) == (payload, "")
+    (command, stdin_text), = calls
+    assert stdin_text == "research-read-secret\n"
+    assert "research-read-secret" not in command and "--collect-url http://research:8000" in command
+    assert "--served-pair " + SHA_A + " " + SHA_B in command and "read -r file" not in command
+
+    # Neither a file nor a complete read credential: still unconfigured, never an empty success.
+    for missing in (stage.OWNER_READ_URL, stage.OWNER_READ_TOKEN):
+        partial = {k: v for k, v in env.items() if k != missing}
+        assert stage._research_export(partial, identity, transport) == (None, "owner_capture_unconfigured")
+    bad = dict(env, **{stage.OWNER_READ_URL: "file:///etc/passwd"})
+    assert stage._research_export(bad, identity, transport) == (None, "owner_capture_invalid")
+    assert len(calls) == 1

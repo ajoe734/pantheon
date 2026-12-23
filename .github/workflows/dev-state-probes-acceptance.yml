@@ -88,6 +88,10 @@ jobs:
           # Approved DEV-5 capture on the pinned VM. Only the served builder reads raw rows.
           RESEARCH_ALPHA_OWNER_CAPTURE: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_ALPHA_OWNER_CAPTURE || '' }}
           RESEARCH_ALPHA_OWNER_TENANT_ID: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_ALPHA_OWNER_TENANT_ID || '' }}
+          # Repo-controlled capture: the served builder reads the Research owner API with this dedicated
+          # Research-only, tenant-bound read-only token (stdin only). Replaces the RESEARCH_ALPHA_OWNER_CAPTURE file.
+          RESEARCH_OWNER_READ_URL: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_OWNER_READ_URL || '' }}
+          RESEARCH_OWNER_READ_TOKEN: ${{ github.ref == 'refs/heads/dev' && vars.RESEARCH_OWNER_READ_URL && secrets.RESEARCH_OWNER_READ_TOKEN || '' }}
           EVOLUTION_RECOUNT_OWNER_URL: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_OWNER_URL || '' }}
           EVOLUTION_RECOUNT_OWNER_TOKEN: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_OWNER_URL && secrets.EVOLUTION_RECOUNT_OWNER_TOKEN || '' }}
           EVOLUTION_RECOUNT_POSTMORTEMS_URL: ${{ github.ref == 'refs/heads/dev' && vars.EVOLUTION_RECOUNT_POSTMORTEMS_URL || '' }}

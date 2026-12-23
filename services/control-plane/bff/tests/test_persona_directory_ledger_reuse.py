@@ -256,6 +256,9 @@ def test_hosted_shape_payload_parity_and_conflicting_owner_skip(ledger, monkeypa
     db.calls.clear()
     after_directory = ps._get_persona_directory_snapshot(TENANT, snapshot_at=NOW)
     assert after_directory == before_directory
+    # The directory total is an independent, tenant-scoped count of owner records.
+    assert after_directory.total == len(after_directory.records_by_id)
+    assert all(ps._persona_record_tenant_id(r) == TENANT for r in after_directory.records_by_id.values())
     assert _payloads(clients) == before_payloads
     assert _payloads(clients) == before_payloads
     assert len(_full_selects(db.calls)) == 1
@@ -645,3 +648,22 @@ def _benchmark():
 
 if __name__ == "__main__":
     _benchmark()
+
+
+def test_explicit_read_store_projects_ledger_rows_without_a_composed_service(monkeypatch):
+    """A read-only caller outside the BFF app supplies its read store and never reaches a write owner."""
+    rows = [ProvisioningRecord(
+        tenant_id=tenant, idempotency_key=pid, request_hash=pid, normalized_name=pid, persona_id=pid,
+        request_payload={"name": pid, "tenant_id": tenant, "requested_by": "operator"}, state="succeeded",
+        current_step="authoritative_readback", references={}, created_at=NOW, updated_at=NOW,
+    ) for pid, tenant in (("owned", TENANT), ("ledger-only", TENANT), ("foreign", "other"))]
+    store = PostgresPersonaProvisioningStore("sql-double", connect=_SQLDouble(rows).connect)
+    monkeypatch.setattr(ps, "_PERSONA_PROVISIONING_STORE", store)
+    monkeypatch.setattr(ps, "_composed_persona_service", None)
+    owned = {"id": "owned", "persona_id": "owned", "name": "owned", "metadata": {"tenant_id": TENANT}}
+    reads = SimpleNamespace(list_personas=lambda **_: [owned], get_persona=lambda pid: None)
+    snapshot = ps._get_persona_directory_snapshot(TENANT, read_store=reads)
+    assert set(snapshot.records_by_id) == {"owned", "ledger-only"} and snapshot.total == 2
+    # Without an explicit store the uncomposed service still fails closed.
+    with pytest.raises(RuntimeError, match="read_store requested outside"):
+        ps._get_persona_directory_snapshot(TENANT)

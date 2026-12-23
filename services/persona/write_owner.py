@@ -2484,9 +2484,9 @@ def create_app(
         offset_bytes: int = 0,
         max_bytes: int = 1200,
     ) -> dict[str, Any]:
-        from services.persona.persona_cycle_controller import HttpOwners
+        from services.persona.persona_cycle_controller import CycleOwners
 
-        owners = HttpOwners(os.environ)
+        owners = CycleOwners(persistent_owner, None)
         return owners.read_action_evidence_segment(
             persona_dict,
             ticket_id,

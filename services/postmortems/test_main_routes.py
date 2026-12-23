@@ -12,6 +12,10 @@ Covers:
 """
 from __future__ import annotations
 
+import json
+import os
+import re
+import subprocess
 import sys
 import uuid
 from dataclasses import replace
@@ -29,6 +33,7 @@ from fastapi.testclient import TestClient
 from services.incident.reference_validation import CanonicalReferenceError, CanonicalReferenceValidator
 from services.incident.incident import IncidentCase, IncidentStatus, IncidentStore
 from services.postmortems.main import app, store
+from services.runtime_auth_inbound import encode_jwt_hs256
 
 
 # ---------------------------------------------------------------------------
@@ -926,3 +931,259 @@ def test_total_exact_at_6000_rows_json_backend():
     assert b["total"] == 6000
     b = client.get("/api/postmortems", params={"page_size": 200}).json()
     assert b["total"] == 300 and b["hidden_infrastructure_count"] == 5700
+
+
+# ---------------------------------------------------------------------------
+# Tenant scope and read authorization
+# ---------------------------------------------------------------------------
+
+_TENANT_SECRET = "postmortems-tenant-scope-secret-0123456789"
+
+
+def _tenant_headers(tenant: str, roles=("viewer",)):
+    import time
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "reader", "roles": list(roles), "tenant_id": tenant, "iat": now, "exp": now + 3600,
+         "iss": "pm-test", "aud": "pm-test"},
+        secret=_TENANT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
+
+
+@pytest.fixture(autouse=True)
+def _legacy_anonymous_reads(monkeypatch):
+    """Pre-existing route tests read anonymously; tenant tests delete this to exercise the secure default."""
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+
+
+@pytest.fixture
+def strict_auth(monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_SECRET", _TENANT_SECRET)
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_ISSUER", "pm-test")
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_AUDIENCE", "pm-test")
+
+
+def _seed_tenant_postmortems():
+    ids = {}
+    for tenant, inc_id in (("tenant-a", "inc-ta-1"), ("tenant-a", "inc-ta-2"), ("tenant-b", "inc-tb-1")):
+        _seed_incident(inc_id)
+        payload = {**_PM_PAYLOAD, "postmortem_id": "pm-" + inc_id, "incident_id": inc_id}
+        r = client.post("/api/postmortems", json=payload, headers=_tenant_headers(tenant, ("operator",)))
+        assert r.status_code == 201, r.text
+        assert r.json()["tenant_id"] == tenant
+        ids[inc_id] = payload["postmortem_id"]
+    # A legacy, unstamped record belongs to no tenant.
+    _seed_incident("inc-legacy")
+    assert client.post("/api/postmortems", json={**_PM_PAYLOAD, "postmortem_id": "pm-legacy",
+                                                 "incident_id": "inc-legacy"}).status_code == 201
+    return ids
+
+
+def test_tenant_reads_are_isolated_and_marked(strict_auth):
+    ids = _seed_tenant_postmortems()
+
+    a = client.get("/api/postmortems?page_size=50", headers=_tenant_headers("tenant-a"))
+    assert a.status_code == 200
+    assert {i["postmortem_id"] for i in a.json()["items"]} == {ids["inc-ta-1"], ids["inc-ta-2"]}
+    assert a.json()["total"] == 2 == int(a.headers["X-Total-Count"])
+    assert a.json()["tenant_id"] == "tenant-a"
+    assert {i["tenant_id"] for i in a.json()["items"]} == {"tenant-a"}
+
+    b = client.get("/api/postmortems", headers=_tenant_headers("tenant-b"))
+    assert [p["postmortem_id"] for p in b.json()] == [ids["inc-tb-1"]]
+    assert b.headers["X-Total-Count"] == "1"
+
+    # Cross-tenant by id, by incident and via operator payload are not found / empty.
+    assert client.get(f"/api/postmortems/{ids['inc-ta-1']}", headers=_tenant_headers("tenant-b")).status_code == 404
+    assert client.get(f"/api/postmortems/{ids['inc-ta-1']}/operator-payload",
+                      headers=_tenant_headers("tenant-b")).status_code == 404
+    assert client.get("/api/incidents/inc-ta-1/postmortem", headers=_tenant_headers("tenant-b")).json() is None
+    assert client.get(f"/api/postmortems/{ids['inc-ta-1']}", headers=_tenant_headers("tenant-a")).status_code == 200
+    # Unstamped legacy rows are invisible to every tenant.
+    assert client.get("/api/postmortems/pm-legacy", headers=_tenant_headers("tenant-a")).status_code == 404
+
+    # X-Tenant-Id cannot override the authenticated tenant claim.
+    forged = {**_tenant_headers("tenant-b"), "X-Tenant-Id": "tenant-a"}
+    assert client.get("/api/postmortems", headers=forged).status_code == 403
+    assert client.get("/api/postmortems", headers={"Authorization": "Bearer x", "X-Tenant-Id": "tenant-a"}).status_code == 401
+    assert client.get("/api/postmortems", headers={"Authorization": "Bearer nope.bad.sig",
+                                                   "X-Tenant-Id": "tenant-a"}).status_code == 401
+
+
+def test_read_auth_is_required_by_default_with_an_explicit_legacy_opt_out(strict_auth, monkeypatch):
+    _seed_tenant_postmortems()
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH", raising=False)
+    # Default path: no anonymous cross-tenant read.
+    assert client.get("/api/postmortems").status_code == 401
+    assert client.get("/api/postmortems/pm-legacy").status_code == 401
+    assert client.get("/api/postmortems", headers={"X-Tenant-Id": "tenant-a"}).status_code == 401
+    assert client.get("/api/postmortems", headers=_tenant_headers("tenant-a")).status_code == 200
+    # A deployment may opt older in-cluster callers back in, explicitly.
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+    assert client.get("/api/postmortems").status_code == 200
+    assert client.get("/api/postmortems/pm-legacy").status_code == 200
+
+
+def test_read_only_roles_cannot_write_and_never_stamp(strict_auth, monkeypatch):
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH", raising=False)
+    _seed_incident("inc-ro")
+    payload = {**_PM_PAYLOAD, "postmortem_id": "pm-ro", "incident_id": "inc-ro"}
+    for role in ("viewer", "view_only", "reviewer"):
+        denied = client.post("/api/postmortems", json=payload, headers=_tenant_headers("tenant-a", (role,)))
+        assert denied.status_code == 403, (role, denied.status_code)
+        assert client.get("/api/postmortems/pm-ro", headers=_tenant_headers("tenant-a")).status_code == 404
+    assert client.post("/api/postmortems", json=payload,
+                       headers=_tenant_headers("tenant-a", ("operator",))).status_code == 201
+    assert client.get("/api/postmortems/pm-ro", headers=_tenant_headers("tenant-a")).status_code == 200
+
+
+def test_consumed_resolved_incident_draft_is_stamped_with_the_configured_tenant(strict_auth, monkeypatch):
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", "tenant-a")
+    _seed_incident("inc-consume", status=IncidentStatus.RESOLVED.value,
+                   resolved_at="2026-12-22T00:00:00Z")
+    r = client.post("/api/postmortems/consume-resolved-incident", json={"incident_id": "inc-consume"})
+    assert r.status_code == 201, r.text
+    assert r.json()["tenant_id"] == "tenant-a"
+    pm_id = r.json()["postmortem_id"]
+    assert client.get(f"/api/postmortems/{pm_id}", headers=_tenant_headers("tenant-a")).status_code == 200
+    assert client.get(f"/api/postmortems/{pm_id}", headers=_tenant_headers("tenant-b")).status_code == 404
+
+
+_SINGLE_READS = ("/api/postmortems/pm-inc-ta-1", "/api/postmortems/pm-inc-ta-1/operator-payload",
+                 "/api/incidents/inc-ta-1/postmortem")
+
+
+@pytest.mark.parametrize("path", _SINGLE_READS)
+def test_single_reads_mark_their_tenant_and_refuse_anonymous_or_foreign_callers(strict_auth, monkeypatch, path):
+    _seed_tenant_postmortems()
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH", raising=False)
+    mine = client.get(path, headers=_tenant_headers("tenant-a"))
+    assert mine.status_code == 200
+    assert mine.headers["X-Tenant-Id"] == mine.json()["tenant_id"] == "tenant-a"
+    assert mine.json()["postmortem_id"] == "pm-inc-ta-1"
+
+    foreign = client.get(path, headers=_tenant_headers("tenant-b"))
+    if path.startswith("/api/incidents/"):
+        # "No postmortem" is this route's 200/null; it is still an answer for the caller's tenant only.
+        assert foreign.status_code == 200 and foreign.json() is None
+        assert foreign.headers["X-Tenant-Id"] == "tenant-b"
+    else:
+        assert foreign.status_code == 404
+    assert "tenant-a" not in foreign.text
+    for headers in ({}, {"X-Tenant-Id": "tenant-a"}):
+        denied = client.get(path, headers=headers)
+        assert denied.status_code == 401 and "X-Tenant-Id" not in denied.headers
+
+
+@pytest.mark.parametrize("path", _SINGLE_READS)
+def test_legacy_anonymous_single_reads_keep_the_pre_scoping_shape(strict_auth, path):
+    _seed_tenant_postmortems()
+    for route in (path, path.replace("pm-inc-ta-1", "pm-legacy").replace("inc-ta-1", "inc-legacy")):
+        legacy = client.get(route, headers={"X-Tenant-Id": "tenant-a"})
+        assert legacy.status_code == 200 and legacy.json()["postmortem_id"]
+        assert "tenant_id" not in legacy.json() and "X-Tenant-Id" not in legacy.headers
+
+
+def test_legacy_anonymous_incident_without_a_postmortem_is_still_null():
+    _seed_incident("inc-none")
+    missing = client.get("/api/incidents/inc-none/postmortem")
+    assert missing.status_code == 200 and missing.json() is None
+
+
+def test_a_bearer_without_a_tenant_claim_cannot_choose_its_tenant(strict_auth, monkeypatch):
+    _seed_tenant_postmortems()
+    # An unconfigured deployment falls back to permissive mode, which accepts an unsigned actor:role bearer.
+    for name in ("AUTH_MODE", "JWT_SECRET", "JWT_ISSUER", "JWT_AUDIENCE"):
+        for prefix in ("POSTMORTEMS", "BFF", "RUNTIME"):
+            monkeypatch.delenv(f"PANTHEON_{prefix}_{name}", raising=False)
+    headers = {"Authorization": "Bearer anyone:operator", "X-Tenant-Id": "tenant-a"}
+    for path in ("/api/postmortems", *_SINGLE_READS):
+        denied = client.get(path, headers=headers)
+        assert denied.status_code == 403 and "pm-inc-ta-1" not in denied.text, path
+    _seed_incident("inc-forged")
+    payload = {**_PM_PAYLOAD, "postmortem_id": "pm-forged", "incident_id": "inc-forged"}
+    assert client.post("/api/postmortems", json=payload, headers=headers).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Compose delivery of the authorization settings (renders config; starts nothing)
+# ---------------------------------------------------------------------------
+
+_REPO = Path(__file__).resolve().parents[2]
+_AUTH_NAMES = (
+    "POSTMORTEMS_DEFAULT_TENANT_ID",
+    "PANTHEON_POSTMORTEMS_AUTH_MODE",
+    "PANTHEON_POSTMORTEMS_JWT_SECRET",
+    "PANTHEON_POSTMORTEMS_JWT_ISSUER",
+    "PANTHEON_POSTMORTEMS_JWT_AUDIENCE",
+)
+_INTERPOLATED = ("docker-compose.yml", "docker-compose.control.yml")
+_ENV_FILE = {
+    "deploy/staging/docker-compose.staging.yml": "STAGING_SECRETS_ENV_FILE",
+    "deploy/production/docker-compose.prod-control.yml": "PROD_SECRETS_ENV_FILE",
+}
+
+
+def _rendered_environments(compose: str, values: dict, tmp_path: Path) -> dict:
+    """``docker compose config`` with only ``values`` configured, delivered the way each file takes them."""
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
+    # Values the other services in these files require before anything renders.
+    env.update({
+        "PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL": "http://adapter.invalid",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN": "fixture",
+        "PANTHEON_PERSONA_SERVICE_TOKEN": "fixture",
+    })
+    if compose in _ENV_FILE:
+        secrets_file = tmp_path / "secrets.env"
+        secrets_file.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+        env[_ENV_FILE[compose]] = str(secrets_file)
+        required = re.findall(r"\$\{([A-Z0-9_]+):\?", (_REPO / compose).read_text())
+        for name in required:
+            env.setdefault(name, "18080" if name.endswith("_PORT") else "/fixture")
+    else:
+        env.update(values)
+    result = subprocess.run(
+        ["docker", "compose", "--profile", "*", "--env-file", "/dev/null", "-f", str(_REPO / compose),
+         "config", "--format", "json"],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    return {name: services[name]["environment"] for name in ("postmortems", "evolution")}
+
+
+@pytest.mark.parametrize("compose", [*_INTERPOLATED, *_ENV_FILE])
+def test_compose_delivers_authorization_settings(compose, tmp_path):
+    values = {name: f"fixture-{name.lower()}" for name in _AUTH_NAMES}
+    values["EVOLUTION_READ_AUTH_TOKEN"] = "fixture-read-token"
+    rendered = _rendered_environments(compose, values, tmp_path)
+    for name in _AUTH_NAMES:
+        assert rendered["postmortems"][name] == values[name]
+    assert rendered["evolution"]["EVOLUTION_READ_AUTH_TOKEN"] == "fixture-read-token"
+    assert rendered["postmortems"]["POSTMORTEMS_READ_AUTH"] == "legacy_anonymous"
+
+
+@pytest.mark.parametrize("compose", [*_INTERPOLATED, *_ENV_FILE])
+def test_compose_without_secrets_opens_nothing(compose, tmp_path, monkeypatch):
+    rendered = _rendered_environments(compose, {}, tmp_path)
+    container = rendered["postmortems"]
+    assert not container.get("PANTHEON_POSTMORTEMS_JWT_SECRET")
+    assert not rendered["evolution"].get("EVOLUTION_READ_AUTH_TOKEN")
+
+    for name in list(os.environ):
+        if name.startswith(("PANTHEON_", "POSTMORTEMS_")):
+            monkeypatch.delenv(name)
+    for name, value in container.items():
+        if name.startswith(("PANTHEON_", "POSTMORTEMS_")) and value is not None:
+            monkeypatch.setenv(name, value)
+    signed = encode_jwt_hs256(
+        {"sub": "x", "roles": ["admin"], "tenant_id": "tenant-a"}, secret="not-the-service-secret"
+    )
+    for token in (signed, "someone:admin"):
+        headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-a"}
+        response = client.get("/api/postmortems", headers=headers)
+        assert response.status_code in (401, 403, 500), response.text
