@@ -8601,6 +8601,29 @@
    "readers": [
     "scripts/measure_hosted_storage.py"
    ]
+  },
+  {
+   "name": "OpenClaw research-child session directories (/home/node/.openclaw/agents/<persona>-research-child/sessions)",
+   "kind": "gateway_session_directory",
+   "owner": "openclaw-gateway",
+   "task": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
+   "register_class": "R1",
+   "bound_status": "bounded",
+   "writer": "OpenClaw 2026.7.1 Gateway: one transcript, one trajectory, one trajectory pointer and one sessions.json entry per research child spawned by a persona daily cycle through sessions_spawn; no new scheduler",
+   "cadence": "event driven; 3 personas, 1 cycle per trading day, planned at 2 children per run",
+   "count_at_hosted_scale": "0 on 2026-12-22 (three empty directories); planned 6 children per trading day, about 132 retained. The broker limits concurrent children per run to 2, not the total per run, so the count cap below is the hard bound",
+   "size": "93,379 bytes per child in the real OpenClaw test with a one-answer child (trajectory 83,284; transcript 1,634; pointer 268; sessions.json 8,193) plus one shared 4,874-byte file per agent; hosted bytes unmeasured, a child with real tool calls writes more",
+   "growth_driver": "research children spawned by ordinary persona daily cycles",
+   "growth_per_day": "about 560 KB per trading day at 6 children of the measured size; about 12.3 MB at the 30-day steady state",
+   "cap": "OpenClaw session.maintenance defaults: 500 entries per agent (about 140 MB for 3 agents at the measured size) and 30 days; no byte budget (maxDiskBytes) is set",
+   "cleanup": "OpenClaw session.maintenance (mode enforce by default) runs on writes of the child agent's session store and removes entries over 30 days or over 500 with their trajectory; a removed transcript is kept as *.deleted.<time> for up to 30 more days. The real OpenClaw test seeds a 31-day-old child and asserts that the next spawn removes it. An agent that stops spawning is not pruned and does not grow",
+   "bound_proof": {
+    "file": "services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py",
+    "contains": "One finished child from 31 days ago"
+   },
+   "readers": [
+    "OpenClaw Gateway"
+   ]
   }
  ]
 }

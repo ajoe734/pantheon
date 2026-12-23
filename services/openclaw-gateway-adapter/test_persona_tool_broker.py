@@ -386,7 +386,7 @@ def test_wrapped_proposal_respects_profile_and_rejects_forged_identity(env, rest
 
 
 CHILD_AGENT = f"{ALPHA}-research-child"
-CORE_SPAWN, CORE_YIELD = "openclaw:core:sessions_spawn", "openclaw:core:sessions_yield"
+CORE_SPAWN = "openclaw:core:sessions_spawn"
 SPAWN_ARGS = {"agentId": CHILD_AGENT, "task": "Check momentum", "label": "momentum"}
 
 
@@ -528,8 +528,8 @@ def test_wrapped_spawn_shares_the_concurrency_cap_and_requires_a_tenant(tmp_path
     assert no_tenant.body["reason"] == "cross_tenant_spawn_forbidden"
 
 
-@pytest.mark.parametrize("target,args", [(CORE_SPAWN, SPAWN_ARGS), (CORE_YIELD, {})])
-def test_wrapped_spawn_and_yield_follow_purpose_profile_and_owner(tmp_path, target, args):
+def test_wrapped_spawn_follows_purpose_profile_and_owner(tmp_path):
+    target, args = CORE_SPAWN, SPAWN_ARGS
     owner = {"persona_id": ALPHA, "tenant_id": "tenant-dev", "run_purpose": "daily_cycle", "status": "allowed",
              "executable": True, "access_status": "active", "can_mutate_trading_state": False,
              "can_be_assigned": False, "can_receive_persona_action": False, "snapshot_id": "snap-1",
@@ -561,6 +561,7 @@ def test_wrapped_spawn_and_yield_follow_purpose_profile_and_owner(tmp_path, targ
 @pytest.mark.parametrize("tool", [
     "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search", "subagents",
     "agents_list", "tool_search", "tool_describe", "tool_call", "place_order", "runtime_binding_update",
+    "sessions_yield",
 ])
 def test_other_native_tools_stay_refused_through_tool_call(tmp_path, tool):
     broker, _ = _delegating_broker(tmp_path)
@@ -6021,7 +6022,7 @@ def test_p0c_native_tool_search_child_intersection_panel_isolation_and_restart_o
     # Dispatch cannot recurse, spawn without a target, mutate the workspace or reach trading tools.
     for bad_target in ("", "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
                        "subagents", "agents_list", "tool_search", "tool_describe", "tool_call", "order_place",
-                       "runtime_binding_update", "sessions_spawn"):
+                       "runtime_binding_update", "sessions_spawn", "sessions_yield"):
         bad = broker.handle(
             authorization=auth,
             authorize_only=True,

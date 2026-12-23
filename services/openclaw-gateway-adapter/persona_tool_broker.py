@@ -169,7 +169,9 @@ def _build_spawn_correlation_label(raw_label: Any, token: str) -> str:
 
 # tool_call authorizes discovery/dispatch only. The plugin still needs its own
 # hook authorization and /call for a proposal to be validated and recorded.
+# sessions_yield stays refused: the parent run it resumes is not proven to bind to the same run_ref.
 _TOOL_CALL_DISALLOWED_TARGETS = frozenset({
+    "sessions_yield",
     *NATIVE_TOOL_SEARCH_TOOLS,
     "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
     "subagents", "agents_list",
@@ -2716,7 +2718,7 @@ def _parse_single_tool_call_target(raw_value: str) -> tuple[str, Optional[str]]:
             or _is_forbidden_capability(canonical)
         ):
             raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {canonical} is forbidden")
-        if canonical == "read" or canonical in NATIVE_SPAWN_TOOLS:
+        if canonical in {"read", "sessions_spawn"}:
             if (source, source_name) != ("openclaw", "core"):
                 raise BrokerRefusal(
                     403,
@@ -5049,7 +5051,7 @@ class PersonaToolBroker:
                 if run["purpose"] == PURPOSE_RESEARCH_CHILD and target not in RESEARCH_CHILD_ALLOWED_TOOLS:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"research_child cannot invoke {target}")
                 if (
-                    target in {PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, *NATIVE_SPAWN_TOOLS}
+                    target in {PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, "sessions_spawn"}
                     and run["purpose"] != PURPOSE_DAILY_CYCLE
                 ):
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"{target} is allowed only for daily_cycle")

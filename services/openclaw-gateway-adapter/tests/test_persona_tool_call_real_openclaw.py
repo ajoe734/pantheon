@@ -20,7 +20,6 @@ from fastapi.responses import StreamingResponse
 
 from integrations.openclaw.persona_agent_sync import (
     PERSONA_NATIVE_AGENT_TOOL_PROFILE,
-    PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
     TOP_LEVEL_TOOL_SEARCH,
     _split_runtime_policy,
     research_child_agent_id,
@@ -56,13 +55,13 @@ STEPS = [
         "kind": "no_action", "reason": "No change", "case_file_item_ids": [], "evidence_refs": [],
         "none_applicable_reason": "No applicable case file item",
     }),
-    ("openclaw:core:exec", {"command": "id"}),
-    ("openclaw:core:subagents", {}),
+    (SPAWN, {"agentId": "persona-child-alpha", "task": "Check momentum"}),
+    (YIELD, {}),
 ]
 
 
-def _delegating_parent(child_returned, found):
-    """Find sessions_spawn, spawn, wait for the child's own answer, read its artifact, propose, yield."""
+def _delegating_parent(child_returned, found, yields):
+    """Find sessions_spawn, spawn, maybe yield, wait for the child's own answer, read its artifact, propose."""
     def tool_call(target, args):
         return "tool_call", {"id": target, "args": args}
 
@@ -70,6 +69,8 @@ def _delegating_parent(child_returned, found):
     messages = yield "tool_search", {"query": "yield until the child returns"}
     found += [json.dumps(m["content"]) for m in messages if m["role"] == "tool"]
     messages = yield tool_call(SPAWN, {"agentId": CHILD, "task": "Check momentum", "label": "momentum"})
+    if yields:
+        messages = yield tool_call(YIELD, {})
     for _ in range(25):
         answer = re.search(r"artifact_id: (\S+), checksum: ([0-9a-f]{64})", json.dumps(
             [m["content"] for m in messages if m["role"] == "user"]))
@@ -81,7 +82,6 @@ def _delegating_parent(child_returned, found):
         "ticket_id": "rt-42", "kind": "research_artifact", "artifact_id": answer[1], "checksum": answer[2]})
     yield tool_call(*STEPS[0])
     yield tool_call(*STEPS[1])
-    yield tool_call(YIELD, {})
 
 
 def _scripted_model(offered, parent=None):
@@ -160,16 +160,11 @@ def plugin(tmp_path):
 
 
 @contextmanager
-def _gateway(plugin, agent, model_url, broker_url, broker_token, child=None):
+def _gateway(plugin, agents, model_url, broker_url, broker_token):
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
     token = uuid.uuid4().hex
     name = f"persona-tool-call-{uuid.uuid4().hex[:12]}"
-    agents = [_split_runtime_policy(agent)[0]]
-    if child:
-        # Without this gateway setting OpenClaw itself answers "agentId is not allowed for sessions_spawn".
-        agents[0]["subagents"] = {"allowAgents": [child["id"]]}
-        agents.append(_split_runtime_policy(child)[0])
     config = plugin.parent / "openclaw.json"
     config.write_text(json.dumps({
         "gateway": {"mode": "local", "bind": "loopback", "http": {"endpoints": {"responses": {"enabled": True}}}},
@@ -178,7 +173,7 @@ def _gateway(plugin, agent, model_url, broker_url, broker_token, child=None):
             "models": [{"id": "script", "name": "Script"}],
         }}},
         "tools": {"toolSearch": TOP_LEVEL_TOOL_SEARCH},
-        "agents": {"defaults": {"skipBootstrap": True}, "list": [{"id": "main"}, *agents]},
+        "agents": {"defaults": {"skipBootstrap": True}, "list": agents},
     }))
     try:
         subprocess.run([
@@ -229,13 +224,42 @@ def _local_memory(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(tmp_path / "persona.json"))
 
 
-def _broker(tmp_path, memory_url, agents, **kwargs):
+def _formal_sync_agents(tmp_path, monkeypatch):
+    """The ``agents.list`` that the adapter's own persona ensure writes for the parent and its research child."""
+    config = {
+        "agents.list": [{"id": "main"}],
+        "agents.defaults.model": {"primary": "local-openai/script", "fallbacks": []},
+        "agents.defaults.models": {"local-openai/script": {"agentRuntime": {"id": "openclaw"}}},
+    }
+
+    def cli(args):
+        if args[1:3] == ["agents", "add"]:
+            config["agents.list"].append({"id": args[3], "model": args[args.index("--model") + 1]})
+        elif args[1:3] == ["config", "set"]:
+            config[args[3]] = json.loads(args[4])
+        path = args[3] if args[1:3] == ["config", "get"] else "agents.list"
+        return subprocess.CompletedProcess(args, 0, json.dumps(config.get(path)), "")
+
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "registry.lock"))
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", AGENT)
+    monkeypatch.setattr(adapter, "_gateway_state_agent_runner", cli)
+    monkeypatch.setattr(adapter, "_gateway_state_soul_writer", lambda *_: None)
+    monkeypatch.setattr(adapter, "_gateway_state_memory_materializer", lambda *_: None)
+    ensured = adapter._sync_trading_persona_agent(adapter.OpenClawTradingPersonaEnsureRequest(
+        persona={"persona_id": AGENT, "name": "Alpha", "mandate": "TW equity", "tenant_id": "tenant-dev"},
+        workspace_ref=str(adapter._OPENCLAW_AGENT_WORKSPACE_ROOT / AGENT),
+    ))
+    assert ensured["research_child_agent_id"] == CHILD
+    return config["agents.list"]
+
+
+def _broker(tmp_path, memory_url, agent_lookup, **kwargs):
     config = BrokerConfig(
         enabled=True, token=uuid.uuid4().hex, state_path=str(tmp_path / "broker.db"),
         memory_api_url=memory_url, memory_auth_token=_make_jwt(), memory_actor_id="memory-operator-1",
         memory_actor_roles=("operator",),
     )
-    return config, PersonaToolBroker(config, agent_lookup=agents.get, memory_get=http_memory_get(config), **kwargs)
+    return config, PersonaToolBroker(config, agent_lookup=agent_lookup, memory_get=http_memory_get(config), **kwargs)
 
 
 def _observe_hooks(broker, monkeypatch):
@@ -257,9 +281,10 @@ def test_tool_search_records_one_proposal(plugin, tmp_path, monkeypatch, capsys)
     agent = {"id": AGENT, "model": "local-openai/script", "tools": PERSONA_NATIVE_AGENT_TOOL_PROFILE}
     offered = []
     with _serve(memory.app) as memory_url, _serve(_scripted_model(offered)) as model_url:
-        config, broker = _broker(tmp_path, memory_url, {AGENT: agent})
+        config, broker = _broker(tmp_path, memory_url, {AGENT: agent}.get)
         hooks = _observe_hooks(broker, monkeypatch)
-        with _serve(adapter.app) as broker_url, _gateway(plugin, agent, model_url, broker_url, config.token) as runner:
+        with _serve(adapter.app) as broker_url, _gateway(
+                plugin, [{"id": "main"}, _split_runtime_policy(agent)[0]], model_url, broker_url, config.token) as runner:
             controller = PersonaCycleController(None, None, store_path=tmp_path / "cycle.jsonl",
                                                 turn_runner=runner, tool_broker=broker)
             use = {}
@@ -280,7 +305,7 @@ def test_tool_search_records_one_proposal(plugin, tmp_path, monkeypatch, capsys)
     ]
     assert [(h["tool"], reason) for h, reason in hooks] == [
         ("tool_call", None), (RECALL, None), ("tool_call", None), (SUBMIT, None),
-        ("tool_call", "forbidden_tool_target"), ("tool_call", "forbidden_tool_target"),
+        ("tool_call", "spawn_target_not_approved_research_child"), ("tool_call", "forbidden_tool_target"),
     ]
     outer = [h for h, _ in hooks if h["tool"] == "tool_call"]
     assert [h["params"]["id"] for h in outer] == [target for target, _ in STEPS]
@@ -291,12 +316,11 @@ def test_tool_search_records_one_proposal(plugin, tmp_path, monkeypatch, capsys)
         print("OpenClaw 2026.7.1 Tool Search: memory_recall_ok=1 proposals_recorded=1", flush=True)
 
 
-def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("yields", [False, True], ids=["wait", "refused_yield"])
+def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeypatch, capsys, yields):
     _local_memory(tmp_path, monkeypatch)
-    agent = {"id": AGENT, "tenant_id": "tenant-dev", "model": "local-openai/script",
-             "tools": PERSONA_NATIVE_AGENT_TOOL_PROFILE}
-    child = {"id": CHILD, "tenant_id": "tenant-dev", "parent_persona_id": AGENT, "model": "local-openai/script",
-             "tools": PERSONA_RESEARCH_CHILD_TOOL_PROFILE}
+    agents = _formal_sync_agents(tmp_path, monkeypatch)
+    assert [a.get("subagents") for a in agents] == [None, {"allowAgents": [CHILD]}, None]
     offered, events, reads, found, use = [], [], [], [], {}
 
     def owner_read(persona_id, **query):
@@ -307,9 +331,10 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     def child_returned():
         return any(name == "correlate_native_child_end" for name, _ in events)
 
-    model = _scripted_model(offered, _delegating_parent(child_returned, found))
+    model = _scripted_model(offered, _delegating_parent(child_returned, found, yields))
     with _serve(memory.app) as memory_url, _serve(model) as model_url:
-        config, broker = _broker(tmp_path, memory_url, {AGENT: agent, CHILD: child}, action_evidence_get=owner_read)
+        config, broker = _broker(tmp_path, memory_url, adapter._persona_agent_registry_lookup,
+                                 action_evidence_get=owner_read)
         hooks = _observe_hooks(broker, monkeypatch)
         for name in ("correlate_native_child_spawn", "correlate_native_child_end"):
             def record(_original=getattr(broker, name), _name=name, **event):
@@ -318,7 +343,7 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
                 return result
             monkeypatch.setattr(broker, name, record)
         with _serve(adapter.app) as broker_url, _gateway(
-                plugin, agent, model_url, broker_url, config.token, child) as runner:
+                plugin, agents, model_url, broker_url, config.token) as runner:
             controller = PersonaCycleController(None, None, store_path=tmp_path / "cycle.jsonl",
                                                 turn_runner=runner, tool_broker=broker)
             controller.owners = SimpleNamespace(
@@ -334,12 +359,13 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
                 pytest.fail(f"{exc.reason}, refused={[(h['params'].get('id'), why) for h, why in hooks if why]}")
             files = _in_child_sessions(runner.container, "find . -type f -printf '%s %f\\n'").splitlines()
 
-    assert [(h["params"].get("id", h["tool"]), why) for h, why in hooks if why] == []
+    assert [(h["params"].get("id", h["tool"]), why) for h, why in hooks if why] == (
+        [(YIELD, "forbidden_tool_target")] if yields else [])
+    assert "sessions_yield" not in [h["tool"] for h, _ in hooks]
     assert SPAWN in found[0] and YIELD in found[1]
     spawns = [h for h, _ in hooks if h["tool"] == "sessions_spawn" or h["params"].get("id") == SPAWN]
     outer, inner = (h["tool_call_id"] for h in spawns)
     assert re.fullmatch(rf"tool_search_code:{outer}:sessions_spawn:\d+", inner)
-    assert [h["tool"] for h, _ in hooks][-2:] == ["tool_call", "sessions_yield"]
 
     rows = [e["payload"] for e in broker._store.list_child_events_for_run(use["run_ref"])
             if e["kind"] == "_child_delegation"]
@@ -352,10 +378,13 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     assert reads == [(AGENT, "tenant-dev", "art-42", CHECKSUM)]
     counters = {k: use[k] for k in ("child_spawn", "child_completion", "child_artifact_readback_ok")}
     assert counters == {"child_spawn": 1, "child_completion": 1, "child_artifact_readback_ok": 1}
+    assert [p["kind"] for p in broker.run_record(use["run_ref"])["proposals"]] == ["no_action"]
     assert use["proposals_recorded"] == 1 and use["tool_call_by_target"]["sessions_spawn"] == 1
     assert sum(name.endswith(".trajectory.jsonl") for name in files) == 1
     assert not any(name.endswith((f"{stale}.jsonl", f"{stale}.trajectory.jsonl")) for name in files)
     with capsys.disabled():
-        print("OpenClaw 2026.7.1 research child via tool_call:", json.dumps(counters), flush=True)
+        print(f"OpenClaw 2026.7.1 research child via tool_call (sessions_yield refused={yields}):",
+              json.dumps(counters), flush=True)
+        print("Synced parent subagents", json.dumps(agents[1]["subagents"]), flush=True)
         print("Spawn event", json.dumps(spawned), flush=True)
         print("Research-child session files (bytes, name):", files, flush=True)
