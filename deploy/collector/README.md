@@ -419,7 +419,62 @@ dates it would drop shares delisted before that and delisted ETFs. Every code on
    blocks (403/429) the source pauses itself; do not work around that. Always give `--end-date`: the page of a day that
    is not published yet looks like a holiday and would be recorded as one.
 4. **Afterwards** check each date in `holidays_confirmed` against the official calendar, then
-   `sudo rm tpex-flow-policy.json`. Keep the bundles for hosted intake, which is not wired yet.
+   `sudo rm tpex-flow-policy.json`. Keep the bundles for the hosted intake.
+
+One run may span at most 800 days. The full range fits that limit whatever the date; a run that starts at 2024-11-11
+and ends after 2027-01-19 is refused and has to be split. The ledger resumes across parts.
+
+**Hosted intake (run by the coordinator after step 4).** The intake reads the bundles as `tw_institutional_flow` rows with
+`market` TPEX, `available_time` 20:15 Taipei of the trade date and the fetch time in `collector_capture_time`. There is no
+hosted definition, schedule or desired-state entry for this source, so nothing starts by itself. Before the run:
+
+- Read the flow-read finding in `docs/deployment/evidence/TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222/evidence.json`. The
+  new rows make a 60-symbol flow read slower than the 30-second timeout of its client.
+- Check that the source-ingest data volume has 6 GB and 450,000 inodes free.
+- Run it outside weekdays 14:40-23:05 Taipei. Each job holds the source-ingest reconcile lock while it reads.
+
+Run this inside the source-ingest container. `TOKEN` is a runtime token of the tenant that owns `collector-tw-twse-t86`, with
+a role that may write connectors. It registers a one-time connector and posts jobs of at most 1,000 rows until every
+bundle is stored. Run it again after a failure: it continues from the stored cursor, and rows already stored are not
+written twice. The connector has no schedule, so it stays idle afterwards.
+
+```bash
+python3 - <<'PY'
+import json, os, time, urllib.request
+from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+
+API, SOURCE = os.environ.get("API", "http://127.0.0.1:8097") + "/api/source-ingest", "collector-tw-tpex-institutional-flow"
+
+def call(method, path, body=None):
+    request = urllib.request.Request(API + path, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + os.environ["TOKEN"], "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.load(response)
+
+config = {"source_type": "market", "dataset": "tw_institutional_flow", "attribution_required": True, "max_records": 1000}
+adapter = CollectorBundleAdapter(connector_id=SOURCE, source_id=SOURCE, **config)
+full, fetch = adapter.connector().to_dict(), dict(adapter.fetch_config())
+connector = {key: full[key] for key in ("connector_id", "source_type", "provider", "license_scope", "auth_type",
+    "supported_modes", "auth_policy", "rate_limit_policy", "license_policy", "source_metadata", "metadata")}
+connector["metadata"]["tenant_id"] = call("GET", "/connectors/collector-tw-twse-t86")["connector"]["metadata"]["tenant_id"]
+fetch["adapter_config"] = {**fetch["adapter_config"], **config}
+call("POST", "/connectors", {"connector": connector, "fetch": fetch})
+for number in range(2000):
+    run = call("POST", "/jobs", {"connector_id": SOURCE, "trace_id": f"tpex-flow-history-{number}"})["run"]
+    outcome = call("GET", f"/connectors/{SOURCE}")["state"]["collector_outcome"]
+    print(number, run["status"], outcome["next_cursor"], flush=True)
+    if run["status"] != "completed":
+        raise SystemExit(f"stopped: {run}")
+    if outcome["complete"]:
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("not finished after 2000 jobs")
+PY
+```
+
+Then compare the rows of each stored day with the row count of its bundle. Days whose old keyed partition is kept (480 of
+the 490 by the hosted count of 2026-12-22) are complete in `normalized/` only.
 
 **Budget** (offline estimate from a full-size page of 882 rows, not a host measurement): 490 requests of about 0.2 MB,
 about 41 minutes of waiting at 5 seconds per request. About 5.0 MB and 884 files per day on disk, 2.5 GB and 433,000

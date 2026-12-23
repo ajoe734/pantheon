@@ -4490,54 +4490,61 @@ def test_tpex_flow_intake_refuses_a_row_of_another_exchange(tmp_path, monkeypatc
         _flow_adapter(files, tmp_path).pull()
 
 
-def test_tpex_flow_history_through_the_ingest_api_stores_a_resent_bundle_once(ingest_client, tmp_path, monkeypatch):  # noqa: F811
-    """The README steps: register the one-time connector, post jobs until complete. No schedule, no desired state."""
-    http, data_dir, module = ingest_client
-    files = _tpex_flow_history(tmp_path, monkeypatch, days=_FLOW_DAYS[:2])
-    status = json.loads(files["status.json"])["sources"]
-    assert (status[_TPEX_FLOW] if isinstance(status, dict) else status) is not None
-    transport = FakeTransport(files)
+def test_readme_intake_script_stores_the_history_and_a_resent_bundle_once(ingest_client, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """Runs the script of deploy/collector/README.md against the real API. No schedule and no desired state."""
+    import io
+    import urllib.request
+    from contextlib import nullcontext
+
+    http, _, module = ingest_client
+    readme = (Path(__file__).resolve().parents[3] / "deploy/collector/README.md").read_text(encoding="utf-8")
+    [script] = [part.split("\nPY\n", 1)[0] for part in readme.split("python3 - <<'PY'\n")[1:]
+                if _TPEX_FLOW in part.split("\nPY\n", 1)[0]]
+
+    def urlopen(request, timeout):
+        assert request.get_header("Authorization") == "Bearer token"
+        response = http.request(request.get_method(), request.full_url.removeprefix("http://127.0.0.1:8097"),
+                                content=request.data, headers={"Content-Type": "application/json"})
+        assert response.status_code < 400, response.text
+        return nullcontext(io.BytesIO(response.content))
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.setenv("TOKEN", "token")
+    monkeypatch.delenv("API", raising=False)
+    transport = FakeTransport(_tpex_flow_history(tmp_path, monkeypatch, days=_FLOW_DAYS[:2]))
     monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: transport)
-    adapter = CollectorBundleAdapter(connector_id=_TPEX_FLOW, source_id=_TPEX_FLOW, source_type="market",
-                                     dataset="tw_institutional_flow", attribution_required=True, max_records=1000)
-
-    def configure(**request):
-        full = adapter.connector().to_dict()
-        connector = {k: full[k] for k in (
-            "connector_id", "source_type", "provider", "license_scope", "auth_type", "supported_modes", "auth_policy",
-            "rate_limit_policy", "license_policy", "source_metadata", "metadata")}
-        connector["metadata"] = {**connector["metadata"], "tenant_id": "tenant-a"}
-        fetch = {**adapter.fetch_config(), "request": request}
-        fetch["adapter_config"] = {**fetch["adapter_config"], "source_type": "market", "dataset": "tw_institutional_flow",
-                                   "attribution_required": True}
-        response = http.post("/api/source-ingest/connectors", json={"connector": connector, "fetch": fetch})
-        assert response.status_code == 201, response.text
-
-    def drain(label):
-        for n in range(10):
-            response = http.post("/api/source-ingest/jobs", json={"connector_id": _TPEX_FLOW, "trace_id": f"{label}-{n}"})
-            assert response.status_code == 201 and response.json()["run"]["status"] == "completed", response.text
-            state = http.get(f"/api/source-ingest/connectors/{_TPEX_FLOW}").json()["state"]
-            if state["collector_outcome"]["complete"]:
-                return n + 1
-        raise AssertionError("intake did not finish")
-
+    # The script takes the tenant from the daily T86 connector.
+    assert http.post("/api/source-ingest/connectors", json={
+        "connector": {"connector_id": "collector-tw-twse-t86", "source_type": "market", "provider": "x",
+                      "license_scope": "x", "metadata": {"tenant_id": "tenant-a"}},
+        "fetch": {"mode": "static_records", "records": []}}).status_code == 201
     store = module.runtime.market_data_storage_writer.root
-    configure()
-    assert drain("first") >= 2
+
+    exec(compile(script, "README.md", "exec"), {})
     first = _flow_partitions(store)
     assert {day: len({r["source_id"] for r in rows}) for day, rows in first.items()} == dict.fromkeys(_FLOW_DAYS[:2], 882)
     assert all(len(rows) == 882 for rows in first.values())
+    config = http.get(f"/api/source-ingest/connectors/{_TPEX_FLOW}").json()
+    assert http.get(f"/api/source-ingest/connectors/{_TPEX_FLOW}/schedule").status_code == 404
 
-    configure(cursor="2000-01-01T00:00:00Z#")  # read the same bundles again from the start
-    response = http.post("/api/source-ingest/jobs", json={"connector_id": _TPEX_FLOW, "trace_id": "again"})
-    assert response.status_code == 201, response.text
-    assert http.get(f"/api/source-ingest/connectors/{_TPEX_FLOW}").json()["state"]["collector_outcome"]["bundle_count"] >= 1
+    # The same bundles read again from the start.
+    connector = {k: v for k, v in config["connector"].items() if k in (
+        "connector_id", "source_type", "provider", "license_scope", "auth_type", "supported_modes", "auth_policy",
+        "rate_limit_policy", "license_policy", "source_metadata", "metadata")}
+    fetch = {k: config["fetch"][k] for k in ("mode", "adapter", "adapter_config", "max_records")}
+    assert http.post("/api/source-ingest/connectors", json={
+        "connector": connector, "fetch": {**fetch, "request": {"cursor": "2000-01-01T00:00:00Z#"}}}).status_code == 201
+    job = http.post("/api/source-ingest/jobs", json={"connector_id": _TPEX_FLOW, "trace_id": "again"})
+    assert job.status_code == 201 and job.json()["run"]["status"] == "completed", job.text
+    outcome = http.get(f"/api/source-ingest/connectors/{_TPEX_FLOW}").json()["state"]["collector_outcome"]
+    assert outcome["next_cursor"].endswith("backfill-2024-11-12|items=118")  # 1,000 rows were read again
     assert _flow_partitions(store) == first
 
-    # The same pages collected again on another day are the same rows.
-    again = _tpex_flow_history(tmp_path, monkeypatch, days=_FLOW_DAYS[:2], fetched="2026-12-25T03:00:00+00:00", root="again")
-    transport.files = again
-    configure()
-    drain("collected-again")
+    # The same pages collected again two days later.
+    transport.files = _tpex_flow_history(
+        tmp_path, monkeypatch, days=_FLOW_DAYS[:2], fetched="2026-12-25T03:00:00+00:00", root="again")
+    capsys.readouterr()
+    exec(compile(script, "README.md", "exec"), {})
+    assert "completed 2026-12-25T03:00:00Z#backfill-2024-11-12" in capsys.readouterr().out
     assert _flow_partitions(store) == first
