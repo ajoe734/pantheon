@@ -611,6 +611,22 @@ def test_interactive_extraction_keeps_its_15s_clamp(fake_monotonic):
     assert transport.payloads[0]["timeout_seconds"] <= 15.0
 
 
+def test_adapter_no_answer_turn_is_unavailable_with_its_own_reason_not_a_timeout(tmp_path, monkeypatch):
+    from services.source_ingestion import semantic_extraction_client as mod
+
+    body = {"error_code": "OPENCLAW_RESPONSES_NO_DELIVERABLE_TEXT",
+            "message": "Gateway run ended with no deliverable answer text."}
+    monkeypatch.setattr(mod, "_perform_http_request", lambda *a, **k: (503, json.dumps(body).encode(), {}))
+    worker, _queue, ledger, _clock = _queue_worker(
+        tmp_path, None, client_kw={"adapter_url": "http://adapter.invalid"})
+    worker.enqueue_from_source_record(_source("src-1"))
+    result = worker.run_pending()
+    assert result.created == 0
+    details = [e["detail"] for e in ledger.events("src-1")]
+    assert any("transport_error" in d and "OPENCLAW_RESPONSES_NO_DELIVERABLE_TEXT" in d for d in details), details
+    assert not any("timeout:" in d for d in details), details
+
+
 def test_http_adapter_body_carries_the_deadline(monkeypatch):
     from services.source_ingestion import semantic_extraction_client as mod
 
@@ -834,17 +850,34 @@ def test_card_turn_has_its_own_bounded_token_limits(monkeypatch):
                 semantic_extraction.HYPOTHESIS_CARD_MAX_INPUT_TOKENS_ENV):
         monkeypatch.delenv(env, raising=False)
     limits = semantic_extraction.hypothesis_card_token_limits()
-    # 1.5x the largest hosted card answer (2 061 output tokens).
-    assert limits == {"max_output_tokens": 3072, "max_input_tokens": 40_000}
-    assert limits["max_output_tokens"] >= 1.45 * 2061
+    assert limits == {"max_output_tokens": 6144, "max_input_tokens": 40_000}
     monkeypatch.setenv(semantic_extraction.HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV, "4096")
     monkeypatch.setenv(semantic_extraction.HYPOTHESIS_CARD_MAX_INPUT_TOKENS_ENV, "not-a-number")
-    assert semantic_extraction.hypothesis_card_token_limits() == {"max_output_tokens": 4096, "max_input_tokens": 40_000}
+    assert semantic_extraction.hypothesis_card_token_limits() == {"max_output_tokens": 7168, "max_input_tokens": 40_000}
     monkeypatch.setenv(semantic_extraction.HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV, "999999")
     monkeypatch.setenv(semantic_extraction.HYPOTHESIS_CARD_MAX_INPUT_TOKENS_ENV, "1")
     assert semantic_extraction.hypothesis_card_token_limits() == {"max_output_tokens": 8192, "max_input_tokens": 8000}
     client = SemanticExtractionClient(transport_fn=_Transport())
     assert client.token_limits_for(ExtractionTaskType.INTENT) == {"max_input_tokens": 8000, "max_output_tokens": 1000}
+
+
+def test_card_limit_leaves_room_for_reasoning_and_fits_the_deadline(tmp_path, monkeypatch):
+    """Hosted 2026-12-23: reasoning counts against max_output_tokens."""
+    monkeypatch.delenv(semantic_extraction.HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV, raising=False)
+    monkeypatch.delenv(semantic_extraction.HYPOTHESIS_CARD_DEADLINE_ENV, raising=False)
+    limit = semantic_extraction.hypothesis_card_token_limits()["max_output_tokens"]
+    low, high = semantic_extraction.HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_BOUNDS
+    assert (low, high) == (1024, 8192) and low <= limit <= high
+    reasoning, answer = 1900, 1000
+    assert limit >= 1.5 * (reasoning + answer)
+    tokens_per_second, overhead_seconds = 78, 5
+    assert limit / tokens_per_second + overhead_seconds < semantic_extraction.hypothesis_card_deadline_seconds()
+
+    worker, _queue, ledger, _clock = _queue_worker(
+        tmp_path, lambda _p: _card_answer_usage(reasoning + answer, input_tokens=15_000))
+    worker.enqueue_from_source_record(_source("src-1"))
+    assert worker.run_pending().created == 1
+    assert not [e for e in ledger.events("src-1") if "budget_breach" in e["detail"]]
 
 
 @pytest.mark.parametrize("output_tokens", [1438, 1820, 2061])
@@ -859,7 +892,7 @@ def test_measured_card_answer_is_kept_and_the_limit_is_sent(tmp_path, output_tok
     worker.enqueue_from_source_record(_source("src-1"))
     result = worker.run_pending()
     assert result.created == 1
-    assert calls[0]["max_output_tokens"] == 3072
+    assert calls[0]["max_output_tokens"] == 6144
     card_events = [e for e in ledger.events("src-1") if e["outcome"] == "card"]
     assert card_events[0]["usage"] == {"input_tokens": 9415, "output_tokens": output_tokens}
     assert not [e for e in ledger.events("src-1") if "budget_breach" in e["detail"]]
@@ -917,7 +950,7 @@ def test_http_adapter_body_carries_the_output_limit(monkeypatch):
         source_type="news", license_scope="collector_public_web"))
     client.extract(SemanticExtractionRequest(
         source_id="s", text="Buy 2330 on revenue momentum.", task_type=ExtractionTaskType.INTENT))
-    assert seen[0]["max_output_tokens"] == 3072
+    assert seen[0]["max_output_tokens"] == 6144
     assert "max_output_tokens" not in seen[1]
 
 
@@ -974,7 +1007,7 @@ def test_real_adapter_response_shape_reports_prompt_sized_input(tmp_path, monkey
     worker, queue, ledger, _clock = _queue_worker(tmp_path, adapter_transport)
     worker.enqueue_from_source_record(_source("src-1"))
     assert worker.run_pending().created == 1
-    assert sent[0]["max_output_tokens"] == 3072
+    assert sent[0]["max_output_tokens"] == 6144
     (event,) = [e for e in ledger.events("src-1") if e["outcome"] == "card"]
     prompt_estimate = semantic_extraction.estimate_prompt_tokens(sent[0]["input"])
     assert event["usage"]["output_tokens"] == 1820
