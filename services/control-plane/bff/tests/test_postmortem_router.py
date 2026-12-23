@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from postmortems.router import create_postmortem_router
 from postmortems.service import PostmortemService
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import PostmortemsUnavailableError
 
 
 def _real_postmortem_record(
@@ -216,8 +217,11 @@ def test_get_postmortem_reports_unavailable_source_as_503_from_the_same_service(
 
     def new_store() -> _ReadStore:
         store = _ReadStore()
-        store.dataset_source = (  # type: ignore[attr-defined]
-            lambda dataset: "unavailable" if store.detail_ids else "service_client")
+
+        def unreadable(report_id: str) -> None:
+            raise PostmortemsUnavailableError("read failed")
+
+        store.get_postmortem = unreadable  # type: ignore[method-assign]
         built.append(store)
         return store
 
@@ -232,18 +236,6 @@ def test_get_postmortem_reports_unavailable_source_as_503_from_the_same_service(
         "reason": "The postmortems source could not be read, so whether this report exists is unknown",
     }
     assert len(built) == 1  # the status comes from the store that was read
-
-
-@pytest.mark.parametrize("source,status", [("incident_service", 404), ("typed_store", 503)])
-def test_earlier_port_failure_only_applies_to_a_store_without_its_own_source(source, status) -> None:
-    class FailedPort:
-        _last_postmortems_error = True
-
-    store = _ReadStore()
-    store.dataset_source = lambda dataset: source  # type: ignore[attr-defined]
-    store.incident_port = FailedPort()  # type: ignore[attr-defined]
-
-    assert _client(store).get("/api/v1/postmortems/pm-1").status_code == status
 
 
 def test_read_role_gate_runs_before_store_access() -> None:

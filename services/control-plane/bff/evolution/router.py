@@ -46,6 +46,7 @@ from fastapi import APIRouter, Body, Header, HTTPException, Query, Response
 
 from services.control_plane.bff.command_adapters.base import ActionUnavailableError
 from services.control_plane.bff.models import ErrorCode, ObjectType
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import PostmortemsUnavailableError
 from services.control_plane.bff.research import discovery_projection
 from services.control_plane.bff.ports.evolution_program_commands import (
     EvolutionProgramCommandError,
@@ -1406,17 +1407,27 @@ def create_evolution_router(
             except Exception:  # noqa: BLE001
                 return []
 
-        with phases.phase("owner_lists"):
-            list_tasks = [
-                lambda: list(getattr(read_store, "list_evolution_decisions", lambda: [])() or []),
-                lambda: evolution_journal_read_postmortems(
+        postmortems_read_failed = False
+
+        def _read_postmortems() -> Tuple[List[Dict[str, Any]], int, int]:
+            nonlocal postmortems_read_failed
+            try:
+                return evolution_journal_read_postmortems(
                     read_store,
                     view=view_mode,
                     page_size=page_size,
                     page_token=page_token,
                     has_persona_filter=has_persona_filter,
                     has_decision_or_mr_filter=has_decision_or_mr_filter,
-                ),
+                )
+            except PostmortemsUnavailableError:
+                postmortems_read_failed = True
+                return [], 0, 0
+
+        with phases.phase("owner_lists"):
+            list_tasks = [
+                lambda: list(getattr(read_store, "list_evolution_decisions", lambda: [])() or []),
+                _read_postmortems,
                 lambda: list(getattr(read_store, "list_freeze_orders", lambda: [])() or []),
                 lambda: list(getattr(read_store, "list_all_rollbacks", lambda: [])() or []),
                 _list_personas,
@@ -1502,6 +1513,8 @@ def create_evolution_router(
         def _journal_surface_status_fn(dataset: str, *, snapshot_at: str, **kwargs: Any) -> Dict[str, Any]:
             if dataset == "approval_decisions" and journal_read_store.approval_forbidden:
                 return _surface_status_fn(dataset, snapshot_at=snapshot_at, source="missing", **kwargs)
+            if dataset == "postmortems" and postmortems_read_failed:
+                return _surface_status_fn(dataset, snapshot_at=snapshot_at, source="unavailable", **kwargs)
             try:
                 return _surface_status_fn(dataset, snapshot_at=snapshot_at, **kwargs)
             except Exception as exc:
