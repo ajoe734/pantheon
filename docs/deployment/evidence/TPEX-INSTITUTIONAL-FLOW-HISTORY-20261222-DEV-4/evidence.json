@@ -1,0 +1,114 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV-4",
+  "development_for": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+  "previous_delivery": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV-3 (PR #9182, merge cac6aed271)",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "development_base_commit": "7bdba40696 (contains PR #9178, #9182 and #9185)",
+  "hosted_writes": false,
+  "network_fetches_of_source": false,
+  "source_policy": {
+    "source_id": "collector-tw-tpex-institutional-flow",
+    "file": "deploy/collector/fetch-policy.json, sources entry after collector-tw-tpex-price-history",
+    "enabled": false,
+    "why_disabled": "An enabled source must have a six-hour timer in the README (test_compose_and_docs.py) and a hosted definition or exclusion (test_collector_source_alignment_contract.py). This card asks for no daily schedule, and the hosted side belongs to the original task. The backfill uses a separate policy file with the source switched on. With the committed policy it raises SourceDisabledError before any request.",
+    "archive_sources_line_17": "Added. It decides which bundles are packed after 30 days and kept 730 days. Without it the history would be deleted after 90 days. Now 15 entries, equal to ARCHIVABLE_SOURCE_IDS.",
+    "warrants_filtered_sources_line_46": "Not added. It documents LISTING_FILTERED_SOURCES in runner.py and no code reads it.",
+    "robots_and_terms": "Values taken from collector-tw-tpex-price-history, same host, read 2026-11-10. Neither page was read again for this path. The README makes the robots check an install step.",
+    "backfill_max_span_days": "800, now enforced by run_backfill before any request. No other source in BACKFILL_SOURCES sets it, so their behaviour is unchanged."
+  },
+  "listing_filter": {
+    "finding": "The filter keeps the current listing plus shares seen since the listing's first refresh. For past dates it would drop shares delisted before that and every delisted ETF, and it blocks collection when the listing is older than 3 trading days.",
+    "decision": "The source is not in LISTING_FILTERED_SOURCES. The EW page already excludes warrants, which are what the filter is for.",
+    "test": "test_tpex_institutional_history.py::test_codes_missing_from_the_current_listing_are_kept. It failed when the source was added to the filter as a trial."
+  },
+  "reproduction_before": {
+    "command": "python -m collector_stack.cli backfill --source collector-tw-tpex-institutional-flow --start-date 2024-11-11 --end-date 2026-11-13 --dry-run",
+    "result": "exit 2: backfill supports only [the five earlier sources]"
+  },
+  "acceptance": {
+    "1": "test_tpex_institutional_history.py::test_backfill_command_writes_one_complete_bundle_per_date_and_resumes (cli main, fake transport; symbols and net columns equal the official sample rows)",
+    "2": "test_backfill.py::test_institutional_flow_plan_covers_the_requested_history (490 requests, 2024-11-11 to 2026-11-13) and test_tpex_institutional_history.py::test_whole_history_plan_runs_once_through_the_resume_ledger",
+    "3": "test_config_and_startup_guards.py::test_exchange_website_sources_enforce_single_connection_and_five_second_rate_limit, three new cases",
+    "4": "test_tpex_institutional_history.py::test_source_is_off_by_default_and_never_part_of_the_close_capture",
+    "5": "see listing_filter",
+    "6": "full collector suite below",
+    "7": "deploy/collector/README.md, TPEx institutional-flow history",
+    "8": "see runtime_budget"
+  },
+  "tests": [
+    {"when": "before the change", "command": "python -m pytest -q deploy/collector/tests", "result": "567 passed, 8 skipped"},
+    {"when": "after", "command": "python -m pytest -q deploy/collector/tests", "result": "576 passed, 8 skipped", "exit_code": 0},
+    {"when": "after", "command": "python -m pytest -q services/source_ingestion/tests/test_collector_source_alignment_contract.py services/source_ingestion/tests/test_taiwan_official_connectors.py services/research/tests/test_query_plan.py", "result": "105 passed, 1 skipped", "exit_code": 0},
+    {"when": "after", "command": "python scripts/check_storage_manifest.py", "result": "passed, no failures", "exit_code": 0}
+  ],
+  "test_changes": "The archive count went from 14 to 15 with the set comparison kept. The enabled check on exchange sources now expects false for this source only and still true for the others. The multi-date tests relabel the official sample rows with other dates and say so.",
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "basis": {
+      "measured_offline": "One bundle from a synthetic page of 882 rows (the seven official rows repeated under made-up codes; 882 is the official row count of 2026-12-18), written by run_backfill and packed by pack_bundles on the worker machine",
+      "estimated": "Every total below, and everything about the collector host"
+    },
+    "per_trading_day": {
+      "requests": 1,
+      "page_bytes": "about 182,000 to 203,000 (synthetic page, compact or spaced JSON)",
+      "files": 884,
+      "content_bytes": 2232965,
+      "disk_bytes_loose": 5001216,
+      "disk_bytes_packed": 1339392,
+      "manifest_json_bytes": 368543,
+      "items_jsonl_bytes": 907326
+    },
+    "total_490_days": {
+      "requests": 490,
+      "download": "about 0.1 GB",
+      "content": "about 1.1 GB",
+      "disk_loose": "about 2.5 GB",
+      "disk_packed": "about 0.7 GB",
+      "files_loose": "about 433,000, so inodes are checked with df -i before the run"
+    },
+    "duration": "490 x 5 s = 2,450 s, about 41 minutes or 0.03 day, plus the response time of the site, which was not measured",
+    "host_disk": "78 GB disk with 39.9 GB of bundles growing about 506 MB a day (read-only host figures of 2026-12-22 in the COLLECTOR-MARKET-BUNDLE-PACK-20261222 manifest entry). The loose history equals about 5 days of that growth.",
+    "cadence_or_trigger": "One-time, started by hand by the coordinator. No timer and no new job.",
+    "hosted_count_and_bytes": "0 now. Hosted intake is not wired.",
+    "growth_per_day": "0 after the one-time run",
+    "enforced_cap": "800 calendar days per call (backfill_max_span_days), one bundle per date through the resume ledger. No byte cap.",
+    "retention_and_cleanup": "Packed after 30 days by pantheon-collector-pack.timer, deleted after 730 days by pantheon-collector-prune.timer, both counted from the collection date. Until the pack timer is enabled the bundles stay loose and are only reported, not deleted.",
+    "proposed_manifest_entries": [
+      {
+        "name": "TPEx institutional-flow history bundles and resume ledger",
+        "path": "collector host bundles/collector-tw-tpex-institutional-flow/<collection date>/backfill-<trade date>/ and state/backfill/collector-tw-tpex-institutional-flow.json",
+        "kind": "runtime_budget",
+        "owner": "market-data domain cb4f6795 / collector_stack",
+        "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+        "register_class": "RC2",
+        "bound_status": "bounded",
+        "writer": "deploy/collector/collector_stack/backfill.py run_backfill, existing BundleWriter",
+        "cadence": "one-time operator run, 490 dates",
+        "size": "about 5.0 MB loose or 1.3 MB packed per date, one ledger file",
+        "growth_per_day": "0 after the run",
+        "cap": "800 calendar days per call; packed bundles deleted after 730 days",
+        "cleanup": "existing pack and prune timers",
+        "bound_proof": {"file": "deploy/collector/collector_stack/backfill.py", "contains": "more than backfill_max_span_days="}
+      },
+      {"existing_entry": "Collector host bundles", "change": "cap text: 14 archive_sources becomes 15"}
+    ]
+  },
+  "outside_this_scope": [
+    "docs/operations/storage-manifest.json: entries above, for the serialized manifest task",
+    "docs/04/pantheon_strategy_discovery_sources_2026-11-10/SD_STRATEGY_DISCOVERY_SOURCES_2026-11-10.md section 6.6 names the 14 sources of the 2026-12-22 operator decision. This source is the fifteenth and should be added there. Not in this card's file list.",
+    "An empty page looks the same for a holiday and for a day not yet published, and the ledger then records the day as closed. The README requires --end-date and a check of holidays_confirmed."
+  ],
+  "handoff_to_original_task": {
+    "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+    "source_policy": "deploy/collector/fetch-policy.json sources.collector-tw-tpex-institutional-flow",
+    "bundle_sample": "Not committed as files. test_backfill_command_writes_one_complete_bundle_per_date_and_resumes in deploy/collector/tests/test_tpex_institutional_history.py writes it from the official rows. On the host: /data/bundles/collector-tw-tpex-institutional-flow/<collection date>/backfill-<trade date>/",
+    "all_history_shares_one_collection_date": "All dates fetched in one run lie under the same <collection date> directory. The intake must take the trade date from the rows.",
+    "resume_from": "Intake wiring, after the T86 available-time rule is merged. Install and run by the coordinator, README steps 1 to 4.",
+    "merge_sha": "Not known before the merge. The owner records it in the done message."
+  },
+  "untouched": ["spiders.py", "real_parsers.py", "cli.py", "collector_bundle.py", "day_budget_bytes", "storage-manifest.json", "the original task and its candidate"]
+}
