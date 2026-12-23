@@ -5,7 +5,7 @@
   "reviewer": "Antigravity2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "7bdba40696cbaa0e9cd75976d0b442fda3f92a65",
+  "base_commit": "449d933d71ce145f548262e6101f0ec7f01bbc77",
   "code_head": "7d179e4317e8498b287f746547836a8240cc9567",
   "hosted_reads": false,
   "hosted_writes": false,
@@ -265,7 +265,13 @@
         "suites": "registry/regime, regime evaluate memory bound, test_sector_features, test_gate_market_fundamentals",
         "result": "113 passed, 2 skipped"
       }
-    ]
+    ],
+    "after_last_dev_merge": {
+      "commit": "453b6674f7",
+      "change": "PR #9189, collector deploy files only",
+      "suites": "the first run above, repeated",
+      "result": "339 passed, 1 skipped"
+    }
   },
   "coordinator_hosted_measurement": {
     "source": "PR #9184 issuecomment-7972490083 (cb4f6795), read-only",
