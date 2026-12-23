@@ -32,10 +32,11 @@ DATASETS = {
 }
 LABEL = {"tw_index_daily": "06:30:00", "tw_index_ohlc_daily": "06:30:00",
          "tw_market_breadth_daily": "06:30:00", "tw_institutional_flow": "08:30:00"}
-# Datasets whose available_time must equal the fetch time. For the other two this file checks only the bounds
-# (event_time <= available_time <= fetch); their exact value belongs to
-# SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222, in test_collector_bundle_connector.py.
-AVAILABLE_AT_FETCH = ("tw_index_ohlc_daily", "tw_market_breadth_daily")
+# Breadth is available from the fetch. Every row stored as tw_index_daily, the OHLC history included, is available from
+# its publication (14:30 Taipei, or the fetch that saw it earlier). T86 rows of the T86 source are tested in
+# test_collector_bundle_connector.py; here (another source) only the bounds are checked.
+AVAILABLE_AT_FETCH = ("tw_market_breadth_daily",)
+AVAILABLE_AT_PUBLICATION = ("tw_index_daily", "tw_index_ohlc_daily")
 
 
 @pytest.fixture(autouse=True)
@@ -111,6 +112,11 @@ def test_same_day_fetch_after_close_is_bounded_by_fetch(tmp_path, dataset, fetch
     assert rec.metadata["event_time"] == event
     if dataset in AVAILABLE_AT_FETCH:
         assert rec.metadata["available_time"] == fetched
+        assert "collector_capture_time" not in rec.metadata
+    if dataset in AVAILABLE_AT_PUBLICATION:
+        assert rec.metadata["dataset"] == "tw_index_daily"
+        assert rec.metadata["available_time"] == min(f"{DAY}T06:30:00Z", fetched)
+        assert rec.metadata["collector_capture_time"] == fetched
     assert rec.metadata["available_time"] <= fetched
     assert rec.metadata["event_time"] <= rec.metadata["available_time"]
     assert rec.metadata["event_time"] >= CLOSE

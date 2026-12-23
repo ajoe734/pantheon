@@ -1,0 +1,184 @@
+{
+  "task_id": "DEV-FIX-B5BA2B1BBCB2A2A5",
+  "shared_issue": "projection-concurrent-index-wait-test-headroom",
+  "origin_card": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+  "origin_card_reentry": "The origin card keeps its own delivery, acceptance and blockers; nothing in it was changed. After this merges, it picks the fix up by syncing dev into its branch and rerunning the Service suites (postgres) check.",
+  "after_merge_notify": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222: sync dev if its rerun still fails on these two tests. Not yet sent; due after merge.",
+  "base": {
+    "task_base": "9836a0bbe7",
+    "synced_dev": "d3546bb789f56775e5a4ce22ca8a923d262afd6f",
+    "in_flight_same_file": "No open PR and none of the 150 most recently updated unmerged origin branches touched the test file at start."
+  },
+  "change": {
+    "file": "services/trade_journey/tests/test_projection_concurrent_index_wait.py",
+    "tested_blob": "c9f38921830090bf671230d16c0e2b978a5fba72",
+    "function": "_bootstrap_release_after_old_cutoff",
+    "before": {
+      "budget_s": 8,
+      "lock_timeout_s": 3,
+      "hold_s": 6.5
+    },
+    "after": {
+      "budget_s": 50,
+      "lock_timeout_s": 25,
+      "hold_s": 25.5
+    },
+    "only": "three numbers and the docstring; no assertion, skip, retry, xfail or other test changed"
+  },
+  "old_formula": {
+    "source": "parent of ff139f5407 (PROJECTION-CONCURRENT-INDEX-WAIT-R2-20261201), _apply_concurrent_statements",
+    "formula": "main_deadline = started + budget - min(lock_timeout, budget / 2)",
+    "brief_assumption": "budget - lock_timeout. It matches 8 - 3 = 5 only because 3 is below budget / 2.",
+    "why_not_30_24_6.5": "With 30/24 the old cutoff is 15 s, not 6 s, so a 6.5 s hold ends before it and the tests no longer detect the old behaviour (confirmed below: 2 passed under the old cutoff).",
+    "why_longer_hold": "The old cutoff is never before budget / 2. Release after it with at least 15 s left therefore needs a hold above 15 s and a budget above 30 s. 50/25/25.5 leaves 24.5 s less the time to reach the first wait, which took up to 5.6 s under load."
+  },
+  "environment": {
+    "postgres": "postgres:16-alpine, server 16.16, disposable containers, removed afterwards",
+    "python": "3.12 worker-test-python, psycopg 3.3.6, pytest 9.2.0",
+    "load": "container limited to 2 CPUs, running 8 busy-loop processes and pgbench (scale 10, 16 clients, read-write, separate database) for the whole session; about 200% CPU and 18.2 GB block writes in total",
+    "idle": "container limited to 4 CPUs, no added load in it; the loaded container ran on the same host at the same time",
+    "measurement": "uncommitted pytest plugin wrapping _apply_concurrent_statements and _OldSnapshot.release; headroom = budget - (release - step start)"
+  },
+  "reproduction_before_fix": {
+    "where": "loaded container, original 8/3/6.5",
+    "result": "2 runs, both target tests failed in each (4 of 4)",
+    "elapsed": "8.0-8.1 s of an 8.0 s budget, phase=create, statement timeout",
+    "headroom_after_release_seconds": [
+      -2.3,
+      1.09,
+      -4.11,
+      0.9
+    ],
+    "note": "Negative: the budget ended before the blocker was released, because reaching the first wait took 3.8-5.6 s."
+  },
+  "reverse_validation": {
+    "how": "scratch copy outside the worktree with main_deadline = final_deadline - min(self.migration_lock_timeout_seconds, budget_seconds / 2.0); never applied in the worktree, copy deleted",
+    "new_numbers_50_25_25.5": {
+      "result": "2 failed",
+      "fresh": "phase=create, statement timeout",
+      "repair": "phase=drop_invalid, statement timeout, elapsed=25.0s"
+    },
+    "brief_numbers_30_24_6.5": {
+      "result": "2 passed",
+      "meaning": "would not detect the regression"
+    }
+  },
+  "full_file_runs": [
+    {
+      "result": "26 passed",
+      "pytest_seconds": 335.15,
+      "headroom_after_release_seconds": {
+        "fresh": 24.12,
+        "repair": 24.42
+      }
+    },
+    {
+      "result": "26 passed",
+      "pytest_seconds": 380.88,
+      "headroom_after_release_seconds": {
+        "fresh": 23.81,
+        "repair": 24.33
+      }
+    },
+    {
+      "result": "26 passed",
+      "pytest_seconds": 326.53,
+      "headroom_after_release_seconds": {
+        "fresh": 24.01,
+        "repair": 24.43
+      }
+    },
+    {
+      "result": "26 passed",
+      "pytest_seconds": 381.51,
+      "headroom_after_release_seconds": {
+        "fresh": 24.01,
+        "repair": 24.43
+      }
+    },
+    {
+      "result": "26 passed",
+      "pytest_seconds": 319.53,
+      "headroom_after_release_seconds": {
+        "fresh": 24.01,
+        "repair": 24.42
+      }
+    }
+  ],
+  "loaded_target_runs": [
+    {
+      "result": "2 passed",
+      "pytest_seconds": 261.97,
+      "headroom_after_release_seconds": {
+        "fresh": 20.4,
+        "repair": 24.29
+      },
+      "work_after_release_seconds": {
+        "fresh": 4.6,
+        "repair": 8.89
+      }
+    },
+    {
+      "result": "2 passed",
+      "pytest_seconds": 314.87,
+      "headroom_after_release_seconds": {
+        "fresh": 18.91,
+        "repair": 24.0
+      },
+      "work_after_release_seconds": {
+        "fresh": 7.2,
+        "repair": 8.89
+      }
+    },
+    {
+      "result": "2 passed",
+      "pytest_seconds": 252.78,
+      "headroom_after_release_seconds": {
+        "fresh": 20.6,
+        "repair": 24.01
+      },
+      "work_after_release_seconds": {
+        "fresh": 4.89,
+        "repair": 8.3
+      }
+    },
+    {
+      "result": "2 passed",
+      "pytest_seconds": 308.7,
+      "headroom_after_release_seconds": {
+        "fresh": 19.8,
+        "repair": 23.81
+      },
+      "work_after_release_seconds": {
+        "fresh": 6.31,
+        "repair": 10.2
+      }
+    },
+    {
+      "result": "2 passed",
+      "pytest_seconds": 247.74,
+      "headroom_after_release_seconds": {
+        "fresh": 20.5,
+        "repair": 24.21
+      },
+      "work_after_release_seconds": {
+        "fresh": 4.81,
+        "repair": 8.3
+      }
+    }
+  ],
+  "minimum_headroom_seconds": 18.91,
+  "cost": "Each of the two tests holds 19 s longer, about 38 s more for the file.",
+  "commands": [
+    "python -m pytest -q -s -p no:cacheprovider services/trade_journey/tests/test_projection_concurrent_index_wait.py",
+    "python -m pytest -q -s -p no:cacheprovider services/trade_journey/tests/test_projection_concurrent_index_wait.py -k sql_cutoff"
+  ],
+  "projection_store_diff": "none (git diff origin/dev -- services/trade_journey/projection_store.py is empty)",
+  "tests_ran_before_dev_sync": "All runs were on 1908f5c3c3 or the same working-tree content; the later dev merge changed nothing under services/trade_journey.",
+  "writer_changes": "none; manifest_sync_required does not apply",
+  "hosted": "not touched",
+  "pending": [
+    "same-head CI",
+    "independent review by Antigravity2"
+  ]
+}

@@ -8638,7 +8638,7 @@
    "count_at_hosted_scale": "39,863 MB on 2026-12-22, of which market and macro 38,987 MB on disk for about 16.7 GB of content (read-only host measurement from the task card)",
    "size": "loose market bundles use about 2.3 times their content because each raw file of about 1 KB takes a 4 KiB block",
    "growth_per_day": "506 MB on disk before packing (measured 12-15..12-22), about 481 MB of it market. Once packed, a market day keeps about 143 MB: 134 MB manifest.json and items.jsonl plus about 10 MB raw.zip (offline estimate)",
-   "cap": "By age only, no byte cap: 30 days loose, then 730 days packed for the 14 archive_sources; 90 days for every other source. Estimated steady state for market bundles about 115 GB, which is MORE than the 78 GB host disk. Estimated full about late summer 2027 instead of February 2027. An unpacked bundle of a listed source is never deleted, only reported",
+   "cap": "By age only, no byte cap: 30 days loose, then 730 days packed for the 15 archive_sources; 90 days for every other source. Estimated steady state for market bundles about 115 GB, which is MORE than the 78 GB host disk. Estimated full about late summer 2027 instead of February 2027. An unpacked bundle of a listed source is never deleted, only reported",
    "cleanup": "pantheon-collector-prune.timer (daily 03:30) calls prune_bundles; pantheon-collector-pack.timer (daily 04:30) removes loose raw files after verification",
    "readers": [
     "deploy/collector/Caddyfile",
@@ -8668,6 +8668,51 @@
    "readers": [
     "deploy/collector/collector_stack/bundle_server.py",
     "deploy/collector/collector_stack/bundle.py"
+   ]
+  },
+  {
+   "name": "TPEx institutional-flow history bundles and resume ledger",
+   "path": "collector host bundles/collector-tw-tpex-institutional-flow/<collection date>/backfill-<trade date>/ and state/backfill/collector-tw-tpex-institutional-flow.json",
+   "kind": "runtime_budget",
+   "owner": "market-data domain cb4f6795 / collector_stack",
+   "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+   "register_class": "RC2",
+   "bound_status": "bounded",
+   "writer": "deploy/collector/collector_stack/backfill.py run_backfill, existing BundleWriter. The source is disabled in the committed policy; the coordinator runs it with a separate policy file",
+   "cadence": "one-time operator run, 490 dates (2024-11-11 to 2026-11-13); no timer",
+   "count_at_hosted_scale": "0 now; 490 bundles and one ledger file after the run, about 433,000 files while loose",
+   "size": "offline estimate per date (synthetic page of 882 rows): 2.2 MB content, 5.0 MB on disk loose, 1.3 MB packed; total about 2.5 GB loose or 0.7 GB packed",
+   "growth_per_day": "0 after the run",
+   "cap": "800 calendar days per call (backfill_max_span_days); no byte cap; packed bundles deleted after 730 days",
+   "cleanup": "existing pack and prune timers, counted from the collection date; while the pack timer is off the bundles stay loose and are only reported",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/backfill.py",
+    "contains": "more than backfill_max_span_days="
+   },
+   "readers": [
+    "deploy/collector/collector_stack/bundle_server.py",
+    "services/source_ingestion/connectors/collector_bundle.py"
+   ]
+  },
+  {
+   "name": "TPEx institutional-flow history on hosted (normalized and raw run files, raw bundle cache)",
+   "path": "market_data_store/normalized/tw_institutional_flow/date=*/<run>.jsonl, raw/collector-tw-tpex-institutional-flow/tw_institutional_flow/date=*/<run>.jsonl and raw/collector-tw-tpex-institutional-flow/tw_institutional_flow/date=<collection date>/bundle-backfill-<trade date>/",
+   "kind": "runtime_budget",
+   "owner": "source_ingestion (market-data)",
+   "task": "TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222",
+   "register_class": "RC2 / RC3",
+   "bound_status": "unbounded",
+   "writer": "Existing MarketDataStorageWriter.write_run and CollectorBundleAdapter raw cache, fed by jobs the coordinator posts (deploy/collector/README.md). No schedule, definition or desired-state entry",
+   "cadence": "one-time, 490 trade dates, about 490 jobs of at most 1,000 rows",
+   "count_at_hosted_scale": "0 now; about 434,000 files after the run, 433,000 of them raw cache",
+   "size": "offline measurement per date (synthetic page of 882 rows): 3.08 MB normalized, 3.17 MB raw run files, 2.57 MB raw cache (3.95 MB on disk). Total for 490 dates: about 1.5 GB normalized and about 5.0 GB on disk",
+   "growth_per_day": "0 after the run; an identical row that is resent or collected again is not written again",
+   "cap": "No byte cap or expiry in code. Finite input: the 490 bundles of the one-time run",
+   "cleanup": "None automatic, the same as the other run files of this dataset",
+   "readers": [
+    "services/source_ingestion/candidate_pool_market_feed.py",
+    "services/source_ingestion/pipeline.py",
+    "services/source_ingestion/market_data_storage.py"
    ]
   }
  ]
