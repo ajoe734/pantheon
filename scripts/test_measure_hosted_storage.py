@@ -1624,5 +1624,111 @@ class MarketDataStoreTreeScan(unittest.TestCase):
             self.assertEqual(unreadable[0]["exit_codes"], [13])
 
 
+class OpenClawSessions(unittest.TestCase):
+    UUID = "0b0f6a2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b"
+
+    def _collect(self, root, mounts, exec_bin_dir=None):
+        """Run the real remote script against a fake docker; one container per mount."""
+        containers = [{"id": f"c{i}", "name": f"oc-{i}", "service": "openclaw-gateway", "mounts": [m]}
+                      for i, m in enumerate(mounts)]
+        cfg = root / "cfg.json"
+        cfg.write_text(json.dumps({"containers": containers, "exec_bin_dir": exec_bin_dir}))
+        _write_fake_docker(root, cfg)
+        return subprocess.run(["bash", "-s"], input=mhs.REMOTE_SCRIPT, text=True, capture_output=True,
+                              timeout=20, check=True,
+                              env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}")).stdout
+
+    @staticmethod
+    def _mount(host_dir, **extra):
+        return {"type": "volume", "name": "pantheon_openclaw-data", "rw": True,
+                "destination": "/home/node/.openclaw", "host_dir": str(host_dir), **extra}
+
+    def _assert_unavailable(self, raw, reason):
+        report = mhs.build_report(raw, {"entries": []})
+        sessions = report["openclaw_sessions"]
+        self.assertEqual((sessions["status"], sessions["unavailable_reason"]), ("unavailable", reason))
+        self.assertIsNone(sessions["agents"])
+        self.assertIsNone(sessions["totals"])
+        found = [f for f in report["findings"] if f["finding"] == "openclaw_sessions_unavailable"]
+        self.assertEqual([(f["reason"], f["severity"]) for f in found], [(reason, "warning")])
+
+    def test_per_agent_totals_with_real_filename_shapes_without_reading_contents(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            u = self.UUID
+            sizes = {
+                f"structured-extraction/sessions/{u}.jsonl": 11,
+                f"structured-extraction/sessions/{u}.trajectory.jsonl": 13,
+                f"structured-extraction/sessions/{u}.trajectory-path.json": 17,
+                "structured-extraction/sessions/sessions.json": 19,
+                f"structured-extraction/sessions/{u}.jsonl.deleted.2026-12-22T17-35-00.123Z": 23,
+                "main/sessions/sessions.json": 29,
+                # Outside agents/<agent>/sessions: never counted.
+                "main/agent/auth-profiles.json": 31,
+            }
+            for rel, size in sizes.items():
+                path = state / "agents" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x" * size)
+            (state / "agents/memory-index/sessions").mkdir(parents=True)
+            (state / "agents/main/sessions/link.jsonl").symlink_to(state / "agents/main/agent/auth-profiles.json")
+            tripwires, log = root / "tripwires", root / "tripwire.log"
+            _install_content_reader_tripwires(tripwires, log)
+
+            # Gateway and adapter share the volume: one measurement, not two.
+            raw = self._collect(root, [self._mount(state), self._mount(state)], str(tripwires))
+
+            self.assertFalse(log.exists())
+            self.assertNotIn(u, raw)
+            report = mhs.build_report(raw, {"entries": []})
+            self.assertNotIn("openclaw_sessions_unavailable", {f["finding"] for f in report["findings"]})
+            sessions = report["openclaw_sessions"]
+            self.assertEqual(sessions["status"], "available")
+            keys = ("agent", "files", "bytes", "archived_files", "archived_bytes")
+            self.assertEqual([tuple(a[k] for k in keys) for a in sessions["agents"]], [
+                ("main", 1, 29, 0, 0),
+                ("memory-index", 0, 0, 0, 0),
+                ("structured-extraction", 5, 83, 1, 23),
+            ])
+            self.assertEqual(sessions["totals"], {"files": 6, "bytes": 112, "archived_files": 1,
+                                                  "archived_bytes": 23})
+            # The /data coverage is untouched by this volume.
+            self.assertEqual(report["coverage"]["mounts_discovered"], 0)
+            self.assertEqual(report["measurements"], {})
+
+    def test_missing_or_unreadable_is_unavailable_with_reason_never_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty = root / "empty"
+            empty.mkdir()
+            self._assert_unavailable(self._collect(root, []), "mount_not_found")
+            self._assert_unavailable(self._collect(root, [self._mount(root / "gone")]), "mount_path_missing")
+            self._assert_unavailable(self._collect(root, [self._mount(empty)]), "agents_directory_missing")
+            for code, reason in ((13, "unreadable"), (124, "scan_timeout"), (1, "scan_failed")):
+                self._assert_unavailable(self._collect(root, [self._mount(empty, fail_exit=code)]), reason)
+            self._assert_unavailable(
+                self._collect(root, [self._mount(empty), self._mount(empty, name="other")]), "multiple_volumes")
+
+    def test_partial_listing_is_discarded(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "state/agents/main/sessions").mkdir(parents=True)
+            broken = root / "broken"
+            broken.mkdir()
+            find = broken / "find"
+            find.write_text("#!/bin/sh\nprintf 'f\\t7\\tmain/sessions/a.jsonl\\n'\nexit 1\n")
+            find.chmod(0o755)
+            raw = self._collect(root, [self._mount(root / "state")], str(broken))
+            self.assertNotIn("agent\tmain", raw)
+            self._assert_unavailable(raw, "scan_failed")
+
+    def test_truncated_and_legacy_captures(self):
+        self._assert_unavailable("@@time\n%d\n@@openclaw_sessions\n@@end" % NOW, "collection_incomplete")
+        legacy = mhs.build_report("@@time\n%d\n@@end" % NOW, {"entries": []})
+        self.assertEqual(legacy["openclaw_sessions"]["unavailable_reason"], "not_collected")
+        self.assertEqual(legacy["findings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
