@@ -1,0 +1,42 @@
+{
+  "task": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222-DEV",
+  "development_for": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
+  "base_sha": "e87af0654c5131dcf1810ba73aa557ee16395b8e",
+  "hand_back": "After merge, the original task (PR #9168) syncs dev, runs the real OpenClaw test with a yield before the proposal and a yield after it, then goes to its own independent review. This delivery did not change that task, its PR or its candidate.",
+  "gap": "PersonaCycleController._brokered_turn read the run record once, right after the turn returned. A parent that had yielded to its research child was then recorded as no_proposal_submitted.",
+  "change": {
+    "where": "services/persona/persona_cycle_controller.py: _awaits_child, _read_run_record_within, _await_child_record, called from read_record inside _brokered_turn (initial and revision runs share it)",
+    "waits_only_when": "the first record is this run (run_ref, persona, purpose, bound run_id), has child_spawn > 0, and either a child has not announced or completed, or no proposal is recorded yet",
+    "failed_child": "a child that announced a failure counts as finished, so a run that already has a proposal does not wait for a completion that cannot come",
+    "deadline": "turn start + DAILY_CYCLE_TURN_SECONDS (180 s), re-read every 2 s. A read still open at the deadline is abandoned; a record returned after the deadline is not adopted",
+    "at_deadline": "the last good record is used: with a proposal the cycle continues with it, without one it still fails as no_proposal_submitted",
+    "identity": "any change of run_ref, run_id, persona_id, purpose, tenant_id, snapshot_id or profile_revision during the wait raises tool_record_ambiguous at once, before measurements or counters",
+    "read_failure": "a failed or missing re-read is skipped and the last good record kept. A failure of the first read behaves as before",
+    "once_only": "measurement delivery, _record_tool_use and the proposal counters run after the wait, on the final record only",
+    "new_packet_field": "child_wait_elapsed_ms / revision_child_wait_elapsed_ms, present only when a wait happened. turn_elapsed_ms still covers the turn alone"
+  },
+  "claim_and_lease_check": {
+    "cycle_claim": "no expiry: consume_run holds a kernel file lock and the persisted claim is deliberately not a TTL lease, so the wait cannot let a second turn start",
+    "broker_run_ttl": "3600 s by default (PERSONA_TOOL_BROKER_RUN_TTL_SECONDS, floor 60 s, no override found in the repo's yml, sh, env, json or py files); larger than 180 s",
+    "loop_controller_heartbeat_lease": "300 s, written once after each full reconcile pass. It covers one 180 s run but not an initial plus a revision run at their limits (360 s), nor several slow personas in one pass. That worst case exists on dev already because each turn may take 180 s; waiting makes it more likely. When it expires the loop status shows degraded until the next heartbeat; it does not fence or repeat turns. Not extended here, as instructed."
+  },
+  "not_proven": [
+    "That a parent resumed after its child returns is bound to the same broker run. Only the original task's real OpenClaw test can show this. If the resumed parent gets another run_ref, this wait ends at the deadline with no_proposal_submitted.",
+    "The wait stops at the first record that has a proposal and no open child, as the task specifies. If a resumed parent submits several proposals in separate calls, or reads the child artifact back after the child completes, calls made after that record are not included. The original task should check this in its yield tests."
+  ],
+  "tests": {
+    "environment": "local, .venv-pantheon from scripts/dev/provision_python_distribution.py; simulated OpenClaw HTTP and a controllable clock, not hosted evidence",
+    "before_fix": "new tests on the unchanged controller, -k child: 14 failed, 4 passed. The yield-before-proposal test failed with tool_record_unavailable:no_proposal_submitted after one read.",
+    "after_fix": {
+      "services/persona/test_persona_cycle_controller.py": "194 passed (166 before this change)",
+      "test_tool_experience, test_tool_usage_measurements, test_tool_capability_requests, test_pool_autonomy_cycle, test_trade_lesson_loop_integration, test_meeting_action_execution (services/persona); services/research/tests/test_persona_cycle_demand_integration.py; acceptance/test_persona_day.py; acceptance/test_persona_pool_refill_day.py": "423 passed, 1 skipped"
+    },
+    "existing_test_edited": "test_cycle_tool_use_counts_only_broker_successes_and_matching_citations has 2 children spawned and 1 returned, so it now waits to the deadline. It was given a fake clock; its assertions are unchanged."
+  },
+  "scale": {
+    "trigger": "only a daily-cycle run with an open child or a returned child and no proposal; no new schedule, job or retry",
+    "reads": "at most 90 extra record GETs per run, one at a time; 0 for a run without a child",
+    "storage": "at most two integer fields in the existing cycle packet, under 100 bytes per cycle, kept and pruned with the packet",
+    "manifest_sync_required": false
+  }
+}

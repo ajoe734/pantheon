@@ -4069,17 +4069,19 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "cap": "whole table: none verified in code. Index idx_search_retrieval_active_recent (SEARCH-LEXICAL-LEG-EARLY-STOP-20261222): exactly one entry per active row (partial, WHERE is_active), no history; no separate byte cap, it is bounded by the active row count (about 87 B per active row freshly built, so about 87 MB per million active rows)",
+   "cleanup": "whole table: none found by the static inventory. Index idx_search_retrieval_active_recent: a row leaves it when it is superseded, retired or deleted; PostgreSQL autovacuum reclaims the dead entries. Dropping the index loses no data (derived, rebuilt by the next schema apply)",
+   "growth_driver": "rows inserted by the owner service (CREATE TABLE); idx_search_retrieval_active_recent gets one entry per new active row and per change of updated_at on an active row",
+   "growth_per_day": "whole table unmeasured: no hosted measurement yet (RC3 WP3.3). Index idx_search_retrieval_active_recent: about 87 B per net new active row, i.e. about 0.14 MB/day if all of the roughly 1,300-1,800 RSS items/day became new active rows (estimate from the collector sizing, not a hosted measurement)",
    "kind": "table",
    "name": "search_retrieval_index",
    "owner": "search",
    "readers": [
-    "services/search/sql/retrieval_index.sql"
+    "services/search/sql/retrieval_index.sql",
+    "services/search/pg_retrieval.py"
    ],
    "register_class": "RC3",
+   "size": "hosted 2026-12-22: 84,315 rows (14,705 active), heap 147 MB, TOAST 2.3 GB, idx_search_retrieval_tsv 210 MB. idx_search_retrieval_active_recent: 1.27 MB when built on a local table of 84,315 rows with 14,663 active, 2.2 MB after 6,000 later updates of active rows; about 1.3-2.5 MB expected on hosted, not yet read back there",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
@@ -8557,6 +8559,47 @@
    "cleanup": "rows not seen in a complete run are deleted after it; over the cap the oldest rows are deleted; the file may be deleted at any time and costs only the re-hash time",
    "readers": [
     "services/source_ingestion/research_store/publish.py"
+   ]
+  },
+  {
+   "name": "Source-ingest market_data_store tree",
+   "kind": "runtime_budget",
+   "path": "/data/source-ingest/market_data_store",
+   "owner": "source_ingestion (market-data)",
+   "task": "STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+   "register_class": "RC3",
+   "bound_status": "unbounded",
+   "writer": "Existing market_data_store writers under /data/source-ingest/market_data_store; scripts/measure_hosted_storage.py measures this subtree read-only via in-container metadata-only multi-process forked os.scandir/lstat aggregation (no file body opens, no new scheduler, 0 writes on hosted)",
+   "cadence": "Daily read-only measurement in .github/workflows/dev-storage-budget.yml (cron 17 3 * * * plus workflow_dispatch); no new scheduler or hosted writer",
+   "count_at_hosted_scale": ">2,157,651 files observed on hosted dev 2026-12-22 (find stopped at 40 s, du did not finish in 40 s); emitted as one compact @tree summary line plus any individual orphan temp files older than 24 h",
+   "size": "Unmeasured prior to this change because the 240 s per-mount scan for /data/source-ingest exited 124 on run 51030824057 (head 4a98f211c6; Collect step took 294 s while streaming per-file find -printf lines); exact file count and bytes are now reported per daily run in report.mounts and report.measurements",
+   "growth_per_day": "Tracked daily via report.measurements['runtime_budget:Source-ingest market_data_store tree'].growth_per_day once measured; reducing market_data_store file count is a residual growth question for the market-data owner",
+   "cap": "No global file-count cap verified in code for market_data_store (residual for market-data owner). The daily measurement probe itself is bounded to 240 s per-mount / 360 s total scan budget and writes 1 JSON report artifact per day kept 30 days in CI",
+   "cleanup": "None by the read-only measurement probe (never modifies hosted data). Existing dataset-specific retention policies remain owned by source_ingestion",
+   "readers": [
+    "scripts/measure_hosted_storage.py"
+   ]
+  },
+  {
+   "name": "Startup/reconcile stale JSON-store temp sweep",
+   "kind": "runtime_budget",
+   "owner": "foundation / incidents / evolution / deployment / reconciliation-drift / paper-fleet-reconciler",
+   "task": "STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "services/foundation/reliable_delivery.py sweep_stale_temp_siblings / sweep_locked_stale_temp_siblings invoked once at service start (incidents, evolution, deployment, reconciliation-drift store/consumer) or once per leader epoch (paper-fleet-reconciler); no new scheduler",
+   "cadence": "Once at service start (FastAPI startup / store init) or once per reconciler leadership epoch; no recurring timer or new scheduler",
+   "count_at_hosted_scale": "5 hosted directories (~16 pre-existing orphan temp files, ~52 MB total on 2026-12-22); 0 new persistent files created; lock file opened only when a matching regular non-symlink temp sibling exists",
+   "size": "0 B persistent footprint; logs path and byte size of removed (WARNING) and kept-newer (WARNING) temp siblings to existing stdout/stderr logging (visible even in services without logging.basicConfig)",
+   "growth_per_day": "0 B/day net (reclaims stale orphan temp files instead of growing)",
+   "cap": "Bounded single-directory non-recursive os.scandir per owned store; never follows symlinks; never touches real store files; keeps and reports temps newer than the real file (or any temp when the real file is absent)",
+   "cleanup": "Removes matching stale *.tmp siblings older than or equal to the real store file under the store's exclusive lock (or leader fence for retired paper bindings)",
+   "bound_proof": {
+    "file": "services/foundation/reliable_delivery.py",
+    "contains": "def sweep_locked_stale_temp_siblings"
+   },
+   "readers": [
+    "scripts/measure_hosted_storage.py"
    ]
   }
  ]

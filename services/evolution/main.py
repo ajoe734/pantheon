@@ -62,6 +62,10 @@ from services.foundation import (
 )
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
+from services.foundation.reliable_delivery import (
+    atomic_write_text,
+    sweep_locked_stale_temp_siblings,
+)
 from services.governance.approval_authority import (
     ApprovalInvalid, ApprovalUnavailable, configured_approval_reader,
 )
@@ -392,29 +396,10 @@ class _EvolutionProposalInbox:
         }
 
     def _write_unlocked(self, records: Mapping[str, Mapping[str, Any]]) -> None:
-        handle = tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=self.path.parent,
-            prefix=f".{self.path.name}.",
-            suffix=".tmp",
-            delete=False,
+        atomic_write_text(
+            self.path,
+            json.dumps(records, indent=2, sort_keys=True),
         )
-        temporary_path = Path(handle.name)
-        try:
-            with handle:
-                json.dump(records, handle, indent=2, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, self.path)
-            directory_fd = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        finally:
-            if temporary_path.exists():
-                temporary_path.unlink()
 
     def matching_event_unlocked(self, event: EventEnvelope) -> List[Dict[str, Any]]:
         matches: List[Dict[str, Any]] = []
@@ -759,6 +744,34 @@ _sweep_state.update({
     "qualifier_last_failure_at": None,
     "qualifier_last_failure_reason": None,
 })
+
+def sweep_evolution_stale_temps(data_dir: str | Path | None = None) -> List[Path]:
+    """Remove stale temp siblings for evolution JSON stores under their existing locks."""
+    root = Path(data_dir) if data_dir is not None else Path(EVOLUTION_DATA_DIR)
+    removed: List[Path] = []
+    targets = (
+        (root / "decisions.json", root / ".decisions.json.lock"),
+        (root / "proposal_delivery_inbox.json", root / ".proposal_delivery_inbox.json.lock"),
+        (root / "programs.json", root / ".programs.json.flock"),
+    )
+    for target, lock_path in targets:
+        try:
+            removed.extend(
+                sweep_locked_stale_temp_siblings(
+                    target,
+                    lock_path=lock_path,
+                    keep_newer=True,
+                )
+            )
+        except OSError as exc:
+            log.warning("Failed sweeping stale temp siblings for %s: %s", target, exc)
+    return removed
+
+
+@app.on_event("startup")
+def _sweep_evolution_stale_temps_on_startup() -> None:
+    sweep_evolution_stale_temps()
+
 
 register_fastapi_health_routes(
     app,

@@ -13,11 +13,14 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 from urllib.parse import parse_qs, quote, urlparse
 
 from .real_parsers import (
+    TPEX_INSTITUTIONAL_GROUPS,
+    TpexInstitutionalParseError,
     _payload_confirms_no_data,
     parse_cmoney_forum,
     parse_instagram_tag,
     parse_ptt_index,
     parse_threads_search,
+    tpex_institutional_table,
 )
 from .bundle import CollectedItem, utc_iso
 from .config import CollectorConfigError, SourceFetchPolicy
@@ -761,6 +764,10 @@ TWSE_MI_INDEX_WEBSITE_URL_TEMPLATE = (
 TPEX_DAILY_QUOTES_WEBSITE_URL_TEMPLATE = (
     "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes?date={yyyy_mm_dd}&id=&response=json"
 )
+# sect=EW is every security except warrants and CBBCs, the same scope as T86 ALLBUT0999.
+TPEX_INSTITUTIONAL_WEBSITE_URL_TEMPLATE = (
+    "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=EW&date={yyyy_mm_dd}&response=json"
+)
 
 
 def estimate_two_year_backfill_requests(
@@ -1163,7 +1170,15 @@ class TwseT86DailySpider:
 
 def _price_published_at(trade_date: str, fetched_iso: str) -> str:
     """Bound the conventional 14:30 Taipei label by the actual observation."""
-    conventional = f"{trade_date}T06:30:00Z"
+    return _bounded_published_at(f"{trade_date}T06:30:00Z", fetched_iso)
+
+
+def _institutional_published_at(trade_date: str, fetched_iso: str) -> str:
+    """Bound the 16:30 Taipei label that T86 rows carry by the actual observation."""
+    return _bounded_published_at(f"{trade_date}T08:30:00Z", fetched_iso)
+
+
+def _bounded_published_at(conventional: str, fetched_iso: str) -> str:
     fetched = datetime.fromisoformat(fetched_iso.replace("Z", "+00:00"))
     if fetched.tzinfo is None:
         fetched = fetched.replace(tzinfo=timezone.utc)
@@ -1925,6 +1940,161 @@ class TpexDailyPriceHistorySpider:
         if status_only:
             return _status_capture(items, response, payload, venue="TPEx",
                                    trade_date=dates[0], fetched_iso=fetched_iso)
+        return items
+
+
+def parse_tpex_institutional_payload(payload: Any, trade_date: str) -> list[dict[str, Any]]:
+    """tw_institutional_flow rows of one official TPEx daily page; [] only for an official empty page."""
+    dates, rows = tpex_institutional_table(payload)
+    try:
+        page_dates = {_normalize_iso_date(d) for d in dates}
+    except CollectorConfigError as exc:
+        raise TpexInstitutionalParseError(f"TPEx institutional page date is unreadable: {dates!r}") from exc
+    if page_dates != {trade_date}:
+        # The site answers an invalid date with its latest day.
+        raise TpexInstitutionalParseError(f"TPEx institutional page date {dates!r} differs from requested {trade_date}")
+
+    def net(row: Sequence[str], group: str) -> int:
+        return _clean_int(row[2 + 3 * TPEX_INSTITUTIONAL_GROUPS.index(group) + 2])
+
+    return [
+        {
+            "dataset": "tw_institutional_flow",
+            "exchange": "TPEX",
+            "source_dataset": "tpex_insti_daily_trade",
+            "upstream_endpoint": "insti/dailyTrade",
+            "symbol": row[0].strip(),
+            "security_name": row[1].strip(),
+            "trade_date": trade_date,
+            # Foreign dealers are kept apart: the page already counts them in the dealer figures, so
+            # foreign + investment trust + dealer equals the total.
+            "foreign_net_shares": net(row, "外資及陸資(不含外資自營商)"),
+            "foreign_dealer_net_shares": net(row, "外資自營商"),
+            "investment_trust_net_shares": net(row, "投信"),
+            "dealer_net_shares": net(row, "自營商"),
+            "total_institutional_net_shares": _clean_int(row[-1]),
+        }
+        for row in rows
+    ]
+
+
+class TpexInstitutionalDailySpider:
+    """Scrapling HTTP spider for TPEx daily institutional flows, one all-market page per date."""
+
+    source_id = "collector-tw-tpex-institutional-flow"
+    DEFAULT_RECENT_DATES = 1
+
+    def __init__(
+        self,
+        policy: SourceFetchPolicy,
+        *,
+        transport: FetchTransport,
+        contact_user_agent: str = "PantheonCollector/1.0 (+mailto:collector-ops@example.invalid)",
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        self.policy = policy
+        self.fetcher = ScraplingHttpFetcher(
+            policy,
+            transport=transport,
+            contact_user_agent=contact_user_agent,
+            sleep_fn=sleep_fn,
+        )
+        self.skipped_not_listed_count = 0
+        self.no_data_confirmed = False
+        self.no_data_dates: list[str] = []
+
+    @staticmethod
+    def build_date_url(trade_date: str) -> str:
+        return TPEX_INSTITUTIONAL_WEBSITE_URL_TEMPLATE.format(
+            yyyy_mm_dd=_normalize_iso_date(trade_date).replace("-", "/")
+        )
+
+    @staticmethod
+    def validate_all_stock_url(url: str) -> str:
+        """Return the requested trade date; refuse anything but a one-day, whole-market page."""
+        query = parse_qs(urlparse(url).query, keep_blank_values=True)
+        if (
+            url.split("?")[0] != TPEX_INSTITUTIONAL_WEBSITE_URL_TEMPLATE.split("?")[0]
+            or set(query) != {"type", "sect", "date", "response"}
+            or query["type"] != ["Daily"]
+            or query["sect"] not in (["EW"], ["AL"])
+            or query["response"] != ["json"]
+            or len(query["date"]) != 1
+        ):
+            raise CollectorConfigError(
+                f"TPEx institutional spider requires a per-date all-market dailyTrade page, refused: {url!r}"
+            )
+        return _normalize_iso_date(query["date"][0])
+
+    def collect(
+        self,
+        *,
+        dates: Sequence[str] | None = None,
+        urls: Sequence[str] | None = None,
+        symbols_filter: Sequence[str] | None = None,
+        fetched_at: datetime | str | None = None,
+    ) -> list[CollectedItem]:
+        fetched_iso = fetched_at if isinstance(fetched_at, str) else utc_iso(fetched_at)
+        allowed_symbols = (
+            {str(s).strip() for s in symbols_filter if str(s).strip()} if symbols_filter is not None else None
+        )
+        self.skipped_not_listed_count = 0
+        self.no_data_confirmed = False
+        self.no_data_dates = []
+        if dates is None:
+            latest = latest_published_trading_date(fetched_iso)
+            dates = recent_weekday_dates(latest, count=self.DEFAULT_RECENT_DATES)
+        target_urls = list(urls) if urls is not None else [self.build_date_url(d) for d in dates]
+        # One page per date, even when a date is asked for twice.
+        targets = {self.validate_all_stock_url(url): url for url in target_urls}
+        items: list[CollectedItem] = []
+        for trade_date, target_url in targets.items():
+            response = self.fetcher.fetch(target_url)
+            try:
+                payload = json.loads(response.text)
+            except ValueError as exc:
+                raise TpexInstitutionalParseError(f"TPEx institutional page {trade_date} is not JSON") from exc
+            records = parse_tpex_institutional_payload(payload, trade_date)
+            if not records:
+                self.no_data_dates.append(trade_date)
+                continue
+            table = next(t for t in payload["tables"] if t)
+            for record, row in zip(records, table["data"]):
+                symbol = record["symbol"]
+                if allowed_symbols is not None and symbol not in allowed_symbols:
+                    self.skipped_not_listed_count += 1
+                    continue
+                metrics = {k: v for k, v in record.items() if k.endswith("_net_shares")}
+                raw_row = json.dumps(
+                    {"date": payload["date"], "fields": table["fields"], "data": [row], "record": record},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                items.append(
+                    CollectedItem(
+                        item_id=f"tpex-institutional-{trade_date}-{symbol}",
+                        url=target_url,
+                        fetched_at=fetched_iso,
+                        published_at=_institutional_published_at(trade_date, fetched_iso),
+                        text=(
+                            f"TPEx institutional {symbol} {record['security_name']} ({trade_date}): "
+                            f"foreign={record['foreign_net_shares']}, trust={record['investment_trust_net_shares']}, "
+                            f"dealer={record['dealer_net_shares']}, total={record['total_institutional_net_shares']}"
+                        ),
+                        lang="zh-TW",
+                        hashed_author=None,
+                        metrics=metrics,
+                        raw_bytes=raw_row,
+                        raw_extension="json",
+                        http_status=response.http_status,
+                        extra_fields={
+                            **record,
+                            "symbols": [symbol],
+                            "title": f"TPEx institutional {symbol} {trade_date}",
+                        },
+                    )
+                )
+        self.no_data_confirmed = bool(targets) and len(self.no_data_dates) == len(targets)
         return items
 
 

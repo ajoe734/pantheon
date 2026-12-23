@@ -1,0 +1,20 @@
+[Unit]
+Description=Pantheon Collector Market Bundle Packer
+After=docker.service pantheon-collector-prune.service
+Requires=docker.service
+
+# Do not enable before COLLECTOR-MARKET-BUNDLE-PACK-20261222 has wired and verified a bundle server that reads
+# raw.zip: the deployed Caddy file_server answers 404 for a packed raw file. Without archive_sources in
+# fetch-policy.json the command changes nothing.
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/pantheon-collector
+# nice/ionice run inside the container: Nice= and IOSchedulingClass= would only reach the docker client.
+# The command itself stands aside during the close capture (weekdays 14:40-23:05 Taipei).
+# Exit 2 = a bundle did not verify; it is kept unpacked and the unit is marked failed and visible.
+ExecStart=/usr/bin/docker compose run --rm --entrypoint nice collector-worker -n 19 ionice -c 3 python3 -m collector_stack.cli --policy-file /app/fetch-policy.json --root-dir /data pack-bundles --max-bundles 200 --max-seconds 3600
+# --max-seconds plus 15 minutes for container start and finishing the current bundle.
+TimeoutStartSec=4500
+User=root
+Group=root
+NoNewPrivileges=true

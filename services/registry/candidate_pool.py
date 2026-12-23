@@ -9,6 +9,8 @@ Industry grouping and demeaning require acquired, catalogued PIT classifications
 from __future__ import annotations
 
 import bisect
+import contextlib
+import contextvars
 import copy
 from datetime import date, datetime, time, timedelta
 import hashlib
@@ -689,6 +691,58 @@ class _FeatureIndex:
         return cursor.advance(bisect.bisect_right(self._order_keys, cutoff))
 
 
+class _ReuseState:
+    """What one evaluation may reuse across its replays of the same artifact and market.
+
+    Only values that do not depend on the replayed position: the validated rule, the member
+    artifacts, each session's candidate pool snapshot, and each member's rule values for a symbol
+    and session (``fr.RuleEvalReuse``). Held by ``screen_reuse_scope`` and dropped with it.
+    """
+
+    def __init__(self, artifact: Mapping, market: Mapping):
+        self.artifact = artifact
+        self.market = market
+        self.validated: dict | None = None
+        self.members: dict[str, tuple[dict, set[str]]] = {}
+        self.lookbacks: dict[int, int | None] = {}
+        self.snapshots: dict[date, dict] = {}
+        self.rules = fr.RuleEvalReuse()
+
+
+_REUSE_SCOPE: contextvars.ContextVar[list[_ReuseState] | None] = contextvars.ContextVar(
+    "screen_reuse_scope", default=None)
+
+
+@contextlib.contextmanager
+def screen_reuse_scope():
+    """Scope inside which replays of an equal artifact and market share position-independent work.
+
+    Nested use joins the outer scope. Nothing outlives the ``with`` block (no file, table or
+    cross-evaluation state).
+    """
+    if _REUSE_SCOPE.get() is not None:
+        yield
+        return
+    token = _REUSE_SCOPE.set([])
+    try:
+        yield
+    finally:
+        _REUSE_SCOPE.reset(token)
+
+
+def _reuse_state(artifact: Mapping, market: Mapping) -> _ReuseState:
+    states = _REUSE_SCOPE.get()
+    if states is None:
+        return _ReuseState(artifact, market)
+    for state in states:
+        if (state.artifact is artifact or state.artifact == artifact) and (
+                state.market is market or state.market == market):
+            return state
+    state = _ReuseState(artifact, market)
+    states.append(state)
+    return state
+
+
 class ScreenReplay:
     """One market's screen over many decision days, indexed once.
 
@@ -704,14 +758,12 @@ class ScreenReplay:
         self.artifact = artifact
         self.market = market
         self._market_parsed: tuple[dict, dict[str, dict]] | None = None
-        self._validated: dict | None = None
+        self._state = _reuse_state(artifact, market)
         self._indexes: dict[int, _BarIndex] = {}
         self._feature_indexes: dict[tuple[int, int, str], _FeatureIndex] = {}
         self._boundary: dict[date, tuple[set[str], dict[str, str]]] = {}
         self._stages: dict[tuple[int, date], tuple[set[str], dict[str, str], list[dict]]] = {}
         self._sessions: list[date] | None = None
-        self._members: dict[str, tuple[dict, set[str]]] = {}
-        self._lookbacks: dict[int, int | None] = {}
         self._timestamps: dict[tuple[str, bool], datetime] = {}
 
     def parsed_market(self) -> tuple[dict, dict[str, dict]]:
@@ -720,11 +772,12 @@ class ScreenReplay:
         return self._market_parsed
 
     def validated(self) -> dict:
-        if self._validated is None:
-            self._validated = fr.validate_factor_rule_logic(
+        state = self._state
+        if state.validated is None:
+            state.validated = fr.validate_factor_rule_logic(
                 self.artifact["strategy_logic"], self.artifact["parameters"],
                 self.artifact.get("mutation_surface"))
-        return self._validated
+        return state.validated
 
     def sessions_before(self, on: date) -> date | None:
         if self._sessions is None:
@@ -756,14 +809,15 @@ class ScreenReplay:
     def member_lookback(self, member: Mapping) -> int | None:
         """Trailing bars that decide the member rules' latest value (None: use all history)."""
         key = id(member)
-        if key not in self._lookbacks:
+        lookbacks = self._state.lookbacks
+        if key not in lookbacks:
             logic, parameters = member["strategy_logic"], member["parameters"]
             signal = fr.trailing_bars_required(logic["signal"], parameters)
             nodes = [logic["strength"], *logic["entry"].values(), *logic["exit"].values()]
             parts = [signal] + [fr.trailing_bars_required(n, parameters, signal_bars=signal)
                                 for n in nodes if isinstance(n, Mapping)]
-            self._lookbacks[key] = None if any(p is None for p in parts) else max(parts)
-        return self._lookbacks[key]
+            lookbacks[key] = None if any(p is None for p in parts) else max(parts)
+        return lookbacks[key]
 
     def views(self, decision_time: Any, *, positions: Mapping[str, Mapping] | None = None) -> dict[str, dict]:
         with fr.timestamp_memo(self._timestamps):
@@ -942,6 +996,9 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
     day = _day(decision_time)
     if date.fromisoformat(raw["calendar_coverage_through"]) < day:
         raise fr.FactorRuleValidationError("screen trading calendar does not cover decision day")
+    if replay is not None and day in replay._state.snapshots:
+        # A session's pool reads the artifact and market only, never a replayed position.
+        return replay._state.snapshots[day]
     eligibility = screen["eligibility"]
     history = _param(eligibility["min_history_bars"], parameters, "history", integer=True)
     window = _param(eligibility["liquidity_window"], parameters, "liquidity", integer=True)
@@ -1072,12 +1129,15 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
         "data_status": "needs_data" if any(":needs_data:" in reason for reason in excluded.values()) else "ok",
         "below_minimum": len(members) < _param(screen["min_size"], parameters, "min_size", integer=True),
     }
-    return {**snapshot, "digest": digest(snapshot)}
+    result = {**snapshot, "digest": digest(snapshot)}
+    if replay is not None:
+        replay._state.snapshots[day] = result
+    return result
 
 
 def _member_artifact(artifact: Mapping, dataset: str, replay: ScreenReplay | None) -> tuple[dict, set[str]]:
     """The screen-free member artifact whose inputs are the entry/exit rule's references."""
-    cached = replay._members.get(dataset) if replay is not None else None
+    cached = replay._state.members.get(dataset) if replay is not None else None
     if cached is not None:
         return cached
     member = copy.deepcopy(dict(artifact))
@@ -1093,7 +1153,7 @@ def _member_artifact(artifact: Mapping, dataset: str, replay: ScreenReplay | Non
         logic["inputs"].append({"name": field, "dataset": dataset,
                                  "field": field, "availability_lag_days": 0})
     if replay is not None:
-        replay._members[dataset] = (member, refs)
+        replay._state.members[dataset] = (member, refs)
     return member, refs
 
 
@@ -1125,20 +1185,29 @@ def _member_view(artifact: Mapping, symbols: Mapping, snapshot: Mapping, symbol:
         cutoff = fr._parse_timestamp_utc(decision_time, is_decision_time=True)
         env = None
         witness_features: dict = {}
-        if replay is not None:
-            replay.index(symbols[key]).check()
-            env, witness_features = replay._step_env_and_witness(
-                symbols[key], logic["inputs"], cutoff, lookback, _MEMBER_SLOT,
-            )
-        features, closes = (witness_features, None) if env is not None else _features(
-            symbols[key], cutoff, _visible(symbols[key], cutoff, replay, _MEMBER_SLOT))
+        rules = replay._state.rules if replay is not None else None
+        # The member's rule values for this symbol and session read inputs and parameters only;
+        # once computed (or failed) they are reused and only the position decision is replayed.
+        reuse_key = (key, cutoff) if replay is not None else None
+        computed = rules is not None and rules.has_last_bar(reuse_key)
+        closes = None
+        features = {}
+        if not computed:
+            if replay is not None:
+                replay.index(symbols[key]).check()
+                env, witness_features = replay._step_env_and_witness(
+                    symbols[key], logic["inputs"], cutoff, lookback, _MEMBER_SLOT,
+                )
+            features, closes = (witness_features, None) if env is not None else _features(
+                symbols[key], cutoff, _visible(symbols[key], cutoff, replay, _MEMBER_SLOT))
         try:
-            if env is None:
+            if env is None and not computed:
                 features = _dated_input_features(logic["inputs"], features, cutoff)
             view = fr.evaluate_factor_rule_view(
                 member, closes, features=features, decision_time=cutoff,
                 current_direction=current_direction or "FLAT", holding_bars=holding_bars or 0,
                 include_position_state=True, _resolved_env=env,
+                _reuse=rules, _reuse_key=reuse_key,
             )
             if view["action"] != "HOLD" and view["target_direction"] == "FLAT":
                 if current_direction not in {"LONG", "SHORT"}:

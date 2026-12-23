@@ -473,3 +473,33 @@ def test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write(tmp_path, da
     store = KeyedDatasetStore(tmp_path, KEYED_DATASETS[dataset])
     assert sum(len(store.records(p)) for p in store.partitions()) == 6
     assert normalized_dataset_base(tmp_path, dataset, env={"PANTHEON_KEYED_DATASET_READER": "keyed"}).is_dir()
+
+
+# --- TPEX-INSTITUTIONAL-FLOW-HISTORY-20261222-DEV: a partition written under the old key covers nothing ---
+@pytest.mark.parametrize("dataset", ("tw_institutional_flow", "tw_margin_short_balance"))
+def test_old_key_partition_does_not_cover_run_files_and_a_new_one_does(tmp_path, dataset):
+    from dataclasses import replace
+
+    from services.source_ingestion.daily_bars_store import KeyedDatasetStore
+
+    rows = [{"source_id": f"r-{s}", "metadata": {"normalized_row": {
+        "market": "TW", "symbol": s, "symbol_canonical": f"{s}.TPEX", "date": "2026-11-12", "net": 1}}} for s in ("6488", "5483")]
+    for base in (tmp_path / "normalized" / dataset, tmp_path / "raw" / "c" / dataset):
+        (base / "date=2026-11-12").mkdir(parents=True)
+        (base / "date=2026-11-12" / "run-a.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    decl = KEYED_DATASETS[dataset]
+    old = replace(decl, key_aliases=(("market", "symbol_canonical", "symbol"), *decl.key_aliases[1:]),
+                  key_fallback_aliases=(), key_version=None)
+    KeyedDatasetStore(tmp_path, old).write_records(rows)
+    KeyedDatasetStore(tmp_path, decl).write_records(rows)  # preserved, so it still covers nothing
+    report = _keyed_report(tmp_path, dataset=dataset)
+    assert report["totals"]["files"] == 2 and report["totals"]["eligible_files"] == 0
+    assert all("keyed_partition_not_verified:2026-11-12:key_version_mismatch" in why for why in _reasons(report).values())
+    assert cl.execute(tmp_path, report, expected_digest=report["digest"])["deleted_files"] == 0
+
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    for top in ("normalized", "raw"):
+        (tmp_path / top).rename(fresh / top)
+    KeyedDatasetStore(fresh, decl).write_records(rows)
+    assert _keyed_report(fresh, dataset=dataset)["totals"]["eligible_files"] == 2

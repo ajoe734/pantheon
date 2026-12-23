@@ -872,12 +872,66 @@ def _script_related(path, task, original, references):
     return any(old.as_posix() in refs or path.as_posix() in references(old) for old in original)
 
 
-def _scope_request(api, live, state, task, added):
+def _delivered_scope(api, live, state, task, paths):
+    """Match requested files to this card's merged children. This proves delivery, never ownership."""
+    key = task["id"]
+    issues = [b for b in state.get("blockers", []) if b["task_id"] == key and b["status"] == "open"
+              and b.get("requested_artifacts") and b.get("created_at")]
+    if len(issues) != 1:
+        return {}
+    requested_at = datetime.fromisoformat(issues[0]["created_at"].replace("Z", "+00:00"))
+    # Only work finished after the request can answer it. An owner asking again
+    # for a file that an earlier child changed still needs the file itself.
+    receipts = [(datetime.fromisoformat(r["recorded_at"].replace("Z", "+00:00")), child, r)
+                for child, r in (state.get("archive_receipts") or {}).items()]
+    repo_id = _strict_task_repo_id(api, live, task)
+    relative = lambda raw: api.repository_relative_artifact_path(live, raw, repo_id).as_posix()
+    pending = {relative(p): p for p in paths}
+    active = {t["id"] for t in state["tasks"]}
+    found = {}
+    for recorded_at, child, archived in sorted(receipts, key=lambda r: r[:2], reverse=True):
+        if recorded_at <= requested_at or not pending:
+            break
+        snapshot = api.load_archived_snapshot(child)
+        row = snapshot.get("task") if snapshot else None
+        if not isinstance(row, dict) or row.get("development_for") != key:
+            continue
+        # The structured parent field counts only inside the snapshot whose
+        # digest the TaskStore recorded when it archived this child.
+        fact = (state.get("terminal_facts") or {}).get(child, {})
+        generation = api.task_assignment_generation(row)
+        _require(archived["archive_root"] == api._archive_root_identity()
+                 and archived["snapshot_sha256"] == api._canonical_json_sha256(snapshot)
+                 and snapshot["task_id"] == row["id"] == child and child not in active
+                 and row["status"] == fact.get("status") == "done"
+                 and snapshot["terminal_outcome"] == row.get("terminal_outcome") == fact.get("terminal_outcome")
+                 and fact.get("generation") == generation, f"unverified child archive: {child}")
+        if row["terminal_outcome"] != "completed" or _strict_task_repo_id(api, live, row) != repo_id:
+            continue
+        covered = pending.keys() & {relative(p) for p in row["artifacts"]}
+        if not covered:
+            continue
+        # Same landed proof as a directory handoff. Operator acceptance cannot
+        # stand in for the independent review of a child.
+        _require(not row.get("operator_acceptance"), f"child lacks independent review: {child}")
+        _validate_landed_source(api, live, row)
+        landed = row["integration_receipt"]
+        # Reconciliation can write a receipt long after the merge it describes.
+        if datetime.fromisoformat(landed["observed_at"].replace("Z", "+00:00")) <= requested_at:
+            continue
+        for path in covered:
+            found[pending.pop(path)] = dict(
+                task_id=child, task_generation=generation, pr=landed["pr"], head_sha=landed["head_sha"],
+                merge_commit_sha=landed["merge_commit_sha"], snapshot_sha256=archived["snapshot_sha256"])
+    return found
+
+
+def _scope_request(api, live, state, task, added, delivered=()):
     """A worker can ask for an engineering file. It cannot release anyone else's wait."""
     key = task["id"]
     opened = [b for b in state.get("blockers", []) if b["task_id"] == key and b["status"] != "resolved"]
     _require(task["status"] == "blocked" and task.get("waiting_for") == "Human/Ops"
-             and len(opened) == 1 and added and task["reviewer"] != task["owner"]
+             and len(opened) == 1 and (added or delivered) and task["reviewer"] != task["owner"]
              and not any(task.get(k) for k in ("completion_tracks", "execution_resources",
                  "external_acceptance", "pending_review_decision"))
              and not str(task.get("next", "")).startswith(api.REVIEWER_AUTHORED_HEAD + ":"),
@@ -909,10 +963,10 @@ def _scope_request(api, live, state, task, added):
                 rel = rel_path.as_posix()
                 _require(rel not in req_norm, "invalid or duplicate requested artifacts")
                 req_norm.add(rel)
-            added_norm = {api.repository_relative_artifact_path(live, p, repo_id).as_posix() for p in added}
+            added_norm = {api.repository_relative_artifact_path(live, p, repo_id).as_posix() for p in added | set(delivered)}
             _require(req_norm == added_norm, "scope differs from worker request")
         else:
-            _require(set(req_items) == added, "scope differs from worker request")
+            _require(set(req_items) == added | set(delivered), "scope differs from worker request")
     else:
         # Legacy messages are evidence of the paths only. The Supervisor must
         # separately bind its resolution to this exact open blocker.
@@ -977,6 +1031,13 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
     candidate = api.get_task(prospective, task_id)
     if "artifacts" in changes:
         candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"], scope_request=resolve_scope)
+    delivered = {}
+    if resolve_scope and "artifacts" in changes:
+        # Path rules above cover every requested file. Files a merged child
+        # delivered stop here, so they reach neither the card nor writer checks.
+        added = [p for p in candidate["artifacts"] if p not in task["artifacts"]]
+        delivered = _delivered_scope(api, live, state, task, added)
+        candidate["artifacts"] = [p for p in candidate["artifacts"] if p not in delivered]
     if "depends_on" in changes:
         _dependencies(api, live, state, task, candidate, changes["depends_on"])
     if "brief" in changes:
@@ -990,7 +1051,7 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         if task["status"] == "todo" and task.get("waiting_for") == "Human/Ops":
             _require(step == task.get("next"), "preserve operator hold instructions")
         candidate["next"] = step
-    _require(candidate != task, "no plan change")
+    _require(candidate != task or delivered, "no plan change")
     record = task.get(api.REVIEW_REQUEUE_INTENT_KEY)
     if record and record["task_generation"] != api.task_assignment_generation(task):
         # board.commit routes notes separately. Only a contract revision
@@ -1005,10 +1066,10 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
     candidate.pop(api.REVIEW_REQUEUE_INTENT_KEY, None)
     if resolve_scope:
         old, new = set(task["artifacts"]), set(candidate["artifacts"])
-        _require(changes.keys() <= {"artifacts", "next"} and old < new, "add files only")
+        _require(changes.keys() <= {"artifacts", "next"} and old <= new and (old < new or delivered), "add files only")
         # Match the request to the original assignment, including any verified
         # return. Only the audited candidate advances to the next generation.
-        _scope_request(api, live, state, task, new - old)
+        _scope_request(api, live, state, task, new - old, delivered)
         api.apply_task_lifecycle_transition(candidate, "reopen")
         candidate.pop("waiting_for")
         api.mark_blockers_resolved(prospective, task_id)
@@ -1023,6 +1084,8 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         "task_id": task_id, "message": reason.strip(), "changes": diff,
         "expected_sha256": expected_sha256, "result_sha256": api.task_mutation_cas_digest(candidate),
     }
+    if delivered:
+        event["scope_deliveries"] = [{"path": p, **delivered[p]} for p in added if p in delivered]
     _require(len(json.dumps(event, ensure_ascii=False).encode()) <= 1_048_576, "plan audit exceeds 1 MiB")
     return task, candidate, event, prospective.get("blockers")
 

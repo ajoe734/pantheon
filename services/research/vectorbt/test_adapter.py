@@ -1614,3 +1614,15 @@ def test_recorded_official_gaps_are_unfilled_with_status_and_refuse_without(symb
     control, artifact, _ = _recorded_case(symbol, tmp_path / "control", with_status=False)
     with pytest.raises(VectorbtWorkflowError, match=rf"{symbol}\.TW lacks an execution bar on {case['missing'][0]}"):
         _nt_replay(control, artifact)
+
+
+def test_replication_protocol_runs_inside_one_screen_reuse_scope(monkeypatch):
+    from services.registry import candidate_pool as cp
+    from services.research.vectorbt.adapter import vectorbt_adapter as adapter
+
+    seen = []
+    monkeypatch.setattr(adapter, "_run_replication_backtest_protocol",
+                        lambda *a, **k: seen.append(cp._REUSE_SCOPE.get()) or {"status": "stub"})
+    assert cp._REUSE_SCOPE.get() is None
+    assert adapter.run_replication_backtest_protocol({}, {})["status"] == "stub"
+    assert seen == [[]] and cp._REUSE_SCOPE.get() is None
