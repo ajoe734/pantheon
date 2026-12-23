@@ -3,12 +3,13 @@ Description=Pantheon Collector Market Bundle Packer
 After=docker.service pantheon-collector-prune.service
 Requires=docker.service
 
-# Do not enable before COLLECTOR-MARKET-BUNDLE-PACK-20261222 has wired and verified a bundle server that reads
-# raw.zip: the deployed Caddy file_server answers 404 for a packed raw file. Without archive_sources in
-# fetch-policy.json the command changes nothing.
+# Install order: README "Packing old market bundles". Enable the timer only after a raw file was read through
+# bundle-reader on this host; without it every packed raw file is unreadable for Pantheon.
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/pantheon-collector
+# Refuse to pack while the reader of packed files is not running.
+ExecStartPre=/usr/bin/docker compose exec -T bundle-reader true
 # nice/ionice run inside the container: Nice= and IOSchedulingClass= would only reach the docker client.
 # The command itself stands aside during the close capture (weekdays 14:40-23:05 Taipei).
 # Exit 2 = a bundle did not verify; it is kept unpacked and the unit is marked failed and visible.

@@ -425,8 +425,14 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
 
         ``body.inputs`` is the screen rule's declared catalogue inputs. No connector
         or provider is invoked. A missing dataset/field is 404 ``needs_data`` naming it.
+        ``body.symbols`` (at most 60) is required only by the per-symbol institutional-flow
+        datasets; malformed or too many symbols are 422 ``invalid_symbols``.
         """
-        from ..candidate_pool_market_feed import CandidatePoolMarketNeedsData, build_candidate_pool_market
+        from ..candidate_pool_market_feed import (
+            CandidatePoolMarketNeedsData,
+            CandidatePoolMarketSymbolsError,
+            build_candidate_pool_market,
+        )
 
         inputs = body.get("inputs") if isinstance(body, dict) else None
         if not isinstance(inputs, list) or not all(
@@ -437,7 +443,11 @@ def create_ingest_operations_router(runtime: SourceIngestionRuntime) -> APIRoute
         try:
             day = body.get("decision_day")
             return build_candidate_pool_market(
-                runtime.MARKET_DATA_STORAGE_ROOT, inputs, decision_day=day if isinstance(day, str) else None)
+                runtime.MARKET_DATA_STORAGE_ROOT, inputs, decision_day=day if isinstance(day, str) else None,
+                symbols=body.get("symbols"))
+        except CandidatePoolMarketSymbolsError as exc:
+            raise HTTPException(
+                status_code=422, detail={"code": "invalid_symbols", "detail": str(exc)}) from exc
         except CandidatePoolMarketNeedsData as exc:
             raise HTTPException(
                 status_code=404,
