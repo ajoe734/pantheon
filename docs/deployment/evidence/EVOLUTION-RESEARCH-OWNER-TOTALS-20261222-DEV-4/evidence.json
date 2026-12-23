@@ -1,0 +1,45 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222-DEV-4",
+  "parent_task": "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+  "base": "9836a0bbe7",
+  "changes": {
+    "credential": "scripts/verify_e2e_evolution_loop.py imports _postmortems_auth_headers from services/persona/learning_feedback_bridge.py, which uses configured_service_token. No second credential rule was written. POSTMORTEMS_AUTH_TOKEN_FILE therefore works too.",
+    "import": "Run directly, the script could not import services (ModuleNotFoundError: sys.path[0] is scripts/). It now adds the repository root to sys.path, as other scripts here do.",
+    "scope_of_headers": "Only the step 4 draft read carries them, as unredirected headers, so urllib does not forward them to a redirect target.",
+    "denied_read": "401 or 403 raises 'Postmortems read authorization denied (HTTP <status>)' on the first answer. The response body is omitted because it could echo the credential. Other errors and empty lists keep the 15-poll loop.",
+    "malformed_credential": "Headers are resolved at the start of run_full_cycle_verification, so a malformed or unreadable credential stops the run before any telemetry or incident is injected. Under main(), the two read-only BFF GETs of part 1 still run first."
+  },
+  "status_post_decision": {
+    "question": "Does POST /api/postmortems/{id}/status (step 5) need authorization under PR #9144?",
+    "answer": "No. It is left without credentials.",
+    "pr_head": "15051d2f2d26737fb20b9deaffd1528e92622d8f",
+    "source": "update_status has no Authorization parameter, no read_tenant dependency and no _write_tenant call; the app has no middleware or global dependency.",
+    "observed": "PR head loaded in-process with TestClient, POSTMORTEMS_READ_AUTH unset, no bearer: GET list gives 401; POST status for an unknown id gives 404 'not found', so it passed any authorization.",
+    "revisit_if": "PR #9144 later guards this route. Its read-only roles cannot write, so the read credential would not be enough."
+  },
+  "verification": {
+    "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q scripts/test_verify_e2e_evolution_loop.py",
+    "base_source": "10 failed, 10 passed (subtests counted). The anonymous 401 case reproduced the reported fault: 'Postmortem draft was not created'.",
+    "after_change": "14 passed, 6 subtests passed, including the 4 existing tests",
+    "covers": [
+      "bearer and tenant on the draft read, on no other request",
+      "bearer without tenant",
+      "credential from file",
+      "no credential: anonymous, with BFF and Evolution tokens present and unused",
+      "401 anonymous, 401 wrong credential (body echoes it), 403 wrong tenant: one request, credential absent from error and output",
+      "503, 500 and empty list keep polling; 15 empty lists still report the draft as not created",
+      "redirect does not carry the headers",
+      "malformed credential: zero requests, credential absent from error and output",
+      "direct execution without PYTHONPATH"
+    ],
+    "environment": "Loopback servers only. The script was not run against a hosted or shared environment.",
+    "reader_inventory_guard": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory fails on the base too, and none of the unaudited readers it lists is in a file changed here. test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 also failed on this branch and was not run on the base. Both run in an advisory CI step."
+  },
+  "limits": [
+    "With a credential set, the owner returns only drafts stamped with that tenant. An unstamped draft gives an empty list, so the run still ends with 'draft was not created'. The Postmortems service needs POSTMORTEMS_DEFAULT_TENANT_ID for its drafts, which the original card lists as operator configuration.",
+    "The script's existing TLS default (BFF_INSECURE=1, no certificate check) also applies to an https POSTMORTEMS_API_URL. Not changed here."
+  ],
+  "not_changed": ["PR #9144 branch and files", "compose files", "workflows", "credentials", "deployment"],
+  "manifest_sync_required": false,
+  "reconnect": "After merge, record the merge SHA on the original card EVOLUTION-RESEARCH-OWNER-TOTALS-20261222 (PR #9144). Its compose wiring, operator settings and hosted readback are still accepted there."
+}
