@@ -58,6 +58,31 @@ services:
       - no-new-privileges:true
     command: ["validate-config", "--policy-file", "/app/fetch-policy.json"]
 
+  # Reads raw files out of raw.zip for bundle-server (Caddyfile). Internal network only, writes nothing.
+  # Must stay up while any packed bundle exists; recreate it after building a new worker image.
+  bundle-reader:
+    image: pantheon-collector-worker:1.0.0
+    # Built locally by collector-worker, never fetched from a registry.
+    pull_policy: never
+    container_name: pantheon-collector-bundle-reader
+    restart: unless-stopped
+    environment:
+      COLLECTOR_BUNDLE_TOKEN: "${COLLECTOR_BUNDLE_TOKEN:?COLLECTOR_BUNDLE_TOKEN must be set in .env}"
+    volumes:
+      - ./fetch-policy.json:/app/fetch-policy.json:ro
+      - ${COLLECTOR_DATA_ROOT:-/var/lib/pantheon-collector}/bundles:/srv/collector/bundles:ro
+    networks:
+      - collector_internal
+    expose:
+      - "8081"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    mem_limit: 512m
+    command: ["--policy-file", "/app/fetch-policy.json", "--root-dir", "/srv/collector", "serve-bundles", "--host", "0.0.0.0", "--port", "8081"]
+
   bundle-server:
     image: caddy:2.8-alpine
     container_name: pantheon-collector-bundle-server

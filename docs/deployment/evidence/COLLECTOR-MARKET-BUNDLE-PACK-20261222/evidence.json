@@ -1,0 +1,170 @@
+{
+  "task_id": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "9803752d90d5c9775851dd27980d550b0b75e508",
+  "builds_on": {
+    "COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV": "3c2aef6d65: packer, pruner, raw reader, serve-bundles, config validation",
+    "COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV-2": "9803752d90 (PR #9171): pack service and timer, SD 6.6 decision"
+  },
+  "scope": "This delivery wires packed raw files into the bundle server, names the 14 sources in fetch-policy.json, and adds the install steps, budget and manifest entries. Offline only: no collector or hosted machine was contacted, nothing was installed, enabled or rebuilt there.",
+  "needs_operator_decision": {
+    "finding": "The card's budget (about 27 MB a day, 20 GB at 730 days, 22 GB freed) does not hold with the specified layout. manifest.json and items.jsonl stay uncompressed and are about 65% of the content the card counted (TWSE page 62%, T86 52%, TPEx 67%).",
+    "result": "A packed market day keeps about 143 MB, 730 days about 115 GB, and the host disk is 78 GB. Packing frees about 16 GB at first and moves the full disk from February 2027 to roughly late summer 2027.",
+    "option": "Compressing those two files as well measured 7.5 to 16.5 times with gzip per file, which would give about 30 GB in the steady state. It changes acceptance item 2 (both files stay as they are), so it was not done here.",
+    "basis": "Estimate from offline samples and the card's host figures, not a host measurement."
+  },
+  "design": {
+    "reader": "Caddy serves the loose file first (file_server pass_thru). Only when there is none, and only for bundles/<source>/<date>/<run>/raw/<file>, it proxies to bundle-reader after its method and token gates. Trying the loose file first leaves no gap while a bundle is being packed.",
+    "bundle_reader": "Compose service from the worker image running serve-bundles: no published port, read-only root and data mount (bundles/ only), no capabilities, no secrets except the bundle token, 512 MB memory limit, pull_policy never.",
+    "headers": "The reader now sends the Content-Type Caddy sends for a loose raw file. ETag, Last-Modified, Accept-Ranges and Vary exist only for loose files. The dev intake uses none of them.",
+    "errors": "Missing file 404, damaged archive 500, reader down 502. Loose files do not depend on the reader.",
+    "switch": "archive_sources is now in the committed policy. The timer is the switch: nothing is packed until pantheon-collector-pack.timer is enabled on the host. The unit also refuses to start while bundle-reader is not running."
+  },
+  "raw_readers": [
+    {
+      "reader": "bundle.verify_bundle_directory, bundle.recompute_bundle_hashes_from_disk",
+      "packed": "yes",
+      "test": "deploy/collector/tests/test_bundle_pack.py::test_packed_bundle_verifies_the_same_as_before"
+    },
+    {
+      "reader": "backfill.run_backfill(status_only) recovery",
+      "packed": "yes",
+      "test": "deploy/collector/tests/test_bundle_pack.py::test_status_recollect_recovery_accepts_a_packed_bundle"
+    },
+    {
+      "reader": "bundle_server.ReadOnlyBundleServer / cli serve-bundles",
+      "packed": "yes",
+      "test": "deploy/collector/tests/test_bundle_pack.py::test_server_answers_the_same_for_loose_and_packed_raw_files"
+    },
+    {
+      "reader": "Caddyfile (deployed server) and the dev intake over HTTP",
+      "packed": "yes, now wired",
+      "test": "deploy/collector/tests/test_bundle_server_auth.py::test_packed_bundle_is_served_like_the_loose_one_and_verifies_in_the_dev_intake"
+    },
+    {
+      "reader": "bundle.pack_bundle",
+      "packed": "builds from loose files, verifies the archive"
+    },
+    {
+      "reader": "collector_bundle.LocalDirectoryBundleTransport (dev code, unchanged)",
+      "packed": "NO: reads a local directory directly and must not be pointed at a packed tree"
+    },
+    {
+      "checked_not_raw_readers": "close capture and post-close suspension (state ledgers), corporate-action resume (directory names), probe_paused_recovery.py, publish_security_listing. There is no dedupe over old raw files."
+    }
+  ],
+  "acceptance": {
+    "1": [
+      "deploy/collector/tests/test_compose_and_docs.py::test_pack_service_packs_only_market_bundles_with_the_committed_policy",
+      "deploy/collector/tests/test_config_and_startup_guards.py::test_committed_policy_archives_exactly_the_market_and_macro_sources"
+    ],
+    "2": [
+      "deploy/collector/tests/test_bundle_pack.py::test_loose_files_go_only_after_the_archive_was_verified_file_by_file",
+      "::test_bundle_that_does_not_verify_stays_untouched_and_is_reported"
+    ],
+    "3": [
+      "deploy/collector/tests/test_bundle_pack.py::test_stop_at_every_step_keeps_all_data_and_a_rerun_completes"
+    ],
+    "4": [
+      "deploy/collector/tests/test_bundle_server_auth.py::test_packed_bundle_is_served_like_the_loose_one_and_verifies_in_the_dev_intake (real Caddyfile, real reader command, unchanged verify_bundle; also compares index.json and status.json)",
+      "::test_packed_raw_files_stay_behind_the_method_and_token_gates",
+      "raw_readers above"
+    ],
+    "5": [
+      "deploy/collector/tests/test_bundle_pack.py::test_retention_by_source_and_pack_state",
+      "deploy/collector/tests/test_config_and_startup_guards.py::test_archive_settings_are_validated_and_raw_retention_stays_within_90_days"
+    ],
+    "6": [
+      "deploy/collector/tests/test_compose_and_docs.py::test_pack_service_caps_reach_the_packer_and_fit_the_systemd_timeout",
+      "::test_pack_service_runs_like_prune_at_low_priority_inside_the_container",
+      "::test_pack_service_refuses_to_start_without_the_reader",
+      "deploy/collector/tests/test_bundle_pack.py::test_pack_command_avoids_the_close_window"
+    ],
+    "7": "runtime_budget below, storage-manifest.json runtime_budgets (2 entries), storage-manifest.md. The measured figures differ from the card, see needs_operator_decision.",
+    "8": "SD 6.6, README section 'Packing old market bundles'. SD 6.4 has no diff.",
+    "9": "Offline results below. Independent review and required CI happen on the PR."
+  },
+  "runtime_budget": {
+    "cadence": "daily 04:30 host time, at most 200 bundles and 3600 s per run, nice 19 and idle IO",
+    "bundles_per_day": "about 55 market and macro bundles (card: 381 in 7 days)",
+    "samples": [
+      {
+        "sample": "TWSE full page (repository fixture of a real page)",
+        "files": 1389,
+        "raw_bytes": 1288934,
+        "manifest_and_items_bytes": 2152902,
+        "archive_bytes": 205455,
+        "ratio": 6.27,
+        "disk_freed_bytes": 5480448
+      },
+      {
+        "sample": "T86-shaped, real symbols and generated figures",
+        "files": 1389,
+        "raw_bytes": 1568983,
+        "manifest_and_items_bytes": 1735237,
+        "archive_bytes": 143934,
+        "ratio": 10.9,
+        "disk_freed_bytes": 5541888
+      },
+      {
+        "sample": "TPEx-shaped, 1000 securities, generated",
+        "files": 1000,
+        "raw_bytes": 774628,
+        "manifest_and_items_bytes": 1579030,
+        "archive_bytes": 138266,
+        "ratio": 5.6,
+        "disk_freed_bytes": 3956736
+      },
+      {
+        "sample": "TPEx-shaped, 1000 securities and 9000 warrants, generated",
+        "files": 10000,
+        "raw_bytes": 7632230,
+        "manifest_and_items_bytes": 15817922,
+        "archive_bytes": 985385,
+        "ratio": 7.75,
+        "disk_freed_bytes": 39972864
+      }
+    ],
+    "cross_check": "The card's TPEx figures (12,108 MB of content in 4.95 million files = 2,446 B per file) match raw plus manifest and items in the last sample (2,345 B per file), so the card's content includes the two metadata files.",
+    "archive_bytes_per_day": "about 10 MB (206 MB content x 35% raw / 7.5)",
+    "growth_per_day": "about 143 MB per packed market day including 134 MB manifest.json and items.jsonl, instead of about 481 MB loose",
+    "cap": "by age: 730 days packed plus 30 days loose, about 115 GB, more than the 78 GB disk. raw.zip alone about 7 GB",
+    "cleanup": "prune_bundles by the existing daily prune timer",
+    "first_catch_up": "about 16 GB freed of the 23.3 GB in market bundles older than 2026-11-22, over several daily runs",
+    "bundle_reader": "no writes; one process, 512 MB limit"
+  },
+  "verification": {
+    "environment": ".venv-pantheon; container tests with public images caddy:2.8-alpine and python:3.11-slim on an internal docker network",
+    "batches": [
+      {
+        "command": "pytest deploy/collector/tests -q",
+        "result": "573 passed, 2 skipped",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest services/source_ingestion/tests/{test_collector_bundle_connector,test_collector_source_alignment_contract,test_collector_partial_bundle_resolution,test_tw_corporate_action_intake,test_tw_suspension_holidays_intake}.py -q",
+        "result": "303 passed, 1 skipped",
+        "exit_code": 0
+      },
+      {
+        "command": "python scripts/check_storage_manifest.py",
+        "result": "passed, no failures",
+        "exit_code": 0
+      },
+      {
+        "command": "docker compose config -q; systemd-analyze verify pantheon-collector-pack.{service,timer}",
+        "result": "no errors",
+        "exit_code": 0
+      }
+    ],
+    "mutation_checks": "Each made a test fail: no pass_thru, proxy without the raw-file matcher, missing XML content type, wrong reader port.",
+    "not_verified": "The container tests skip where the two images are absent, which may be the case in CI. The reader ran on the worker's Python base image, not the full collector image. The README install steps were not run on a host."
+  },
+  "rollback": "Disable the pack timer. Once anything is packed, keep bundle-reader, the Caddyfile and archive_sources: without them packed files cannot be read, or an older pruner deletes them after 90 days.",
+  "residual_findings": [
+    "Two years do not fit the disk, see needs_operator_decision.",
+    "A rerun with the same run_id on the same day can leave raw files the new manifest does not name. Such a bundle is refused, reported on every run and never deleted. How many exist on the host is unknown.",
+    "Hosted install, first run and its figures (bundles packed, MB freed, failures) need separate authorization."
+  ]
+}

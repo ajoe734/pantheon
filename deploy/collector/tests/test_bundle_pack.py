@@ -79,7 +79,9 @@ def _tree(root: Path) -> dict[str, bytes]:
 
 
 def _policy_file(path: Path, **extra) -> Path:
-    path.write_text(json.dumps({**json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8")), **extra}))
+    """The committed policy with its archive settings replaced by ``extra``."""
+    committed = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**{k: v for k, v in committed.items() if not k.startswith("archive_")}, **extra}))
     return path
 
 
@@ -266,10 +268,10 @@ def test_bad_leftover_archive_is_rebuilt_from_loose_files_but_never_replaces_mis
 
 def test_empty_source_list_touches_nothing(tmp_path: Path, capsys) -> None:
     _write(tmp_path)
+    policy = _policy_file(tmp_path / "policy.json")
     before = _tree(tmp_path)
     assert _pack(tmp_path, sources=()).status == "disabled"
-    # the committed policy has no archive_sources
-    assert cli.main(["--root-dir", str(tmp_path), "pack-bundles"]) == 0
+    assert cli.main(["--policy-file", str(policy), "--root-dir", str(tmp_path), "pack-bundles"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "disabled"
     assert _tree(tmp_path) == before
 
@@ -445,7 +447,8 @@ def test_prune_command_reports_unpacked_bundles_only_when_sources_are_listed(tmp
     report = json.loads(capsys.readouterr().out)
     assert (report["removed_count"], report["unpacked_retained_paths"]) == (0, [str(bdir)])
     assert bdir.exists()
-    assert cli.main(base) == 0
+    unlisted = _policy_file(tmp_path / "unlisted.json")
+    assert cli.main(["--policy-file", str(unlisted), *base]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "status": "pruned", "max_age_days": 90, "removed_count": 1, "removed_paths": [str(bdir.parent)]}
     assert not bdir.exists()
@@ -493,6 +496,7 @@ def test_server_answers_the_same_for_loose_and_packed_raw_files(tmp_path: Path) 
 
     by_request = {(v, p): r for (v, p, h), r in zip(requests, loose, strict=True) if h is AUTH}
     get, head = by_request["GET", paths[0]], by_request["HEAD", paths[0]]
+    assert get.headers["Content-Type"] == "application/json"  # as Caddy sends it for the loose file
     assert get.status_code == 200 and get.headers["Content-Length"] == str(len(get.body))
     assert head.headers == get.headers and head.body == b""
     assert {r.status_code for (v, p, h), r in zip(requests, loose, strict=True) if h is not AUTH and v in ("GET", "HEAD")} == {401}
