@@ -6,7 +6,7 @@
   "reviewer": "Antigravity2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "e2613978e45266a4b38f8fafc4ce370553e89299",
+  "base_commit": "9803752d90d5c9775851dd27980d550b0b75e508",
   "code_commit": "dd6bc8e4b9e9abe24cb325e272e276bff0be4890",
   "hosted_reads": false,
   "hosted_writes": false,
