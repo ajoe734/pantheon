@@ -66,6 +66,7 @@ function harness(opts: {
   const instance = createPlugin({ fetchImpl: fetchImpl as any, env: {}, ...(opts.now ? { now: opts.now } : {}) });
   let hook: Handler | undefined;
   let llmInputHook: Handler | undefined;
+  let llmOutputHook: Handler | undefined;
   let afterToolCallHook: Handler | undefined;
   let subagentSpawnedHook: Handler | undefined;
   let subagentEndedHook: Handler | undefined;
@@ -75,6 +76,7 @@ function harness(opts: {
     target: {
       hook?: Handler;
       llmInputHook?: Handler;
+      llmOutputHook?: Handler;
       afterToolCallHook?: Handler;
       subagentSpawnedHook?: Handler;
       subagentEndedHook?: Handler;
@@ -98,6 +100,8 @@ function harness(opts: {
       on(name: string, handler: Handler) {
         if (name === "llm_input") {
           target.llmInputHook = handler;
+        } else if (name === "llm_output") {
+          target.llmOutputHook = handler;
         } else if (name === "after_tool_call") {
           target.afterToolCallHook = handler;
         } else if (name === "subagent_spawned") {
@@ -112,6 +116,7 @@ function harness(opts: {
   const first: {
     hook?: Handler;
     llmInputHook?: Handler;
+    llmOutputHook?: Handler;
     afterToolCallHook?: Handler;
     subagentSpawnedHook?: Handler;
     subagentEndedHook?: Handler;
@@ -121,6 +126,7 @@ function harness(opts: {
   registerOn(first);
   hook = first.hook;
   llmInputHook = first.llmInputHook;
+  llmOutputHook = first.llmOutputHook;
   afterToolCallHook = first.afterToolCallHook;
   subagentSpawnedHook = first.subagentSpawnedHook;
   subagentEndedHook = first.subagentEndedHook;
@@ -130,6 +136,7 @@ function harness(opts: {
     calls,
     hook: hook!,
     llmInputHook: llmInputHook!,
+    llmOutputHook: llmOutputHook!,
     afterToolCallHook: afterToolCallHook!,
     subagentSpawnedHook: subagentSpawnedHook!,
     subagentEndedHook: subagentEndedHook!,
@@ -3057,4 +3064,34 @@ test("R1-20261212: subagent_spawned, after_tool_call, and subagent_ended bind pe
     await hook({ toolName: "exec", params: {} }, { agentId: "main", sessionKey: "agent:main:user:unrelated", runId: "r-m" }),
     undefined,
   );
+});
+
+test("a child's own answer names the artifact sent with its subagent_ended; other answers are ignored", async () => {
+  const { calls, llmOutputHook, subagentSpawnedHook, subagentEndedHook } = harness({
+    respond: () => ({ status: 200, body: { status: "ok" } }),
+  });
+  const sum = "a".repeat(64);
+  const parent = "agent:persona-alpha:openresponses-user:daily-1";
+  const answer = `Checked. artifact_id: \`art-42\`, checksum: ${sum}.`;
+  const finish = async (runId: string, texts: string[], spawned = true) => {
+    const childSessionKey = `agent:persona-alpha-research-child:subagent:${runId}`;
+    const ctx = { runId, childSessionKey, requesterSessionKey: parent };
+    if (spawned) {
+      await subagentSpawnedHook({ runId, childSessionKey, agentId: "persona-alpha-research-child", label: "x" }, ctx);
+    }
+    for (const text of texts) {
+      await llmOutputHook({ runId, assistantTexts: [text] }, { sessionKey: childSessionKey, runId });
+    }
+    await subagentEndedHook({ targetSessionKey: childSessionKey, runId, outcome: "ok" }, ctx);
+    const { artifact_id, checksum } = calls.at(-1)!.body;
+    return [artifact_id, checksum];
+  };
+  assert.deepEqual(await finish("run-1", [answer]), ["art-42", sum]);
+  assert.deepEqual(await finish("run-1", []), ["art-42", sum]); // replay is the same announce
+  assert.deepEqual(await finish("run-2", [JSON.stringify({ artifact_id: "art-7", checksum: `sha256:${sum}` })]), ["art-7", `sha256:${sum}`]);
+  const none = [undefined, undefined];
+  assert.deepEqual(await finish("run-3", [answer, "No artifact."]), none); // only the latest answer counts
+  assert.deepEqual(await finish("run-4", [`${answer} artifact_id: art-43`]), none); // two artifacts are ambiguous
+  assert.deepEqual(await finish("run-5", ["artifact_id: art-42, checksum: abc"]), none);
+  assert.deepEqual(await finish("run-6", [answer], false), none); // not a correlated child
 });

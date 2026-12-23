@@ -366,8 +366,31 @@ bundles/<source_id>/<yyyy-mm-dd>/<run_id>/
   collector config and systemd units); the host is created by the operator under their own provider
   account (O-5). No provider credential is stored in this repository or on Pantheon hosts.
 * The only inbound port is 443 for the bundle server; SSH by key from the operator's machine.
-* Disk budget: bundles older than 90 days are pruned. The collector never learns what Pantheon
-  consumed (Pantheon only reads); Pantheon alarms when its cursor lags more than 7 days (§7.5).
+* Disk budget: bundles older than 90 days are pruned, except packed bundles of the market and macro
+  sources named below. The collector never learns what Pantheon consumed (Pantheon only reads);
+  Pantheon alarms when its cursor lags more than 7 days (§7.5).
+* Retention of market and macro bundles (operator decision, 2026-12-22): once a bundle of a named
+  source is older than 30 days, its raw files are packed into one verified `raw.zip`, and the packed
+  bundle is kept for 730 days. Every other source keeps the 90-day rule, and §6.4 is unchanged: no
+  source with personal data may be named. A named source's bundle that is not packed is reported, not
+  deleted.
+  * Sources that may be named: `collector-tw-twse-price-history`, `collector-tw-tpex-price-history`,
+    `collector-tw-twse-t86`, `collector-tw-twse-taiex-history`, `collector-tw-twse-index-breadth`,
+    `collector-tw-twse-openapi`, `collector-tw-taifex-vix`, `collector-tw-corporate-actions`,
+    `collector-tw-trading-suspension`, `collector-tw-trading-holidays`, `collector-tw-macro-cbc`,
+    `collector-tw-macro-ndc`, `collector-tw-macro-dgbas`, `collector-macro-dbnomics`.
+  * State on 2026-12-22: decided and built, **not installed**. `fetch-policy.json` names the sources, and
+    Caddy passes a raw file that is no longer loose to `bundle-reader`, which reads it from `raw.zip`
+    under the same URL. Nothing is packed until `pantheon-collector-pack.timer` is enabled on the host.
+    That needs its own approval and follows the order in `deploy/collector/README.md` ("Packing old
+    market bundles"): the reader is verified on the host first.
+  * Disk: `manifest.json` and `items.jsonl` stay uncompressed and are about 65% of the content, so a
+    packed day keeps about 143 MB and 730 days about 115 GB (offline estimate). The host disk is 78 GB.
+    Packing moves the full disk from February 2027 to roughly late summer 2027; keeping the full two
+    years needs a further decision (compress those two files too, or a larger disk).
+  * Schedule once enabled: `pantheon-collector-pack.timer`, daily at 04:30 host time, one hour after
+    the pruner, at most 200 bundles and 3600 seconds per run, lowest CPU and idle IO priority. The
+    command stops itself on weekdays 14:40-23:05 Taipei and while a close capture runs.
 * Health: the collector publishes `status.json` (per-source last run, status, paused reason) on the
   bundle server; Pantheon reads it into the existing source health surface.
 

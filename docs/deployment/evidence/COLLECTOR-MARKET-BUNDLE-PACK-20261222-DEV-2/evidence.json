@@ -1,0 +1,132 @@
+{
+  "task_id": "COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV-2",
+  "development_for": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+  "previous_delivery": "COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV (merged as 3c2aef6d65)",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "previous_owner": "Claude2",
+  "previous_reviewer": "Antigravity2",
+  "base": "ad33375f7219a3df06886d90bc21fe2b8007769b",
+  "scope": "Offline development only: two systemd unit files, their tests and SD 6.6. No collector host was contacted, nothing was installed or enabled. fetch-policy.json, Caddyfile, docker-compose.yml, README.md, collector_stack and storage-manifest.json are unchanged.",
+  "activation": {
+    "state": "off: the units are not installed by any documented step, and the committed fetch-policy.json has no archive_sources, so the command reports disabled and changes nothing",
+    "do_not_enable_before": "The original task has wired a bundle server that reads raw.zip and verified it on the host. The deployed Caddy file_server would answer 404 for every packed raw file. Stated in the service file and in SD 6.6."
+  },
+  "design": {
+    "execution": "Same as prune: oneshot, docker compose run of collector-worker, no new scheduler or lock. The close-capture guard is the existing stop_reason in cli.py.",
+    "priority": "nice -n 19 ionice -c 3 wraps the image entrypoint through --entrypoint. dockerd starts the container, so Nice=/IOSchedulingClass= in the unit would only affect the docker client. A test keeps the wrapped command equal to the Dockerfile ENTRYPOINT.",
+    "order": "Timer 04:30, one hour after prune at 03:30, both on the host clock. After=pantheon-collector-prune.service also keeps the order when both missed runs start together after a reboot.",
+    "limits": "--max-bundles 200, --max-seconds 3600, TimeoutStartSec=4500",
+    "exit_code_2": "A bundle that does not verify is kept unpacked and marks the unit failed, on purpose."
+  },
+  "acceptance": {
+    "1": ["test_compose_and_docs.py::test_pack_service_runs_like_prune_at_low_priority_inside_the_container", "::test_pack_timer_is_daily_after_prune"],
+    "2": ["::test_pack_service_caps_reach_the_packer_and_fit_the_systemd_timeout"],
+    "3": ["the tests above", "::test_pack_service_changes_nothing_with_the_committed_policy (with a control: the same command packs the same bundle once its source is listed)"],
+    "4": "SD 6.6 records the 2026-12-22 operator decision. Its 14 source ids equal ARCHIVABLE_SOURCE_IDS in config.py (compared once by script). SD 6.4 has no diff.",
+    "5": "The three files have no diff against the base. The enable condition is in SD 6.6 and in the service file.",
+    "6": "Independent review and required CI happen on the PR."
+  },
+  "verification": {
+    "environment": "Python 3.12 venv in TMPDIR, network blocked by the collector conftest",
+    "batches": [
+      {"command": "python -m pytest deploy/collector/tests/test_compose_and_docs.py -q (before the units existed)", "result": "4 failed, 5 passed, all four on the missing unit files"},
+      {"command": "python -m pytest deploy/collector/tests/test_compose_and_docs.py -q", "result": "9 passed"},
+      {"command": "python -m pytest deploy/collector/tests -q", "result": "509 passed, 6 skipped", "exit_code": 0, "skips": "4 Caddy container tests (image not present), 1 playwright chromium not installed, 1 image build opt-in", "note": "A first run had 1 failure because jsonschema was missing from the venv. It passed after installing services/source_ingestion/requirements.txt and jsonschema."},
+      {"command": "systemd-analyze verify pantheon-collector-pack.service pantheon-collector-pack.timer", "result": "no message about the pack units", "exit_code": 0},
+      {"command": "python scripts/check_storage_manifest.py", "result": "passed, no failures"}
+    ],
+    "mutation_checks": "Each made one test fail: timeout below the command cap, no After= on prune, no --entrypoint, timer before prune, no --max-seconds.",
+    "priority_check": "Throwaway docker compose run without network on the worker machine, uid 10001, no-new-privileges, a local Python 3.11 image (not the collector image): niced client only gives nice 0 and no IO class in the container, the wrapped entrypoint gives nice 19 and idle.",
+    "not_verified": "The units were not run by systemd or against the real collector image. Whether the idle IO class has an effect depends on the host's disk scheduler.",
+    "refresh_on_46a7c4dfd5": {
+      "merge_commit": "9b22a3d0dae0eb2b42159111334244145c2ee2a2",
+      "interpreter": ".venv-pantheon (provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON)",
+      "batches": [
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_compose_and_docs.py -q", "result": "9 passed in 0.51s", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q", "result": "509 passed, 6 skipped in 56.86s", "exit_code": 0},
+        {"command": "systemd-analyze verify deploy/collector/systemd/pantheon-collector-pack.service deploy/collector/systemd/pantheon-collector-pack.timer", "result": "no output or errors", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py", "result": "passed: true, entries: 398, failures: []", "exit_code": 0},
+        {"command": "SD 6.6 vs ARCHIVABLE_SOURCE_IDS and untouched-files diff check", "result": "14 == 14 exact match; SD 6.4, fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged", "exit_code": 0}
+      ]
+    },
+    "refresh_on_ad33375f72": {
+      "previous_head": "635e1f5a498cf2ef7eea3e89441f8e6c49cfa87b",
+      "merge_commit": "942e6dd42d46b48473ff92a2b1377ea1addf8cbf",
+      "interpreter": ".venv-pantheon (provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON)",
+      "batches": [
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_compose_and_docs.py -q", "result": "9 passed in 0.86s", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q", "result": "562 passed, 6 skipped in 78.06s (0:01:18)", "exit_code": 0},
+        {"command": "systemd-analyze verify deploy/collector/systemd/pantheon-collector-pack.service deploy/collector/systemd/pantheon-collector-pack.timer", "result": "no output or errors", "exit_code": 0},
+        {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py", "result": "passed: true, entries: 398, failures: []", "exit_code": 0},
+        {"command": "SD 6.6 vs ARCHIVABLE_SOURCE_IDS and untouched-files diff check", "result": "14 == 14 exact match; SD 6.4, fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged", "exit_code": 0}
+      ]
+    }
+  },
+  "ci_red_return": {
+    "returns": [
+      {
+        "failed_head": "6a504888e3a204fa2d9aab729674e12ba5307547",
+        "run_id": 51120935876,
+        "job_id": 157866763210,
+        "check": "Smoke acceptance, step 'Run source ingestion tests' (17:25:06Z-17:50:19Z): stopped by the 25 minute step timeout, no test failure in the log",
+        "action": "Merged origin/dev 4e580dcec0 and repeated offline checks (deploy/collector/tests 509 passed, 6 skipped; systemd-analyze verify exit 0; storage manifest check passed). No product or test change."
+      },
+      {
+        "failed_head": "440f75604bfe522d6f598f769127097b03ef4532",
+        "run_id": 51133165021,
+        "job_id": 157909455119,
+        "check": "Smoke acceptance, step 'Run source ingestion tests' (18:20:54Z-18:46:06Z, 'collected 5810 tests in 185 files; 4 shards'): stopped by the 25 minute step timeout, no test failure in the log. All 15 other checks passed.",
+        "action": "Merged origin/dev 46a7c4dfd56d4519b09dae807045b36607c28708 as 9b22a3d0dae0eb2b42159111334244145c2ee2a2 and repeated offline checks on .venv-pantheon (test_compose_and_docs.py 9 passed in 0.51s; deploy/collector/tests 509 passed, 6 skipped in 56.86s; systemd-analyze verify exit 0; check_storage_manifest.py passed with 0 failures; SD 6.6 14 source ids == ARCHIVABLE_SOURCE_IDS; SD 6.4 and fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged). No product or test change."
+      },
+      {
+        "failed_head": "635e1f5a498cf2ef7eea3e89441f8e6c49cfa87b",
+        "run_id": 51146475202,
+        "job_id": 157955864096,
+        "check": "Smoke acceptance, step 'Run source ingestion tests' (19:22:22Z-19:47:35Z, 'collected 5823 tests in 185 files; 4 shards'): stopped by the 25 minute step timeout, no shard results or test failures in the log; remaining steps skipped. Claude verified acceptance 1-5 passed and reopened for acceptance 6.",
+        "action": "Merged latest origin/dev ad33375f7219a3df06886d90bc21fe2b8007769b (containing DEV-FIX-58633D8AD6292628 / PR #9177) as 942e6dd42d46b48473ff92a2b1377ea1addf8cbf and repeated offline checks on .venv-pantheon (test_compose_and_docs.py 9 passed in 0.86s; deploy/collector/tests 562 passed, 6 skipped in 78.06s; systemd-analyze verify exit 0; check_storage_manifest.py passed with 0 failures; SD 6.6 14 source ids == ARCHIVABLE_SOURCE_IDS; SD 6.4 and fetch-policy.json, Caddyfile, docker-compose.yml, README.md, storage-manifest.json all unchanged). No product, test, or SD change."
+      }
+    ],
+    "not_from_this_diff": "The step runs services/source_ingestion tests only. This PR changes no file under services/source_ingestion/ and no test there reads the 5 changed collector/doc/evidence files. Passing runs on 2026-12-22 took 769 to 1408 seconds of the 1500 allowed.",
+    "residual_finding": {
+      "out_of_scope": true,
+      "tracked_by": "DEV-FIX-58633D8AD6292628",
+      "tracked_status": "merged into dev via PR #9177 (ad33375f72)",
+      "detail": "Branch CI Gate 'Smoke acceptance' step 'Run source ingestion tests' (scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300) repeatedly hits its 25-minute timeout with 0 test failures. Workflow and shard scripts are outside this task's artifacts."
+    }
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "now": "0 files, 0 bytes, 0 growth: units not installed, archive_sources unset",
+    "writers": [
+      {
+        "writer": "pantheon-collector-pack.service (cli pack-bundles)",
+        "path": "bundles/<source_id>/<date>/<run_id>/raw.zip and state/bundle-pack.lock (1 empty file, reused)",
+        "cadence": "daily 04:30 host time once the original task enables it",
+        "count_and_bytes": "0 now",
+        "growth_per_day": "0 now. Once enabled about 33 MB a day, the estimate of the previous delivery from one TWSE page, not a host measurement.",
+        "cap": "200 bundles and 3600 seconds per run, 730 days of packed bundles (about 24 GB at that estimate)",
+        "retention_and_cleanup": "prune_bundles after archive_retention_days, run by the existing pantheon-collector-prune.timer"
+      }
+    ],
+    "proposed_manifest_entry": {
+      "name": "Collector packed raw archives",
+      "owner": "market-data domain cb4f6795 / collector_stack",
+      "kind": "file",
+      "pattern": "bundles/<source_id>/<date>/<run_id>/raw.zip",
+      "task": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+      "bound_proof": {"file": "deploy/collector/collector_stack/bundle.py", "contains": "def prune_bundles("}
+    },
+    "registration": "Pending, same entry as the previous delivery. The original task owns docs/operations/storage-manifest.json."
+  },
+  "rejoin": {
+    "task": "COLLECTOR-MARKET-BUNDLE-PACK-20261222",
+    "steps": [
+      "Record this delivery's merge SHA and test results on the original task.",
+      "Wire and verify the raw.zip reader on the host first.",
+      "Then set archive_sources and update test_pack_service_changes_nothing_with_the_committed_policy in the same change: it fails on purpose while the committed policy lists sources.",
+      "Then add the README install step for pantheon-collector-pack.timer and update the 'not active' line in SD 6.6.",
+      "Register the measured storage budget in storage-manifest.json."
+    ]
+  }
+}

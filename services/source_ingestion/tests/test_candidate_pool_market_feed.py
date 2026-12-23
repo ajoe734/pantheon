@@ -32,6 +32,7 @@ def _write(root, rows, run="run-1"):
 @pytest.fixture(autouse=True)
 def _clear():
     feed._CACHE.clear()
+    feed._FLOW_CACHE.clear()
 
 
 def test_builds_a_market_the_screen_accepts(tmp_path):
@@ -631,3 +632,302 @@ def test_fundamentals_reader_preserves_distinct_available_time_revisions_and_ded
         ("2026-05-16T10:00:00Z", 2.0, "first-path"),
         ("2026-06-20T10:00:00Z", 3.5, "restated"),
     ]
+
+
+FLOW_VALUES = {"foreign_net_shares": 6500000, "investment_trust_net_shares": 900000, "dealer_net_shares": -450000}
+
+
+def _write_flow(root, name, nrow, *, day="2026-11-10", **meta):
+    path = root / "normalized" / "tw_institutional_flow" / f"date={day}" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"source_id": name, "dataset": "tw_institutional_flow", "metadata": {
+        "dataset": "tw_institutional_flow", **meta, "normalized_row": nrow}}) + "\n", encoding="utf-8")
+
+
+def _collector_t86(day="2026-11-10"):
+    """The collector's stored T86 row: the available_time is in the metadata, never in normalized_row."""
+    return {"dataset": "tw_institutional_flow", "exchange": "TWSE", "source_dataset": "T86", "symbol": "2330",
+            "security_name": "台積電", "trade_date": day, **FLOW_VALUES, "total_institutional_net_shares": 6950000}
+
+
+def _flow_at(root, clock, day="2026-11-10"):
+    """Values the governed reader serves at ``clock`` Taipei from the stored rows, read by the feed."""
+    from services.source_ingestion.feature_catalogue import read_feature_series
+
+    observed = feed._read_observations(feed._partitions(root, "tw_institutional_flow"), "tw_institutional_flows")
+    assert {feed._canonical(key.partition("\x00")[2]) for key in observed} == {"2330.TW"}
+    return {name: [o["value"] for o in read_feature_series(
+        observed[f"{name}_net_shares\x002330.TWSE"], "tw_institutional_flows", f"{name}_net_shares",
+        decision_time=f"{day}T{clock}+08:00")] for name in ("foreign", "trust", "dealer")}
+
+
+NOTHING = {"foreign": [], "trust": [], "dealer": []}
+PUBLISHED = {"foreign": [6500000.0], "trust": [900000.0], "dealer": [-450000.0]}
+
+
+@pytest.mark.parametrize("stored", ["2026-11-10T12:00:00Z", "2026-11-10T20:00:00+08:00", None, "2026-11-10"])
+def test_collector_t86_is_hidden_until_its_stored_2000_publication(tmp_path, stored):
+    _write_flow(tmp_path, "run-1.jsonl", _collector_t86(), ingest_time="2026-11-11T12:00:00Z",
+                event_time="2026-11-10T08:30:00Z", **({"available_time": stored} if stored else {}))
+    for clock in ("18:00:00", "19:59:00", "19:59:59"):
+        assert _flow_at(tmp_path, clock) == NOTHING
+    assert _flow_at(tmp_path, "20:00:00") == PUBLISHED
+
+
+def test_collector_t86_capture_time_is_kept_and_a_corrected_version_is_read_beside_it(tmp_path):
+    old = {"available_time": "2026-12-01T12:00:00Z", "ingest_time": "2026-12-01T12:05:00Z",
+           "event_time": "2026-11-10T08:30:00Z"}
+    _write_flow(tmp_path, "run-1.jsonl", _collector_t86(), **old)
+    assert _flow_at(tmp_path, "20:00:00") == NOTHING  # stored as fetched weeks later: not back-dated to the default
+    assert _flow_at(tmp_path, "20:00:00", day="2026-12-01") == PUBLISHED
+    _write_flow(tmp_path, "available-time-v2.x.jsonl", _collector_t86(),
+                **{**old, "available_time": "2026-11-10T12:00:00Z"})
+    assert _flow_at(tmp_path, "19:59:59") == NOTHING
+    assert _flow_at(tmp_path, "20:00:00") == PUBLISHED
+    assert _flow_at(tmp_path, "20:00:00", day="2026-12-01") == PUBLISHED  # one value per day, not one per version
+
+
+def test_official_institutional_row_without_a_stored_clock_keeps_its_1800_boundary(tmp_path):
+    _write_flow(tmp_path, "run-1.jsonl", {
+        "dataset": "tw_institutional_flow", "date": "2026-11-10", "symbol": "2330", "symbol_canonical": "2330.TWSE",
+        "venue": "TWSE", "foreign_net": 6500000, "investment_trust_net": 900000, "dealer_net": -450000,
+        "available_time": "2026-11-10"}, available_time="2026-11-10T07:00:00Z", ingest_time="2026-11-10T07:00:00Z")
+    assert _flow_at(tmp_path, "17:59:59") == NOTHING
+    assert _flow_at(tmp_path, "18:00:00") == PUBLISHED
+
+
+# --- SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222-DEV-3: per-symbol institutional flows in the market -------
+
+FOREIGN = [{"name": "foreign", "dataset": "tw_institutional_flows", "field": "foreign_net_shares"}]
+TPEX_FOREIGN = [{**FOREIGN[0], "name": "otc", "dataset": "tpex_institutional_flows"}]
+
+
+def _flow(root, day, value, *, symbol="2330", exchange="TWSE", run="run-1", available=None, ingest=None, part=None, **row):
+    """Append one collector row; ``part`` is a partition other than the trade date."""
+    nrow = {**_collector_t86(day), "symbol": symbol, "exchange": exchange, "foreign_net_shares": value, **row}
+    available = available or f"{day}T12:00:00Z"
+    path = root / "normalized" / "tw_institutional_flow" / f"date={part or day}" / f"{run}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"metadata": {"symbol": symbol, "available_time": available,
+                                              "ingest_time": ingest or available, "normalized_row": nrow}}) + "\n")
+    return path
+
+
+def _unreadable(root, day, dataset="tw_institutional_flow"):
+    """A file that raises as soon as anything reads it."""
+    path = root / "normalized" / dataset / f"date={day}" / "unreadable.jsonl.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"not gzip")
+    return path
+
+
+def _served(root, symbol="2330.TW", inputs=FOREIGN, symbols=None, **kw):
+    market = feed.build_candidate_pool_market(root, inputs, symbols=symbols or [symbol], **kw)
+    return [(r["event_time"], r["available_time"], r["value"])
+            for r in market["symbols"][symbol]["features"][inputs[0]["name"]]]
+
+
+def test_real_collector_rows_reach_the_market_from_2000_and_the_two_markets_do_not_mix(tmp_path):
+    """The recorded T86 row through the real adapter and writer, with TPEx rows of the same code beside it."""
+    from services.registry.factor_rule import _latest_visible_versions
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.tests import test_collector_bundle_connector as fixtures
+
+    day, source = "2026-11-11", "collector-tw-twse-t86"  # the fixture's fetch time is 20:00 Taipei of this day
+    files, entry = fixtures._intake_bundle(source, 3, "tw_institutional_flow", "TWSE", day)
+    adapter = CollectorBundleAdapter(
+        connector_id=source, source_id=source, source_type="market", dataset="tw_institutional_flow",
+        attribution_required=True, raw_root=str(tmp_path / "raw"), transport=fixtures.FakeTransport(
+            {**files, "bundles/index.json": json.dumps({"bundles": [entry]}).encode()}))
+    MarketDataStorageWriter(tmp_path).write_run(connector=adapter.connector(), result=SimpleNamespace(
+        records=list(adapter.pull().records), run=SimpleNamespace(ingest_run_id="run-real")))
+    assert [p.parent.name for p in feed._partitions(tmp_path, "tw_institutional_flows")] == [f"date={day}"]
+    _flow(tmp_path, day, 7, symbol="10000", exchange="TPEX", run="run-tpex")
+    _write(tmp_path, [_row(s, day, 10) for s in ("10000.TW", "10001.TW", "10000.TWO")])
+
+    inputs = INPUTS + FOREIGN + TPEX_FOREIGN
+    market = feed.build_candidate_pool_market(tmp_path, inputs, symbols=["10000.TWSE", "10000.TWO"])
+    _market(market)  # the registry's validator accepts it
+    assert market["source_refs"][1:] == ["normalized/tw_institutional_flow"]
+    row = {"event_time": day, "available_time": f"{day}T12:00:00Z"}
+    assert market["symbols"]["10000.TW"]["features"] == {"foreign": [{**row, "value": 6500000.0}]}
+    assert market["symbols"]["10000.TWO"]["features"] == {"foreign": [{**row, "value": 7.0}],
+                                                          "otc": [{**row, "value": 7.0}]}
+    assert "features" not in market["symbols"]["10001.TW"]  # not requested; its bars are still there
+    series = market["symbols"]["10000.TW"]["features"]["foreign"]
+    for clock, visible in (("19:59:59", 0), ("20:00:00", 1)):
+        assert len(_latest_visible_versions(
+            series, availability_lag_days=0, decision_time=f"{day}T{clock}+08:00")) == visible
+    # The TPEx dataset has nothing for a TWSE symbol.
+    with pytest.raises(feed.CandidatePoolMarketNeedsData) as err:
+        feed.build_candidate_pool_market(tmp_path, TPEX_FOREIGN, symbols=["10000.TW"])
+    assert err.value.dataset == "tpex_institutional_flows"
+
+
+@pytest.mark.parametrize("dataset", ["tw_institutional_flows", "tpex_institutional_flows"])
+def test_flows_without_symbols_are_needs_data_before_a_flow_file_is_read(tmp_path, dataset):
+    _write(tmp_path, [_row("2330.TW", "2026-11-10", 10)])
+    _unreadable(tmp_path, "2026-11-10")
+    inputs = [{**FOREIGN[0], "dataset": dataset}]
+    for symbols in (None, []):
+        with pytest.raises(feed.CandidatePoolMarketNeedsData, match="symbols") as err:
+            feed.build_candidate_pool_market(tmp_path, inputs, symbols=symbols)
+        assert err.value.dataset == dataset
+    with pytest.raises(OSError):  # the file really is unreadable
+        feed.build_candidate_pool_market(tmp_path, inputs, symbols=["2330.TW"])
+
+
+def test_endpoint_symbols_contract(tmp_path):
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(SimpleNamespace(MARKET_DATA_STORAGE_ROOT=tmp_path)))
+    client = TestClient(app)
+    _write(tmp_path, [_row(f"{1101 + i}.TW", "2026-11-10", 10) for i in range(61)])
+    for i in range(61):
+        _flow(tmp_path, "2026-11-10", i, symbol=str(1101 + i))
+
+    def post(inputs=FOREIGN, **body):
+        return client.post("/api/source-ingest/candidate-pool-market", json={"inputs": inputs, **body})
+
+    missing = post()
+    assert missing.status_code == 404 and missing.json()["detail"]["code"] == "needs_data"
+    assert missing.json()["detail"]["dataset"] == "tw_institutional_flows"
+    sixty = [f"{1101 + i}.TW" for i in range(60)]
+    # 61 distinct are refused; 60 written in several spellings and repeated are 60.
+    for bad in (sixty + ["1161.TW"], ["2330"], ["2330.HK"], [2330], [None], "2330.TW", {"2330.TW": 1}):
+        refused = post(symbols=bad)
+        assert refused.status_code == 422 and refused.json()["detail"]["code"] == "invalid_symbols", bad
+    ok = post(symbols=sixty + ["1101.TWSE", " 1102.tw ", "1103.TW"])
+    assert ok.status_code == 200
+    symbols = ok.json()["symbols"]
+    assert len(symbols) == 61 and {s for s, p in symbols.items() if "features" in p} == set(sixty)
+    # Without a flow dataset symbols are not needed and change nothing.
+    assert post(INPUTS).json() == post(INPUTS, symbols=["1101.TW"]).json()
+    assert not any("features" in p for p in post(INPUTS).json()["symbols"].values())
+
+
+def test_only_the_newest_504_sessions_are_opened(tmp_path):
+    from datetime import date, timedelta
+
+    days = [(date(2024, 1, 1) + timedelta(days=i)).isoformat() for i in range(506)]
+    sessions, later = days[:505], days[505]
+    _write(tmp_path, [_row("2330.TW", d, 10) for d in sessions])
+    for i, day in enumerate(sessions[1:]):
+        _flow(tmp_path, day, i)
+    _unreadable(tmp_path, sessions[0])  # session 505 from the end
+    _unreadable(tmp_path, later)  # after the calendar this market covers
+    served = _served(tmp_path)
+    assert [d for d, _, _ in served] == sessions[1:] and len(served) == 504
+    _unreadable(tmp_path, sessions[1])  # the oldest session of the window is opened
+    with pytest.raises(OSError):
+        _served(tmp_path)
+
+
+def test_a_partition_that_is_not_the_trade_date_is_read_by_its_rows(tmp_path):
+    """The writer falls back to the event or available date when a record states no trade date in its metadata."""
+    from services.source_ingestion.connectors import SourceConnector, SourceRecord
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    _write(tmp_path, [_row("2330.TW", d, 10) for d in ("2026-11-05", "2026-11-06", "2026-11-10")])
+    connector = SourceConnector(connector_id="c", source_type="market", provider="c", license_scope="internal", metadata={})
+    captured = "2026-11-08T12:00:00Z"  # a Sunday between two sessions
+    MarketDataStorageWriter(tmp_path).write_run(connector=connector, result=SimpleNamespace(
+        run=SimpleNamespace(ingest_run_id="run-old"), records=[SourceRecord(
+            source_id=f"old-{day}", connector_id="c", source_type="market", title="t", content_ref="r",
+            metadata={"dataset": "tw_institutional_flow", "event_time": captured, "available_time": captured,
+                      "ingest_time": captured, "normalized_row": _collector_t86(day)})
+            for day in ("2026-11-04", "2026-11-06")]))
+    assert [p.parent.name for p in feed._partitions(tmp_path, "tw_institutional_flows")] == ["date=2026-11-08"]
+    # The row's own trade date decides: 11-06 is served, 11-04 is outside the window.
+    assert _served(tmp_path) == [("2026-11-06", captured, 6500000.0)]
+    # A capture after the last session is needed only by a market whose calendar covers it.
+    _flow(tmp_path, "2026-11-10", 5, part="2026-11-11", available="2026-11-11T12:00:00Z")
+    assert [d for d, _, _ in _served(tmp_path)] == ["2026-11-06"]
+    assert [d for d, _, _ in _served(tmp_path, decision_day="2026-11-11")] == ["2026-11-06", "2026-11-10"]
+
+
+def test_other_symbols_are_skipped_before_parsing_and_no_spelling_is_lost(tmp_path):
+    day = "2026-11-10"
+    _write(tmp_path, [_row(s, day, 10) for s in ("2330.TW", "00631L.TW")])
+    path = _flow(tmp_path, day, 1)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"metadata": {"symbol": "12330", "normalized_row": {"symbol": "12330", not json\n')
+    _flow(tmp_path, day, 2, symbol="00631l")
+    assert _served(tmp_path) == [(day, f"{day}T12:00:00Z", 1.0)]
+    assert _served(tmp_path, "00631L.TW") == [(day, f"{day}T12:00:00Z", 2.0)]
+
+    base = json.loads(path.read_text(encoding="utf-8").splitlines()[0])["metadata"]
+    row = {k: v for k, v in base["normalized_row"].items() if k != "symbol"}
+    spellings = [
+        json.dumps({"metadata": {**base, "symbol": s, "normalized_row": {**row, **n}}}, separators=sep)
+        for s, n in (("2330", {"symbol": "2330"}), ("2330.TW", {"symbol_canonical": "2330.TW"}), (2330, {"symbol": 2330}),
+                     (" 2330 ", {"symbol": " 2330 "}), (None, {"symbol": "2330", "symbol_canonical": "2330.twse"}))
+        for sep in ((",", ":"), (" , ", " : "))]
+    spellings.append(spellings[0].replace('"2330"', '"\\u0032330"'))
+    for text in spellings:
+        path.write_text(text + "\n", encoding="utf-8")
+        feed._FLOW_CACHE.clear()
+        assert _served(tmp_path) == [(day, f"{day}T12:00:00Z", 1.0)], text
+
+
+def test_equal_copies_merge_to_the_earliest_time_and_revisions_keep_their_order(tmp_path):
+    day = "2026-11-10"
+    _write(tmp_path, [_row("2330.TW", day, 10)])
+    _flow(tmp_path, day, 1, run="run-1", available="2026-12-01T12:00:00Z")  # the old copy: its fetch time
+    _flow(tmp_path, day, 1, run="available-time-v2.x", available=f"{day}T12:00:00Z", ingest="2026-12-01T12:00:00Z")
+    assert _served(tmp_path) == [(day, f"{day}T12:00:00Z", 1.0)]
+    _flow(tmp_path, day, 2, run="run-0", available="2026-12-02T12:00:00Z")
+    _flow(tmp_path, day, 2, run="run-3", available="2026-12-03T12:00:00Z")
+    _flow(tmp_path, day, 1, run="run-2", available="2026-12-04T12:00:00Z")  # changed back
+    assert _served(tmp_path) == [(day, f"{day}T12:00:00Z", 1.0), (day, "2026-12-02T12:00:00Z", 2.0),
+                                 (day, "2026-12-04T12:00:00Z", 1.0)]
+
+
+def test_no_flow_value_is_visible_before_2000_or_before_its_stored_time(tmp_path):
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    _write(tmp_path, [_row("2330.TW", d, 10) for d in days])
+    official = {"dataset": "tw_institutional_flow", "symbol": "2330", "symbol_canonical": "2330.TWSE", "venue": "TWSE",
+                "foreign_net": 1}
+    # 18:00 is what the official adapter stores for a T86 row whose source gave no time.
+    _write_flow(tmp_path, "a.jsonl", {**official, "date": days[0], "available_time": f"{days[0]}T10:00:00Z"},
+                day=days[0], ingest_time=f"{days[0]}T10:00:00Z")
+    _write_flow(tmp_path, "a.jsonl", {**official, "date": days[1], "available_time": f"{days[1]}T12:00:00.500000Z"},
+                day=days[1], ingest_time=f"{days[1]}T12:00:01Z")
+    # Two versions seen before 20:00: both become visible at 20:00 and the later one is the current value.
+    _flow(tmp_path, days[2], 9, run="run-1", available=f"{days[2]}T10:30:00Z")
+    _flow(tmp_path, days[2], 3, run="run-0", available=f"{days[2]}T11:00:00Z")
+    assert _served(tmp_path) == [
+        (days[0], f"{days[0]}T12:00:00Z", 1.0), (days[1], f"{days[1]}T12:00:00.500000Z", 1.0),
+        (days[2], f"{days[2]}T12:00:00Z", 9.0), (days[2], f"{days[2]}T12:00:00Z", 3.0)]
+
+
+def test_flow_cache_is_per_symbols_follows_new_files_and_stays_bounded(tmp_path, monkeypatch):
+    days = ["2026-11-09", "2026-11-10"]
+    names = ["2330", "2317", "2454"]
+    _write(tmp_path, [_row(f"{s}.TW", d, 10) for s in names for d in days])
+    for i, symbol in enumerate(names):
+        for day in days:
+            _flow(tmp_path, day, i, symbol=symbol)
+    reads = []
+    real = feed._read_flow_series
+    monkeypatch.setattr(feed, "_read_flow_series", lambda *a: reads.append(a[2]) or real(*a))
+    assert [_served(tmp_path, f"{s}.TW")[0][2] for s in names] == [0.0, 1.0, 2.0] and len(reads) == 3
+    both = feed.build_candidate_pool_market(tmp_path, FOREIGN, symbols=["2317.TW", "2330.TWSE", "2330.TW"])
+    assert {s for s, p in both["symbols"].items() if "features" in p} == {"2330.TW", "2317.TW"}
+    # The same set in another order and spelling is a hit; the bars are the one cached copy.
+    again = feed.build_candidate_pool_market(tmp_path, FOREIGN, symbols=["2330.tw", "2317.TWSE"])
+    assert again == both and len(reads) == 4
+    assert again["symbols"]["2454.TW"] is both["symbols"]["2454.TW"]
+    assert "features" not in feed.build_candidate_pool_market(tmp_path, [])["symbols"]["2330.TW"]
+    _flow(tmp_path, days[1], 50, run="run-2", available="2026-11-20T12:00:00Z")
+    assert _served(tmp_path)[-1][2] == 50.0
+
+    # The bound counts stored values: old entries leave first, and a result above it is served but not kept.
+    feed._FLOW_CACHE.clear()
+    monkeypatch.setattr(feed, "_FLOW_CACHE_MAX_VALUES", 5)
+    for symbol in ("2317.TW", "2454.TW", "2330.TW"):  # 2, 2 and 3 values
+        _served(tmp_path, symbol)
+    assert [key[3] for key in feed._FLOW_CACHE] == [("2454.TW",), ("2330.TW",)]
+    assert len(_served(tmp_path, symbols=[f"{s}.TW" for s in names])) == 3
+    assert [key[3] for key in feed._FLOW_CACHE] == [("2454.TW",), ("2330.TW",)]

@@ -669,6 +669,11 @@ interface ObservedLlmRuntime {
   tools: ObservedToolRuntime[];
 }
 
+interface LlmOutputEvent {
+  runId?: string;
+  assistantTexts?: string[];
+}
+
 interface AgentTool {
   name: string;
   label: string;
@@ -694,6 +699,11 @@ export interface PluginApi {
   on(
     name: "llm_input",
     handler: (event: LlmInputEvent, ctx: LlmInputContext) => Promise<void> | void,
+    options?: { priority?: number },
+  ): void;
+  on(
+    name: "llm_output",
+    handler: (event: LlmOutputEvent, ctx: LlmInputContext) => Promise<void> | void,
     options?: { priority?: number },
   ): void;
   on(
@@ -746,6 +756,18 @@ function extractSpawnCorrelationToken(label: unknown): string {
   const matches = [...label.matchAll(SPAWN_CORRELATION_LABEL_RE)];
   if (matches.length !== 1) return "";
   return (matches[0]?.[1] ?? "").trim();
+}
+
+/**
+ * The artifact a child's answer names, when it labels exactly one artifact_id and one checksum. It is an
+ * untrusted claim: the broker counts it only after the parent's owner read returns the same checksum.
+ */
+export function claimedArtifact(text: string): { artifact_id: string; checksum: string } | undefined {
+  const values = (pattern: RegExp) => [...new Set([...text.matchAll(pattern)].map((m) => m[1] ?? ""))];
+  const ids = values(/\bartifact_id\b["'`*]*\s*[:=]\s*["'`*]*([A-Za-z0-9_](?:[\w.:\/-]{0,198}\w)?)/g);
+  const sums = values(/\bchecksum\b["'`*]*\s*[:=]\s*["'`*]*((?:sha256:)?[0-9a-f]{64})\b/g);
+  const [artifact_id, checksum] = [ids[0], sums[0]];
+  return ids.length === 1 && sums.length === 1 && artifact_id && checksum ? { artifact_id, checksum } : undefined;
 }
 
 function asPlainRecord(value: unknown): Json | null {
@@ -830,6 +852,8 @@ export function createPlugin(deps: PluginDeps = {}) {
   const observedPersonaSessionKeys = new Set<string>();
   const pendingSpawnsByToken = new Map<string, PendingPersonaSpawn>();
   const pendingSpawnsByToolCallId = new Map<string, PendingPersonaSpawn>();
+  // Child run id -> artifact named by the child's latest answer, sent with its subagent_ended.
+  const childArtifacts = new Map<string, { artifact_id: string; checksum: string }>();
   const personaSessions = new Map<
     string,
     {
@@ -1193,6 +1217,27 @@ export function createPlugin(deps: PluginDeps = {}) {
       );
 
       api.on(
+        "llm_output",
+        (event, ctx) => {
+          const runId = typeof event?.runId === "string" ? event.runId.trim() : "";
+          const sessionKey = typeof ctx?.sessionKey === "string" ? ctx.sessionKey.trim() : "";
+          const scope = sessionOnlyScopeKey(sessionKey);
+          // Only a child session whose spawn the broker correlated; ordinary answers are never read.
+          if (!runId || !scope || !sessionKey.includes(":subagent:") || !observedPersonaSessionKeys.has(scope)) return;
+          childArtifacts.delete(runId);
+          const claim = claimedArtifact((event.assistantTexts ?? []).at(-1) ?? "");
+          if (!claim) return;
+          childArtifacts.set(runId, claim);
+          while (childArtifacts.size > PERSONA_SESSION_CACHE_MAX) {
+            const oldest = childArtifacts.keys().next().value;
+            if (oldest === undefined) break;
+            childArtifacts.delete(oldest);
+          }
+        },
+        { priority: 100 },
+      );
+
+      api.on(
         "after_tool_call",
         async (event, ctx) => {
           if (event?.toolName !== "sessions_spawn") {
@@ -1378,6 +1423,8 @@ export function createPlugin(deps: PluginDeps = {}) {
             ...(reason ? { reason } : {}),
             ...(errorText ? { error: errorText } : {}),
             ...(endedAt !== undefined ? { ended_at: endedAt } : {}),
+            // Kept after sending, so a replayed subagent_ended is the same announce.
+            ...childArtifacts.get(runId),
           };
           try {
             await post("child-announce", body, config.authorizeTimeoutMs);

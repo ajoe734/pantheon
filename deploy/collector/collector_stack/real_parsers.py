@@ -137,6 +137,68 @@ def _payload_confirms_no_data(payload: Mapping[str, Any]) -> bool:
     return not payload.get("data")
 
 
+class TpexInstitutionalParseError(ValueError):
+    """The TPEx daily three-institution page is not the known official page for the date."""
+
+
+# The JSON page repeats the same three headers for every investor group, so a column is known only by
+# its position. Group order as printed in the page's own CSV and HTML headers (read 2026-12-22).
+TPEX_INSTITUTIONAL_GROUPS = (
+    "外資及陸資(不含外資自營商)", "外資自營商", "外資及陸資", "投信", "自營商(自行買賣)", "自營商(避險)", "自營商",
+)
+TPEX_INSTITUTIONAL_FIELDS = (
+    ["代號", "名稱"] + ["買進股數", "賣出股數", "買賣超股數"] * len(TPEX_INSTITUTIONAL_GROUPS) + ["三大法人買賣超股數合計"]
+)
+_TPEX_SHARES = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)")
+
+
+def tpex_institutional_table(payload: Any) -> tuple[list[str], list[list[str]]]:
+    """Return ``(dates printed on the page, rows)`` after checking the exact official layout.
+
+    An official empty page gives no rows. Any other shape raises, including the older 17-column layout (seen for 2017-06-01).
+    """
+    def fail(reason: str) -> TpexInstitutionalParseError:
+        return TpexInstitutionalParseError(f"TPEx institutional page: {reason}")
+
+    if not isinstance(payload, Mapping) or str(payload.get("stat") or "").lower() != "ok":
+        raise fail("stat is not ok")
+    tables = payload.get("tables")
+    if not isinstance(tables, list) or not all(isinstance(t, Mapping) for t in tables):
+        raise fail("missing tables")
+    tables = [t for t in tables if t]  # the official page carries one trailing empty object
+    if len(tables) != 1:
+        raise fail(f"expected one table, got {len(tables)}")
+    table = tables[0]
+    if table.get("fields") != TPEX_INSTITUTIONAL_FIELDS:
+        raise fail("column headers changed")
+    dates, rows = [payload.get("date"), table.get("date")], table.get("data")
+    if not all(isinstance(d, str) and d for d in dates):
+        raise fail("missing page date")
+    if not isinstance(rows, list) or table.get("totalCount") != len(rows):
+        raise fail("row count differs from totalCount")
+    if not rows and not _payload_confirms_no_data(payload):
+        raise fail("empty page without an official no-data answer")
+    seen: set[str] = set()
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != len(TPEX_INSTITUTIONAL_FIELDS)
+                or not all(isinstance(c, str) for c in row)):
+            raise fail("row shape changed")
+        symbol = row[0].strip()
+        if not re.fullmatch(r"[0-9A-Za-z]{4,6}", symbol) or symbol in seen:
+            raise fail(f"invalid or repeated symbol {row[0]!r}")
+        seen.add(symbol)
+        if not all(_TPEX_SHARES.fullmatch(c.strip()) for c in row[2:]):
+            raise fail(f"{symbol} has a missing or non-integer share count")
+        v = [int(c.replace(",", "")) for c in row[2:]]
+        nets = v[2:21:3]
+        # With identical headers, only the page's own sums reveal moved columns. The page note states
+        # that foreign-dealer shares are excluded from the three-institution total.
+        if (any(v[i] - v[i + 1] != v[i + 2] for i in range(0, 21, 3)) or nets[0] + nets[1] != nets[2]
+                or nets[4] + nets[5] != nets[6] or nets[0] + nets[3] + nets[6] != v[21]):
+            raise fail(f"{symbol} columns do not add up")
+    return dates, rows
+
+
 def corporate_action_table(payload: dict, venue: str) -> tuple[list[str], list[list]]:
     # Reuse the exchange no-data rule, restricted to the exact recorded TWSE
     # answer. Its stat-only shape is distinct from an ordinary empty table.
