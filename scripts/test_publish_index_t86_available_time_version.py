@@ -1,6 +1,7 @@
 """SOURCE-INDEX-T86-AVAILABLE-TIME-VERSION-20261222: corrected index and T86 publication times as new files."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -324,22 +325,77 @@ def test_t86_rows_are_hidden_before_2000_taipei_and_visible_from_2000_after_the_
     assert not [o for o in observations if "institutional" in o["dataset"]]
 
 
-def test_candidate_pool_market_does_not_find_the_t86_rows_under_the_catalogue_name(hosted_shape):
-    """Not a success: the pool builder looks in normalized/tw_institutional_flows, the rows are in tw_institutional_flow.
+def test_candidate_pool_market_serves_corrected_t86_rows_from_2000_taipei_of_their_day(hosted_shape):
+    """build_candidate_pool_market with symbols (PR #9184), read with the screen's own point-in-time rule."""
+    from services.registry.factor_rule import _latest_visible_versions
 
-    It reports needs_data, so nothing is served early. Replace this test when the builder maps the name.
-    """
     root, _ = hosted_shape
+    codes = sorted({r["metadata"]["normalized_row"]["symbol"] for p in feed._partitions(root, T86)
+                    for r in feed._iter_normalized_rows(p)})[:feed.MAX_FLOW_SYMBOLS]
+    symbols = [f"{code}.TW" for code in codes]
+    for day in T86_DAYS:
+        path = root / "normalized" / "tw_price_daily" / f"date={day}" / "run-p.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps({"dataset": "tw_price_daily", "metadata": {"normalized_row": {
+            "date": day, "symbol_canonical": symbol, "close": 1000.0, "volume": 1,
+            "available_time": f"{day}T06:30:00Z"}}}) + "\n" for symbol in symbols))
+    inputs = [{"name": f, "dataset": "tw_institutional_flows", "field": f}
+              for f in ("foreign_net_shares", "trust_net_shares", "dealer_net_shares")]
+
+    def market():
+        feed._CACHE.clear()
+        feed._FLOW_CACHE.clear()
+        return feed.build_candidate_pool_market(root, inputs, symbols=symbols)["symbols"]
+
+    def visible(served, decision: str) -> set[int]:
+        return {len(_latest_visible_versions(served[s]["features"][i["name"]], availability_lag_days=0,
+                                             decision_time=decision)) for s in symbols for i in inputs}
+
+    old, now = market(), "2027-01-01T00:00:00Z"
+    assert visible(old, "2026-11-11T11:59:59Z") == {0} and visible(old, now) == {2}
     apply(root)
-    bar = {"date": "2024-11-13", "symbol_canonical": "2330.TW", "close": 1000.0, "volume": 1,
-           "available_time": "2024-11-13T06:30:00Z"}
-    path = root / "normalized" / "tw_price_daily" / "date=2024-11-13" / "run-p.jsonl"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"dataset": "tw_price_daily", "metadata": {"normalized_row": bar}}) + "\n")
-    assert feed._partitions(root, T86)
-    with pytest.raises(feed.CandidatePoolMarketNeedsData, match="tw_institutional_flows has no stored partitions"):
-        feed.build_candidate_pool_market(
-            root, [{"name": "foreign", "dataset": "tw_institutional_flows", "field": "foreign_net_shares"}])
+    new = market()
+    for n, day in enumerate(T86_DAYS):
+        assert visible(new, f"{day}T19:59:59+08:00") == {n}
+        assert visible(new, f"{day}T20:00:00+08:00") == {n + 1}
+    # Both versions are stored: one row per day is served, with the old value and the corrected time.
+    for symbol in symbols:
+        for i in inputs:
+            before, after = (m[symbol]["features"][i["name"]] for m in (old, new))
+            assert [(r["event_time"], r["value"]) for r in after] == [(r["event_time"], r["value"]) for r in before]
+            assert [r["available_time"] for r in after] == [f"{day}T12:00:00Z" for day in T86_DAYS]
+    with pytest.raises(feed.CandidatePoolMarketNeedsData, match="symbols"):  # what a caller without symbols gets
+        feed.build_candidate_pool_market(root, inputs)
+
+
+def test_flow_read_estimate_counts_uncompressed_bytes_of_the_builder_window(tmp_path, monkeypatch):
+    monkeypatch.setattr(pv, "MAX_BARS_PER_SYMBOL", 2)
+    monkeypatch.setattr(pv, "FLOW_READ_MS_PER_MB", 1e6)  # 1 ms per byte, so small files show
+    for day in ("2025-01-02", "2025-01-03", "2025-01-04", "2025-01-06"):  # the 4th is a Saturday
+        write(tmp_path, [line(T86, day, entity=s) for s in ("1101", "1102")])
+    write(tmp_path, [line(INDEX, "2025-01-06")])
+    dry = pv.publish(tmp_path, **RANGE)
+    base = tmp_path / "normalized" / T86
+    held = sum((base / f"date={d}" / "run-a.jsonl").stat().st_size for d in ("2025-01-03", "2025-01-06"))
+    estimate = dry["t86_flow_read_estimate"]
+    assert (estimate["window_from"], estimate["window_to"], estimate["window_partitions"]) == (
+        "2025-01-03", "2025-01-06", 2)
+    assert (estimate["files_now"], estimate["files_added"], estimate["uncompressed_bytes_now"]) == (2, 2, held)
+    report = apply(tmp_path)
+    assert report["t86_flow_read_estimate"] == estimate  # the write reports the numbers of its dry run
+    assert pv.publish(tmp_path, **RANGE, datasets=[INDEX])["t86_flow_read_estimate"] is None
+    for dataset in pv.DATASETS:
+        block = report["datasets"][dataset]
+        added = [p for p in new_files(tmp_path) if p.parent.parent.name == dataset]
+        assert block["bytes_to_write"] == sum(p.stat().st_size for p in added)
+        assert block["uncompressed_bytes_to_write"] == sum(len(gzip.decompress(p.read_bytes())) for p in added)
+    extra = sum(len(gzip.decompress(p.read_bytes())) for d in ("2025-01-03", "2025-01-06")
+                for p in (base / f"date={d}").glob(pv.VERSION + ".*"))
+    assert estimate["uncompressed_bytes_added"] == extra
+    assert estimate["seconds_after"] == pytest.approx((held + extra) / 1000, abs=0.06)
+    second = pv.publish(tmp_path, **RANGE)["t86_flow_read_estimate"]  # the new files are in the window now
+    assert (second["files_now"], second["files_added"]) == (4, 0)
+    assert second["uncompressed_bytes_now"] == held + extra
 
 
 def test_keyed_reader_mode_keeps_the_capture_time(hosted_shape, monkeypatch):

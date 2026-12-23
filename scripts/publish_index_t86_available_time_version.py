@@ -29,6 +29,11 @@ files, and of the raw run files when the normalized ones do not hold it. Every r
 
 The keyed store (``keyed/<dataset>``) keeps one generation per day and deletes the old one, so it is never written
 here: ``keyed_rows_late`` counts its rows that keep the capture time (read only with PANTHEON_KEYED_DATASET_READER=keyed).
+
+``bytes_to_write`` is what the new files add on disk to ``normalized/<dataset>``. They are gzip and the collector's
+run files are not, so ``uncompressed_bytes_to_write`` is given too: the pool builder scans every uncompressed byte of
+the T86 files of its window. ``t86_flow_read_estimate`` applies the hosted cost of that scan to the window as it is
+now and with the new files. It is an estimate: the scan is not run here, and the extra time to decompress is not in it.
 """
 
 from __future__ import annotations
@@ -50,6 +55,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from services.source_ingestion.candidate_pool_market_feed import MAX_BARS_PER_SYMBOL  # noqa: E402
 from services.source_ingestion.connectors.collector_bundle import (  # noqa: E402
     PUBLICATION_DATASET_OF_SOURCE,
     publication_available_time,
@@ -75,6 +81,9 @@ VALUE_FIELDS = {
 ENTITY_FIELDS = {"tw_index_daily": ("series_id", "index_name"), "tw_institutional_flow": ("symbol",)}
 COUNTS = ("rows_to_change", "rows_already_correct", "rows_without_retained_copy", "rows_without_valid_publication",
           "rows_with_value_conflict", "rows_before_publication")
+# Hosted read of 60 symbols on 2026-12-22 (PR #9184, comment 7972490083): 28.4 s for 2,646 MB of plain run files.
+FLOW_READ_MS_PER_MB = 10.7
+FLOW_READ_CALLER_TIMEOUT_SECONDS = 30  # CANDIDATE_POOL_TIMEOUT_SECONDS in lean_runtime/pool_market_inputs.py
 
 
 def _time(value: Any) -> datetime | None:
@@ -210,10 +219,11 @@ def corrected_row(item: _Copy) -> dict[str, Any]:
     return row
 
 
-def _encode(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bytes]:
+def _encode(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bytes, int]:
+    """(file name, gzip content, uncompressed size)."""
     payload = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
                       for r in rows).encode("utf-8")
-    return f"{VERSION}.{hashlib.sha256(payload).hexdigest()[:16]}.jsonl.gz", gzip.compress(payload, mtime=0)
+    return f"{VERSION}.{hashlib.sha256(payload).hexdigest()[:16]}.jsonl.gz", gzip.compress(payload, mtime=0), len(payload)
 
 
 def _create(directory: Path, name: str, data: bytes) -> Path:
@@ -249,6 +259,41 @@ def _keyed_rows(root: Path, dataset: str, day: str) -> dict[tuple[str, str], boo
     return out
 
 
+def _uncompressed_size(path: Path) -> int:
+    """Bytes a reader scans; for gzip the length its last member states, without decompressing."""
+    if path.suffix != ".gz":
+        return path.stat().st_size
+    with path.open("rb") as handle:
+        handle.seek(-4, os.SEEK_END)
+        return int.from_bytes(handle.read(4), "little")
+
+
+def _flow_window(root: Path) -> dict[str, dict[str, int]]:
+    """T86 files and uncompressed bytes of each partition the pool builder reads: its newest weekday partitions."""
+    names = (d.name[5:] for d in (root / "normalized" / "tw_institutional_flow").glob("date=*"))
+    days = sorted(d for d in names if _run_files(root / "normalized" / "tw_institutional_flow" / f"date={d}")
+                  and date.fromisoformat(d).weekday() < 5)[-MAX_BARS_PER_SYMBOL:]
+    out = {}
+    for day in days:
+        paths = _run_files(root / "normalized" / "tw_institutional_flow" / f"date={day}")
+        out[day] = {"files": len(paths), "bytes": sum(_uncompressed_size(p) for p in paths)}
+    return out
+
+
+def _flow_read_estimate(window: Mapping[str, Mapping[str, int]], days: Mapping[str, Any]) -> dict[str, Any]:
+    """``window`` is taken before anything is written, so a dry run and its write report the same numbers."""
+    added = [days[d]["uncompressed_bytes_to_write"] for d in window if "file" in days.get(d, {})]
+    now, extra = sum(w["bytes"] for w in window.values()), sum(added)
+    seconds = [round(size / 1e6 * FLOW_READ_MS_PER_MB / 1000, 1) for size in (now, extra, now + extra)]
+    return {
+        "window_from": min(window, default=None), "window_to": max(window, default=None),
+        "window_partitions": len(window), "files_now": sum(w["files"] for w in window.values()),
+        "files_added": len(added), "uncompressed_bytes_now": now, "uncompressed_bytes_added": extra,
+        "ms_per_mb": FLOW_READ_MS_PER_MB, "seconds_now": seconds[0], "seconds_added": seconds[1],
+        "seconds_after": seconds[2], "caller_timeout_seconds": FLOW_READ_CALLER_TIMEOUT_SECONDS,
+    }
+
+
 def _is_late(day: str, available: datetime | None) -> bool:
     return available is not None and available.date() > date.fromisoformat(day) + timedelta(days=LATE_DAYS)
 
@@ -266,7 +311,8 @@ def _dataset_report(root: Path, dataset: str, date_from: str, date_to: str, *, a
         **{name.replace("rows_", "days_", 1): 0 for name in COUNTS[2:]},
         "rows_examined": 0, **{name: 0 for name in COUNTS}, "retained_lines_read": 0, "lines_of_other_sources": 0,
         "rows_to_change_from_raw_copy": 0, "keyed_rows": 0, "keyed_rows_late": 0,
-        "old_available_time": None, "new_available_time": None, "bytes_to_write": 0, "max_day_bytes_to_write": 0,
+        "old_available_time": None, "new_available_time": None, "bytes_to_write": 0,
+        "uncompressed_bytes_to_write": 0, "max_day_bytes_to_write": 0,
         "files_written": 0, "bytes_written": 0, "old_files_hashed": 0, "old_files_changed": 0,
     }
     old_digest = hashlib.sha256()
@@ -313,11 +359,12 @@ def _dataset_report(root: Path, dataset: str, date_from: str, date_to: str, *, a
                 total[name.replace("rows_", "days_", 1)] += 1
         total["days_already_correct"] += sum(entry[n] for n in COUNTS) == entry["rows_already_correct"] > 0
         if rows:
-            name, data = _encode(rows)
+            name, data, plain = _encode(rows)
             total["days_to_change"] += 1
             total["bytes_to_write"] += len(data)
+            total["uncompressed_bytes_to_write"] += plain
             total["max_day_bytes_to_write"] = max(total["max_day_bytes_to_write"], len(data))
-            entry.update(file=name, bytes_to_write=len(data))
+            entry.update(file=name, bytes_to_write=len(data), uncompressed_bytes_to_write=plain)
             if apply:
                 if len(data) > write_left:
                     problems.append(f"{dataset} {day}: stopped, --max-write-bytes reached")
@@ -376,16 +423,19 @@ def publish(root: str | Path, *, date_from: str, date_to: str, datasets: Sequenc
     write_left = max_write_bytes or 0
     problems: list[str] = []
     out: dict[str, Any] = {}
+    window = _flow_window(root) if "tw_institutional_flow" in datasets else {}
     for dataset in datasets:
         out[dataset], write_left = _dataset_report(root, dataset, date_from, date_to, apply=apply,
                                                    write_left=write_left, problems=problems)
         if apply and any("--max-write-bytes" in p for p in problems):
             break
+    flow = out.get("tw_institutional_flow")
     return {
         "schema_version": REPORT_SCHEMA, "version": VERSION, "root": root.as_posix(), "apply": apply,
         "max_write_bytes": max_write_bytes, "from": date_from, "to": date_to, "datasets": out,
         "bytes_to_write": sum(d["bytes_to_write"] for d in out.values()),
         "bytes_written": sum(d["bytes_written"] for d in out.values()),
+        "t86_flow_read_estimate": _flow_read_estimate(window, flow["days"]) if flow else None,
         "count_only": {d: _count_only(root, d, date_from, date_to) for d in COUNT_ONLY_DATASETS},
         "late_means_days_after_trade_date": LATE_DAYS, "problems": problems,
         "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
