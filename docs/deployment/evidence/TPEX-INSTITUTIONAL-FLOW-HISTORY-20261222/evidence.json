@@ -5,7 +5,7 @@
   "reviewer": "Antigravity2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "9836a0bbe719e4bdf590106daf644c558faa30c6",
+  "base_commit": "d3546bb789f56775e5a4ce22ca8a923d262afd6f",
   "code_head": "f0c805631e0308764c69761c79c86ee0eb70f881",
   "hosted_reads": false,
   "hosted_writes": false,
@@ -126,9 +126,17 @@
     {
       "command": "python3 scripts/check_storage_manifest.py",
       "result": "passed, no failures"
+    },
+    {
+      "command": "After the merge of d3546bb789: deploy/collector/tests test_backfill, test_config_and_startup_guards, test_tpex_institutional_history",
+      "result": "183 passed"
+    },
+    {
+      "command": "After the merge of d3546bb789: services/source_ingestion/tests test_daily_bars_store, test_collector_bundle_connector",
+      "result": "269 passed, 1 skipped (private native RSS pack not provided)"
     }
   ],
-  "tests_note": "Local suites ran on the content of code_head. The later merges of origin/dev (#9193 problem register, #9192 evolution owner totals) touch none of this task's files. Existing assertions were not changed; three cases were added to the publication-time test.",
+  "tests_note": "Unless a row says otherwise, local suites ran on the content of code_head. The later merges of origin/dev (#9193 problem register, #9192 and #9195 evolution owner totals) touch none of this task's files. Existing assertions were not changed; three cases were added to the publication-time test.",
   "residual_findings": [
     "The collector's TWSE T86 spider (spiders.py) stores foreign_net_shares including foreign dealers, while the TPEx history and the official daily rows exclude them. The coordinator found foreign-dealer shares 0 on every T86 row checked, so the values are equal today.",
     "SD_STRATEGY_DISCOVERY_SOURCES_2026-11-10.md section 6.6 still names 14 archive sources; this source is the fifteenth. The file is not in this card and needs the operator.",
@@ -138,9 +146,23 @@
     "scripts/test_dev_remote_watchdog.py::test_runtime_pause_still_triggers_at_pause_after_launch still fails intermittently in CI (see ci)."
   ],
   "ci": {
-    "head": "e3c0ac2057b1f578b03a8ec9c51cff287824d608 (before the last dev merge)",
-    "run": 51233259956,
-    "result": "All checks except the review gate passed. Test sweep shard 1 failed once and passed when only the failed jobs were rerun.",
-    "first_failure": "scripts/test_dev_remote_watchdog.py::test_runtime_pause_still_triggers_at_pause_after_launch, exit 75 instead of 0. This PR does not touch that file; it passed 3 of 3 runs locally. Cause not investigated."
+    "scope": "Records of old heads only. They do not count for the head that contains this file; its run, attempt and result are in the handoff message.",
+    "old_heads": [
+      {
+        "head": "b65290d511768077a3b8de6a89ad9dee511d3b89",
+        "run": 51240580101,
+        "attempts": {
+          "1": "failed: Service suites (postgres), the image pull was refused with 'toomanyrequests: Data limit exceeded'",
+          "2": "failed: Service suites (postgres), services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds. This PR does not touch that file.",
+          "3": "success"
+        }
+      },
+      {
+        "head": "e3c0ac2057b1f578b03a8ec9c51cff287824d608",
+        "run": 51233259956,
+        "result": "All checks except the review gate passed. Test sweep shard 1 failed once and passed when only the failed jobs were rerun.",
+        "first_failure": "scripts/test_dev_remote_watchdog.py::test_runtime_pause_still_triggers_at_pause_after_launch, exit 75 instead of 0. This PR does not touch that file; it passed 3 of 3 runs locally. Cause not investigated."
+      }
+    ]
   }
 }
