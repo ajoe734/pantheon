@@ -94,6 +94,15 @@ Matching cleanup and the next capture sweep interrupted `images/.restore-*` stag
 Each capture replaces any surviving environment file.
 Details: `docs/deployment/dev-exact-artifact-rollback.md` "Whole container env".
 
+## Collector host bundles and packed archives (`COLLECTOR-MARKET-BUNDLE-PACK-20261222`, `runtime_budgets`)
+
+Two entries, registered by hand because the discovery check does not list `deploy/`: the bundles on the collector host
+and their `raw.zip` archives. Market and macro bundles are packed after 30 days and kept 730 days, other sources 90
+days. The archives alone are about 10 MB a day (about 7 GB). The uncompressed `manifest.json` and `items.jsonl` are
+about 134 MB a day, so the two-year total is about 115 GB, **more than the 78 GB disk** (offline estimate). The entry
+is therefore `unbounded`: packing postpones the full disk from February 2027 to roughly late summer 2027. Details:
+`deploy/collector/README.md` "Packing old market bundles".
+
 ## Bounded in-memory runtime caches (0 persistent writers)
 
 | cache | owner | cadence | hosted size & count | growth/day | cap & cleanup |

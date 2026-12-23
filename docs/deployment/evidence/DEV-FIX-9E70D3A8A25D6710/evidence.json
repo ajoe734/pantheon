@@ -1,0 +1,76 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "DEV-FIX-9E70D3A8A25D6710",
+  "shared_issue": "settle-scope-request-delivered-by-merged-child",
+  "original_task": "PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "0df5c12b29dbb7b84c7984f7894f57fd806d52b5",
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "changed_files": {
+    ".orchestrator/rewrite/dev_plan.py": "d2dd80a2cc56a7b332d5dca4a0773dc073953d5d",
+    ".orchestrator/rewrite/test_dev_plan.py": "23f75d0865965a651943e90498501b6b6bec1c83",
+    "docs/operations/supervisor-dev-plan.md": "d88771e205c47a5c43c20393bf8b4932143cc97b"
+  },
+  "parent_child_proof": {
+    "field": "task.development_for inside the child's archive snapshot",
+    "bound_by": [
+      "archive_receipts[child].snapshot_sha256 and archive_root in the TaskStore",
+      "terminal_facts[child] status, terminal_outcome and generation",
+      "frozen PR delivery, independent review and current-generation landed receipt (_validate_landed_source)"
+    ],
+    "missing_fields": [],
+    "limit": "The child must list the exact file in its artifacts. The merged diff itself is not compared."
+  },
+  "verification": {
+    "python": "$PANTHEON_DEPENDENCY_PYTHON",
+    "reproduction": "New tests on the unmodified dev_plan.py: the settlement and mixed-request positive cases fail, with 'conflicting writer: open-writer' (acceptance 1).",
+    "full_module": {
+      "command": "-m pytest -q -p no:cacheprovider .orchestrator/rewrite/test_dev_plan.py",
+      "result": "566 passed, 34 skipped",
+      "skips": "local shared-supervisor adapter tests; they need DEV_PLAN_BOARD_DIR or DEV_PLAN_LEGACY_BOARD_DIR"
+    },
+    "with_installed_adapter_copy": {
+      "selection": "-k 'board or manager or closeout'",
+      "this_change": "2 failed, 49 passed, 6 skipped",
+      "origin_dev": "2 failed, 49 passed, 6 skipped",
+      "same_failures_on_both": [
+        "test_external_board_refuses_unsafe_resume[scope-active or unverified return]",
+        "test_external_board_returned_scope"
+      ]
+    },
+    "original_task_rehearsal": {
+      "method": "Temporary sandbox seeded from a read-only copy of the canonical board and the 14 archives recorded after the request; archive_root rewritten to the sandbox; runtime state empty. No live state was written.",
+      "result": "Both requested files settled by PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222-DEV-2, PR 9176, merge 118ecc68875d58a6c7c1d7b6eb48ee371f31ef3c. Original artifacts unchanged, status in_progress. 0.72 s in the native call."
+    }
+  },
+  "outer_caller": {
+    "file": "~/.local/share/development-supervisor/active/board.py (outside this repository, not modified)",
+    "sha256": "2273b3035499509c2821dba65fdb77de358c0ae749b7a3a080cfa59cb9fdb652",
+    "observed": "In the sandbox, board.commit refuses the settled request with 'incomplete plan revision' and leaves the board unchanged.",
+    "blocks_return_to_original_task": true,
+    "needed": [
+      "apply_contract line 306: accept a result whose artifacts equal the request minus the paths in the buffered dev_plan_revised event's scope_deliveries; keep equality for every other field.",
+      "apply_contract lines 329-333: set proposed['artifacts'] from the native result and drop or correct event['changes']['artifacts']. The loop copies only fields that differ from the current card, so relaxing line 306 alone would write the requested paths into the original card and grant write access.",
+      "Recheck lines 353 and 516, which branch on 'artifacts' in event['changes'].",
+      "extend_returned_scope calls the native helpers directly for cards with a review bridge, so it does not use this settlement. The original card has no github_review_bridge."
+    ]
+  },
+  "runtime_budget": {
+    "new_files": 0,
+    "new_event_types": 0,
+    "writes": "scope_deliveries adds one record per settled file, under 1 KiB each at ordinary path lengths, to the existing dev_plan_revised event; the event keeps its 1 MiB cap.",
+    "reads": "Only on resolve_scope with a structured request: local archive snapshots recorded after that request.",
+    "retention": "existing activity log rotation"
+  },
+  "manifest_sync_required": false,
+  "return_to_original_task": [
+    "Merge this PR and promote the runtime.",
+    "Adapt the outer caller as listed above.",
+    "Supervisor resends the resume transaction for PERSONA-TOOL-R1-RESEARCH-CHILD-VIA-TOOL-CALL-20261222 with both requested files.",
+    "Claude2 syncs dev on the PR #9168 branch, replaces the handwritten test config with the synchronizer's output, adds the yield cases before and after a proposal and the storage manifest entry, then sends it to independent review."
+  ]
+}

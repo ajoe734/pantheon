@@ -353,13 +353,15 @@ def test_news_rss_policy_without_routes_or_with_invalid_routes_fails_validation(
 # ---- COLLECTOR-MARKET-BUNDLE-PACK-20261222-DEV: optional archive settings ----
 
 
-def test_archive_settings_are_off_by_default_and_accepted_for_market_sources() -> None:
+def _policy_without_archive() -> dict:
+    return {key: value for key, value in _raw_policy().items() if not key.startswith("archive_")}
+
+
+def test_committed_policy_archives_exactly_the_market_and_macro_sources() -> None:
+    assert validate_collector_config(_policy_without_archive(), env={}).archive_sources == ()
     config = validate_collector_config(_raw_policy(), env={})
-    assert config.archive_sources == ()
-    raw = _raw_policy()
-    raw["archive_sources"] = sorted(ARCHIVABLE_SOURCE_IDS)
-    config = validate_collector_config(raw, env={})
     assert len(config.archive_sources) == 14
+    assert set(config.archive_sources) == ARCHIVABLE_SOURCE_IDS
     assert (config.archive_after_days, config.archive_retention_days, config.raw_retention_days) == (30, 730, 90)
 
 
@@ -384,7 +386,7 @@ def test_archive_settings_are_off_by_default_and_accepted_for_market_sources() -
     ],
 )
 def test_archive_settings_are_validated_and_raw_retention_stays_within_90_days(changes: dict, expected_match: str) -> None:
-    raw = _raw_policy()
+    raw = _policy_without_archive()
     raw.update(changes)
     with pytest.raises(CollectorConfigError, match=expected_match):
         validate_collector_config(raw, env={})
