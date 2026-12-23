@@ -1,0 +1,150 @@
+{
+  "task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-2",
+  "parent_task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223",
+  "resume_point": "原卡接手：上限數值、session.maintenance 寫入位置、storage-manifest、超限紅燈與 hosted 讀回。原卡等 L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223。",
+  "base": "origin/dev 7b6883f16e1c8bda6a84306946bf9440da90daed",
+  "scope": "只新增本證據檔。未改產品程式、configure 腳本、docker-compose.yml、storage-manifest。未連 VM/SSH，未讀金鑰或任何 hosted session 內容。hosted 數字全部引自原卡與 L2 卡。",
+  "manifest_sync_required": false,
+
+  "corrections_to_parent_card": [
+    "「.deleted 封存會一直保留」與映像行為不符：預設 pruneAfter=30d，封存超過 30 天會在之後的 session 寫入時刪除。原卡最舊封存 2026-11-25，到 12-23 未滿 30 天；若該日期取自檔名時間戳，約 12-25 起應開始出現刪除（待讀回）。穩態封存量約為 每日建立量 x 30 天（以 150-500/日、6.5-24 MB/日 估計約 4,500-15,000 檔、195-720 MB）。",
+    "映像有目錄總位元組上限設定 session.maintenance.maxDiskBytes（預設未設），原卡 acceptance 的封存與孤兒清理可用它與 pruneAfter 完成，不需 Pantheon 自建清理。",
+    "session.maintenance 只見於頂層 session 設定，是全域值，套用到每個 agent 的 sessions 目錄；原卡要求各目錄家族各自的位元組上限，無法用此設定給不同數值。",
+    "12/22、12/23 的「按修改日檔數/位元組」跳升不足以證明建立速率上升，見 growth。"
+  ],
+
+  "image": {
+    "reference": "ghcr.io/openclaw/openclaw@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "version_label": "2026.7.1",
+    "created": "2026-07-13T13:56:35Z",
+    "relation_to_hosted": "integrations/openclaw/gateway/Dockerfile 以 ghcr.io/openclaw/openclaw:2026.7.1（tag，未釘 digest）為 FROM，只加 CLI 與 persona plugin。hosted 映像 pantheon-openclaw-gateway:2026.7.1 的基底 digest 未核對。",
+    "files_sha256_under_/app/dist": {
+      "store-CRMOBYMq.js": "2a55293b9f9fb75dd62d73365cac05212b60c650650135f967ca0e192e0ec46f",
+      "paths-C2C4lJH6.js": "de45ea08a608899f23a0f634145d1990c17e8a55fc5e1668fcad6b61bba7d1a9",
+      "cleanup-D3qukyYN.js": "d68ff8b9fd10abc13c765fe7a7530296679a3dc7a872d6001766aa8932b0bece",
+      "session-transcript-files.fs-Cj46Z9Oy.js": "e4864ec407066257f12d96f0edc65e0592bc74a00cb5b448a2a811b13922efa7",
+      "server-cron-DlkxL-F-.js": "beb1252eea4e0fccdc39b618aae202814c9b3eb826cc9a7d29a29d1777f28d72",
+      "http-utils-B34bfDC3.js": "1a1c6c2be038fa0404eb2218265f18235384fbf43d95b7e33657fd0f30afb0bf"
+    },
+    "docs": [
+      "/app/docs/reference/session-management-compaction.md:29-63",
+      "/app/docs/gateway/config-agents.md:1280-1333",
+      "/app/docs/tools/trajectory.md:75-150",
+      "/app/docs/cli/sessions.md:114-153"
+    ]
+  },
+
+  "maintenance_settings": [
+    {"key": "session.maintenance.mode", "default": "enforce", "deletes": "warn 只記錄不刪。", "source": "store-CRMOBYMq.js:447,503"},
+    {"key": "session.maintenance.pruneAfter（別名 pruneDays）", "default": "30d", "deletes": "updatedAt 過期的 sessions.json 條目（群組/thread 類保留）；其 transcript 更名為 .jsonl.deleted.<ts>，trajectory 與 trajectory-path 刪除。同一數值也是 .deleted 封存的保留期。", "source": "store-CRMOBYMq.js:444,553,2296-2325；session-transcript-files.fs-Cj46Z9Oy.js:190,240"},
+    {"key": "session.maintenance.maxEntries", "default": 500, "deletes": "超量時依 updatedAt 移除最舊條目，處理方式同上。分批執行：上限 500 時要累積到 550 才砍回 500。", "source": "store-CRMOBYMq.js:446,522,720"},
+    {"key": "session.maintenance.resetArchiveRetention", "default": "同 pruneAfter", "deletes": "只管 .reset.<ts>。.deleted 用 pruneAfter。設 false 且當次沒有新封存時，整個封存掃除會略過（實測 B）。", "source": "store-CRMOBYMq.js:461,2296-2325"},
+    {"key": "session.maintenance.maxDiskBytes", "default": "未設（不限）", "deletes": "超過時依序刪：無引用的 prompt blob、封存與孤兒 transcript/trajectory（最舊先），仍超過則移除最舊 session 條目及其檔案，直到 highWaterBytes。計量為單一 sessions 目錄。", "source": "store-CRMOBYMq.js:1032"},
+    {"key": "session.maintenance.highWaterBytes", "default": "maxDiskBytes 的 80%", "deletes": "本身不刪，是上項的清理目標。", "source": "store-CRMOBYMq.js:448,461-500"},
+    {"key": "session.maintenance.rotateBytes", "default": "已忽略", "deletes": "無", "source": "docs/reference/session-management-compaction.md:63"},
+    {"key": "model-run probe 保留期", "default": "固定 24h，不可設", "deletes": "僅 agent:*:explicit:model-run-<uuid> 條目，且要有容量壓力。", "source": "store-CRMOBYMq.js:445"},
+    {"key": "cron.sessionRetention", "default": "24h（false 停用）", "deletes": "cron:<job>:run:<id> 條目；transcript 更名後超過同一期限即刪。不刪 trajectory 與 trajectory-path。", "source": "server-cron-DlkxL-F-.js:631-720"},
+    {"key": "env OPENCLAW_TRAJECTORY / OPENCLAW_TRAJECTORY_DIR", "default": "開啟 / 與 transcript 同目錄", "deletes": "不刪檔；=0 停止新增 trajectory，_DIR 改存放位置。", "source": "docs/tools/trajectory.md:119-150"}
+  ],
+  "maintenance_behaviour": {
+    "live_count_near_516": "maxEntries=500 加批次緩衝，存活數在 500-549 之間擺動；516 落在其中。",
+    "why_renamed_and_kept": "移除條目時 transcript 走 archiveFileOnDisk 更名（reason=deleted），之後由 pruneAfter 期限掃除；不是立即刪除。",
+    "trajectory_with_transcript": "maxEntries/pruneAfter 路徑：trajectory 與 trajectory-path 直接刪除（cleanup-D3qukyYN.js:97）。cron reaper 路徑：留下。maxDiskBytes：無引用者可被刪。openclaw sessions cleanup --enforce 會刪超過 pruneAfter 的無引用檔；一般寫入不做這件事。",
+    "when_it_runs": "在該 agent 的 session store 寫入時；閒置的 agent 目錄不會被掃。唯讀載入不刪檔。",
+    "bound_total_bytes": "有：maxDiskBytes（每目錄、全域同值）。",
+    "bound_archives": "有：pruneAfter（同時縮短存活 session 的年齡上限）或 maxDiskBytes。"
+  },
+
+  "offline_probe": {
+    "how": "docker run -i --rm --network none --entrypoint node <image> --input-type=module；匯入 /app/dist/store-CRMOBYMq.js，在容器 /tmp 建合成 store，檔名形狀與原卡相同（<id>.jsonl、.trajectory.jsonl、.trajectory-path.json、.jsonl.deleted.<ts>、sessions.json）。C 以 applySessionEntryLifecycleMutation 帶入與 cron reaper 相同的參數，沒有啟動 reaper 本體。",
+    "results": {
+      "A_entries_549": "549 live，0 封存",
+      "A_entries_550": "500 live/500 trajectory/500 pointer，50 封存",
+      "B_default_ages_31_29_2_days": "31 天者刪除，29 與 2 天保留",
+      "B_resetArchiveRetention_false": "三個都保留",
+      "B_pruneAfter_1d": "三個都刪除",
+      "C_reaper_shaped_removal_of_3": "transcript 0，trajectory 3，pointer 3，新封存 3",
+      "D_maxDiskBytes_40000_highWater_30000": "73,259 -> 25,174 bytes；封存與孤兒刪除，存活條目由 5 降為 2"
+    }
+  },
+
+  "session_creation_rule": {
+    "gateway": "POST /v1/responses 的 session key：有 user 時為 agent:<id>:openresponses-user:<user>（同 user 重用），否則每次 openresponses:<uuid>（http-utils-B34bfDC3.js:107-119）。",
+    "gateway_internal_retry": "模型換手、空回覆或只有推理時的再送，發生在同一 run、同一 session，不另建（selection-8ixiqbew.js:2557-2790；L2 卡的 hosted trajectory 亦記錄同一 trace 內第二次呼叫）。",
+    "client_timeout": "請求已送到 gateway 後逾時或斷線，session 已建立。送出前被拒（政策、預算、併發、schema 檢查）不建立。",
+    "http_clients": "adapter、OpenClawOpsClient、monitor、evaluator 的 HTTP helper 未見自動重送。"
+  },
+
+  "callers_structured_extraction": {
+    "entry": "services/openclaw-gateway-adapter/main.py:1897,1977 -> assistant_openclaw_provider.py:1154,1213。呼叫端未給 session_id 時用 structured-<uuid>，故每次送出 = 1 個新 session。以下各列的重試、逾時、空回覆除另註外同此：逾時或空回覆那次仍留 1 個 session，任何重新呼叫另建 1 個。",
+    "list": [
+      {"caller": "L2 hypothesis card", "sites": ["services/source_ingestion/hypothesis_card.py:1780", "services/source_ingestion/semantic_extraction_client.py:449,692,725"], "per_call": 1, "retry": "client 對 HYPOTHESIS_CARD 不重試；由 distillation ledger 另行呼叫，每筆每日至多 3、累計至多 6（hypothesis_card.py:543-548），各建 1。每日總上限 400（docker-compose.yml:559）。"},
+      {"caller": "L2 compile proposer", "sites": ["services/source_ingestion/hypothesis_compiler.py:1157"], "per_call": 1, "retry": "同上 ledger 控制。"},
+      {"caller": "SemanticExtractionClient 互動型任務", "sites": ["services/source_ingestion/semantic_extraction_client.py:489-490"], "per_call": "1-2", "retry": "可重試失敗最多再 1 次，另建 session。"},
+      {"caller": "monitor-agent", "sites": ["services/monitor-agent/monitor_agent.py:157,224"], "per_call": 1, "retry": "無；下一輪（900s，docker-compose.yml:3813）另建。最多約 96/日。prompt 放不下 open incidents 時不呼叫。"},
+      {"caller": "persona-evaluator", "sites": ["services/persona-evaluator-agent/persona_evaluator_agent.py:304", "services/persona-evaluator-agent/persona_evaluator_agent.py:1074"], "per_call": 1, "retry": "無。304 僅在該 quarter|ranking snapshot 尚無結果時呼叫；1074 僅在提名時。間隔 900s。"},
+      {"caller": "research result synthesis", "sites": ["services/research/main.py:5862"], "per_call": 1, "retry": "失敗即 stage 失敗；重跑另建。"},
+      {"caller": "Agora interaction synthesis", "sites": ["services/control-plane/bff/agora/interaction/runner.py:245,670"], "per_call": 1, "retry": "不自動重送；操作者重試另建。"},
+      {"caller": "Agora servant tool turn", "sites": ["services/control-plane/bff/agora/servant/turn_worker.py:201,311", "services/control-plane/bff/agora/servant/tool_turn.py:458-520"], "per_call": "每 turn 通常 1-5，澄清被抑制時可再加 1", "retry": "MAX_TOOL_ROUNDS=4（data_tools.py:40），每回合各建 1。"},
+      {"caller": "research proposal draft", "sites": ["services/control-plane/bff/agora/servant/research_proposal.py:141-163"], "per_call": 1, "retry": "無"},
+      {"caller": "strategy workshop reconstruction", "sites": ["services/control-plane/bff/agora/strategy_workshop/semantic_provider.py:204-205"], "per_call": 1, "retry": "無"},
+      {"caller": "persona reflection", "sites": ["services/persona/write_owner.py:2192"], "per_call": 1, "retry": "無"},
+      {"caller": "consultation provider（非 own-agent 參與者）", "sites": ["services/openclaw-gateway-adapter/consultation_provider.py:1635,1768"], "per_call": 1, "retry": "session_id 由 stable_key 雜湊，同一 invocation 重試重用同一 user key，不另建（除非 operator 不同或 session 已重置）。"},
+      {"caller": "BFF 共用 client（上列部分呼叫端的傳輸層）", "sites": ["services/control-plane/bff/openclaw_ops_client.py:464-482"], "per_call": "-", "retry": "-"}
+    ],
+    "l2_empty_reply": "依 origin/dev 7b6883f16e：L2 卡為 blocked、未合併。空回覆時 gateway 在同一 session 內再送一次，不另建 session；該次逾時後 ledger 的下一次嘗試才另建。"
+  },
+
+  "callers_memory_index": [
+    {"caller": "Hindsight -> memory LLM bridge", "sites": ["services/openclaw-gateway-adapter/main.py:1984-2012", "services/openclaw-gateway-adapter/memory_llm_bridge.py:215-335", "docker-compose.yml:148-177", "scripts/deploy_nonprod_vm.sh:8762-8767"], "per_call": "每個通過 bridge 檢查的請求 1（session_id=memory-index-<uuid>）", "retry": "bridge 不重試；Hindsight 端對 429/502/504 的重送會各建 1（重送次數未在本庫設定，未查）。每日預算 500（docker-compose.yml:1304）。"}
+  ],
+
+  "callers_main": [
+    {"caller": "persona cron（systemEvent，sessionTarget=main，未給 agentId）", "sites": ["services/control-plane/cron/persona_cron_registrar.py:242,383", "services/control-plane/cron/openclaw_client.py:224", "services/control-plane/cron/workflows.py:11-112"], "per_call": "每次觸發一個獨立 key cron:<job>:run:<startedAt>（server-cron-DlkxL-F-.js:2247-2253）", "retry": "下次觸發另建。cron reaper 24h 後移除條目並留下 trajectory。"},
+    {"caller": "assistant invoke / stream（未指定 agent）", "sites": ["services/openclaw-gateway-adapter/main.py:1762,1839,3004,3101", "services/openclaw-gateway-adapter/assistant_openclaw_provider.py:48,760"], "per_call": "同一 tenant|operator|conversation 重用", "retry": "重用同一 key。OPENCLAW_AGENT_ID 預設 main。"},
+    {"caller": "readiness auth_probe", "sites": ["services/openclaw-gateway-adapter/assistant_openclaw_provider.py:874", "services/control-plane/bff/assistant/management_service.py:1413", "scripts/openclaw_credential_probe.sh:55", "scripts/openclaw-assistant-openclaw-live-smoke.sh:108"], "per_call": "每個嘗試的候選 1 個（無 user，新 uuid）", "retry": "現行 candidates 只有 1 個。"}
+  ],
+  "not_in_scope_callers": "persona own-agent、persona opinion、panel interpretation、research-child、persona OODA（integrations/openclaw/persona_ooda_runtime.py）使用各自 agent 目錄。",
+
+  "growth": {
+    "hosted_inputs": "structured-extraction：516 live、517 pointer、11,683 封存；封存 150-500/日；按修改日 12/10-21 為 129-501 檔與 4-24 MB，12/22 856 檔 161 MB，12/23（至 17:35Z）884 檔 91 MB。L2 卡：12/22 322 次呼叫，12/23 225 次。",
+    "hypothesis_window_artifact": {
+      "status": "假設（算術相符，未讀回證實）",
+      "mechanism": "仍在 live 視窗的 session 有 3 個檔（transcript、trajectory、pointer）；被移出後只剩 1 個封存，且更名不改 mtime。因此最近約 516 個 session 所在的日期，檔數約為 3 倍，位元組也遠高於舊日（舊日封存平均約 38 KB，live session 三檔平均約 650 KB）。",
+      "check": "12/23：884/3 約 295 個 session，全部仍 live。12/22：live 剩 516-295=221（663 檔），其餘 856-663=193 檔為封存，合計約 414。對照 L2 呼叫數加上 monitor 每 900s 一次：12/22 322+96=418；12/23 225+約 70=295。",
+      "gaps": "monitor 在 hosted 是否每輪都成功呼叫未證實；L2 卡的呼叫數取樣時點不一定同為 17:35Z。位元組未對齊：live transcript+trajectory 334 MB，大於 12/22+12/23 的 252 MB，差額 80 MB 以上未解釋。"
+    },
+    "which_callers": "若上述成立，12/22 與 12/23 的 session 建立量落在先前 150-500/日 範圍內，主要是 L2 hypothesis card（含 ledger 重試）與 monitor-agent，不需要新的呼叫端。12/23 的速率約 295/17.6h，約 400/日。其他列出的呼叫端在程式上可能貢獻，但沒有 hosted 數字可分辨。原卡數字不能分辨每個呼叫端的份額。",
+    "memory_index": "515 live 與 550 封存，受同一 maxEntries/pruneAfter 規則；呼叫端只有 memory bridge。",
+    "main_trajectories": {
+      "verified_in_image": "cron reaper 移除 run session 時只處理 transcript（24h 後連封存刪除），不刪 trajectory 與 pointer（實測 C）。",
+      "hypothesis": "main 的 749 個 trajectory 對 21 個 live transcript、9 個封存，主要來自 persona cron 的 main-session run。需用下列讀回確認。",
+      "bound": "maxDiskBytes 可清（main 有寫入時）；pruneAfter 單獨不會清已無條目的 trajectory，需 sessions cleanup --enforce。"
+    }
+  },
+
+  "readonly_hosted_readbacks": {
+    "note": "皆未執行；只需檔名、大小、時間與設定，不需內容。",
+    "items": [
+      "structured-extraction 依 mtime 日期 x 後綴（live/trajectory/pointer/deleted）的檔數與位元組：驗證視窗假設與位元組缺口。",
+      "依 .deleted.<ts> 檔名日期的封存數：即各日被移出的 session 數；最舊檔名日期是否不早於 30 天前（12-25 起驗證自動刪除）。",
+      "openclaw config get session 與 cron：確認 hosted 未覆寫預設。",
+      "openclaw cron list 的 job 數與 schedule，以及 main 目錄 trajectory 依 mtime 的每日數：是否符合 cron 觸發次數。",
+      "L2 extraction ledger 每日呼叫數與 monitor-agent run record 每日 ok/degraded 次數。",
+      "memory bridge 的每日呼叫紀錄數。",
+      "hosted gateway 映像的基底 digest。"
+    ]
+  },
+
+  "residual_findings": [
+    "monitor-agent 每 900s 建一個一次性 session（monitor_agent.py:157），屬現行設計；本卡不改。",
+    "cron reaper 留下 trajectory 是上游行為。",
+    "maxDiskBytes 對無引用檔沒有年齡門檻（store-CRMOBYMq.js:1032 起）；建立中、尚未寫入 store 的檔案是否可能被刪，本卡未測，原卡定值時需考慮。",
+    "maxDiskBytes 會淘汰存活條目，含 main 的對話 session（群組/thread 類除外）。"
+  ],
+
+  "verification": {
+    "offline_probe": "見 offline_probe，映像內 node 執行，exit 0",
+    "unit_tests": "未執行；本卡未改任何程式"
+  }
+}
