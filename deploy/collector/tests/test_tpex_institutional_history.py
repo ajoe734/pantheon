@@ -9,19 +9,30 @@ Tests that alter these payloads say so; altered values are not official data.
 from __future__ import annotations
 
 import copy
-import dataclasses
 import json
+from pathlib import Path
 
 import pytest
 
-from collector_stack.config import DEFAULT_POLICY_PATH, CollectorConfigError, load_collector_config
+from collector_stack import cli as cli_mod
+from collector_stack import runner as runner_mod
+from collector_stack.backfill import run_backfill, trading_dates
+from collector_stack.bundle import verify_bundle_directory
+from collector_stack.config import (
+    DEFAULT_POLICY_PATH,
+    CollectorConfigError,
+    load_collector_config,
+    validate_collector_config,
+)
 from collector_stack.fetchers import FetchResponse, FixtureTransport, ScraplingHttpFetcher
 from collector_stack.real_parsers import TpexInstitutionalParseError
+from collector_stack.runner import CLOSE_CAPTURE_SOURCES, CollectorRunner, SourceDisabledError
 from collector_stack.spiders import TpexInstitutionalDailySpider, parse_tpex_institutional_payload
 
 BASE = "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade"
 SOURCE_URL = f"{BASE}?type=Daily&sect=EW&date=2026/12/18&response=json"
 DAY = "2026-12-18"
+SOURCE = TpexInstitutionalDailySpider.source_id
 FETCHED = "2026-12-22T19:40:00Z"
 
 OFFICIAL_FIELDS = ["代號", "名稱"] + ["買進股數", "賣出股數", "買賣超股數"] * 7 + ["三大法人買賣超股數合計"]
@@ -70,16 +81,18 @@ def page():
 EMPTY_PAGE = _page([], date="20261220", roc_date="115/12/20", subtitle="")
 
 
-def _spider(pages):
-    """Spider on a fake transport. The source is not registered, so the policy is local to the test."""
-    price = load_collector_config(DEFAULT_POLICY_PATH, env={}).get_source("collector-tw-tpex-price-history")
-    policy = dataclasses.replace(price, source_id=TpexInstitutionalDailySpider.source_id,
-                                 base_urls=(BASE,))
+def _transport(pages):
     transport = FixtureTransport()
     for day, payload in pages.items():
         url = TpexInstitutionalDailySpider.build_date_url(day)
         body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
         transport.register(url, FetchResponse(requested_url=url, final_url=url, http_status=200, body=body, headers={}))
+    return transport
+
+
+def _spider(pages):
+    policy = load_collector_config(DEFAULT_POLICY_PATH, env={}).get_source(SOURCE)
+    transport = _transport(pages)
     sleeps = []
     return TpexInstitutionalDailySpider(policy, transport=transport, sleep_fn=sleeps.append), transport, sleeps
 
@@ -296,3 +309,106 @@ def test_other_urls_are_refused_before_any_request(url):
         spider.collect(urls=[url], fetched_at=FETCHED)
     assert transport.calls == []
 
+
+
+# --- registered source: the backfill command ------------------------------------------------
+
+def _dated_page(day, rows=OFFICIAL_ROWS):
+    """The official sample rows (or none) relabelled with another date; not official data for that date."""
+    year, month, dom = day.split("-")
+    return _page(rows, date=day.replace("-", ""), roc_date=f"{int(year) - 1911}/{month}/{dom}", subtitle="")
+
+
+def _enabled_policy():
+    """The committed policy with this source switched on, as the README tells the operator to do."""
+    raw = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    raw["sources"][SOURCE]["enabled"] = True
+    return raw
+
+
+def _runner(root, hasher, transport):
+    return CollectorRunner(validate_collector_config(_enabled_policy(), env={}), root_dir=root, hasher=hasher,
+                           transport=transport)
+
+
+def _bundle_rows(root, day):
+    [bundle] = (root / "bundles" / SOURCE).glob(f"*/backfill-{day}")
+    manifest = verify_bundle_directory(bundle)
+    return manifest, [json.loads(line) for line in (bundle / "items.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def test_source_is_off_by_default_and_never_part_of_the_close_capture(tmp_path, test_hasher):
+    config = load_collector_config(DEFAULT_POLICY_PATH, env={})
+    assert config.get_source(SOURCE).enabled is False
+    assert SOURCE not in CLOSE_CAPTURE_SOURCES
+    transport = _transport({})
+    runner = CollectorRunner(config, root_dir=tmp_path, hasher=test_hasher, transport=transport)
+    with pytest.raises(SourceDisabledError):
+        run_backfill(runner, SOURCE, [DAY])
+    assert transport.calls == [] and not (tmp_path / "state" / "backfill").exists()
+
+
+def test_backfill_command_writes_one_complete_bundle_per_date_and_resumes(tmp_path, monkeypatch, capsys):
+    # 2026-12-15 is answered with the official empty form, as on an unscheduled closure.
+    days = ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", DAY]
+    transport = _transport({d: _dated_page(d, [] if d == "2026-12-15" else OFFICIAL_ROWS) for d in days[:3]})
+    policy, salt = tmp_path / "policy.json", tmp_path / "salt"
+    policy.write_text(json.dumps(_enabled_policy()), encoding="utf-8")
+    salt.write_bytes(b"host-local-test-salt-9f8e7d6c5b4a3210-never-committed")
+    monkeypatch.setattr(runner_mod, "LiveScraplingTransport", lambda: transport)
+    root = tmp_path / "data"
+    command = ["--policy-file", str(policy), "--root-dir", str(root), "--salt-file", str(salt),
+               "backfill", "--source", SOURCE, "--start-date", days[0], "--end-date", DAY]
+
+    # The fourth page is missing: the run stops there and says so.
+    assert cli_mod.main(command) == 2
+    first = json.loads(capsys.readouterr().out)["result"]
+    assert (first["fetched"], first["holidays_confirmed"], first["stopped_at"]) == (2, ["2026-12-15"], "2026-12-17")
+
+    for day in days[3:]:
+        url = TpexInstitutionalDailySpider.build_date_url(day)
+        transport.register(url, json.dumps(_dated_page(day), ensure_ascii=False).encode())
+    before = len(transport.calls)
+    assert cli_mod.main(command) == 0
+    second = json.loads(capsys.readouterr().out)["result"]
+    assert (second["skipped_already_done"], second["fetched"], second["complete"]) == (3, 2, True)
+    assert [c["url"] for c in transport.calls[before:]] == [
+        TpexInstitutionalDailySpider.build_date_url(d) for d in days[3:]]
+
+    for day in (days[0], days[2], DAY):
+        manifest, rows = _bundle_rows(root, day)
+        assert manifest["status"] == "complete"
+        assert [r["symbol"] for r in rows] == [r[0] for r in OFFICIAL_ROWS]
+        assert {(r["trade_date"], r["exchange"]) for r in rows} == {(day, "TPEX")}
+        assert {r["symbol"]: tuple(r[k] for k in NET_KEYS) for r in rows} == EXPECTED
+
+
+def test_whole_history_plan_runs_once_through_the_resume_ledger(tmp_path, test_hasher):
+    dates = trading_dates("2024-11-11", "2026-11-13")
+    transport = _transport({d: _dated_page(d, OFFICIAL_ROWS[:1]) for d in dates})
+    runner, sleeps = _runner(tmp_path, test_hasher, transport), []
+    first = run_backfill(runner, SOURCE, dates[:200], sleep_fn=sleeps.append)
+    rest = run_backfill(runner, SOURCE, dates, sleep_fn=sleeps.append)
+    assert first.complete and rest.complete
+    assert (len(first.fetched), len(rest.skipped_already_done), len(rest.fetched)) == (200, 200, 290)
+    assert [c["url"] for c in transport.calls] == [TpexInstitutionalDailySpider.build_date_url(d) for d in dates]
+    assert set(sleeps) == {5.0} and len(sleeps) == 199 + 289
+
+
+def test_codes_missing_from_the_current_listing_are_kept(tmp_path, test_hasher):
+    fixtures = Path(__file__).resolve().parents[3] / "services/source_ingestion/tests/fixtures/security_listing"
+    listing = runner_mod.load_security_listing_module()
+    transport = _transport({DAY: _dated_page(DAY)})
+    for url, name in ((listing.TWSE_LISTED_URL, "twse_isin_strmode2_excerpt.html"),
+                      (listing.TPEX_URL, "tpex_isin_strmode4_excerpt.html")):
+        transport.register(url, (fixtures / name).read_text(encoding="utf-8").encode("big5hkscs", errors="replace"))
+    runner = _runner(tmp_path, test_hasher, transport)
+    assert runner.warrants_mode == "listed_only"
+    assert runner.refresh_listing_for_day(DAY, sleep_fn=lambda _s: None)["ok"]
+    unlisted = {r[0] for r in OFFICIAL_ROWS} - set(runner.listing_symbols(DAY))
+    assert unlisted, "the sample needs codes that the listing does not know"
+
+    assert run_backfill(runner, SOURCE, [DAY]).complete
+    _, rows = _bundle_rows(tmp_path, DAY)
+    assert [r["symbol"] for r in rows] == [r[0] for r in OFFICIAL_ROWS]
+    assert unlisted <= {r["symbol"] for r in rows}

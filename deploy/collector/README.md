@@ -207,7 +207,7 @@ PANTHEON_PY="$(python3 scripts/dev/provision_python_distribution.py --print-pyth
 
 ## Packing old market bundles (operator decision 2026-12-22)
 
-Bundles of the 14 market and macro sources in `archive_sources` (`fetch-policy.json`) that are older than 30 days get
+Bundles of the 15 market and macro sources in `archive_sources` (`fetch-policy.json`) that are older than 30 days get
 their `raw/` files moved into one `raw.zip`, verified file by file against the manifest before any loose file is
 removed. `manifest.json` and `items.jsonl` stay as they are. Every symbol is kept, expired warrants included. Packed
 bundles are kept 730 days. All other sources keep the 90-day rule.
@@ -367,6 +367,64 @@ docker compose run --rm collector-worker ... backfill --source collector-tw-twse
   skips them. A block (429/403) or fetch failure stops the run (exit 2) and the date is retried next time.
 - `run --source ... --start-date/--end-date/--trading-days` passes the same dates to one ordinary run bundle.
 - Two years ≈ 487 requests per source ≈ 41 minutes; all three sources ≈ 123 minutes (run sequentially).
+
+### TPEx institutional-flow history (run by the coordinator)
+
+`collector-tw-tpex-institutional-flow` is the TPEx counterpart of T86: the official 三大法人買賣明細資訊 page, one
+request per trading day, every security except warrants and CBBCs. It is `"enabled": false`, has no timer and is not
+part of the close capture, so installing it fetches nothing. The backfill reads a separate policy file in which it is
+switched on; the installed policy stays unchanged. The coordinator runs these steps on the collector host. Workers and
+deployments do not.
+
+The security listing filter is not applied. The listing only knows shares seen since its first refresh, so for past
+dates it would drop shares delisted before that and delisted ETFs. Every code on the official page is kept.
+
+1. **Install** from a checkout of the merged commit, outside weekdays 14:40-23:05 Taipei. First compare host-local
+   changes to `fetch-policy.json`, and check that `https://www.tpex.org.tw/robots.txt` still allows
+   `/www/zh-tw/insti/dailyTrade`. An older image refuses the new policy file, so build right after the copy.
+
+   ```bash
+   sudo docker tag pantheon-collector-worker:1.0.0 pantheon-collector-worker:previous
+   sudo cp -a /opt/pantheon-collector "/opt/pantheon-collector.before-tpex-flow-$(date -u +%Y%m%dT%H%M%SZ)"
+   sudo cp -a deploy/collector/. /opt/pantheon-collector/
+   cd /opt/pantheon-collector
+   sudo docker compose build collector-worker
+   sudo docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config
+   # Only if bundle-reader is already in use on this host:
+   sudo docker compose up -d --force-recreate bundle-reader
+   ```
+
+2. **Plan and trial.** The dry run makes no request and must print 490 requests, 2024-11-11 to 2026-11-13. The trial
+   fetches one day.
+
+   ```bash
+   df -m /var/lib/pantheon-collector; df -i /var/lib/pantheon-collector
+   jq '.sources["collector-tw-tpex-institutional-flow"].enabled = true' fetch-policy.json \
+     | sudo tee tpex-flow-policy.json >/dev/null
+   flow() {
+     sudo docker compose run --rm -v "$PWD/tpex-flow-policy.json:/app/tpex-flow-policy.json:ro" collector-worker \
+       --policy-file /app/tpex-flow-policy.json --root-dir /data \
+       backfill --source collector-tw-tpex-institutional-flow "$@"
+   }
+   flow --start-date 2024-11-11 --end-date 2026-11-13 --dry-run
+   flow --start-date 2024-11-11 --end-date 2024-11-11
+   sudo sh -c 'wc -l /var/lib/pantheon-collector/bundles/collector-tw-tpex-institutional-flow/*/backfill-2024-11-11/items.jsonl'
+   ```
+
+   The official page of 2024-11-11 had 843 rows when it was read on 2026-12-22. Stop if the count differs.
+
+3. **Full run and resume.** Run `flow --start-date 2024-11-11 --end-date 2026-11-13`. Exit 0 means every date is done.
+   Exit 2 means it stopped: read `stopped_at` and `stopped_reason`, then run the same command again. Finished dates are
+   in `/data/state/backfill/collector-tw-tpex-institutional-flow.json` and are not requested again. After repeated
+   blocks (403/429) the source pauses itself; do not work around that. Always give `--end-date`: the page of a day that
+   is not published yet looks like a holiday and would be recorded as one.
+4. **Afterwards** check each date in `holidays_confirmed` against the official calendar, then
+   `sudo rm tpex-flow-policy.json`. Keep the bundles for hosted intake, which is not wired yet.
+
+**Budget** (offline estimate from a full-size page of 882 rows, not a host measurement): 490 requests of about 0.2 MB,
+about 41 minutes of waiting at 5 seconds per request. About 5.0 MB and 884 files per day on disk, 2.5 GB and 433,000
+files in total, or about 0.7 GB once packed. Nothing is added per day afterwards. The packer takes the bundles 30 days after
+collection and needs three daily runs for them. While its timer is off they stay loose and are not pruned.
 
 ## Same-day close capture (14:40-23:00 Taipei)
 
