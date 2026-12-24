@@ -234,11 +234,14 @@ class RetentionSweeper:
             report["pins"] = {"resolved": False, "reason": "pin_source_not_configured"}
         else:
             try:
+                scan_started = self._clock()
                 pins = self.pin_source.read()
                 pin_dates, pin_runs = pins.trade_dates, pins.run_ids
-                report["pins"] = {"resolved": True, "pinned_run_ids": len(pin_runs), "pinned_trade_dates": len(pin_dates)}
+                report["pins"] = {"resolved": True, "pinned_run_ids": len(pin_runs), "pinned_trade_dates": len(pin_dates),
+                                  "pinned_datasets": len(pins.dataset_ids), "files_read": pins.files_read,
+                                  "scan_seconds": round(self._clock() - scan_started, 3)}
             except PinSourceUnavailable as exc:
-                report["pins"] = {"resolved": False, "reason": str(exc)[:200]}
+                report["pins"] = {"resolved": False, "reason": str(exc)[:300]}
         if not report["pins"]["resolved"]:
             report["status"] = "blocked"
             report["reason"] = "pins_unresolved: " + str(report["pins"]["reason"])
