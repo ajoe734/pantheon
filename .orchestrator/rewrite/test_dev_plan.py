@@ -3728,3 +3728,118 @@ def test_installed_adapter_closes_superseded_wait(sandbox, monkeypatch, tmp_path
     result = merged_recovery.poll_taskstore(
         config(tmp_path), api.load_state(), {"workers": {}}, lambda: None)
     assert result["prior"]["status"] == "done", result
+
+
+# ---------------------------------------------------------------------------
+# hosted-done-blocked-closeout-release
+# ---------------------------------------------------------------------------
+
+PROBE_NOTE = (" Missing completion_tracks.hosted.required_probes "
+              "or an acceptance/probes/<name> artifact.")
+
+
+def recover_owner(card):
+    card.state["delivery_health"]["accounts"].clear()
+    assert not card.supervisor.assignment_terminal_unavailability(card.config, card.state, "Codex")
+
+
+def proven_wait_card(sandbox, monkeypatch, tmp_path, *, edit=None, prepare=None):
+    """The closeout writes its own hosted wait, then the milestone is recorded done."""
+    card = paused_card(sandbox, monkeypatch, tmp_path, prepare=prepare)
+    assert card.cycle()
+    monkeypatch.setenv("AI_NAME", "Human/Ops")
+    monkeypatch.setenv("TASK_MILESTONE_EVIDENCE", "run:1")
+    with transaction() as (board, _):
+        api.command_milestone(board, ["prior", "hosted", "done", "hosted proof recorded"])
+        if edit:
+            edit(board)
+        api.sync_all(board, refresh_views=False)
+    monkeypatch.setenv("AI_NAME", "Orchestrator")
+    card.task = saved_board(card)["tasks"][0]
+    return card
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["owner_paused", "owner_recovered"])
+@pytest.mark.parametrize("probes", [False, True], ids=["probe_note", "probes"])
+def test_proven_wait_is_released_and_closed(sandbox, monkeypatch, tmp_path, recovered, probes):
+    def declare(task):
+        if not probes:
+            no_hosted_duty(task)
+            task["completion_tracks"] = {"hosted": {"status": "pending"}}
+
+    card = proven_wait_card(sandbox, monkeypatch, tmp_path, prepare=declare)
+    held = saved_board(card)
+    item = held["tasks"][0]
+    assert item["status"] == "blocked" and item["next"] == "hosted proof recorded"
+    assert held["blockers"][0]["message"].endswith(PROBE_NOTE) is not probes
+    # Neither pre-existing route takes the card, which is what stalled it.
+    assert closeout.route(item) is None
+    if recovered:
+        recover_owner(card)
+    assert card.cycle()
+    board = saved_board(card)
+    released = board["tasks"][0]
+    assert released["status"] == "review_approved" and not released.get("waiting_for")
+    kept = (*FROZEN, "unavailable_owner_closeout")
+    assert {k: released.get(k) for k in kept} == {k: card.task.get(k) for k in kept}
+    assert released["completion_tracks"] == card.task["completion_tracks"]
+    assert [dict(b, status="open", resolved_at=None) for b in board["blockers"]] == [
+        dict(held["blockers"][0], resolved_at=None)]
+    assert board["blockers"][0]["status"] == "resolved"
+    assert card.state["queue"]["events"] == {}
+    before = store.load_snapshot(card.journal)
+    for _ in range(3):
+        assert not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "reconcile_merged_done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    archived = api.load_archived_snapshot("prior")["task"]
+    assert archived["status"] == "done" and not saved_board(card)["tasks"]
+    assert {k: archived.get(k) for k in FROZEN} == {k: card.task.get(k) for k in FROZEN}
+
+
+def _board_task(**fields):
+    return lambda board: board["tasks"][0].update(fields)
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["owner_paused", "owner_recovered"])
+@pytest.mark.parametrize("edit", [
+    _hosted_field(status="external_wait"),
+    _hosted_field(evidence=[]),
+    _hosted_field(evidence="run:1"),
+    _board_task(manual_hold=True),
+    _board_task(waiting_for="Antigravity"),
+    _board_task(review_binding={"head_sha": "f" * 40}),
+    _board_task(unavailable_owner_closeout=None),
+    lambda board: board["tasks"][0]["unavailable_owner_closeout"].update(merge_commit_sha="f" * 40),
+    lambda board: board["tasks"][0]["completion_tracks"].update(extra={"status": "pending"}),
+    lambda board: board["blockers"][0].update(message="operator hold"),
+    lambda board: board["blockers"][0].update(requested_artifacts=["src/x.py"]),
+    lambda board: board["blockers"].append(dict(board["blockers"][0], message="second")),
+    lambda board: board["blockers"].clear(),
+], ids=["not_done", "no_evidence", "malformed_evidence", "manual_hold", "waiting_for",
+        "other_head", "no_marker", "other_merge", "other_track", "blocker_text",
+        "scope_request", "second_blocker", "no_blocker"])
+def test_unproven_or_held_waits_stay(sandbox, monkeypatch, tmp_path, edit, recovered):
+    card = proven_wait_card(sandbox, monkeypatch, tmp_path, edit=edit)
+    if recovered:
+        recover_owner(card)
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+
+@pytest.mark.parametrize("busy", ["worker", "lease"])
+def test_proven_wait_keeps_runtime_and_handoff_fences(sandbox, monkeypatch, tmp_path, busy):
+    card = proven_wait_card(sandbox, monkeypatch, tmp_path)
+    recover_owner(card)
+    if busy == "worker":
+        card.state["workers"]["w1"] = {"task_id": "prior", "status": "running"}
+    else:
+        card.state["worker_worktrees"] = {"leases": {"prior": {"task_id": "prior", "active": True}}}
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before
