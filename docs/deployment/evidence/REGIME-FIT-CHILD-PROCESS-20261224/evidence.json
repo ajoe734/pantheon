@@ -3,7 +3,7 @@
   "owner": "Antigravity2",
   "reviewer": "Claude2",
   "root_cause_class": "RC2 (strategy-discovery)",
-  "base_commit": "e1d1a131f47a1d4cc453005e3b6c408d19396037",
+  "base_commit": "dcd5423b2f2bd749c626b7ba1b19db3a03d1c609",
   "hosted_behavior_claimed": false,
   "delivery_state": "source_and_tests_ready_for_review",
   "summary": {
@@ -44,24 +44,75 @@
     "child_peak_rss_bytes": 295202816,
     "child_peak_rss_mib": 281.53,
     "wall_seconds": 129.515,
-    "fit_outcome": ["regime_fit_completed", "candidates_only"],
+    "fit_outcome": [
+      "regime_fit_completed",
+      "candidates_only"
+    ],
     "registered_count": 2,
     "fit_run_json_bytes_compact": 21668,
     "parent_training_modules_before": [],
     "parent_training_modules_after": [],
     "fitted_axes": [
-      {"axis": "volatility", "horizon": "short", "status": "validated", "reason": "validation_passed", "registration_status": "candidate"},
-      {"axis": "volatility", "horizon": "medium", "status": "validated", "reason": "validation_passed", "registration_status": "candidate"},
-      {"axis": "trend", "horizon": "short", "status": "unavailable", "reason": "tw_market_breadth_daily.history_short:310<500", "registration_status": null},
-      {"axis": "trend", "horizon": "medium", "status": "unavailable", "reason": "tw_market_breadth_daily.history_short:310<500", "registration_status": null},
-      {"axis": "risk_appetite", "horizon": "short", "status": "unavailable", "reason": "inputs_missing:tw_market_institutional_flows.foreign_net_shares,tw_market_institutional_flows.trust_net_shares,tw_market_institutional_flows.dealer_net_shares,tw_market_margin_balances.margin_balance,taifex_market_positions.tx_foreign_net_open_interest,taifex_market_put_call.open_interest_ratio,tw_market_breadth_daily.history", "registration_status": null},
-      {"axis": "risk_appetite", "horizon": "medium", "status": "unavailable", "reason": "inputs_missing:tw_market_institutional_flows.foreign_net_shares,tw_market_institutional_flows.trust_net_shares,tw_market_institutional_flows.dealer_net_shares,tw_market_margin_balances.margin_balance,taifex_market_positions.tx_foreign_net_open_interest,taifex_market_put_call.open_interest_ratio,tw_market_breadth_daily.history", "registration_status": null},
-      {"axis": "macro", "horizon": null, "status": "unavailable", "reason": "tw_macro_ndc.history_missing", "registration_status": null}
+      {
+        "axis": "volatility",
+        "horizon": "short",
+        "status": "validated",
+        "reason": "validation_passed",
+        "registration_status": "candidate"
+      },
+      {
+        "axis": "volatility",
+        "horizon": "medium",
+        "status": "validated",
+        "reason": "validation_passed",
+        "registration_status": "candidate"
+      },
+      {
+        "axis": "trend",
+        "horizon": "short",
+        "status": "unavailable",
+        "reason": "tw_market_breadth_daily.history_short:310<500",
+        "registration_status": null
+      },
+      {
+        "axis": "trend",
+        "horizon": "medium",
+        "status": "unavailable",
+        "reason": "tw_market_breadth_daily.history_short:310<500",
+        "registration_status": null
+      },
+      {
+        "axis": "risk_appetite",
+        "horizon": "short",
+        "status": "unavailable",
+        "reason": "inputs_missing:tw_market_institutional_flows.foreign_net_shares,tw_market_institutional_flows.trust_net_shares,tw_market_institutional_flows.dealer_net_shares,tw_market_margin_balances.margin_balance,taifex_market_positions.tx_foreign_net_open_interest,taifex_market_put_call.open_interest_ratio,tw_market_breadth_daily.history",
+        "registration_status": null
+      },
+      {
+        "axis": "risk_appetite",
+        "horizon": "medium",
+        "status": "unavailable",
+        "reason": "inputs_missing:tw_market_institutional_flows.foreign_net_shares,tw_market_institutional_flows.trust_net_shares,tw_market_institutional_flows.dealer_net_shares,tw_market_margin_balances.margin_balance,taifex_market_positions.tx_foreign_net_open_interest,taifex_market_put_call.open_interest_ratio,tw_market_breadth_daily.history",
+        "registration_status": null
+      },
+      {
+        "axis": "macro",
+        "horizon": null,
+        "status": "unavailable",
+        "reason": "tw_macro_ndc.history_missing",
+        "registration_status": null
+      }
     ],
     "search_memory_guard_under_hosted_limit": {
       "container_limit_bytes": 1610612736,
-      "search_before_fit": ["search_completed", "_RetrainFinished"],
-      "search_after_fit": ["search_completed", "_RetrainFinished"],
+      "search_before_fit": [
+        "search_completed",
+        "_RetrainFinished"
+      ],
+      "search_after_fit": [
+        "search_completed",
+        "_RetrainFinished"
+      ],
       "guard_service_rss_before_fit_bytes": 75657216,
       "guard_service_rss_after_fit_bytes": 75665408,
       "guard_service_rss_delta_bytes": 8192,
@@ -191,7 +242,46 @@
         "command": "$PANTHEON_PY $TMPDIR/measure_hosted_size.py",
         "exit_code": 0,
         "result": "service_rss_delta_bytes=8192 (+0.01 MiB), child_peak_rss_bytes=295202816 (281.53 MiB), guard_service_rss_delta_bytes=8192 (+0.01 MiB), parent_training_modules_after=[], both searches search_completed under 1610612736 B"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_template_search_process.py && $PANTHEON_PY -m pytest -q services/research/tests/test_template_demand_search.py -k test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_same_service (post origin/dev merge)",
+        "exit_code": 0,
+        "result": "9 passed, 113 warnings in 44.04s; 1 passed, 111 deselected, 5 warnings in 52.98s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_regime_research_route.py (post origin/dev merge)",
+        "exit_code": 0,
+        "result": "19 passed, 219 warnings in 254.63s (0:04:14)"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/regime/tests/test_registration.py (post origin/dev merge)",
+        "exit_code": 0,
+        "result": "19 passed, 1 warning in 314.81s (0:05:14)"
       }
     ]
+  },
+  "ci_return_diagnosis": {
+    "prior_approved_head": "daca4a39945cf4c424394e0c2e163faad78ed438",
+    "prior_approved_by": "Claude2",
+    "prior_approved_at": "2026-12-24T18:49:49Z",
+    "pr_number": 9258,
+    "branch_ci_run_id": 51642994977,
+    "ci_checks_summary": "15 successful, 2 failing (Test sweep shard 0 + Service suites aggregator), 0 pending",
+    "research_suite_job_id": 159631168880,
+    "research_suite_conclusion": "success",
+    "research_suite_summary": "1926 passed, 117 skipped, 7218 warnings, 10 subtests passed in 1126.43s (0:18:46)",
+    "smoke_acceptance_job_id": 159631168774,
+    "smoke_acceptance_observed_status": "completed:success",
+    "smoke_acceptance_completed_at": "2026-12-24T19:10:33Z",
+    "failed_job_id": 159631168929,
+    "failed_job_name": "Test sweep (shard 0)",
+    "failed_test": "scripts/test_dev_acceptance_stage.py TIMEOUT after 600s (343 passed, 1 failed)",
+    "service_suites_aggregator_job_id": 159646427039,
+    "service_suites_aggregator_note": "Failed solely due to Test sweep (shard 0); leg results were 7 success / 1 failure.",
+    "unrelated_to_task_changes": true,
+    "problem_register_class": "required check that fails under CI load",
+    "problem_register_pr": 9263,
+    "owning_task": "CI-LEDGER-TESTS-IN-PROCESS-20261224",
+    "code_diff_from_prior_approved_head": "none (only origin/dev merge and this evidence refresh)"
   }
 }
