@@ -1,5 +1,5 @@
 """tw-finmind-kbar-1m owner-path session run (non-blocking receipt)."""
-import json, os, time, urllib.error, urllib.request
+import json, os, subprocess, time, urllib.error, urllib.request
 from dataclasses import replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 
@@ -78,11 +78,31 @@ started = time.monotonic()
 STOP_MARKERS = (("FinMindQuotaError", "provider_402_quota_stop"), ("402", "provider_402_quota_stop"),
                 ("FinMindCredentialError", "provider_credential_error"),
                 ("DiskBudgetExhausted", "disk_budget_exhausted"))
+PLAN_EXEC_TIMEOUT_SECONDS = 60.0
+PLAN_CODE = "from services.source_ingestion.intraday_backfill import print_session_plan; print_session_plan()"
+
+
+def read_session_plan():
+    """KBAR_SESSION_PLAN when set, else the plan from the API container, which alone sees the live store."""
+    raw = os.environ.get("KBAR_SESSION_PLAN", "").strip()
+    container = os.environ.get("KBAR_API_CONTAINER_ID", "").strip()
+    if raw or not container:
+        return raw
+    symbol_env = os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "")
+    try:
+        proc = subprocess.run(
+            ["docker", "exec", "-e", f"KBAR_SESSION_DATE={run_date}",
+             "-e", f"SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS={symbol_env}", container, "python3", "-c", PLAN_CODE],
+            capture_output=True, text=True, errors="replace", check=True, timeout=PLAN_EXEC_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return '{"error":"plan_exec_failed"}'
+    return proc.stdout.strip()
 
 
 def plan_sessions():
     """The run day first, then earlier sessions the live store lacks (newest first)."""
-    raw = os.environ.get("KBAR_SESSION_PLAN", "").strip()
+    raw = read_session_plan()
     if not raw:
         return [], "plan_not_provided", []
     try:

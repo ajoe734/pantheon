@@ -3457,7 +3457,7 @@ class _CatchUpWorld:
             print_session_plan()
         return out.getvalue().strip()
 
-    def run(self, session_date: str = "2026-12-28", *, timeout: str = "900") -> dict:
+    def run(self, session_date: str = "2026-12-28", *, timeout: str = "900", extra_env: dict | None = None) -> dict:
         def urlopen(req, timeout=None):
             path = "/" + req.full_url.split("://", 1)[1].split("/", 1)[1]
             resp = self.client.request(req.get_method(), path, content=req.data, headers=dict(req.header_items()))
@@ -3468,7 +3468,7 @@ class _CatchUpWorld:
         env = {"SOURCE_INGEST_API_URL": "http://runtime.test", "SOURCE_INGEST_CONTROLLER_TOKEN": self.token,
                "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": ",".join(_CATCH_UP_SYMBOLS),
                "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": timeout, "KBAR_SESSION_DATE": session_date,
-               "KBAR_SESSION_PLAN": self.plan(session_date)}
+               "KBAR_SESSION_PLAN": self.plan(session_date), **(extra_env or {})}
         real_gmtime = time.gmtime
         gmtime = lambda *a: real_gmtime(*a) if a else real_gmtime(self.now.timestamp())
         out = io.StringIO()
@@ -3700,37 +3700,53 @@ def test_late_session_with_an_official_row_reconciles_at_its_real_time(tmp_path,
 
 
 @pytest.mark.parametrize("exec_fails", [False, True])
-def test_shell_passes_live_store_plan_from_the_api_container_to_the_run(tmp_path, exec_fails):
-    """The deploy function itself, with a docker that runs the real helper against a real store."""
-    managed = tmp_path / "managed"
-    (managed / "scripts").mkdir(parents=True)
-    (managed / "scripts" / "finmind_kbar_1m_run.py").write_text(
-        "import json, os\nprint(json.dumps({'connector_id': 'tw-finmind-kbar-1m', 'dataset': 'tw_price_1m',"
-        " 'status': 'failed', 'reason': 'probe', 'detail': os.environ['KBAR_SESSION_PLAN']}))\n", encoding="utf-8")
+def test_run_reads_the_live_store_plan_from_the_api_container(tmp_path, monkeypatch, exec_fails):
+    """No KBAR_SESSION_PLAN: the real run.py asks a docker that runs the real helper against the real store."""
+    world = _CatchUpWorld(tmp_path, monkeypatch)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"
     docker.write_text(
         "#!/usr/bin/env bash\n" + ("exit 1\n" if exec_fails else
-        'shift\nwhile [[ "$1" == -e ]]; do export "$2"; shift 2; done\nshift\n'
-        f'shift\nPYTHONPATH={ROOT} INTRADAY_STORE_ROOT={tmp_path / "store"} exec {sys.executable} "$@"\n'),
+        '[[ "$1" == exec ]] || exit 2\nshift\nwhile [[ "$1" == -e ]]; do export "$2"; shift 2; done\n'
+        '[[ "$1" == cid-source-ingest && "$2" == python3 ]] || exit 3\nshift 2\n'
+        f'PYTHONPATH={ROOT} INTRADAY_STORE_ROOT={tmp_path / "intraday"} exec {sys.executable} "$@"\n'),
         encoding="utf-8")
     docker.chmod(0o755)
-    script = (ROOT / "scripts" / "deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+
+    receipt = world.run(extra_env={"KBAR_SESSION_PLAN": "", "KBAR_API_CONTAINER_ID": "cid-source-ingest",
+                                   "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+    if exec_fails:
+        assert (receipt["status"], receipt["reason"]) == ("failed", "kbar_catch_up_plan_unavailable")
+        assert receipt["catch_up"] == "plan_error:plan_exec_failed"
+        assert {day for _, day in world.calls} == {"2026-12-28"}
+    else:
+        assert (receipt["status"], receipt["catch_up"]) == ("completed", "ok")
+        assert _by_day(receipt)["2026-12-24"][0] == "fetched"
+        assert {day for _, day in world.calls} == {"2026-12-28", "2026-12-24"}
+
+
+@pytest.mark.parametrize("override", ["", '{"sessions": []}'])
+def test_shell_hands_the_api_container_id_to_the_run(tmp_path, override):
+    """The deploy function passes the container id and leaves a KBAR_SESSION_PLAN override alone."""
+    managed = tmp_path / "managed"
+    (managed / "scripts").mkdir(parents=True)
+    (managed / "scripts" / "finmind_kbar_1m_run.py").write_text(
+        "import json, os\nprint(json.dumps({'connector_id': 'tw-finmind-kbar-1m', 'dataset': 'tw_price_1m',"
+        " 'status': 'failed', 'reason': 'probe', 'detail': json.dumps([os.environ.get('KBAR_API_CONTAINER_ID'),"
+        " os.environ.get('KBAR_SESSION_PLAN', '')])}))\n", encoding="utf-8")
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     functions = script[script.index("_finmind_kbar_1m_guarded_exec() {"):script.index("# Records the call id of this invocation")]
+    env = {**os.environ, "PANTHEON_REMOTE_DIR": str(managed), "KBAR_SESSION_DATE": "2026-12-28",
+           "SOURCE_INGEST_CONTROLLER_TOKEN": "probe-controller-token"}
+    env.pop("KBAR_SESSION_PLAN", None)
+    if override:
+        env["KBAR_SESSION_PLAN"] = override
     proc = subprocess.run(
         ["bash", "-c", "set -euo pipefail\n" + functions +
          '\nrun_finmind_kbar_1m_session cid-source-ingest\nprintf "%s" "$KBAR_1M_JSON"'],
-        capture_output=True, text=True, timeout=60,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PANTHEON_REMOTE_DIR": str(managed),
-             "SOURCE_INGEST_CONTROLLER_TOKEN": "probe-controller-token", "KBAR_SESSION_DATE": "2026-12-28",
-             "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": "0050,2317,2330"},
+        capture_output=True, text=True, timeout=60, env=env,
     )
     assert proc.returncode == 0, proc.stderr
-    plan = json.loads(json.loads(proc.stdout)["detail"])
-    if exec_fails:
-        assert plan == {"error": "plan_exec_failed"}
-    else:
-        assert [s["session_date"] for s in plan["sessions"]] == [
-            "2026-12-28", "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21"]
-        assert plan["sessions"][1]["missing"] == ["0050", "2317", "2330"]
+    assert json.loads(json.loads(proc.stdout)["detail"]) == ["cid-source-ingest", override]
