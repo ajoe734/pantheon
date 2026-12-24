@@ -433,3 +433,88 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
     assert report["reason"] == "only_non_search_citations"
     assert report["sample_snapshot_reason"] == expected
     assert json.loads(stage._clip(json.dumps(report, sort_keys=True))) == report
+
+
+def _split(probe, cases, cut="2026-12-20T00:00:00Z", meeting=None):
+    return read_after(probe, cases, probe._parse_instant(cut), meeting)
+
+
+def read_after(probe, cases, after, meeting=None):
+    # Reuse read()'s fixtures by wrapping probe.run to inject the cut.
+    original = probe.run
+    try:
+        probe.run = lambda f: original(f, after)
+        return read(probe, cases, meeting)
+    finally:
+        probe.run = original
+
+
+def unavailable_5xx(cid, composed_at):
+    return dict(case(cid, [], status="unavailable", reason="search_gateway:http_503",
+                     unavailable=[{"owner": "search_gateway", "reason": "http_503"}]),
+                composed_at=composed_at)
+
+
+def test_time_split_groups_old_failure_new_pass_and_keeps_cumulative_verdict(probe):
+    cases = [dict(unavailable_5xx("old-fail", "2026-12-19T23:59:59Z")),
+             dict(case("new-pass"), composed_at="2026-12-20T00:00:01Z"),
+             dict(case("new-fail", GOOD[:1]), composed_at="2026-12-21T00:00:00Z")]
+    split = _split(probe, cases)["diagnostics"]["time_split"]
+    assert split["after"]["case_files"] == 2 and split["after"]["relevant"] == 1
+    assert split["after"]["not_relevant"] == 1 and split["after"]["search_http_5xx"] == 0
+    assert split["at_or_before"]["case_files"] == 1 and split["at_or_before"]["search_http_5xx"] == 1
+    assert split["unknown"]["case_files"] == 0 and split["after_utc"] == "2026-12-20T00:00:00Z"
+    # Only the pre-cut failure plus a passing cut-later case: cumulative result still fails.
+    report = _split(probe, cases[:2])
+    assert not report["passed"] and report["not_relevant"] == 1
+    assert report["diagnostics"]["time_split"]["after"]["not_relevant"] == 0
+
+
+def test_time_split_boundary_timezone_and_unknown(probe):
+    cases = [dict(case("at-cut"), composed_at="2026-12-20T08:00:00+08:00"),
+             dict(case("tz-after"), composed_at="2026-12-20T08:00:01+08:00"),
+             dict(case("naive"), composed_at="2026-12-25T00:00:00"),
+             dict(case("date-only"), composed_at="2026-12-25"),
+             dict(case("garbage"), composed_at="soon"),
+             dict(case("number"), composed_at=1766188800)]
+    split = _split(probe, cases)["diagnostics"]["time_split"]
+    assert (split["at_or_before"]["case_files"], split["after"]["case_files"],
+            split["unknown"]["case_files"]) == (1, 1, 4)
+    assert split["unknown"]["relevant"] == 4
+    # Meeting reads carry no composed_at today: unknown, never inferred from the meeting.
+    meeting = {"status": "ok", "items": GOOD, "truncated": False, "question": case("x")["groups"]["evidence"]["question"]}
+    report = _split(probe, [case("p1"), case("p2")], meeting=meeting)
+    assert report["diagnostics"]["time_split"]["unknown"]["case_files"] == 3
+    assert report["diagnostics"]["time_split"]["after"]["case_files"] == 0
+    with_time = dict(meeting, composed_at="2026-12-21T00:00:00Z")
+    assert _split(probe, [case("p1"), case("p2")], meeting=with_time)[
+        "diagnostics"]["time_split"]["after"]["case_files"] == 1
+
+
+def test_unset_cut_adds_nothing_and_invalid_cut_returns_one(probe, monkeypatch, capsys):
+    cases = [case("a"), case("b")]
+    assert "time_split" not in read(probe, cases)["diagnostics"]
+    monkeypatch.setattr(probe, "_request", lambda request: {"access_token": "t"})
+    for key in probe.REQUIRED:
+        monkeypatch.setenv(key, "https://private.invalid")
+    for bad in ("yesterday", "2026-12-20T00:00:00", "2026-12-20"):
+        monkeypatch.setenv("ACCEPTANCE_CASE_FILE_AFTER", bad)
+        assert probe.main() == 1
+        assert "invalid_ACCEPTANCE_CASE_FILE_AFTER" in capsys.readouterr().out
+
+
+def test_time_split_survives_stage_tail_and_exit_stays_cumulative(probe, monkeypatch, capsys):
+    cases = [dict(case(f"private-{i}", GOOD if i < 10 else GOOD[:1]), composed_at="2026-12-21T00:00:00Z")
+             for i in range(22)]
+    report = _split(probe, cases)
+    with monkeypatch.context() as patch:
+        patch.setattr(probe, "run", lambda fetch, after=None: report)
+        patch.setattr(probe, "_request", lambda request: {"access_token": "t"})
+        for key in probe.REQUIRED:
+            patch.setenv(key, "https://private.invalid")
+        patch.setenv("ACCEPTANCE_CASE_FILE_AFTER", "2026-12-20T00:00:00Z")
+        assert probe.main() == 1
+    output = capsys.readouterr().out.strip()
+    assert len(output) > stage.DETAIL_LIMIT
+    expected = json.dumps(report["diagnostics"]["time_split"], sort_keys=True, separators=(",", ":"))
+    assert '"time_split":' + expected in stage._clip(output)
