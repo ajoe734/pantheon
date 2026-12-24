@@ -3,7 +3,8 @@
   "problem": "unavailable-owner-closeout-reassigned-recovery",
   "origin_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
   "base_commit": "fa5e59f60f9e3fd803df156a34048630b2e14e28",
-  "refreshed_origin_dev": "077f979e184964b93859c379f53915919d87076e",
+  "refreshed_origin_dev": "52c5463fedc1dc045e13d21777804914a8591dbb",
+  "previous_refreshed_origin_dev": "077f979e184964b93859c379f53915919d87076e",
   "scope": "source and tests only; no live status/runtime or service mutation, no change to SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 or its candidate, no hosted action",
   "live_activity_log_verification": {
     "source": "$PANTHEON_STATUS_ROOT/ai-activity-log.jsonl (read-only)",
@@ -82,6 +83,10 @@
     "interpreter": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider",
     "pre_fix_reproduction": "task_has_active_worker_recovery=True; Refusal #1 DependencyContractBusy: prior has pending worker_recovery; Refusal #2 ValueError: missing or stale landed receipt; Refusal #3 DependencyContractBusy: prior has pending worker_recovery",
     "rewrite_suite_after_ff_origin_dev": "654 passed, 35 skipped, 142 subtests passed in 71.49s (test_dev_plan.py + test_worker_recovery.py + test_task_authority_helper_identity.py)",
+    "rewrite_and_integration_receipt_after_merge_52c5463fed": "761 passed, 35 skipped, 142 subtests passed in 79.56s (test_dev_plan.py + test_worker_recovery.py + test_task_authority_helper_identity.py + test_integration_receipt.py)",
+    "supervisor_unavailable_after_merge_52c5463fed": "11 passed, 493 deselected, 3 subtests passed in 2.69s (test_supervisor.py -k 'UnavailableApprovedCloseoutReassignedRecoveryTests or unavailable')",
+    "recovery_contract_boundaries_after_merge_52c5463fed": "26 passed in 4.55s (test_recovery_contract_boundaries.py)",
+    "diff_budget_after_merge_52c5463fed": "production +232 (+245/-13), test +538, docs/evidence +98 (exit 0)",
     "test_scope_request_reassigned_after_ff_origin_dev": "21 passed in 4.62s",
     "new_supervisor_tests_after_ff_origin_dev": "2 passed, 502 deselected, 3 subtests passed in 1.60s (UnavailableApprovedCloseoutReassignedRecoveryTests)",
     "test_supervisor_full": "503 passed, 212 subtests passed, 1 failed (pre-existing baseline)",
@@ -94,5 +99,45 @@
       "scripts/test_ai_status.py::TaskBriefLifecycleAndRecoveryTests::test_assign_stores_brief_and_lifecycle_transitions_preserve_it"
     ]
   },
+  "ci_red_return_analysis": {
+    "pr_number": 9234,
+    "prior_approved_head": "fe77d826c483c56459f38f2471c4ffc55f4fc1dd",
+    "workflow_run_id": 51520656208,
+    "production_diff_changed": false,
+    "merge_commit_with_origin_dev": "371792737790d00f4d36a853c75338cc8793e000",
+    "failing_jobs": [
+      {
+        "name": "Service suites (postgres)",
+        "job_id": 159224004097,
+        "conclusion": "failure",
+        "error": "Initialize containers: docker pull public.ecr.aws/docker/library/postgres:16-alpine failed 3x with 'Error response from daemon: toomanyrequests: Data limit exceeded', skipping checkout/setup-python; step 7 then failed with '/usr/bin/python3: No module named pytest'.",
+        "related_to_task_diff": false
+      },
+      {
+        "name": "Research suite",
+        "job_id": 159224004167,
+        "conclusion": "failure",
+        "summary": "1 failed, 1884 passed, 117 skipped, 10 subtests passed",
+        "failing_test": "services/research/tests/test_regime_research_route.py::test_three_personas_create_one_run_and_not_due_writes_nothing",
+        "error": "Line 313 AssertionError: research_events.jsonl gained 'run_completed' between _wait(module, run_id) returning on status=='completed' and the second _store_snapshot(module). Caused by ordering in services/research/main.py:4630-4631 (_finish_run calls store.put_run(run) before store.append_event(events[-1])).",
+        "related_to_task_diff": false
+      }
+    ],
+    "action_taken": "Merged latest origin/dev (52c5463fedc1dc045e13d21777804914a8591dbb) cleanly without force-push (commit 371792737790d00f4d36a853c75338cc8793e000), left all four task source/test files identical to approved head fe77d826c4, recorded both out-of-scope CI failures as residual findings, re-verified locally, and resubmitted PR #9234 for fresh CI and exact-head review."
+  },
+  "residual_findings_outside_scope": [
+    {
+      "surface": "CI infrastructure / Branch CI Gate 'Service suites (postgres)' (job 159224004097)",
+      "finding": "docker pull public.ecr.aws/docker/library/postgres:16-alpine failed with 'toomanyrequests: Data limit exceeded' during Initialize containers, skipping checkout/setup-python and causing step 7 to fail with '/usr/bin/python3: No module named pytest'.",
+      "task_scope": "outside_scope",
+      "files_touched_by_this_task": []
+    },
+    {
+      "surface": "services/research/main.py:4630-4631 and services/research/tests/test_regime_research_route.py:313 ('Research suite' job 159224004167)",
+      "finding": "_finish_run persists store.put_run(run) before store.append_event(events[-1]), so _wait(module, run_id) can return on status=='completed' before 'run_completed' is appended to research_events.jsonl, racing with _store_snapshot(module) in test_three_personas_create_one_run_and_not_due_writes_nothing.",
+      "task_scope": "outside_scope",
+      "files_touched_by_this_task": []
+    }
+  ],
   "manifest_sync_required": false
 }
