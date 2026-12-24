@@ -26,6 +26,7 @@
   ],
   "verification": {
     "interpreter": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider",
+    "after_merging_dev_227c0a9d7c": "test_ai_status, rewrite and test_supervisor together: 2116 passed, 36 skipped, 4 failed; all 4 are listed under preexisting_failures",
     "test_supervisor": "501 passed, 1 failed (also fails on unmodified dev)",
     "test_ai_status_and_rewrite": "1615 passed, 36 skipped, 3 failed (same 3 fail on unmodified dev); run before the supervisor status_file guard, which these suites do not exercise except through test_dev_plan",
     "test_dev_plan_with_installed_adapter": "611 passed, 6 skipped, 5 failed (same 5 fail on unmodified dev), including the installed-adapter end-to-end test, DEV_PLAN_BOARD_DIR at adapter dda441613e48; without the adapter 587 passed, 35 skipped",
