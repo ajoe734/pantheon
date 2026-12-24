@@ -1,0 +1,38 @@
+{
+  "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-4",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_commit": "b57469be0fb83822f4844740b8c7d014bd0ba200",
+  "code_commit": "a4beff45ba7e3b28bd66bf89fc8a6e0e7780a678",
+  "scope": "Source and tests only. No deployment, no hosted data read or write, no Governance decision created or signed, no Registry or Governance change. Test decisions exist only in an in-memory test reader.",
+  "changes": [
+    "acceptance/regime_hosted.py: the gate approver constant and regime-validation:<artifact> rule are removed. An approved model must carry approval_decision_id, approver and approval_evidence that pass ApprovalEvidence.require_valid as of approved_at, matched to tenant, entry id, version, candidate digest, decision id and actor.",
+    "acceptance/regime_hosted.py: report rows times cadence is compared with metadata.training_sessions. Found while checking a real registration: the previous comparison refused every medium volatility entry (training_history_invalid).",
+    "services/research/regime/registration.py: before creating, Research reads this tenant's entries of the strategy family and reuses one that holds the same fit (everything sent except the run provenance). Only a leftover draft is advanced. Anything else still goes to create, where Registry decides.",
+    "services/research/main.py: the registry client reads GET /api/registry/strategies/{strategy_id}/entries, filtered to its tenant; the outdated approval comment is corrected."
+  ],
+  "reproduction": {
+    "state": "Unchanged registration.py, real RegistryService rules (in-memory store), same fit with source_run_id rrun-1 then rrun-2.",
+    "command": "python -m pytest -q services/research/regime/tests/test_registration.py -k \"identical_fit or different_content\"",
+    "result": "1 failed, 3 passed",
+    "observed": "RegistryConflictError (HTTP 409 on the route): command_key regime-model:<artifact> was already committed with a different request payload."
+  },
+  "verification": {
+    "command": "python -m pytest -q acceptance/test_regime_hosted.py services/research/tests/test_regime_research_route.py services/research/regime services/registry/test_paper_scope_registry.py",
+    "exit_code": 0,
+    "passed": 227,
+    "at_commit": "a4beff45ba7e3b28bd66bf89fc8a6e0e7780a678",
+    "environment": "Temporary venv with requirements.txt, services/research/runtime-requirements.txt, services/registry/requirements.txt, pytest, httpx. PR CI and independent review are not asserted here."
+  },
+  "limits": [
+    "Reuse requires identical content. If the training data is unchanged but the validation config, gate thresholds or library version change what is registered under the same fit, the run still ends registry_rejected.",
+    "Identical refit was verified with the in-memory Registry store, including its HTTP routes. The Postgres store and a refit on the hosted machine were not exercised.",
+    "An approval with an authorization_scope fails the offline check, as Registry itself refuses a scoped approval for a model_artifact."
+  ],
+  "writers": {
+    "manifest_sync_required": false,
+    "reason": "No new or changed writer, job or store. The registry.entries writer creates fewer entries on a repeat fit; the added call is a read. storage-manifest.json is untouched."
+  },
+  "hand_back": "Return to REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115 to collect evidence after deployment. models.json rows must keep approval_decision_id, approver, approved_at, owner_tenant and approval_evidence. Criteria that require approved models remain unmet until an authorized model_artifact approval flow exists."
+}
