@@ -1,0 +1,36 @@
+{
+  "task_id": "CI-LEDGER-TESTS-IN-PROCESS-20261224",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "evidence_class": "functional",
+  "base_sha": "dcd5423b2f",
+  "measured_head_sha": "5aaf36748af549ddbc8c582c6c8324a5649eee53",
+  "pull_request": 9264,
+  "change": [
+    "_run_continuity_cli executes acceptance/probes/paper-ledger-carry-across-bindings as __main__ inside the test process. The code object is compiled once; each call runs it in a new namespace, so probe module globals cannot carry over.",
+    "os.environ, sys.argv, sys.path, cwd and root logging handlers are set for the call and restored in a finally block. stdout, stderr, SystemExit and uncaught exceptions map to the CompletedProcess fields the call sites already read. Log records and warnings still reach captured stderr."
+  ],
+  "collected_count": {"before": 454, "after": 458, "original_cases_retained": 454, "added": 4},
+  "added_cases": [
+    "test_paper_ledger_in_process_probe_runs_do_not_leak_state_in_either_order",
+    "test_paper_ledger_probe_executable_runs_with_empty_environment[pass-0]",
+    "test_paper_ledger_probe_executable_runs_with_empty_environment[failure-1]",
+    "test_paper_ledger_probe_executable_runs_with_empty_environment[bad_argument-2]"
+  ],
+  "assertions_changed": "none; the only lines removed from the test file are the old helper's probe path, command list and subprocess.run call",
+  "tests_deleted_or_skipped": 0,
+  "isolation_proof": "A passing and a failing three-account replacement scenario with different arguments and environment run in both orders. Return code, stdout and stderr are identical across orders; environment, argv, sys.path, cwd, std streams, logging handlers and level, warning filters and paper_runtime module attributes are unchanged after each call.",
+  "real_subprocess_proof": "The probe file is executed directly (shebang) with env={} for pass (exit 0), failure (exit 1) and bad argument (exit 2). Return code, stdout and stderr equal the in-process helper's.",
+  "timing": {
+    "github_actions_before_seconds": "382 to 570 on successful runs; 600 s timeout on runs 51632477264 and 51642994977 (from the task brief)",
+    "github_actions_after": {"run_id": 51654794546, "job": "Test sweep (shard 0)", "job_id": 159672337475, "file_seconds": 53.4, "result": "458 passed, 1 warning in 52.17s", "limit_seconds": 240},
+    "local_before": "did not finish within a 580 s bound (exit 124)",
+    "local_after": "458 passed in 240.90s"
+  },
+  "unchanged": ["sweep timeout and shard settings", "probe under acceptance/", "existing direct subprocess.run probe cases"],
+  "limitations": [
+    "In-process calls no longer have the 30 s per-call subprocess timeout; the per-file sweep timeout still bounds a hang.",
+    "Modules the probe imports (services.*) are shared with the test process instead of being re-imported per call."
+  ],
+  "manifest_sync_required": false
+}
