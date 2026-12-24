@@ -1,0 +1,155 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110",
+  "owner": "Human/Ops",
+  "reviewer": "Antigravity2",
+  "kind": "hosted read-only acceptance observation",
+  "verdict": "pass",
+  "release_identity": {
+    "bff": "a149d86b2860bfb6a247084590b2a199bec142b6",
+    "frontend": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+    "read_at": "2026-12-24T02:19Z to 02:30Z",
+    "release_state": "deployed, not accepted: probe:mgmt-strategy-meeting-research-readable failed in run 51482115176 (research run list; task RESEARCH-RUNS-LEGACY-PARENT-OWNER-20261224); the readings below do not use that list"
+  },
+  "acceptance": {
+    "ac1_cards_with_verified_citations": {
+      "result": "met",
+      "read_at": "2026-12-24T02:19:55.532356+00:00",
+      "cards": 37,
+      "by_source": {
+        "collector:collector-paper-nber-rss": 12,
+        "collector:collector-papers": 15,
+        "collector:collector-paper-openalex": 3,
+        "collector-theme:collector-tw-threads": 5,
+        "collector-theme:collector-tw-cmoney-forum": 2
+      },
+      "cited_spans": 63,
+      "verbatim_at_stored_offsets": "all",
+      "source_rows_missing": 0,
+      "how": "Every non-news card in the extraction ledger was compared with stored_text of its source record in the Postgres source evidence store; each cited span equals the stored text at its recorded offsets.",
+      "repository_checker": {
+        "program": "acceptance/discovery_source_citations.py",
+        "program_sha256": "0d935cfa67658fc7f431c729806aae08463a3e53a368376b69115fcdcd49edda",
+        "changed_for_this_run": "_snapshot opens the live databases read-only (mode=ro, query_only) instead of requiring a frozen copy",
+        "last_6_days": {
+          "verdict": "passed",
+          "origins": {
+            "paper": {
+              "cards": 1,
+              "verified_cards": 1,
+              "citations": 2,
+              "original_offsets": 2,
+              "reanchored": 0,
+              "rejected": 0,
+              "missing_text": 0
+            },
+            "community_theme": {
+              "cards": 1,
+              "verified_cards": 1,
+              "citations": 3,
+              "original_offsets": 3,
+              "reanchored": 0,
+              "rejected": 0,
+              "missing_text": 0
+            }
+          },
+          "errors": {}
+        },
+        "last_30_days": {
+          "verdict": "failed",
+          "errors": {
+            "missing_version": 35
+          },
+          "why": "The queue database prunes source text about seven days after processing, so the checker cannot read 35 older cards there. The Postgres comparison above covers them."
+        }
+      }
+    },
+    "ac2_daily_cap": {
+      "result": "met",
+      "read_at": "2026-12-24T02:19:53.711328+00:00",
+      "cap": 400,
+      "days_with_recorded_cap": 29,
+      "first": "2026-11-26",
+      "last": "2026-12-24",
+      "days_over_cap": [],
+      "days_that_reached_the_cap": [
+        "2026-11-26",
+        "2026-11-27",
+        "2026-11-28",
+        "2026-11-29",
+        "2026-11-30",
+        "2026-12-01",
+        "2026-12-02",
+        "2026-12-03",
+        "2026-12-04",
+        "2026-12-08",
+        "2026-12-09"
+      ],
+      "days_without_recorded_cap": [
+        "2026-11-25"
+      ],
+      "calls_per_day": {
+        "2026-11-25": 106,
+        "2026-11-26": 400,
+        "2026-11-27": 400,
+        "2026-11-28": 400,
+        "2026-11-29": 400,
+        "2026-11-30": 400,
+        "2026-12-01": 400,
+        "2026-12-02": 400,
+        "2026-12-03": 400,
+        "2026-12-04": 400,
+        "2026-12-05": 300,
+        "2026-12-06": 54,
+        "2026-12-07": 382,
+        "2026-12-08": 400,
+        "2026-12-09": 400,
+        "2026-12-10": 294,
+        "2026-12-11": 140,
+        "2026-12-12": 47,
+        "2026-12-13": 68,
+        "2026-12-14": 252,
+        "2026-12-15": 302,
+        "2026-12-16": 383,
+        "2026-12-17": 367,
+        "2026-12-18": 288,
+        "2026-12-19": 36,
+        "2026-12-20": 66,
+        "2026-12-21": 328,
+        "2026-12-22": 322,
+        "2026-12-23": 229,
+        "2026-12-24": 20
+      }
+    },
+    "ac3_template_evaluations": {
+      "result": "met",
+      "probe": "acceptance/probes/discovery-pipeline stage templates_evaluated, state probe run 51491026342 against the pair above",
+      "values": {
+        "evaluated": 171,
+        "governed_snapshot_id": "gmd-2026-12-18-f2defd1f285f4b7b5c7af322b51e82fdac5102e3",
+        "history_depth": 513,
+        "history_depth_missing": 0,
+        "history_depth_samples": 171,
+        "history_depth_status": "observed",
+        "newest_evaluation_day": "2026-12-18",
+        "registered": 182,
+        "window_start": "2024-11-11"
+      }
+    }
+  },
+  "limits": [
+    "The same probe run reports the stage hypothesis_cards as failed with reason no_verified_hypothesis_card_last_24h: no verified card was produced in the 24 hours before the reading. This card asks whether real papers and posts produced verified cards, not for a daily rate; the current low yield is owned by L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223.",
+    "Two cards are in the window that the repository checker can still read (one paper, one weekly community theme).",
+    "No strategy has passed the gate; that is DISCOVERY-W3 and is not claimed here."
+  ],
+  "raw_reports": {
+    "location": "development host ~/claude-evidence/stuck-acceptance-20261224/raw/",
+    "sha256": {
+      "w2_cards_20261224.json": "1e7f852ef7cee028559ebce6b0317b296bf0da4e70de4e7e185287e81eb6cea0",
+      "w2_daily_calls_20261224.json": "66aabf233f8818990528becfa3133856a608ff1a5b0ac05751d7a27ad864f70d",
+      "w2_citation_checker_20261224.json": "0a0b10c3d473e36a3ee50a845d6b3de7fb25586c443e6b8167d18c5b61a4a87a",
+      "state_probes_51491026342.json": "f894facd3a661078d312779ea2e8b14d4c8c5353b221d754fce359d9b6e7467a"
+    }
+  },
+  "method": "Read-only python on stdin through docker exec in the served source-ingest container (SQLite mode=ro, Postgres default_transaction_read_only) and the downloaded artifact of a GitHub Actions run. No write and no upstream request. No credential or host address is recorded."
+}
