@@ -1,0 +1,192 @@
+{
+  "task_id": "TW-SAME-DAY-TPEX-CALENDAR-COVER-20261224",
+  "delivery_state": "functional_verified_pending_review",
+  "hosted_acceptance_owner": "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112",
+  "register_class": "RC2 market data; same-day close row (TW-SAME-DAY-CLOSE-VIA-COLLECTOR-20261112) in docs/operations/problem-register.md; instance 2026-12-24",
+  "branch_base_commit": "20580992cb5ec8fe24d66e24630c7157fa5b2549",
+  "origin_dev_at_handoff": "49950d9a27ef0ac92cad418b57b62bc8139b62f3",
+  "hosted_case_reproduction": {
+    "observed_at": "2026-12-24T17:47:40Z",
+    "observed_commit": "4b9c5c933b",
+    "official_connector_id": "tw-twse-tpex-official-market",
+    "official_record_source_id_prefix": "tw-official:tw_price_daily:TPEx:00411A",
+    "official_session_date": "2026-12-23",
+    "official_receipt_at": "2026-12-23T23:35:06Z",
+    "official_calendar_evidence": null,
+    "cover_trade_date": "2026-12-24",
+    "cover_twse_receipt_at": "2026-12-24T12:29:31Z",
+    "cover_tpex_receipt_at": "2026-12-24T12:27:58Z",
+    "cover_applies": true,
+    "red_phase_command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_controller_worker.py -k \"tpex_prior_session_with_verified_two_venue_cover_hosted_20261224\"",
+    "red_phase_exit_code": 1,
+    "red_phase_error": "services.source_ingestion.controller_worker.ControllerTickError: terminal source readback failed closed: tw-twse-tpex-official-market:source_data_stale[market_input_calendar_unverifiable]",
+    "red_phase_summary": "1 failed, 264 deselected, 1 warning in 6.29s"
+  },
+  "fix_summary": {
+    "file": "services/source_ingestion/controller_worker.py",
+    "patched_file_sha256": "b7952409758348ce61251f621fe64cb1aa74c5f25c4e26dc58f8664a57f945fd",
+    "root_cause": "_validate_terminal_readback only evaluated the verified two-venue collector close cover when evaluate_taiwan_market_freshness returned market_input_stale. Because governed_taiwan_calendar_evidence returns None for TPEx, a prior-session TPEx official row without calendar_evidence first returned market_input_calendar_unverifiable (or market_input_stale_refresh >24h after a weekday holiday close), bypassing the cover check.",
+    "changes": [
+      "Added _collector_cover_calendar_evidence(collector_close_cover) (line 830) returning governed_taiwan_calendar_evidence(venue='TWSE', trade_date=trade_date) only when the cover lineage contains an admitted collector-tw-twse-price-history close for that exact trade_date.",
+      "Updated _validate_terminal_readback (lines 1522-1564) so that when collector_cover_applies is True, the cover is evaluated not only on market_input_stale, but also when cal_ev is None and the first reason is market_input_calendar_unverifiable or market_input_stale_refresh (with refresh_receipt_dt >= _collector_cover_session_close(cover.trade_date) and within MAX_TW_REFRESH_RECEIPT_AGE_SECONDS).",
+      "When cal_ev is None, the cover evaluation uses _collector_cover_calendar_evidence(collector_close_cover); when the official record carries cal_ev (valid or tampered), it keeps passing cal_ev directly so tampered calendar evidence is never rescued by a cover.",
+      "Only accepts when cover_ok is True; otherwise preserves the original refusal reason (tw_reason) unchanged."
+    ],
+    "calendar_proof_boundary": "TWSE calendar proof is NOT relabelled as TPEx proof and is never attached to or mutated onto any TPEx official record. _collector_cover_calendar_evidence binds governed TWSE calendar proof exclusively to a verified two-venue collector cover that itself contains an admitted collector-tw-twse-price-history close for cover['trade_date']. governed_taiwan_calendar_evidence(venue='TPEx', ...) continues to return None.",
+    "unchanged_behavior": [
+      "Without a cover, with a one-venue cover (TWSE-only, TPEx-only, or either venue missing latest_source_record_receipt), or with an older-session cover (e.g. 2026-12-23 on 2026-12-24 night), refusal stays tw-twse-tpex-official-market:source_data_stale[market_input_calendar_unverifiable].",
+      "A record carrying valid governed TWSE calendar_evidence keeps its present result (accepted with valid cover; market_input_stale without cover; market_input_stale_refresh when pre-close official refresh is >24h old on holiday afternoon).",
+      "A record carrying tampered calendar_evidence is still rejected with market_input_calendar_unverifiable even when a valid two-venue cover exists."
+    ]
+  },
+  "evaluate_taiwan_market_freshness_caller_audit": [
+    {
+      "file": "services/source_ingestion/controller_worker.py",
+      "lines": [1514, 1549],
+      "symbol": "_validate_terminal_readback",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": "fixed_in_this_task",
+      "notes": "With a verified two-venue collector close cover, TPEx prior-session rows without calendar_evidence are evaluated against the cover session using TWSE calendar proof bound to the cover's TWSE close. Without a valid cover, fails closed with market_input_calendar_unverifiable."
+    },
+    {
+      "file": "services/source_ingestion/runtime.py",
+      "lines": [1529],
+      "symbol": "_connector_freshness_summary_from_snapshot",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": true,
+      "disposition": "residual_finding",
+      "notes": "Passes latest_record.metadata.get('calendar_evidence') (None for TPEx) with no collector cover awareness; sets stale=True / status='stale' via market_input_calendar_unverifiable on weekday holiday or completed weekday gap."
+    },
+    {
+      "file": "scripts/project_market_data_to_bff_agora_surfaces.py",
+      "lines": [233],
+      "symbol": "_freshness_metadata",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": true,
+      "disposition": "residual_finding",
+      "notes": "Passes record metadata calendar_evidence (None for TPEx) with no collector cover awareness; marks stale=True and lastTypedFailure.code='market_input_calendar_unverifiable'."
+    },
+    {
+      "file": "services/execution/market_snapshot_admission.py",
+      "lines": [912],
+      "symbol": "admit_market_snapshot",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": true,
+      "disposition": "residual_finding",
+      "notes": "Evaluates Taiwan snapshots (also invoked via services/trade_journey/hosted_lifecycle_probe.py:853); returns reason_code='market_input_calendar_unverifiable' for TPEx snapshots without calendar_evidence on weekday holiday afternoon or completed weekday gap."
+    },
+    {
+      "file": "services/control-plane/bff/agora/operational_readiness.py",
+      "lines": [1401],
+      "symbol": "_evaluate_source_readiness",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": true,
+      "disposition": "residual_finding",
+      "notes": "Passes snapshot calendar_evidence (None for TPEx) with no collector cover awareness; sets freshness='stale' on market_input_calendar_unverifiable."
+    },
+    {
+      "file": "services/execution/lean_runtime/performance_telemetry.py",
+      "lines": [354],
+      "symbol": "is_portfolio_mark_fresh",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": true,
+      "disposition": "residual_finding",
+      "notes": "Passes mark calendar_evidence (None for TPEx) with no collector cover awareness; returns False on market_input_calendar_unverifiable."
+    },
+    {
+      "file": "scripts/deploy_nonprod_vm.sh",
+      "lines": [2303],
+      "symbol": "bounded_source_refresh_readback_active_paper_snapshot",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": true,
+      "disposition": "residual_finding",
+      "notes": "Explicitly supports .TPEX venue; raises SystemExit with market_input_calendar_unverifiable if an active paper snapshot is TPEx without calendar_evidence on a weekday holiday afternoon or completed weekday gap."
+    },
+    {
+      "file": "scripts/deploy_nonprod_vm.sh",
+      "lines": [3404],
+      "symbol": "bounded_source_refresh_preflight",
+      "can_receive_tpex_without_calendar_evidence": false,
+      "can_refuse_for_same_reason": false,
+      "disposition": "residual_finding_upstream_gate",
+      "notes": "Line 3404 is pre-gated at lines 3179-3192, which emit proceed/calendar_evidence_refresh_needed for any snapshot missing calendar_evidence before line 3404 runs. That upstream gate can cause repeated refresh attempts for TPEx snapshots without calendar_evidence."
+    },
+    {
+      "file": "services/trade_journey/hosted_lifecycle_probe.py",
+      "lines": [821],
+      "symbol": "_validate_natural_candidate",
+      "can_receive_tpex_without_calendar_evidence": true,
+      "can_refuse_for_same_reason": false,
+      "notes": "Line 821 does not pass calendar_evidence, but line 824 explicitly ignores market_input_calendar_unverifiable (and market_input_stale_refresh) and delegates strict snapshot admission to admit_market_snapshot at line 853 (tracked under services/execution/market_snapshot_admission.py:912)."
+    },
+    {
+      "file": "services/training-session/evaluation_authority.py",
+      "lines": [532],
+      "symbol": "_require_taiwan_trading_day_freshness",
+      "can_receive_tpex_without_calendar_evidence": false,
+      "can_refuse_for_same_reason": false,
+      "notes": "Line 531 unconditionally calls governed_taiwan_calendar_evidence(venue='TWSE', trade_date=bar_date.isoformat())."
+    }
+  ],
+  "residual_findings": [
+    {
+      "file": "services/source_ingestion/runtime.py",
+      "line": 1529,
+      "symbol": "_connector_freshness_summary_from_snapshot",
+      "detail": "Outside task artifact contract; can mark tw-twse-tpex-official-market stale on market_input_calendar_unverifiable when latest record is a TPEx row without calendar_evidence."
+    },
+    {
+      "file": "scripts/project_market_data_to_bff_agora_surfaces.py",
+      "line": 233,
+      "symbol": "_freshness_metadata",
+      "detail": "Outside task artifact contract; can mark projected TPEx rows stale with lastTypedFailure.code='market_input_calendar_unverifiable'."
+    },
+    {
+      "file": "services/execution/market_snapshot_admission.py",
+      "line": 912,
+      "symbol": "admit_market_snapshot",
+      "detail": "Outside task artifact contract; can reject TPEx snapshots (including via hosted_lifecycle_probe.py:853) with reason_code='market_input_calendar_unverifiable' on weekday holiday or completed weekday gap."
+    },
+    {
+      "file": "services/control-plane/bff/agora/operational_readiness.py",
+      "line": 1401,
+      "symbol": "_evaluate_source_readiness",
+      "detail": "Outside task artifact contract; can report freshness='stale' for TPEx snapshots without calendar_evidence via market_input_calendar_unverifiable."
+    },
+    {
+      "file": "services/execution/lean_runtime/performance_telemetry.py",
+      "line": 354,
+      "symbol": "is_portfolio_mark_fresh",
+      "detail": "Outside task artifact contract; can return False for TPEx marks without calendar_evidence via market_input_calendar_unverifiable."
+    },
+    {
+      "file": "scripts/deploy_nonprod_vm.sh",
+      "line": 2303,
+      "symbol": "bounded_source_refresh_readback_active_paper_snapshot",
+      "detail": "Outside task artifact contract; can SystemExit with market_input_calendar_unverifiable for active paper TPEx snapshots without calendar_evidence."
+    },
+    {
+      "file": "scripts/deploy_nonprod_vm.sh",
+      "line": 3182,
+      "symbol": "bounded_source_refresh_preflight",
+      "detail": "Outside task artifact contract; lines 3179-3192 emit proceed/calendar_evidence_refresh_needed before line 3404 for any snapshot missing calendar_evidence, including TPEx rows."
+    }
+  ],
+  "runtime_budget": "No new writer, recurring job, emitter, or provider call; readback validation predicate only. docs/operations/storage-manifest.json unchanged.",
+  "existing_tests_integrity": "No existing test was weakened, deleted, or had any assertion changed (0 lines removed in services/source_ingestion/tests/test_controller_worker.py).",
+  "tests_added": [
+    "test_terminal_readback_accepts_tpex_prior_session_with_verified_two_venue_cover_hosted_20261224",
+    "test_terminal_readback_tpex_cover_across_evening_preholiday_and_holiday_afternoon",
+    "test_terminal_readback_tpex_without_valid_cover_keeps_present_refusal_reason",
+    "test_collector_cover_calendar_evidence_bound_to_twse_close"
+  ],
+  "validation": {
+    "green_phase_command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_controller_worker.py services/source_ingestion/tests/test_tw_close_reconcile.py services/execution/test_market_snapshot_admission.py",
+    "green_phase_exit_code": 0,
+    "green_phase_summary": "336 passed, 1 warning in 163.99s (0:02:43)",
+    "prior_test_note": "Initial run failed on the new holiday-afternoon assertion because _tpex_hosted_20261224_readback used default daily policy gates (max_source_age=864000s, matching default_desired_state.json). Test updated to assert exact hosted row accepted across evening, pre-holiday night, and holiday afternoon under default daily gates, and to test the 24h refresh boundary identically for TPEx and TWSE under require_freshness_within_1d=True.",
+    "py_compile": "PY_COMPILE_OK",
+    "diff_check": "DIFF_CHECK_OK",
+    "existing_test_lines_removed": 0
+  }
+}
