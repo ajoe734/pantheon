@@ -3388,6 +3388,7 @@ if missing:
     emit("proceed", reason="closed_session_missing", session_date=str(session_date), symbols=missing, **missing_extras)
 if admission_failure:
     emit("error", reason="existing_snapshot_admission_failed", detail=admission_failure)
+# TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 + TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204:
 # Sessions covered only by provisional collector closes lack official rows: after
 # publication time, report them as pending_session_symbols so the bounded refresh
 # requests them without widening active Paper history.
@@ -3455,6 +3456,7 @@ wait_for_source_ingest_restore_readiness() {
   done
 }
 
+# TW-REFRESH-BOUNDED-ENTER-READINESS-20261130 (run 46323645365):
 # A bounded runtime stops the steady controller before recreating source-ingest, so
 # the /readyz heartbeat goes stale during cold start: a 503 whose only failing
 # dependency is source_freshness with controller_stale=true counts as ready; every
@@ -4910,6 +4912,7 @@ execute_taiwan_refresh_preflight_only() {
   return 0
 }
 
+# SOURCE-BROKER-TWO-YEAR-BACKFILL-HOSTED-20261127:
 # Resumable two-year FinMind broker-branch backfill into keyed/tw_broker_top, inside
 # the bounded runtime (memory.peak capture, market-open guard, one steady restore).
 # Token passed by name, never printed; BROKER_BACKFILL_VERIFY_ONLY=true is read-only.
@@ -5364,6 +5367,7 @@ except Exception:
 }
 
 # ---------------------------------------------------------------------------------------------
+# TW-REFRESH-ONE-BOUNDED-RUNTIME-PER-RUN-20261120:
 # One bounded runtime per refresh run: the first profile records the steady posture,
 # stops the steady controller and recreates source-ingest once (run-wide egress; token
 # only with a FinMind profile). Later profiles reuse it; the steady check restores once.
@@ -5474,6 +5478,8 @@ except Exception:
 # steady posture; an entered same-image record with exact pre-environment and running
 # containers is restored_in_place. Leaves one receipt line in the capped
 # BOUNDED_RUNTIME_RETIRED_LOG. Returns 0 when retired, 1 to restore as recorded.
+# (TW-REFRESH-STALE-BOUNDED-RUNTIME-RECORD-BLOCKS-REFRESH-20261127: run 45985422058's
+# never-entered record with a vanished image failed every later refresh.)
 bounded_runtime_retire_if_not_in_place() {
   local dir="$1" current_image="$2" cid="${3:-}" retire_reason="" steady_id steady_left=0 reason="" waited_cids=" " receipt log cap
   [[ -z "$(docker ps -a -q --filter 'name=^pantheon-bounded-refresh-' 2>/dev/null || true)" ]] || return 1
@@ -9255,6 +9261,7 @@ COMPOSE_REF_PY
     || { echo "recreate on the baseline image failed"; return 1; }
 }
 
+# DEV-COMPENSATION-RETAG-BASELINE-20261208:
 # Per-run "service|reference|image_id" map in the release-artifacts baseline folder,
 # readable by a separate compensation process. Never prints resolved Compose config.
 dev_compose_image_refs_file() {
