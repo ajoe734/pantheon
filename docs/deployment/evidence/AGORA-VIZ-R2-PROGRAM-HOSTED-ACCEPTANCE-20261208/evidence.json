@@ -1,1150 +1,114 @@
 {
   "areas": {
     "canonical_contracts": {
-      "checks": {
-        "checksum_agreement_fe_bff_openclaw": {
-          "observed_by": [
-            "source:registry-v5-bytes-be-fe: 2 files share sha256 2a97ed76f9a2",
-            "source:registry-release-be-fe: 2 files share sha256 275ed8032e86",
-            "source:openclaw-and-registry-bundle-tests: pytest 2 node(s): 35 passed in 0.58s"
-          ],
-          "passed": true
-        },
-        "old_recipe_compat": {
-          "observed_by": [
-            "source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s"
-          ],
-          "passed": true
-        },
-        "unsupported_version_explicit": {
-          "observed_by": [
-            "probe data-v2-unsupported-request-version"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "probe data-v2-unsupported-request-version",
-        "source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s",
-        "source:openclaw-and-registry-bundle-tests: pytest 2 node(s): 35 passed in 0.58s",
-        "source:registry-release-be-fe: 2 files share sha256 275ed8032e86",
-        "source:registry-v5-bytes-be-fe: 2 files share sha256 2a97ed76f9a2"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "checks": {"checksum_agreement_fe_bff_openclaw": {"observed_by": ["source:registry-v5-bytes-be-fe: 2 files share sha256 2a97ed76f9a2", "source:registry-release-be-fe: 2 files share sha256 275ed8032e86", "source:openclaw-and-registry-bundle-tests: pytest 2 node(s): 35 passed in 0.58s"], "passed": true}, "old_recipe_compat": {"observed_by": ["source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s"], "passed": true}, "unsupported_version_explicit": {"observed_by": ["probe data-v2-unsupported-request-version"], "passed": true}},
+      "evidence_refs": ["probe data-v2-unsupported-request-version", "source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s", "source:openclaw-and-registry-bundle-tests: pytest 2 node(s): 35 passed in 0.58s", "source:registry-release-be-fe: 2 files share sha256 275ed8032e86", "source:registry-v5-bytes-be-fe: 2 files share sha256 2a97ed76f9a2"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "canonical_entry_points_retirement": {
-      "checks": {
-        "complete": {
-          "observed_by": [
-            "source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s",
-            "source:retire-getwidgetdata-fe: /getWidgetData/ absent from src",
-            "source:retire-library-jsonb-writer: services/control-plane/bff/agora/trading_room/store.py contains 1 required pattern(s)",
-            "source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s",
-            "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)",
-            "source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s",
-            "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s",
-            "source:retire-handwritten-chartspecv1: /(interface|type)\\s+ChartSpecV1\\s*[={]/ absent from src/agora",
-            "source:chartspecv1-is-generated-type: src/agora/trading-room/workspaceChartSpec.ts contains 1 required pattern(s)",
-            "source:retire-factor-v1-default: services/registry/factor_rule.py contains 1 required pattern(s)",
-            "source:retire-workspace-alias-a: /trading-room/strategies/\\{strategy_id\\}/workspace/ absent from services/control-plane/bff/agora/trading_room/routes/workspaces.py",
-            "source:alias-a-retired-404-test: pytest 1 node(s): 1 passed, 3 warnings in 0.83s",
-            "source:retire-recharts-agora-imports: /from [\"']recharts[\"']/ absent from src/agora",
-            "source:recharts-adapter-rejected: src/agora/widgets/ChartSpecRenderer.tsx contains 1 required pattern(s)",
-            "source:retire-hardcoded-schema-list: /\\[\\s*\"specs/agora/[^\"]+\\.schema\\.json\"/ absent from scripts/contract-drift-check.mjs",
-            "source:canonical-schema-enumeration: scripts/contract-drift-check.mjs contains 2 required pattern(s)",
-            "source:keep-workspace-cas-receipt: pytest 2 node(s): 2 passed, 3 warnings in 1.14s"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "source:alias-a-retired-404-test: pytest 1 node(s): 1 passed, 3 warnings in 0.83s",
-        "source:canonical-schema-enumeration: scripts/contract-drift-check.mjs contains 2 required pattern(s)",
-        "source:chartspecv1-is-generated-type: src/agora/trading-room/workspaceChartSpec.ts contains 1 required pattern(s)",
-        "source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s",
-        "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)",
-        "source:keep-workspace-cas-receipt: pytest 2 node(s): 2 passed, 3 warnings in 1.14s",
-        "source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s",
-        "source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s",
-        "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s",
-        "source:recharts-adapter-rejected: src/agora/widgets/ChartSpecRenderer.tsx contains 1 required pattern(s)",
-        "source:retire-factor-v1-default: services/registry/factor_rule.py contains 1 required pattern(s)",
-        "source:retire-getwidgetdata-fe: /getWidgetData/ absent from src",
-        "source:retire-handwritten-chartspecv1: /(interface|type)\\s+ChartSpecV1\\s*[={]/ absent from src/agora",
-        "source:retire-hardcoded-schema-list: /\\[\\s*\"specs/agora/[^\"]+\\.schema\\.json\"/ absent from scripts/contract-drift-check.mjs",
-        "source:retire-library-jsonb-writer: services/control-plane/bff/agora/trading_room/store.py contains 1 required pattern(s)",
-        "source:retire-recharts-agora-imports: /from [\"']recharts[\"']/ absent from src/agora",
-        "source:retire-workspace-alias-a: /trading-room/strategies/\\{strategy_id\\}/workspace/ absent from services/control-plane/bff/agora/trading_room/routes/workspaces.py"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "checks": {"complete": {"observed_by": ["source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s", "source:retire-getwidgetdata-fe: /getWidgetData/ absent from src", "source:retire-library-jsonb-writer: services/control-plane/bff/agora/trading_room/store.py contains 1 required pattern(s)", "source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s", "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)", "source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s", "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s", "source:retire-handwritten-chartspecv1: /(interface|type)\\s+ChartSpecV1\\s*[={]/ absent from src/agora", "source:chartspecv1-is-generated-type: src/agora/trading-room/workspaceChartSpec.ts contains 1 required pattern(s)", "source:retire-factor-v1-default: services/registry/factor_rule.py contains 1 required pattern(s)", "source:retire-workspace-alias-a: /trading-room/strategies/\\{strategy_id\\}/workspace/ absent from services/control-plane/bff/agora/trading_room/routes/workspaces.py", "source:alias-a-retired-404-test: pytest 1 node(s): 1 passed, 3 warnings in 0.83s", "source:retire-recharts-agora-imports: /from [\"']recharts[\"']/ absent from src/agora", "source:recharts-adapter-rejected: src/agora/widgets/ChartSpecRenderer.tsx contains 1 required pattern(s)", "source:retire-hardcoded-schema-list: /\\[\\s*\"specs/agora/[^\"]+\\.schema\\.json\"/ absent from scripts/contract-drift-check.mjs", "source:canonical-schema-enumeration: scripts/contract-drift-check.mjs contains 2 required pattern(s)", "source:keep-workspace-cas-receipt: pytest 2 node(s): 2 passed, 3 warnings in 1.14s"], "passed": true}},
+      "evidence_refs": ["source:alias-a-retired-404-test: pytest 1 node(s): 1 passed, 3 warnings in 0.83s", "source:canonical-schema-enumeration: scripts/contract-drift-check.mjs contains 2 required pattern(s)", "source:chartspecv1-is-generated-type: src/agora/trading-room/workspaceChartSpec.ts contains 1 required pattern(s)", "source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s", "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)", "source:keep-workspace-cas-receipt: pytest 2 node(s): 2 passed, 3 warnings in 1.14s", "source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s", "source:old-recipe-v3-pin-compat: pytest 1 node(s): 1 passed, 3 warnings in 2.55s", "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s", "source:recharts-adapter-rejected: src/agora/widgets/ChartSpecRenderer.tsx contains 1 required pattern(s)", "source:retire-factor-v1-default: services/registry/factor_rule.py contains 1 required pattern(s)", "source:retire-getwidgetdata-fe: /getWidgetData/ absent from src", "source:retire-handwritten-chartspecv1: /(interface|type)\\s+ChartSpecV1\\s*[={]/ absent from src/agora", "source:retire-hardcoded-schema-list: /\\[\\s*\"specs/agora/[^\"]+\\.schema\\.json\"/ absent from scripts/contract-drift-check.mjs", "source:retire-library-jsonb-writer: services/control-plane/bff/agora/trading_room/store.py contains 1 required pattern(s)", "source:retire-recharts-agora-imports: /from [\"']recharts[\"']/ absent from src/agora", "source:retire-workspace-alias-a: /trading-room/strategies/\\{strategy_id\\}/workspace/ absent from services/control-plane/bff/agora/trading_room/routes/workspaces.py"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "data_and_calculation": {
-      "checks": {
-        "cold_request_bounds": {
-          "observed_by": [
-            "source:cold-request-bounds: pytest 2 node(s): 2 passed in 1.86s"
-          ],
-          "passed": true
-        },
-        "factor_parity_versioned": {
-          "observed_by": [
-            "source:factor-parity-frozen: pytest 3 node(s): 5 passed, 48 deselected in 0.87s"
-          ],
-          "passed": true
-        },
-        "null_vs_zero": {
-          "observed_by": [
-            "source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s"
-          ],
-          "passed": true
-        },
-        "per_bar_pit": {
-          "observed_by": [
-            "source:per-bar-pit: pytest 2 node(s): 2 passed in 0.87s"
-          ],
-          "passed": true
-        },
-        "source_query_identity_fe_be_cache": {
-          "observed_by": [
-            "source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s",
-            "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "source:cold-request-bounds: pytest 2 node(s): 2 passed in 1.86s",
-        "source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s",
-        "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)",
-        "source:factor-parity-frozen: pytest 3 node(s): 5 passed, 48 deselected in 0.87s",
-        "source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s",
-        "source:per-bar-pit: pytest 2 node(s): 2 passed in 0.87s"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "checks": {"cold_request_bounds": {"observed_by": ["source:cold-request-bounds: pytest 2 node(s): 2 passed in 1.86s"], "passed": true}, "factor_parity_versioned": {"observed_by": ["source:factor-parity-frozen: pytest 3 node(s): 5 passed, 48 deselected in 0.87s"], "passed": true}, "null_vs_zero": {"observed_by": ["source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s"], "passed": true}, "per_bar_pit": {"observed_by": ["source:per-bar-pit: pytest 2 node(s): 2 passed in 0.87s"], "passed": true}, "source_query_identity_fe_be_cache": {"observed_by": ["source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s", "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)"], "passed": true}},
+      "evidence_refs": ["source:cold-request-bounds: pytest 2 node(s): 2 passed in 1.86s", "source:data-v2-cache-identity: pytest 1 node(s): 1 passed in 0.85s", "source:data-v2-fe-resolver-identity: src/agora/widgets/WidgetDataResolver.ts contains 1 required pattern(s)", "source:factor-parity-frozen: pytest 3 node(s): 5 passed, 48 deselected in 0.87s", "source:null-vs-zero: pytest 2 node(s): 2 passed in 0.75s", "source:per-bar-pit: pytest 2 node(s): 2 passed in 0.87s"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "delivery_truth": {
-      "checks": {
-        "complete": {
-          "observed_by": [
-            "identity parity: exact FE/BFF/Registry/plugin identities match",
-            "live:identity_parity",
-            "live:csp_baseline",
-            "live:lazy_bundle",
-            "live:agora_routes_fail_closed",
-            "live:storage_manifest_library_writer"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "identity parity: exact FE/BFF/Registry/plugin identities match",
-        "live:agora_routes_fail_closed",
-        "live:csp_baseline",
-        "live:identity_parity",
-        "live:lazy_bundle",
-        "live:storage_manifest_library_writer"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "checks": {"complete": {"observed_by": ["identity parity: exact FE/BFF/Registry/plugin identities match", "live:identity_parity", "live:csp_baseline", "live:lazy_bundle", "live:agora_routes_fail_closed", "live:storage_manifest_library_writer"], "passed": true}},
+      "evidence_refs": ["identity parity: exact FE/BFF/Registry/plugin identities match", "live:agora_routes_fail_closed", "live:csp_baseline", "live:identity_parity", "live:lazy_bundle", "live:storage_manifest_library_writer"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "library_experience": {
-      "assets": {
-        "widget": {
-          "observed_by": [
-            "journey_1: widget+template saved, collected, searchable"
-          ],
-          "passed": true
-        },
-        "workspace_template": {
-          "observed_by": [
-            "journey_1: widget+template saved, collected, searchable"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "journey_1: widget+template saved, collected, searchable",
-        "journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)",
-        "journey_3: tenant-published release installed by peer with peer binding",
-        "journey_4: export->private import ok; forged/executable packages rejected",
-        "journey_5: vega and plugin definitions saved and published through the Library authority"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
-      "flows": {
-        "export_import": {
-          "observed_by": [
-            "journey_4: export->private import ok; forged/executable packages rejected"
-          ],
-          "passed": true
-        },
-        "install": {
-          "observed_by": [
-            "journey_3: tenant-published release installed by peer with peer binding"
-          ],
-          "passed": true
-        },
-        "personal_collection": {
-          "observed_by": [
-            "journey_1: widget+template saved, collected, searchable"
-          ],
-          "passed": true
-        },
-        "recipient_binding": {
-          "observed_by": [
-            "journey_3: tenant-published release installed by peer with peer binding"
-          ],
-          "passed": true
-        },
-        "save_reuse": {
-          "observed_by": [
-            "journey_1: widget+template saved, collected, searchable"
-          ],
-          "passed": true
-        },
-        "search": {
-          "observed_by": [
-            "journey_1: widget+template saved, collected, searchable"
-          ],
-          "passed": true
-        },
-        "share_publish": {
-          "observed_by": [
-            "journey_3: tenant-published release installed by peer with peer binding"
-          ],
-          "passed": true
-        }
-      },
-      "journeys": {
-        "journey_1": {
-          "observed_by": [
-            "journey_1: widget+template saved, collected, searchable"
-          ],
-          "passed": true
-        },
-        "journey_2": {
-          "observed_by": [
-            "journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)"
-          ],
-          "passed": true
-        },
-        "journey_3": {
-          "observed_by": [
-            "journey_3: tenant-published release installed by peer with peer binding"
-          ],
-          "passed": true
-        },
-        "journey_4": {
-          "observed_by": [
-            "journey_4: export->private import ok; forged/executable packages rejected"
-          ],
-          "passed": true
-        },
-        "journey_5": {
-          "observed_by": [
-            "journey_5: vega and plugin definitions saved and published through the Library authority"
-          ],
-          "passed": true
-        }
-      },
+      "assets": {"widget": {"observed_by": ["journey_1: widget+template saved, collected, searchable"], "passed": true}, "workspace_template": {"observed_by": ["journey_1: widget+template saved, collected, searchable"], "passed": true}},
+      "evidence_refs": ["journey_1: widget+template saved, collected, searchable", "journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)", "journey_3: tenant-published release installed by peer with peer binding", "journey_4: export->private import ok; forged/executable packages rejected", "journey_5: vega and plugin definitions saved and published through the Library authority"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
+      "flows": {"export_import": {"observed_by": ["journey_4: export->private import ok; forged/executable packages rejected"], "passed": true}, "install": {"observed_by": ["journey_3: tenant-published release installed by peer with peer binding"], "passed": true}, "personal_collection": {"observed_by": ["journey_1: widget+template saved, collected, searchable"], "passed": true}, "recipient_binding": {"observed_by": ["journey_3: tenant-published release installed by peer with peer binding"], "passed": true}, "save_reuse": {"observed_by": ["journey_1: widget+template saved, collected, searchable"], "passed": true}, "search": {"observed_by": ["journey_1: widget+template saved, collected, searchable"], "passed": true}, "share_publish": {"observed_by": ["journey_3: tenant-published release installed by peer with peer binding"], "passed": true}},
+      "journeys": {"journey_1": {"observed_by": ["journey_1: widget+template saved, collected, searchable"], "passed": true}, "journey_2": {"observed_by": ["journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)"], "passed": true}, "journey_3": {"observed_by": ["journey_3: tenant-published release installed by peer with peer binding"], "passed": true}, "journey_4": {"observed_by": ["journey_4: export->private import ok; forged/executable packages rejected"], "passed": true}, "journey_5": {"observed_by": ["journey_5: vega and plugin definitions saved and published through the Library authority"], "passed": true}},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "parallel_integration": {
-      "checks": {
-        "complete": {
-          "observed_by": [
-            "source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "checks": {"complete": {"observed_by": ["source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions"], "passed": true}},
+      "evidence_refs": ["source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "plugin_runtime": {
-      "cases": {
-        "cleanup": {
-          "observed_by": [
-            "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s"
-          ],
-          "passed": true
-        },
-        "data": {
-          "observed_by": [
-            "source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)"
-          ],
-          "passed": true
-        },
-        "lifecycle": {
-          "observed_by": [
-            "plugin status lease is exactly 120s"
-          ],
-          "passed": true
-        },
-        "pinned_artifacts": {
-          "observed_by": [
-            "source:plugin-manifest-pinned-artifacts: pytest 3 node(s): 4 passed, 3 warnings in 2.84s"
-          ],
-          "passed": true
-        },
-        "private_access": {
-          "observed_by": [
-            "source:plugin-private-access: pytest 1 node(s): 1 passed, 3 warnings in 0.77s"
-          ],
-          "passed": true
-        }
-      },
-      "d1_trace": {
-        "activation": {
-          "observed_by": [
-            "source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)"
-          ],
-          "passed": true
-        },
-        "build_allowlist": {
-          "observed_by": [
-            "source:plugin-manifest-pinned-artifacts: pytest 3 node(s): 4 passed, 3 warnings in 2.84s"
-          ],
-          "passed": true
-        },
-        "ci": {
-          "observed_by": [
-            "source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK",
-            "source:d1-ci-build-runs-manifest-allowlist: vite.config.ts contains 1 required pattern(s)",
-            "source:d1-ci-workflow-runs-build: .github/workflows/branch-ci.yml contains 1 required pattern(s)"
-          ],
-          "passed": true
-        },
-        "host": {
-          "observed_by": [
-            "source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)"
-          ],
-          "passed": true
-        },
-        "proposal": {
-          "observed_by": [
-            "source:d1-proposal-review-lifecycle: pytest 2 node(s): 2 passed, 3 warnings in 0.75s",
-            "source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK"
-          ],
-          "passed": true
-        },
-        "review": {
-          "observed_by": [
-            "source:d1-proposal-review-lifecycle: pytest 2 node(s): 2 passed, 3 warnings in 0.75s",
-            "source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK"
-          ],
-          "passed": true
-        },
-        "revocation": {
-          "observed_by": [
-            "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "plugin status lease is exactly 120s",
-        "source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK",
-        "source:d1-ci-build-runs-manifest-allowlist: vite.config.ts contains 1 required pattern(s)",
-        "source:d1-ci-workflow-runs-build: .github/workflows/branch-ci.yml contains 1 required pattern(s)",
-        "source:d1-proposal-review-lifecycle: pytest 2 node(s): 2 passed, 3 warnings in 0.75s",
-        "source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)",
-        "source:plugin-manifest-pinned-artifacts: pytest 3 node(s): 4 passed, 3 warnings in 2.84s",
-        "source:plugin-private-access: pytest 1 node(s): 1 passed, 3 warnings in 0.77s",
-        "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "cases": {"cleanup": {"observed_by": ["source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s"], "passed": true}, "data": {"observed_by": ["source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)"], "passed": true}, "lifecycle": {"observed_by": ["plugin status lease is exactly 120s"], "passed": true}, "pinned_artifacts": {"observed_by": ["source:plugin-manifest-pinned-artifacts: pytest 3 node(s): 4 passed, 3 warnings in 2.84s"], "passed": true}, "private_access": {"observed_by": ["source:plugin-private-access: pytest 1 node(s): 1 passed, 3 warnings in 0.77s"], "passed": true}},
+      "d1_trace": {"activation": {"observed_by": ["source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)"], "passed": true}, "build_allowlist": {"observed_by": ["source:plugin-manifest-pinned-artifacts: pytest 3 node(s): 4 passed, 3 warnings in 2.84s"], "passed": true}, "ci": {"observed_by": ["source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK", "source:d1-ci-build-runs-manifest-allowlist: vite.config.ts contains 1 required pattern(s)", "source:d1-ci-workflow-runs-build: .github/workflows/branch-ci.yml contains 1 required pattern(s)"], "passed": true}, "host": {"observed_by": ["source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)"], "passed": true}, "proposal": {"observed_by": ["source:d1-proposal-review-lifecycle: pytest 2 node(s): 2 passed, 3 warnings in 0.75s", "source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK"], "passed": true}, "review": {"observed_by": ["source:d1-proposal-review-lifecycle: pytest 2 node(s): 2 passed, 3 warnings in 0.75s", "source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK"], "passed": true}, "revocation": {"observed_by": ["source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s"], "passed": true}},
+      "evidence_refs": ["plugin status lease is exactly 120s", "source:d1-built-plugin-manifest-parity: production build matches the plugin catalog, loader map and manifest: [plugin-manifest] /tmp/agora-viz-fe-dist-w1h94i12: emitted artifact graph parity OK", "source:d1-ci-build-runs-manifest-allowlist: vite.config.ts contains 1 required pattern(s)", "source:d1-ci-workflow-runs-build: .github/workflows/branch-ci.yml contains 1 required pattern(s)", "source:d1-proposal-review-lifecycle: pytest 2 node(s): 2 passed, 3 warnings in 0.75s", "source:plugin-host-vitest: vitest 6 file(s): Test Files  6 passed (6) | Tests  63 passed (63)", "source:plugin-manifest-pinned-artifacts: pytest 3 node(s): 4 passed, 3 warnings in 2.84s", "source:plugin-private-access: pytest 1 node(s): 1 passed, 3 warnings in 0.77s", "source:plugin-records-lifecycle-revocation: pytest 2 node(s): 2 passed, 3 warnings in 0.83s"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "product_boundaries": {
-      "evidence_refs": [
-        "browser:served-fe-agora-no-internal-identity: ok",
-        "browser:served-fe-shell-no-internal-identity: ok",
-        "journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)",
-        "journey_3: tenant-published release installed by peer with peer binding",
-        "journey_8: viewer write and peer cross-user mutation refused",
-        "source:identity-leak-errors-be: pytest 2 node(s): 2 passed, 3 warnings in 1.44s",
-        "source:identity-leak-plugins-be: pytest 1 node(s): 1 passed, 3 warnings in 0.83s",
-        "source:identity-leak-shared-recipes-be: pytest 2 node(s): 2 passed, 3 warnings in 1.22s",
-        "source:no-openclaw-mcp-in-trading-data-be: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from services/control-plane/bff/agora/trading_data/router.py, services/control-plane/bff/agora/trading_data/service.py, services/control-plane/bff/agora/trading_data/adapters.py",
-        "source:no-openclaw-mcp-in-widget-refresh-fe: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from src/agora/widgets/WidgetDataResolver.ts, src/agora/widgets/useWidgetData.ts"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
-      "journeys": {
-        "journey_2": {
-          "observed_by": [
-            "journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)"
-          ],
-          "passed": true
-        },
-        "journey_3": {
-          "observed_by": [
-            "journey_3: tenant-published release installed by peer with peer binding"
-          ],
-          "passed": true
-        },
-        "journey_8": {
-          "observed_by": [
-            "journey_8: viewer write and peer cross-user mutation refused"
-          ],
-          "passed": true
-        }
-      },
-      "negative_controls": {
-        "no_internal_identity_leak_errors": {
-          "observed_by": [
-            "source:identity-leak-errors-be: pytest 2 node(s): 2 passed, 3 warnings in 1.44s"
-          ],
-          "passed": true
-        },
-        "no_internal_identity_leak_plugins": {
-          "observed_by": [
-            "source:identity-leak-plugins-be: pytest 1 node(s): 1 passed, 3 warnings in 0.83s"
-          ],
-          "passed": true
-        },
-        "no_internal_identity_leak_shared_recipes": {
-          "observed_by": [
-            "source:identity-leak-shared-recipes-be: pytest 2 node(s): 2 passed, 3 warnings in 1.22s"
-          ],
-          "passed": true
-        },
-        "no_internal_identity_leak_ui": {
-          "observed_by": [
-            "browser:served-fe-shell-no-internal-identity: ok",
-            "browser:served-fe-agora-no-internal-identity: ok"
-          ],
-          "passed": true
-        },
-        "no_refresh_via_openclaw_mcp": {
-          "observed_by": [
-            "source:no-openclaw-mcp-in-widget-refresh-fe: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from src/agora/widgets/WidgetDataResolver.ts, src/agora/widgets/useWidgetData.ts",
-            "source:no-openclaw-mcp-in-trading-data-be: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from services/control-plane/bff/agora/trading_data/router.py, services/control-plane/bff/agora/trading_data/service.py, services/control-plane/bff/agora/trading_data/adapters.py"
-          ],
-          "passed": true
-        },
-        "no_source_access_escalation": {
-          "observed_by": [
-            "journey_8: viewer write and peer cross-user mutation refused"
-          ],
-          "passed": true
-        }
-      },
+      "evidence_refs": ["browser:served-fe-agora-no-internal-identity: ok", "browser:served-fe-shell-no-internal-identity: ok", "journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)", "journey_3: tenant-published release installed by peer with peer binding", "journey_8: viewer write and peer cross-user mutation refused", "source:identity-leak-errors-be: pytest 2 node(s): 2 passed, 3 warnings in 1.44s", "source:identity-leak-plugins-be: pytest 1 node(s): 1 passed, 3 warnings in 0.83s", "source:identity-leak-shared-recipes-be: pytest 2 node(s): 2 passed, 3 warnings in 1.22s", "source:no-openclaw-mcp-in-trading-data-be: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from services/control-plane/bff/agora/trading_data/router.py, services/control-plane/bff/agora/trading_data/service.py, services/control-plane/bff/agora/trading_data/adapters.py", "source:no-openclaw-mcp-in-widget-refresh-fe: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from src/agora/widgets/WidgetDataResolver.ts, src/agora/widgets/useWidgetData.ts"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
+      "journeys": {"journey_2": {"observed_by": ["journey_2: peer/viewer denied by id and search; foreign-tenant identity scope refused (403)"], "passed": true}, "journey_3": {"observed_by": ["journey_3: tenant-published release installed by peer with peer binding"], "passed": true}, "journey_8": {"observed_by": ["journey_8: viewer write and peer cross-user mutation refused"], "passed": true}},
+      "negative_controls": {"no_internal_identity_leak_errors": {"observed_by": ["source:identity-leak-errors-be: pytest 2 node(s): 2 passed, 3 warnings in 1.44s"], "passed": true}, "no_internal_identity_leak_plugins": {"observed_by": ["source:identity-leak-plugins-be: pytest 1 node(s): 1 passed, 3 warnings in 0.83s"], "passed": true}, "no_internal_identity_leak_shared_recipes": {"observed_by": ["source:identity-leak-shared-recipes-be: pytest 2 node(s): 2 passed, 3 warnings in 1.22s"], "passed": true}, "no_internal_identity_leak_ui": {"observed_by": ["browser:served-fe-shell-no-internal-identity: ok", "browser:served-fe-agora-no-internal-identity: ok"], "passed": true}, "no_refresh_via_openclaw_mcp": {"observed_by": ["source:no-openclaw-mcp-in-widget-refresh-fe: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from src/agora/widgets/WidgetDataResolver.ts, src/agora/widgets/useWidgetData.ts", "source:no-openclaw-mcp-in-trading-data-be: /[Oo]pen[Cc]law|[Mm][Cc][Pp]/ absent from services/control-plane/bff/agora/trading_data/router.py, services/control-plane/bff/agora/trading_data/service.py, services/control-plane/bff/agora/trading_data/adapters.py"], "passed": true}, "no_source_access_escalation": {"observed_by": ["journey_8: viewer write and peer cross-user mutation refused"], "passed": true}},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "resource_operation": {
-      "checks": {
-        "cleanup_quota": {
-          "observed_by": [
-            "cleanup removed 6 assets, revoked 4 releases"
-          ],
-          "passed": true
-        },
-        "concurrent_tenants": {
-          "observed_by": [
-            "concurrent own=[200, 200, 200] foreign-denied=[403, 403, 403]"
-          ],
-          "passed": true
-        },
-        "factor_cpu_queue_bounds": {
-          "observed_by": [
-            "source:factor-cpu-queue-bounds: pytest 2 node(s): 2 passed in 2.00s"
-          ],
-          "passed": true
-        },
-        "indexed_plans": {
-          "observed_by": [
-            "EXPLAIN of search ACL query is index-driven"
-          ],
-          "passed": true
-        },
-        "migration_backfill": {
-          "observed_by": [
-            "pg:library-normalized-tables=9",
-            "pg:legacy-library-jsonb-cell-retired=0"
-          ],
-          "passed": true
-        },
-        "normalized_sql_index_counts": {
-          "observed_by": [
-            "33 library_* indexes observed"
-          ],
-          "passed": true
-        },
-        "per_route_renderer_build_costs": {
-          "observed_by": [
-            "source:fe-per-route-renderer-build-costs: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy); echarts_adapter=EChartsAdapter-Bvd0zo0n.js 385234B gzip (lazy); plugin_host=PluginWidgetHost-DV-RuPNG.js 6930B gzip (lazy); agora_route=agora-CP-zfMzp.js 246085B gzip (lazy)"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "33 library_* indexes observed",
-        "EXPLAIN of search ACL query is index-driven",
-        "cleanup removed 6 assets, revoked 4 releases",
-        "concurrent own=[200, 200, 200] foreign-denied=[403, 403, 403]",
-        "journey_9: replay deduplicated; concurrent same-etag writes [200, 412, 412, 412]",
-        "pg:legacy-library-jsonb-cell-retired=0",
-        "pg:library-normalized-tables=9",
-        "pg:library-search-changed-bytes-per-mutation=332",
-        "source:factor-cpu-queue-bounds: pytest 2 node(s): 2 passed in 2.00s",
-        "source:fe-per-route-renderer-build-costs: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy); echarts_adapter=EChartsAdapter-Bvd0zo0n.js 385234B gzip (lazy); plugin_host=PluginWidgetHost-DV-RuPNG.js 6930B gzip (lazy); agora_route=agora-CP-zfMzp.js 246085B gzip (lazy)"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
-      "journeys": {
-        "journey_10": {
-          "observed_by": [
-            "pg:library-search-changed-bytes-per-mutation=332",
-            "pg:library-normalized-tables=9",
-            "pg:legacy-library-jsonb-cell-retired=0"
-          ],
-          "passed": true
-        },
-        "journey_9": {
-          "observed_by": [
-            "journey_9: replay deduplicated; concurrent same-etag writes [200, 412, 412, 412]"
-          ],
-          "passed": true
-        }
-      },
+      "checks": {"cleanup_quota": {"observed_by": ["cleanup removed 6 assets, revoked 4 releases"], "passed": true}, "concurrent_tenants": {"observed_by": ["concurrent own=[200, 200, 200] foreign-denied=[403, 403, 403]"], "passed": true}, "factor_cpu_queue_bounds": {"observed_by": ["source:factor-cpu-queue-bounds: pytest 2 node(s): 2 passed in 2.00s"], "passed": true}, "indexed_plans": {"observed_by": ["EXPLAIN of search ACL query is index-driven"], "passed": true}, "migration_backfill": {"observed_by": ["pg:library-normalized-tables=9", "pg:legacy-library-jsonb-cell-retired=0"], "passed": true}, "normalized_sql_index_counts": {"observed_by": ["33 library_* indexes observed"], "passed": true}, "per_route_renderer_build_costs": {"observed_by": ["source:fe-per-route-renderer-build-costs: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy); echarts_adapter=EChartsAdapter-Bvd0zo0n.js 385234B gzip (lazy); plugin_host=PluginWidgetHost-DV-RuPNG.js 6930B gzip (lazy); agora_route=agora-CP-zfMzp.js 246085B gzip (lazy)"], "passed": true}},
+      "evidence_refs": ["33 library_* indexes observed", "EXPLAIN of search ACL query is index-driven", "cleanup removed 6 assets, revoked 4 releases", "concurrent own=[200, 200, 200] foreign-denied=[403, 403, 403]", "journey_9: replay deduplicated; concurrent same-etag writes [200, 412, 412, 412]", "pg:legacy-library-jsonb-cell-retired=0", "pg:library-normalized-tables=9", "pg:library-search-changed-bytes-per-mutation=332", "source:factor-cpu-queue-bounds: pytest 2 node(s): 2 passed in 2.00s", "source:fe-per-route-renderer-build-costs: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy); echarts_adapter=EChartsAdapter-Bvd0zo0n.js 385234B gzip (lazy); plugin_host=PluginWidgetHost-DV-RuPNG.js 6930B gzip (lazy); agora_route=agora-CP-zfMzp.js 246085B gzip (lazy)"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
+      "journeys": {"journey_10": {"observed_by": ["pg:library-search-changed-bytes-per-mutation=332", "pg:library-normalized-tables=9", "pg:legacy-library-jsonb-cell-retired=0"], "passed": true}, "journey_9": {"observed_by": ["journey_9: replay deduplicated; concurrent same-etag writes [200, 412, 412, 412]"], "passed": true}},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "sd_closure": {
-      "checks": {
-        "complete": {
-          "observed_by": [
-            "source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions",
-            "source:sd-freeze-docs-present: 2 path(s) present at a149d86b2860"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions",
-        "source:sd-freeze-docs-present: 2 path(s) present at a149d86b2860"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "checks": {"complete": {"observed_by": ["source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions", "source:sd-freeze-docs-present: 2 path(s) present at a149d86b2860"], "passed": true}},
+      "evidence_refs": ["source:merged-prs-are-deployed-ancestors: 20 merged PR commits are ancestors of their deployed revisions", "source:sd-freeze-docs-present: 2 path(s) present at a149d86b2860"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "vega_lite": {
-      "checks": {
-        "adapter": {
-          "observed_by": [
-            "source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)"
-          ],
-          "passed": true
-        },
-        "composition_selection_widgets": {
-          "observed_by": [
-            "source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)"
-          ],
-          "passed": true
-        },
-        "csp_allowlist": {
-          "observed_by": [
-            "live Caddy CSP baseline",
-            "FE lazy bundle served",
-            "browser: no CSP violations"
-          ],
-          "passed": true
-        },
-        "measured_budget": {
-          "observed_by": [
-            "source:fe-production-build-budget: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy)"
-          ],
-          "passed": true
-        },
-        "resize_cleanup": {
-          "observed_by": [
-            "source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)",
-            "source:vega-resize-observer-disconnect: src/agora/widgets/adapters/VegaLiteChartAdapter.tsx contains 2 required pattern(s)"
-          ],
-          "passed": true
-        }
-      },
-      "evidence_refs": [
-        "FE lazy bundle served",
-        "browser: no CSP violations",
-        "live Caddy CSP baseline",
-        "source:fe-production-build-budget: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy)",
-        "source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)",
-        "source:vega-resize-observer-disconnect: src/agora/widgets/adapters/VegaLiteChartAdapter.tsx contains 2 required pattern(s)"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
+      "checks": {"adapter": {"observed_by": ["source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)"], "passed": true}, "composition_selection_widgets": {"observed_by": ["source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)"], "passed": true}, "csp_allowlist": {"observed_by": ["live Caddy CSP baseline", "FE lazy bundle served", "browser: no CSP violations"], "passed": true}, "measured_budget": {"observed_by": ["source:fe-production-build-budget: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy)"], "passed": true}, "resize_cleanup": {"observed_by": ["source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)", "source:vega-resize-observer-disconnect: src/agora/widgets/adapters/VegaLiteChartAdapter.tsx contains 2 required pattern(s)"], "passed": true}},
+      "evidence_refs": ["FE lazy bundle served", "browser: no CSP violations", "live Caddy CSP baseline", "source:fe-production-build-budget: Initial management entry=423153B gzip (budget 819200B); Evidence route chunk=48804B gzip (budget 153600B); vega_lite_adapter=VegaLiteChartAdapter-CxCPUG5N.js 256158B gzip (lazy)", "source:vega-adapter-vitest: vitest 2 file(s): Test Files  2 passed (2) | Tests  28 passed (28)", "source:vega-resize-observer-disconnect: src/agora/widgets/adapters/VegaLiteChartAdapter.tsx contains 2 required pattern(s)"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "version_lifecycle": {
-      "evidence_refs": [
-        "journey_6: pin stable across publish; explicit upgrade and rollback applied",
-        "journey_7: unlist/deprecate/revoke enforced; existing installation preserved"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
-      "flows": {
-        "access_withdrawal": {
-          "observed_by": [
-            "journey_7: unlist/deprecate/revoke enforced; existing installation preserved"
-          ],
-          "passed": true
-        },
-        "deprecation": {
-          "observed_by": [
-            "journey_7: unlist/deprecate/revoke enforced; existing installation preserved"
-          ],
-          "passed": true
-        },
-        "immutable_pins": {
-          "observed_by": [
-            "journey_6: pin stable across publish; explicit upgrade and rollback applied"
-          ],
-          "passed": true
-        },
-        "no_silent_upgrade": {
-          "observed_by": [
-            "journey_6: pin stable across publish; explicit upgrade and rollback applied"
-          ],
-          "passed": true
-        },
-        "revocation": {
-          "observed_by": [
-            "journey_7: unlist/deprecate/revoke enforced; existing installation preserved"
-          ],
-          "passed": true
-        },
-        "rollback": {
-          "observed_by": [
-            "journey_6: pin stable across publish; explicit upgrade and rollback applied"
-          ],
-          "passed": true
-        },
-        "upgrade_preview_apply": {
-          "observed_by": [
-            "journey_6: pin stable across publish; explicit upgrade and rollback applied"
-          ],
-          "passed": true
-        }
-      },
-      "journeys": {
-        "journey_6": {
-          "observed_by": [
-            "journey_6: pin stable across publish; explicit upgrade and rollback applied"
-          ],
-          "passed": true
-        },
-        "journey_7": {
-          "observed_by": [
-            "journey_7: unlist/deprecate/revoke enforced; existing installation preserved"
-          ],
-          "passed": true
-        }
-      },
+      "evidence_refs": ["journey_6: pin stable across publish; explicit upgrade and rollback applied", "journey_7: unlist/deprecate/revoke enforced; existing installation preserved"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
+      "flows": {"access_withdrawal": {"observed_by": ["journey_7: unlist/deprecate/revoke enforced; existing installation preserved"], "passed": true}, "deprecation": {"observed_by": ["journey_7: unlist/deprecate/revoke enforced; existing installation preserved"], "passed": true}, "immutable_pins": {"observed_by": ["journey_6: pin stable across publish; explicit upgrade and rollback applied"], "passed": true}, "no_silent_upgrade": {"observed_by": ["journey_6: pin stable across publish; explicit upgrade and rollback applied"], "passed": true}, "revocation": {"observed_by": ["journey_7: unlist/deprecate/revoke enforced; existing installation preserved"], "passed": true}, "rollback": {"observed_by": ["journey_6: pin stable across publish; explicit upgrade and rollback applied"], "passed": true}, "upgrade_preview_apply": {"observed_by": ["journey_6: pin stable across publish; explicit upgrade and rollback applied"], "passed": true}},
+      "journeys": {"journey_6": {"observed_by": ["journey_6: pin stable across publish; explicit upgrade and rollback applied"], "passed": true}, "journey_7": {"observed_by": ["journey_7: unlist/deprecate/revoke enforced; existing installation preserved"], "passed": true}},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed"
     },
     "workspace_lifecycle": {
-      "evidence_refs": [
-        "source:library-template-same-path: pytest 2 node(s): 3 passed, 3 warnings in 2.45s",
-        "source:no-unsolicited-workspace-mutation: pytest 1 node(s): 1 passed, 3 warnings in 1.09s"
-      ],
-      "exact_pair": {
-        "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
-        "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-        "plugin_artifacts": [
-          {
-            "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.0.0"
-          },
-          {
-            "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.1.0"
-          },
-          {
-            "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-            "plugin_id": "candidate-funnel-bars",
-            "plugin_version": "1.2.0"
-          }
-        ],
-        "registry_release": "widget_registry.v5"
-      },
-      "flows": {
-        "library_template_same_path": {
-          "observed_by": [
-            "source:library-template-same-path: pytest 2 node(s): 3 passed, 3 warnings in 2.45s"
-          ],
-          "passed": true
-        },
-        "no_unsolicited_mutation": {
-          "observed_by": [
-            "source:no-unsolicited-workspace-mutation: pytest 1 node(s): 1 passed, 3 warnings in 1.09s"
-          ],
-          "passed": true
-        }
-      },
+      "evidence_refs": ["source:library-template-same-path: pytest 2 node(s): 3 passed, 3 warnings in 2.45s", "source:no-unsolicited-workspace-mutation: pytest 1 node(s): 1 passed, 3 warnings in 1.09s"],
+      "exact_pair": {"backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6", "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99", "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}], "registry_release": "widget_registry.v5"},
+      "flows": {"library_template_same_path": {"observed_by": ["source:library-template-same-path: pytest 2 node(s): 3 passed, 3 warnings in 2.45s"], "passed": true}, "no_unsolicited_mutation": {"observed_by": ["source:no-unsolicited-workspace-mutation: pytest 1 node(s): 1 passed, 3 warnings in 1.09s"], "passed": true}},
       "observed_at": "2026-12-24T02:38:30.502623Z",
       "result": "passed",
-      "strategy_lenses": [
-        "winner_branch",
-        "breakout_momentum",
-        "statistical_arbitrage"
-      ]
+      "strategy_lenses": ["winner_branch", "breakout_momentum", "statistical_arbitrage"]
     }
   },
   "exact_pair": {
     "backend_sha": "a149d86b2860bfb6a247084590b2a199bec142b6",
     "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
-    "plugin_artifacts": [
-      {
-        "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-        "plugin_id": "candidate-funnel-bars",
-        "plugin_version": "1.0.0"
-      },
-      {
-        "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-        "plugin_id": "candidate-funnel-bars",
-        "plugin_version": "1.1.0"
-      },
-      {
-        "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-        "plugin_id": "candidate-funnel-bars",
-        "plugin_version": "1.2.0"
-      }
-    ],
+    "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}],
     "registry_release": "widget_registry.v5"
   },
   "generated_at": "2026-12-24T02:38:30.502623Z",
   "generated_by": "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209",
   "merged": {
-    "pull_requests": [
-      {
-        "merge_commit": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
-        "merged": true,
-        "merged_at": "2026-12-09T00:40:22Z",
-        "number": 8642,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208"
-      },
-      {
-        "merge_commit": "a706cea824786afd651d045d8e12c90a3a2610d4",
-        "merged": true,
-        "merged_at": "2026-12-09T00:55:28Z",
-        "number": 8643,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-WP6-SERVANT-COPY-AND-CSP-20261208"
-      },
-      {
-        "merge_commit": "e3b71efb4a6c036802bd3214de738270462730ba",
-        "merged": true,
-        "merged_at": "2026-12-08T17:10:24Z",
-        "number": 8645,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208"
-      },
-      {
-        "merge_commit": "889414b52e6b267f4b02bb0bf7a85e6656f0a37d",
-        "merged": true,
-        "merged_at": "2026-12-09T00:26:10Z",
-        "number": 8646,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208"
-      },
-      {
-        "merge_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c",
-        "merged": true,
-        "merged_at": "2026-12-09T01:50:21Z",
-        "number": 8661,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208"
-      },
-      {
-        "merge_commit": "4ec71cb301d7b1a48cf309e76ad43c5cd8ed1fde",
-        "merged": true,
-        "merged_at": "2026-12-09T01:40:35Z",
-        "number": 8664,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208"
-      },
-      {
-        "merge_commit": "15f840239befecad388f3da2ebcd091518911f90",
-        "merged": true,
-        "merged_at": "2026-12-09T06:05:20Z",
-        "number": 8667,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-P0-LIB-ENTITLEMENT-AND-LOCKS-BE-20261208"
-      },
-      {
-        "merge_commit": "2eca60a9a43012318fdb6b38beaf88cc23083835",
-        "merged": true,
-        "merged_at": "2026-12-09T05:30:21Z",
-        "number": 8673,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-DEV-CI-UNBLOCK-20261209"
-      },
-      {
-        "merge_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6",
-        "merged": true,
-        "merged_at": "2026-12-09T07:00:19Z",
-        "number": 8679,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208"
-      },
-      {
-        "merge_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17",
-        "merged": true,
-        "merged_at": "2026-12-09T07:25:20Z",
-        "number": 8680,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208"
-      },
-      {
-        "merge_commit": "3abac86dbf34e0b23eef8f2db2e70f74a3daaf30",
-        "merged": true,
-        "merged_at": "2026-12-09T09:30:22Z",
-        "number": 8681,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208"
-      },
-      {
-        "merge_commit": "bb9315be9626a803541e75bb2e2042aae90e1b2f",
-        "merged": true,
-        "merged_at": "2026-12-09T08:45:20Z",
-        "number": 8682,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-WP7-STATUS-LIB-REPO-MIGRATION-BE-20261209"
-      },
-      {
-        "merge_commit": "47977551ce629f2878e9e1230ce4bab046f2a639",
-        "merged": true,
-        "merged_at": "2026-12-09T12:10:23Z",
-        "number": 8689,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-LIVE-PROBE-UPGRADE-20261209"
-      },
-      {
-        "merge_commit": "ded3aab5bea3588225e7eeedc11cbbd8b914bb08",
-        "merged": true,
-        "merged_at": "2026-12-09T13:45:45Z",
-        "number": 8696,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209"
-      },
-      {
-        "merge_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035",
-        "merged": true,
-        "merged_at": "2026-12-09T01:25:15Z",
-        "number": 1211,
-        "repo": "ajoe734/execute-plans",
-        "task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208"
-      },
-      {
-        "merge_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2",
-        "merged": true,
-        "merged_at": "2026-12-09T02:50:17Z",
-        "number": 1212,
-        "repo": "ajoe734/execute-plans",
-        "task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208"
-      },
-      {
-        "merge_commit": "2f004ecb41c9e0ee854def1c7468b245e7aa5901",
-        "merged": true,
-        "merged_at": "2026-12-09T07:55:14Z",
-        "number": 1213,
-        "repo": "ajoe734/execute-plans",
-        "task": "AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208"
-      },
-      {
-        "merge_commit": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
-        "merged": true,
-        "merged_at": "2026-12-09T10:50:17Z",
-        "number": 1214,
-        "repo": "ajoe734/execute-plans",
-        "task": "AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208"
-      },
-      {
-        "merge_commit": "dcb6686a85143a496a3c1ffd46ad1d32d9112a62",
-        "merged": true,
-        "merged_at": "2026-12-10T04:10:48Z",
-        "number": 8715,
-        "repo": "ajoe734/pantheon",
-        "task": "AGORA-VIZ-R2-LIB-V3-PLUGIN-AND-VERSION-BE-20261209"
-      },
-      {
-        "merge_commit": "08933480e0df4b027f4e2cf99792fb6da029c2c0",
-        "merged": true,
-        "merged_at": "2026-12-10T05:05:14Z",
-        "number": 1222,
-        "repo": "ajoe734/execute-plans",
-        "task": "AGORA-VIZ-R2-REGISTRY-V4-SYNC-FE-20261209"
-      }
-    ]
+    "pull_requests": [{"merge_commit": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c", "merged": true, "merged_at": "2026-12-09T00:40:22Z", "number": 8642, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208"}, {"merge_commit": "a706cea824786afd651d045d8e12c90a3a2610d4", "merged": true, "merged_at": "2026-12-09T00:55:28Z", "number": 8643, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-WP6-SERVANT-COPY-AND-CSP-20261208"}, {"merge_commit": "e3b71efb4a6c036802bd3214de738270462730ba", "merged": true, "merged_at": "2026-12-08T17:10:24Z", "number": 8645, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208"}, {"merge_commit": "889414b52e6b267f4b02bb0bf7a85e6656f0a37d", "merged": true, "merged_at": "2026-12-09T00:26:10Z", "number": 8646, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208"}, {"merge_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c", "merged": true, "merged_at": "2026-12-09T01:50:21Z", "number": 8661, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208"}, {"merge_commit": "4ec71cb301d7b1a48cf309e76ad43c5cd8ed1fde", "merged": true, "merged_at": "2026-12-09T01:40:35Z", "number": 8664, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208"}, {"merge_commit": "15f840239befecad388f3da2ebcd091518911f90", "merged": true, "merged_at": "2026-12-09T06:05:20Z", "number": 8667, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-P0-LIB-ENTITLEMENT-AND-LOCKS-BE-20261208"}, {"merge_commit": "2eca60a9a43012318fdb6b38beaf88cc23083835", "merged": true, "merged_at": "2026-12-09T05:30:21Z", "number": 8673, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-DEV-CI-UNBLOCK-20261209"}, {"merge_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6", "merged": true, "merged_at": "2026-12-09T07:00:19Z", "number": 8679, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208"}, {"merge_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17", "merged": true, "merged_at": "2026-12-09T07:25:20Z", "number": 8680, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208"}, {"merge_commit": "3abac86dbf34e0b23eef8f2db2e70f74a3daaf30", "merged": true, "merged_at": "2026-12-09T09:30:22Z", "number": 8681, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208"}, {"merge_commit": "bb9315be9626a803541e75bb2e2042aae90e1b2f", "merged": true, "merged_at": "2026-12-09T08:45:20Z", "number": 8682, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-WP7-STATUS-LIB-REPO-MIGRATION-BE-20261209"}, {"merge_commit": "47977551ce629f2878e9e1230ce4bab046f2a639", "merged": true, "merged_at": "2026-12-09T12:10:23Z", "number": 8689, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-LIVE-PROBE-UPGRADE-20261209"}, {"merge_commit": "ded3aab5bea3588225e7eeedc11cbbd8b914bb08", "merged": true, "merged_at": "2026-12-09T13:45:45Z", "number": 8696, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209"}, {"merge_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035", "merged": true, "merged_at": "2026-12-09T01:25:15Z", "number": 1211, "repo": "ajoe734/execute-plans", "task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208"}, {"merge_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2", "merged": true, "merged_at": "2026-12-09T02:50:17Z", "number": 1212, "repo": "ajoe734/execute-plans", "task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208"}, {"merge_commit": "2f004ecb41c9e0ee854def1c7468b245e7aa5901", "merged": true, "merged_at": "2026-12-09T07:55:14Z", "number": 1213, "repo": "ajoe734/execute-plans", "task": "AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208"}, {"merge_commit": "38ec85d27e26dd28e8787d244fbac8c04ff3374d", "merged": true, "merged_at": "2026-12-09T10:50:17Z", "number": 1214, "repo": "ajoe734/execute-plans", "task": "AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208"}, {"merge_commit": "dcb6686a85143a496a3c1ffd46ad1d32d9112a62", "merged": true, "merged_at": "2026-12-10T04:10:48Z", "number": 8715, "repo": "ajoe734/pantheon", "task": "AGORA-VIZ-R2-LIB-V3-PLUGIN-AND-VERSION-BE-20261209"}, {"merge_commit": "08933480e0df4b027f4e2cf99792fb6da029c2c0", "merged": true, "merged_at": "2026-12-10T05:05:14Z", "number": 1222, "repo": "ajoe734/execute-plans", "task": "AGORA-VIZ-R2-REGISTRY-V4-SYNC-FE-20261209"}]
   },
   "notes": [],
   "observed_identity": {
@@ -1157,127 +121,23 @@
     "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
     "identity_conflicts": [],
     "pair_id": "e7d9734b0e11bad410e6c2d8584edf50e8cd023bf1cf74cbf930d984fa98ff45",
-    "plugin_artifacts": [
-      {
-        "artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc",
-        "plugin_id": "candidate-funnel-bars",
-        "plugin_version": "1.0.0"
-      },
-      {
-        "artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1",
-        "plugin_id": "candidate-funnel-bars",
-        "plugin_version": "1.1.0"
-      },
-      {
-        "artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45",
-        "plugin_id": "candidate-funnel-bars",
-        "plugin_version": "1.2.0"
-      }
-    ],
+    "plugin_artifacts": [{"artifact_digest": "sha256:3efb99b59720493c6574a6f5b73700695126c66d44b80046985b7b8c972c11bc", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.0.0"}, {"artifact_digest": "sha256:b8436de4aa70abe5103b3d5f0268390f1637f3b199b845ec9d07f05440bdf7b1", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.1.0"}, {"artifact_digest": "sha256:0fc949f7f1b312367af0b0a7d4674c0309855ddf940e11b48357a89fd828dd45", "plugin_id": "candidate-funnel-bars", "plugin_version": "1.2.0"}],
     "profile": "operator-live",
     "registry_release": "widget_registry.v5",
     "registry_release_sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
   },
   "retirement_ledger": {
-    "d1_proposal_to_revocation_chain": {
-      "caller_trace": [
-        "BE: widget_runtime_records.py + migrations/002_agora_plugin_runtime_records.sql + widget_runtime_status.py (PR #8679, #8682)",
-        "FE: src/agora/plugins/PluginWidgetHost.tsx + revocationPolling.ts (execute-plans PR #1213)"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6",
-      "owner_task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208",
-      "remaining_active_writers": 0
-    },
-    "editor_getwidgetdata_switch": {
-      "caller_trace": [
-        "execute-plans@dev: no `getWidgetData` reference remains under src/",
-        "src/agora/trading-room/WorkspaceGridEditor.tsx -> useWidgetData -> WidgetDataResolver"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2",
-      "owner_task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208",
-      "remaining_active_writers": 0
-    },
-    "factor_tail_alignment_invalid_zero": {
-      "caller_trace": [
-        "services/registry/factor_rule.py factor_rule_eval.v2 (v1 retained only as explicitly pinned legacy)",
-        "services/control-plane/bff/agora/trading_data/factor_series.py"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "e3b71efb4a6c036802bd3214de738270462730ba",
-      "owner_task": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208",
-      "remaining_active_writers": 0
-    },
-    "handwritten_chartspecv1": {
-      "caller_trace": [
-        "src/lib/bff-v1/agora/types.ts is the generated source of ChartSpecV1",
-        "src/agora/trading-room/workspaceChartSpec.ts imports the generated type"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035",
-      "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208",
-      "remaining_active_writers": 0
-    },
-    "hardcoded_supplemental_schema_list": {
-      "caller_trace": [
-        "scripts/contract-drift-check.mjs enumerates schemas from the canonical bundle (default bundle_index.v1_16), no hardcoded supplemental list"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035",
-      "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208",
-      "remaining_active_writers": 0
-    },
-    "library_jsonb_writer_and_full_state_search": {
-      "caller_trace": [
-        "trading_room/store.py: library-v1 is a retired read-only backfill source (library-v1.retired)",
-        "trading_room/library_repository.py + library_pg.py + migrations/001_agora_library_and_idempotency.sql"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17",
-      "owner_task": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208",
-      "remaining_active_writers": 0
-    },
-    "recharts_renderer_dispatch": {
-      "caller_trace": [
-        "src/agora/widgets/ChartSpecRenderer.tsx rejects the retired recharts adapter",
-        "no recharts import under src/agora; remaining consumers are outside Agora (components/ui/chart.tsx, management tabs, FormulaStudio) and are not part of this row"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2",
-      "owner_task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208",
-      "remaining_active_writers": 0
-    },
-    "resolver_type_only_identity": {
-      "caller_trace": [
-        "BE: trading_data/router.py WidgetDataQueryRequestV2 (request_version 2.0, data_source_id, registry_checksum)",
-        "FE: src/agora/widgets/WidgetDataResolver.ts cacheKey/request carry data_source_id (PR #1212)"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c",
-      "owner_task": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208",
-      "remaining_active_writers": 0
-    },
-    "supported_saved_version_readers": {
-      "disposition": "KEEP",
-      "note": "widget_registry.v2 stays the default for new Library records; older readers retained (doc 07 section 6)",
-      "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208"
-    },
-    "workspace_alias_a": {
-      "caller_trace": [
-        "routes/workspaces.py exposes only Alias B /bff/agora/strategies/{strategy_id}/trading-room/workspace",
-        "test_agora_projections_workspace_pool_identity.py asserts Alias A is retired"
-      ],
-      "disposition": "RETIRED_IN_SOURCE",
-      "evidence_commit": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
-      "owner_task": "AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208",
-      "remaining_active_writers": 0
-    },
-    "workspace_lifecycle_cas_receipt": {
-      "disposition": "KEEP_EXTEND",
-      "note": "WorkspaceRevisionPort preserves expected-ETag/CAS and receipt semantics (doc 07 section 6)",
-      "owner_task": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208"
-    }
+    "d1_proposal_to_revocation_chain": {"caller_trace": ["BE: widget_runtime_records.py + migrations/002_agora_plugin_runtime_records.sql + widget_runtime_status.py (PR #8679, #8682)", "FE: src/agora/plugins/PluginWidgetHost.tsx + revocationPolling.ts (execute-plans PR #1213)"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6", "owner_task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208", "remaining_active_writers": 0},
+    "editor_getwidgetdata_switch": {"caller_trace": ["execute-plans@dev: no `getWidgetData` reference remains under src/", "src/agora/trading-room/WorkspaceGridEditor.tsx -> useWidgetData -> WidgetDataResolver"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2", "owner_task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208", "remaining_active_writers": 0},
+    "factor_tail_alignment_invalid_zero": {"caller_trace": ["services/registry/factor_rule.py factor_rule_eval.v2 (v1 retained only as explicitly pinned legacy)", "services/control-plane/bff/agora/trading_data/factor_series.py"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "e3b71efb4a6c036802bd3214de738270462730ba", "owner_task": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208", "remaining_active_writers": 0},
+    "handwritten_chartspecv1": {"caller_trace": ["src/lib/bff-v1/agora/types.ts is the generated source of ChartSpecV1", "src/agora/trading-room/workspaceChartSpec.ts imports the generated type"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035", "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208", "remaining_active_writers": 0},
+    "hardcoded_supplemental_schema_list": {"caller_trace": ["scripts/contract-drift-check.mjs enumerates schemas from the canonical bundle (default bundle_index.v1_16), no hardcoded supplemental list"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035", "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208", "remaining_active_writers": 0},
+    "library_jsonb_writer_and_full_state_search": {"caller_trace": ["trading_room/store.py: library-v1 is a retired read-only backfill source (library-v1.retired)", "trading_room/library_repository.py + library_pg.py + migrations/001_agora_library_and_idempotency.sql"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17", "owner_task": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208", "remaining_active_writers": 0},
+    "recharts_renderer_dispatch": {"caller_trace": ["src/agora/widgets/ChartSpecRenderer.tsx rejects the retired recharts adapter", "no recharts import under src/agora; remaining consumers are outside Agora (components/ui/chart.tsx, management tabs, FormulaStudio) and are not part of this row"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2", "owner_task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208", "remaining_active_writers": 0},
+    "resolver_type_only_identity": {"caller_trace": ["BE: trading_data/router.py WidgetDataQueryRequestV2 (request_version 2.0, data_source_id, registry_checksum)", "FE: src/agora/widgets/WidgetDataResolver.ts cacheKey/request carry data_source_id (PR #1212)"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c", "owner_task": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208", "remaining_active_writers": 0},
+    "supported_saved_version_readers": {"disposition": "KEEP", "note": "widget_registry.v2 stays the default for new Library records; older readers retained (doc 07 section 6)", "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208"},
+    "workspace_alias_a": {"caller_trace": ["routes/workspaces.py exposes only Alias B /bff/agora/strategies/{strategy_id}/trading-room/workspace", "test_agora_projections_workspace_pool_identity.py asserts Alias A is retired"], "disposition": "RETIRED_IN_SOURCE", "evidence_commit": "a4a7056ff533d9b5af655055971ddd13cdb5eabd", "owner_task": "AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208", "remaining_active_writers": 0},
+    "workspace_lifecycle_cas_receipt": {"disposition": "KEEP_EXTEND", "note": "WorkspaceRevisionPort preserves expected-ETag/CAS and receipt semantics (doc 07 section 6)", "owner_task": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208"}
   },
   "schema_version": "pantheon.agora.viz-v22-hosted-evidence.v1",
   "storage_manifest": {
@@ -1288,28 +148,6 @@
   "unproven_keys": [],
   "writer_budget": {
     "hosted_active_users": 2,
-    "measured": {
-      "audit_record_bytes": 136.0,
-      "audit_records_per_user_per_day": 22.0,
-      "collection_entries_per_user": 0.0,
-      "collection_record_bytes": 0.0,
-      "idempotency_receipt_bytes": 2828.0,
-      "idempotency_records_per_user_per_day": 22.0,
-      "idempotency_records_retained_per_user": 22.0,
-      "installation_refs_per_user": 2.0,
-      "metadata_bytes_per_operation": 300.0,
-      "mutations_per_user_per_day": 22.0,
-      "payload_writes_per_user_per_day": 10.0,
-      "portable_payload_bytes": 1624.0,
-      "release_listing_bytes": 71.0,
-      "replay_payloads_retained_per_user": 3.0,
-      "retained_payload_bytes_per_user": 20034.0,
-      "retained_release_records_per_tenant": 14.0,
-      "revisions_per_asset": 2.0,
-      "saved_assets_per_user": 0.0,
-      "search_row_bytes": 0.0,
-      "search_row_changes_per_mutation": 2.0,
-      "tenant_aggregate_bytes": 0.0
-    }
+    "measured": {"audit_record_bytes": 136.0, "audit_records_per_user_per_day": 22.0, "collection_entries_per_user": 0.0, "collection_record_bytes": 0.0, "idempotency_receipt_bytes": 2828.0, "idempotency_records_per_user_per_day": 22.0, "idempotency_records_retained_per_user": 22.0, "installation_refs_per_user": 2.0, "metadata_bytes_per_operation": 300.0, "mutations_per_user_per_day": 22.0, "payload_writes_per_user_per_day": 10.0, "portable_payload_bytes": 1624.0, "release_listing_bytes": 71.0, "replay_payloads_retained_per_user": 3.0, "retained_payload_bytes_per_user": 20034.0, "retained_release_records_per_tenant": 14.0, "revisions_per_asset": 2.0, "saved_assets_per_user": 0.0, "search_row_bytes": 0.0, "search_row_changes_per_mutation": 2.0, "tenant_aggregate_bytes": 0.0}
   }
 }
