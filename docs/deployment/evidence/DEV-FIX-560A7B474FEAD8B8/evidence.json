@@ -1,0 +1,70 @@
+{
+  "task_id": "DEV-FIX-560A7B474FEAD8B8",
+  "problem": "approved-merged-closeout-owner-unavailable",
+  "origin_task": "PERSONA-TOOL-PROFILE-V3-RETAIN-20261222",
+  "scope": "source and tests only; no runtime promotion, no hosted action, no change to the origin task or its candidate",
+  "root_cause": [
+    "supervisor.reconcile_unavailable_assignments skips every bound PR approval, so the owner is never replaced",
+    "dev_closeout.route returned None for a review_approved card whose owner is not Human/Ops",
+    "owner finalize dispatch cannot run while the owner lane is terminally out of quota or auth"
+  ],
+  "prior_fix_check": "no equivalent fix found on origin/dev at 1d24f4fa10",
+  "change": {
+    "entry": "supervisor.reconcile_unavailable_approved_closeouts (post-dispatch maintenance)",
+    "acceptance_state": "status=blocked, waiting_for=Human/Ops, completion_tracks.functional=done, hosted=external_wait, one external blocker",
+    "preserved": [
+      "owner",
+      "reviewer",
+      "generation",
+      "delivery_binding",
+      "review_binding",
+      "github_review_bridge",
+      "integration_receipt",
+      "review_file"
+    ],
+    "resume_after_acceptance": "existing resume_integration route, unchanged",
+    "final_closeout": "Orchestrator reconcile_merged_done only when the card carries the marker for this owner, head and merge, and hosted evidence is recorded",
+    "resume_integration_from_review_approved": "kept illegal: there is nothing to resume; the handover uses the existing block transition"
+  },
+  "resume_point_for_origin_task": "After this change is promoted to the command runtime and supervisor, the supervisor moves PERSONA-TOOL-PROFILE-V3-RETAIN-20261222 to the acceptance wait on its own if Codex is still terminally unavailable and every proof passes. Its hosted acceptance item 5 stays with the coordinator.",
+  "limitations": [
+    "If the hosted route verifies only the task-bound probes, prose-only hosted criteria (origin task acceptance 5) are not checked by code before the Orchestrator closes the card; the coordinator has to hold the card if that readback is still outstanding.",
+    "A card without a task-bound deterministic probe stays in the Human/Ops wait until Human/Ops records hosted evidence and resumes it.",
+    "A card without any hosted obligation is also parked, because no structured field proves that none exists.",
+    "Only the pantheon repository is covered, as in the existing Dev closeout.",
+    "The signed bridge admission record is still read under ai_status.STATUS_ROOT (the watchdog exports it); a supervisor started by hand with --config and no PANTHEON_STATUS_ROOT refuses dev_bridge cards. Changing that needs dev_plan.py, outside this task's artifacts."
+  ],
+  "verification": {
+    "interpreter": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider",
+    "after_merging_dev_227c0a9d7c": "test_ai_status, rewrite and test_supervisor together: 2116 passed, 36 skipped, 4 failed; all 4 are listed under preexisting_failures",
+    "test_supervisor": "501 passed, 1 failed (also fails on unmodified dev)",
+    "test_ai_status_and_rewrite": "1615 passed, 36 skipped, 3 failed (same 3 fail on unmodified dev); run before the supervisor status_file guard, which these suites do not exercise except through test_dev_plan",
+    "test_dev_plan_with_installed_adapter": "611 passed, 6 skipped, 5 failed (same 5 fail on unmodified dev), including the installed-adapter end-to-end test, DEV_PLAN_BOARD_DIR at adapter dda441613e48; without the adapter 587 passed, 35 skipped",
+    "installed_adapter_end_to_end": "park, hosted resume and Orchestrator closeout run through the unmodified installed merged_recovery.poll_taskstore",
+    "preexisting_failures": [
+      "test_supervisor::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart",
+      "test_ai_status::test_artifact_contract_review_approval_preserved_across_ordinary_note",
+      "test_ai_status::test_reconcile_merged_done_closes_human_ops_owned_artifact_acceptance_and_emits_archive_receipt",
+      "test_ai_status::test_assign_stores_brief_and_lifecycle_transitions_preserve_it",
+      "test_dev_plan::test_external_board_commit_with_signed_source[True-None|True-receipt|True-queue]",
+      "test_dev_plan::test_external_board_refuses_unsafe_resume[scope-active or unverified return]",
+      "test_dev_plan::test_external_board_returned_scope"
+    ],
+    "after_review_fixes_with_dev_45dde17cbf": {
+      "test_supervisor": "501 passed, 1 failed (listed preexisting failure)",
+      "test_ai_status": "583 passed, 3 failed (the listed preexisting failures)",
+      "rewrite_without_adapter": "1043 passed, 36 skipped",
+      "test_dev_plan_with_installed_adapter_dda441613e48": "622 passed, 6 skipped, 5 failed (the listed preexisting failures)"
+    }
+  },
+  "manifest_sync_required": false,
+  "review_round_fixes": {
+    "reviewed_head": "466827027cbebdb61a413d9ad74885e8ec9ba762",
+    "fixed": [
+      "supervisor path passes its config to the bridge check, so dev_bridge cards no longer need PANTHEON_LIVE_SUPERVISOR_CONFIG",
+      "functional track is marked done before the hosted-proven return; another unfinished track refuses the handover",
+      "closeout marker requires non-empty owner, head and merge identities",
+      "supervisor verification reads approval history from the configured activity_log"
+    ]
+  }
+}

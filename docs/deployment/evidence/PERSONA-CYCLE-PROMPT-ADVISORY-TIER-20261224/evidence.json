@@ -1,0 +1,259 @@
+{
+ "task_id": "PERSONA-CYCLE-PROMPT-ADVISORY-TIER-20261224",
+ "owner": "Claude",
+ "reviewer": "Antigravity2",
+ "target": "dev",
+ "register": "Unbounded data reaches the model (RC2); persona tool chain (R1)",
+ "evidence_kind": "functional, local replay only; hosted verification belongs to the operator acceptance task",
+ "change": {
+  "tier": "Runs only when the prompt with returned work, action sources and search previews all at zero is still over 65536 bytes.",
+  "order": ["tool_experiences", "tool_capability_requests", "lesson_endorsement_waiting"],
+  "steps": "Drop items from the end one at a time, then the section, then move to the next section. lesson_endorsement_waiting items are its candidates; its id lists are trimmed to match and truncated=true is set; pending counts keep the true totals.",
+  "refill": "Evidence search previews only, as the search tier did before.",
+  "failure": "turn_input_budget_exceeded only when the prompt without any advisory section is over; turn_input_floor_bytes and parts then describe that floor. The field names are unchanged.",
+  "record": "persona_cycle.advisory_cuts (initial turn) and persona_cycle.revision_advisory_cuts, per section: before, after (UTF-8 bytes of the section in the prompt) and removed (item count). Present only when something was cut.",
+  "shown_experiences": "tool_experience_decisions covers only the experiences shown: the longer prefix of the initial and revision turns. Stored Observe keeps all of them."
+ },
+ "method": {
+  "input": "~/claude-evidence/persona-turn-budget-20261224/packets.json, read in place, not committed. 15 packets of 2026-12-17 to 12-23. persona_id only, no mandate, as in the pack's floor.py.",
+  "replayed_before": "origin/dev controller, same inputs.",
+  "final": "_build_budgeted_case_prompt, the function both cycle turns call.",
+  "floor": "budget=0 through the real fitter with the projected path forced; with_advisory is origin/dev, without_advisory is this change.",
+  "revision": "Local simulation, not a hosted turn: one no_action draft citing the first fact, plus a copy of the cycle case with one extra 600-byte search item.",
+  "fixture": "_neutral_turn_1223 in test_persona_cycle_controller.py builds the 12-23 CHENGCHUAN turn from the Dec 14 shape with neutral text. Initial floor 67263 (real 67178), without advisory 59009 (real 58952), revision without advisory 64734 (real 64638)."
+ },
+ "results": {
+  "all_15_fit_both_entry_points": true,
+  "fit_before_change": "27 of 30 renderings; all 27 byte-identical after the change",
+  "over_budget_before_change": ["12-23 persona-6507750312870d03a241 initial", "12-23 persona-6507750312870d03a241 revision (simulated)", "12-23 persona-2448c7053e33ea48da47 revision (simulated)"],
+  "record_bytes": "Both turns cutting all three sections: under 512 bytes as compact JSON (asserted in the test; worst case 446). The store writes indent=2, where the same worst case is 811 bytes."
+ },
+ "replay": [
+  {
+   "day": "2026-12-17",
+   "persona": "persona-2448c7053e33ea48da47",
+   "recorded": 62062,
+   "initial": {"replayed_before": 61979, "final": 61979, "floor_with_advisory": 52402, "floor_without_advisory": 48673, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65536, "final": 65536, "floor_with_advisory": 57252, "floor_without_advisory": 53523, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-17",
+   "persona": "persona-6507750312870d03a241",
+   "recorded": 64747,
+   "initial": {"replayed_before": 64658, "final": 64658, "floor_with_advisory": 56332, "floor_without_advisory": 54077, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65534, "final": 65534, "floor_with_advisory": 61292, "floor_without_advisory": 59037, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-17",
+   "persona": "persona-ee7112a829d38b9135ac",
+   "recorded": 44137,
+   "initial": {"replayed_before": 43980, "final": 43980, "floor_with_advisory": 39998, "floor_without_advisory": 39756, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 49005, "final": 49005, "floor_with_advisory": 44446, "floor_without_advisory": 44204, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-18",
+   "persona": "persona-2448c7053e33ea48da47",
+   "recorded": 62279,
+   "initial": {"replayed_before": 62198, "final": 62198, "floor_with_advisory": 52621, "floor_without_advisory": 48892, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65535, "final": 65535, "floor_with_advisory": 57471, "floor_without_advisory": 53742, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-18",
+   "persona": "persona-6507750312870d03a241",
+   "recorded": 64768,
+   "initial": {"replayed_before": 64681, "final": 64681, "floor_with_advisory": 56355, "floor_without_advisory": 54100, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65533, "final": 65533, "floor_with_advisory": 61315, "floor_without_advisory": 59060, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-18",
+   "persona": "persona-ee7112a829d38b9135ac",
+   "recorded": 45847,
+   "initial": {"replayed_before": 45681, "final": 45681, "floor_with_advisory": 41699, "floor_without_advisory": 40025, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 51071, "final": 51071, "floor_with_advisory": 46512, "floor_without_advisory": 44838, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-21",
+   "persona": "persona-2448c7053e33ea48da47",
+   "recorded": 62200,
+   "initial": {"replayed_before": 62341, "final": 62341, "floor_with_advisory": 52764, "floor_without_advisory": 49035, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65536, "final": 65536, "floor_with_advisory": 57614, "floor_without_advisory": 53885, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-21",
+   "persona": "persona-6507750312870d03a241",
+   "recorded": 64558,
+   "initial": {"replayed_before": 64693, "final": 64693, "floor_with_advisory": 56367, "floor_without_advisory": 54112, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65535, "final": 65535, "floor_with_advisory": 61327, "floor_without_advisory": 59072, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-21",
+   "persona": "persona-ee7112a829d38b9135ac",
+   "recorded": 48287,
+   "initial": {"replayed_before": 48352, "final": 48352, "floor_with_advisory": 44370, "floor_without_advisory": 42299, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 54107, "final": 54107, "floor_with_advisory": 49548, "floor_without_advisory": 47477, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-22",
+   "persona": "persona-2448c7053e33ea48da47",
+   "recorded": 62215,
+   "initial": {"replayed_before": 62356, "final": 62356, "floor_with_advisory": 52779, "floor_without_advisory": 49050, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 64499, "final": 64499, "floor_with_advisory": 57657, "floor_without_advisory": 53928, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-22",
+   "persona": "persona-6507750312870d03a241",
+   "recorded": 64607,
+   "initial": {"replayed_before": 64742, "final": 64742, "floor_with_advisory": 56416, "floor_without_advisory": 54161, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65534, "final": 65534, "floor_with_advisory": 61404, "floor_without_advisory": 59149, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-22",
+   "persona": "persona-ee7112a829d38b9135ac",
+   "recorded": 48827,
+   "initial": {"replayed_before": 48892, "final": 48892, "floor_with_advisory": 44910, "floor_without_advisory": 42840, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 54824, "final": 54824, "floor_with_advisory": 50265, "floor_without_advisory": 48195, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  },
+  {
+   "day": "2026-12-23",
+   "persona": "persona-2448c7053e33ea48da47",
+   "recorded": 65533,
+   "initial": {"replayed_before": 65536, "final": 65536, "floor_with_advisory": 59990, "floor_without_advisory": 50264, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {
+    "replayed_before": 74701,
+    "final": 65527,
+    "floor_with_advisory": 65566,
+    "floor_without_advisory": 55840,
+    "fit_before": false,
+    "byte_identical": false,
+    "advisory_cuts": {"tool_experiences": {"before": 5562, "after": 2972, "removed": 1}}
+   }
+  },
+  {
+   "day": "2026-12-23",
+   "persona": "persona-6507750312870d03a241",
+   "recorded": 78506,
+   "initial": {
+    "replayed_before": 78641,
+    "final": 65533,
+    "floor_with_advisory": 67178,
+    "floor_without_advisory": 58952,
+    "fit_before": false,
+    "byte_identical": false,
+    "advisory_cuts": {"tool_experiences": {"before": 5536, "after": 2665, "removed": 1}}
+   },
+   "revision": {
+    "replayed_before": 84904,
+    "final": 65528,
+    "floor_with_advisory": 72864,
+    "floor_without_advisory": 64638,
+    "fit_before": false,
+    "byte_identical": false,
+    "advisory_cuts": {
+     "tool_experiences": {"before": 5536, "after": 0, "removed": 2},
+     "tool_capability_requests": {"before": 642, "after": 0, "removed": 1},
+     "lesson_endorsement_waiting": {"before": 1555, "after": 780, "removed": 4}
+    }
+   }
+  },
+  {
+   "day": "2026-12-23",
+   "persona": "persona-ee7112a829d38b9135ac",
+   "recorded": 63472,
+   "initial": {"replayed_before": 63537, "final": 63537, "floor_with_advisory": 55779, "floor_without_advisory": 47499, "fit_before": true, "byte_identical": true, "advisory_cuts": {}},
+   "revision": {"replayed_before": 65529, "final": 65529, "floor_with_advisory": 61832, "floor_without_advisory": 53552, "fit_before": true, "byte_identical": true, "advisory_cuts": {}}
+  }
+ ],
+ "headroom_2026_12_23": [
+  {
+   "persona": "persona-2448c7053e33ea48da47",
+   "entry": "initial",
+   "floor_without_advisory": 50264,
+   "margin": 15272,
+   "five_largest": [["case_file", 19720], ["instructions_and_framing", 6669], ["other_observe", 5958], ["meeting_actions", 5657], ["observations", 4130]]
+  },
+  {
+   "persona": "persona-2448c7053e33ea48da47",
+   "entry": "revision",
+   "floor_without_advisory": 55840,
+   "margin": 9696,
+   "five_largest": [["case_file", 19720], ["instructions_and_framing", 7163], ["other_observe", 5958], ["meeting_actions", 5657], ["proposal_case_files", 4838]]
+  },
+  {
+   "persona": "persona-6507750312870d03a241",
+   "entry": "initial",
+   "floor_without_advisory": 58952,
+   "margin": 6584,
+   "five_largest": [["case_file", 20023], ["meeting_actions", 13279], ["instructions_and_framing", 7482], ["other_observe", 5960], ["observations", 4126]]
+  },
+  {
+   "persona": "persona-6507750312870d03a241",
+   "entry": "revision",
+   "floor_without_advisory": 64638,
+   "margin": 898,
+   "five_largest": [["case_file", 20023], ["meeting_actions", 13279], ["instructions_and_framing", 7976], ["other_observe", 5960], ["proposal_case_files", 4948]]
+  },
+  {
+   "persona": "persona-ee7112a829d38b9135ac",
+   "entry": "initial",
+   "floor_without_advisory": 47499,
+   "margin": 18037,
+   "five_largest": [["case_file", 17634], ["instructions_and_framing", 6669], ["other_observe", 6243], ["meeting_actions", 4480], ["telemetry", 4317]]
+  },
+  {
+   "persona": "persona-ee7112a829d38b9135ac",
+   "entry": "revision",
+   "floor_without_advisory": 53552,
+   "margin": 11984,
+   "five_largest": [["case_file", 17634], ["instructions_and_framing", 7163], ["other_observe", 6243], ["proposal_case_files", 5315], ["meeting_actions", 4480]]
+  }
+ ],
+ "residual_findings": [
+  {
+   "finding": "persona-6507750312870d03a241 revision turn has 898 bytes of margin without advisory sections, under 4096. Nothing further is cut in this task.",
+   "next_parts_that_would_have_to_shrink_bytes": {"case_file": 20023, "meeting_actions": 13279, "instructions_and_framing": 7976, "other_observe": 5960, "proposal_case_files": 4948},
+   "note": "The revision is a local simulation. The initial turn for the same persona has 6584 bytes of margin."
+  },
+  {
+   "finding": "harness_shadow_eval reads the stored Observe, so its replay still sees experiences that the daily prompt did not show. It is a separate offline replay with its own prompt; not changed."
+  },
+  {"finding": "The prompt itself does not say that an advisory section was shortened or removed; the cycle record does."},
+  {
+   "finding": "The manifest entry for ooda_packets.json states at most about 10 KB per bounded packet (synthetic measurement); the hosted export used here is about ten times that or more. The serialized manifest sync should remeasure growth_per_day."
+  }
+ ],
+ "unchanged": ["TURN_INPUT_BYTES_BUDGET", "stored Observe", "stored case files and digests", "citation checks", "failure record field names"],
+ "tests": {
+  "command": "pytest services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py integrations/openclaw/test_persona_ooda_runtime.py",
+  "before": "375 passed, 5 skipped",
+  "after": "383 passed, 5 skipped",
+  "existing_assertions_changed": "none"
+ },
+ "runtime_budget": {
+  "new_writers": 0,
+  "new_jobs": 0,
+  "new_files": 0,
+  "new_tables": 0,
+  "added_bytes_per_packet_max": 811,
+  "packets_per_weekday_max": 3,
+  "added_bytes_per_weekday_max": 2433,
+  "retention": "existing OODA packet 30-day / 1000-record write-time cleanup",
+  "record_bytes_worst_case_compact_json": 446,
+  "record_bytes_worst_case_as_stored_indent_2": 811
+ },
+ "manifest_sync_required": true,
+ "suggested_manifest_entry": {
+  "owner": "persona",
+  "kind": "compose_path",
+  "name": "/data/bff/ooda_packets.json",
+  "bound_status": "bounded",
+  "bound_proof": {"file": "services/persona/cron_ooda_closure.py", "contains": "PANTHEON_OODA_PACKET_RETENTION_DAYS"},
+  "writer": "PersonaCycleController through append_ooda_packet",
+  "cadence": "No new cadence or writes: the weekday 10:00Z daily cycle, one packet per persona (3 per weekday).",
+  "hosted_count_and_bytes": "15 hosted packets 2026-12-17 to 12-23 (replay pack export): persona_cycle alone is 89463-128269 bytes compact, 128550-179017 at indent=2. Whole-store record count and file size: not measured (no hosted access in this task).",
+  "growth_per_day": "Added by this task: at most 2433 bytes per weekday (811 per packet as stored, 3 packets). Existing writer: about 385650-537051 bytes per weekday from persona_cycle alone, derived from the export above.",
+  "cap": "PANTHEON_OODA_PACKET_MAX_RECORDS (default 1000) records; no total byte cap. persona_cycle.advisory_cuts and revision_advisory_cuts are fixed-shape counts for three sections.",
+  "cleanup": "append_ooda_packet and the first-start compact_ooda_packet_store prune at write time and dedupe by packet_id.",
+  "retention": "PANTHEON_OODA_PACKET_RETENTION_DAYS (default 30).",
+  "task": "PERSONA-CYCLE-PROMPT-ADVISORY-TIER-20261224"
+ }
+}

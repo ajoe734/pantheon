@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from services.persona.consult_triggers import RISK_PERSONA_ID
-from services.persona.lesson_cycle import MAX_REVIEWS_PER_CYCLE, LessonCycle, lesson_summary
-from services.persona.persona_cycle_controller import CaseFileProposal, CaseFileTurnOutput
+from services.persona.lesson_cycle import MAX_MERGES_PER_CYCLE, MAX_REVIEWS_PER_CYCLE, LessonCycle, lesson_summary
+from services.persona.persona_cycle_controller import CaseFileProposal, CaseFileTurnOutput, pending_lesson_count
 
 PERSONA = {"persona_id": "p-alpha", "tenant_id": "tenant-a"}
 NOW = datetime(2026, 11, 15, tzinfo=timezone.utc)
@@ -207,4 +207,156 @@ def test_summary_makes_blocked_steps_visible():
         {"status": "merged"}, {"status": "rejected"}, {"status": "endorse_refused"}]},
         "lesson_staging": [{"status": "registered"}], "lesson_rules": [{"proposal_id": "lrp-1"}]})
     assert summary == {"governance": "completed", "governance_reason": None, "merged": 1, "rejected": 1,
-                       "blocked": 1, "staged": 1, "rule_proposals": 1}
+                       "blocked": 1, "staged": 1, "rule_proposals": 1,
+                       "endorsed_merged": 0, "endorsed_waiting": 0, "endorsed_waiting_reasons": []}
+
+
+def _endorsed(n=1, **over):
+    return candidate(n, review_state="endorsed", scope="Runtime reconciliation", **over)
+
+
+def test_endorsed_paper_lesson_is_merged_by_the_owner_route_with_a_read_only_approval_role():
+    memory, turn = Memory([_endorsed()], endorse=(200, {"review_state": "merged"})), risk()
+    governance = cycle(memory, turn).govern(PERSONA)
+    assert governance["results"] == [{"lesson_candidate_id": "lc-1", "step": "merge", "status": "merged"}]
+    (_method, path, headers, body), = [c for c in memory.calls if c[0] == "POST"]
+    assert path == "/api/memory/trade-lessons/lc-1/merge" and body is None and not turn.asked
+    import base64
+    claims = json.loads(base64.urlsafe_b64decode(headers["Authorization"].split(".")[1] + "=="))
+    assert claims["roles"] == ["persona-svc", "approval_reader"] and claims["tenant_id"] == "tenant-a"
+    summary = lesson_summary({"lesson_governance": governance})
+    assert summary["endorsed_merged"] == 1 and summary["endorsed_waiting"] == 0
+    assert pending_lesson_count(governance) == 0  # endorsed lessons are not waiting for endorsement
+
+
+@pytest.mark.parametrize("over,reason", [
+    ({"expiry": "2000-01-01T00:00:00Z"}, "candidate_expired"),
+    ({"target_env": "canary"}, "not_paper_target"),
+    ({"target_env": "live"}, "not_paper_target"),
+])
+def test_expired_canary_and_live_endorsed_lessons_are_never_sent_to_merge(over, reason):
+    memory = Memory([_endorsed(**over)])
+    governance = cycle(memory, risk()).govern(PERSONA)
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+    summary = lesson_summary({"lesson_governance": governance})
+    assert summary["endorsed_waiting_reasons"] == [{"lesson_candidate_id": "lc-1", "reason": reason}]
+    assert pending_lesson_count(governance) == 0
+
+
+def test_merge_refusal_is_counted_with_its_reason_and_the_pass_is_bounded():
+    refusal = (403, {"detail": {"error": "governance_approval_refused", "message": "revoked"}})
+    memory = Memory([_endorsed(n) for n in range(MAX_MERGES_PER_CYCLE + 2)], endorse=refusal)
+    summary = lesson_summary({"lesson_governance": cycle(memory, risk()).govern(PERSONA)})
+    assert len([c for c in memory.calls if c[0] == "POST"]) == MAX_MERGES_PER_CYCLE
+    assert summary["endorsed_merged"] == 0 and summary["endorsed_waiting"] == MAX_MERGES_PER_CYCLE + 2
+    assert len(summary["endorsed_waiting_reasons"]) == 8
+    assert "governance_approval_refused: revoked" in summary["endorsed_waiting_reasons"][0]["reason"]
+
+
+def test_memory_candidate_format_uses_single_scope_label_constant():
+    from services.persona.lesson_cycle import MEMORY_CANDIDATE_FORMAT
+    from services.persona.trade_reflection_pipeline import LESSON_SCOPE_LABELS
+
+    assert f'"scope": one of {"|".join(LESSON_SCOPE_LABELS)}' in MEMORY_CANDIDATE_FORMAT
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"scope": "risk"},
+        {"scope": "policy"},
+        {"scope": "execution"},
+        {"scope": "Paper-trade performance attribution"},
+        {"scope": "execution", "proposed_change": "adjust position sizing"},
+        {"target_env": "canary"},
+    ],
+)
+def test_expired_candidates_report_candidate_expired_before_eligibility(over):
+    memory, turn = Memory([candidate(expiry="2000-01-01T00:00:00Z", **over)]), risk()
+    result = cycle(memory, turn).govern(PERSONA)["results"][0]
+    assert result == {"lesson_candidate_id": "lc-1", "status": "skipped", "reason": "candidate_expired"}
+    assert not turn.asked
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+
+
+def test_expired_foreign_candidate_still_reports_foreign_candidate():
+    memory, turn = Memory([candidate(persona_id="p-other", expiry="2000-01-01T00:00:00Z")]), risk()
+    result = cycle(memory, turn).govern(PERSONA)["results"][0]
+    assert result == {"lesson_candidate_id": "lc-1", "status": "skipped", "reason": "foreign_candidate"}
+    assert not turn.asked
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+
+
+def test_hosted_15_candidate_snapshot_separates_11_expired_from_4_live_human_waiting():
+    from services.persona.persona_cycle_controller import lesson_endorsement_waiting
+
+    hosted_now = datetime(2026, 12, 24, 0, 0, 0, tzinfo=timezone.utc)
+    scopes = [
+        "Paper-trade performance attribution",
+        "Scheduled paper-trade review",
+        "Runtime reconciliation",
+        "Paper-trade evidence",
+        "pre-trade governance",
+        "position sizing",
+        "post-trade telemetry",
+        "exit attribution",
+        "scheduled_pattern/exit auditability",
+    ]
+    rows = []
+    # 9 of 2026-11-16 (expired 2026-12-16)
+    for idx, scope in enumerate(scopes, start=1):
+        rows.append(
+            candidate(
+                idx,
+                scope=scope,
+                created_at=f"2026-11-16T00:00:{idx:02d}Z",
+                expiry="2026-12-16T00:00:00Z",
+            )
+        )
+    # 2 of 2026-11-23 (expired 2026-12-23)
+    for idx in (10, 11):
+        rows.append(
+            candidate(
+                idx,
+                scope=scopes[idx % len(scopes)],
+                created_at=f"2026-11-23T00:00:{idx:02d}Z",
+                expiry="2026-12-23T00:00:00Z",
+            )
+        )
+    # 2 of 2026-12-07 (live until 2027-01-06)
+    for idx in (12, 13):
+        rows.append(
+            candidate(
+                idx,
+                scope=scopes[idx % len(scopes)],
+                created_at=f"2026-12-07T00:00:{idx:02d}Z",
+                expiry="2027-01-06T00:00:00Z",
+            )
+        )
+    # 2 of 2026-12-17 (live until 2027-01-16)
+    for idx in (14, 15):
+        rows.append(
+            candidate(
+                idx,
+                scope=scopes[idx % len(scopes)],
+                created_at=f"2026-12-17T00:00:{idx:02d}Z",
+                expiry="2027-01-16T00:00:00Z",
+            )
+        )
+
+    memory, turn = Memory(rows), risk()
+    governed = LessonCycle(turn_runner=turn, http=memory, env=ENV, now=lambda: hosted_now).govern(PERSONA)
+    by_id = {r["lesson_candidate_id"]: r for r in governed["results"]}
+    expired_ids = {f"lc-{i}" for i in range(1, 12)}
+    live_ids = {f"lc-{i}" for i in range(12, 16)}
+
+    assert all(by_id[cid]["status"] == "skipped" and by_id[cid]["reason"] == "candidate_expired" for cid in expired_ids)
+    assert all(by_id[cid]["status"] == "skipped" and by_id[cid]["reason"] == "human_endorsement_required" for cid in live_ids)
+    assert not turn.asked
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+
+    waiting = lesson_endorsement_waiting(governed, "pkt-1")
+    assert waiting is not None
+    assert waiting["human_endorsement_required_count"] == 4
+    assert set(waiting["human_endorsement_candidate_ids"]) == live_ids
+    assert expired_ids.isdisjoint(waiting["human_endorsement_candidate_ids"])

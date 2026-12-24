@@ -2943,3 +2943,643 @@ def test_settlement_keeps_request_and_hold_checks(sandbox, monkeypatch, case):
     store.append_state_commit(journal, state, source="isolated-test")
     api.STATUS_FILE.write_text(json.dumps(state))
     refused(journal, changes, resolve_scope=True)
+
+
+# ---------------------------------------------------------------------------
+# approved-merged-closeout-owner-unavailable
+# ---------------------------------------------------------------------------
+
+def paused_card(sandbox, monkeypatch, tmp_path, *, case="", hosted_proven=False, prepare=None):
+    """A landed, independently approved card whose owner Codex is out of quota."""
+    import supervisor
+    from test_supervisor import config_fixture, healthy_delivery_health
+
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "archive fixture"], check=True)
+    task, receipt, events = approved(monkeypatch)
+    task["status"] = "review_approved"
+    task.pop("waiting_for")
+    task.pop("completion_tracks")
+    if hosted_proven:
+        task["completion_tracks"] = {
+            track: dict(status="done", evidence=["run:1"]) for track in ("functional", "hosted")}
+    if case in ("manual_hold", "operator_hold", "operator_pause", "paused", "waiting_for"):
+        task[case] = True
+    elif case == "unmerged":
+        task.pop("integration_receipt")
+    elif case == "other_head":
+        task["review_binding"] = dict(task["review_binding"], head_sha="f" * 40)
+    elif case == "reopen":
+        events.append(dict(events[0], type="reopen"))
+    elif case == "no_approval":
+        events.clear()
+    elif case in ("no_proof_tag", "reopen_tag"):
+        import canonical_review_gate_ci as gate
+        if case == "no_proof_tag":
+            monkeypatch.setattr(gate, "review_proof_tag_exists", lambda **k: False)
+        else:
+            monkeypatch.setattr(gate, "inspect_proof_tag",
+                                lambda **k: SimpleNamespace(status="present"))
+    if prepare:
+        prepare(task)
+    blockers = ([dict(task_id="prior", owner="Codex", waiting_for="Human/Ops", status="open")]
+                if case == "blocker" else [])
+    handoff = {"task_id": "prior", "from": "Antigravity", "to": "Codex", "status": "pending",
+               "message": "finalize", "created_at": api.iso_now()}
+    journal = sandbox(task, blockers=blockers, handoffs=[handoff])
+
+    config = config_fixture()
+    config.setdefault("paths", {}).update(api.load_config()["paths"],
+                                          activity_log=str(api.LOG_FILE),
+                                          status_file=str(api.STATUS_FILE))
+    config["task_state_store"] = {"mode": "authoritative", "event_log": str(journal)}
+    config["branch_workflow"] = {"dev_branch": "dev"}
+    health = healthy_delivery_health(config)
+    if case != "owner_available":
+        account = supervisor.agent_account_id(config, "codex")
+        health["accounts"][account] = dict(
+            state="retry_after", reason_kind="quota_terminal", retry_at="2999-01-01T00:00:00Z")
+    state = {"version": 2, "workers": {}, "queue": {"events": {}}, "delivery_health": health}
+    monkeypatch.setattr(supervisor, "worker_worktree_source_root", lambda *a, **k: api.STATUS_ROOT)
+    monkeypatch.setattr(supervisor, "validate_task_repository_scope", lambda *a: "pantheon")
+
+    def drain(_config):
+        with transaction() as (board, _):
+            api.sync_all(board, refresh_views=False)
+        return True
+
+    monkeypatch.setattr(supervisor, "sync_status_pipeline", drain)
+    supervisor._APPROVED_CLOSEOUT_REFUSALS.clear()
+
+    def cycle():
+        return supervisor.reconcile_unavailable_approved_closeouts(config, state)
+
+    return SimpleNamespace(supervisor=supervisor, config=config, state=state, task=deepcopy(task),
+                           receipt=receipt, journal=journal, cycle=cycle)
+
+
+def saved_board(card):
+    return store.load_snapshot(card.journal)["state"]
+
+
+FROZEN = ("owner", "reviewer", "generation", "delivery_binding", "review_binding",
+          "github_review_bridge", "integration_receipt", "review_file")
+
+
+def test_unavailable_owner_stall_without_acceptance_handover(sandbox, monkeypatch, tmp_path):
+    card = paused_card(sandbox, monkeypatch, tmp_path)
+    assert card.supervisor.assignment_terminal_unavailability(
+        card.config, card.state, "Codex").startswith("terminal_quota:")
+    before = store.load_snapshot(card.journal)
+    for _ in range(3):
+        # The only two pre-existing exits: reassignment and Orchestrator closeout.
+        assert not card.supervisor.reconcile_unavailable_assignments(card.config, card.state)
+        assert closeout.route(saved_board(card)["tasks"][0]) is None
+    assert store.load_snapshot(card.journal) == before
+
+
+@pytest.mark.parametrize("settled_recovery", [False, True])
+def test_unavailable_owner_card_enters_acceptance(sandbox, monkeypatch, tmp_path, settled_recovery):
+    card = paused_card(sandbox, monkeypatch, tmp_path)
+    if settled_recovery:
+        monkeypatch.setattr(api, "_dependency_contract_validate_worker_recovery", lambda *a: None)
+        with transaction() as (board, _):
+            board["tasks"][0]["worker_recovery"] = {"receipt_id": "r", "status": "materialized"}
+            api.sync_all(board, refresh_views=False)
+        card.task = saved_board(card)["tasks"][0]
+    assert card.cycle()
+    board = saved_board(card)
+    item = board["tasks"][0]
+    assert item["status"] == "blocked" and item["waiting_for"] == "Human/Ops"
+    assert {k: item.get(k) for k in FROZEN} == {k: card.task.get(k) for k in FROZEN}
+    assert item["completion_tracks"]["functional"]["status"] == "done"
+    assert item["completion_tracks"]["hosted"]["status"] == "external_wait"
+    assert board["blockers"][0]["kind"] == "external" and board["handoffs"][0]["status"] == "done"
+    assert not card.cycle()
+
+    # The existing hosted route resumes it, then the Orchestrator closes it.
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "resume_integration"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    item = saved_board(card)["tasks"][0]
+    assert item["status"] == "review_approved" and item["owner"] == "Codex"
+    assert not card.cycle()
+    with transaction() as (state, events):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "reconcile_merged_done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    archived = api.load_archived_snapshot("prior")["task"]
+    assert archived["status"] == "done" and not saved_board(card)["tasks"]
+    assert {k: archived.get(k) for k in FROZEN} == {k: card.task.get(k) for k in FROZEN}
+
+
+def test_unavailable_owner_with_hosted_proof_is_closed(sandbox, monkeypatch, tmp_path):
+    card = paused_card(sandbox, monkeypatch, tmp_path, hosted_proven=True)
+    assert closeout.route(card.task) is None and card.cycle()
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert current["status"] == "review_approved"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    assert api.load_archived_snapshot("prior")["task"]["status"] == "done"
+
+
+def test_supervisor_verifies_a_bridge_card_without_config_environment(sandbox, monkeypatch, tmp_path):
+    seen = []
+
+    def registered(api_, live):
+        seen.append(live)
+        raise ValueError("bridge check reached")
+
+    card = paused_card(sandbox, monkeypatch, tmp_path,
+                       prepare=lambda task: task.update(dev_bridge={"packet_id": "p"}))
+    monkeypatch.delenv("PANTHEON_LIVE_SUPERVISOR_CONFIG")
+    monkeypatch.setattr(closeout.plan, "_registered_dev_repos", registered)
+    assert not card.cycle()
+    assert seen == [card.config]
+
+
+def test_admitted_bridge_card_verifies_with_supervisor_config_only(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch)
+    sandbox(task)
+    live = json.loads(Path(os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"]).read_text())
+    monkeypatch.delenv("PANTHEON_LIVE_SUPERVISOR_CONFIG")
+    with pytest.raises(KeyError, match="PANTHEON_LIVE_SUPERVISOR_CONFIG"):
+        closeout._unreserved(api, task, owner_unavailable=True)
+    closeout._unreserved(api, task, owner_unavailable=True, live=live)
+
+
+def test_supervisor_reads_approvals_from_its_configured_log(sandbox, monkeypatch, tmp_path):
+    card = paused_card(sandbox, monkeypatch, tmp_path)
+    events = list(api._activity_events_across_sources(api.LOG_FILE))
+    configured = tmp_path / "configured-activity.jsonl"
+    read = []
+
+    def history(path, **kwargs):
+        read.append(path)
+        return iter(events if path == configured else [])
+
+    monkeypatch.setattr(api, "_activity_events_across_sources", history)
+    card.config["paths"]["activity_log"] = str(configured)
+    assert card.cycle()
+    assert read == [configured]
+
+
+@pytest.mark.parametrize("extra,closes", [(None, True), ("operator", False)])
+def test_unavailable_owner_with_hosted_proof_never_wedges(
+        sandbox, monkeypatch, tmp_path, extra, closes):
+    def pending(task):
+        task["completion_tracks"]["functional"] = {"status": "pending"}
+        if extra:
+            task["completion_tracks"][extra] = {"status": "pending"}
+
+    card = paused_card(sandbox, monkeypatch, tmp_path, hosted_proven=True, prepare=pending)
+    before = store.load_snapshot(card.journal)
+    assert card.cycle() is closes
+    if not closes:
+        assert store.load_snapshot(card.journal) == before
+        return
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert current["completion_tracks"]["functional"]["status"] == "done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    assert api.load_archived_snapshot("prior")["task"]["status"] == "done"
+
+
+@pytest.mark.parametrize("missing", [None, ""])
+@pytest.mark.parametrize("field", ["owner", "head_sha", "merge_commit_sha"])
+def test_unavailable_marker_requires_every_identity(field, missing):
+    task = dict(owner="Codex", review_binding={"head_sha": "a"},
+                integration_receipt={"head_sha": "a", "merge_commit_sha": "c"},
+                unavailable_owner_closeout=dict(owner="Codex", head_sha="a", merge_commit_sha="c"))
+    assert closeout.unavailable_owner_marker(task)
+    records = [task["unavailable_owner_closeout"]] + {
+        "owner": [task], "head_sha": [task["review_binding"], task["integration_receipt"]],
+        "merge_commit_sha": [task["integration_receipt"]]}[field]
+    for record in records:
+        record[field] = missing
+    assert not closeout.unavailable_owner_marker(task)
+
+
+@pytest.mark.parametrize("case", [
+    "owner_available", "unmerged", "other_head", "reopen", "reopen_tag", "no_approval",
+    "no_proof_tag", "manual_hold", "operator_hold", "operator_pause", "paused", "waiting_for",
+    "blocker"])
+def test_unavailable_owner_refusals(sandbox, monkeypatch, tmp_path, case):
+    card = paused_card(sandbox, monkeypatch, tmp_path, case=case)
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+
+@pytest.mark.parametrize("hosted", [None, "pending", "external_wait"])
+def test_unavailable_marker_never_skips_hosted_acceptance(sandbox, monkeypatch, tmp_path, hosted):
+    card = paused_card(sandbox, monkeypatch, tmp_path)
+    task = card.task
+    task[closeout.UNAVAILABLE_OWNER] = dict(
+        owner="Codex", head_sha="a" * 40,
+        merge_commit_sha=task["integration_receipt"]["merge_commit_sha"])
+    if hosted:
+        task["completion_tracks"] = {"hosted": {"status": hosted}}
+    assert closeout.route(task) is None
+
+
+def test_review_approved_is_still_not_resumable(sandbox, monkeypatch, tmp_path):
+    card = paused_card(sandbox, monkeypatch, tmp_path)
+    with pytest.raises(SystemExit, match="resume_integration"), transaction() as (state, _):
+        api.command_resume_integration(state, ["prior", "resume"])
+
+
+def test_installed_adapter_finishes_unavailable_owner_card(sandbox, monkeypatch, tmp_path):
+    # Pantheon's supervisor must be imported before the adapter's namesake is on the path.
+    card = paused_card(sandbox, monkeypatch, tmp_path)
+    assert card.cycle()
+    manager(monkeypatch)
+    import merged_recovery
+    monkeypatch.setattr(merged_recovery.evidence, "verified_dev_deployment", lambda *a: card.receipt)
+
+    def poll():
+        return merged_recovery.poll_taskstore(
+            config(tmp_path), api.load_state(), {"workers": {}}, lambda: None)
+
+    first = poll()
+    assert first["prior"]["status"] == "review_approved", first
+    second = poll()
+    assert second["prior"]["status"] == "done", second
+
+
+# ---------------------------------------------------------------------------
+# unavailable-owner-closeout-reassigned-recovery
+# ---------------------------------------------------------------------------
+
+REASSIGNED_RECEIPT_ID = (
+    "lost-lease-bb7fecae631b7fceb542f72eafee2ff9a509dc4304b2986ca26e97046d95d140"
+)
+REASSIGNED_POINTER = {
+    "receipt_id": REASSIGNED_RECEIPT_ID,
+    "status": "reassigned",
+    "task_generation": 3,
+    "fence_generation": 4,
+    "replacement_generation": 4,
+}
+
+
+def reassigned_paused_card(
+    sandbox,
+    monkeypatch,
+    tmp_path,
+    *,
+    case="",
+    hosted_proven=False,
+    queue_record=None,
+    runtime_extra=None,
+    prepare=None,
+):
+    def _prepare(task):
+        task["generation"] = 4
+        task["worker_recovery"] = deepcopy(REASSIGNED_POINTER)
+        if isinstance(task.get("integration_receipt"), dict):
+            task["integration_receipt"]["task_generation"] = 2
+        if prepare:
+            prepare(task)
+
+    card = paused_card(
+        sandbox,
+        monkeypatch,
+        tmp_path,
+        case=case,
+        hosted_proven=hosted_proven,
+        prepare=_prepare,
+    )
+    default_queue_record = {
+        "status": "pending",
+        "intent": {
+            "event_id": "evt-codex-pending",
+            "event_key": "key-codex-pending",
+            "task_id": "prior",
+            "task_generation": 4,
+            "reason": "owned_finalize_dispatch",
+            "target_agent": "codex",
+            "target_display_name": "Codex",
+        },
+    }
+    card.state["queue"] = {
+        "events": {
+            "evt-codex-pending": (
+                deepcopy(queue_record) if queue_record is not None else default_queue_record
+            )
+        }
+    }
+    card.state["supervisor"] = {
+        "runtime_phase_reservations": {
+            "apply_post_dispatch_maintenance": {
+                "token": "phase-maintenance-1",
+                "reserved_at": api.iso_now(),
+            }
+        }
+    }
+    if runtime_extra:
+        for k, v in runtime_extra.items():
+            card.state[k] = deepcopy(v)
+    api.ORCHESTRATOR_STATE_FILE.write_text(json.dumps(card.state))
+    return card
+
+
+def test_unavailable_owner_reassigned_recovery_enters_acceptance_and_closes(
+    sandbox, monkeypatch, tmp_path
+):
+    card = reassigned_paused_card(sandbox, monkeypatch, tmp_path)
+    frozen_keys = FROZEN + ("worker_recovery",)
+
+    assert card.cycle()
+    after_first = store.load_snapshot(card.journal)
+    item = after_first["state"]["tasks"][0]
+    assert item["status"] == "blocked" and item["waiting_for"] == "Human/Ops"
+    assert {k: item.get(k) for k in frozen_keys} == {k: card.task.get(k) for k in frozen_keys}
+    assert item["completion_tracks"]["functional"]["status"] == "done"
+    assert item["completion_tracks"]["hosted"]["status"] == "external_wait"
+    assert after_first["state"]["blockers"][0]["kind"] == "external"
+    assert after_first["state"]["handoffs"][0]["status"] == "done"
+
+    assert not card.cycle()
+    assert store.load_snapshot(card.journal) == after_first
+
+    # Retire the stale pending Codex queue event through the supervisor's normal
+    # queue reconciliation, clear the finished maintenance phase reservation,
+    # and persist the settled runtime snapshot before hosted resume.
+    assert card.supervisor.reconcile_queue_intents(card.config, card.state)
+    assert card.state["queue"]["events"]["evt-codex-pending"]["status"] == "completed"
+    card.state["supervisor"].pop("runtime_phase_reservations", None)
+    api.ORCHESTRATOR_STATE_FILE.write_text(json.dumps(card.state))
+
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "resume_integration"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    resumed = saved_board(card)["tasks"][0]
+    assert resumed["status"] == "review_approved" and resumed["owner"] == "Codex"
+    assert {k: resumed.get(k) for k in frozen_keys} == {k: card.task.get(k) for k in frozen_keys}
+    assert not card.cycle()
+
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "reconcile_merged_done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    archived = api.load_archived_snapshot("prior")["task"]
+    assert archived["status"] == "done" and not saved_board(card)["tasks"]
+    assert {k: archived.get(k) for k in frozen_keys} == {k: card.task.get(k) for k in frozen_keys}
+
+
+@pytest.mark.parametrize("refusal", [
+    "pending_recovery",
+    "repl_gen_future",
+    "repl_gen_zero",
+    "inverted_gens",
+    "empty_receipt_id",
+    "future_integration_receipt",
+    "running_worker",
+    "recovery_pending_worker",
+    "unattributable_worker",
+    "active_lease",
+    "bare_lease",
+    "released_lease",
+    "borrowed_lease",
+    "queue_started",
+    "queue_launching",
+    "queue_retry_backoff",
+    "queue_lease_owner",
+    "queue_run_id",
+    "queue_other_actor",
+    "queue_missing_actor",
+    "queue_unattributable",
+    "phase_task_id",
+    "phase_launch_intent",
+    "phase_launch_receipt",
+    "receipt_pending",
+    "receipt_active_worker",
+    "receipt_other_actor",
+])
+def test_unavailable_owner_reassigned_recovery_refusals(
+    sandbox, monkeypatch, tmp_path, refusal
+):
+    queue_record = None
+    runtime_extra = None
+
+    def _prepare(task):
+        if refusal == "pending_recovery":
+            task["worker_recovery"] = {
+                "receipt_id": REASSIGNED_RECEIPT_ID,
+                "status": "pending",
+                "task_generation": 3,
+                "fence_generation": 4,
+            }
+        elif refusal == "repl_gen_future":
+            task["worker_recovery"]["replacement_generation"] = 5
+        elif refusal == "repl_gen_zero":
+            task["worker_recovery"]["replacement_generation"] = 0
+        elif refusal == "inverted_gens":
+            task["worker_recovery"]["task_generation"] = 4
+            task["worker_recovery"]["fence_generation"] = 3
+        elif refusal == "empty_receipt_id":
+            task["worker_recovery"]["receipt_id"] = ""
+        elif refusal == "future_integration_receipt":
+            task["integration_receipt"]["task_generation"] = 5
+
+    if refusal == "running_worker":
+        runtime_extra = {"workers": {"w1": {"task_id": "prior", "status": "running"}}}
+    elif refusal == "recovery_pending_worker":
+        runtime_extra = {"workers": {"w1": {"task_id": "prior", "status": "recovery_pending"}}}
+    elif refusal == "unattributable_worker":
+        runtime_extra = {"workers": {"w1": {"status": "running"}}}
+    elif refusal == "active_lease":
+        runtime_extra = {
+            "worker_worktrees": {"leases": {"prior": {"task_id": "prior", "active": True}}}
+        }
+    elif refusal == "bare_lease":
+        runtime_extra = {"worker_worktrees": {"leases": {"prior": {"task_id": "prior"}}}}
+    elif refusal == "released_lease":
+        runtime_extra = {
+            "worker_worktrees": {
+                "leases": {
+                    "prior": {
+                        "task_id": "prior",
+                        "workspace_task_id": "prior",
+                        "active": False,
+                        "released": True,
+                        "status": "released",
+                        "branch": "task/prior",
+                        "path": "/tmp/fixture",
+                        "status_root": str(api.STATUS_ROOT),
+                        "source_root": str(api.STATUS_ROOT),
+                        "repository_id": "pantheon",
+                        "base_ref": "origin/dev",
+                        "base_sha": "c" * 40,
+                        "last_used_at": api.iso_now(),
+                        "last_queue_event_id": "evt-done",
+                    }
+                }
+            }
+        }
+    elif refusal == "borrowed_lease":
+        runtime_extra = {
+            "worker_worktrees": {
+                "leases": {"other": {"task_id": "other", "workspace_task_id": "prior"}}
+            }
+        }
+    elif refusal in ("queue_started", "queue_launching", "queue_retry_backoff"):
+        queue_record = {
+            "status": refusal.removeprefix("queue_"),
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+            },
+        }
+    elif refusal == "queue_lease_owner":
+        queue_record = {
+            "status": "pending",
+            "lease_owner": "w1",
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+            },
+        }
+    elif refusal == "queue_run_id":
+        queue_record = {
+            "status": "pending",
+            "run_id": "w1",
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+            },
+        }
+    elif refusal == "queue_other_actor":
+        queue_record = {
+            "status": "pending",
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "claude",
+                "target_display_name": "Claude",
+            },
+        }
+    elif refusal == "queue_missing_actor":
+        queue_record = {
+            "status": "pending",
+            "intent": {"event_id": "evt-codex-pending", "task_id": "prior"},
+        }
+    elif refusal == "queue_unattributable":
+        queue_record = {"status": "pending", "intent": {"event_id": "evt-orphan"}}
+    elif refusal == "phase_task_id":
+        runtime_extra = {
+            "supervisor": {
+                "runtime_phase_reservations": {"launch": {"task_id": "prior"}}
+            }
+        }
+    elif refusal == "phase_launch_intent":
+        runtime_extra = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "launch": {"launch_intent": {"task_id": "prior"}}
+                }
+            }
+        }
+    elif refusal == "phase_launch_receipt":
+        runtime_extra = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "launch": {"launch_receipt": {"worker": {"task_id": "prior"}}}
+                }
+            }
+        }
+    elif refusal == "receipt_pending":
+        runtime_extra = {
+            "worker_recovery_receipts": {REASSIGNED_RECEIPT_ID: {"status": "pending"}}
+        }
+    elif refusal == "receipt_active_worker":
+        runtime_extra = {
+            "workers": {"w-old": {"task_id": "other", "status": "running"}},
+            "worker_recovery_receipts": {
+                REASSIGNED_RECEIPT_ID: {
+                    "status": "reassigned",
+                    "replacement": {"worker_run_id": "w-old", "agent": "Codex"},
+                }
+            },
+        }
+    elif refusal == "receipt_other_actor":
+        runtime_extra = {
+            "worker_recovery_receipts": {
+                REASSIGNED_RECEIPT_ID: {
+                    "status": "reassigned",
+                    "replacement": {"agent": "Claude"},
+                }
+            }
+        }
+
+    card = reassigned_paused_card(
+        sandbox,
+        monkeypatch,
+        tmp_path,
+        queue_record=queue_record,
+        runtime_extra=runtime_extra,
+        prepare=_prepare,
+    )
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+
+def test_unavailable_owner_enter_acceptance_requires_clean_runtime(
+    sandbox, monkeypatch, tmp_path
+):
+    card = reassigned_paused_card(sandbox, monkeypatch, tmp_path)
+    state = saved_board(card)
+    task = state["tasks"][0]
+    with pytest.raises(ValueError, match="runtime admission snapshot unavailable"):
+        closeout.enter_acceptance(
+            api, card.config, state, task, "terminal_quota:codex", runtime=None
+        )
+    busy_runtime = {
+        "version": 2,
+        "workers": {"w1": {"task_id": "prior", "status": "running"}},
+        "queue": {"events": {}},
+    }
+    with pytest.raises(ValueError, match="active worker"):
+        closeout.enter_acceptance(
+            api, card.config, state, task, "terminal_quota:codex", runtime=busy_runtime
+        )
+
+
+def test_unavailable_owner_reassigned_recovery_invariance(
+    sandbox, monkeypatch, tmp_path
+):
+    from rewrite import worker_recovery
+
+    card = reassigned_paused_card(
+        sandbox, monkeypatch, tmp_path, case="owner_available"
+    )
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+    # Global predicates stay strict.
+    assert worker_recovery.task_has_active_worker_recovery(card.task) is True
+    with pytest.raises(api.DependencyContractBusy, match="has pending worker_recovery"):
+        api._dependency_contract_validate_worker_recovery(card.task["id"], card.task)
+
+
+def test_dev_plan_editable_still_refuses_reassigned_recovery(sandbox):
+    pre_dispatch = row("editable", generation=4, worker_recovery=deepcopy(REASSIGNED_POINTER))
+    journal = sandbox(pre_dispatch)
+    refused(journal, {"next": "note"})

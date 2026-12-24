@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,7 +44,9 @@ def _wait(module, run_id, timeout=240.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
         run = module.store.get_run(run_id)
-        if run and run["status"] in ("completed", "failed"):
+        # The run turns terminal before run_completed is appended to the event store.
+        if run and run["status"] in ("completed", "failed") and any(
+                e["event_type"] == "run_completed" for e in module.store.list_events(run_id)):
             return run
         time.sleep(0.2)
     raise AssertionError("regime fit run did not finish")
@@ -293,6 +296,16 @@ def test_three_personas_create_one_run_and_not_due_writes_nothing(research, monk
     monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(tmp_path / "absent"))
     _fail_if_registry_called(module, monkeypatch)
     monkeypatch.setattr(module, "utc_now", lambda: "2026-12-24T10:00:00Z")
+    # The run turns terminal before its event is appended; widen that window so a wait that
+    # ignores the event fails every time instead of occasionally.
+    append_event = module.store.append_event
+
+    def delayed_append_event(event):
+        if event["event_type"] == "run_completed":
+            time.sleep(1.0)
+        return append_event(event)
+
+    monkeypatch.setattr(module.store, "append_event", delayed_append_event)
 
     first = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
     assert first.status_code == 202
@@ -300,6 +313,7 @@ def test_three_personas_create_one_run_and_not_due_writes_nothing(research, monk
     run = _wait(module, run_id)
     assert run["status"] == "completed" and run["outcome"] == "unavailable"
 
+    assert "run_completed" in [e["event_type"] for e in module.store.list_events(run_id)]
     before = _store_snapshot(module)
     for _ in range(2):
         again = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
@@ -310,6 +324,11 @@ def test_three_personas_create_one_run_and_not_due_writes_nothing(research, monk
         assert body["reason"] == "recent_fit_unavailable"
         assert body["next_due_date"] == "2026-12-25"
         assert body["last_run_id"] == run_id
+    # Let the executor finish all of its writes before comparing.
+    for thread in threading.enumerate():
+        if thread.name == f"retrain-executor-{run_id}":
+            thread.join(timeout=30)
+            assert not thread.is_alive()
     assert _store_snapshot(module) == before
     assert len(module.store.list_runs()) == 1
 

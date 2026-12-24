@@ -80,14 +80,6 @@ def _pick(row, *fields):
     return result
 
 
-def _stamp(*records):
-    check.require(all(isinstance(row, dict) for row in records), "tenant_record")
-    stamps = {check.identifier(row[key], "tenant_id") for row in records
-              for key in ("tenant_id", "tenantId") if row.get(key) is not None}
-    check.require(len(stamps) <= 1, "conflicting_tenant")
-    return next(iter(stamps), None)
-
-
 def _gate(row, out):
     if "replication_gate" in row:
         gate = row["replication_gate"]
@@ -112,8 +104,9 @@ def _lineage(row, out):
 def _research_row(row, *, task):
     check.require(not {"is_non_real", "latest_run", "run_count"} & row.keys(), "viewer_projection")
     out = _pick(row, "id", "task_id", "status", "created_at", "data_scope")
-    if row.get("tenant_id") is not None:
-        out["tenant_id"] = row["tenant_id"]
+    for key in ("tenant_id", "tenantId"):
+        if row.get(key) is not None:
+            out[key] = row[key]
     if task:
         out.update(_pick(row, "task_type"))
         check.require("constraints" in row, "tasks.constraints")
@@ -127,7 +120,11 @@ def _research_row(row, *, task):
     else:
         out.update(_pick(row, "run_id", "adapter", "dispatch_mode", "requested_mode", "updated_at"))
         if "parameters" in row:
-            out["parameters"] = _pick(row["parameters"], "data_scope")
+            params = _pick(row["parameters"], "data_scope")
+            for key in ("tenant_id", "tenantId"):
+                if row["parameters"].get(key) is not None:
+                    params[key] = check.identifier(row["parameters"][key], "tenant_id")
+            out["parameters"] = params
     _lineage(row, out)
     if row.get("metadata") is not None:
         check.require(isinstance(row["metadata"], dict), "metadata")
@@ -135,6 +132,9 @@ def _research_row(row, *, task):
         _lineage(row["metadata"], meta)
         if not task:
             _gate(row["metadata"], meta)
+            for key in ("tenant_id", "tenantId"):
+                if row["metadata"].get(key) is not None:
+                    meta[key] = check.identifier(row["metadata"][key], "tenant_id")
         if meta:
             out["metadata"] = meta
     return out
@@ -150,7 +150,7 @@ def _research(raw, export, tenant):
     excluded = 0
     for row in tasks:
         constraints = row.get("constraints", {})
-        owner = _stamp(row, constraints, row.get("metadata") or {})
+        owner = check.tenant_stamp(row, constraints, row.get("metadata") or {})
         check.require(owner == (row.get("tenant_id") or constraints.get("tenant_id")), "task.tenant")
         owners[row.get("task_id", row.get("id"))] = owner
         if owner is None:
@@ -158,13 +158,13 @@ def _research(raw, export, tenant):
         elif owner == tenant:
             export["tasks"]["body"].append(_research_row(row, task=True))
     if "excluded_unscoped_count" in raw["tasks"]:
+        check.require(
+            check.number(raw["tasks"]["excluded_unscoped_count"], "tasks.excluded_unscoped_count") >= excluded,
+            "tasks.excluded_unscoped_count",
+        )
         excluded = raw["tasks"]["excluded_unscoped_count"]
     export["tasks"]["excluded_unscoped_count"] = excluded
-    for row in runs:
-        tid = check.identifier(row["task_id"], "run.task_id")
-        owner = owners.get(tid)
-        stamp = _stamp(row, row.get("parameters") or {}, row.get("metadata") or {})
-        check.require(owner and stamp in (None, owner), "run.ownership")
+    for row, owner in zip(runs, check.resolve_run_owners(runs, owners, tenant, excluded)):
         if owner == tenant:
             # A null stamp from dispatch_run is an unstamped historical run.
             # Never promote it to the stamped Alpha population.
@@ -173,7 +173,7 @@ def _research(raw, export, tenant):
 
 def _entry(row, tenant):
     check.require(set(ENTRY_FIELDS) <= row.keys() and "lane" not in row, "entries.fields")
-    check.require(_stamp(row) == tenant, "entries.tenant")
+    check.require(check.tenant_stamp(row) == tenant, "entries.tenant")
     check.identifier(row["strategy_id"], "entries.strategy_id")
     out = _pick(row, *(k for k in ENTRY_FIELDS if not k.endswith("_run_ids")))
     for key in ("experiment_run_ids", "authority_run_ids"):
@@ -194,7 +194,7 @@ def _personas(records, tenant):
     )
 
     for pid, row in check.index_by(records, "persona_id", "personas", owner_ids=True).items():
-        check.require(_stamp(row, row.get("metadata") or {}) == tenant and "release_probe" not in row,
+        check.require(check.tenant_stamp(row, row.get("metadata") or {}) == tenant and "release_probe" not in row,
                       "personas.owner")
         label = _persona_label(row)
         yield {"persona_id": pid, "data_scope": classify_persona_data_scope(row)[0],

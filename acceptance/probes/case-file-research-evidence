@@ -22,12 +22,21 @@ It never sends a Search query, never convenes a meeting and never starts a cycle
 numeric examples and a full-population summary. Only aggregate fingerprints of the sample keys leave the probe.
 This is cumulative history. The fixed offline cohort in test_case_file_research_evidence.py
 is evaluated separately. Neither public projection attests a composer release.
+Optional ACCEPTANCE_CASE_FILE_AFTER (ISO-8601 with a UTC offset or Z) adds only ``diagnostics.time_split``: the
+case files, their verdicts and ``search_http_5xx`` counts, grouped by the case file's own ``composed_at`` as
+``after`` (later than the cut), ``at_or_before`` (the cut instant included) and ``unknown`` (missing, not text,
+no offset or unparseable; never counted as ``after``). ``composed_at`` is read back as projected, never inferred
+from meeting time. /bff/ooda/packets projects it; /bff/meetings/{id} ``evidence_search`` does not today, so meeting
+case files land in ``unknown`` until the BFF projects it. The split is diagnostic only: ``passed``, thresholds, the
+verdicts and the exit code stay those of the cumulative population, so an old failure is never filtered out. An
+invalid cut exits 1; unset leaves the output and exit codes unchanged.
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
 Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no case file from the new composer
 exists yet).
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -137,12 +146,41 @@ def _case_files(detail):
     found.extend(c for c in view.get("case_files") or [] if isinstance(c, dict))
     search = data.get("evidence_search") if isinstance(data.get("evidence_search"), dict) else None
     if search:  # /bff/meetings/{id} shape: the evidence group only
-        found.append({"case_file_id": str(data.get("meeting_id") or "meeting"), "groups": {"evidence": {
+        found.append({"case_file_id": str(data.get("meeting_id") or "meeting"),
+                      "composed_at": search.get("composed_at"), "groups": {"evidence": {
             "status": search.get("status"), "reason": search.get("reason"), "items": search.get("items"),
             "result_count": search.get("result_count"), "truncated": search.get("truncated"),
             "search_query": search.get("query"),
             "unavailable": search.get("unavailable") or [], "question": search.get("question")}}})
     return found
+
+
+def _parse_instant(value):
+    """Timezone-aware UTC instant from ISO-8601 text, else None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        parsed = dt.datetime.fromisoformat(text[:-1] + "+00:00" if text[-1:] in "zZ" else text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _time_split(rows, cut):
+    """Per time group: case files, verdicts and search_http_5xx. rows = (composed_at, result)."""
+    groups = {name: {"case_files": 0, "search_http_5xx": 0, **dict.fromkeys(VERDICTS, 0)}
+              for name in ("after", "at_or_before", "unknown")}
+    for composed, result in rows:
+        instant = _parse_instant(composed)
+        name = "unknown" if instant is None else "after" if instant > cut else "at_or_before"
+        group = groups[name]
+        group["case_files"] += 1
+        group[result["verdict"]] += 1
+        group["search_http_5xx"] += result.get("why") == "search_http_5xx"
+    return {"after_utc": cut.isoformat().replace("+00:00", "Z"), **groups}
 
 
 def _question(case_file):
@@ -265,8 +303,8 @@ def _fingerprint(rows):
     return hashlib.sha256(json.dumps(keys, separators=(",", ":")).encode()).hexdigest() if keys else None
 
 
-def run(fetch):
-    judged, seen = [], set()
+def run(fetch, after=None):
+    judged, seen, composed_rows = [], set(), []
     sources = (("meeting", "/bff/meetings?page_size=50", "/bff/meetings/", "page_token"),
                ("daily_cycle", "/bff/ooda/packets?page_size=100", "/bff/ooda/packets/", "page_token"))
     by_source = {kind: dict.fromkeys(VERDICTS, 0) for kind, *_ in sources}
@@ -294,6 +332,7 @@ def run(fetch):
                 seen.add(key)
                 result = {"kind": kind, "ref": row_id, **_judge(case_file)}
                 judged.append(result)
+                composed_rows.append((case_file.get("composed_at"), result))
                 by_source[kind][result["verdict"]] += 1
                 flag = evidence.get("truncated")
                 truncation["yes" if flag is True else "no" if flag is False else "unknown"] += 1
@@ -319,6 +358,8 @@ def run(fetch):
         "sample_sha256": _fingerprint(judged),
         "rejected_sample_sha256": _fingerprint(j for j in judged if j["verdict"] in ("not_relevant", "failed")),
     }
+    if after is not None:  # diagnostic grouping only; verdict counts and passed stay cumulative
+        diagnostics["time_split"] = _time_split(composed_rows, after)
     report = {"population": "cumulative_history", "question_version": QUESTION_VERSION,
               "case_files_from_new_composer": len(judged), **counts,
               "case_files": judged[:MAX_EXAMPLES], "diagnostics": diagnostics}
@@ -358,6 +399,13 @@ def _request(request):
 
 
 def main() -> int:
+    after = None
+    raw_after = os.environ.get("ACCEPTANCE_CASE_FILE_AFTER", "").strip()
+    if raw_after:
+        after = _parse_instant(raw_after)
+        if after is None:
+            print("failed: invalid_ACCEPTANCE_CASE_FILE_AFTER")
+            return 1
     missing = [name for name in REQUIRED if not os.environ.get(name, "").strip()]
     if missing:
         print("skipped: missing " + ", ".join(missing))
@@ -372,8 +420,11 @@ def main() -> int:
             headers={"Content-Type": "application/json"})).get("access_token") or "")
         if not token:
             raise RuntimeError("no_access_token")
-        report = run(lambda path: _request(urllib.request.Request(
-            base + path, method="GET", headers={"Authorization": "Bearer " + token})))
+        def fetch(path):
+            return _request(urllib.request.Request(
+                base + path, method="GET", headers={"Authorization": "Bearer " + token}))
+
+        report = run(fetch) if after is None else run(fetch, after)
     except RuntimeError as exc:
         print(f"failed: {exc}")
         return 1

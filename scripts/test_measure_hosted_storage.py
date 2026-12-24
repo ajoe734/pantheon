@@ -1651,6 +1651,7 @@ class OpenClawSessions(unittest.TestCase):
         self.assertIsNone(sessions["totals"])
         found = [f for f in report["findings"] if f["finding"] == "openclaw_sessions_unavailable"]
         self.assertEqual([(f["reason"], f["severity"]) for f in found], [(reason, "warning")])
+        self.assertNotIn("exceeded_size", {f["finding"] for f in report["findings"]})
 
     def test_per_agent_totals_with_real_filename_shapes_without_reading_contents(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1696,6 +1697,40 @@ class OpenClawSessions(unittest.TestCase):
             # The /data coverage is untouched by this volume.
             self.assertEqual(report["coverage"]["mounts_discovered"], 0)
             self.assertEqual(report["measurements"], {})
+
+    def test_sessions_directory_over_manifest_limit_is_red_per_agent(self):
+        limit = 768 * 1024 ** 2
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Sparse files: only the metadata size is large.
+            for agent, size in (("main", limit + 1), ("structured-extraction", limit),
+                                ("memory-index", 10), ("p1", limit + 2), ("p1-research-child", limit + 3)):
+                path = root / "state/agents" / agent / "sessions/a.trajectory.jsonl"
+                path.parent.mkdir(parents=True)
+                with path.open("wb") as fh:
+                    fh.truncate(size)
+            report = mhs.build_report(self._collect(root, [self._mount(root / "state")]), {"entries": []})
+        red = {f["agent"]: f for f in report["findings"] if f["finding"] == "exceeded_size"}
+        self.assertEqual({a: f["bytes"] - f["limit"] for a, f in red.items()},
+                         {"main": 1, "p1": 2, "p1-research-child": 3})
+        self.assertEqual({f["limit"] for f in red.values()}, {limit})
+        self.assertEqual(red["p1"]["entry"], mhs.OPENCLAW_PERSONA_ENTRY)
+        self.assertEqual(red["p1-research-child"]["entry"], mhs.OPENCLAW_RESEARCH_CHILD_ENTRY)
+        self.assertEqual({f["severity"] for f in red.values()}, {"red"})
+        self.assertEqual(report["status"], "red")
+
+    def test_session_limits_are_the_registered_manifest_entries_and_configured_budget(self):
+        manifest = json.loads(mhs.MANIFEST_PATH.read_text())
+        entries = {e["name"]: e for e in manifest["runtime_budgets"]
+                   if e.get("kind") == "gateway_session_directory"}
+        names = {*mhs.OPENCLAW_SESSION_ENTRIES.values(), mhs.OPENCLAW_RESEARCH_CHILD_ENTRY,
+                 mhs.OPENCLAW_PERSONA_ENTRY}
+        self.assertEqual(names, set(entries))
+        for name in names:
+            self.assertIn("maxDiskBytes=768mb", entries[name]["cap"])
+        script = (mhs.REPO_ROOT / "scripts/openclaw-configure-shared-model-pool.sh").read_text()
+        self.assertIn('"maxDiskBytes":"768mb"', script)
+        self.assertEqual(mhs.OPENCLAW_SESSIONS_MAX_BYTES, 768 * 1024 ** 2)
 
     def test_missing_or_unreadable_is_unavailable_with_reason_never_zero(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1,0 +1,143 @@
+{
+  "task_id": "DEV-FIX-050C566C8854DC34",
+  "problem": "unavailable-owner-closeout-reassigned-recovery",
+  "origin_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "base_commit": "fa5e59f60f9e3fd803df156a34048630b2e14e28",
+  "refreshed_origin_dev": "52c5463fedc1dc045e13d21777804914a8591dbb",
+  "previous_refreshed_origin_dev": "077f979e184964b93859c379f53915919d87076e",
+  "scope": "source and tests only; no live status/runtime or service mutation, no change to SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 or its candidate, no hosted action",
+  "live_activity_log_verification": {
+    "source": "$PANTHEON_STATUS_ROOT/ai-activity-log.jsonl (read-only)",
+    "task_id": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+    "events": [
+      {
+        "ts": "2026-12-24T05:09:23Z",
+        "agent": "Orchestrator",
+        "type": "approved_closeout_owner_unavailable_refused",
+        "message": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 has pending worker_recovery"
+      },
+      {
+        "ts": "2026-12-24T05:19:46Z",
+        "agent": "Orchestrator",
+        "type": "approved_closeout_owner_unavailable_refused",
+        "message": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 has pending worker_recovery"
+      }
+    ],
+    "matches_initial_diagnosis": true
+  },
+  "reproduced_refusal_points": [
+    {
+      "id": 1,
+      "confirmed_in_live_log": true,
+      "pre_fix_path": ".orchestrator/rewrite/dev_closeout.py:49 (_unreserved) -> scripts/ai_status.py:5908,5951 (_dependency_contract_validate_worker_recovery) -> .orchestrator/rewrite/worker_recovery.py:540-545 (task_has_active_worker_recovery)",
+      "pre_fix_error": "DependencyContractBusy: prior has pending worker_recovery",
+      "root_cause": "A lost closeout lease retried on the unavailable owner leaves worker_recovery={receipt_id, status: 'reassigned', task_generation: 3, fence_generation: 4, replacement_generation: 4} on a generation=4 card.",
+      "fix": "dev_closeout._validate_worker_recovery allows a reassigned pointer ONLY when status=='reassigned', receipt_id is non-empty, 1 <= task_generation <= fence_generation <= replacement_generation == current_generation (non-bool ints), and re-validation as 'materialized' passes. Global predicates in scripts/ai_status.py and .orchestrator/rewrite/worker_recovery.py remain unchanged."
+    },
+    {
+      "id": 2,
+      "confirmed_in_live_log": false,
+      "pre_fix_path": ".orchestrator/rewrite/dev_closeout.py:175 (verify_unavailable_closeout; also :122 prepare, :235 admit) -> .orchestrator/rewrite/dev_plan.py:526 (_validate_landed_source)",
+      "pre_fix_error": "ValueError: missing or stale landed receipt",
+      "root_cause": "dev_plan._validate_landed_source requires integration_receipt.task_generation == task.generation, which rejects historical task_generation=2 after lost-lease closeout retries bumped task.generation to 4 without altering the immutable PR/head/merge identity.",
+      "fix": "dev_closeout._validate_landed_source (used only when owner_unavailable=True) verifies integration_receipt_consumes_candidate on the unmodified row for 1 <= receipt.task_generation < generation, then delegates to plan._validate_landed_source on a shallow copy."
+    },
+    {
+      "id": 3,
+      "confirmed_in_live_log": false,
+      "pre_fix_path": ".orchestrator/rewrite/dev_closeout.py:240 (admit for resume_integration) -> .orchestrator/rewrite/dev_plan.py:493 (_validate_hosted_wait) -> scripts/ai_status.py:5951 (_dependency_contract_validate_worker_recovery)",
+      "pre_fix_error": "DependencyContractBusy: prior has pending worker_recovery",
+      "root_cause": "After hosted acceptance completes, resume_integration re-validates the same reassigned pointer on the unavailable-owner card.",
+      "fix": "dev_closeout._validate_hosted_wait (used only when unavailable_owner_marker(task) is True and _validate_worker_recovery accepts the reassigned pointer) delegates to plan._validate_hosted_wait on a shallow copy with status='materialized'."
+    }
+  ],
+  "change": {
+    "files": [
+      ".orchestrator/rewrite/dev_closeout.py",
+      ".orchestrator/rewrite/test_dev_plan.py",
+      ".orchestrator/supervisor.py",
+      ".orchestrator/test_supervisor.py",
+      "docs/deployment/evidence/DEV-FIX-050C566C8854DC34/evidence.json"
+    ],
+    "summary": [
+      "Added narrowed dev_closeout._validate_worker_recovery (never relaxes 'pending', malformed/inverted/future generations, empty receipt_id, or global helpers).",
+      "Added fail-closed dev_closeout._validate_unavailable_runtime_fence requiring runtime v2 snapshot with no active/unattributable worker, no worktree lease (including retained released leases when reassigned_recovery=True), no affecting/unattributable off-lock launch reservation (bare phase tokens allowed during maintenance), no in-flight/leased/non-owner/unattributable queued dispatch event (unleased queued/pending events targeting the canonical owner are allowed and retired by supervisor.reconcile_queue_intents after block), and consistent worker_recovery_receipts.",
+      "Added dev_closeout._validate_landed_source and dev_closeout._validate_hosted_wait scoped exclusively to owner_unavailable=True / unavailable_owner_marker(task).",
+      "Updated supervisor.reconcile_unavailable_approved_closeouts to pass runtime=state to both verify_unavailable_closeout and enter_acceptance without changing lock order or cooldown behavior.",
+      "Left scripts/ai_status.py, .orchestrator/rewrite/worker_recovery.py, and .orchestrator/rewrite/dev_plan.py untouched."
+    ],
+    "preserved": [
+      "owner",
+      "reviewer",
+      "generation",
+      "delivery_binding",
+      "review_binding",
+      "github_review_bridge",
+      "integration_receipt",
+      "review_file",
+      "worker_recovery"
+    ]
+  },
+  "resume_point_for_origin_task": "After this PR merges to dev and the command runtime and supervisor are promoted via the governed promotion workflow, read back SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 transitioning via supervisor.reconcile_unavailable_approved_closeouts to status=blocked, waiting_for=Human/Ops, completion_tracks.functional=done, completion_tracks.hosted=external_wait (preserving owner, reviewer, generation, approval, integration_receipt, and worker_recovery). Hosted probes remain with the original acceptance role.",
+  "verification": {
+    "interpreter": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider",
+    "pre_fix_reproduction": "task_has_active_worker_recovery=True; Refusal #1 DependencyContractBusy: prior has pending worker_recovery; Refusal #2 ValueError: missing or stale landed receipt; Refusal #3 DependencyContractBusy: prior has pending worker_recovery",
+    "rewrite_suite_after_ff_origin_dev": "654 passed, 35 skipped, 142 subtests passed in 71.49s (test_dev_plan.py + test_worker_recovery.py + test_task_authority_helper_identity.py)",
+    "rewrite_and_integration_receipt_after_merge_52c5463fed": "761 passed, 35 skipped, 142 subtests passed in 79.56s (test_dev_plan.py + test_worker_recovery.py + test_task_authority_helper_identity.py + test_integration_receipt.py)",
+    "supervisor_unavailable_after_merge_52c5463fed": "11 passed, 493 deselected, 3 subtests passed in 2.69s (test_supervisor.py -k 'UnavailableApprovedCloseoutReassignedRecoveryTests or unavailable')",
+    "recovery_contract_boundaries_after_merge_52c5463fed": "26 passed in 4.55s (test_recovery_contract_boundaries.py)",
+    "diff_budget_after_merge_52c5463fed": "production +232 (+245/-13), test +538, docs/evidence +98 (exit 0)",
+    "test_scope_request_reassigned_after_ff_origin_dev": "21 passed in 4.62s",
+    "new_supervisor_tests_after_ff_origin_dev": "2 passed, 502 deselected, 3 subtests passed in 1.60s (UnavailableApprovedCloseoutReassignedRecoveryTests)",
+    "test_supervisor_full": "503 passed, 212 subtests passed, 1 failed (pre-existing baseline)",
+    "test_ai_status_full": "583 passed, 479 subtests passed, 3 failed (pre-existing baseline)",
+    "syntax_and_whitespace": "git diff --check && python3 -m py_compile on all 4 edited Python files: exit 0",
+    "preexisting_baseline_failures": [
+      ".orchestrator/test_supervisor.py::RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart (bwrap read-only filesystem inside auto worker sandbox)",
+      "scripts/test_ai_status.py::ReviewApprovedWorkflowTests::test_artifact_contract_review_approval_preserved_across_ordinary_note",
+      "scripts/test_ai_status.py::ReviewApprovedWorkflowTests::test_reconcile_merged_done_closes_human_ops_owned_artifact_acceptance_and_emits_archive_receipt",
+      "scripts/test_ai_status.py::TaskBriefLifecycleAndRecoveryTests::test_assign_stores_brief_and_lifecycle_transitions_preserve_it"
+    ]
+  },
+  "ci_red_return_analysis": {
+    "pr_number": 9234,
+    "prior_approved_head": "fe77d826c483c56459f38f2471c4ffc55f4fc1dd",
+    "workflow_run_id": 51520656208,
+    "production_diff_changed": false,
+    "merge_commit_with_origin_dev": "371792737790d00f4d36a853c75338cc8793e000",
+    "failing_jobs": [
+      {
+        "name": "Service suites (postgres)",
+        "job_id": 159224004097,
+        "conclusion": "failure",
+        "error": "Initialize containers: docker pull public.ecr.aws/docker/library/postgres:16-alpine failed 3x with 'Error response from daemon: toomanyrequests: Data limit exceeded', skipping checkout/setup-python; step 7 then failed with '/usr/bin/python3: No module named pytest'.",
+        "related_to_task_diff": false
+      },
+      {
+        "name": "Research suite",
+        "job_id": 159224004167,
+        "conclusion": "failure",
+        "summary": "1 failed, 1884 passed, 117 skipped, 10 subtests passed",
+        "failing_test": "services/research/tests/test_regime_research_route.py::test_three_personas_create_one_run_and_not_due_writes_nothing",
+        "error": "Line 313 AssertionError: research_events.jsonl gained 'run_completed' between _wait(module, run_id) returning on status=='completed' and the second _store_snapshot(module). Caused by ordering in services/research/main.py:4630-4631 (_finish_run calls store.put_run(run) before store.append_event(events[-1])).",
+        "related_to_task_diff": false
+      }
+    ],
+    "action_taken": "Merged latest origin/dev (52c5463fedc1dc045e13d21777804914a8591dbb) cleanly without force-push (commit 371792737790d00f4d36a853c75338cc8793e000), left all four task source/test files identical to approved head fe77d826c4, recorded both out-of-scope CI failures as residual findings, re-verified locally, and resubmitted PR #9234 for fresh CI and exact-head review."
+  },
+  "residual_findings_outside_scope": [
+    {
+      "surface": "CI infrastructure / Branch CI Gate 'Service suites (postgres)' (job 159224004097)",
+      "finding": "docker pull public.ecr.aws/docker/library/postgres:16-alpine failed with 'toomanyrequests: Data limit exceeded' during Initialize containers, skipping checkout/setup-python and causing step 7 to fail with '/usr/bin/python3: No module named pytest'.",
+      "task_scope": "outside_scope",
+      "files_touched_by_this_task": []
+    },
+    {
+      "surface": "services/research/main.py:4630-4631 and services/research/tests/test_regime_research_route.py:313 ('Research suite' job 159224004167)",
+      "finding": "_finish_run persists store.put_run(run) before store.append_event(events[-1]), so _wait(module, run_id) can return on status=='completed' before 'run_completed' is appended to research_events.jsonl, racing with _store_snapshot(module) in test_three_personas_create_one_run_and_not_due_writes_nothing.",
+      "task_scope": "outside_scope",
+      "files_touched_by_this_task": []
+    }
+  ],
+  "manifest_sync_required": false
+}
