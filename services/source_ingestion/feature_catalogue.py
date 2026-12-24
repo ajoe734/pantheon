@@ -270,6 +270,10 @@ for _group in ("whole_market", "stocks"):
 
 _SPEC_BY_NAME: dict[str, DatasetSpec] = {spec.name: spec for spec in DATASET_SPECS}
 _FIELD_BY_KEY: dict[tuple[str, str], CatalogueField] = {(f.dataset, f.field): f for f in _FIELDS}
+_FIELDS_SORTED: tuple[CatalogueField, ...] = tuple(sorted(_FIELDS, key=lambda f: (f.dataset, f.field)))
+_FIELDS_BY_DATASET: dict[str, tuple[CatalogueField, ...]] = {}
+for _f_cached in _FIELDS_SORTED:
+    _FIELDS_BY_DATASET[_f_cached.dataset] = _FIELDS_BY_DATASET.get(_f_cached.dataset, ()) + (_f_cached,)
 assert len(_SPEC_BY_NAME) == len(DATASET_SPECS)
 assert len(_FIELD_BY_KEY) == len(_FIELDS)
 assert all(f.dataset in _SPEC_BY_NAME for f in _FIELDS)
@@ -319,7 +323,12 @@ def dataset_specs() -> tuple[DatasetSpec, ...]:
 
 
 def catalogue_fields() -> tuple[CatalogueField, ...]:
-    return tuple(sorted(_FIELDS, key=lambda f: (f.dataset, f.field)))
+    return _FIELDS_SORTED
+
+
+def normalized_dataset_for(dataset: str) -> str:
+    """Physical normalized-store dataset directory name for a governed catalogue dataset."""
+    return get_dataset_spec(dataset).normalized_dataset
 
 
 def get_dataset_spec(dataset: str) -> DatasetSpec:
@@ -548,9 +557,7 @@ def observations_from_row(
     if not ingest:
         raise FeatureCatalogueError(f"{dataset} row has no ingest_time")
     out: list[dict[str, Any]] = []
-    for f in catalogue_fields():
-        if f.dataset != dataset:
-            continue
+    for f in _FIELDS_BY_DATASET.get(dataset, ()):
         if spec.key_kind == "series" and dataset not in REGIME_DATASETS and row.get("field") not in (None, f.field):
             continue
         lag = lag_days_for(dataset, f.field)
