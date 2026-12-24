@@ -22,7 +22,8 @@ Two read-only measurement modes:
 
 The openclaw-data volume mounted at /home/node/.openclaw is measured separately: per agent bytes and
 file counts of agents/<agent>/sessions, with archived transcripts broken out. Metadata only, and only
-per agent totals leave the VM. No cap applies; an unavailable measurement is a warning, never zero.
+per agent totals leave the VM. An agent whose sessions directory exceeds the byte limit of its manifest
+entry is red; an unavailable measurement is a warning, never zero.
 
 Separate local maintenance: sweep-local checks one named temporary sibling under the owner lock.
 Only explicit --apply removes an eligible file. This command has no SSH or collection path.
@@ -55,6 +56,18 @@ OPENCLAW_SCAN_REASONS = {2: "mount_path_missing", 3: "agents_directory_missing",
                          124: "scan_timeout", 137: "scan_timeout"}
 GB = 1000 ** 3
 MB = 1000 ** 2
+# session.maintenance maxDiskBytes ("768mb" is binary in OpenClaw), applied to each agent sessions
+# directory on its own; scripts/openclaw-configure-shared-model-pool.sh sets it.
+OPENCLAW_SESSIONS_MAX_BYTES = 768 * 1024 ** 2
+# The manifest runtime_budgets entry of each session directory family.
+OPENCLAW_SESSION_ENTRIES = {
+    agent: f"OpenClaw {agent} session directory (/home/node/.openclaw/agents/{agent}/sessions)"
+    for agent in ("main", "structured-extraction", "memory-index")
+}
+OPENCLAW_RESEARCH_CHILD_ENTRY = ("OpenClaw research-child session directories "
+                                 "(/home/node/.openclaw/agents/<persona>-research-child/sessions)")
+OPENCLAW_PERSONA_ENTRY = ("OpenClaw persona and consultation agent session directory "
+                          "(/home/node/.openclaw/agents/<persona or consultation agent>/sessions)")
 
 # Numeric budgets for manifest entries, keyed by manifest name. The manifest `cap` text is prose;
 # these are the numbers the daily run enforces. max_bytes is a hosted-scale ceiling,
@@ -71,6 +84,8 @@ BUDGETS: dict[str, dict[str, int]] = {
     "distillation_job_queue.sqlite3": {"max_bytes": 500 * MB, "max_growth_per_day": 100 * MB},
     "job_queue.sqlite3": {"max_bytes": 500 * MB, "max_growth_per_day": 100 * MB},
     "/data/source-ingest/distill_job_queue.jsonl": {"max_bytes": 100 * MB, "max_growth_per_day": 50 * MB},
+    **{name: {"max_bytes": OPENCLAW_SESSIONS_MAX_BYTES} for name in (
+        *OPENCLAW_SESSION_ENTRIES.values(), OPENCLAW_RESEARCH_CHILD_ENTRY, OPENCLAW_PERSONA_ENTRY)},
 }
 
 TEMP_RE = re.compile(r"(\.tmp($|[.\-_])|\.tmp[0-9a-z_]*$|\.part(ial)?$|\.new$|(^|/)\.?tmp[0-9a-z_]{4,}[^/]*$)", re.I)
@@ -1644,11 +1659,19 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
     filesystems, source_capacity, capacity_f = capacity_report(data["capacity"], data["mounts"])
     findings += capacity_f
     sessions = data["openclaw_sessions"]
-    # Legacy captures without the section stay replayable. No cap or red light is decided here.
+    # Legacy captures without the section stay replayable.
     if sessions["unavailable_reason"] not in (None, "not_collected"):
         findings.append({"finding": "openclaw_sessions_unavailable", "path": OPENCLAW_STATE_PATH,
                          "reason": sessions["unavailable_reason"], "exit_code": sessions["exit_code"],
                          "register_class": "RC3", "severity": "warning"})
+    for a in sessions["agents"] or []:
+        name = OPENCLAW_SESSION_ENTRIES.get(a["agent"]) or (
+            OPENCLAW_RESEARCH_CHILD_ENTRY if a["agent"].endswith("-research-child") else OPENCLAW_PERSONA_ENTRY)
+        limit = BUDGETS[name]["max_bytes"]
+        if a["bytes"] > limit:
+            findings.append({"finding": "exceeded_size", "entry": name, "agent": a["agent"],
+                             "path": f"{OPENCLAW_STATE_PATH}/agents/{a['agent']}/sessions",
+                             "bytes": a["bytes"], "limit": limit, "register_class": "RC3", "severity": "red"})
 
     for d in data["diagnostics"]:
         findings.append({"finding": "collection_stage_incomplete", "stage": d["stage"], "status": d["status"],

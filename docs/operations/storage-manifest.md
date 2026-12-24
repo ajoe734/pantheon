@@ -113,8 +113,13 @@ The pinned release has one value for all agents, applied to each sessions direct
 the same 768 MB cap, sized for the largest one (`structured-extraction`), and there is no smaller cap per family. The
 theoretical total for about 20 directories is about 15 GB; the others were 2 to 381 MB on 2026-12-23. Sizes beyond the
 2026-12-23 reading are estimates until a hosted reading. Above the cap, archives and files no entry references go first;
-live transcripts and `sessions.json` stay unless the live set alone exceeds 614 MB. Orphan trajectories have no
-age-based removal (that needs `openclaw sessions cleanup --enforce` on a deploy or start path; left to the parent task).
+live transcripts and `sessions.json` stay unless the live set alone exceeds 614 MB.
+
+The daily report (`scripts/measure_hosted_storage.py`) is red for each agent whose directory exceeds 768 MiB; an
+unavailable measurement stays a warning. Every configure/deploy also runs `openclaw sessions cleanup --enforce` on each
+agent store while the gateway is stopped (`OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-4`): unreferenced transcripts
+and trajectories older than 30 days are removed. A damaged `sessions.json` is not cleaned and fails the step. There is no
+schedule: between two deploys such orphans accumulate until the 768 MB budget applies.
 
 ## Bounded in-memory runtime caches (0 persistent writers)
 

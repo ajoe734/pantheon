@@ -1,0 +1,39 @@
+{
+  "task_id": "RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224-DEV",
+  "parent_task_id": "RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224",
+  "reattachment_note": "Service-read, export, and verifier three-way comparison and external hosted acceptance remain on parent task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 after PR #9226 merges. This sub-task did not modify services/research/main.py, the parent task, or its candidate, and did not use VM, SSH, or operational secrets.",
+  "base_ref": "c5375e9652eccd16ae65c2b9010a04f3fcd4a071",
+  "task_brief_base_note": "Brief referenced origin/dev 45dde17cbf; worktree started cleanly at origin/dev c5375e9652eccd16ae65c2b9010a04f3fcd4a071 (Merge PR #9221, one merge commit ahead of 45dde17cbf with only docs/deployment/evidence/DISCOVERY-W2-HOSTED-ACCEPTANCE-20261110/evidence.json added).",
+  "manifest_sync_required": false,
+  "runtime_budget_note": "No new recurring job, emitter, or persistent writer added; both scripts remain read-only/offline reducers and verifiers.",
+  "reproduction_before_fix": {
+    "hosted_row_shape": {
+      "parent_task": "rtask-20261016-003 (constraints={'environment': 'research'}, no tenant stamp)",
+      "runs": [
+        "rrun-20261016-006 (adapter=vectorbt, tenant_id=tenant-dev, parameters={'tenant_id': 'tenant-dev'})",
+        "rrun-20261016-007 (adapter=evidence_synthesis, tenant_id=tenant-dev, parameters={'tenant_id': 'tenant-dev'})"
+      ]
+    },
+    "verifier": {
+      "command": "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q scripts/test_verify_research_alpha_owner_reads.py -k test_legacy_unscoped_parent_two_runs_accepted_within_excluded_cap",
+      "exit_code": 1,
+      "failure": "AssertionError: {'passed': False, 'counts': {'owner_tasks': 7, 'owner_runs': 5}, 'failures': ['runs[3].unknown_task']}"
+    },
+    "exporter": {
+      "command": "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q scripts/test_build_research_alpha_owner_export.py -k test_legacy_unscoped_parent_full_and_scoped_captures_match_verifier",
+      "exit_code": 1,
+      "failure": "scripts.verify_research_alpha_owner_reads.Invalid: run.ownership (at scripts/build_research_alpha_owner_export.py:167)"
+    }
+  },
+  "changes": {
+    "scripts/verify_research_alpha_owner_reads.py": "Added shared tenant_stamp(*records, where='tenant_id') and resolve_run_owners(runs, task_owners, tenant, excluded_unscoped_count=None). Replaced line 365 unknown_task check in Check.verify with resolve_run_owners using tasks.excluded_unscoped_count. All other verifier checks remain unchanged.",
+    "scripts/build_research_alpha_owner_export.py": "Removed duplicate _stamp helper. Switched _research, _entry, and _personas to check.tenant_stamp and replaced _research lines 163-171 run ownership loop with check.resolve_run_owners(runs, owners, tenant, excluded). Preserved non-None tenant_id/tenantId on run rows, parameters, and metadata without promoting nested stamps to top-level tenant_id. Verified excluded_unscoped_count >= present unscoped count.",
+    "scripts/test_verify_research_alpha_owner_reads.py": "Appended hosted-shape tests for absent parent within/above excluded_unscoped_count cap, zero/missing cap, unstamped run, present unstamped parent, present stamped parent, foreign tenant, and conflicting stamps. No existing tests modified.",
+    "scripts/test_build_research_alpha_owner_export.py": "Appended hosted-shape tests proving full and tenant-scoped exports match verify_snapshot run counts (5 == 5), no duplicate _stamp helper remains, full and scoped negative cases reject properly, and parameters-only tenant_id is preserved without top-level promotion. No existing tests modified."
+  },
+  "verification": {
+    "scripts/test_verify_research_alpha_owner_reads.py": "83 passed, 2 warnings in 8.89s (exit 0)",
+    "scripts/test_build_research_alpha_owner_export.py": "123 passed, 2 warnings in 73.47s (exit 0)",
+    "scripts/test_evolution_research_owner_readback.py": "87 passed in 64.23s (exit 0)"
+  }
+}

@@ -285,6 +285,19 @@ export function applyAuthProfileConfig(cfg, { profileId, provider, mode }) {
 """
 
 
+# Records each cleanup call; fails for stores of an agent named by the test.
+STUB_CLEANUP_CLI = r"""
+const fs = require("fs");
+const args = process.argv.slice(2);
+const store = args[args.indexOf("--store") + 1];
+fs.appendFileSync("calls.jsonl", JSON.stringify(args) + "\n");
+const failing = process.env.TEST_CLEANUP_FAIL_AGENT;
+if (failing && store.includes(`/agents/${failing}/`)) process.exit(7);
+console.log(JSON.stringify({ applied: true, beforeCount: 1, appliedCount: 1,
+  unreferencedArtifacts: { removedFiles: 2, freedBytes: 4 } }));
+"""
+
+
 def _run_model_pool_script(
     tmp_path, *, token_present: bool, workspace_present: bool = False,
     reject_binding: bool = False, agents=None, get_fail: bool = False, raw_state=None,
@@ -322,6 +335,12 @@ if "-e" in args:
     if "RETIRE_STOCK_FIRST_RUN" in expr:
         env = {**os.environ, "OPENCLAW_STATE_DIR": os.environ["TEST_OPENCLAW_STATE_DIR"]}
         proc = subprocess.run(["node", "-e", expr, *args[e_idx + 2:]], env=env, text=True)
+        sys.exit(proc.returncode)
+    if "SESSION_STORE_CLEANUP" in expr:
+        # Run the real inline step against a stub of the OpenClaw CLI.
+        cli_dir = os.path.join(os.path.dirname(os.environ["TEST_DOCKER_LOG"]), "cli")
+        env = {**os.environ, "OPENCLAW_STATE_DIR": os.environ["TEST_OPENCLAW_STATE_DIR"]}
+        proc = subprocess.run(["node", "-e", expr], env=env, cwd=cli_dir, text=True)
         sys.exit(proc.returncode)
     if "ANTHROPIC_WORKSPACE_ID" in expr:
         sys.exit(0)
@@ -411,6 +430,8 @@ elif cli[:2] == ["config", "get"]:
 ''', encoding="utf-8",
     )
     fake_docker.chmod(0o755)
+    (tmp_path / "cli" / "dist").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "cli" / "dist" / "index.js").write_text(STUB_CLEANUP_CLI, encoding="utf-8")
     result = subprocess.run(
         ["bash", str(CONFIGURE_SCRIPT)],
         env={
@@ -975,3 +996,148 @@ def test_pinned_gateway_cleanup_keeps_live_transcripts_and_sessions_json() -> No
     expected = {"liveMissing": [], "sessionsJsonEntries": 3, "orphanLeft": 0,
                 "oldArchiveLeft": False, "newArchiveLeft": True}
     assert json.loads(line[6:]) == {"structured-extraction": expected, "main": expected}
+
+
+def _session_stores(tmp_path, stores) -> Path:
+    state_dir = tmp_path / "openclaw-state"
+    for agent, content in stores.items():
+        sessions = state_dir / "agents" / agent / "sessions"
+        sessions.mkdir(parents=True)
+        if content is not None:
+            (sessions / "sessions.json").write_text(content, encoding="utf-8")
+    return state_dir
+
+
+def _cleanup_lines(result) -> dict:
+    rows = [json.loads(line.split(" ", 1)[1]) for line in result.stdout.splitlines()
+            if line.startswith("SESSION_CLEANUP ")]
+    return {row["agent"]: row["status"] for row in rows}
+
+
+def _cleaned_agents(tmp_path) -> list[str]:
+    log = tmp_path / "cli" / "calls.jsonl"
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    for args in calls:
+        assert args[:4] == ["sessions", "cleanup", "--enforce", "--store"] and args[-1] == "--json"
+    return [Path(args[4]).parts[-3] for args in calls]
+
+
+def _gateway_actions(calls) -> list[str]:
+    actions = []
+    for args in calls:
+        if any("// SESSION_STORE_CLEANUP" in value for value in args):
+            actions.append("cleanup")
+        elif "openclaw-gateway" in args and ("stop" in args or "restart" in args):
+            actions.append("stop" if "stop" in args else "restart")
+    return actions
+
+
+def test_session_cleanup_covers_every_store_while_the_gateway_is_stopped(tmp_path) -> None:
+    _session_stores(tmp_path, {"main": "{}", "p1-research-child": '{"k":{"sessionId":"abc"}}', "empty": None})
+    result, calls = _run_model_pool_script(tmp_path, token_present=False)
+    assert result.returncode == 0, result.stderr
+    assert _cleaned_agents(tmp_path) == ["main", "p1-research-child"]
+    assert _cleanup_lines(result) == {"main": "ok", "p1-research-child": "ok"}
+    assert _gateway_actions(calls) == ["stop", "cleanup", "restart"]
+
+
+@pytest.mark.parametrize("damaged", ["{not json", "[]", '{"k":null}', '{"k":{"sessionId":"../x"}}'])
+def test_damaged_session_store_is_never_cleaned_and_fails_the_step(tmp_path, damaged) -> None:
+    _session_stores(tmp_path, {"broken": damaged, "main": "{}"})
+    result, calls = _run_model_pool_script(tmp_path, token_present=False)
+    assert result.returncode == 1
+    assert "OPENCLAW_SESSION_CLEANUP_FAILED" in result.stderr
+    assert "Configured OpenClaw" not in result.stdout
+    assert _cleanup_lines(result) == {"broken": "failed", "main": "ok"}
+    assert _cleaned_agents(tmp_path) == ["main"]
+    assert _gateway_actions(calls) == ["stop", "cleanup", "restart"]
+
+
+def test_failed_session_cleanup_is_reported_and_not_masked(tmp_path) -> None:
+    _session_stores(tmp_path, {"main": "{}", "other": "{}"})
+    result, calls = _run_model_pool_script(
+        tmp_path, token_present=False,
+        extra_env={"TEST_CLEANUP_FAIL_AGENT": "main", "OPENCLAW_MODEL_CHAIN": "nobody/unknown"},
+    )
+    # A refused chain (advisory exit 3) must not hide the failed cleanup.
+    assert result.returncode == 1
+    assert "OPENCLAW_SESSION_CLEANUP_FAILED" in result.stderr
+    assert "Configured OpenClaw" not in result.stdout
+    assert _cleanup_lines(result) == {"main": "failed", "other": "ok"}
+    assert _gateway_actions(calls) == ["stop", "cleanup", "restart"]
+
+
+# Runs inside the pinned image: one store per agent kind, orphan files on both
+# sides of the age limit, then the inline step of the configure script.
+ORPHAN_PROBE = r"""
+const fs = require("fs");
+const path = require("path");
+const { execFileSync } = require("child_process");
+const stateDir = path.join(process.env.HOME, ".openclaw");
+fs.mkdirSync(stateDir, { recursive: true });
+fs.writeFileSync(path.join(stateDir, "openclaw.json"), JSON.stringify({
+  session: { maintenance: JSON.parse(process.env.MAINTENANCE) },
+  agents: { list: [{ id: "structured-extraction" }, { id: "memory-index" }] },
+}));
+const [LIVE, OLD, YOUNG] = ["1", "2", "3"].map((d) => `${d.repeat(8)}-1111-4111-8111-${d.repeat(12)}`);
+const names = (id) => [`${id}.jsonl`, `${id}.trajectory.jsonl`, `${id}.trajectory-path.json`];
+const agents = ["main", "p1", "p1-research-child", "structured-extraction"];
+const dirOf = (agent) => path.join(stateDir, "agents", agent, "sessions");
+for (const agent of [...agents, "broken"]) {
+  const dir = dirOf(agent);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [id, days] of [[LIVE, 31], [OLD, 31], [YOUNG, 29]]) {
+    for (const name of names(id)) {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, "x");
+      const when = new Date(Date.now() - days * 86400e3);
+      fs.utimesSync(file, when, when);
+    }
+  }
+  fs.writeFileSync(path.join(dir, "sessions.json"), agent === "broken" ? "{not json"
+    : JSON.stringify({ [`agent:${agent}:openresponses:x`]: { sessionId: LIVE, updatedAt: Date.now() } }));
+}
+let exit = 0;
+try {
+  execFileSync("node", ["-e", process.env.STEP], { cwd: "/app", stdio: "inherit" });
+} catch (err) {
+  exit = err.status;
+}
+const report = {};
+for (const agent of [...agents, "broken"]) {
+  const left = new Set(fs.readdirSync(dirOf(agent)));
+  report[agent] = {
+    live: names(LIVE).filter((n) => left.has(n)).length,
+    old: names(OLD).filter((n) => left.has(n)).length,
+    young: names(YOUNG).filter((n) => left.has(n)).length,
+    store: left.has("sessions.json"),
+  };
+}
+console.log("PROBE " + JSON.stringify({ exit, report }));
+"""
+
+
+def test_pinned_cleanup_step_removes_only_aged_orphans_of_every_agent() -> None:
+    present = shutil.which("docker") and subprocess.run(
+        ["docker", "image", "inspect", PINNED_OPENCLAW_IMAGE], capture_output=True, timeout=15,
+    ).returncode == 0
+    if not present:
+        if os.getenv("CI") != "true":
+            pytest.skip(f"docker pull {PINNED_OPENCLAW_IMAGE} to run the real session cleanup test")
+        subprocess.run(["docker", "pull", "-q", PINNED_OPENCLAW_IMAGE], check=True, timeout=240)
+    step = re.search(r"<<'SESSION_CLEANUP_JS' \|\| true\n(.*?)\nSESSION_CLEANUP_JS\n",
+                     CONFIGURE_SCRIPT.read_text(encoding="utf-8"), re.DOTALL).group(1)
+    result = subprocess.run(
+        ["docker", "run", "--rm", "-i", "--network", "none", *label_args("openclaw-session-cap", 1),
+         "-e", "MAINTENANCE=" + json.dumps(_session_maintenance()), "-e", "STEP=" + step,
+         "--entrypoint", "node", PINNED_OPENCLAW_IMAGE],
+        input=ORPHAN_PROBE, capture_output=True, text=True, timeout=180, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    probe = json.loads(next(l for l in result.stdout.splitlines() if l.startswith("PROBE "))[6:])
+    cleaned = {"live": 3, "old": 0, "young": 3, "store": True}
+    assert probe == {"exit": 1, "report": {
+        "main": cleaned, "p1": cleaned, "p1-research-child": cleaned, "structured-extraction": cleaned,
+        # Damaged store: nothing is removed.
+        "broken": {"live": 3, "old": 3, "young": 3, "store": True},
+    }}
