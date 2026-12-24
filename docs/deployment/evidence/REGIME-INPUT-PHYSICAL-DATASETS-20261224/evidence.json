@@ -156,7 +156,7 @@
   "verification": [
     {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/regime/tests/test_features.py services/registry/regime/tests/ services/registry/test_regime_evaluate_memory_bound.py services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py scripts/test_publish_index_t86_available_time_version.py", "result": "exit 0; 221 passed, 2 skipped, 1 warning in 314.24s"},
     {"command": "REGISTRY_STORE_BACKEND=memory .venv-pantheon/bin/python3 \"$TMPDIR/bench_hosted_scale.py\"", "result": "exit 0; loader=2.493 s (4848 obs), untimed evaluate=3.492 s (<20 s), tracemalloc evaluate=16.29 s, tracemalloc peak=8.85 MiB (<200 MiB), RSS delta=0 KiB, HTTP 200, macro available (2026-09, expansion), tw_macro_ndc=504 obs, flow/margin unopened/withheld"},
-    {"command": "python3 scripts/git/diff_budget.py --base origin/dev", "result": "exit 0; PENDING"}
+    {"command": "python3 scripts/git/diff_budget.py --base origin/dev", "result": "exit 0; production +342/-44 (+298), test +1006/-3 (+1003), docs/evidence +201/-5 (+196)"}
   ],
   "residual_findings": [
     {
