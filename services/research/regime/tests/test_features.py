@@ -320,18 +320,25 @@ def test_macro_ndc_reads_only_three_ndc_series_from_tw_macro_series_pit(tmp_path
     # Unchanged re-fetch preserved the original 2026-09-28 available_time (floored to 18:00 Asia/Taipei = 10:00Z).
     aug_score = next(o for o in ndc_obs if o["field"] == "monitoring_score" and o["event_time"] == "2026-08-31")
     assert aug_score["available_time"] == "2026-09-28T10:00:00Z"
-    # Revision available on 2026-12-28 is invisible at 2026-12-23.
-    sept_at_23 = [o for o in ndc_obs if o["field"] == "monitoring_score" and o["event_time"] == "2026-09-30"]
-    assert [o["value"] for o in sept_at_23] == [36.0]
+    # Revision available on 2026-12-28 is retained at load for input_digest, but invisible at 2026-12-23.
+    sept_at_load = [o for o in ndc_obs if o["field"] == "monitoring_score" and o["event_time"] == "2026-09-30"]
+    assert [(o["available_time"], o["value"]) for o in sept_at_load] == [
+        ("2026-10-29T08:00:00Z", 36.0),
+        ("2026-12-28T08:00:00Z", 38.0),
+    ]
+    sept_series_23 = F.read_series(obs, "tw_macro_ndc", "monitoring_score", decision_time="2026-12-23T10:00:00Z")
+    assert float(sept_series_23.loc[pd.Timestamp("2026-09-30")]) == 36.0
     assert notes["tw_macro_ndc"]["rows"] == 10  # 6 initial NDC + 3 refetched + 1 revision (CBC/DGBAS skipped)
 
     sessions, macro_inputs = F.build_macro_inputs(obs, decision_time="2026-12-23T10:00:00Z")
     assert macro_inputs.available and len(sessions) == 1
     assert sessions[-1].month == "2026-09" and sessions[-1].state == "expansion"
+    assert sessions[-1].monitoring_score == 36.0
 
     # At 2026-12-29 the revision is visible and replaces the earlier value.
-    obs_later, _ = F.load_governed_observations(root, decision_time="2026-12-29T10:00:00Z")
-    sessions_later, _ = F.build_macro_inputs(obs_later, decision_time="2026-12-29T10:00:00Z")
+    sept_series_29 = F.read_series(obs, "tw_macro_ndc", "monitoring_score", decision_time="2026-12-29T10:00:00Z")
+    assert float(sept_series_29.loc[pd.Timestamp("2026-09-30")]) == 38.0
+    sessions_later, _ = F.build_macro_inputs(obs, decision_time="2026-12-29T10:00:00Z")
     assert sessions_later[-1].monitoring_score == 38.0
 
 
@@ -426,6 +433,68 @@ def test_taifex_deduplicates_per_entity_by_newest_available_ingest_time_and_with
     assert notes["taifex_market_positions"]["withheld"]["2026-12-23"] == "duplicate_entity_rows"
     assert notes["taifex_market_positions"]["withheld"]["2026-12-19"] == "incomplete_governed_entity_set"
     assert notes["taifex_market_put_call"]["withheld"]["2026-12-23"] == "incomplete_or_duplicate_txo_market_row"
+
+
+def test_taifex_digest_time_exposes_late_revision_while_preserving_session_eod(tmp_path):
+    """With digest_time > decision_time, TAIFEX keeps the session EOD copy and exposes changed
+    digest-visible versions while skipping unchanged re-fetches."""
+    root = tmp_path / "market_data_store"
+
+    # 2026-12-20: initial version on 12-20, changed revision on 12-22.
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-20" / "run-1.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
+            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z", net_offset=0)],
+    )
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-22" / "run-2.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
+            "2026-12-20", ingest_time="2026-12-22T08:00:00Z", available_time="2026-12-22T08:00:00Z", net_offset=50)],
+    )
+    # Unchanged re-fetch of futures at 12-21 must not emit an extra observation.
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-21" / "run-1b.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
+            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z", net_offset=0)],
+    )
+    # Options: initial on 12-20, unchanged re-fetch on 12-21, changed revision on 12-22.
+    _write_jsonl(
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-20" / "run-1.jsonl",
+        [_wrap("taifex_options_chip", _taifex_options_session_row(
+            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z",
+            vol_ratio="90.00", oi_ratio="50.00"))],
+    )
+    _write_jsonl(
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-21" / "run-1b.jsonl",
+        [_wrap("taifex_options_chip", _taifex_options_session_row(
+            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z",
+            vol_ratio="90.00", oi_ratio="50.00"))],
+    )
+    obs_unchanged, _ = F.load_governed_observations(
+        root, decision_time="2026-12-20", digest_time="2026-12-21T12:00:00Z",
+        datasets=("taifex_market_put_call",),
+    )
+    assert len(obs_unchanged) == 2  # only volume_ratio + open_interest_ratio from 12-20 EOD
+
+    _write_jsonl(
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-22" / "run-2.jsonl",
+        [_wrap("taifex_options_chip", _taifex_options_session_row(
+            "2026-12-20", ingest_time="2026-12-22T08:00:00Z", available_time="2026-12-22T08:00:00Z",
+            vol_ratio="98.66", oi_ratio="57.75"))],
+    )
+
+    obs, _ = F.load_governed_observations(
+        root, decision_time="2026-12-20", digest_time="2026-12-24T00:00:00Z",
+        datasets=("taifex_market_positions", "taifex_market_put_call"),
+    )
+    assert float(F.read_series(obs, "taifex_market_positions", "tx_foreign_net_open_interest",
+                               decision_time="2026-12-20", entity="TW").iloc[-1]) == 1100.0
+    assert float(F.read_series(obs, "taifex_market_positions", "tx_foreign_net_open_interest",
+                               decision_time="2026-12-24", entity="TW").iloc[-1]) == 1150.0
+    assert float(F.read_series(obs, "taifex_market_put_call", "open_interest_ratio",
+                               decision_time="2026-12-20", entity="TW").iloc[-1]) == 50.0
+    assert float(F.read_series(obs, "taifex_market_put_call", "open_interest_ratio",
+                               decision_time="2026-12-24", entity="TW").iloc[-1]) == 57.75
 
 
 def test_flow_and_margin_files_are_never_opened_and_recorded_withheld(tmp_path, monkeypatch):
@@ -604,25 +673,27 @@ def test_series_folding_is_read_order_independent_for_reverting_corrections(tmp_
             assert float(F.read_series(obs, "tw_index_daily", "close", decision_time=decision, entity=F.TAIEX_ENTITY).iloc[-1]) == expected_idx
             assert float(F.read_series(obs, "tw_market_breadth_daily", "whole_market_advancers", decision_time=decision, entity="TW").iloc[-1]) == expected_b
 
-    # Also verify repeated unchanged runs around a reversion written in interleaved/reverse order:
-    # A@t1, A@t2, B@t3, B@t4, A@t5, A@t6 -> [A@t1, B@t3, A@t5].
+    # Also verify interleaved/reverse-order distinct available_time versions keep every distinct
+    # timestamp in ascending order (for causal input_digest) while folding exact same-timestamp dupes.
     run_root = tmp_path / "runs"
     ts = [f"2026-11-0{i}T10:00:00Z" for i in range(1, 7)]
     runs = [
-        (ts[5], 33.0), (ts[1], 33.0), (ts[4], 33.0),
-        (ts[3], 35.0), (ts[0], 33.0), (ts[2], 35.0),
+        (ts[5], 33.0, ts[5]), (ts[1], 33.0, "2026-11-02T09:00:00Z"),
+        (ts[1], 33.0, ts[1]), (ts[4], 33.0, ts[4]),
+        (ts[3], 35.0, ts[3]), (ts[0], 33.0, ts[0]), (ts[2], 35.0, ts[2]),
     ]
-    for idx, (stamp, val) in enumerate(runs, start=1):
+    for idx, (stamp, val, ingest) in enumerate(runs, start=1):
         _write_jsonl(
             run_root / "normalized" / "tw_macro_series" / "date=2026-11-01" / f"ingest-{idx:03d}.jsonl",
             [_wrap("tw_macro_series", {
                 "dataset": "tw_macro_series", "series_id": "ndc_monitoring_score",
                 "catalogue_dataset": "tw_macro_ndc", "field": "monitoring_score",
                 "event_time": "2026-09-30", "value": val,
-                "available_time": stamp, "ingest_time": stamp,
+                "available_time": stamp, "ingest_time": ingest,
             })],
         )
     obs_runs, _ = F.load_governed_observations(run_root)
-    assert [(o["available_time"], o["value"]) for o in obs_runs] == [
-        (ts[0], 33.0), (ts[2], 35.0), (ts[4], 33.0),
+    assert [(o["available_time"], o["value"], o["ingest_time"]) for o in obs_runs] == [
+        (ts[0], 33.0, ts[0]), (ts[1], 33.0, ts[1]), (ts[2], 35.0, ts[2]),
+        (ts[3], 35.0, ts[3]), (ts[4], 33.0, ts[4]), (ts[5], 33.0, ts[5]),
     ]

@@ -377,6 +377,32 @@ class _TaifexDayState:
     saw_future: bool = False
 
 
+def _fold_taifex_row(
+    state: _TaifexDayState,
+    entity_key: tuple[str, ...] | None,
+    val_sig: tuple[Any, ...],
+    ingest_dt: Any,
+    row: dict[str, Any],
+) -> None:
+    if entity_key is None:
+        state.passthrough.append(row)
+        return
+    existing = state.by_entity.get(entity_key)
+    if existing is None or ingest_dt > existing[0]:
+        state.by_entity[entity_key] = (ingest_dt, {val_sig: row})
+    elif ingest_dt == existing[0]:
+        sig_map = existing[1]
+        if val_sig not in sig_map and len(sig_map) < 2:
+            sig_map[val_sig] = row
+
+
+def _taifex_day_rows(state: _TaifexDayState) -> list[dict[str, Any]]:
+    return [
+        *state.passthrough,
+        *(r for _, sig_map in state.by_entity.values() for r in sig_map.values()),
+    ]
+
+
 def _canonical_num(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -421,7 +447,7 @@ def _fold_series_observation(
     avail_dt: Any,
 ) -> None:
     """Record one non-chip observation per ``(key, available_time)`` without order-dependent
-    deduplication; adjacent equal values are collapsed once after all files are read."""
+    deduplication; versions are emitted in ascending ``available_time`` order after all files are read."""
     ingest_str = str(obs.get("ingest_time") or "")
     key = (str(obs["dataset"]), str(obs["field"]), str(obs["entity"]), str(obs["event_time"]))
     by_avail = kept.setdefault(key, {})
@@ -433,14 +459,13 @@ def _fold_series_observation(
 def _compact_series_versions(
     by_avail: Mapping[Any, tuple[str, dict[str, Any]]],
 ) -> list[dict[str, Any]]:
-    """Sort one key's versions by ``available_time`` and collapse adjacent equal values once."""
-    compacted: list[dict[str, Any]] = []
-    for avail_dt in sorted(by_avail):
-        obs = by_avail[avail_dt][1]
-        if compacted and obs["value"] == compacted[-1]["value"]:
-            continue
-        compacted.append(obs)
-    return compacted
+    """Return one key's folded versions in ascending ``available_time`` order.
+
+    All distinct ``available_time`` versions are kept (only exact same-timestamp duplicates
+    are folded in ``_fold_series_observation``) so both earliest point-in-time availability
+    and ``evaluator.input_digest(..., now)`` remain strictly causal for every ``now``.
+    """
+    return [by_avail[avail_dt][1] for avail_dt in sorted(by_avail)]
 
 
 def missing_input_datasets(store_root: str | Path) -> list[str]:
@@ -473,6 +498,7 @@ def load_governed_observations(
     store_root: str | Path,
     *,
     decision_time: Any = None,
+    digest_time: Any = None,
     datasets: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Read governed feature observations from the source-ingestion normalized store.
@@ -483,8 +509,14 @@ def load_governed_observations(
 
     - Physical directories are resolved through the feature catalogue (``normalized_dataset_for``).
     - ``tw_macro_ndc`` reads only the three ``ndc_`` series from ``tw_macro_series``.
-    - TAIFEX positions and put/call keep the newest ``ingest_time`` per (session, entity) that is
-      available at ``decision_time``; same-``ingest_time`` conflicting values remain withheld.
+    - Non-TAIFEX datasets keep all folded versions at load so ``input_digest(..., now)`` sees
+      revisions published after the evaluated session day; builders still filter by
+      ``decision_time=session``.
+    - ``decision_time`` and ``digest_time`` apply only to TAIFEX copy selection: TAIFEX positions
+      and put/call keep the newest ``ingest_time`` per (session, entity) available at
+      ``decision_time`` (same-``ingest_time`` conflicting values remain withheld), and when
+      ``digest_time`` differs from ``decision_time`` also expose a newer changed (or earlier
+      digest-visible) complete version for ``input_digest``.
     - ``tw_market_institutional_flows`` and ``tw_market_margin_balances`` are not opened and are
       recorded as withheld with reason ``full_market_session_rule_not_defined``.
     """
@@ -502,6 +534,9 @@ def load_governed_observations(
         return parse_time(raw)
 
     cutoff = parse_time(decision_time, end_of_day=True) if decision_time is not None else None
+    digest_cutoff = parse_time(digest_time, end_of_day=True) if digest_time is not None else None
+    if digest_cutoff is not None and (cutoff is None or digest_cutoff == cutoff):
+        digest_cutoff = None
     observations: list[dict[str, Any]] = []
     notes: dict[str, Any] = {}
     selected_datasets = REGIME_INPUT_DATASETS if datasets is None else tuple(datasets)
@@ -520,6 +555,7 @@ def load_governed_observations(
         note: dict[str, Any] = {"rows": 0, "observations": 0, "withheld": {}}
         if dataset in _TAIFEX_DEDUP_DATASETS:
             by_day: dict[str, _TaifexDayState] = {}
+            by_day_digest: dict[str, _TaifexDayState] | None = {} if digest_cutoff is not None else None
             for record in _normalized_rows(root, dataset):
                 meta = record.get("metadata") or {}
                 nrow = meta.get("normalized_row")
@@ -532,50 +568,67 @@ def load_governed_observations(
                 note["rows"] += 1
                 day = str(row.get("date") or row.get("event_time") or "")[:10]
                 day_state = by_day.setdefault(day, _TaifexDayState())
+                digest_state = by_day_digest.setdefault(day, _TaifexDayState()) if by_day_digest is not None else None
                 raw_avail = row.get("available_time")
                 raw_ingest = row.get("ingest_time")
                 if not raw_avail or not raw_ingest:
                     day_state.passthrough.append(row)
+                    if digest_state is not None:
+                        digest_state.passthrough.append(row)
                     continue
                 try:
                     avail_dt = _parse_cached(raw_avail)
                     ingest_dt = _parse_cached(raw_ingest)
                 except (FeatureCatalogueError, ValueError, TypeError):
                     day_state.passthrough.append(row)
+                    if digest_state is not None:
+                        digest_state.passthrough.append(row)
                     continue
-                if cutoff is not None and max(avail_dt, ingest_dt) > cutoff:
+                eff_dt = max(avail_dt, ingest_dt)
+                in_decision = cutoff is None or eff_dt <= cutoff
+                in_digest = digest_state is not None and eff_dt <= digest_cutoff
+                if not in_decision:
                     day_state.saw_future = True
+                if not in_decision and not in_digest:
                     continue
                 entity_key, val_sig = _taifex_entity_and_signature(dataset, row, day)
-                if entity_key is None:
-                    day_state.passthrough.append(row)
-                    continue
-                existing = day_state.by_entity.get(entity_key)
-                if existing is None or ingest_dt > existing[0]:
-                    day_state.by_entity[entity_key] = (ingest_dt, {val_sig: row})
-                elif ingest_dt == existing[0]:
-                    sig_map = existing[1]
-                    if val_sig not in sig_map and len(sig_map) < 2:
-                        sig_map[val_sig] = row
+                if in_decision:
+                    _fold_taifex_row(day_state, entity_key, val_sig, ingest_dt, row)
+                if in_digest:
+                    _fold_taifex_row(digest_state, entity_key, val_sig, ingest_dt, row)
             try:
                 for day, day_state in sorted(by_day.items()):
-                    day_rows = [
-                        *day_state.passthrough,
-                        *(r for _, sig_map in day_state.by_entity.values() for r in sig_map.values()),
-                    ]
+                    day_rows = _taifex_day_rows(day_state)
+                    decision_values: dict[str, float] = {}
                     if not day_rows and day_state.saw_future:
                         note["withheld"][day] = "not_available_at_decision_time"
-                        continue
-                    result = market_chip_observations(dataset, day_rows)
-                    if result["status"] == "complete":
-                        observations.extend(result["observations"])
-                        note["observations"] += len(result["observations"])
                     else:
-                        note["withheld"][day] = result["reason"]
+                        result = market_chip_observations(dataset, day_rows)
+                        if result["status"] == "complete":
+                            observations.extend(result["observations"])
+                            note["observations"] += len(result["observations"])
+                            decision_values = {o["field"]: o["value"] for o in result["observations"]}
+                        else:
+                            note["withheld"][day] = result["reason"]
+                    if by_day_digest is not None:
+                        digest_rows = _taifex_day_rows(by_day_digest[day])
+                        if digest_rows and digest_rows != day_rows:
+                            d_result = market_chip_observations(dataset, digest_rows)
+                            if d_result["status"] == "complete":
+                                for obs in d_result["observations"]:
+                                    if (
+                                        obs["field"] not in decision_values
+                                        or obs["value"] != decision_values[obs["field"]]
+                                        or digest_cutoff < cutoff
+                                    ):
+                                        observations.append(obs)
+                                        note["observations"] += 1
             except (FeatureCatalogueError, ValueError, KeyError) as exc:
                 note["error"] = f"{type(exc).__name__}:{exc}"
             finally:
                 by_day.clear()
+                if by_day_digest is not None:
+                    by_day_digest.clear()
         else:
             kept: dict[tuple[str, str, str, str], dict[Any, tuple[str, dict[str, Any]]]] = {}
             line_filter = "ndc_" if dataset == "tw_macro_ndc" else None
@@ -617,8 +670,6 @@ def load_governed_observations(
                     if dataset == "tw_index_daily" and obs["field"] != "close":
                         continue
                     avail_dt = _parse_cached(obs["available_time"])
-                    if cutoff is not None and avail_dt > cutoff:
-                        continue
                     _fold_series_observation(kept, obs, avail_dt)
             for by_avail in kept.values():
                 for obs in _compact_series_versions(by_avail):

@@ -49,7 +49,12 @@ def _store_root() -> str:
     return os.environ.get(STORE_ROOT_ENV) or DEFAULT_STORE_ROOT
 
 
-def _observations_loader(decision_time: Any = None, datasets: Optional[tuple[str, ...]] = None):
+def _observations_loader(
+    decision_time: Any = None,
+    datasets: Optional[tuple[str, ...]] = None,
+    *,
+    digest_time: Any = None,
+):
     def load():
         from pathlib import Path
 
@@ -61,7 +66,9 @@ def _observations_loader(decision_time: Any = None, datasets: Optional[tuple[str
         missing = missing_input_datasets(root)
         if missing:
             raise EvaluationRefused("session_data_incomplete", "missing_datasets:" + ",".join(missing))
-        return load_governed_observations(root, decision_time=decision_time, datasets=datasets)[0]
+        return load_governed_observations(
+            root, decision_time=decision_time, digest_time=digest_time, datasets=datasets
+        )[0]
 
     return load
 
@@ -88,13 +95,13 @@ def _preflight_observations(body: "EvaluateRequest", now: str) -> tuple[list, st
             from services.research.regime.features import REGIME_INPUT_DATASETS
             from services.source_ingestion.feature_catalogue import parse_time
 
-            index_obs = visible_at(_observations_loader(now, ("tw_index_daily",))(), now)
+            index_obs = visible_at(_observations_loader(None, ("tw_index_daily",))(), now)
             evaluated = latest_complete_session(index_obs, body.session, now=now)
             cutoff = min(parse_time(now), parse_time(evaluated, end_of_day=True))
             rest = tuple(d for d in REGIME_INPUT_DATASETS if d != "tw_index_daily")
-            other_obs = visible_at(_observations_loader(cutoff, rest)(), now)
+            other_obs = visible_at(_observations_loader(cutoff, rest, digest_time=now)(), now)
             return index_obs + other_obs, evaluated
-        observations = _observations_loader(body.session)()
+        observations = _observations_loader(body.session, digest_time=now)()
     else:
         observations = _observations_loader()()
     if body.latest_complete_session:

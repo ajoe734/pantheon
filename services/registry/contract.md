@@ -497,11 +497,15 @@ store's `evaluator_commit` / `evaluator_invalidate`). Paper scope only; no place
   `services.research.regime.features.load_governed_observations`, which reads
   every input through the feature catalogue (point in time): `tw_index_daily` keeps `TAIEX`
   (`發行量加權股價指數`) `close` observations while skipping other index rows and fields; `tw_macro_ndc` reads only
-  the three `ndc_` series from `tw_macro_series`; TAIFEX positions and put/call deduplicate run copies per
-  `(session, entity)` by newest `ingest_time` available at `decision_time` (keeping earlier versions when a newer copy
-  is not yet available, and leaving same-`ingest_time` conflicting values withheld; with
-  `latest_complete_session=true`, non-index datasets use cutoff `min(now, evaluated_session end-of-day)` once
-  `tw_index_daily` resolves the evaluated session); `tw_market_institutional_flows`
+  the three `ndc_` series from `tw_macro_series`; non-TAIFEX datasets keep all folded versions at load so
+  `verify_inputs=true` / `input_digest` sees late revisions published after the evaluated session day while builders
+  filter by `decision_time=session` (and `latest_complete_session=true` applies `visible_at(now)`); `decision_time`
+  applies only to TAIFEX copy selection, where TAIFEX positions and put/call deduplicate run copies per
+  `(session, entity)` by newest `ingest_time` available at `decision_time` (`min(now, evaluated_session end-of-day)`
+  under `latest_complete_session=true`, or `session` end-of-day otherwise; keeping earlier versions when a newer copy
+  is not yet available, and leaving same-`ingest_time` conflicting values withheld), and when `digest_time` (`now`)
+  differs also expose a newer changed (or earlier digest-visible) complete version to `input_digest`;
+  `tw_market_institutional_flows`
   and `tw_market_margin_balances` are never opened and are recorded withheld with `full_market_session_rule_not_defined`,
   leaving `risk_appetite` unavailable while `volatility`, `trend`, and `macro` evaluate as allowed.
 - Statistical dependencies (numpy, pandas, scipy, scikit-learn, statsmodels) run in the registry image (design K5).
