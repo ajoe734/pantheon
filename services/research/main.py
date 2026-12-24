@@ -3758,7 +3758,7 @@ def _trigger_retrain_execution(run_id: str, params: dict) -> None:
                 task.update(status="queued", updated_at=utc_now())
                 rstore.put_task(task)
         except _RetrainFinished as done:
-            if template_run and (rstore.get_run(run_id) or {}).get("cancellation_fence"):
+            if (template_run or regime_run) and (rstore.get_run(run_id) or {}).get("cancellation_fence"):
                 return
             fields = {}
             if done.outcome == "evaluation_rejected" and _evolution_action(params) == "retrain":
@@ -3777,7 +3777,7 @@ def _trigger_retrain_execution(run_id: str, params: dict) -> None:
                 _RETRAIN_SOURCE_SERVICE,
             )
         except _RetrainFailure as failure:
-            if template_run and (rstore.get_run(run_id) or {}).get("cancellation_fence"):
+            if (template_run or regime_run) and (rstore.get_run(run_id) or {}).get("cancellation_fence"):
                 return
             _retrain_record(
                 run_id, failed_step=failure.step,
@@ -3788,7 +3788,7 @@ def _trigger_retrain_execution(run_id: str, params: dict) -> None:
                 _RETRAIN_SOURCE_SERVICE,
             )
         except Exception as exc:  # noqa: BLE001 - every attempt must reach a terminal state.
-            if template_run and (rstore.get_run(run_id) or {}).get("cancellation_fence"):
+            if (template_run or regime_run) and (rstore.get_run(run_id) or {}).get("cancellation_fence"):
                 return
             logger.exception("%s executor crashed for %s", label, run_id)
             detail = f"{type(exc).__name__}: {exc}"
@@ -4199,11 +4199,20 @@ class _RegimeRegistryClient:
 
 
 def _execute_regime_fit(run_id: str, params: Dict[str, Any]) -> None:
+    # Share the template search slot so regime fitting and template search never run concurrently
+    # inside the 1536 MiB research container.
+    with _template_search_slot:
+        _execute_regime_fit_in_slot(run_id, params)
+
+
+def _execute_regime_fit_in_slot(run_id: str, params: Dict[str, Any]) -> None:
     run = get_run(run_id)
-    if run.get("cancellation_fence"):
+    if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
         return
     run.update(status="running", updated_at=utc_now())
-    store.put_run(run)
+    saved = store.put_run(run)
+    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+        return
     tenant_id = str(params.get("tenant_id") or "")
     if not tenant_id:
         raise _RetrainFailure("resolve_tenant", "run parameters carry no tenant_id")
@@ -4222,10 +4231,12 @@ def _execute_regime_fit(run_id: str, params: Dict[str, Any]) -> None:
     except _OwnerRejection as exc:
         raise _RetrainFinished("registry_rejected", f"HTTP {exc.status}: {exc.detail}") from None
     run = get_run(run_id)
-    if run.get("cancellation_fence"):
+    if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
         return
     run["regime_fit"] = {**result, "data_notes": notes}
-    store.put_run(run)
+    saved = store.put_run(run)
+    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+        return
     reason = "approved:" + ",".join(result["approved"]) if result["approved"] else (
         "candidates_only" if result["status"] == "completed" else "governed_regime_data_unavailable")
     raise _RetrainFinished("regime_fit_" + result["status"], reason)
@@ -4235,8 +4246,11 @@ def _execute_regime_fit(run_id: str, params: Dict[str, Any]) -> None:
 def request_regime_model_fit(
     body: Dict[str, Any] = Body(default_factory=dict),
     tenant_id: str = Depends(_authenticated_persona_demand_writer_tenant),
-) -> Dict[str, Any]:
-    """Queue a regime model fit as a normal Research run; idempotent per tenant, market and day."""
+) -> Any:
+    """Queue a regime model fit when due; idempotent per tenant, market and UTC day."""
+    from fastapi.responses import JSONResponse
+    from services.research.regime.schedule import evaluate_regime_fit_schedule
+
     market = str(body.get("market") or "TW")
     if market != "TW":
         raise HTTPException(status_code=422, detail="only the TW market is supported")
@@ -4244,17 +4258,30 @@ def request_regime_model_fit(
     if demand_id is not None and not any(
             row["demand_id"] == demand_id for row in research_demand_store.list(tenant_id, status="open")):
         raise HTTPException(status_code=404, detail="research demand is not open for this tenant")
-    day = utc_now()[:10]
-    key = f"regime-fit:{tenant_id}:{market}:{day}"
     with _plan_progress_lock:
+        timestamp = utc_now()
+        day = timestamp[:10]
+        key = f"regime-fit:{tenant_id}:{market}:{day}"
         runs = store.list_runs()
-        active = next((r for r in runs if _is_regime_fit_run(r) and r.get("tenant_id") == tenant_id
-                       and r.get("idempotency_key") == key and r.get("status") in ACTIVE_STATUSES), None)
-        if active:
-            return {"run_id": active["run_id"], "status": active["status"], "replayed": True}
+        decision = evaluate_regime_fit_schedule(
+            runs, tenant_id=tenant_id, market=market, now=timestamp, active_statuses=ACTIVE_STATUSES,
+        )
+        if decision.action == "replay":
+            return {"run_id": decision.run_id, "status": decision.run_status, "replayed": True, "market": market}
+        if decision.action == "not_due":
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "not_due",
+                    "replayed": False,
+                    "market": market,
+                    "reason": decision.reason,
+                    "next_due_date": decision.next_due_date,
+                    "last_run_id": decision.last_run_id,
+                },
+            )
         if sum(r.get("status") in ACTIVE_STATUSES for r in runs) >= MAX_ACTIVE_RUNS:
             raise HTTPException(status_code=429, detail="research run capacity reached; retry later")
-        timestamp = utc_now()
         task = create_task(CreateTaskBody(
             title="Fit regime classifier models for " + market,
             objective="Fit and walk-forward validate regime axis models over governed data; register as model_artifact",
@@ -4276,7 +4303,7 @@ def request_regime_model_fit(
         store.put_run(run)
         store.append_event(event)
     _trigger_retrain_execution(run["run_id"], run["parameters"])
-    return {"run_id": run["run_id"], "status": "queued", "replayed": False}
+    return {"run_id": run["run_id"], "status": "queued", "replayed": False, "market": market}
 
 
 def _refresh_collector_query_plan(tenant_id: str) -> None:
@@ -4389,7 +4416,9 @@ def resume_retrain_runs() -> None:
     for record in get_store().list_runs():
         status = str(record.get("status") or "").lower()
         params = record.get("parameters") or {}
-        if status not in {"queued", "running"} or not isinstance(params, dict) or not (_is_retrain_action(params) or _is_template_search_run(record)):
+        if status not in {"queued", "running"} or not isinstance(params, dict) or not (
+            _is_retrain_action(params) or _is_template_search_run(record) or _is_regime_fit_run(record)
+        ):
             continue
         if record.get("cancellation_fence"):
             continue
@@ -4413,7 +4442,7 @@ def repair_retrain_tasks_left_running() -> None:
         params = run.get("parameters") or {}
         if (
             not isinstance(params, dict)
-            or not (_is_retrain_action(params) or _is_template_search_run(run))
+            or not (_is_retrain_action(params) or _is_template_search_run(run) or _is_regime_fit_run(run))
             or str(run.get("status") or "").lower() not in {"completed", "failed"}
         ):
             continue

@@ -1,0 +1,166 @@
+{
+  "task": "REGIME-FIT-CYCLE-CALLER-20261224",
+  "root_cause_class": "RC2",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "base_commit": "486202a7df8a3ecd7aa88ba4b5bb0e8bfc817ce3",
+  "hosted_behavior_claimed": false,
+  "delivery_state": "source_and_tests_ready_for_review",
+  "summary": {
+    "services/research/regime/schedule.py": "New pure due-rule evaluator with zero I/O: replays active runs (queued/running/dispatching), enforces at most one regime_classifier_fit run per tenant/market/UTC day in any status, returns not_due for 182 days after a completed run with an approved model, 30 days after a completed run with candidates only, and until the next UTC day after an unavailable, failed, or canceled run.",
+    "services/research/main.py": "request_regime_model_fit delegates to evaluate_regime_fit_schedule under _plan_progress_lock, returning HTTP 202 (replayed=true) for active runs and HTTP 200 status=not_due with zero store writes when not due. _execute_regime_fit shares _template_search_slot with template search so both never run concurrently inside the 1536 MiB container, with cancellation_fence guards matching template search. Startup resume_retrain_runs and repair_retrain_tasks_left_running include _is_regime_fit_run.",
+    "services/persona/pool_autonomy_cycle.py": "HttpPoolCyclePorts.request_regime_model_fit calls POST /api/research/regime-models/fit through the existing authenticated _call('POST', 'research', ...) transport (no new credential, scheduler, or timeout). PoolAutonomyCycle._request_regime_fit uses the hasattr seam matching discover_for_demand, never raises or delays beyond the existing 15s transport timeout, formats errors without leaking bodies or tokens, and records status/run_id or reason in act['regime_fit'] (carried into packet['pool_autonomy']['act']['regime_fit']).",
+    "docs/operations/problem-register.md": "Updated the existing REGIME-FIT-CYCLE-CALLER-20261224 RC2 row (added on origin/dev 486202a7df) with implementation, resource measurement, runtime budget, R11 drift-alarm residual, and review state.",
+    "tests": "Added services/research/regime/tests/test_schedule.py and appended tests to services/research/tests/test_regime_research_route.py and services/persona/test_pool_autonomy_cycle.py. Zero existing assertions modified or deleted."
+  },
+  "cycle_order": {
+    "description": "Inside PersonaCycleController.consume_run, Observe runs _observe_regime before PoolAutonomyCycle.run executes Act (_request_regime_fit). POST /api/research/regime-models/fit queues the fit on a background thread (_trigger_retrain_execution, serialized on _template_search_slot) and returns HTTP 202 immediately without waiting. Therefore newly fitted and approved models are first consumed by _observe_regime on the next daily cycle.",
+    "steps": [
+      "1. Observe: PersonaCycleController._observe_regime evaluates/reads existing active regime records",
+      "2. Pool cycle Act: PoolAutonomyCycle._request_regime_fit POSTs /api/research/regime-models/fit (non-blocking)",
+      "3. Research owner: checks schedule; if due, queues background thread serialized on _template_search_slot; if active, replays; if not_due, answers HTTP 200 with zero writes",
+      "4. Next cycle Observe: _observe_regime sees the newly approved Registry model_artifact entries"
+    ]
+  },
+  "unchanged_invariants": {
+    "untouched_files": [
+      "services/research/regime/features.py",
+      "services/research/regime/models.py",
+      "services/research/regime/validation.py",
+      "services/research/regime/registration.py",
+      "docs/operations/storage-manifest.json"
+    ],
+    "validation_gates_unchanged": true,
+    "paper_only": true,
+    "live_scope_requested": false,
+    "no_new_scheduler": true,
+    "no_new_credential": true,
+    "no_new_service": true
+  },
+  "resource_measurement": {
+    "fixture": "3650 real-shape tw_index_daily normalized JSONL rows (TAIEX_ENTITY, 1,617,263 B JSONL) using synthetic-return closes (no VM/SSH access used)",
+    "container_limit_mib": 1536,
+    "concurrency_guard": "_execute_regime_fit acquires the existing _template_search_slot Lock so regime fitting and template search never run concurrently in the research-orchestrator container",
+    "untimed_run": {
+      "rows": 3650,
+      "load_seconds": 0.246,
+      "wall_seconds": 16.075,
+      "peak_rss_mib": 240.59,
+      "vm_hwm": "247300 kB",
+      "share_of_1536_mib_limit_pct": 15.7
+    },
+    "tracemalloc_run": {
+      "rows": 3650,
+      "jsonl_bytes": 1617263,
+      "load_seconds": 0.418,
+      "wall_seconds": 63.483,
+      "peak_rss_mib": 282.53,
+      "vm_hwm": "289308 kB",
+      "tracemalloc_peak_mib": 59.51,
+      "regime_fit_payload_bytes": 19314,
+      "registry_entry_bytes": {
+        "volatility:short": 8522,
+        "volatility:medium": 8519
+      }
+    },
+    "route_row_sizes_bytes": {
+      "unavailable_run_row_bytes": 1418,
+      "completed_2_axis_run_row_estimate_bytes": 20732,
+      "task_row_bytes": 515,
+      "event_lines_per_run": 2,
+      "events_total_bytes_per_run": 542
+    }
+  },
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "storage_manifest_untouched": true,
+    "note": "Parallel task initial artifact contract omits docs/operations/storage-manifest.json; proposed entries below are handed off for serialized manifest sync.",
+    "writers": [
+      {
+        "name": "research_runs.json",
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "research_runs.json",
+        "cadence": "At most 1 regime_classifier_fit run per tenant, market, and UTC day while unavailable/failed/canceled; 1 per 30 days when completed with candidates only; 1 per 182 days when completed with an approved model. Three personas in one cycle produce 1 run; not_due responses write nothing.",
+        "count_at_hosted_scale": "1 file plus transient .tmp sibling; bounded by RESEARCH_STORE_MAX_RUNS (default 5000)",
+        "size": "1,418 B per unavailable run row; ~20.7 KiB per completed run row with 2 fitted + 5 unavailable axes (19,314 B regime_fit payload); ~40-50 KiB if all 6 axes fit.",
+        "growth_per_day": "Up to ~1.4 KiB/day while unavailable, or ~0.1-1.7 KiB/day amortized across 30-182 day cadence (net 0 B/day once at 5000-row cap).",
+        "cap": "RESEARCH_STORE_MAX_RUNS=5000 (services/research/store.py)",
+        "cleanup": "Existing prune_record_map drops oldest terminal records on write when len(records) > cap; active runs are never pruned.",
+        "bound_proof": "services/research/store.py:RESEARCH_STORE_MAX_RUNS"
+      },
+      {
+        "name": "research_tasks.json",
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "research_tasks.json",
+        "cadence": "1 task row per queued regime_classifier_fit run (same cadence as research_runs.json; 0 writes on replay or not_due).",
+        "count_at_hosted_scale": "1 file plus transient .tmp sibling; bounded by RESEARCH_STORE_MAX_TASKS (default 5000)",
+        "size": "515 B per regime_classifier_fit task row.",
+        "growth_per_day": "Up to 515 B/day while unavailable, or 3-17 B/day amortized across 30-182 day cadence (net 0 B/day once at cap).",
+        "cap": "RESEARCH_STORE_MAX_TASKS=5000 (services/research/store.py)",
+        "cleanup": "Existing prune_record_map drops oldest terminal records on write when len(records) > cap.",
+        "bound_proof": "services/research/store.py:RESEARCH_STORE_MAX_TASKS"
+      },
+      {
+        "name": "research_events.jsonl",
+        "owner": "research",
+        "kind": "jsonl",
+        "pattern": "research_events.jsonl",
+        "cadence": "2 events per regime_classifier_fit run (run_queued + terminal); 0 writes on replay or not_due.",
+        "count_at_hosted_scale": "1 append-only JSONL file",
+        "size": "542 B per run (2 lines).",
+        "growth_per_day": "Up to 542 B/day while unavailable, or 3-18 B/day amortized across 30-182 day cadence.",
+        "cap": "None verified in code (existing unreviewed writer in storage-manifest.json under RC3 WP3.1).",
+        "cleanup": "No retention/rotation found in services/research/store.py; tracked by existing RC3 WP3.1 storage-manifest entry.",
+        "bound_proof": "none (pre-existing RC3 WP3.1 unreviewed writer)"
+      },
+      {
+        "name": "registry.entries (regime model_artifact)",
+        "owner": "registry",
+        "kind": "postgres_table",
+        "pattern": "registry.entries (artifact_type='model_artifact', metadata.regime_classifier=true)",
+        "cadence": "0 entries while unavailable/failed; at most 6 entries per completed fit (3 axes x 2 horizons), once per 30 days (candidates-only) or 182 days (approved).",
+        "count_at_hosted_scale": "At most 6 content-addressed rows per fit (<=12 rows/year when approved, <=72 rows/year if candidates-only every 30d).",
+        "size": "Measured 8,522 B (volatility:short) and 8,519 B (volatility:medium) per entry (~51 KiB max per 6-entry fit).",
+        "growth_per_day": "0 B/day while unavailable; ~0.3 KiB/day amortized when approved every 182d or ~1.7 KiB/day amortized if candidates-only every 30d.",
+        "cap": "Content-addressed idempotency key regime-model:<artifact_id>; rate-limited by schedule (<=6 entries per 30-182 days). No auto-prune.",
+        "cleanup": "No automatic deletion for model_artifact entries (existing Registry contract retains model lineage); bounded by refit cadence.",
+        "bound_proof": "services/research/regime/schedule.py:APPROVED_CADENCE_DAYS,CANDIDATES_ONLY_CADENCE_DAYS"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "REGIME-R11-DRIFT-ALARM-NO-PRODUCER",
+      "register_class": "RC2",
+      "summary": "Design rule R11 mentions refitting 'on a drift alarm', but no drift-alarm producer exists anywhere in the repository. This task does not implement or claim a drift-alarm trigger."
+    }
+  ],
+  "hosted_acceptance_criterion": "After deploy, the first daily persona cycle leaves one regime_classifier_fit run with its validation report in Research and the Registry lists the resulting model_artifact entries (pending operator/coordinator acceptance; not claimed here).",
+  "tests": {
+    "existing_tests_weakened_or_deleted": 0,
+    "existing_assertions_changed": 0,
+    "commands": [
+      {
+        "command": "pytest -q services/research/regime/tests/test_schedule.py services/research/tests/test_regime_research_route.py services/persona/test_pool_autonomy_cycle.py",
+        "result": "127 passed, 179 warnings in 89.67s",
+        "task_id": "task-104"
+      },
+      {
+        "command": "pytest -q services/research/regime/tests/test_features.py services/research/regime/tests/test_models.py services/research/regime/tests/test_registration.py services/research/regime/tests/test_validation.py services/persona/test_persona_demand_discovery.py services/persona/test_pool_dataset_authority.py services/persona/test_pool_publish_port.py services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_persona_demand_routes_auth.py services/control-plane/bff/test_persona_pool_publisher.py",
+        "result": "199 passed, 1075 warnings in 277.32s",
+        "task_id": "task-117"
+      },
+      {
+        "command": "pytest -q services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/evolution/tests/test_paper_operator_decision_auto_policy.py",
+        "result": "73 passed, 13 warnings in 14.44s",
+        "task_id": "task-237"
+      },
+      {
+        "command": "pytest -q services/research/tests/test_candidate_registration.py",
+        "result": "4 passed, 101 warnings in 7.70s"
+      }
+    ]
+  }
+}
