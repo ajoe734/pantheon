@@ -1341,8 +1341,19 @@ class LessonGovernanceService:
             tenant_id=candidate.get("tenant_id"),
         )
 
-        # Store in memory store
-        memory_store.create(entry)
+        # Store in memory store. A run that stopped between this write and the state update left the
+        # entry behind: the retry adopts that exact entry and never writes a second one.
+        existing = memory_store.get(memory_id)
+        if existing is None:
+            memory_store.create(entry)
+        else:
+            stored = existing.content.get("structured_payload") or {}
+            expected = entry.content["structured_payload"]
+            if (existing.persona_id, existing.tenant_id) != (entry.persona_id, entry.tenant_id) or any(
+                stored.get(key) != expected[key]
+                for key in ("lesson_candidate_id", "reflection_version", "scope", "proposed_change")
+            ):
+                raise TradeLessonCandidateError(f"Memory entry {memory_id} exists with different content.")
 
         # Update candidate state to merged
         candidate["review_state"] = "merged"

@@ -75,6 +75,13 @@ Four versioned JSON schemas lock down these boundaries:
 - `persona_trade_reflection.schema.json` and `trade_lesson_candidate.schema.json` keep `scope` as a plain string so legacy stored reflections and lesson candidates with free-text scopes remain readable without rewrite and stay human-endorsement-only.
 - Paper-only eligibility (`PAPER_ONLY_SCOPES`, sensitive keyword filtering, supporting episode minimums, and human approval roles) in `services/persona/lesson_governance.py` is unchanged. In `LessonCycle.govern()`, candidate expiry is checked before eligibility so expired candidates report `candidate_expired` instead of `human_endorsement_required` without allowing expired candidates to be endorsed.
 
+### Merging Endorsed Lessons into Persona Memory
+- `POST /api/memory/trade-lessons/{candidate_id}/decide` stops at `endorsed`. The daily `LessonCycle.govern()` pass finishes paper lessons by calling the existing `POST /api/memory/trade-lessons/{candidate_id}/merge` route, including lessons endorsed earlier. At most 20 merges per persona per cycle.
+- The service identity holds `persona-svc` and `approval_reader`. `persona-svc` may call `merge` for `paper` targets only and cannot decide. `approval_reader` only reads the stored Governance approval.
+- `merge` re-verifies the stored approval where one is required, reads the supporting episodes from the trade journal owner and adds their `family:` / `underlying:` tags. A missing, unreadable or foreign episode, or an unreachable journal, leaves the lesson `endorsed`. This applies to every caller of the route.
+- A retry after an interrupted merge adopts the existing `pmem-lesson-<id>` entry only when its persona, tenant and lesson content match; it never writes a second one.
+- Cycle health reports `endorsed_merged`, `endorsed_waiting` and up to 8 `endorsed_waiting_reasons`. Expired, `canary` and `live` lessons stay `endorsed`.
+
 ---
 
 ## 5. Verification
