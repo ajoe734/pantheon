@@ -69,6 +69,12 @@ Four versioned JSON schemas lock down these boundaries:
 3. `services/persona/trade_lesson_candidate.schema.json`
 4. `services/telemetry/trade_journal_event.schema.json`
 
+### Lesson Candidate Scope Labels
+- New trade reflections must emit one of the six fixed `LESSON_SCOPE_LABELS` defined in `services/persona/trade_reflection_pipeline.py`: `strategy`, `regime`, `pattern`, `execution`, `risk`, `policy`. The same constant drives `provider_extraction_schema()` (enum plus label definitions sent to the model) and `MEMORY_CANDIDATE_FORMAT` in `services/persona/lesson_cycle.py`.
+- The specific lesson topic and free-text details belong in `proposed_change`, not in `scope`. Disallowed labels (including free-text, padded, or uppercase variants) are rejected through the existing `ReflectionError` / schema-retry path and are never silently mapped or aliased.
+- `persona_trade_reflection.schema.json` and `trade_lesson_candidate.schema.json` keep `scope` as a plain string so legacy stored reflections and lesson candidates with free-text scopes remain readable without rewrite and stay human-endorsement-only.
+- Paper-only eligibility (`PAPER_ONLY_SCOPES`, sensitive keyword filtering, supporting episode minimums, and human approval roles) in `services/persona/lesson_governance.py` is unchanged. In `LessonCycle.govern()`, candidate expiry is checked before eligibility so expired candidates report `candidate_expired` instead of `human_endorsement_required` without allowing expired candidates to be endorsed.
+
 ---
 
 ## 5. Verification
