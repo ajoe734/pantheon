@@ -1,0 +1,136 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "LESSON-HUMAN-ENDORSED-MERGE-20261224",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "branch": "task/LESSON-HUMAN-ENDORSED-MERGE-20261224",
+  "base_ref": "origin/dev",
+  "delivery_state": "source_review_pending",
+  "delivery_truth": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "vm_or_ssh_accessed": false,
+    "operator_keys_read": false
+  },
+  "summary": "The daily LessonCycle.govern() pass lists endorsed lessons too and finishes paper ones through the existing Memory merge route. The route re-verifies the stored Governance approval as before and now adds family/underlying tags from the journal owner's episodes. A retry after an interrupted merge adopts the matching memory entry.",
+  "review_focus": [
+    "Authorization change in services/memory/main.py merge route: lesson.merge authz refuses persona-svc, so the cycle could not have called the route as described in the brief. persona-svc is now exempt for paper targets only (the paper-endorse route already exempts it). No decide authority; authz.py, eligibility, sensitive keywords and human approval roles are unchanged.",
+    "The service identity for merge holds persona-svc and approval_reader only.",
+    "Merge reads the trade journal for paper targets only, for every caller: a paper candidate with no readable supporting episodes (including one that cites none) stays endorsed. canary/live merges behave as on origin/dev."
+  ],
+  "design_choice": "Merge stays a separate step rather than part of decide, so lessons endorsed before this change and merges that failed are retried by the same path.",
+  "acceptance_mapping": [
+    {
+      "criterion": 1,
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_previously_endorsed_real_rows_are_merged_with_journal_tags_and_found_by_the_case_file"
+      ]
+    },
+    {
+      "criterion": 2,
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_cycle_merge_reverifies_the_stored_approval",
+        "services/memory/test_lesson_governance_api.py::test_cycle_identity_reads_approvals_only_with_the_read_role_and_cannot_decide"
+      ]
+    },
+    {
+      "criterion": 3,
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_expired_canary_and_live_lessons_are_not_merged",
+        "services/persona/test_lesson_cycle.py::test_expired_canary_and_live_endorsed_lessons_are_never_sent_to_merge"
+      ]
+    },
+    {
+      "criterion": 4,
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_previously_endorsed_real_rows_are_merged_with_journal_tags_and_found_by_the_case_file"
+      ]
+    },
+    {
+      "criterion": 5,
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_unreachable_journal_keeps_the_lesson_endorsed_until_the_next_cycle"
+      ]
+    },
+    {
+      "criterion": 6,
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_crash_after_the_memory_write_recovers_without_a_second_entry",
+        "services/persona/test_lesson_governance.py::test_merge_retry_refuses_an_existing_entry_with_different_content"
+      ]
+    },
+    {
+      "criterion": 7,
+      "tests": [
+        "services/persona/test_lesson_cycle.py::test_merge_refusal_is_counted_with_its_reason_and_the_pass_is_bounded"
+      ]
+    },
+    {
+      "criterion": 8,
+      "note": "No diff to eligibility constants, sensitive keywords, HUMAN_APPROVAL_ROLES or services/governance."
+    },
+    {
+      "criterion": 9,
+      "note": "See runtime_budget."
+    },
+    {
+      "criterion": 10,
+      "note": "Deferred to the coordinator after deploy; see hosted_acceptance_criterion."
+    },
+    {
+      "criterion": 11,
+      "note": "See changed_test_justifications."
+    }
+  ],
+  "changed_test_justifications": [
+    {
+      "test": "services/memory/test_lesson_governance_api.py: test_api_decide_and_merge_success, test_api_promotion_gates, test_api_merge_revalidate_receipt_sensitive",
+      "why": "Setup only: the journal fixture now records the candidates' supporting episodes because merge reads them. No assertion changed."
+    },
+    {
+      "test": "services/persona/test_lesson_cycle.py::test_summary_makes_blocked_steps_visible",
+      "why": "The exact summary dict gains endorsed_merged, endorsed_waiting and endorsed_waiting_reasons (criterion 7). Previous keys and values unchanged."
+    }
+  ],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "one bounded pass per persona per existing daily cycle, at most 20 merge attempts",
+    "growth": "at most one persona memory entry per endorsed lesson",
+    "manifest_sync_required": false
+  },
+  "verification": [
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check",
+      "exit_code": 0
+    },
+    {
+      "command": "GOV_APPROVAL_TEST_DSN=<isolated postgres:16 container> pytest -q services/governance/test_approval_authority_postgres.py",
+      "exit_code": 0,
+      "summary": "59 passed"
+    },
+    {
+      "command": "python -m pytest -q services/persona/test_lesson_cycle.py services/persona/test_lesson_governance.py services/memory services/persona/tests/test_trade_lesson_loop_integration.py services/persona/test_persona_cycle_controller.py acceptance/test_persona_day.py services/telemetry/test_trade_journal_contracts.py services/knowledge",
+      "exit_code": 1,
+      "summary": "709 passed, 11 skipped, 227 subtests passed, 1 error. The error is the fixture setup of test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker (npm ci fails in this worker); it also errored before this change."
+    }
+  ],
+  "test_scope_note": "Real-row ids, personas, free-text scopes and expiries; real Memory and Governance apps over HTTP, real LessonCycle and case-file composer. The journal owner is a test table, proposed_change and confidence are fixture values, and the expiry clock is pinned to 2026-12-24.",
+  "unverified_and_residual": [
+    "Hosted: Governance must accept the persona-minted JWT (same secret, issuer and audience). If it does not, lessons stay endorsed with a governance_authorization_denied reason in the cycle summary.",
+    "If a run stops after the memory write and the lesson expires or its approval is revoked before the retry, the memory entry exists while the candidate stays endorsed.",
+    "The memory service in the compose files sets no PANTHEON_TELEMETRY_API_URL / PANTHEON_TELEMETRY_SERVICE_TOKEN. Without them hosted paper merges stay endorsed (503) and criterion 10 cannot be met; a follow-up task must wire them."
+  ],
+  "hosted_acceptance_criterion": "After deploy and the next daily cycle, the lessons the operator endorsed on 2026-12-24 read back as merged and a later case file of the same persona lists one of them.",
+  "review_reopen_response": [
+    {
+      "finding": "Test inventory guard: assert on time.monotonic() in _served",
+      "fix": "The loop is bounded by the deadline and server.started is checked afterwards with pytest.fail()."
+    },
+    {
+      "finding": "503 supporting_episodes_unavailable on the canary/live promotion postgres test",
+      "fix": "Production fix: the journal read and tags apply to paper targets only. The governance test file is unchanged, so no artifact-contract request was needed."
+    }
+  ]
+}

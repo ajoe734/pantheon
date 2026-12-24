@@ -1,12 +1,14 @@
 """Production callers of the trade-lesson loop, run by the daily persona cycle (design D5).
 
-Three steps, each through an existing owner and each failing closed with a recorded reason:
+Four steps, each through an existing owner and each failing closed with a recorded reason:
 
 * ``govern``   - a paper lesson candidate that meets the supporting-episode rule is shown to the risk
                  persona; the verdict is recorded by Memory (``risk-review``) and an approval goes to
                  ``paper-endorse``, which reads the supporting episodes from the trade journal owner,
                  applies the evaluation gates and merges into persona memory. Sensitive (risk, capital,
                  policy, live) and non-paper candidates are never touched: they keep human endorsement.
+* ``merge``    - (part of ``govern``) a paper lesson that is already ``endorsed`` is sent to Memory's existing
+                 ``merge`` route, which re-verifies the stored approval and reads the episode tags.
 * ``stage``    - the agent's ``memory_candidates`` become ordinary lesson candidates in Memory through the
                  same registrar. They are never written as canonical memory.
 * ``convert``  - a harness proposal of the cycle that cites merged/endorsed lessons of its own case file is
@@ -41,6 +43,8 @@ from services.persona.lesson_rule_proposals import LESSON_MEMORY_PREFIX, MAX_LES
 from services.persona.trade_reflection_pipeline import LESSON_SCOPE_LABELS
 
 MAX_REVIEWS_PER_CYCLE = 5
+MAX_MERGES_PER_CYCLE = 20
+MAX_WAITING_MERGE_REASONS = 8
 CANDIDATE_TTL_DAYS_ENV = "PERSONA_LESSON_CANDIDATE_TTL_DAYS"
 DEFAULT_CANDIDATE_TTL_DAYS = 90
 RULE_KINDS = ("harness_patch", "gate_check", "pool_policy")
@@ -120,7 +124,7 @@ class LessonCycle:
         out: dict[str, Any] = {"status": "completed", "results": []}
         try:
             candidates: list[dict[str, Any]] = []
-            for state in ("proposed", "pending_review"):
+            for state in ("proposed", "pending_review", "endorsed"):
                 code, payload = self._memory("GET", "/api/memory/trade-lessons?" + urlencode(
                     {"persona_id": pid, "review_state": state}), tenant, roles=("persona-svc",), subject=None)
                 if code != 200 or not isinstance(payload, dict):
@@ -128,13 +132,25 @@ class LessonCycle:
                 candidates += payload.get("candidates") or []
         except Exception as exc:
             return {"status": "unavailable", "reason": "memory_owner_unavailable:" + type(exc).__name__, "results": []}
-        reviews = 0
+        reviews = merges = 0
         for candidate in sorted(candidates, key=lambda c: (c.get("created_at") or "", c["lesson_candidate_id"])):
             cid = candidate["lesson_candidate_id"]
             result = {"lesson_candidate_id": cid}
             out["results"].append(result)
             if candidate.get("tenant_id") != tenant or candidate.get("persona_id") != pid:
                 result.update(status="skipped", reason="foreign_candidate")
+            elif candidate.get("review_state") == "endorsed":
+                # Never "skipped"/"deferred": those count as candidates still waiting for endorsement.
+                result["step"] = "merge"
+                if is_expired(candidate, self.now()):
+                    result.update(status="merge_waiting", reason="candidate_expired")
+                elif candidate.get("target_env", "paper") != "paper":
+                    result.update(status="merge_waiting", reason="not_paper_target")
+                elif merges >= MAX_MERGES_PER_CYCLE:
+                    result.update(status="merge_waiting", reason="merge_budget_exhausted")
+                else:
+                    merges += 1
+                    result.update(self._merge_endorsed(cid, tenant))
             elif is_expired(candidate, self.now()):
                 result.update(status="skipped", reason="candidate_expired")
             elif candidate.get("target_env", "paper") != "paper" or not is_paper_only_eligible(candidate):
@@ -147,6 +163,17 @@ class LessonCycle:
                 reviews += 1
                 result.update(self._review_and_endorse(candidate, tenant))
         return out
+
+    def _merge_endorsed(self, candidate_id: str, tenant: str) -> dict[str, Any]:
+        try:
+            # ``approval_reader`` only lets the forwarded token read the stored Governance approval.
+            code, done = self._memory("POST", f"/api/memory/trade-lessons/{quote(candidate_id, safe='')}/merge", tenant,
+                                      roles=("persona-svc", "approval_reader"), subject=None)
+        except Exception as exc:
+            return {"status": "merge_waiting", "reason": "memory_owner_unavailable:" + type(exc).__name__}
+        if code == 200 and isinstance(done, dict) and done.get("review_state") == "merged":
+            return {"status": "merged"}
+        return {"status": "merge_waiting", "reason": f"http_{code}:{_detail(done)}"}
 
     def _review_and_endorse(self, candidate: Mapping[str, Any], tenant: str) -> dict[str, Any]:
         cid = candidate["lesson_candidate_id"]
@@ -281,8 +308,14 @@ def lesson_summary(cycle: Mapping[str, Any]) -> dict[str, Any]:
     govern = cycle.get("lesson_governance") or {}
     rows = list(govern.get("results") or [])
     merged = sum(1 for r in rows if r.get("status") in {"merged", "endorsed"})
+    waiting = [r for r in rows if r.get("status") == "merge_waiting"]
     return {"governance": govern.get("status", "unobserved"), "governance_reason": govern.get("reason"),
-            "merged": merged, "rejected": sum(1 for r in rows if r.get("status") == "rejected"),
+            "merged": merged,
+            "endorsed_merged": sum(1 for r in rows if r.get("step") == "merge" and r.get("status") == "merged"),
+            "endorsed_waiting": len(waiting),
+            "endorsed_waiting_reasons": [{"lesson_candidate_id": r["lesson_candidate_id"], "reason": r.get("reason")}
+                                         for r in waiting[:MAX_WAITING_MERGE_REASONS]],
+            "rejected": sum(1 for r in rows if r.get("status") == "rejected"),
             "blocked": sum(1 for r in rows if r.get("status") in {"risk_review_unavailable", "endorse_refused",
                                                                   "risk_review_not_recorded", "memory_owner_unavailable"}),
             "staged": sum(1 for r in cycle.get("lesson_staging") or [] if r.get("status") in {"registered", "already_registered"}),

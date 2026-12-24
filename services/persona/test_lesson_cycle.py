@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from services.persona.consult_triggers import RISK_PERSONA_ID
-from services.persona.lesson_cycle import MAX_REVIEWS_PER_CYCLE, LessonCycle, lesson_summary
-from services.persona.persona_cycle_controller import CaseFileProposal, CaseFileTurnOutput
+from services.persona.lesson_cycle import MAX_MERGES_PER_CYCLE, MAX_REVIEWS_PER_CYCLE, LessonCycle, lesson_summary
+from services.persona.persona_cycle_controller import CaseFileProposal, CaseFileTurnOutput, pending_lesson_count
 
 PERSONA = {"persona_id": "p-alpha", "tenant_id": "tenant-a"}
 NOW = datetime(2026, 11, 15, tzinfo=timezone.utc)
@@ -207,7 +207,50 @@ def test_summary_makes_blocked_steps_visible():
         {"status": "merged"}, {"status": "rejected"}, {"status": "endorse_refused"}]},
         "lesson_staging": [{"status": "registered"}], "lesson_rules": [{"proposal_id": "lrp-1"}]})
     assert summary == {"governance": "completed", "governance_reason": None, "merged": 1, "rejected": 1,
-                       "blocked": 1, "staged": 1, "rule_proposals": 1}
+                       "blocked": 1, "staged": 1, "rule_proposals": 1,
+                       "endorsed_merged": 0, "endorsed_waiting": 0, "endorsed_waiting_reasons": []}
+
+
+def _endorsed(n=1, **over):
+    return candidate(n, review_state="endorsed", scope="Runtime reconciliation", **over)
+
+
+def test_endorsed_paper_lesson_is_merged_by_the_owner_route_with_a_read_only_approval_role():
+    memory, turn = Memory([_endorsed()], endorse=(200, {"review_state": "merged"})), risk()
+    governance = cycle(memory, turn).govern(PERSONA)
+    assert governance["results"] == [{"lesson_candidate_id": "lc-1", "step": "merge", "status": "merged"}]
+    (_method, path, headers, body), = [c for c in memory.calls if c[0] == "POST"]
+    assert path == "/api/memory/trade-lessons/lc-1/merge" and body is None and not turn.asked
+    import base64
+    claims = json.loads(base64.urlsafe_b64decode(headers["Authorization"].split(".")[1] + "=="))
+    assert claims["roles"] == ["persona-svc", "approval_reader"] and claims["tenant_id"] == "tenant-a"
+    summary = lesson_summary({"lesson_governance": governance})
+    assert summary["endorsed_merged"] == 1 and summary["endorsed_waiting"] == 0
+    assert pending_lesson_count(governance) == 0  # endorsed lessons are not waiting for endorsement
+
+
+@pytest.mark.parametrize("over,reason", [
+    ({"expiry": "2000-01-01T00:00:00Z"}, "candidate_expired"),
+    ({"target_env": "canary"}, "not_paper_target"),
+    ({"target_env": "live"}, "not_paper_target"),
+])
+def test_expired_canary_and_live_endorsed_lessons_are_never_sent_to_merge(over, reason):
+    memory = Memory([_endorsed(**over)])
+    governance = cycle(memory, risk()).govern(PERSONA)
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+    summary = lesson_summary({"lesson_governance": governance})
+    assert summary["endorsed_waiting_reasons"] == [{"lesson_candidate_id": "lc-1", "reason": reason}]
+    assert pending_lesson_count(governance) == 0
+
+
+def test_merge_refusal_is_counted_with_its_reason_and_the_pass_is_bounded():
+    refusal = (403, {"detail": {"error": "governance_approval_refused", "message": "revoked"}})
+    memory = Memory([_endorsed(n) for n in range(MAX_MERGES_PER_CYCLE + 2)], endorse=refusal)
+    summary = lesson_summary({"lesson_governance": cycle(memory, risk()).govern(PERSONA)})
+    assert len([c for c in memory.calls if c[0] == "POST"]) == MAX_MERGES_PER_CYCLE
+    assert summary["endorsed_merged"] == 0 and summary["endorsed_waiting"] == MAX_MERGES_PER_CYCLE + 2
+    assert len(summary["endorsed_waiting_reasons"]) == 8
+    assert "governance_approval_refused: revoked" in summary["endorsed_waiting_reasons"][0]["reason"]
 
 
 def test_memory_candidate_format_uses_single_scope_label_constant():

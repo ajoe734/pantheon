@@ -289,6 +289,22 @@ def test_successful_endorse_and_merge(
     assert entry.content["structured_payload"]["reflection_version"] == "v1"
 
 
+def test_merge_retry_refuses_an_existing_entry_with_different_content(
+    governance_service: LessonGovernanceService, memory_store: PersonaMemoryStore
+) -> None:
+    candidate = make_valid_candidate({"scope": "execution"})
+    cid = candidate["lesson_candidate_id"]
+    governance_service.store.create(candidate)
+    governance_service.decide(cid, action="endorse", operator_id="op", reason="ok", audit_receipt_id=str(uuid.uuid4()),
+                              governance_approval=make_valid_governance_approval(candidate))
+    governance_service.merge_to_memory(cid, memory_store)
+    stored = governance_service.store.get(cid)
+    governance_service.store.update({**stored, "review_state": "endorsed", "proposed_change": "something else"})
+    with pytest.raises(TradeLessonCandidateError, match="different content"):
+        governance_service.merge_to_memory(cid, memory_store)
+    assert governance_service.store.get(cid)["review_state"] == "endorsed"
+
+
 def test_lineage_version_regex_validation(governance_service: LessonGovernanceService) -> None:
     # Invalid reflection_version (missing 'v' prefix)
     invalid_candidate1 = make_valid_candidate({"reflection_version": "1.0"})
