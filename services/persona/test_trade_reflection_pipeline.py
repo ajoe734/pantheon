@@ -7,6 +7,8 @@ import jsonschema
 import pytest
 
 from services.persona.trade_reflection_pipeline import (
+    LESSON_SCOPE_DESCRIPTIONS,
+    LESSON_SCOPE_LABELS,
     FactsUnavailable,
     ReflectionError,
     ReflectionRequest,
@@ -15,6 +17,18 @@ from services.persona.trade_reflection_pipeline import (
     facts_snapshot,
     provider_extraction_schema,
     reflection_schema_errors,
+)
+
+REAL_HOSTED_FREE_TEXT_SCOPES = (
+    "Paper-trade performance attribution",
+    "Scheduled paper-trade review",
+    "Runtime reconciliation",
+    "Paper-trade evidence",
+    "pre-trade governance",
+    "position sizing",
+    "post-trade telemetry",
+    "exit attribution",
+    "scheduled_pattern/exit auditability",
 )
 
 
@@ -187,3 +201,122 @@ def test_unknown_root_fields_are_rejected_not_dropped():
     assert pipeline.completed == {} and pipeline.dead_letters[0]["error_type"] == "ReflectionError"
     artifact = TradeReflectionPipeline(Fixed(_generated(followups=["review exit"]))).process(request())
     assert artifact["followups"] == ["review exit"]
+
+
+def test_single_scope_constant_drives_extraction_schema_and_daily_cycle_format():
+    from services.persona.lesson_cycle import MEMORY_CANDIDATE_FORMAT
+
+    expected = ("strategy", "regime", "pattern", "execution", "risk", "policy")
+    assert LESSON_SCOPE_LABELS == expected
+    lesson_props = provider_extraction_schema()["properties"]["lesson_candidates"]["items"]["properties"]
+    assert lesson_props["scope"]["enum"] == list(LESSON_SCOPE_LABELS)
+    for label in LESSON_SCOPE_LABELS:
+        assert label in lesson_props["scope"]["description"]
+        assert LESSON_SCOPE_DESCRIPTIONS[label] in lesson_props["scope"]["description"]
+    assert "proposed_change" in lesson_props["scope"]["description"]
+    assert "proposed_change" in lesson_props["proposed_change"]["description"]
+    assert "topic" in lesson_props["proposed_change"]["description"].lower()
+    assert f'"scope": one of {"|".join(LESSON_SCOPE_LABELS)}' in MEMORY_CANDIDATE_FORMAT
+
+
+@pytest.mark.parametrize("scope", LESSON_SCOPE_LABELS)
+def test_allowed_scope_labels_pass_new_reflection(scope):
+    payload = _generated(lesson_candidates=[{"scope": scope, "proposed_change": "review setup", "confidence": 0.6}])
+    artifact = TradeReflectionPipeline(Fixed(payload)).process(request())
+    assert artifact["lesson_candidates"][0]["scope"] == scope
+
+
+@pytest.mark.parametrize(
+    "bad_scope",
+    [
+        *REAL_HOSTED_FREE_TEXT_SCOPES,
+        " strategy ",
+        "STRATEGY",
+        "Execution",
+        "",
+        "portfolio",
+    ],
+)
+def test_disallowed_scope_labels_are_rejected_and_never_mapped(bad_scope):
+    payload = _generated(lesson_candidates=[{"scope": bad_scope, "proposed_change": "review setup", "confidence": 0.6}])
+    pipeline = TradeReflectionPipeline(Fixed(payload), max_attempts=1)
+    with pytest.raises(ReflectionError) as exc_info:
+        pipeline.process(request())
+    assert "disallowed lesson scope" in str(exc_info.value.__cause__)
+    assert pipeline.completed == {}
+    assert pipeline.dead_letters[0]["error_type"] == "ReflectionError"
+
+
+def test_disallowed_scope_triggers_retry_and_accepts_valid_second_attempt():
+    class RetryScopeProvider:
+        name, model = "retry-scope", "v1"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def reflect(self, *, facts, trigger):
+            self.calls += 1
+            scope = "Paper-trade performance attribution" if self.calls == 1 else "execution"
+            return _generated(lesson_candidates=[{"scope": scope, "proposed_change": "tighten entry", "confidence": 0.7}])
+
+    provider = RetryScopeProvider()
+    pipeline = TradeReflectionPipeline(provider, max_attempts=2)
+    with pytest.raises(ReflectionError):
+        pipeline.process(request())
+    assert pipeline.completed == {}
+    artifact = pipeline.process(request())
+    assert provider.calls == 2
+    assert artifact["lesson_candidates"][0]["scope"] == "execution"
+
+
+@pytest.mark.parametrize("legacy_scope", REAL_HOSTED_FREE_TEXT_SCOPES)
+def test_stored_free_text_reflection_remains_valid_for_reader_checks(legacy_scope):
+    stored = TradeReflectionPipeline(Fixed(_generated())).process(request())
+    stored["lesson_candidates"][0]["scope"] = legacy_scope
+    assert reflection_schema_errors(stored) == []
+
+
+def test_provider_extraction_schema_is_enforced_by_openclaw_adapter_validator():
+    import importlib.util
+    import sys
+
+    adapter_dir = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
+    adapter_path = Path(adapter_dir) / "assistant_openclaw_provider.py"
+    spec = importlib.util.spec_from_file_location("assistant_openclaw_provider_testmod", adapter_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    inserted_path = adapter_dir not in sys.path
+    if inserted_path:
+        sys.path.insert(0, adapter_dir)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+        if inserted_path and adapter_dir in sys.path:
+            sys.path.remove(adapter_dir)
+
+    schema = provider_extraction_schema()
+    assert module.unsupported_schema_keyword_paths(schema) == []
+
+    full_eva = {
+        "thesis": "held",
+        "entry_quality": "late",
+        "exit_quality": None,
+        "sizing": None,
+        "timing": None,
+        "risk_adherence": None,
+    }
+    for scope in LESSON_SCOPE_LABELS:
+        candidate = _generated(
+            expected_vs_actual=full_eva,
+            lesson_candidates=[{"scope": scope, "proposed_change": "keep notes", "confidence": 0.5}],
+        )
+        module._validate_extraction_arguments(candidate, schema)
+
+    bad = _generated(
+        expected_vs_actual=full_eva,
+        lesson_candidates=[{"scope": "Paper-trade performance attribution", "proposed_change": "keep notes", "confidence": 0.5}],
+    )
+    with pytest.raises(module.OpenClawProviderError, match="enum"):
+        module._validate_extraction_arguments(bad, schema)
