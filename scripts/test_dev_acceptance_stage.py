@@ -2450,6 +2450,37 @@ def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
     assert report["passed"] and not report["skipped"] and report["cited"][0]["excerpt_count"] == 2
 
 
+def test_rd_case_file_probe_uses_bff_verified_counts_when_redacted():
+    from services.control_plane.bff.management_read_models import cited_evidence as ce
+
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    refs = [f"evidence:search_excerpt:ko-red-{i}" for i in range(8)]
+    redact_all = lambda items: ([{"required_capability": "artifact.read", "reason": "missing"} for _ in items], len(items))  # noqa: E731
+    ctx = ce.CitedReadContext(identity=None, tenant_id="t", is_operator=False, caller_user_id="v", read_store=None,
+                              snapshot_at="2026-12-24T12:00:00Z")
+
+    def build(status):
+        cits = [ce.Citation(ref=r, entity_type="research_demand", entity_ref="rd-new", label=None, route_href=None,
+                            time="2026-12-24T10:10:32Z", search_excerpt_status=status) for r in refs]
+        return ce.compose_cited_evidence(
+            ctx, readers={"research_demands": lambda c: ce.SourceResult(citations=cits, read_count=1)},
+            redact=redact_all,
+        )
+
+    ok_out = build("verified")
+    assert all(row["redacted"] for row in ok_out["data"]["items"])
+    assert "search_excerpt_status" not in json.dumps(ok_out)
+    ok_report = module.run(lambda path: ok_out, after)
+    assert ok_report["passed"] and ok_report["citation_counts"]["redacted"] == 8
+    assert ok_report["citation_counts"]["visible"] == 0
+    assert ok_report["verified_search_excerpt_count"] == 8 and "rd-new" not in str(ok_report)
+
+    zero_report = module.run(lambda path: build(None), after)
+    assert not zero_report["passed"] and zero_report["reason"] == "no_verified_search_excerpt"
+    assert zero_report["verified_search_excerpt_count"] == 0
+
+
 def test_rd_case_file_probe_skips_without_post_release_citation_and_fails_without_excerpt():
     module = _rd_probe()
     after = module._instant("2026-12-08T13:00:00Z")

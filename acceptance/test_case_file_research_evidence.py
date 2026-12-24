@@ -410,12 +410,15 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
 
     report = demand_probe.run(fetch, demand_probe._instant(demand_probe.FIXED_AFTER))
     assert report["counts_complete"] and report["research_demands_citing_after_release"] == 1
-    assert not report["passed"] and not report["skipped"]
+    assert not report["skipped"]
     assert "private" not in str(report) and saved["demand_id"] not in str(report)
     if outcome == "hits":
+        assert report["passed"] is True
         assert paths == [demand_probe.PATH]
-        assert report["citation_counts"]["redacted"] == 1
-        assert report["reason"] == "no_verified_search_excerpt"
+        assert report["citation_counts"]["redacted"] == 1 and report["citation_counts"]["visible"] == 0
+        assert report["research_demands_citing_non_test_excerpt"] == 0
+        assert report["research_demands_with_verified_excerpt_count"] == 1
+        assert report["verified_search_excerpt_count"] == 1
         # Compare the same saved hit under both tenant and disclosure boundaries.
         allowed = {demand_probe.PATH: read_cited("operator", "tenant-a")}
         visible = demand_probe.run(allowed.__getitem__, demand_probe._instant(demand_probe.FIXED_AFTER))
@@ -427,6 +430,7 @@ def test_demand_two_non_search_pairs_have_distinct_causes(tmp_path, monkeypatch,
         assert foreign["data"]["items"] == []
         assert foreign["data"]["sources"]["research_demands"]["withheld_count"] == 1
         return
+    assert not report["passed"]
     assert len(paths) == 2
     assert report["citation_counts"] == dict(non_search=2, test=0, redacted=0, unresolved=0, visible=0)
     assert report["non_search_kinds"] == {"strategy_pool": 1, "removed_member": 1}
@@ -464,10 +468,13 @@ def test_time_split_groups_old_failure_new_pass_and_keeps_cumulative_verdict(pro
     assert split["after"]["not_relevant"] == 1 and split["after"]["search_http_5xx"] == 0
     assert split["at_or_before"]["case_files"] == 1 and split["at_or_before"]["search_http_5xx"] == 1
     assert split["unknown"]["case_files"] == 0 and split["after_utc"] == "2026-12-20T00:00:00Z"
-    # Only the pre-cut failure plus a passing cut-later case: cumulative result still fails.
+    # Only the pre-cut failure plus a passing cut-later case: judged population passes while history stays visible.
     report = _split(probe, cases[:2])
-    assert not report["passed"] and report["not_relevant"] == 1
+    assert report["passed"] and report["not_relevant"] == 0 and report["relevant"] == 1
     assert report["diagnostics"]["time_split"]["after"]["not_relevant"] == 0
+    assert report["diagnostics"]["time_split"]["at_or_before"]["not_relevant"] == 1
+    assert report["diagnostics"]["time_split"]["at_or_before"]["search_http_5xx"] == 1
+    assert report["diagnostics"]["time_split"]["at_or_before"]["reasons"] == {"search_http_5xx": 1}
 
 
 def test_time_split_boundary_timezone_and_unknown(probe):
@@ -504,8 +511,8 @@ def test_run_without_cut_adds_nothing_and_invalid_override_returns_one(probe, mo
 
 
 @pytest.mark.parametrize("override,cut", [
-    (None, "2026-12-22T04:51:33Z"),
-    ("  ", "2026-12-22T04:51:33Z"),
+    (None, "2026-12-23T01:52:36Z"),
+    ("  ", "2026-12-23T01:52:36Z"),
     ("2026-12-23T08:00:00+08:00", "2026-12-23T00:00:00Z"),
 ])
 def test_main_splits_at_the_proven_deploy_unless_overridden(probe, monkeypatch, capsys, override, cut):
@@ -543,3 +550,142 @@ def test_time_split_survives_stage_tail_and_exit_stays_cumulative(probe, monkeyp
     assert len(output) > stage.DETAIL_LIMIT
     expected = json.dumps(report["diagnostics"]["time_split"], sort_keys=True, separators=(",", ":"))
     assert '"time_split":' + expected in stage._clip(output)
+
+
+def _hosted_case_files():
+    """Hosted shape read 2026-12-24: 25 pre-cut (6 rel, 15 5xx, 4 timeout) + 8 post-cut relevant."""
+    old_5xx = [unavailable_5xx(f"old-5xx-{i}", f"2026-12-22T04:{30 + i:02d}:00Z") for i in range(15)]
+    old_to = [dict(case(f"old-to-{i}", [], status="unavailable",
+                        unavailable=[{"owner": "search_gateway", "reason": "owner_timeout:8s"}]),
+                   composed_at=f"2026-12-22T10:0{2 + i}:00Z") for i in range(4)]
+    old_rel = [dict(case(f"old-rel-{i}"), composed_at=f"2026-12-21T1{i}:00:00Z") for i in range(6)]
+    new_rel = [dict(case(f"new-rel-{i}"), composed_at=f"2026-12-24T0{i}:00:00Z") for i in range(6)]
+    meetings = [dict(case(f"mtg-rel-{i}"), composed_at=f"2026-12-23T1{i}:00:00Z")["groups"]["evidence"]
+                for i in range(2)]
+    return old_5xx + old_to + old_rel + new_rel, meetings
+
+
+def test_hosted_case_file_shape_passes_and_keeps_full_history_in_tail(probe):
+    packets, meetings = _hosted_case_files()
+    cut = probe._parse_instant(probe.FIXED_AFTER)
+    responses = {
+        "/bff/meetings?page_size=50": {"items": [{"meeting_id": f"m-{i}"} for i in range(2)]},
+        "/bff/ooda/packets?page_size=100": {"items": [{"packet_id": f"p-{i}"} for i in range(len(packets))]},
+    }
+    for i, ev in enumerate(meetings):
+        responses[f"/bff/meetings/m-{i}"] = {"data": {
+            "meeting_id": f"m-{i}",
+            "evidence_search": {**ev, "composed_at": f"2026-12-23T1{i}:00:00Z"},
+        }}
+    for i, cf in enumerate(packets):
+        responses[f"/bff/ooda/packets/p-{i}"] = {"data": {"case_file_view": {"case_files": [cf]}}}
+    report = probe.run(responses.__getitem__, cut)
+    assert report["passed"] and not report["skipped"]
+    assert report["case_files_from_new_composer"] == 33 and report["case_files_judged"] == 8
+    assert report["relevant"] == 8 and report["not_relevant"] == 0 and report["failed"] == 0
+    before = report["diagnostics"]["time_split"]["at_or_before"]
+    assert before["case_files"] == 25 and before["relevant"] == 6
+    assert before["not_relevant"] == 15 and before["failed"] == 4
+    assert before["search_http_5xx"] == 15
+    assert before["reasons"] == {"search_http_5xx": 15, "search_timeout": 4}
+    tail = stage._clip(probe._output(report))
+    assert '"search_http_5xx":15' in tail and '"search_timeout":4' in tail
+
+
+@pytest.mark.parametrize("bad_case,reason", [
+    (dict(case("post-to", [], status="unavailable",
+               unavailable=[{"owner": "search_gateway", "reason": "owner_timeout:8s"}]),
+          composed_at="2026-12-24T09:00:00Z"), "search_timeout"),
+    (unavailable_5xx("post-5xx", "2026-12-24T09:00:00Z"), "search_http_5xx"),
+    (dict(case("post-short", GOOD[:1]), composed_at="2026-12-24T09:00:00Z"), "insufficient_excerpts"),
+    (dict(case("missing-time", [], status="unavailable",
+               unavailable=[{"owner": "search_gateway", "reason": "owner_timeout:8s"}])), "search_timeout"),
+    (dict(case("bad-time", GOOD[:1]), composed_at="not-a-time"), "insufficient_excerpts"),
+])
+def test_post_cut_or_unknown_failure_keeps_probe_red(probe, bad_case, reason):
+    packets, _ = _hosted_case_files()
+    report = read_after(probe, [*packets, bad_case], probe._parse_instant(probe.FIXED_AFTER))
+    assert not report["passed"] and not report["skipped"]
+    assert report["diagnostics"]["primary_reasons"][reason] == 1
+
+
+def test_only_pre_cut_case_files_skips_and_only_no_question_after_cut_fails(probe, monkeypatch, capsys):
+    old_only = [unavailable_5xx("old", "2026-12-22T04:51:00Z"),
+                dict(case("old-rel"), composed_at="2026-12-23T01:52:36Z")]
+    responses = {"/bff/auth/dev-login": {"access_token": "t"},
+                 "/bff/meetings?page_size=50": {"items": []},
+                 "/bff/ooda/packets?page_size=100": {"items": [{"packet_id": "p"}]},
+                 "/bff/ooda/packets/p": {"data": {"case_file_view": {"case_files": old_only}}}}
+    for key in probe.REQUIRED:
+        monkeypatch.setenv(key, "https://private.invalid")
+    monkeypatch.delenv("ACCEPTANCE_CASE_FILE_AFTER", raising=False)
+    monkeypatch.setattr(probe, "_request",
+                        lambda request: responses[request.full_url.removeprefix("https://private.invalid")])
+    assert probe.main() == 77
+    skipped = json.loads(capsys.readouterr().out)
+    assert skipped["skipped"] and not skipped["passed"]
+    assert skipped["reason"] == probe.NO_CASE_FILE_AFTER_CUT
+    assert skipped["diagnostics"]["time_split"]["at_or_before"]["search_http_5xx"] == 1
+    no_q = read_after(probe, [dict(case("nq", [], status="empty", reason="no_question"),
+                                   composed_at="2026-12-24T00:00:00Z")],
+                      probe._parse_instant(probe.FIXED_AFTER))
+    assert not no_q["passed"] and not no_q["skipped"] and no_q["reason"] == "no_relevant_case"
+
+
+def _hosted_demand_page(demand_id="rd-49da96dd116b34d280f6", when="2026-12-24T10:10:32Z",
+                        *, verified_counts=None, truncated=False, include_fields=True):
+    items = []
+    for i in range(8):
+        ref = f"evidence:search_excerpt:ko-hosted-{i}"
+        items.append({"id": ref, "ref_id": ref, "ref_kind": "knowledge_object", "source_owner": "search",
+                      "cited_as": [ref], "redacted": True, "required_capability": "artifact.read",
+                      "cited_by": [{"entity_type": "research_demand", "entity_ref": demand_id,
+                                    "source": "research_demands", "time": when}]})
+    for i in range(11):
+        ref = f"facts:strategy_pool:persona-x@{i}"
+        items.append({"id": ref, "ref_id": ref, "ref_kind": "strategy_pool", "source_owner": "persona",
+                      "cited_as": [ref], "redacted": False,
+                      "cited_by": [{"entity_type": "research_demand", "entity_ref": demand_id,
+                                    "source": "research_demands", "time": when}]})
+    src = {"status": "ok", "truncated": False}
+    if include_fields:
+        src["verified_search_excerpts_by_demand"] = {} if verified_counts is None else verified_counts
+        src["verified_search_excerpts_truncated"] = truncated
+    return {"data": {"items": items, "summary": {"complete": True, "references_truncated": False},
+                     "sources": {"research_demands": src}},
+            "page_info": {"total": len(items), "next_page_token": None}}
+
+
+def test_hosted_demand_shape_redacted_count_cases(demand_probe):
+    after = demand_probe._instant(demand_probe.FIXED_AFTER)
+    did = "rd-49da96dd116b34d280f6"
+    # 8 redacted search excerpt rows + 11 non-search rows with verified count 8 -> passes.
+    ok_page = _hosted_demand_page(did, verified_counts={did: 8})
+    passed = demand_probe.run(lambda _: ok_page, after)
+    assert passed["passed"] and not passed["skipped"] and passed["counts_complete"]
+    assert passed["citation_counts"] == dict(redacted=8, non_search=11, visible=0, test=0, unresolved=0)
+    assert passed["research_demands_citing_non_test_excerpt"] == 0
+    assert passed["research_demands_with_verified_excerpt_count"] == 1
+    assert passed["verified_search_excerpt_count"] == 8
+    assert passed["cited"] == [] and did not in str(passed)
+    # Same rows with count 0 -> fails.
+    zero_page = _hosted_demand_page(did, verified_counts={did: 0})
+    zero = demand_probe.run(lambda _: zero_page, after)
+    assert not zero["passed"] and not zero["skipped"] and zero["reason"] == "no_verified_search_excerpt"
+    # Missing count field (older backend) -> fails with its own reason.
+    old_page = _hosted_demand_page(did, include_fields=False)
+    old = demand_probe.run(lambda _: old_page, after)
+    assert not old["passed"] and old["reason"] == "missing_verified_search_excerpt_counts"
+    assert not old["verified_search_excerpt_counts_present"]
+    # Malformed count field -> same distinct reason.
+    bad_page = _hosted_demand_page(did, verified_counts={did: "8"})
+    bad = demand_probe.run(lambda _: bad_page, after)
+    assert not bad["passed"] and bad["reason"] == "missing_verified_search_excerpt_counts"
+    # Pre-cutoff demand count cannot satisfy a post-cutoff demand with count 0.
+    pre_page = _hosted_demand_page(did, verified_counts={"rd-old": 8, did: 0})
+    assert not demand_probe.run(lambda _: pre_page, after)["passed"]
+    # Truncated count list omitting the post-cutoff demand -> fails incomplete.
+    trunc_page = _hosted_demand_page(did, verified_counts={"rd-newer": 0}, truncated=True)
+    trunc = demand_probe.run(lambda _: trunc_page, after)
+    assert not trunc["passed"] and not trunc["counts_complete"]
+    assert trunc["reason"] == "verified_search_excerpt_counts_truncated"

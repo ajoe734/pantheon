@@ -71,9 +71,11 @@ log = logging.getLogger(__name__)
 
 MAX_REFERENCES = 500
 MAX_ITEM_READS = 20
+MAX_VERIFIED_EXCERPT_DEMANDS = 100
 MEETING_DETAIL_CAP = 30
 MEETING_DETAIL_PARALLEL = 4
 SOURCE_RESERVE_SECONDS = 0.25
+_TEST_EXCERPT_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
 
 # Set and reset within the synchronous management read. Never mutate the
 # process-wide reader map or let unrelated sources consume the filtered cap.
@@ -1056,6 +1058,8 @@ def compose_cited_evidence(
             continue
         total_calls += int(res.calls or 0)
         total_bytes += int(res.response_bytes or 0)
+        demand_verified: Dict[str, int] = {}
+        demand_latest: Dict[str, str] = {}
         for cit in res.citations:
             parsed = parse_ref(cit.ref)
             if parsed is None:
@@ -1087,6 +1091,20 @@ def compose_cited_evidence(
             if ckey in row["_keys"]:
                 continue
             row["_keys"].add(ckey)
+            if key == "research_demands" and cit.entity_type == "research_demand":
+                did = str(cit.entity_ref or "").strip()
+                if did:
+                    demand_verified.setdefault(did, 0)
+                    demand_latest[did] = max(demand_latest.get(did, ""), str(cit.time or ""))
+                    if (
+                        cit.search_excerpt_status == "verified"
+                        and parsed.raw.startswith("evidence:search_excerpt:")
+                        and parsed.ref_id == parsed.raw
+                        and parsed.source_owner == "search"
+                        and parsed.source_id.strip()
+                        and not any(m in parsed.source_id.lower() for m in _TEST_EXCERPT_MARKERS)
+                    ):
+                        demand_verified[did] += 1
             if key == "research_demands" and cit.search_excerpt_status:
                 row.setdefault("_excerpts", {})[cit.entity_ref] = cit.search_excerpt_status
             row["cited_by"].append({
@@ -1094,6 +1112,14 @@ def compose_cited_evidence(
                 "parts": dict(cit.parts), "route_href": cit.route_href, "time": cit.time, "source": key,
             })
             row["_latest"] = max(row["_latest"], str(cit.time or ""))
+        if key == "research_demands":
+            ordered_demands = sorted(
+                demand_verified, key=lambda d: (demand_latest.get(d, ""), d), reverse=True
+            )
+            entry["verified_search_excerpts_by_demand"] = {
+                did: demand_verified[did] for did in ordered_demands[:MAX_VERIFIED_EXCERPT_DEMANDS]
+            }
+            entry["verified_search_excerpts_truncated"] = len(ordered_demands) > MAX_VERIFIED_EXCERPT_DEMANDS
 
     ordered = sorted(rows.values(), key=lambda r: (r["_latest"], r["_parsed"].ref_id), reverse=True)
     reference_total = len(ordered)

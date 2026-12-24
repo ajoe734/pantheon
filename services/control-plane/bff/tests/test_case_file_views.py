@@ -900,10 +900,11 @@ def test_probe_judges_the_real_meeting_shape_and_no_question_reason():
 
 
 @pytest.mark.parametrize("composed_at,group", [
-    ("2026-12-22T04:51:34Z", "after"),
-    ("2026-12-22T04:51:33Z", "at_or_before"),
-    ("2026-12-22T04:51:32Z", "at_or_before"),
+    ("2026-12-23T01:52:37Z", "after"),
+    ("2026-12-23T01:52:36Z", "at_or_before"),
+    ("2026-12-23T01:52:35Z", "at_or_before"),
     (None, "unknown"),
+    ("not-a-timestamp", "unknown"),
 ])
 def test_probe_time_split_reads_the_case_file_time_from_the_real_meeting_shape(composed_at, group):
     from services.control_plane.bff.meetings.client import shape_meeting_detail
@@ -914,7 +915,7 @@ def test_probe_time_split_reads_the_case_file_time_from_the_real_meeting_shape(c
     else:
         case["composed_at"] = composed_at
     # Meeting times are all after the cut: none of them may stand in for the case file's own time.
-    later = "2026-12-23T00:00:00Z"
+    later = "2026-12-24T00:00:00Z"
     detail = shape_meeting_detail(
         {"meeting_id": "mtg-1", "case_file": case, "created_at": later, "scheduled_at": later,
          "started_at": later, "updated_at": later},
@@ -927,8 +928,12 @@ def test_probe_time_split_reads_the_case_file_time_from_the_real_meeting_shape(c
     split = report["diagnostics"]["time_split"]
     assert {name: split[name]["case_files"] for name in ("after", "at_or_before", "unknown")} == {
         **dict.fromkeys(("after", "at_or_before", "unknown"), 0), group: 1}
-    # The split is diagnostic only: the cumulative verdict does not depend on the cut.
-    assert report["passed"] and report["relevant"] == 1
+    if group == "at_or_before":
+        assert not report["passed"] and report["skipped"] and report["relevant"] == 0
+        assert report["reason"] == probe.NO_CASE_FILE_AFTER_CUT
+    else:
+        # Both post-cut and missing/unreadable composed_at case files are judged, never skipped.
+        assert report["passed"] and not report["skipped"] and report["relevant"] == 1
 
 
 @pytest.mark.parametrize("source", ["daily_cycle", "meeting"])
