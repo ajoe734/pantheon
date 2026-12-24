@@ -2225,6 +2225,254 @@ def test_observe_regime_reports_a_refused_evaluate_for_every_body_shape(body, ex
     assert "AttributeError" not in out["reason"]
 
 
+@pytest.mark.parametrize("status,body,expected", [
+    (
+        409,
+        {"detail": {"code": "session_data_incomplete", "detail": "missing_datasets:taifex_market_positions"}},
+        "evaluate_refused:409:session_data_incomplete:missing_datasets:taifex_market_positions",
+    ),
+    (
+        409,
+        {
+            "detail": {
+                "code": "session_data_incomplete",
+                "detail": (
+                    "missing_datasets:tw_market_institutional_flows,tw_market_margin_balances,"
+                    "taifex_market_positions,taifex_market_put_call,tw_macro_ndc"
+                ),
+            }
+        },
+        (
+            "evaluate_refused:409:session_data_incomplete:missing_datasets:"
+            "tw_market_institutional_flows,tw_market_margin_balances,"
+            "taifex_market_positions,taifex_market_put_call,tw_macro_ndc"
+        ),
+    ),
+    (
+        409,
+        {
+            "detail": {
+                "code": "session_data_incomplete",
+                "detail": "tw_index_daily.close_not_visible:requested=2026-12-24,evaluated=none",
+            }
+        },
+        "evaluate_refused:409:session_data_incomplete:tw_index_daily.close_not_visible:requested=2026-12-24,evaluated=none",
+    ),
+    (
+        409,
+        {
+            "detail": {
+                "code": "session_data_incomplete",
+                "detail": "tw_index_daily.close_stale:requested=2026-12-24,evaluated=2026-12-18",
+            }
+        },
+        "evaluate_refused:409:session_data_incomplete:tw_index_daily.close_stale:requested=2026-12-24,evaluated=2026-12-18",
+    ),
+    (
+        409,
+        {"detail": {"code": "governed_store_unavailable", "detail": "governed dataset root is not mounted"}},
+        "evaluate_refused:409:governed_store_unavailable:governed dataset root is not mounted",
+    ),
+    (
+        409,
+        {"detail": {"code": "no_regime_model", "detail": "no approved or candidate regime model artifact"}},
+        "evaluate_refused:409:no_regime_model:no approved or candidate regime model artifact",
+    ),
+    (409, {"detail": {"code": "session_data_incomplete", "detail": ""}}, "evaluate_refused:409:session_data_incomplete"),
+    (409, {"detail": {"code": "session_data_incomplete", "detail": "  \n\t "}}, "evaluate_refused:409:session_data_incomplete"),
+    (409, {"detail": {"code": "session_data_incomplete", "detail": None}}, "evaluate_refused:409:session_data_incomplete"),
+    (
+        409,
+        {"detail": {"code": "session_data_incomplete", "detail": ["taifex_market_positions"]}},
+        "evaluate_refused:409:session_data_incomplete",
+    ),
+    (
+        409,
+        {"detail": {"code": "", "detail": "missing_datasets:taifex_market_positions"}},
+        "evaluate_refused:409:unknown",
+    ),
+    (401, {"detail": "Invalid token"}, "evaluate_refused:401:Invalid token"),
+])
+def test_observe_regime_preserves_structured_detail_for_real_registry_refusal_shapes(status, body, expected):
+    out = regime_consumer.observe_regime(lambda m, p, b: (status, body), session="2026-12-24", strategy_ids=["s"])
+    assert out["status"] == "unavailable"
+    assert out["reason"] == expected
+    assert len(out["reason"]) <= 300
+
+
+def test_observe_regime_refusal_reason_is_single_line_bounded_and_marked_when_truncated():
+    multiline = regime_consumer.observe_regime(
+        lambda m, p, b: (409, {"detail": {"code": "session_data_incomplete", "detail": "missing_datasets:a\nb\r\nc\u2028d\te"}}),
+        session="2026-12-24",
+        strategy_ids=["s"],
+    )
+    assert multiline["reason"] == "evaluate_refused:409:session_data_incomplete:missing_datasets:a b c d e"
+    for ch in ("\n", "\r", "\u2028", "\u2029", "\x85", "\t"):
+        assert ch not in multiline["reason"]
+
+    prefix = "evaluate_refused:409:session_data_incomplete:missing_datasets:"
+    exact_detail = "missing_datasets:" + "d" * (300 - len(prefix))
+    exact = regime_consumer.observe_regime(
+        lambda m, p, b: (409, {"detail": {"code": "session_data_incomplete", "detail": exact_detail}}),
+        session="2026-12-24",
+        strategy_ids=["s"],
+    )
+    assert len(exact["reason"]) == 300
+    assert not exact["reason"].endswith("...[truncated]")
+
+    long_detail = "missing_datasets:" + ",".join(f"dataset_name_{i:02d}" for i in range(30))
+    truncated = regime_consumer.observe_regime(
+        lambda m, p, b: (409, {"detail": {"code": "session_data_incomplete", "detail": long_detail}}),
+        session="2026-12-24",
+        strategy_ids=["s"],
+    )
+    assert len(truncated["reason"]) == 300
+    assert truncated["reason"].startswith(prefix)
+    assert truncated["reason"].endswith("...[truncated]")
+    assert "\n" not in truncated["reason"]
+
+    long_plain = "x" * 400
+    plain_truncated = regime_consumer.observe_regime(
+        lambda m, p, b: (403, {"detail": long_plain}),
+        session="2026-12-24",
+        strategy_ids=["s"],
+    )
+    assert len(plain_truncated["reason"]) == 300
+    assert plain_truncated["reason"].endswith("...[truncated]")
+
+
+def test_observe_regime_refusal_never_leaks_url_token_or_secrets():
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwIn0.TOPSECRET_JWT"
+    payload = {
+        "detail": {
+            "code": "session_data_incomplete",
+            "detail": "missing_datasets:taifex_market_positions",
+            "token": "DETAIL_SIBLING_SECRET",
+            "url": "https://internal.example/detail",
+        },
+        "authorization": "Bearer BODY_SECRET",
+        "url": "https://internal.example/root",
+    }
+
+    class RefusingHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(409)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RefusingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        transport = regime_consumer.http_transport(
+            f"http://127.0.0.1:{server.server_port}/secret?api_key=TOPSECRET_QUERY",
+            jwt,
+            "tenant-a",
+        )
+        out = regime_consumer.observe_regime(transport, session="2026-12-24", strategy_ids=["s"])
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+    assert out["reason"] == "evaluate_refused:409:session_data_incomplete:missing_datasets:taifex_market_positions"
+    for secret in ("TOPSECRET_QUERY", "TOPSECRET_JWT", "DETAIL_SIBLING_SECRET", "BODY_SECRET", "internal.example", "http://", "https://"):
+        assert secret not in out["reason"]
+
+    embedded = regime_consumer.observe_regime(
+        lambda m, p, b: (
+            409,
+            {
+                "detail": {
+                    "code": "session_data_incomplete",
+                    "detail": (
+                        f"url=https://secret.example/path?k=1 Bearer EMBED_BEARER {jwt} api_key=EMBED_KEY token=EMBED_TOK"
+                    ),
+                }
+            },
+        ),
+        session="2026-12-24",
+        strategy_ids=["s"],
+    )
+    assert "[redacted]" in embedded["reason"]
+    for secret in ("secret.example", "https://", "EMBED_BEARER", "TOPSECRET_JWT", "EMBED_KEY", "EMBED_TOK"):
+        assert secret not in embedded["reason"]
+
+
+def test_daily_cycle_distinguishes_missing_datasets_from_invisible_close_over_real_registry_route(
+    system, monkeypatch, tmp_path
+):
+    from services.registry.regime import routes as regime_routes
+
+    real_loader = regime_routes._observations_loader
+    transport, calls, session, _ = _registry_transport(monkeypatch, observations="empty")
+    store_root = tmp_path / "market_data_store"
+    for present in ("tw_index_daily", "tw_market_breadth_daily"):
+        (store_root / "normalized" / present).mkdir(parents=True)
+    monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
+    monkeypatch.setenv("REGISTRY_REGIME_STORE_ROOT", str(store_root))
+    monkeypatch.setattr(regime_routes, "_observations_loader", real_loader)
+
+    expected_missing = (
+        "evaluate_refused:409:session_data_incomplete:missing_datasets:"
+        "tw_market_institutional_flows,tw_market_margin_balances,"
+        "taifex_market_positions,taifex_market_put_call,tw_macro_ndc"
+    )
+    controller, _state, owner, _pool = system
+    persona = owner.list_json()[0]
+    controller.owners.regime_transport = transport
+    packet_missing = controller.consume_run(persona, "job-1", run(1))
+    cycle_missing = packet_missing["persona_cycle"]
+
+    assert calls == [("POST", "/api/registry/regime/evaluate")]
+    assert packet_missing["status"] == "closed"
+    assert cycle_missing["failure_reason"] is None
+    assert cycle_missing["regime"]["reason"] == expected_missing
+    assert cycle_missing["observe_bundle"]["regime"]["reason"] == expected_missing
+    assert cycle_missing["regime_interpretation"]["regime_unavailable_reason"] == expected_missing
+
+    transport_empty, calls_empty, session_empty, _ = _registry_transport(monkeypatch, observations="empty")
+    expected_invisible = (
+        f"evaluate_refused:409:session_data_incomplete:"
+        f"tw_index_daily.close_not_visible:requested={session_empty},evaluated=none"
+    )
+    controller.owners.regime_transport = transport_empty
+    packet_invisible = controller.consume_run(persona, "job-1", run(2))
+    cycle_invisible = packet_invisible["persona_cycle"]
+
+    assert calls_empty == [("POST", "/api/registry/regime/evaluate")]
+    assert packet_invisible["status"] == "closed"
+    assert cycle_invisible["failure_reason"] is None
+    assert cycle_invisible["regime"]["reason"] == expected_invisible
+    assert cycle_invisible["observe_bundle"]["regime"]["reason"] == expected_invisible
+    assert cycle_invisible["regime_interpretation"]["regime_unavailable_reason"] == expected_invisible
+    assert cycle_missing["regime"]["reason"] != cycle_invisible["regime"]["reason"]
+
+    code_only_reason = "evaluate_refused:409:session_data_incomplete"
+    observe_missing = copy.deepcopy(cycle_missing["observe_bundle"])
+    observe_code_only = copy.deepcopy(observe_missing)
+    observe_code_only["regime"]["reason"] = code_only_reason
+    cycle_case = next(iter(cycle_missing["case_files"].values()))
+    prompt_missing = regime_consumer._build_budgeted_case_prompt(persona, observe_missing, cycle_case)
+    prompt_code_only = regime_consumer._build_budgeted_case_prompt(persona, observe_code_only, cycle_case)
+    assert prompt_missing.count(expected_missing) == 1
+    assert prompt_code_only.count(code_only_reason) == 1
+    assert (
+        len(prompt_missing.encode("utf-8")) - len(prompt_code_only.encode("utf-8"))
+        == len(expected_missing.encode("utf-8")) - len(code_only_reason.encode("utf-8"))
+        == 133
+    )
+
+
 def test_turn_input_size_is_recorded_and_gateway_overflow_is_a_named_failure(system):
     controller, state, owner, _ = system
     packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))

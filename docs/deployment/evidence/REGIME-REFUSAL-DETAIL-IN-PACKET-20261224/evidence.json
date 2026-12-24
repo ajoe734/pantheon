@@ -1,0 +1,135 @@
+{
+  "task_id": "REGIME-REFUSAL-DETAIL-IN-PACKET-20261224",
+  "evidence_type": "functional",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "register_class": "RC3 WP3.1 follow-up row of 2026-12-24 (regime inputs) in docs/operations/problem-register.md",
+  "summary": "observe_regime now keeps both detail.code and detail.detail from structured POST /api/registry/regime/evaluate refusals, normalized to a single line, redacted for URLs/tokens/secrets, and capped at 300 characters with a visible truncation marker. Code-only, plain-string, and missing-body refusals keep their exact previous reasons.",
+  "behaviour_notes": [
+    "Structured {code, detail} refusal bodies produce evaluate_refused:<status>:<code>:<detail> (e.g. evaluate_refused:409:session_data_incomplete:missing_datasets:taifex_market_positions).",
+    "Reasons are normalized to a single line by collapsing ASCII/Unicode control characters (including CR, LF, tab, U+0085, U+2028, U+2029) to spaces and stripping outer whitespace.",
+    "Reasons are bounded at REGIME_REFUSAL_REASON_MAX_CHARS = 300 characters; longer reasons are truncated with the visible suffix '...[truncated]'.",
+    "Only body['detail'] is inspected (never transport URLs, headers, tokens, exception messages, or sibling body fields). URLs, Bearer/Basic credentials, JWTs, and explicit credential key=value/key:value pairs inside detail text are replaced with '[redacted]', while plain phrases such as 'Invalid token' are preserved unchanged.",
+    "Structured refusals with empty/whitespace/non-string detail keep evaluate_refused:<status>:<code> without a trailing colon; missing/empty code falls back to evaluate_refused:<status>:unknown; plain-string and absent/non-mapping bodies keep their exact existing reasons.",
+    "No other change to the daily cycle: zero new calls, writers, or scheduled jobs."
+  ],
+  "prompt_size_effect_per_persona": {
+    "turn_input_bytes_budget": 65536,
+    "previous_cap_chars": 160,
+    "new_cap_chars": 300,
+    "code_only_baseline_chars": 44,
+    "code_only_baseline_example": "evaluate_refused:409:session_data_incomplete",
+    "real_five_missing_datasets_chars": 177,
+    "real_five_missing_datasets_delta_vs_code_only_bytes": 133,
+    "real_five_missing_datasets_pct_of_budget": 0.2,
+    "real_close_not_visible_chars": 113,
+    "real_close_not_visible_delta_vs_code_only_bytes": 69,
+    "real_close_not_visible_pct_of_budget": 0.11,
+    "worst_case_delta_vs_previous_cap_bytes": 140,
+    "worst_case_delta_vs_previous_cap_pct_of_budget": 0.21,
+    "worst_case_delta_vs_code_only_bytes": 256,
+    "worst_case_delta_vs_code_only_pct_of_budget": 0.39,
+    "occurrences_in_turn_prompt": 1,
+    "prompt_location": "Observe.regime.reason only (persona_cycle.regime and persona_cycle.regime_interpretation are not inserted into the turn prompt)"
+  },
+  "reason_readers": [
+    {
+      "path": "services/persona/persona_cycle_controller.py",
+      "symbol": "_sanitize_regime_refusal_part / _format_regime_refusal_reason / observe_regime (lines 1572-1620)",
+      "usage": "Producer of regime.reason; bounded to 300 chars, single-line, redacted, detail-only."
+    },
+    {
+      "path": "services/persona/persona_cycle_controller.py",
+      "symbol": "consume_run (line 1859)",
+      "usage": "Copies (cycle.get('regime') or {}).get('reason') verbatim into cycle.regime_interpretation.regime_unavailable_reason; no equality check."
+    },
+    {
+      "path": "services/persona/persona_cycle_controller.py",
+      "symbol": "_observe_regime (line 2525), previous_macro (line 1656), standing_questions (line 2617)",
+      "usage": "Do not inspect or compare regime.reason."
+    },
+    {
+      "path": "services/memory/mental_models.py",
+      "symbol": "active_regime_classes (line 75)",
+      "usage": "Checks status, regime_state_ref, and records; does not inspect regime.reason."
+    },
+    {
+      "path": "services/persona/meeting_triggers.py",
+      "symbol": "_mt5 (line 909), _extract_governed_records, _collect_prior_governed_regimes",
+      "usage": "Checks status, state, model_status, records, session, and macro; does not inspect regime.reason."
+    },
+    {
+      "path": "services/persona/tool_experience.py",
+      "symbol": "_derive_cycle_regime_context (line 2170), confounder builder (line 622)",
+      "usage": "Treats regime.reason as opaque display text bounded via _sanitize_text(..., max_chars=200); no equality check."
+    },
+    {
+      "path": "services/evaluation/attribution/decomposition.py",
+      "symbol": "resolve_regime_context (line 246)",
+      "usage": "Copies reason into unavailable_reason when status == 'unavailable'; no equality check."
+    },
+    {
+      "path": "acceptance/regime_hosted.py",
+      "symbol": "check_packet (line 322)",
+      "usage": "Checks session, bundle['regime'] == controller.bound_observe(observed), status, records, and regime_state_ref; does not compare reason to a literal."
+    },
+    {
+      "path": "services/persona/test_persona_cycle_controller.py",
+      "symbol": "test_registry_refusal_or_missing_record_runs_the_cycle_with_an_explicit_reason (line 1777)",
+      "usage": "Uses .startswith('evaluate_refused:409:session_data_incomplete'); unchanged and still passes."
+    },
+    {
+      "path": "services/persona/test_persona_cycle_controller.py",
+      "symbol": "test_observe_regime_reports_a_refused_evaluate_for_every_body_shape (line 2222)",
+      "usage": "Checks code-only, plain-string, None, and non-dict refusal shapes whose outputs are unchanged; unchanged and still passes."
+    },
+    {
+      "path": "services/persona/test_persona_cycle_controller.py",
+      "symbol": "test_unconfigured_or_failing_registry_never_blocks_or_invents_a_regime (line 1793), test_active_record_of_another_session_is_not_read_as_the_evaluated_one (line 1867)",
+      "usage": "Test non-evaluate_refused reasons (registry_unconfigured, registry_unavailable:ConnectionError, no_active_record_for_pool_strategies); unchanged and still pass."
+    },
+    {
+      "path": "services/memory/test_mental_models.py",
+      "symbol": "parametrized fixture (line 63)",
+      "usage": "Passes fixture dict containing 'evaluate_refused:409:session_data_incomplete' to confirm active_regime_classes returns []; does not assert equality on reason."
+    }
+  ],
+  "changed_existing_assertions": [],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_writers": 0,
+    "new_calls": 0,
+    "per_packet_size_delta_vs_previous_cap_bytes_max": 420,
+    "per_packet_size_delta_vs_code_only_bytes_max": 768,
+    "existing_store_cap_unchanged": true
+  },
+  "manifest_sync_required": false,
+  "test_data": "Real FastAPI registry route POST /api/registry/regime/evaluate with real _observations_loader against a tmp_path market_data_store containing only normalized/tw_index_daily and normalized/tw_market_breadth_daily (reproducing the 2026-12-24 5-missing-datasets 409 body), plus empty governed observations (producing tw_index_daily.close_not_visible), plus real HTTP transport tests carrying query-string secrets, JWT bearer headers, and sibling body fields, plus parametrized real registry {code, detail} shapes from services/registry/regime/routes.py and evaluator.py.",
+  "verification": [
+    {
+      "command": "$PANTHEON_PY -m pytest -q services/persona/test_persona_cycle_controller.py",
+      "result": "219 passed, 1 warning, 1 error in 277.72s (setup error on test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker: npm ci failed to mkdir /home/chloe_ong_dev_cctech_support_com/.gemini-agy2/.npm)"
+    },
+    {
+      "command": "npm_config_cache=\"$TMPDIR/npm-cache\" $PANTHEON_PY -m pytest -q services/persona/test_persona_cycle_controller.py -k test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker",
+      "result": "1 passed, 219 deselected, 4 warnings in 24.50s"
+    },
+    {
+      "command": "$PANTHEON_PY -m pytest -q services/registry/regime services/memory/test_mental_models.py services/persona/test_meeting_triggers.py acceptance/test_regime_hosted.py",
+      "result": "272 passed, 1 skipped, 1 warning in 161.38s"
+    },
+    {
+      "command": "$PANTHEON_PY -m pytest -q services/persona/test_tool_experience.py services/registry/test_regime_evaluate_memory_bound.py",
+      "result": "23 passed, 1 skipped, 1 warning in 120.64s"
+    },
+    {
+      "command": "$PANTHEON_PY -m pytest -q services/evaluation/tests/test_outlier_attribution.py",
+      "result": "5 passed, 1 warning in 2.39s"
+    }
+  ],
+  "hosted": {
+    "status": "not_verified",
+    "criterion": "After deploy, any persona daily cycle packet with a 409 regime evaluate refusal records both code and detail in persona_cycle.regime.reason, observe_bundle.regime.reason, and regime_interpretation.regime_unavailable_reason.",
+    "verified_by": "later operator acceptance task"
+  }
+}
