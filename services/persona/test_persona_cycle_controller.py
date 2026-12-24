@@ -5594,3 +5594,223 @@ def test_decision_view_requires_explicit_unambiguous_removal_and_lists_every_omi
     assert projected["books"] == books
     assert projected["telemetry"] == [{}, {}]
     assert projected["telemetry_omitted_fields"] == sorted(unknown)
+
+
+# Field widths of the 2026-12-23 10:00Z turn that failed the budget (the Dec 14 shape plus what
+# differs on the 23rd). Neutral text only.
+def _neutral_turn_1223():
+    persona, obs, case = _neutral_turn(14)
+    j = regime_consumer._prompt_json_bytes
+
+    def sized(value, key, size):
+        value[key] = ""
+        value[key] = "x" * (size - j(value))
+        return value
+
+    def text(size, prefix=""):
+        return prefix.ljust(size - 2, "x")
+
+    def experience(i, size):
+        row = dict(
+            canonical_ref=text(56, f"persona_memory:{i}"), memory_id=text(41, str(i)), source_event_id=text(41),
+            written_at=text(20), hypothesis_class=text(29), tool_id=text(27), tool_version=text(5),
+            profile_revision=text(36), applicable_data={"market": text(2)},
+            observation_window=dict(end_at=text(27), start_at=text(27), cycle_ids=[text(77)]),
+            work_count=9, success_count=5, failure_count=4, retry_count=0,
+            cost_summary=dict(units=[text(7)], sources=[text(7)], metered_cost_attempts=0, unknown_cost_attempts=9,
+                              zero_with_source_attempts=0, owner_metered_totals_by_currency={}),
+            latency_summary=dict(max_ms=9000, min_ms=100, p95_ms=8000, mean_ms=1200.5, median_ms=900.5,
+                                 measured_attempts=9),
+            replay_distribution=dict(pending=0, diverged=0, verified=0, unavailable=9),
+            quality_distribution={"fail": 0, "pass": 5, "incomplete": 4, "missing_dimensions": {}},
+            confounders=[dict(kind=text(20), detail=text(39))] * 2, outcome=text(6), recommendation=text(19),
+            source_refs=[text(102, str(n)) for n in range(5)], reread_capability_snapshot_required=True,
+            drift_reasons=[text(31)], guidance_prompt=text(190))
+        return sized(row, "summary", size)
+
+    obs["tool_experiences"] = [experience(0, 2767), experience(1, 2976)]
+    obs["lesson_endorsement_waiting"] = sized(dict(
+        source_packet_id=text(77), pending_count=5, human_endorsement_required_count=5, non_human_pending_count=0,
+        candidate_ids=[text(36, str(i)) for i in range(5)],
+        candidates=[dict(lesson_candidate_id=text(36, str(i)), status=text(7), reason=text(26)) for i in range(5)],
+        source_recorded_at=text(20), human_endorsement_candidate_ids=[text(36, str(i)) for i in range(5)],
+        identical_to_previous=True), "next_action", 1611)
+
+    runnable, verified = (obs["meeting_actions"][k] for k in ("runnable", "verified_results"))
+    opened = copy.deepcopy(runnable[1])
+    opened.update(ticket_id=text(44, "4"), action_id=text(44, "4"), deliverable=text(409))
+    runnable.append(opened)
+    verified[0].update(state="accepted", review_status="accepted", accepted=True, awaiting_chair_review=False,
+                       deliverable=text(559), review_decision=dict(decision="accept", reason=text(760)))
+    verified[0]["evidence_refs"][0]["excerpt"] = text(2555)
+    verified[1]["evidence_refs"][0]["excerpt"] = text(2163)
+
+    groups = case["groups"]
+    facts = groups["facts"]["items"]
+    ticket = copy.deepcopy(facts[3])
+    ticket.update(item_id=text(72, "facts-ticket-4"), source_id=opened["ticket_id"], excerpt=text(400))
+    facts.insert(4, ticket)
+    facts[5]["excerpt"], facts[6]["excerpt"] = text(400), text(402)
+    fields = facts[5]["subject_fields"]
+    fields.update({k: verified[0][k] for k in fields if k in verified[0]})
+    history = groups["similar_history"]["items"][0]
+    groups["similar_history"]["items"] = [
+        dict(history, item_id=text(109, f"history{i}"), excerpt=text(150)) for i in range(8)]
+    for row, excerpt, size in zip(groups["evidence"]["items"], (682, 38, 692, 531, 125, 728, 414, 97),
+                                  (1262, 591, 1274, 1274, 756, 1329, 1028, 697)):
+        row.update(excerpt=text(excerpt + 2), citations=[])
+        row["citations"] = [text(max(2, size - j(row) - 2))]
+
+    # Compact widths of the other decision inputs on the 23rd.
+    telemetry = obs["telemetry"][0]
+    for owner, key, less in ((telemetry, "ledger_book", 838), (obs, "harness", 72), (obs, "pool_health", 63),
+                             (obs, "pool_exposures", 80), (obs["pool"]["members"][0], "removal_reason", 0),
+                             (obs["pool"], "decision", 162)):
+        if less:
+            owner[key] = dict(data=text(j(owner[key]) - less - 10))
+    obs["observations"][0] = dict(data=text(j(obs["observations"][0]) - 212))
+    return persona, obs, case
+
+
+def _prompt_parts(prompt):
+    head, rest = prompt.split("\nObserve:\n", 1)
+    observe, _ = json.JSONDecoder().raw_decode(rest)
+    tail = rest.split("\nCaseFile", 1)[1]
+    cycle, _ = json.JSONDecoder().raw_decode(tail[tail.index("\n{") + 1:])
+    return head, observe, cycle
+
+
+def _advisory_entry(c, revision):
+    persona, obs, case = _neutral_turn_1223()
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Wait for evidence", evidence_refs=[],
+        case_file_item_ids=[case["groups"]["facts"]["items"][0]["item_id"]])])
+    proposal = copy.deepcopy(case)
+    proposal["groups"]["evidence"]["items"].append(dict(
+        item_id="evidence:revision:1", kind="search_excerpt", source_owner="research", source_id="s" * 36,
+        checksum="a" * 64, excerpt="界" * 200))
+
+    def build(**kwargs):
+        args = (draft, {0: proposal}) if revision else ()
+        return c._build_budgeted_case_prompt(persona, obs, case, *args, **kwargs)
+
+    return persona, obs, case, build
+
+
+@pytest.mark.parametrize("revision", [False, True])
+def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(monkeypatch, revision):
+    c = regime_consumer
+    _, obs, case, build = _advisory_entry(c, revision)
+    before = copy.deepcopy((obs, case))
+    sections = c._ADVISORY_OBSERVE_SECTIONS
+
+    # Without the new tier this turn is refused, as hosted 13419c8b7 refused it.
+    monkeypatch.setattr(c, "_ADVISORY_OBSERVE_SECTIONS", ())
+    details = {}
+    assert len(build(failure_details=details).encode()) > c.TURN_INPUT_BYTES_BUDGET
+    floor = details["turn_input_floor_bytes"]
+    assert floor > c.TURN_INPUT_BYTES_BUDGET
+    # The same turn with every existing cut applied, rendered by a fitter given just enough room.
+    real_fit = c._fit_prompt_within_budget
+    with monkeypatch.context() as m:
+        m.setattr(c, "_fit_prompt_within_budget", lambda *a, **k: real_fit(*a, budget=floor, **k))
+        _, old_observe, old_case = _prompt_parts(build())
+
+    monkeypatch.setattr(c, "_ADVISORY_OBSERVE_SECTIONS", sections)
+    cuts, details = {}, {}
+    prompt = build(advisory_cuts=cuts, failure_details=details)
+    assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET and not details
+    assert (obs, case) == before
+    _, observe, sent_case = _prompt_parts(prompt)
+    assert {k: v for k, v in observe.items() if k not in sections} == (
+        {k: v for k, v in old_observe.items() if k not in sections})
+    for name in ("facts", "similar_history", "lessons"):
+        assert sent_case["groups"][name] == old_case["groups"][name]
+    assert [i["item_id"] for i in sent_case["groups"]["evidence"]["items"]] == (
+        [i["item_id"] for i in case["groups"]["evidence"]["items"]])
+
+    assert cuts and list(cuts) == list(sections[:len(cuts)])
+    for name, cut in cuts.items():
+        assert set(cut) == {"before", "after", "removed"}
+        assert cut["before"] == len(c._compact_json(old_observe[name]).encode()) > cut["after"]
+        assert cut["after"] == (len(c._compact_json(observe[name]).encode()) if name in observe else 0)
+        kept = c._advisory_items(observe.get(name))
+        assert kept == c._advisory_items(old_observe[name])[:len(kept)]
+        assert cut["removed"] == len(c._advisory_items(old_observe[name])) - len(kept)
+    # Declared order: a later section is only touched once every earlier one is gone.
+    assert all(cut["after"] == 0 for cut in list(cuts.values())[:-1])
+
+
+def test_advisory_tier_shortens_in_declared_order_then_fails_on_the_floor_without_them():
+    c = regime_consumer
+    _, obs, _, _ = _advisory_entry(c, False)
+    steps = [{name: len(c._advisory_items(step[name])) for name in c._ADVISORY_OBSERVE_SECTIONS if name in step}
+             for step in c._shortened_advisory(obs)]
+    te, tcr, lew = c._ADVISORY_OBSERVE_SECTIONS
+    assert steps == ([{te: 1, tcr: 1, lew: 5}, {tcr: 1, lew: 5}, {lew: 5}]
+                     + [{lew: n} for n in (4, 3, 2, 1)] + [{}])
+    short = list(c._shortened_advisory(obs))[3][lew]
+    assert short["truncated"] is True and short["pending_count"] == 5
+    assert short["candidate_ids"] == [row["lesson_candidate_id"] for row in short["candidates"]]
+
+    persona, obs, case, _ = _advisory_entry(c, False)
+    bare = {k: v for k, v in obs.items() if k not in c._ADVISORY_OBSERVE_SECTIONS}
+    removed = c._removed_members(obs)
+    bounded = c._decision_observe(obs, removed)
+    projected = c._project_case_file_for_prompt(c._project_case_history_for_prompt(case, removed=removed), bounded)
+    floors = {}
+    for label, source in (("full", bounded), ("bare", c._decision_observe(bare, removed))):
+        details = {}
+        c._fit_prompt_within_budget(persona, source, projected, None, {}, failure_details=details, budget=0)
+        floors[label] = details["turn_input_floor_bytes"]
+    assert floors["full"] == floors["bare"]  # the failure record reports the floor without advisory sections
+
+    cuts, details = {}, {}
+    prompt = c._fit_prompt_within_budget(persona, bounded, projected, None, {}, advisory_cuts=cuts,
+                                         failure_details=details, budget=floors["bare"])
+    assert len(prompt.encode()) <= floors["bare"] and not details
+    assert [cut["after"] for cut in cuts.values()] == [0, 0, 0]
+    cuts = {}
+    c._fit_prompt_within_budget(persona, bounded, projected, None, {}, advisory_cuts=cuts,
+                                failure_details=details, budget=floors["bare"] - 1)
+    assert not cuts and details["turn_input_floor_bytes"] == floors["bare"]
+    # Two turns of one cycle that both cut all three sections stay within the record budget.
+    worst = {name: {"before": 6144, "after": 6143, "removed": 20} for name in c._ADVISORY_OBSERVE_SECTIONS}
+    record = {"advisory_cuts": worst, "revision_advisory_cuts": worst}
+    assert len(json.dumps(record).encode()) < 512
+
+
+@pytest.mark.parametrize("revision", [False, True])
+@pytest.mark.parametrize("day", [11, 14])
+def test_advisory_tier_leaves_fitting_prompts_byte_identical(monkeypatch, day, revision):
+    c = regime_consumer
+    persona, obs, case = _neutral_turn(day)
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Wait", evidence_refs=[], none_applicable_reason="No evidence")])
+
+    def build(**kwargs):
+        args = (draft, {0: case}) if revision else ()
+        return c._build_budgeted_case_prompt(persona, obs, case, *args, **kwargs)
+
+    cuts = {}
+    prompt = build(advisory_cuts=cuts)
+    assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET and not cuts
+    monkeypatch.setattr(c, "_ADVISORY_OBSERVE_SECTIONS", ())
+    assert build() == prompt
+
+
+def test_cycle_records_advisory_cuts_and_counts_only_shown_tool_experiences(system, monkeypatch):
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    experiences = [dict(memory_id=f"m{i}", canonical_ref=f"persona_memory:m{i}", source_event_id=f"e{i}",
+                        tool_id="t", outcome="useful", summary="x" * 30000) for i in range(3)]
+    monkeypatch.setattr(controller.owners, "observe_tool_experiences",
+                        lambda *a, **k: copy.deepcopy(experiences), raising=False)
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None and state["turns"] >= 1
+    cut = cycle["advisory_cuts"]["tool_experiences"]
+    assert cut["removed"] == 2 and cut["before"] > 90000 > 40000 > cut["after"] > 30000
+    assert "xxx" not in json.dumps(cycle["advisory_cuts"])
+    assert [row["memory_id"] for row in cycle["tool_experience_decisions"]] == ["m0"]
+    assert cycle["observe_bundle"]["tool_experiences"] == experiences  # stored Observe is whole
