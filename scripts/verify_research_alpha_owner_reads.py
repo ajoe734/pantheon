@@ -50,6 +50,53 @@ def same(a, b):
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
 
+def tenant_stamp(*records, where="tenant_id"):
+    require(all(isinstance(row, dict) for row in records), "tenant_record")
+    stamps = {
+        identifier(row[key], where)
+        for row in records
+        for key in ("tenant_id", "tenantId")
+        if row.get(key) is not None
+    }
+    require(len(stamps) <= 1, "conflicting_tenant")
+    return next(iter(stamps), None)
+
+
+def resolve_run_owners(runs, task_owners, tenant, excluded_unscoped_count=None):
+    present_unscoped = sum(1 for owner in task_owners.values() if owner is None)
+    budget = 0 if excluded_unscoped_count is None else number(
+        excluded_unscoped_count, "tasks.excluded_unscoped_count"
+    )
+    absent_parents = set()
+    resolved = []
+    for i, run in enumerate(runs):
+        loc = f"runs[{i}]"
+        tid = identifier(run["task_id"], f"{loc}.task_id")
+        parts = [run]
+        for key in ("parameters", "metadata"):
+            value = run.get(key)
+            if value is not None:
+                require(isinstance(value, dict), f"{loc}.{key}")
+                parts.append(value)
+        stamp = tenant_stamp(*parts, where=f"{loc}.tenant_id")
+        if tid in task_owners:
+            parent_owner = task_owners[tid]
+            if parent_owner is not None:
+                require(stamp in (None, parent_owner), f"{loc}.ownership")
+                resolved.append(parent_owner)
+            else:
+                require(stamp == tenant, f"{loc}.ownership")
+                resolved.append(tenant)
+        else:
+            if stamp is None:
+                require(False, f"{loc}.unknown_task")
+            require(stamp == tenant, f"{loc}.ownership")
+            absent_parents.add(tid)
+            require(present_unscoped + len(absent_parents) <= budget, f"{loc}.unknown_task")
+            resolved.append(tenant)
+    return resolved
+
+
 def index_by(records, key, where, *, owner_ids=False):
     result = {}
     for i, row in enumerate(rows(records, where)):
@@ -351,6 +398,7 @@ class Check:
         sources = {"tasks", "runs", "entries", "research_pages", "details", "alpha_pages"}
         require(isinstance(snapshot, dict) and sources <= set(snapshot) <= sources | {"personas"}, "sources")
         tasks = index_by(self.read(snapshot["tasks"], "tasks", {}), "task_id", "tasks", owner_ids=True)
+        excluded = number(snapshot["tasks"]["excluded_unscoped_count"], "tasks.excluded_unscoped_count")
         self.counts["owner_tasks"] = len(tasks)
         for i, task in enumerate(tasks.values()):
             require(isinstance(task["constraints"], dict) and
@@ -358,11 +406,11 @@ class Check:
                     f"tasks[{i}].tenant")
             identifier(task["status"], f"tasks[{i}].status")
             timestamp(task["created_at"], f"tasks[{i}].created_at")
-        runs = index_by(self.read(snapshot["runs"], "runs", {}), "run_id", "runs", owner_ids=True).values()
+        runs = list(index_by(self.read(snapshot["runs"], "runs", {}), "run_id", "runs", owner_ids=True).values())
         self.counts["owner_runs"] = len(runs)
+        resolve_run_owners(runs, dict.fromkeys(tasks, self.tenant), self.tenant, excluded)
         grouped = defaultdict(list)
         for i, run in enumerate(runs):
-            require(run["task_id"] in tasks, f"runs[{i}].unknown_task")
             identifier(run["status"], f"runs[{i}].status")
             timestamp(run["created_at"], f"runs[{i}].created_at")
             grouped[run["task_id"]].append(run)
