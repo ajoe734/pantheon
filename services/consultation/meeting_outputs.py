@@ -11,6 +11,7 @@ the owner.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import fcntl
 import hashlib
@@ -69,6 +70,25 @@ FORBIDDEN_APPROVED_OR_APPLIED_STATES: frozenset[str] = frozenset(
 )
 
 HttpTransport = Callable[[str, str, Mapping[str, str], dict[str, Any] | None], tuple[int, dict[str, Any]]]
+
+# Recorded statuses that the owner code can never change again, so the ledger answers them.
+# The proof per kind is in the CONSULT-PROPOSAL-LIST-OWNER-READS-20261224 evidence.
+# A kind or status that is not listed keeps its live read.
+_FINAL_OWNER_STATUSES: Mapping[str, frozenset[str]] = {
+    "research_demand": frozenset({"expired", "satisfied"}),
+    "evolution_proposal": frozenset({"superseded"}),
+    "harness_patch": frozenset({"rolled_back", "governance_required"}),
+    "lesson_candidate": frozenset({"rejected", "quarantined", "expired", "merged"}),
+    "lesson_rule": frozenset({"harness_proposed", "pending_governance_decision"}),
+    # Not "requires_approved_envelope": it is also the dispatch default for a reply without a status.
+    "pool_decision": frozenset({"refused", "applied"}),
+    "governance_approval": frozenset({"revoked", "superseded"}),
+    "agora_candidate_decision": frozenset({"approved", "rejected", "cancelled"}),
+}
+
+_OWNER_REPLIES: contextvars.ContextVar[dict[tuple[str, str], Any] | None] = contextvars.ContextVar(
+    "meeting_output_owner_replies", default=None
+)
 
 _LOCK = threading.RLock()
 _CONFIGURED_TRANSPORT: HttpTransport | None = None
@@ -139,6 +159,35 @@ def output_routing_context(
         with _LOCK:
             _CONFIGURED_TRANSPORT = prev_transport
             _CONFIGURED_STORE_PATH = prev_store
+
+
+@contextlib.contextmanager
+def shared_owner_reads() -> Iterator[None]:
+    """Ask each owner URL at most once per tenant until this block ends.
+
+    Covers ``read_downstream_status`` only. A failed request is remembered too.
+    """
+    token = _OWNER_REPLIES.set({})
+    try:
+        yield
+    finally:
+        _OWNER_REPLIES.reset(token)
+
+
+def _shared_get(send: HttpTransport, url: str, headers: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+    replies = _OWNER_REPLIES.get()
+    if replies is None:
+        return send("GET", url, headers, None)
+    key = (url, str(headers.get("X-Tenant-Id") or ""))
+    if key not in replies:
+        try:
+            replies[key] = send("GET", url, headers, None)
+        except Exception as exc:
+            replies[key] = exc
+    reply = replies[key]
+    if isinstance(reply, Exception):
+        raise reply
+    return reply
 
 
 class _DispatchLedger:
@@ -2494,8 +2543,9 @@ def read_downstream_status(
 ) -> dict[str, Any]:
     """Read live downstream status for ``proposal_id`` from its authoritative owner route.
 
-    Returns ``{status, downstream_id, updated_at}`` and updates both the durable
-    ledger and any tracked meeting/proposal record in place.
+    Returns ``{status, downstream_id, updated_at}`` and updates any tracked
+    meeting/proposal record in place. A final recorded status is answered from
+    the ledger; the ledger is rewritten only when status or time changed.
     """
     clean_id = str(proposal_id or "").strip()
     if not clean_id:
@@ -2520,6 +2570,18 @@ def read_downstream_status(
         }
 
     kind = str(entry["kind"])
+    if entry.get("status") in _FINAL_OWNER_STATUSES.get(kind, frozenset()):
+        updated_at = str(entry.get("updated_at") or entry.get("dispatched_at") or _iso(_utc_now(now)))
+        _apply_to_live_refs(
+            clean_id,
+            downstream_target=str(entry["downstream_target"]),
+            downstream_id=str(downstream_id),
+            status=str(entry["status"]),
+            error=None,
+            updated_at=updated_at,
+        )
+        return {"status": str(entry["status"]), "downstream_id": str(downstream_id), "updated_at": updated_at}
+
     tenant_id = str(entry.get("tenant_id") or "tenant-a")
     sponsor_persona_id = entry.get("sponsor_persona_id")
     request_meta = dict(entry.get("request_meta") or {})
@@ -2539,7 +2601,7 @@ def read_downstream_status(
 
     if kind == "research_demand":
         query = urllib.parse.urlencode({"persona_id": str(sponsor_persona_id or "")})
-        code, body = send("GET", f"{base_url}/api/research/persona-demands?{query}", headers, None)
+        code, body = _shared_get(send, f"{base_url}/api/research/persona-demands?{query}", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         demands = body.get("demands") if isinstance(body.get("demands"), list) else []
@@ -2551,7 +2613,7 @@ def read_downstream_status(
 
     elif kind == "evolution_proposal":
         encoded = urllib.parse.quote(str(downstream_id), safe="")
-        code, body = send("GET", f"{base_url}/api/evolution/proposals/{encoded}", headers, None)
+        code, body = _shared_get(send, f"{base_url}/api/evolution/proposals/{encoded}", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         live_status = str(body.get("decision_state") or "proposed")
@@ -2562,7 +2624,7 @@ def read_downstream_status(
 
     elif kind == "harness_patch":
         persona_seg = urllib.parse.quote(str(sponsor_persona_id or ""), safe="")
-        code, body = send("GET", f"{base_url}/api/personas/{persona_seg}/harness", headers, None)
+        code, body = _shared_get(send, f"{base_url}/api/personas/{persona_seg}/harness", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         patches = body.get("patches") if isinstance(body.get("patches"), Mapping) else {}
@@ -2579,7 +2641,7 @@ def read_downstream_status(
 
     elif kind == "lesson_candidate":
         encoded = urllib.parse.quote(str(downstream_id), safe="")
-        code, body = send("GET", f"{base_url}/api/memory/trade-lessons/{encoded}", headers, None)
+        code, body = _shared_get(send, f"{base_url}/api/memory/trade-lessons/{encoded}", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         live_status = str(body.get("review_state") or "proposed")
@@ -2587,7 +2649,7 @@ def read_downstream_status(
 
     elif kind == "lesson_rule":
         persona_seg = urllib.parse.quote(str(sponsor_persona_id or ""), safe="")
-        code, body = send("GET", f"{base_url}/api/personas/{persona_seg}/lesson-rule-proposals", headers, None)
+        code, body = _shared_get(send, f"{base_url}/api/personas/{persona_seg}/lesson-rule-proposals", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         proposals = body.get("proposals") if isinstance(body.get("proposals"), list) else []
@@ -2600,7 +2662,7 @@ def read_downstream_status(
     elif kind == "pool_decision":
         persona_seg = urllib.parse.quote(str(sponsor_persona_id or ""), safe="")
         pool_version = int(request_meta.get("pool_version") or str(downstream_id).rsplit(":v", 1)[-1])
-        code, body = send("GET", f"{base_url}/api/personas/{persona_seg}/strategy-pool/versions/{pool_version}", headers, None)
+        code, body = _shared_get(send, f"{base_url}/api/personas/{persona_seg}/strategy-pool/versions/{pool_version}", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         decision = body.get("decision") if isinstance(body.get("decision"), Mapping) else {}
@@ -2612,7 +2674,7 @@ def read_downstream_status(
 
     elif kind == "governance_approval":
         encoded = urllib.parse.quote(str(downstream_id), safe="")
-        code, body = send("GET", f"{base_url}/api/governance/approvals/{encoded}", headers, None)
+        code, body = _shared_get(send, f"{base_url}/api/governance/approvals/{encoded}", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         state = str(body.get("decision_state") or "proposed")
@@ -2622,7 +2684,7 @@ def read_downstream_status(
 
     elif kind == "agora_candidate_decision":
         encoded = urllib.parse.quote(str(downstream_id), safe="")
-        code, body = send("GET", f"{base_url}/bff/agora/proposals/{encoded}/candidate", headers, None)
+        code, body = _shared_get(send, f"{base_url}/bff/agora/proposals/{encoded}/candidate", headers)
         if code >= 400:
             raise MeetingOutputRoutingError(_format_http_error(code, body), status_code=code)
         data = body.get("data") if isinstance(body.get("data"), Mapping) else body
@@ -2634,9 +2696,10 @@ def read_downstream_status(
     else:
         raise MeetingOutputRoutingError(f"Unsupported proposal kind: {kind!r}", status_code=400)
 
-    entry["status"] = live_status
-    entry["updated_at"] = updated_at
-    ledger.put(clean_id, entry)
+    if (entry.get("status"), entry.get("updated_at")) != (live_status, updated_at):
+        entry["status"] = live_status
+        entry["updated_at"] = updated_at
+        ledger.put(clean_id, entry)
     _apply_to_live_refs(
         clean_id,
         downstream_target=str(entry["downstream_target"]),
