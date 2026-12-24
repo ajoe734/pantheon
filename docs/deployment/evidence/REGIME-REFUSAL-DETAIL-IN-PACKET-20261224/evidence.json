@@ -4,13 +4,13 @@
   "owner": "Antigravity2",
   "reviewer": "Claude2",
   "register_class": "RC3 WP3.1 follow-up row of 2026-12-24 (regime inputs) in docs/operations/problem-register.md",
-  "summary": "observe_regime now keeps both detail.code and detail.detail from structured POST /api/registry/regime/evaluate refusals, normalized to a single line, redacted for URLs/tokens/secrets (including quoted JSON and single-quoted credential pairs), and capped at 300 characters with a visible truncation marker. Standard single-line code-only, plain-string, and absent/non-mapping refusals keep their exact previous reasons.",
+  "summary": "observe_regime now keeps both detail.code and detail.detail from structured POST /api/registry/regime/evaluate refusals (when both are non-empty), normalized to a single line, redacted for URLs/tokens/secrets (without altering auth error phrases like 'Bearer token' or 'Invalid token: Signature has expired'), and capped at 300 characters with a visible truncation marker. Plain-string, code-only (including empty/whitespace/non-string detail.detail), and absent/non-mapping refusals follow the exact pre-existing origin/dev f\"evaluate_refused:{status}:{code or 'unknown'}\"[:160] path unchanged.",
   "behaviour_notes": [
-    "Structured {code, detail} refusal bodies produce evaluate_refused:<status>:<code>:<detail> (e.g. evaluate_refused:409:session_data_incomplete:missing_datasets:taifex_market_positions).",
-    "Reasons are normalized to a single line by collapsing ASCII/Unicode control characters (including CR, LF, tab, U+0085, U+2028, U+2029) to spaces and stripping outer whitespace.",
-    "Reasons are bounded at REGIME_REFUSAL_REASON_MAX_CHARS = 300 characters; longer reasons are truncated with the visible suffix '...[truncated]'.",
-    "Only body['detail'] is inspected (never transport URLs, headers, tokens, exception messages, or sibling body fields). URLs, Bearer/Basic credentials, JWTs, and explicit credential key=value/key:value pairs (including quoted JSON and single-quoted forms such as {\"token\": \"...\"} and 'password': '...') inside detail text are replaced with '[redacted]', while plain phrases such as 'Invalid token' and unrelated keys such as \"note\": \"ok\" are preserved unchanged.",
-    "Structured refusals with empty/whitespace/non-string detail keep evaluate_refused:<status>:<code> without a trailing colon; missing/empty code falls back to evaluate_refused:<status>:unknown; standard single-line plain-string (e.g. 'Insufficient role', 'Invalid token') and absent/non-mapping bodies keep their exact previous reasons, while any refusal text (including plain strings) containing control characters, URLs/tokens/secrets, or exceeding 300 characters is normalized to one line, redacted, and capped at 300 characters with '...[truncated]'.",
+    "Structured {code, detail} refusal bodies with both a non-empty code and a non-empty sanitized detail string produce evaluate_refused:<status>:<code>:<detail> (e.g. evaluate_refused:409:session_data_incomplete:missing_datasets:taifex_market_positions).",
+    "For those structured refusals, code and detail are normalized to a single line by collapsing ASCII/Unicode control characters (including CR, LF, tab, U+0085, U+2028, U+2029) to spaces and stripping outer whitespace.",
+    "Structured refusals with both code and detail are bounded at REGIME_REFUSAL_REASON_MAX_CHARS = 300 characters; longer reasons are truncated with the visible suffix '...[truncated]'.",
+    "Only body['detail'] is inspected (never transport URLs, headers, tokens, exception messages, or sibling body fields). On structured detail.detail text, URLs, Bearer/Basic credential values, JWTs, Authorization credential headers, and explicit credential key=value/key:value pairs (including unspaced token:value, quoted JSON, and single-quoted forms such as {\"token\": \"...\"} and 'password': '...') are replaced with '[redacted]', while auth error phrases (e.g. 'Unauthorized: missing Bearer token', 'Bearer token is not a valid JWT', 'Invalid token: Signature has expired') and unrelated keys such as \"note\": \"ok\" are preserved unchanged.",
+    "Plain-string ({\"detail\": str}), code-only ({\"detail\": {\"code\": str}} with absent/empty/whitespace/non-string detail.detail), missing/empty code, and absent/non-mapping refusal bodies bypass sanitization and the 300-char truncation entirely and use the exact pre-existing origin/dev expression f\"evaluate_refused:{status}:{code or 'unknown'}\"[:160]. This preserves real runtime_auth_inbound.py 401/403 messages passed through services/registry/service.py:461 (e.g. 'Unauthorized: missing Bearer token', 'Bearer token is not a valid JWT', 'Unauthorized: empty token', 'Strict auth mode requires a JWT bearer token', 'Structured bearer token requires an actor id'), 'Invalid token', 'Invalid token: Signature has expired', 'Insufficient role', and the existing 160-character slice.",
     "No other change to the daily cycle: zero new calls, writers, or scheduled jobs."
   ],
   "prompt_size_effect_per_persona": {
@@ -35,17 +35,17 @@
   "reason_readers": [
     {
       "path": "services/persona/persona_cycle_controller.py",
-      "symbol": "_sanitize_regime_refusal_part / _format_regime_refusal_reason / observe_regime (lines 1572-1620)",
-      "usage": "Producer of regime.reason; bounded to 300 chars, single-line, redacted, detail-only."
+      "symbol": "_sanitize_regime_refusal_part / _format_regime_refusal_reason / observe_regime (lines 1587-1667)",
+      "usage": "Producer of regime.reason; bounded to 300 chars, single-line, redacted, detail-only for structured {code, detail}; exact origin/dev [:160] path for plain-string, code-only, and absent/non-mapping refusals."
     },
     {
       "path": "services/persona/persona_cycle_controller.py",
-      "symbol": "consume_run (line 1859)",
+      "symbol": "consume_run (line 1873)",
       "usage": "Copies (cycle.get('regime') or {}).get('reason') verbatim into cycle.regime_interpretation.regime_unavailable_reason; no equality check."
     },
     {
       "path": "services/persona/persona_cycle_controller.py",
-      "symbol": "_observe_regime (line 2525), previous_macro (line 1656), standing_questions (line 2617)",
+      "symbol": "_observe_regime (line 2539), previous_macro (line 1670), standing_questions (line 2631)",
       "usage": "Do not inspect or compare regime.reason."
     },
     {
@@ -107,12 +107,16 @@
   "test_data": "Real FastAPI registry route POST /api/registry/regime/evaluate with real _observations_loader against a tmp_path market_data_store containing only normalized/tw_index_daily and normalized/tw_market_breadth_daily (reproducing the 2026-12-24 5-missing-datasets 409 body), plus empty governed observations (producing tw_index_daily.close_not_visible), plus real HTTP transport tests carrying query-string secrets, JWT bearer headers, and sibling body fields, plus parametrized real registry {code, detail} shapes from services/registry/regime/routes.py and evaluator.py.",
   "verification": [
     {
+      "command": "$PANTHEON_PY -m pytest -q services/persona/test_persona_cycle_controller.py -k 'refus or regime'",
+      "result": "40 passed, 187 deselected, 1 warning in 48.52s"
+    },
+    {
       "command": "npm_config_cache=\"$TMPDIR/npm-cache\" $PANTHEON_PY -m pytest -q services/persona/test_persona_cycle_controller.py",
-      "result": "220 passed, 5 warnings in 238.88s (0:03:58)"
+      "result": "227 passed, 5 warnings in 228.27s (0:03:48)"
     },
     {
       "command": "$PANTHEON_PY -m pytest -q services/registry/regime services/memory/test_mental_models.py services/persona/test_meeting_triggers.py acceptance/test_regime_hosted.py services/persona/test_tool_experience.py services/evaluation/tests/test_outlier_attribution.py",
-      "result": "296 passed, 1 skipped, 1 warning in 239.10s (0:03:59)"
+      "result": "296 passed, 1 skipped, 1 warning in 221.26s (0:03:41)"
     }
   ],
   "residual_findings": [

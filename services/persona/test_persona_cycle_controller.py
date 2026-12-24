@@ -2292,6 +2292,34 @@ def test_observe_regime_reports_a_refused_evaluate_for_every_body_shape(body, ex
         "evaluate_refused:409:unknown",
     ),
     (401, {"detail": "Invalid token"}, "evaluate_refused:401:Invalid token"),
+    (401, {"detail": "Unauthorized: missing Bearer token"}, "evaluate_refused:401:Unauthorized: missing Bearer token"),
+    (401, {"detail": "Bearer token is not a valid JWT"}, "evaluate_refused:401:Bearer token is not a valid JWT"),
+    (401, {"detail": "Unauthorized: empty token"}, "evaluate_refused:401:Unauthorized: empty token"),
+    (
+        401,
+        {"detail": "Strict auth mode requires a JWT bearer token"},
+        "evaluate_refused:401:Strict auth mode requires a JWT bearer token",
+    ),
+    (
+        403,
+        {"detail": "Structured bearer token requires an actor id"},
+        "evaluate_refused:403:Structured bearer token requires an actor id",
+    ),
+    (
+        401,
+        {"detail": "Invalid token: Signature has expired"},
+        "evaluate_refused:401:Invalid token: Signature has expired",
+    ),
+    (
+        401,
+        {
+            "detail": {
+                "code": "auth_failed",
+                "detail": "Unauthorized: missing Bearer token; Invalid token: Signature has expired",
+            }
+        },
+        "evaluate_refused:401:auth_failed:Unauthorized: missing Bearer token; Invalid token: Signature has expired",
+    ),
 ])
 def test_observe_regime_preserves_structured_detail_for_real_registry_refusal_shapes(status, body, expected):
     out = regime_consumer.observe_regime(lambda m, p, b: (status, body), session="2026-12-24", strategy_ids=["s"])
@@ -2332,13 +2360,22 @@ def test_observe_regime_refusal_reason_is_single_line_bounded_and_marked_when_tr
     assert "\n" not in truncated["reason"]
 
     long_plain = "x" * 400
-    plain_truncated = regime_consumer.observe_regime(
+    plain_refusal = regime_consumer.observe_regime(
         lambda m, p, b: (403, {"detail": long_plain}),
         session="2026-12-24",
         strategy_ids=["s"],
     )
-    assert len(plain_truncated["reason"]) == 300
-    assert plain_truncated["reason"].endswith("...[truncated]")
+    assert plain_refusal["reason"] == f"evaluate_refused:403:{long_plain}"[:160]
+    assert len(plain_refusal["reason"]) == 160
+
+    long_code = "c" * 200
+    code_only_refusal = regime_consumer.observe_regime(
+        lambda m, p, b: (403, {"detail": {"code": long_code}}),
+        session="2026-12-24",
+        strategy_ids=["s"],
+    )
+    assert code_only_refusal["reason"] == f"evaluate_refused:403:{long_code}"[:160]
+    assert len(code_only_refusal["reason"]) == 160
 
 
 def test_observe_regime_refusal_never_leaks_url_token_or_secrets():
@@ -2395,7 +2432,9 @@ def test_observe_regime_refusal_never_leaks_url_token_or_secrets():
                 "detail": {
                     "code": "session_data_incomplete",
                     "detail": (
-                        f"url=https://secret.example/path?k=1 Bearer EMBED_BEARER {jwt} api_key=EMBED_KEY token=EMBED_TOK"
+                        f"url=https://secret.example/path?k=1 Bearer EMBED_BEARER {jwt} "
+                        "api_key=EMBED_KEY token=EMBED_TOK token:EMBED_COLON_TOK "
+                        "Authorization: Token EMBED_AUTH_TOK"
                     ),
                 }
             },
@@ -2404,7 +2443,16 @@ def test_observe_regime_refusal_never_leaks_url_token_or_secrets():
         strategy_ids=["s"],
     )
     assert "[redacted]" in embedded["reason"]
-    for secret in ("secret.example", "https://", "EMBED_BEARER", "TOPSECRET_JWT", "EMBED_KEY", "EMBED_TOK"):
+    for secret in (
+        "secret.example",
+        "https://",
+        "EMBED_BEARER",
+        "TOPSECRET_JWT",
+        "EMBED_KEY",
+        "EMBED_TOK",
+        "EMBED_COLON_TOK",
+        "EMBED_AUTH_TOK",
+    ):
         assert secret not in embedded["reason"]
 
     quoted = regime_consumer.observe_regime(
