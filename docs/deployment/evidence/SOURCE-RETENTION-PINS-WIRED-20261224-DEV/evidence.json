@@ -1,0 +1,45 @@
+{
+  "task_id": "DEV-FIX-0826100564D634C8",
+  "development_for": "SOURCE-RETENTION-PINS-WIRED-20261224",
+  "problem": "reassigned-blocker-scope-request",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_sha": "17d60528d498c16e3cacfcfe4da64309b2dcfd48",
+  "tested_code_sha": "0a2b80f3fc576c707202e6b680cbd275b5fea4b3",
+  "prior_fix_check": "origin/dev at base_sha, including PR 9225, has no equivalent change in _scope_request.",
+  "change": {
+    "file": ".orchestrator/rewrite/dev_plan.py",
+    "function": "_scope_request_generation",
+    "rule": "A request whose author is not the current owner is accepted only when canonical task_reassigned events at or after its created_at lead from the author to the current owner and reviewer, one generation at a time, ending at the current generation. A structured request must also start the chain at its own task_generation. A request by the current owner is checked as before.",
+    "not_changed": "All other waits, reserved keys, blocker kinds, path rules, prerequisites and writer checks."
+  },
+  "verification": {
+    "reproduction_on_unchanged_dev_plan": "New test file against origin/dev 9e7f268236 before the fix: 4 failed (all acceptance cases), 17 passed (refusals). Refusal repeated three times on the same board is covered by test_refusal_persists_without_audit.",
+    "without_adapter": "test_dev_plan.py and test_scope_request_reassigned.py: 619 passed, 35 skipped.",
+    "with_installed_adapter_copy": "643 passed, 5 failed, 6 skipped. origin/dev base_sha with the same adapter copy: 622 passed, 6 skipped and the same 5 test_external_board_* failures.",
+    "ci_coverage_gap": "No workflow under .github names test_dev_plan.py or the new test file, so required CI does not execute these regressions. The reviewer should run them."
+  },
+  "original_card_resume": {
+    "this_change_is_sufficient": false,
+    "rejection_outside_repository": {
+      "location": "~/.local/share/development-supervisor/active/plan.py, check_dev_resume (line 325, refusal at line 359)",
+      "sha256": "f56adfdc19a3cd1cd0362631ef59016982842b3676010007752524d64275cee6",
+      "condition": "Every open blocker must have owner equal to the current task owner and task_generation equal to the current generation.",
+      "observed": "Read-only probe with the current card row and its open blocker (author Claude, owner Claude2): 'need current owner evidence, no operator decision or hosted wait'.",
+      "gap": "The adapter needs the same audited-reassignment rule. It runs before any native editor call."
+    },
+    "native_path_not_reached": {
+      "location": "~/.local/share/development-supervisor/active/board.py, revision routing to extend_returned_scope",
+      "sha256": "2273b3035499509c2821dba65fdb77de358c0ae749b7a3a080cfa59cb9fdb652",
+      "detail": "The original card carries a returned review bridge (decision reopen, PR 9222). The adapter routes it to extend_returned_scope, which does not call _scope_request. A direct apply_dev_plan with resolve_scope refuses that bridge in _validate_anchor_pr_bridge."
+    },
+    "current_owner_evidence": "blocked allows only the block and reopen transitions. A second blocker from the current owner would leave two open blockers, which both layers refuse. The probe shows that once the owner check is satisfied the adapter next asks for a cleared entry for each blocker, supplied by the coordinator.",
+    "resume_point": "After the adapter accepts audited reassignment: include docs/operations/storage-manifest.json with resume and cleared, then continue branch task/SOURCE-RETENTION-PINS-WIRED-20261224 and PR 9222."
+  },
+  "follow_up_not_in_scope": [
+    "Installed adapter change in plan.py check_dev_resume.",
+    "docs/operations/supervisor-dev-plan.md does not yet describe the reassignment rule; it is outside this task's artifacts."
+  ],
+  "activation": "Source and tests only. Runtime promotion is a separate step.",
+  "manifest_sync_required": false
+}

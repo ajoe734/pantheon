@@ -926,6 +926,35 @@ def _delivered_scope(api, live, state, task, paths):
     return found
 
 
+def _scope_request_generation(api, task, issue):
+    """Return the generation an open request must carry to speak for the current owner.
+
+    A request from an earlier owner counts only when canonical reassignment
+    events carry its author, one generation at a time, to the present row.
+    """
+    gen = api.task_assignment_generation(task)
+    if issue["owner"] == task["owner"]:
+        return gen
+    asked = issue.get("task_generation")
+    refusal = "not the current owner's scope request"
+    created = api._parse_utc_timestamp(issue.get("created_at"))
+    _require(created and (asked is None or type(asked) is int), refusal)
+    audited = api._audited_reassignment_events(
+        task["id"], source="Dev scope request reassignment evidence",
+        unavailable_message="scope request reassignment audit is unavailable")
+    hops = sorted((e for at, e in audited if at >= created),
+                  key=lambda e: e.get("generation") or 0)
+    owner, cursor, reviewer = issue["owner"], asked, None
+    for hop in hops:
+        old = hop.get("old_generation")
+        _require(type(old) is int and hop["old_owner"] == owner
+                 and (cursor is None or old == cursor)
+                 and (reviewer is None or hop["old_reviewer"] == reviewer), refusal)
+        owner, reviewer, cursor = hop["new_owner"], hop["new_reviewer"], hop["generation"]
+    _require(hops and owner == task["owner"] and reviewer == task["reviewer"] and cursor == gen, refusal)
+    return gen if asked is None else asked
+
+
 def _scope_request(api, live, state, task, added, delivered=()):
     """A worker can ask for an engineering file. It cannot release anyone else's wait."""
     key = task["id"]
@@ -937,12 +966,13 @@ def _scope_request(api, live, state, task, added, delivered=()):
              and not str(task.get("next", "")).startswith(api.REVIEWER_AUTHORED_HEAD + ":"),
              "not a standalone engineering wait")
     issue = opened[0]
-    gen = api.task_assignment_generation(task)
-    _require(issue["status"] == "open" and issue["owner"] == task["owner"]
+    _require(issue["status"] == "open"
              and issue["waiting_for"] == task["waiting_for"] and issue.get("created_at")
-             and issue.get("task_generation", gen) == gen and not issue.get("blocker_kind")
+             and not issue.get("blocker_kind")
              and not issue.get("kind") and not issue.get("dependency_id")
              and not any(issue.get(k) for k in _RESERVED), "not the current owner's scope request")
+    gen = _scope_request_generation(api, task, issue)
+    _require(issue.get("task_generation", gen) == gen, "not the current owner's scope request")
     repo_id = _strict_task_repo_id(api, live, task)
     is_fe = _is_execute_plans(repo_id)
     requested = issue.get("requested_artifacts")
