@@ -1,0 +1,125 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113",
+  "owner": "Human/Ops",
+  "reviewer": "Antigravity2",
+  "kind": "hosted read-only acceptance observation",
+  "verdict": "pass_with_operator_exceptions",
+  "release_identity": {
+    "bff": "69b8c3dcfbcaf18161594e3bfcbd8e88913f89c3",
+    "frontend": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+    "read_at": "2026-12-24T01:32Z to 01:36Z"
+  },
+  "operator_decision": {
+    "decided_by": "operator",
+    "decided_on": "2026-12-24",
+    "where": "operator conversation; the operator answered \"都同意\" to three listed decisions",
+    "decision": "Close this card on the present state: the 48 hour window was missed and cannot be repeated; YouTube is now offered by the collector host instead of being refused."
+  },
+  "acceptance": {
+    "ac1_institutional_flow_every_trading_day": {
+      "result": "coverage met; 48 hour window missed (operator exception)",
+      "sessions": 516,
+      "first": "2024-11-11",
+      "last": "2026-12-23",
+      "missing_against_daily_bars": [],
+      "window": "First successful Root with the throughput change: 43665112192 (switch 2026-11-15T02:58:22Z). 48 hours later 11 of 488 sessions had a confirmed receipt; the rest arrived later. This part of the criterion was not met and is not claimed."
+    },
+    "ac2_daily_price_coverage": {
+      "result": "coverage met; 48 hour window not re-measured (same operator exception)",
+      "symbol_days": {
+        "2330": 516,
+        "3105": 516
+      },
+      "required": 480,
+      "missing": {
+        "2330": [],
+        "3105": []
+      },
+      "read_at": "2026-12-24T01:35:01.520075+00:00",
+      "same_day_completeness": {
+        "basis": "The afternoon refresh preflight found the close of the same Taipei date already stored: session_date equals taipei_date with reason already_fresh",
+        "samples": [
+          {
+            "checked_at": "2026-12-21T07:41:53Z",
+            "session_date": "2026-12-21",
+            "github_run": 50753185043
+          },
+          {
+            "checked_at": "2026-12-22T07:41:10Z",
+            "session_date": "2026-12-22",
+            "github_run": 51002438264
+          },
+          {
+            "checked_at": "2026-12-23T07:02:53Z",
+            "session_date": "2026-12-23",
+            "github_run": 51268058873
+          }
+        ],
+        "instruments_per_session_last_10": {
+          "2026-12-10": 15198,
+          "2026-12-11": 15141,
+          "2026-12-14": 15168,
+          "2026-12-15": 15199,
+          "2026-12-16": 15161,
+          "2026-12-17": 15167,
+          "2026-12-18": 15078,
+          "2026-12-21": 15095,
+          "2026-12-22": 15175,
+          "2026-12-23": 15223
+        },
+        "limit": "Three sessions are shown. The logs of 2026-12-14 to 2026-12-17 carry no such line, so they are not used."
+      }
+    },
+    "ac3_offering_and_dlq": {
+      "result": "met for DGBAS and DBnomics; YouTube changed (operator exception)",
+      "read_at": "2026-12-24T01:35:33Z",
+      "collector-tw-macro-dgbas": {
+        "offered": false,
+        "reason": "www.stat.gov.tw answers 403 with a Cloudflare \"Just a moment\" challenge to non-browser clients (captured 2026-11-10); policy forbids challenge bypass. Re-enable only with a documented open-data endpoint (data.gov.tw).",
+        "last_dlq_entry": "2026-11-13",
+        "dlq_total": 12
+      },
+      "collector-youtube-finance": {
+        "offered": true,
+        "reason": null,
+        "last_dlq_entry": "2026-12-01",
+        "dlq_total": 1257,
+        "days_with_records_in_a_row": [
+          23,
+          "2026-12-01",
+          "2026-12-23"
+        ],
+        "note": "1247 of the entries were written from 2026-11-21 to 2026-12-01, so \"adds no new DLQ entries\" did not hold in that time. No entry since 2026-12-02; the source has delivered records every day from 2026-12-01."
+      },
+      "collector-macro-dbnomics": {
+        "offered": true,
+        "reason": null,
+        "days_with_records_in_a_row": [
+          12,
+          "2026-12-12",
+          "2026-12-23"
+        ],
+        "collector_macro_series_files": 8652
+      }
+    },
+    "ac4_recorded_here": {
+      "result": "met"
+    }
+  },
+  "residual_findings": [
+    "Partition file times of daily_bars show the last rewrite and not the first arrival, so they are not used as same-day evidence.",
+    "0050 has no bars for 2025-06-11 to 2025-06-17 (trading halt for the split); it is outside this card."
+  ],
+  "raw_reports": {
+    "location": "development host ~/claude-evidence/stuck-acceptance-20261224/raw/",
+    "sha256": {
+      "collector_offering_20261224.json": "d5a5c47fb70a71565deb82b5f032b0ff75f2146673f25f1676c5e3460b76077e",
+      "daily_bar_coverage_20261224.json": "afbd5077baf415abc8e0bac22f70387309ea7b1275432ba16bc1b2a044b4ffc6",
+      "collector_state_20261224.txt": "51f91d40ae22e89598af2913e2fe050c65e10dfe4b42cd36263e24b28a711cd2",
+      "partition_times_and_dlq_20261224.txt": "506669511ec389703822c2ad9e1a3ceb15c1911188d162111516a8e180c9f4b0",
+      "source_record_streaks_20261224.txt": "84947c346ca372b73636a2775c660835b6d3c7831ab1d8709a5ba90d925258a4"
+    }
+  },
+  "method": "Read-only python on stdin through docker exec in the served source-ingest container and downloaded GitHub Actions logs. No write, no backfill, no upstream request. No credential or host address is recorded."
+}
