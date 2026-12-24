@@ -192,3 +192,96 @@ def test_lesson_candidate_schema_negative_cases() -> None:
     with pytest.raises(jsonschema.ValidationError) as exc_info:
         jsonschema.validate(instance=invalid_lesson, schema=schema)
     assert "proposed_change" in str(exc_info.value)
+
+
+REAL_HOSTED_FREE_TEXT_SCOPES = (
+    "Paper-trade performance attribution",
+    "Scheduled paper-trade review",
+    "Runtime reconciliation",
+    "Paper-trade evidence",
+    "pre-trade governance",
+    "position sizing",
+    "post-trade telemetry",
+    "exit attribution",
+    "scheduled_pattern/exit auditability",
+)
+
+
+def test_reflection_schema_keeps_plain_string_scope_for_legacy_rows_and_documents_labels() -> None:
+    from services.persona.trade_reflection_pipeline import LESSON_SCOPE_LABELS
+
+    schema = load_schema(REFLECTION_SCHEMA_PATH)
+    scope_prop = schema["properties"]["lesson_candidates"]["items"]["properties"]["scope"]
+    assert scope_prop["type"] == "string"
+    assert "enum" not in scope_prop
+    for label in LESSON_SCOPE_LABELS:
+        assert label in scope_prop["description"]
+    proposed_change_prop = schema["properties"]["lesson_candidates"]["items"]["properties"]["proposed_change"]
+    assert "scope" in proposed_change_prop["description"]
+
+
+@pytest.mark.parametrize("legacy_scope", REAL_HOSTED_FREE_TEXT_SCOPES)
+def test_stored_reflection_and_candidate_accept_real_hosted_free_text_scopes(legacy_scope: str) -> None:
+    if jsonschema is None:
+        pytest.skip("jsonschema library not available")
+    reflection_schema = load_schema(REFLECTION_SCHEMA_PATH)
+    lesson_schema = load_schema(LESSON_SCHEMA_PATH)
+    episode_id = str(uuid.uuid4())
+    reflection_id = str(uuid.uuid4())
+    candidate_id = str(uuid.uuid4())
+    reflection = {
+        "reflection_id": reflection_id,
+        "trade_episode_id": episode_id,
+        "persona_id": "persona-macro",
+        "reflection_version": 1,
+        "trigger": "scheduled_pattern",
+        "facts_snapshot_ref": "facts://sha256/legacy",
+        "facts_snapshot_hash": "sha256:legacy",
+        "expected_vs_actual": {
+            "thesis": "matched",
+            "entry_quality": "good",
+            "exit_quality": "fair",
+            "sizing": None,
+            "timing": None,
+            "risk_adherence": None,
+        },
+        "counterfactuals": [],
+        "attribution": "process",
+        "mistakes": [],
+        "what_worked": [],
+        "unknowns": [],
+        "followups": [],
+        "lesson_candidates": [
+            {
+                "lesson_candidate_id": candidate_id,
+                "scope": legacy_scope,
+                "proposed_change": "Review legacy pattern note",
+                "supporting_episode_ids": [episode_id],
+                "confidence": 0.7,
+                "expiry": "2026-12-16T00:00:00Z",
+            }
+        ],
+        "model": "openclaw-structured-v1",
+        "provider": "openclaw",
+        "prompt_template": "persona-trade-reflection-v1",
+        "version": "1.0.0",
+        "generated_at": "2026-11-16T00:00:00Z",
+        "evidence_coverage": "complete",
+        "review_state": "proposed",
+    }
+    candidate = {
+        "lesson_candidate_id": candidate_id,
+        "reflection_id": reflection_id,
+        "trade_episode_ids": [episode_id],
+        "persona_id": "persona-macro",
+        "scope": legacy_scope,
+        "proposed_change": "Review legacy pattern note",
+        "confidence": 0.7,
+        "review_state": "proposed",
+        "created_at": "2026-11-16T00:00:00Z",
+        "updated_at": "2026-11-16T00:00:00Z",
+        "expiry": "2026-12-16T00:00:00Z",
+        "reflection_version": "v1",
+    }
+    jsonschema.validate(instance=reflection, schema=reflection_schema)
+    jsonschema.validate(instance=candidate, schema=lesson_schema)

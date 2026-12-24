@@ -1,0 +1,47 @@
+{
+  "task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-3",
+  "parent_task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_date": "2026-12-24",
+  "resume_point": "The parent task takes the merged dev version and keeps: hosted readback, the over-cap red finding in the daily report, age-based removal of orphan trajectories, and hosted acceptance.",
+  "builds_on": ["OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV (volume measurement)", "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-2 (pinned image facts)"],
+  "manifest_sync_required": false,
+  "change": {
+    "setting": "session.maintenance = {mode: enforce, pruneAfter: 30d, maxEntries: 500, resetArchiveRetention: 30d, maxDiskBytes: 768mb, highWaterBytes: 614mb}",
+    "applied_by": "scripts/openclaw-configure-shared-model-pool.sh on every configure/deploy; written before config validate and gateway restart, read back after restart",
+    "unchanged_from_default": "mode, pruneAfter, maxEntries, resetArchiveRetention are the release defaults, now explicit. maxDiskBytes and highWaterBytes are new."
+  },
+  "single_global_byte_value": {
+    "gap": "The pinned release has one session.maintenance for all agents. A different byte cap per directory family is not possible by configuration.",
+    "handling": "One 768 MB per directory cap, sized for structured-extraction. Every family's manifest entry states that cap and its own read size. Theoretical total for about 20 directories is about 15 GB; dev disk had 64 GB free on 2026-12-22."
+  },
+  "cap_basis": {
+    "resubmission_after_79724d8fa8": "The gateway's reasoning-only resubmissions stay in the same run and session, so they never created an extra session per call (before or after). The merge raises the card output limit from 3072 to 6144, which is expected to remove the trigger and reduce ledger retries (each retry is a new session), and a turn with no answer is now a typed failure.",
+    "estimated_rate": "structured-extraction 150-500 sessions a day (archives created per day read 2026-12-16..23; L2 daily call cap 400 plus monitor-agent at most 96). Not measured after 79724d8fa8.",
+    "estimated_live_set": "550 entries x about 655 KB (516 live on 2026-12-23: 119 MB transcripts + 215 MB trajectories) = about 360 MB, under highWaterBytes 614 MB. Longer answers under the 6144 limit may raise it. Estimate.",
+    "estimated_steady_state": "structured-extraction stays between about 614 and 768 MB. About 250 MB is left for archives, so at 500 a day and about 38 KB each they are kept about 13 days, less than the 30 day age limit."
+  },
+  "what_is_removed": {
+    "over_budget_order": "unreferenced prompt blobs; then archives, stale store temp files and transcript/trajectory files no entry references, oldest mtime first; then the oldest entries, only if still above highWaterBytes",
+    "protected": "sessions.json and the transcript, trajectory and pointer of every entry that remains",
+    "first_hosted_run_estimate": "structured-extraction (812 MB on 2026-12-23) is over the cap, so its first write removes about 200 MB of the oldest archives. main (381 MB) and memory-index (136 MB) are under it and lose nothing to the byte budget."
+  },
+  "not_covered": [
+    "main orphan trajectories (749 files, 167 MB) are bounded by the byte cap only and are not removed by age. Removal by age needs openclaw sessions cleanup --enforce on a start or deploy path; left to the parent task.",
+    "A directory whose agent stops writing is not cleaned.",
+    "The byte budget has no age floor for unreferenced files; a file being created before its entry is saved, in a directory already over budget, was not tested.",
+    "If the live set alone passes 614 MB (mean above about 1.1 MB per session), the oldest entries are evicted, including main conversation sessions that are not group or thread sessions.",
+    "The research-child manifest entry still says no byte budget is set; it was left unchanged as the parent card requires. The global maxDiskBytes now applies to those directories too.",
+    "The hosted image is built FROM the 2026.7.1 tag; its base digest was not compared with the digest tested here.",
+    "No over-cap red finding was added to the daily measurement (file not in this card's scope).",
+    "No VM, SSH or hosted read. Hosted acceptance stays with the parent task."
+  ],
+  "verification": [
+    {"command": "python -m pytest -q scripts/test_openclaw_shared_model_pool_contract.py", "result": "34 passed, 0 skipped, including a run of the pinned image's session store (--network none) with over-budget structured-extraction and main directories"},
+    {"command": "python3 scripts/check_storage_manifest.py", "result": "passed, no failures"},
+    {"command": "python3 -m unittest scripts.test_check_storage_manifest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow", "result": "exit 0"},
+    {"command": "pinned image: openclaw config set --batch-json <script batch>; config get session.maintenance; config validate", "result": "value read back unchanged; Config valid"}
+  ],
+  "ci_note": "No workflow in .github/workflows names scripts/test_openclaw_shared_model_pool_contract.py, so branch CI does not run it. The reviewer should run it."
+}
