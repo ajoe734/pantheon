@@ -115,3 +115,390 @@ def test_defaults_are_the_design_values_and_proposals_are_listed():
     assert c.trend_states == 3 and c.risk_appetite_states == 2
     assert any("max_switches_per_year" in p for p in F.PROPOSALS)
     assert c.to_dict()["half_life_sessions"] == {"short": 10, "medium": 60}
+
+
+# -- physical dataset resolution, NDC filtering, TAIFEX dedup, withheld flow/margin ----------------
+
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+HOSTED_PHYSICAL_DIRS = (
+    "tw_index_daily",
+    "tw_market_breadth_daily",
+    "tw_institutional_flow",
+    "tw_margin_short_balance",
+    "taifex_futures_chip",
+    "taifex_options_chip",
+    "tw_macro_series",
+)
+
+
+def _write_jsonl(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+
+
+def _wrap(dataset: str, row: dict, *, available_time: str | None = None, ingest_time: str | None = None) -> dict:
+    meta = {
+        "dataset": dataset,
+        "normalized_dataset": dataset,
+        "available_time": available_time or row.get("available_time"),
+        "ingest_time": ingest_time or row.get("ingest_time"),
+        "normalized_row": row,
+    }
+    return {"source_id": "test-source", "connector_id": "test-conn", "dataset": dataset, "metadata": meta}
+
+
+def _taifex_futures_session_rows(day: str, *, ingest_time: str, available_time: str, net_offset: int = 0) -> list[dict]:
+    """Real TaifexDerivativesChipAdapter row shape for all 6 TX/MTX investor cells."""
+    from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+
+    participants = ("外資及陸資", "投信", "自營商")
+    payload = []
+    for c_idx, contract in enumerate(("TX", "MTX")):
+        for p_idx, p in enumerate(participants):
+            net = (c_idx + 1) * 1000 + (p_idx + 1) * 100 + net_offset
+            payload.append({
+                "Date": day.replace("-", ""),
+                "ContractCode": contract,
+                "Identity": p,
+                "TradingVolume(Long)": "10",
+                "TradingVolume(Short)": "5",
+                "TradingVolume(Net)": "5",
+                "OpenInterest(Long)": str(max(net, 0) + 1000),
+                "OpenInterest(Short)": str(max(-net, 0) + 1000),
+                "OpenInterest(Net)": str(net),
+                "available_time": available_time,
+                "ingest_time": ingest_time,
+            })
+    return list(TaifexDerivativesChipAdapter().normalized_rows_from_payload(
+        payload, dataset="taifex_futures_chip", contracts=["TX", "MTX"],
+    ))
+
+
+def _taifex_options_session_row(day: str, *, ingest_time: str, available_time: str,
+                                vol_ratio: str = "98.66", oi_ratio: str = "57.75") -> dict:
+    """Real TaifexDerivativesChipAdapter row shape for TXO put/call."""
+    from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+
+    payload = [{
+        "Date": day.replace("-", ""),
+        "ContractCode": "TXO",
+        "CallVolume": "10000",
+        "PutVolume": "9866",
+        "PutCallVolumeRatio%": vol_ratio,
+        "CallOI": "20000",
+        "PutOI": "11550",
+        "PutCallOIRatio%": oi_ratio,
+        "available_time": available_time,
+        "ingest_time": ingest_time,
+    }]
+    return TaifexDerivativesChipAdapter().normalized_rows_from_payload(
+        payload, dataset="taifex_options_chip", contracts=["TXO"],
+    )[0]
+
+
+def _macro_series_records() -> list[dict]:
+    """Real macro_feature_rows output spanning NDC (3 series), CBC, and DGBAS."""
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import macro_feature_rows
+
+    source_records = [
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r1", trace_id="t1",
+            metadata={
+                "series_id": "NDC:6099:MONITORING_SCORE",
+                "period_end": "2026-08",
+                "value": 34,
+                "metrics": {"leading_index": 101.2, "coincident_index": 99.5},
+                "available_time": "2026-09-28T08:00:00Z",
+                "ingest_time": "2026-09-28T08:00:00Z",
+            },
+        ),
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r2", trace_id="t2",
+            metadata={
+                "series_id": "NDC:6099:MONITORING_SCORE",
+                "period_end": "2026-09",
+                "value": 36,
+                "metrics": {"leading_index": 102.0, "coincident_index": 100.1},
+                "available_time": "2026-10-29T08:00:00Z",
+                "ingest_time": "2026-10-29T08:00:00Z",
+            },
+        ),
+        SourceRecord(
+            source_id="collector-tw-macro-cbc", connector_id="c-cbc", source_type="macro", title="cbc",
+            content_ref="r3", trace_id="t3",
+            metadata={
+                "series_id": "CBC:BP01D01:01",
+                "period_end": "2026-09-30",
+                "value": 31.85,
+                "available_time": "2026-10-01T08:00:00Z",
+                "ingest_time": "2026-10-01T08:00:00Z",
+            },
+        ),
+        SourceRecord(
+            source_id="collector-tw-macro-dgbas", connector_id="c-dgbas", source_type="macro", title="dgbas",
+            content_ref="r4", trace_id="t4",
+            metadata={
+                "series_id": "DGBAS_CPI_TOTAL",
+                "period_end": "2026-09",
+                "value": 106.1,
+                "metrics": {"yoy_pct": 1.8},
+                "available_time": "2026-10-10T08:00:00Z",
+                "ingest_time": "2026-10-10T08:00:00Z",
+            },
+        ),
+    ]
+    rows, rejected = macro_feature_rows(source_records)
+    assert not rejected
+    return list(rows)
+
+
+def test_hosted_physical_directories_resolve_through_catalogue_mapping(tmp_path):
+    from services.source_ingestion.feature_catalogue import normalized_dataset_for
+    from services.source_ingestion.market_data_storage import normalized_dataset_base
+
+    root = tmp_path / "market_data_store"
+    for d in HOSTED_PHYSICAL_DIRS:
+        (root / "normalized" / d).mkdir(parents=True)
+
+    # Passing catalogue names directly misses the exact five aliased inputs.
+    direct_missing = [d for d in F.REGIME_INPUT_DATASETS if not normalized_dataset_base(root, d).is_dir()]
+    assert direct_missing == [
+        "tw_market_institutional_flows",
+        "tw_market_margin_balances",
+        "taifex_market_positions",
+        "taifex_market_put_call",
+        "tw_macro_ndc",
+    ]
+    # Resolving via the single catalogue mapping finds all seven hosted directories.
+    assert F.missing_input_datasets(root) == []
+
+    # Removing any physical directory still reports the corresponding catalogue name as missing.
+    for dataset in F.REGIME_INPUT_DATASETS:
+        physical = root / "normalized" / normalized_dataset_for(dataset)
+        physical.rmdir()
+        assert F.missing_input_datasets(root) == [dataset]
+        physical.mkdir()
+
+
+def test_macro_ndc_reads_only_three_ndc_series_from_tw_macro_series_pit(tmp_path):
+    root = tmp_path / "market_data_store"
+    rows = _macro_series_records()
+    _write_jsonl(
+        root / "normalized" / "tw_macro_series" / "date=2026-10-29" / "run-1.jsonl",
+        [_wrap("tw_macro_series", r) for r in rows],
+    )
+    # Re-fetch of unchanged 2026-08 NDC rows at a later timestamp must keep the earlier available_time.
+    refetched = [
+        {**r, "available_time": "2026-12-24T08:00:00Z", "ingest_time": "2026-12-24T08:00:00Z"}
+        for r in rows if r["series_id"].startswith("ndc_") and r["event_time"] == "2026-08-31"
+    ]
+    _write_jsonl(
+        root / "normalized" / "tw_macro_series" / "date=2026-12-24" / "run-2.jsonl",
+        [_wrap("tw_macro_series", r) for r in refetched],
+    )
+    # Genuine revision of 2026-09 monitoring_score available only on 2026-12-28.
+    sept_score = next(r for r in rows if r["series_id"] == "ndc_monitoring_score" and r["event_time"] == "2026-09-30")
+    revision = {
+        **sept_score, "value": 38.0,
+        "available_time": "2026-12-28T08:00:00Z", "ingest_time": "2026-12-28T08:00:00Z",
+    }
+    _write_jsonl(
+        root / "normalized" / "tw_macro_series" / "date=2026-12-28" / "run-3.jsonl",
+        [_wrap("tw_macro_series", revision)],
+    )
+
+    obs, notes = F.load_governed_observations(root, decision_time="2026-12-23T10:00:00Z")
+    ndc_obs = [o for o in obs if o["dataset"] == "tw_macro_ndc"]
+    assert {o["entity"] for o in ndc_obs} == {"ndc_monitoring_score", "ndc_leading_index", "ndc_coincident_index"}
+    assert {o["field"] for o in ndc_obs} == {"monitoring_score", "leading_index", "coincident_index"}
+    assert not any(o["dataset"] in ("tw_macro_cbc", "tw_macro_dgbas") for o in obs)
+    # Unchanged re-fetch preserved the original 2026-09-28 available_time (floored to 18:00 Asia/Taipei = 10:00Z).
+    aug_score = next(o for o in ndc_obs if o["field"] == "monitoring_score" and o["event_time"] == "2026-08-31")
+    assert aug_score["available_time"] == "2026-09-28T10:00:00Z"
+    # Revision available on 2026-12-28 is invisible at 2026-12-23.
+    sept_at_23 = [o for o in ndc_obs if o["field"] == "monitoring_score" and o["event_time"] == "2026-09-30"]
+    assert [o["value"] for o in sept_at_23] == [36.0]
+    assert notes["tw_macro_ndc"]["rows"] == 10  # 6 initial NDC + 3 refetched + 1 revision (CBC/DGBAS skipped)
+
+    sessions, macro_inputs = F.build_macro_inputs(obs, decision_time="2026-12-23T10:00:00Z")
+    assert macro_inputs.available and len(sessions) == 1
+    assert sessions[-1].month == "2026-09" and sessions[-1].state == "expansion"
+
+    # At 2026-12-29 the revision is visible and replaces the earlier value.
+    obs_later, _ = F.load_governed_observations(root, decision_time="2026-12-29T10:00:00Z")
+    sessions_later, _ = F.build_macro_inputs(obs_later, decision_time="2026-12-29T10:00:00Z")
+    assert sessions_later[-1].monitoring_score == 38.0
+
+
+def test_taifex_deduplicates_per_entity_by_newest_available_ingest_time_and_withholds_conflicts(tmp_path):
+    root = tmp_path / "market_data_store"
+
+    # 2026-12-20: two versions of futures and options; newer ingest_time wins.
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-20" / "run-1.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
+            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z", net_offset=0)],
+    )
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-21" / "run-2.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
+            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z", net_offset=50)],
+    )
+    _write_jsonl(
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-20" / "run-1.jsonl",
+        [_wrap("taifex_options_chip", _taifex_options_session_row(
+            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z",
+            vol_ratio="90.00", oi_ratio="50.00"))],
+    )
+    _write_jsonl(
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-21" / "run-2.jsonl",
+        [_wrap("taifex_options_chip", _taifex_options_session_row(
+            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z",
+            vol_ratio="98.66", oi_ratio="57.75"))],
+    )
+
+    # 2026-12-22: identical duplicate at same ingest_time collapses and completes.
+    same_fut = _taifex_futures_session_rows(
+        "2026-12-22", ingest_time="2026-12-22T16:30:00Z", available_time="2026-12-22T16:30:00Z")
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-22" / "run-1.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in same_fut + same_fut],
+    )
+    same_opt = _taifex_options_session_row(
+        "2026-12-22", ingest_time="2026-12-22T16:30:00Z", available_time="2026-12-22T16:30:00Z",
+        vol_ratio="101.00", oi_ratio="62.00")
+    _write_jsonl(
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-22" / "run-1.jsonl",
+        [_wrap("taifex_options_chip", same_opt), _wrap("taifex_options_chip", same_opt)],
+    )
+
+    # 2026-12-23: conflicting values at the exact same ingest_time stay withheld.
+    fut_a = _taifex_futures_session_rows(
+        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z", net_offset=0)
+    fut_b = _taifex_futures_session_rows(
+        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z", net_offset=9)
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-23" / "run-1.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in fut_a + fut_b[:1]],
+    )
+    opt_a = _taifex_options_session_row(
+        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z",
+        vol_ratio="95.00", oi_ratio="55.00")
+    opt_b = _taifex_options_session_row(
+        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z",
+        vol_ratio="96.00", oi_ratio="55.00")
+    _write_jsonl(
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-23" / "run-1.jsonl",
+        [_wrap("taifex_options_chip", opt_a), _wrap("taifex_options_chip", opt_b)],
+    )
+
+    # 2026-12-19: incomplete futures session (5 of 6 cells) stays withheld.
+    _write_jsonl(
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-19" / "run-1.jsonl",
+        [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
+            "2026-12-19", ingest_time="2026-12-19T16:30:00Z", available_time="2026-12-19T16:30:00Z")[:-1]],
+    )
+
+    # At an earlier decision time (2026-12-20T20:00:00Z) the older version of 2026-12-20 is kept.
+    obs_early, _ = F.load_governed_observations(root, decision_time="2026-12-20T20:00:00Z")
+    early_fut = {o["field"]: o["value"] for o in obs_early
+                 if o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-20"}
+    early_opt = {o["field"]: o["value"] for o in obs_early
+                 if o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-20"}
+    assert early_fut["tx_foreign_net_open_interest"] == 1100.0
+    assert early_opt == {"volume_ratio": 90.0, "open_interest_ratio": 50.0}
+
+    # At 2026-12-24 the corrected 2026-12-20 wins, 2026-12-22 collapses, 2026-12-23 conflicts and 2026-12-19 stay withheld.
+    obs_late, notes = F.load_governed_observations(root, decision_time="2026-12-24T00:00:00Z")
+    late_fut_20 = {o["field"]: o["value"] for o in obs_late
+                   if o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-20"}
+    late_opt_20 = {o["field"]: o["value"] for o in obs_late
+                   if o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-20"}
+    assert late_fut_20["tx_foreign_net_open_interest"] == 1150.0
+    assert late_opt_20 == {"volume_ratio": 98.66, "open_interest_ratio": 57.75}
+    assert any(o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-22" for o in obs_late)
+    assert any(o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-22" for o in obs_late)
+    assert notes["taifex_market_positions"]["withheld"]["2026-12-23"] == "duplicate_entity_rows"
+    assert notes["taifex_market_positions"]["withheld"]["2026-12-19"] == "incomplete_governed_entity_set"
+    assert notes["taifex_market_put_call"]["withheld"]["2026-12-23"] == "incomplete_or_duplicate_txo_market_row"
+
+
+def test_flow_and_margin_files_are_never_opened_and_recorded_withheld(tmp_path, monkeypatch):
+    root = tmp_path / "market_data_store"
+    for d in HOSTED_PHYSICAL_DIRS:
+        (root / "normalized" / d).mkdir(parents=True)
+    for tree in ("normalized", "keyed"):
+        for physical in ("tw_institutional_flow", "tw_margin_short_balance"):
+            poison = root / tree / physical / "date=2026-12-23" / "poison.jsonl"
+            poison.parent.mkdir(parents=True, exist_ok=True)
+            poison.write_text("{not valid json", encoding="utf-8")
+
+    real_open = Path.open
+    opened: list[str] = []
+
+    def spy_open(self, *args, **kwargs):
+        text = str(self)
+        opened.append(text)
+        if "tw_institutional_flow" in text or "tw_margin_short_balance" in text:
+            raise AssertionError(f"must never open flow/margin file: {text}")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+    obs, notes = F.load_governed_observations(root)
+    assert not any("tw_institutional_flow" in p or "tw_margin_short_balance" in p for p in opened)
+    for ds in ("tw_market_institutional_flows", "tw_market_margin_balances"):
+        assert notes[ds]["status"] == "withheld"
+        assert notes[ds]["reason"] == "full_market_session_rule_not_defined"
+        assert notes[ds]["rows"] == 0 and notes[ds]["observations"] == 0
+    assert not any(o["dataset"] in ("tw_market_institutional_flows", "tw_market_margin_balances") for o in obs)
+    risk = F.build_risk_appetite_inputs(OBS, decision_time=DECISION_TIME, horizon="short", config=CONFIG)
+    assert risk.available
+    risk_no_flow = F.build_risk_appetite_inputs(
+        _without("tw_market_institutional_flows"), decision_time=DECISION_TIME, horizon="short", config=CONFIG)
+    assert not risk_no_flow.available and "tw_market_institutional_flows" in risk_no_flow.reason
+
+
+def test_unchanged_invariants_and_fit_identity():
+    import inspect
+    from services.source_ingestion.feature_catalogue import market_chip_observations
+
+    assert F.RegimeConfig().min_input_sessions == 500
+    assert inspect.signature(market_chip_observations).parameters["record_cap"].default == 500
+    assert len(F.RISK_APPETITE_INPUTS) == 6
+    base_obs = [o for o in OBS if o["dataset"] not in ("tw_macro_ndc", "taifex_market_positions", "taifex_market_put_call")]
+    for axis in ("volatility", "trend"):
+        before = F.BUILDERS[axis](base_obs, decision_time=DECISION_TIME, horizon="short", config=CONFIG)
+        after = F.BUILDERS[axis](OBS, decision_time=DECISION_TIME, horizon="short", config=CONFIG)
+        assert before.input_refs == after.input_refs
+        pd.testing.assert_frame_equal(before.frame, after.frame)
+
+
+def test_tw_index_daily_counts_all_rows_but_emits_only_taiex_close(tmp_path):
+    root = tmp_path / "market_data_store"
+    rows = [
+        {
+            "dataset": "tw_index_daily", "date": "2026-12-23", "series_id": F.TAIEX_ENTITY,
+            "close": 23000.0, "open": 22950.0, "high": 23050.0, "low": 22900.0,
+            "available_time": "2026-12-23T12:20:00Z", "ingest_time": "2026-12-23T12:20:00Z",
+        },
+        {
+            "dataset": "tw_index_daily", "date": "2026-12-23", "series_id": "電子類指數",
+            "close": 1200.0, "open": 1190.0,
+            "available_time": "2026-12-23T12:20:00Z", "ingest_time": "2026-12-23T12:20:00Z",
+        },
+    ]
+    _write_jsonl(
+        root / "normalized" / "tw_index_daily" / "date=2026-12-23" / "run-1.jsonl",
+        [_wrap("tw_index_daily", r) for r in rows],
+    )
+    obs, notes = F.load_governed_observations(root, decision_time="2026-12-24T10:00:00Z")
+    assert notes["tw_index_daily"]["rows"] == 2
+    assert notes["tw_index_daily"]["observations"] == 1
+    assert [(o["dataset"], o["entity"], o["field"], o["value"]) for o in obs] == [
+        ("tw_index_daily", F.TAIEX_ENTITY, "close", 23000.0)
+    ]

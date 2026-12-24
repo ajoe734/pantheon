@@ -49,7 +49,7 @@ def _store_root() -> str:
     return os.environ.get(STORE_ROOT_ENV) or DEFAULT_STORE_ROOT
 
 
-def _observations_loader():
+def _observations_loader(decision_time: Any = None):
     def load():
         from pathlib import Path
 
@@ -61,9 +61,12 @@ def _observations_loader():
         missing = missing_input_datasets(root)
         if missing:
             raise EvaluationRefused("session_data_incomplete", "missing_datasets:" + ",".join(missing))
-        return load_governed_observations(root)[0]
+        return load_governed_observations(root, decision_time=decision_time)[0]
 
     return load
+
+
+_DEFAULT_OBSERVATIONS_LOADER = _observations_loader
 
 
 def _preflight_observations(body: "EvaluateRequest", now: str) -> tuple[list, str]:
@@ -80,7 +83,11 @@ def _preflight_observations(body: "EvaluateRequest", now: str) -> tuple[list, st
         raise EvaluationRefused("unsupported_market", body.market)
     if not SESSION_RE.match(body.session):
         raise EvaluationRefused("invalid_session", body.session)
-    observations = _observations_loader()()
+    if _observations_loader is _DEFAULT_OBSERVATIONS_LOADER:
+        decision_time = now if body.latest_complete_session else body.session
+        observations = _observations_loader(decision_time)()
+    else:
+        observations = _observations_loader()()
     if body.latest_complete_session:
         observations = visible_at(observations, now)
         return observations, latest_complete_session(observations, body.session, now=now)

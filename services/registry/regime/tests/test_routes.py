@@ -310,18 +310,148 @@ def test_default_root_is_the_market_data_store_and_matches_compose_and_contract(
 def test_reader_follows_source_ingest_run_file_and_keyed_trees(tmp_path, monkeypatch):
     from services.research.regime.features import REGIME_INPUT_DATASETS, missing_input_datasets
     from services.source_ingestion.daily_bars_store import KEYED_DATASETS
+    from services.source_ingestion.feature_catalogue import normalized_dataset_for
 
     root = tmp_path / "market_data_store"
     assert missing_input_datasets(root) == list(REGIME_INPUT_DATASETS)
     for d in REGIME_INPUT_DATASETS:
-        (root / "normalized" / d).mkdir(parents=True)
+        (root / "normalized" / normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
     assert missing_input_datasets(root) == []
     monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
-    keyed = [d for d in REGIME_INPUT_DATASETS if d in KEYED_DATASETS]
+    keyed = [d for d in REGIME_INPUT_DATASETS if normalized_dataset_for(d) in KEYED_DATASETS]
     assert keyed and set(missing_input_datasets(root)) == set(keyed)
     for d in keyed:
-        (root / "keyed" / d).mkdir(parents=True)
+        (root / "keyed" / normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
     assert missing_input_datasets(root) == []
+
+
+def test_evaluate_succeeds_over_hosted_physical_store_and_409s_on_absent_dir(client, seeded, monkeypatch, tmp_path):
+    import json
+    import shutil
+    import tracemalloc
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import macro_feature_rows
+    from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+
+    a, _, _ = seeded
+    root = tmp_path / "market_data_store"
+    for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
+                     "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
+        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+
+    # Poison flow and margin files: evaluate must never open them.
+    for physical in ("tw_institutional_flow", "tw_margin_short_balance"):
+        p = root / "normalized" / physical / "date=2026-12-23" / "poison.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{invalid json", encoding="utf-8")
+
+    # Write real-shape hosted index observations from seeded fixture.
+    hosted_obs = S.hosted_observations("2026-12-23")
+    index_by_day: dict[str, list[dict]] = {}
+    for o in hosted_obs:
+        if o["dataset"] != "tw_index_daily":
+            continue
+        day = o["event_time"][:10]
+        index_by_day.setdefault(day, []).append({
+            "source_id": "tw-twse-mi-index",
+            "connector_id": "c-idx",
+            "dataset": "tw_index_daily",
+            "metadata": {
+                "dataset": "tw_index_daily",
+                "available_time": o["available_time"],
+                "ingest_time": o["ingest_time"],
+                "normalized_row": {
+                    "dataset": "tw_index_daily", "date": day, "series_id": o["entity"],
+                    "close": o["value"], "available_time": o["available_time"], "ingest_time": o["ingest_time"],
+                },
+            },
+        })
+    for day, recs in index_by_day.items():
+        p = root / "normalized" / "tw_index_daily" / f"date={day}" / "run-1.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+    # Write real NDC macro series (plus CBC noise that must be filtered out).
+    macro_src = [
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r1", trace_id="t1",
+            metadata={"series_id": "NDC:6099:MONITORING_SCORE", "period_end": "2026-08", "value": 33,
+                      "metrics": {"leading_index": 100.5, "coincident_index": 99.0},
+                      "available_time": "2026-09-28T08:00:00Z", "ingest_time": "2026-09-28T08:00:00Z"}),
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r2", trace_id="t2",
+            metadata={"series_id": "NDC:6099:MONITORING_SCORE", "period_end": "2026-09", "value": 35,
+                      "metrics": {"leading_index": 101.2, "coincident_index": 99.8},
+                      "available_time": "2026-10-29T08:00:00Z", "ingest_time": "2026-10-29T08:00:00Z"}),
+        SourceRecord(
+            source_id="collector-tw-macro-cbc", connector_id="c-cbc", source_type="macro", title="cbc",
+            content_ref="r3", trace_id="t3",
+            metadata={"series_id": "CBC:BP01D01:01", "period_end": "2026-09-30", "value": 31.8,
+                      "available_time": "2026-10-01T08:00:00Z", "ingest_time": "2026-10-01T08:00:00Z"}),
+    ]
+    macro_rows, rejected = macro_feature_rows(macro_src)
+    assert not rejected
+    mp = root / "normalized" / "tw_macro_series" / "date=2026-10-29" / "run-1.jsonl"
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    mp.write_text("\n".join(json.dumps({
+        "source_id": "c-macro", "connector_id": "c-macro", "dataset": "tw_macro_series",
+        "metadata": {"dataset": "tw_macro_series", "available_time": r["available_time"],
+                     "ingest_time": r["ingest_time"], "normalized_row": r},
+    }) for r in macro_rows) + "\n", encoding="utf-8")
+
+    # Write duplicated TAIFEX put/call rows for one session (newer wins).
+    opt_old = TaifexDerivativesChipAdapter().normalized_rows_from_payload([{
+        "Date": "20261222", "ContractCode": "TXO", "CallVolume": "10", "PutVolume": "9",
+        "PutCallVolumeRatio%": "90.00", "CallOI": "10", "PutOI": "5", "PutCallOIRatio%": "50.00",
+        "available_time": "2026-12-22T16:30:00Z", "ingest_time": "2026-12-22T16:30:00Z",
+    }], dataset="taifex_options_chip", contracts=["TXO"])[0]
+    opt_new = TaifexDerivativesChipAdapter().normalized_rows_from_payload([{
+        "Date": "20261222", "ContractCode": "TXO", "CallVolume": "10", "PutVolume": "10",
+        "PutCallVolumeRatio%": "98.66", "CallOI": "10", "PutOI": "6", "PutCallOIRatio%": "57.75",
+        "available_time": "2026-12-22T17:00:00Z", "ingest_time": "2026-12-22T17:00:00Z",
+    }], dataset="taifex_options_chip", contracts=["TXO"])[0]
+    for idx, row in enumerate((opt_old, opt_new), start=1):
+        op = root / "normalized" / "taifex_options_chip" / "date=2026-12-22" / f"run-{idx}.jsonl"
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps({
+            "source_id": "taifex", "connector_id": "c-taifex", "dataset": "taifex_options_chip",
+            "metadata": {"dataset": "taifex_options_chip", "available_time": row["available_time"],
+                         "ingest_time": row["ingest_time"], "normalized_row": row},
+        }) + "\n", encoding="utf-8")
+
+    monkeypatch.setenv(routes.STORE_ROOT_ENV, str(root))
+    monkeypatch.setattr(routes, "_observations_loader", _REAL_LOADER)
+    monkeypatch.setattr(routes, "utc_now_iso", lambda: "2026-12-24T10:02:00Z")
+
+    tracemalloc.start()
+    try:
+        resp = client.post("/api/registry/regime/evaluate", headers=a,
+                           json={"session": "2026-12-24", "latest_complete_session": True})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert resp.status_code == 200, resp.text
+    assert peak < 200 * 1024 * 1024, f"peak {peak} bytes"
+    body = resp.json()
+    assert body["evaluated_session"] == "2026-12-23"
+    ms = client.get("/api/registry/regime/market-state/TW/2026-12-23", headers=a).json()["market_states"][0]
+    assert ms["axes"]["volatility"]["short"]["available"] is True
+    assert ms["axes"]["macro"]["available"] is True
+    assert ms["axes"]["macro"]["as_of_session"] == "2026-09"
+    assert ms["axes"]["macro"]["state"] == "expansion"
+    assert ms["axes"]["risk_appetite"]["short"]["available"] is False
+
+    # Removing a real physical directory refuses 409 listing only that absent catalogue dataset.
+    shutil.rmtree(root / "normalized" / "tw_macro_series")
+    refused = client.post("/api/registry/regime/evaluate", headers=a,
+                          json={"session": "2026-12-24", "latest_complete_session": True})
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == {
+        "code": "session_data_incomplete",
+        "detail": "missing_datasets:tw_macro_ndc",
+    }
 
 
 # -- latest complete session (REGIME-LATEST-COMPLETE-SESSION-20261224) ---------------------------

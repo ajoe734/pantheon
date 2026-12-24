@@ -333,7 +333,8 @@ import json  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from services.source_ingestion.feature_catalogue import (  # noqa: E402
-    MARKET_CHIP_DATASETS, FeatureCatalogueError, market_chip_observations, observations_from_row,
+    MACRO_SERIES_MAP, FeatureCatalogueError, market_chip_observations, normalized_dataset_for,
+    observations_from_row,
 )
 
 REGIME_INPUT_DATASETS: tuple[str, ...] = (
@@ -341,72 +342,300 @@ REGIME_INPUT_DATASETS: tuple[str, ...] = (
     "tw_market_margin_balances", "taifex_market_positions", "taifex_market_put_call", "tw_macro_ndc",
 )
 
+# Full-market completeness rules for flow and margin are not yet defined; their files are never
+# opened during load (neither normalized run files nor keyed partitions) and are recorded withheld.
+WITHHELD_FULL_MARKET_DATASETS: Mapping[str, str] = {
+    "tw_market_institutional_flows": "full_market_session_rule_not_defined",
+    "tw_market_margin_balances": "full_market_session_rule_not_defined",
+}
+
+_TAIFEX_DEDUP_DATASETS: frozenset[str] = frozenset({"taifex_market_positions", "taifex_market_put_call"})
+
+_NDC_MACRO_SERIES_FIELDS: Mapping[str, str] = {
+    series_id: field_name
+    for series_id, (ds, field_name) in MACRO_SERIES_MAP.items()
+    if ds == "tw_macro_ndc"
+}
+
+_TAIFEX_INVESTOR_NAMES: Mapping[str, str] = {
+    "外資及陸資": "foreign",
+    "外資": "foreign",
+    "投信": "trust",
+    "自營商": "dealer",
+    "foreign_investors": "foreign",
+    "investment_trust": "trust",
+    "dealers": "dealer",
+}
+
+_TAIFEX_NET_OI_KEYS: tuple[str, ...] = ("OpenInterest(Net)", "多空未平倉口數淨額", "NetOpenInterest", "net_oi")
+
+
+@dataclass
+class _TaifexDayState:
+    by_entity: dict[tuple[str, ...], tuple[Any, dict[tuple[Any, ...], dict[str, Any]]]] = field(default_factory=dict)
+    passthrough: list[dict[str, Any]] = field(default_factory=list)
+    saw_future: bool = False
+
+
+def _canonical_num(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _taifex_entity_and_signature(dataset: str, row: Mapping[str, Any], day: str) -> tuple[tuple[str, ...] | None, tuple[Any, ...]]:
+    raw = row.get("raw_row")
+    if dataset == "taifex_market_positions":
+        contract = str(row.get("contract") or "").lower()
+        investor = _TAIFEX_INVESTOR_NAMES.get(str(row.get("participant_group") or ""))
+        if contract not in {"tx", "mtx"} or investor is None:
+            return None, ()
+        if isinstance(raw, Mapping):
+            reported = next((raw[k] for k in _TAIFEX_NET_OI_KEYS if k in raw), None)
+            sig = (row.get("dataset"), day, _canonical_num(row.get("net_open_interest")), _canonical_num(reported), True)
+        else:
+            sig = (row.get("dataset"), day, _canonical_num(row.get("net_open_interest")), None, False)
+        return (contract, investor), sig
+    if row.get("contract") != "TXO":
+        return None, ()
+    if isinstance(raw, Mapping):
+        sig = (
+            row.get("dataset"),
+            day,
+            _canonical_num(raw.get("PutCallVolumeRatio%")),
+            _canonical_num(raw.get("PutCallOIRatio%")),
+            True,
+        )
+    else:
+        sig = (row.get("dataset"), day, None, None, False)
+    return ("TXO",), sig
+
+
+def _fold_series_observation(
+    kept: dict[tuple[str, str, str, str], list[tuple[Any, str, dict[str, Any]]]],
+    obs: dict[str, Any],
+    avail_dt: Any,
+) -> None:
+    """Fold one non-chip observation into ``kept``, collapsing unchanged re-ingests while keeping
+    distinct point-in-time revisions and preserving the earliest ``available_time`` per value."""
+    ingest_str = str(obs.get("ingest_time") or "")
+    key = (str(obs["dataset"]), str(obs["field"]), str(obs["entity"]), str(obs["event_time"]))
+    versions = kept.get(key)
+    if versions is None:
+        kept[key] = [(avail_dt, ingest_str, obs)]
+        return
+    if len(versions) == 1:
+        cur_dt, cur_ingest, cur_obs = versions[0]
+        if avail_dt == cur_dt:
+            if ingest_str >= cur_ingest:
+                versions[0] = (avail_dt, ingest_str, obs)
+            return
+        if obs["value"] == cur_obs["value"]:
+            if avail_dt < cur_dt:
+                versions[0] = (avail_dt, ingest_str, obs)
+            return
+    for idx, (cur_dt, cur_ingest, _) in enumerate(versions):
+        if avail_dt == cur_dt:
+            if ingest_str >= cur_ingest:
+                versions[idx] = (avail_dt, ingest_str, obs)
+            break
+        if avail_dt < cur_dt:
+            versions.insert(idx, (avail_dt, ingest_str, obs))
+            break
+    else:
+        versions.append((avail_dt, ingest_str, obs))
+    # Collapse adjacent equal values so the earliest available_time that established a value wins.
+    compacted = [versions[0]]
+    for item in versions[1:]:
+        if item[2]["value"] == compacted[-1][2]["value"]:
+            continue
+        compacted.append(item)
+    kept[key] = compacted
+
 
 def missing_input_datasets(store_root: str | Path) -> list[str]:
-    """Declared regime inputs with no normalized directory under ``store_root`` (same tree resolution
-    as the source-ingestion writer: run-file or keyed reader mode)."""
+    """Declared regime inputs whose physical normalized directory is absent under ``store_root``
+    (resolved through the feature catalogue mapping and ``normalized_dataset_base``)."""
     from services.source_ingestion.market_data_storage import normalized_dataset_base
 
     root = Path(store_root)
-    return [d for d in REGIME_INPUT_DATASETS if not normalized_dataset_base(root, d).is_dir()]
+    return [d for d in REGIME_INPUT_DATASETS if not normalized_dataset_base(root, normalized_dataset_for(d)).is_dir()]
 
 
-def _normalized_rows(root: Path, dataset: str) -> Iterable[dict[str, Any]]:
+def _normalized_rows(root: Path, dataset: str, *, line_contains: str | None = None) -> Iterable[dict[str, Any]]:
     from services.source_ingestion.market_data_storage import normalized_dataset_base
 
-    base = normalized_dataset_base(root, dataset)
+    base = normalized_dataset_base(root, normalized_dataset_for(dataset))
     if not base.is_dir():
         return
     for path in sorted(base.rglob("*.jsonl*")):
         opener = gzip.open if path.suffix == ".gz" else Path.open
         with opener(path, "rt", encoding="utf-8") as handle:  # type: ignore[operator]
             for line in handle:
+                if line_contains is not None and line_contains not in line:
+                    continue
                 line = line.strip()
                 if line:
                     yield json.loads(line)
 
 
-def load_governed_observations(store_root: str | Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def load_governed_observations(
+    store_root: str | Path,
+    *,
+    decision_time: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Read governed feature observations from the source-ingestion normalized store.
 
     Returns ``(observations, notes)``. ``notes`` records, per dataset, the rows read and any
     reason rows were withheld (incomplete market sessions, unconvertible rows). Nothing is
     inferred or filled: a withheld session simply has no observation.
+
+    - Physical directories are resolved through the feature catalogue (``normalized_dataset_for``).
+    - ``tw_macro_ndc`` reads only the three ``ndc_`` series from ``tw_macro_series``.
+    - TAIFEX positions and put/call keep the newest ``ingest_time`` per (session, entity) that is
+      available at ``decision_time``; same-``ingest_time`` conflicting values remain withheld.
+    - ``tw_market_institutional_flows`` and ``tw_market_margin_balances`` are not opened and are
+      recorded as withheld with reason ``full_market_session_rule_not_defined``.
     """
     root = Path(store_root)
+    parsed_times: dict[str, Any] = {}
+
+    def _parse_cached(raw: Any) -> Any:
+        if isinstance(raw, str):
+            hit = parsed_times.get(raw)
+            if hit is not None:
+                return hit
+            dt = parse_time(raw)
+            parsed_times[raw] = dt
+            return dt
+        return parse_time(raw)
+
+    cutoff = parse_time(decision_time, end_of_day=True) if decision_time is not None else None
     observations: list[dict[str, Any]] = []
     notes: dict[str, Any] = {}
     for dataset in REGIME_INPUT_DATASETS:
-        rows: list[dict[str, Any]] = []
-        for record in _normalized_rows(root, dataset):
-            meta = record.get("metadata") or {}
-            nrow = meta.get("normalized_row")
-            if not isinstance(nrow, Mapping):
-                continue
-            row = dict(nrow)
-            row.setdefault("available_time", meta.get("available_time"))
-            row.setdefault("ingest_time", meta.get("ingest_time"))
-            row.setdefault("dataset", dataset)
-            rows.append(row)
-        note: dict[str, Any] = {"rows": len(rows), "observations": 0, "withheld": {}}
-        try:
-            if dataset in MARKET_CHIP_DATASETS:
-                by_day: dict[str, list[dict[str, Any]]] = {}
-                for row in rows:
-                    by_day.setdefault(str(row.get("date") or row.get("event_time") or "")[:10], []).append(row)
-                for day, day_rows in sorted(by_day.items()):
+        if dataset in WITHHELD_FULL_MARKET_DATASETS:
+            reason = WITHHELD_FULL_MARKET_DATASETS[dataset]
+            notes[dataset] = {
+                "rows": 0,
+                "observations": 0,
+                "status": "withheld",
+                "reason": reason,
+                "withheld": {"dataset": reason},
+            }
+            continue
+        physical = normalized_dataset_for(dataset)
+        note: dict[str, Any] = {"rows": 0, "observations": 0, "withheld": {}}
+        if dataset in _TAIFEX_DEDUP_DATASETS:
+            by_day: dict[str, _TaifexDayState] = {}
+            for record in _normalized_rows(root, dataset):
+                meta = record.get("metadata") or {}
+                nrow = meta.get("normalized_row")
+                if not isinstance(nrow, Mapping):
+                    continue
+                row = dict(nrow)
+                row.setdefault("available_time", meta.get("available_time"))
+                row.setdefault("ingest_time", meta.get("ingest_time"))
+                row.setdefault("dataset", meta.get("dataset") or physical)
+                note["rows"] += 1
+                day = str(row.get("date") or row.get("event_time") or "")[:10]
+                day_state = by_day.setdefault(day, _TaifexDayState())
+                raw_avail = row.get("available_time")
+                raw_ingest = row.get("ingest_time")
+                if not raw_avail or not raw_ingest:
+                    day_state.passthrough.append(row)
+                    continue
+                try:
+                    avail_dt = _parse_cached(raw_avail)
+                    ingest_dt = _parse_cached(raw_ingest)
+                except (FeatureCatalogueError, ValueError, TypeError):
+                    day_state.passthrough.append(row)
+                    continue
+                if cutoff is not None and max(avail_dt, ingest_dt) > cutoff:
+                    day_state.saw_future = True
+                    continue
+                entity_key, val_sig = _taifex_entity_and_signature(dataset, row, day)
+                if entity_key is None:
+                    day_state.passthrough.append(row)
+                    continue
+                existing = day_state.by_entity.get(entity_key)
+                if existing is None or ingest_dt > existing[0]:
+                    day_state.by_entity[entity_key] = (ingest_dt, {val_sig: row})
+                elif ingest_dt == existing[0]:
+                    sig_map = existing[1]
+                    if val_sig not in sig_map and len(sig_map) < 2:
+                        sig_map[val_sig] = row
+            try:
+                for day, day_state in sorted(by_day.items()):
+                    day_rows = [
+                        *day_state.passthrough,
+                        *(r for _, sig_map in day_state.by_entity.values() for r in sig_map.values()),
+                    ]
+                    if not day_rows and day_state.saw_future:
+                        note["withheld"][day] = "not_available_at_decision_time"
+                        continue
                     result = market_chip_observations(dataset, day_rows)
                     if result["status"] == "complete":
                         observations.extend(result["observations"])
                         note["observations"] += len(result["observations"])
                     else:
                         note["withheld"][day] = result["reason"]
-            else:
-                for row in rows:
+            except (FeatureCatalogueError, ValueError, KeyError) as exc:
+                note["error"] = f"{type(exc).__name__}:{exc}"
+            finally:
+                by_day.clear()
+        else:
+            kept: dict[tuple[str, str, str, str], list[tuple[Any, str, dict[str, Any]]]] = {}
+            line_filter = "ndc_" if dataset == "tw_macro_ndc" else None
+            for record in _normalized_rows(root, dataset, line_contains=line_filter):
+                meta = record.get("metadata") or {}
+                nrow = meta.get("normalized_row")
+                if not isinstance(nrow, Mapping):
+                    continue
+                if dataset == "tw_macro_ndc":
+                    series_id = str(nrow.get("series_id") or nrow.get("symbol") or "").strip()
+                    expected_field = _NDC_MACRO_SERIES_FIELDS.get(series_id)
+                    if expected_field is None:
+                        continue
+                    if nrow.get("catalogue_dataset") not in (None, "", "tw_macro_ndc"):
+                        continue
+                    if nrow.get("field") not in (None, "", expected_field):
+                        continue
+                    row = dict(nrow)
+                    row.setdefault("field", expected_field)
+                elif dataset == "tw_index_daily":
+                    note["rows"] += 1
+                    entity = str(nrow.get("series_id") or nrow.get("symbol") or "")
+                    if entity and entity != TAIEX_ENTITY:
+                        continue
+                    row = dict(nrow)
+                else:
+                    row = dict(nrow)
+                row.setdefault("available_time", meta.get("available_time"))
+                row.setdefault("ingest_time", meta.get("ingest_time"))
+                row.setdefault("dataset", meta.get("dataset") or physical)
+                if dataset != "tw_index_daily":
+                    note["rows"] += 1
+                try:
                     got = observations_from_row(dataset, row)
-                    observations.extend(got)
-                    note["observations"] += len(got)
-        except (FeatureCatalogueError, ValueError, KeyError) as exc:
-            note["error"] = f"{type(exc).__name__}:{exc}"
+                except (FeatureCatalogueError, ValueError, KeyError) as exc:
+                    note.setdefault("error", f"{type(exc).__name__}:{exc}")
+                    continue
+                for obs in got:
+                    if dataset == "tw_index_daily" and obs["field"] != "close":
+                        continue
+                    avail_dt = _parse_cached(obs["available_time"])
+                    if cutoff is not None and avail_dt > cutoff:
+                        continue
+                    _fold_series_observation(kept, obs, avail_dt)
+            for versions in kept.values():
+                for _, _, obs in versions:
+                    observations.append(obs)
+                    note["observations"] += 1
+            kept.clear()
         notes[dataset] = note
     return observations, notes
