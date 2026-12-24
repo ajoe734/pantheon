@@ -1,0 +1,16 @@
+{
+  "task_id": "AGORA-VIZ-PROBE-OTHER-RELEASE-SKIP-20261224",
+  "register_class": "RC2 WP2.3 acceptance probes",
+  "delivery_states": {"merged": "pending", "deployed": "no", "accepted": "no"},
+  "change": "main() in scripts/verify_agora_viz_v22_hosted_acceptance.py: a well-formed evidence document (schema pantheon.agora.viz-v22-hosted-evidence.v1, 40-hex exact_pair) naming another FE or BFF revision than the served one, with no live problem, prints overall_status pending, reason evidence_for_other_release, evidence_pair and observed_pair, and exits 77. verify() and is_accepted() unchanged.",
+  "incidental_fix": "check_areas used evidence.exact_pair without a Mapping guard and raised AttributeError for a non-object exact_pair; now treated as empty so the document fails with exit 1.",
+  "validation": {
+    "command": "pytest scripts/test_verify_agora_viz_v22_hosted_acceptance.py (venv with pytest, jsonschema)",
+    "result": "139 passed; 12 new tests cover AC1-AC6 (program-card evidence shape with a newer served pair exits 77, one-sided pair, failed live CSP exits 1, same pair with other Registry release or plugin exits 1, verify() never accepts another pair, five malformed/wrong-schema documents exit 1)",
+    "changed_existing_assertions": "none; no test weakened or deleted"
+  },
+  "runtime_budget": {"new_writers": 0, "note": "read-only probe; no recurring job, emitter or persistent writer added"},
+  "manifest_sync_required": false,
+  "hosted_criterion_for_coordinator": "after deploy the next release's state probe run shows probe:agora-viz-v22-hosted-acceptance as skipped with reason evidence_for_other_release",
+  "residual_findings": []
+}

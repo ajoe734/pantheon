@@ -455,7 +455,8 @@ def _area_entry(rep: Report, evidence: Mapping[str, Any], area: str) -> Mapping[
     elif (_now() - observed_at).total_seconds() < -FUTURE_SKEW_SECONDS:
         rep.fail(area, "observed_at is in the future")
     pair = entry.get("exact_pair")
-    top = evidence.get("exact_pair") or {}
+    top = evidence.get("exact_pair")
+    top = top if isinstance(top, Mapping) else {}
     conflicts: list[str] = []
     if not isinstance(pair, Mapping) or any(pair.get(k) != top.get(k) for k in (
             "backend_sha", "frontend_sha", "registry_release")) or (
@@ -766,6 +767,25 @@ def is_accepted(report: Mapping[str, Any]) -> bool:
             and isinstance(states, Mapping) and states.get("accepted") == "yes")
 
 
+def _other_release_pair(evidence: Mapping[str, Any], observed: Mapping[str, Any]
+                        ) -> "tuple[dict[str, str], dict[str, Any]] | None":
+    """(evidence pair, observed pair) when a well-formed document names another FE or BFF revision, else None.
+
+    Malformed documents, a wrong schema and an identical pair return None so verify() judges them (exit 1)."""
+    if evidence.get("schema_version") != EVIDENCE_SCHEMA:
+        return None
+    pair = evidence.get("exact_pair")
+    if not isinstance(pair, Mapping):
+        return None
+    tested = {k: pair.get(k) for k in ("frontend_sha", "backend_sha")}
+    if not all(isinstance(x, str) and SHA40.fullmatch(x) for x in tested.values()):
+        return None
+    live = {k: observed.get(k) for k in ("frontend_sha", "backend_sha")}
+    if tested == live:
+        return None
+    return {k: str(x) for k, x in tested.items()}, live
+
+
 def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawFetch = _fetch_raw,
          ancestry: Ancestry | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -818,6 +838,14 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
     if not isinstance(evidence, Mapping):
         print("evidence must be a JSON object", file=sys.stderr)
         return 1
+    other = _other_release_pair(evidence, observed)
+    if other is not None and not live_problems:
+        # Well-formed evidence proves another release: this release is unverified, not failed. Never accepted.
+        print(json.dumps({"overall_status": "pending", "reason": "evidence_for_other_release",
+                          "evidence_pair": other[0], "observed_pair": other[1],
+                          "live_assertions": live, "problems": [],
+                          "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"}}))
+        return SKIP_EXIT
     report = verify(evidence, observed, manifest_path=args.storage_manifest, live=live,
                     ancestry=ancestry or make_git_ancestry(REPO_ROOT, args.fe_repo))
     print(json.dumps(report, indent=2, sort_keys=True))

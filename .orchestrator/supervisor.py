@@ -204,6 +204,7 @@ from watch_events import (
 # Supervisor Authority V2 modules.
 from rewrite import concurrency as rewrite_concurrency
 from rewrite import dispatch_admission as rewrite_dispatch_admission
+from rewrite import dev_closeout as rewrite_dev_closeout
 from rewrite import integration_receipt
 from rewrite import provider_health as rewrite_provider_health
 from rewrite import task_machine as rewrite_task_machine
@@ -12160,6 +12161,96 @@ def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]
     return not task_has_explicit_recovery_hold({**status, "handoffs": others}, task)
 
 
+# In-process only: a restart may probe a refused card once more.
+_APPROVED_CLOSEOUT_REFUSALS: dict[tuple[str, str], float] = {}
+APPROVED_CLOSEOUT_PROBE_SECONDS = 600
+
+
+def reconcile_unavailable_approved_closeouts(
+    config: dict[str, Any],
+    state: dict[str, Any],
+) -> bool:
+    """Move a landed approval past an owner who is out of quota or auth.
+
+    ``reconcile_unavailable_assignments`` never reassigns a bound approval, so
+    the card would otherwise wait for that owner. At most one card moves per
+    pass, and a refused card is verified again only after a cool-down.
+    """
+
+    if not (config.get("paths") or {}).get("status_file"):
+        return False
+    status = load_status(config)
+    if status.get("status_activity_outbox") not in (None, {}, []):
+        return False
+    active_statuses = normalized_status_set(
+        ready_dispatch_settings(config).get("active_worker_statuses"), []
+    )
+    _agents, active_pairs = active_worker_indexes(state, active_statuses)
+    active_task_ids = {task_id for task_id, _agent in active_pairs if task_id}
+    for task in status.get("tasks", []) or []:
+        if not isinstance(task, dict) or not rewrite_dev_closeout.awaits_unavailable_owner(task):
+            continue
+        task_id = str(task.get("id") or "")
+        if not task_id or task_id in active_task_ids or task_has_pending_worker_recovery(task):
+            continue
+        owner = canonical_agent_name(config, str(task.get("owner") or ""))
+        reason = assignment_terminal_unavailability(config, state, owner)
+        if not reason or not reason.startswith(("terminal_quota:", "terminal_auth:")):
+            continue
+        probe_key = (str(config_path(config, "status_file")), task_id)
+        refused_at = _APPROVED_CLOSEOUT_REFUSALS.get(probe_key)
+        if refused_at is not None and time.monotonic() - refused_at < APPROVED_CLOSEOUT_PROBE_SECONDS:
+            continue
+        api = _ai_status_module()
+        try:
+            root = worker_worktree_source_root(
+                config, repository_id=validate_task_repository_scope(config, task)
+            )
+            rewrite_dev_closeout.verify_unavailable_closeout(api, config, task, root)
+            digest = api.task_mutation_cas_digest(task)
+            with canonical_task_state_lock_file(
+                config_path(config, "status_file"), shared=False, nonblocking=False
+            ):
+                fresh = load_status(config)
+                current = task_index_from_status(config, fresh).get(task_id)
+                if (
+                    fresh.get("status_activity_outbox") not in (None, {}, [])
+                    or current is None
+                    or api.task_mutation_cas_digest(current) != digest
+                ):
+                    continue
+                message = rewrite_dev_closeout.enter_acceptance(api, config, fresh, current, reason)
+                timestamp = utc_now()
+                event = {
+                    "event_id": "unavailable-owner-closeout-"
+                    + hashlib.sha256(f"{task_id}\0{timestamp}".encode()).hexdigest(),
+                    "ts": timestamp,
+                    "agent": "Orchestrator",
+                    "type": "approved_closeout_owner_unavailable",
+                    "task_id": task_id,
+                    "message": message,
+                }
+                fresh["status_activity_outbox"] = _compose_status_activity_outbox(
+                    None, event
+                )
+                write_status(config, fresh, source="supervisor-unavailable-owner-closeout")
+        except (ImportError, OSError, KeyError, TypeError, AttributeError, ValueError,
+                RuntimeError, SystemExit, subprocess.SubprocessError) as exc:
+            _APPROVED_CLOSEOUT_REFUSALS[probe_key] = time.monotonic()
+            write_activity_log(
+                config,
+                {
+                    "type": "approved_closeout_owner_unavailable_refused",
+                    "task_id": task_id,
+                    "message": str(exc)[:200],
+                },
+            )
+            continue
+        sync_status_pipeline(config)
+        return True
+    return False
+
+
 def reconcile_unavailable_assignments(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -18047,6 +18138,7 @@ def apply_post_dispatch_maintenance(
         or changed
     )
     changed = bool(reconcile_unavailable_assignments(config, state)) or changed
+    changed = bool(reconcile_unavailable_approved_closeouts(config, state)) or changed
     changed = bool(reconcile_failure_loops(config, state)) or changed
     if isinstance(assistant_dev_bridge_snapshot, dict):
         bridge_state = assistant_dev_bridge_snapshot.get("state")

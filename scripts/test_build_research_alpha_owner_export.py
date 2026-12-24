@@ -605,3 +605,167 @@ def test_collect_cli_names_the_failure_and_prints_no_export(owners, tmp_path, fa
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.strip().splitlines()[-1] in {"invalid owner capture: " + r for r in reason.split("|")}
     assert "Traceback" not in result.stderr and "read-token" not in result.stderr
+
+
+def _hosted_legacy_parent_raw(snapshot):
+    snap_dev = json.loads(json.dumps(snapshot).replace("tenant-a", "tenant-dev"))
+    raw_dev = _raw(snap_dev)
+    created_at = snap_dev["tasks"]["body"][0]["created_at"]
+    for i, task in enumerate(raw_dev["tasks"]["body"]):
+        if task.get("task_id") == "unscoped":
+            raw_dev["tasks"]["body"][i] = {
+                "task_id": "rtask-20261016-003",
+                "status": "completed",
+                "task_type": "rapid_eval",
+                "created_at": created_at,
+                "constraints": {"environment": "research"},
+            }
+            break
+    for rid, adapter in (("rrun-20261016-006", "vectorbt"), ("rrun-20261016-007", "evidence_synthesis")):
+        raw_dev["runs"]["body"].append({
+            "run_id": rid,
+            "task_id": "rtask-20261016-003",
+            "tenant_id": "tenant-dev",
+            "adapter": adapter,
+            "dispatch_mode": "real",
+            "requested_mode": "real",
+            "status": "completed",
+            "created_at": created_at,
+            "updated_at": created_at,
+            "parameters": {"tenant_id": "tenant-dev"},
+        })
+    raw_dev["runs"]["total"] = len(raw_dev["runs"]["body"])
+    raw_dev["runs"]["export_total"] = 5
+    for page in snap_dev["alpha_pages"]:
+        page["body"]["meta"]["surfaces"]["alpha_factory_runs"]["runs_used"] = 3
+    return snap_dev, raw_dev
+
+
+def _to_scoped_capture(raw_full, excluded_unscoped_count=1):
+    raw_scoped = deepcopy(raw_full)
+    raw_scoped["tasks"]["body"] = [
+        t for t in raw_scoped["tasks"]["body"]
+        if t.get("task_id") not in ("rtask-20261016-003", "external")
+    ]
+    raw_scoped["tasks"]["total"] = len(raw_scoped["tasks"]["body"])
+    raw_scoped["tasks"]["export_total"] = len(raw_scoped["tasks"]["body"])
+    if excluded_unscoped_count is not None:
+        raw_scoped["tasks"]["excluded_unscoped_count"] = excluded_unscoped_count
+    raw_scoped["runs"]["body"] = [r for r in raw_scoped["runs"]["body"] if r.get("run_id") != "outside"]
+    raw_scoped["runs"]["total"] = len(raw_scoped["runs"]["body"])
+    raw_scoped["runs"]["export_total"] = len(raw_scoped["runs"]["body"])
+    return raw_scoped
+
+
+def test_legacy_unscoped_parent_full_and_scoped_captures_match_verifier(snapshot):
+    snap_dev, raw_full = _hosted_legacy_parent_raw(snapshot)
+    raw_scoped = _to_scoped_capture(raw_full, excluded_unscoped_count=1)
+
+    out_full = builder.build_export(raw_full, "tenant-dev")
+    out_scoped = builder.build_export(raw_scoped, "tenant-dev")
+
+    assert not hasattr(builder, "_stamp")
+    assert out_full["tasks"]["excluded_unscoped_count"] == out_scoped["tasks"]["excluded_unscoped_count"] == 1
+    for out in (out_full, out_scoped):
+        assert "rtask-20261016-003" not in {t.get("task_id") for t in out["tasks"]["body"]}
+        run_ids = {r.get("run_id") for r in out["runs"]["body"]}
+        assert {"rrun-20261016-006", "rrun-20261016-007"} <= run_ids
+        report = verify_snapshot({**snap_dev, **out}, "tenant-dev")
+        assert report["passed"], report
+        assert report["counts"]["owner_runs"] == out["runs"]["total"] == len(out["runs"]["body"]) == 5
+
+
+def test_legacy_unscoped_parent_full_capture_negative_cases(snapshot):
+    _, base_full = _hosted_legacy_parent_raw(snapshot)
+
+    unstamped = deepcopy(base_full)
+    del unstamped["runs"]["body"][4]["tenant_id"]
+    unstamped["runs"]["body"][4]["parameters"] = {}
+    with pytest.raises(ValueError):
+        builder.build_export(unstamped, "tenant-dev")
+
+    other_tenant = deepcopy(base_full)
+    other_tenant["runs"]["body"][4]["tenant_id"] = "other"
+    other_tenant["runs"]["body"][4]["parameters"] = {"tenant_id": "other"}
+    with pytest.raises(ValueError):
+        builder.build_export(other_tenant, "tenant-dev")
+
+    conflicting = deepcopy(base_full)
+    conflicting["runs"]["body"][4]["tenant_id"] = "tenant-dev"
+    conflicting["runs"]["body"][4]["parameters"] = {"tenant_id": "other"}
+    with pytest.raises(ValueError):
+        builder.build_export(conflicting, "tenant-dev")
+
+    extra_absent = deepcopy(base_full)
+    extra_absent["runs"]["body"].append({
+        "run_id": "rrun-20261016-999",
+        "task_id": "rtask-20261016-999",
+        "tenant_id": "tenant-dev",
+        "adapter": "vectorbt",
+        "dispatch_mode": "real",
+        "requested_mode": "real",
+        "status": "completed",
+        "created_at": extra_absent["tasks"]["body"][0]["created_at"],
+        "updated_at": extra_absent["tasks"]["body"][0]["created_at"],
+        "parameters": {"tenant_id": "tenant-dev"},
+    })
+    extra_absent["runs"]["total"] += 1
+    extra_absent["runs"]["export_total"] += 1
+    with pytest.raises(ValueError, match="unknown_task"):
+        builder.build_export(extra_absent, "tenant-dev")
+
+
+def test_legacy_unscoped_parent_scoped_capture_negative_cases(snapshot):
+    _, raw_full = _hosted_legacy_parent_raw(snapshot)
+
+    zero_cap = _to_scoped_capture(raw_full, excluded_unscoped_count=0)
+    with pytest.raises(ValueError, match="unknown_task"):
+        builder.build_export(zero_cap, "tenant-dev")
+
+    missing_cap = _to_scoped_capture(raw_full, excluded_unscoped_count=None)
+    with pytest.raises(ValueError, match="unknown_task"):
+        builder.build_export(missing_cap, "tenant-dev")
+
+    two_absent = _to_scoped_capture(raw_full, excluded_unscoped_count=1)
+    two_absent["runs"]["body"][4]["task_id"] = "rtask-20261016-004"
+    with pytest.raises(ValueError, match="unknown_task"):
+        builder.build_export(two_absent, "tenant-dev")
+
+    unstamped = _to_scoped_capture(raw_full, excluded_unscoped_count=1)
+    del unstamped["runs"]["body"][3]["tenant_id"]
+    unstamped["runs"]["body"][3]["parameters"] = {}
+    with pytest.raises(ValueError, match="unknown_task"):
+        builder.build_export(unstamped, "tenant-dev")
+
+    other_tenant = _to_scoped_capture(raw_full, excluded_unscoped_count=1)
+    other_tenant["runs"]["body"][3]["tenant_id"] = "other"
+    other_tenant["runs"]["body"][3]["parameters"] = {"tenant_id": "other"}
+    with pytest.raises(ValueError):
+        builder.build_export(other_tenant, "tenant-dev")
+
+    conflicting = _to_scoped_capture(raw_full, excluded_unscoped_count=1)
+    conflicting["runs"]["body"][3]["tenant_id"] = "tenant-dev"
+    conflicting["runs"]["body"][3]["parameters"] = {"tenant_id": "other"}
+    with pytest.raises(ValueError):
+        builder.build_export(conflicting, "tenant-dev")
+
+
+def test_legacy_unscoped_parent_parameters_only_stamp_preserved_for_verifier(snapshot):
+    snap_dev, raw_full = _hosted_legacy_parent_raw(snapshot)
+    raw_scoped = _to_scoped_capture(raw_full, excluded_unscoped_count=1)
+    run_007 = raw_scoped["runs"]["body"][4]
+    del run_007["tenant_id"]
+    run_007["parameters"] = {"tenant_id": "tenant-dev", "secret": "private"}
+    for page in snap_dev["alpha_pages"]:
+        page["body"]["meta"]["surfaces"]["alpha_factory_runs"]["runs_used"] = 2
+
+    out = builder.build_export(raw_scoped, "tenant-dev")
+    exported_007 = next(r for r in out["runs"]["body"] if r["run_id"] == "rrun-20261016-007")
+    assert "tenant_id" not in exported_007
+    assert exported_007["parameters"] == {"tenant_id": "tenant-dev"}
+    assert "private" not in json.dumps(out)
+
+    report = verify_snapshot({**snap_dev, **out}, "tenant-dev")
+    assert report["passed"], report
+    assert report["counts"]["owner_runs"] == out["runs"]["total"] == 5
+    assert report["counts"]["alpha_runs_used"] == 2
