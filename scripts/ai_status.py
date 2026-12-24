@@ -8647,7 +8647,11 @@ def validate_human_ops_owner_merged_delivery(task: dict[str, Any]) -> dict[str, 
 
     task_id = str(task.get("id") or "").strip()
     owner = canonical_agent_name(task.get("owner"))
-    if owner != "Human/Ops":
+    from rewrite import dev_closeout
+    # The Orchestrator may also close for an owner recorded as unavailable.
+    if owner != "Human/Ops" and not (
+        current_actor() == "Orchestrator" and dev_closeout.unavailable_owner_marker(task)
+    ):
         raise SystemExit(
             f"Cannot reconcile task: only Human/Ops-owned tasks may use canonical review_approved owner closeout (owner is {owner or 'missing'})."
         )
