@@ -1384,8 +1384,8 @@ class TemplateDemandSearch:
                     record["reason"] = "run_time_budget_exhausted"
                     break
                 if new_attempts:
-                    # Return the previous backtest's freed pages before the guard measures this process: with the
-                    # governed loader, 10 evaluations rest near 640 MiB without this and near 553 MiB with it.
+                    # Return the previous backtest's freed pages before the guard measures this process. Measured with
+                    # the governed loader at 60x487: 10 evaluations rest at 758 MiB without this, 715 MiB with it.
                     release_free_memory()
                 increment = self.memory_increment_bytes
                 rss = process_rss_bytes(self.statm_path)
