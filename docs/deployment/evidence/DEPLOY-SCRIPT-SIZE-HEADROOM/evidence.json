@@ -3,10 +3,10 @@
   "shared_problem": "deploy-script-size-headroom",
   "origin_task": "INTRADAY-KBAR-MISSED-SESSION-20261224",
   "resume_location": "Origin task keeps its own delivery and hosted acceptance; it resumes on a dev head containing this branch. This task does not touch it.",
-  "base_commit": "db1f62acbe",
+  "base_commit": "4893b2d619",
   "size_bytes": {
     "before": 524242,
-    "after": 511844,
+    "after": 512317,
     "acceptance_max": 516096,
     "transport_limit_unchanged": 524288
   },
@@ -214,43 +214,95 @@
       }
     ],
     "code_edits": [
-      "configure_management_ai_dev_kernel_env: default three already-globally-defaulted DEV_* variables so the function runs when extracted alone",
-      "with_dev_bff_runtime_env: split 'while ...; do' onto two lines (no-compressed-line contract)"
+      {
+        "edit": "configure_management_ai_dev_kernel_env: ': \"${VAR:=}\"' for DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN, DEV_OPENCLAW_ANTHROPIC_API_KEY_2, DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2 so the function runs when extracted alone",
+        "behaviour_unchanged": "all three are already assigned at top level with '${VAR:-}' before the function is defined and called, so ':=' with an empty default assigns the same value or nothing"
+      },
+      {
+        "edit": "with_dev_bff_runtime_env: 'while IFS= read -r bridge_line; do' split onto two lines (no-compressed-line contract)",
+        "behaviour_unchanged": "in bash a newline and ';' are equivalent separators before 'do'"
+      }
     ],
-    "moved_blocks": []
+    "moved_blocks": [],
+    "condensed_comment_blocks_note": "original_lines/original_bytes refer to the pre-change script at db1f62acbe. e59096261f restored the task ids (and run 45985422058) that condensing had dropped, adding 473 bytes."
   },
   "limits_changed": false,
   "regression_test": "scripts/test_deploy_nonprod_vm.py::test_deploy_script_keeps_size_headroom",
   "verification": {
     "bash_n": "pass",
-    "environment": "env -i, Python venv with requirements.txt + pytest",
-    "referencing_tests_excluding_vm_artifact_restore_dev_bridge": "2633 passed, 9 failed, 88 skipped (8 pre-existing; 1 load-sensitive test_d3_4 passed 3/3 alone). Run before adding origin/dev merge.",
-    "test_deploy_nonprod_vm.py": "337 passed, 13 failed with -n 6, 6 skipped; the 13 pass 13/13 serially (parallel runs see each other's refresh processes)",
-    "test_deploy_nonprod_artifact_restore.py": "75 passed on a umask 022 copy (worker checkout is group-writable under umask 0002, which the transport rejects)",
-    "dev_bridge_and_dev_plan": "659 passed, 36 skipped with PYTHONPATH=.orchestrator",
-    "note": "Artifact restore copy had the same deploy script bytes."
+    "environment": "env -i, venv with requirements.txt + pytest + pytest-xdist, git-archive copies under umask 022; 'before' = origin/dev 4893b2d619, 'after' = e59096261f",
+    "eight_pre_existing": "run before and after: same 8 fail; junit failure messages identical apart from Python object addresses",
+    "referencing_tests_excluding_vm_artifact_restore_dev_bridge": "-n 6: 1976 passed, 18 failed, 53 skipped. The 18 = the 8 listed below + 10 in additional_failures_also_on_origin_dev",
+    "additional_failures_also_on_origin_dev": {
+      "run": "the two files serially, before and after: 10 failed, 337 passed on both, same test names",
+      "tests": [
+        "scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files",
+        "scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_launcher_matches_pinned_and_working_bytes",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_mixed_payload_compatibility_before_acquisition",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_3_collector_timeout_preserves_bootstrap_and_enables_compensation",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_3_collector_error_exit_preserves_bootstrap_and_enables_compensation",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_3_collector_corrupted_json_preserves_bootstrap_and_enables_compensation",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_6_artifact_upload_download_failure_and_acceptance_pipeline",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_6_lease_audit_atomicity_controlled_barrier_forced_interleaving_regression",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_8_composed_baseline_failure_capture_quarantine_compensation_success",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_8_composed_baseline_failure_capture_quarantine_compensation_failure"
+      ],
+      "note": "These appear in the umask 022 archive copies; cause not investigated."
+    },
+    "test_deploy_nonprod_vm.py": "-n 6: 339 passed, 11 failed, 6 skipped; the 11 pass 11/11 serially",
+    "artifact_restore_dev_bridge_dev_plan": "734 passed, 36 skipped (PYTHONPATH=.orchestrator)",
+    "load_sensitive": "test_named_component_dump_is_deduplicated_capped_and_cleared_after_success timed out once in a four-file 'after' run; alone it passed 3/3 before and 3/3 after"
   },
-  "acceptance_6_met": false,
   "remaining_failures_pre_existing_on_origin_dev": [
     {
       "path": "scripts/test_deploy_nonprod_bootstrap_contract.py",
-      "tests": 3,
-      "reason": "two expect a 120s controller timeout cap while the script (and test_deploy_nonprod_vm.py) use 300s; one expects predecessor SHA wiring absent from nonprod-deploy.yml"
+      "tests": [
+        "test_bounded_source_rpc_budget_is_exported_and_capped[1800-120]",
+        "test_bounded_source_rpc_budget_is_exported_and_capped[3600-120]",
+        "test_workflow_coordinate_release_passes_predecessor_pair_shas"
+      ],
+      "reason": "two expect a 120s controller timeout cap while the script (and test_deploy_nonprod_vm.py) use 300s; one expects predecessor SHA wiring absent from nonprod-deploy.yml",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
     },
     {
       "path": "scripts/test_evolution_daily_sweep_deploy_contract.py",
-      "tests": 1,
-      "reason": "expects a literal compose up command no longer present in the root case"
+      "tests": [
+        "test_dev_root_deploy_proves_evolution_scheduler_tick"
+      ],
+      "reason": "expects a literal compose up command no longer present in the root case",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
     },
     {
       "path": "scripts/test_ppl_alloc_009_deploy_proof_gate.py",
-      "tests": 2,
-      "reason": "expects three repeated env assignments and an old rejection message for staging-live"
+      "tests": [
+        "test_deploy_script_defaults_false_and_passes_exact_compose_env",
+        "test_deploy_script_allows_only_clean_strict_dev_root_when_enabled"
+      ],
+      "reason": "expects three repeated env assignments and an old rejection message for staging-live",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
     },
     {
       "path": "scripts/test_source_ingest_deploy_diagnostics_contract.py",
-      "tests": 2,
-      "reason": "preflight harness does not provide TW_REFRESH_SHARED_HELPERS_PY"
+      "tests": [
+        "test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale",
+        "test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session"
+      ],
+      "reason": "preflight harness does not provide TW_REFRESH_SHARED_HELPERS_PY",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
     }
-  ]
+  ],
+  "verified_script_commit": "e59096261f",
+  "acceptance_6": {
+    "replaced_by": "COORDINATOR DECISION 2026-12-24T23:05Z: no new failure relative to unmodified origin/dev, no assertion removed or relaxed",
+    "met": true,
+    "assertions": "test diff only adds test_deploy_script_keeps_size_headroom and its constant"
+  }
 }
