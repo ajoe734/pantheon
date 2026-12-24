@@ -1,0 +1,63 @@
+{
+  "task_id": "SOURCE-RETENTION-PINS-WIRED-20261224-DEV-3",
+  "development_for": "SOURCE-RETENTION-PINS-WIRED-20261224",
+  "resume_at": "Original card SOURCE-RETENTION-PINS-WIRED-20261224 (PR #9222, open): its hosted acceptance still has no successful deploy of 4b9c5c933b.",
+  "observed_at": "2026-12-24T17:10:22Z",
+  "run": {
+    "run_id": 51616011842,
+    "workflow": "Pantheon Nonprod Deploy",
+    "run_attempt": 1,
+    "backend_sha": "4b9c5c933bf0005eed5541738bd4a01250a8aee6",
+    "frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+    "conclusion": "failure",
+    "job": "Deploy dev under shared environment lease (159539790863)",
+    "first_failed_step": "19 Deploy dev VM stack under lease",
+    "later_failed_step": "29 Compensate dev deployment failure to exact hosted baseline"
+  },
+  "later_deploys": "None. 51616011842 was still the newest Pantheon Nonprod Deploy run at observed_at, so no later success supersedes it. Previous success: 51598606161 (43be04901d).",
+  "first_error": {
+    "at": "2026-12-24T16:11:37.627Z",
+    "text": "Connection to <dev-vm> closed by remote host.",
+    "position": "Post-rollout, after openclaw model-pool configure, inside retire_dormant_and_one_off_profile_containers (last line: retiring inactive openclaw-activation-ready-e2e profile containers)."
+  },
+  "following_errors": [
+    {
+      "at": "2026-12-24T16:11:38.099Z",
+      "text": "environment lease lost: heartbeat process <pid> stat is unavailable",
+      "reading": "Inferred from code to be a side effect of the failure cleanup, not the cause. scripts/run_with_dev_environment_lease.sh: a nonzero command exits 75, then cleanup_command -> stop_heartbeat_for_quarantine sends TERM and re-verifies the identity of the exiting heartbeat, which prints this line. The main-loop heartbeat-loss path would also print 'lease heartbeat identity/health was lost'; that line is absent."
+    },
+    {
+      "at": "2026-12-24T16:16:35.768Z",
+      "text": "ssh: connect to host <dev-vm> port 22: Connection timed out (compensation step, exit_code 255, failure_stage transport)"
+    },
+    {
+      "at": "2026-12-24T16:16:36.807Z",
+      "text": "rollback incomplete; lease remains quarantined until TTL"
+    }
+  ],
+  "attribution": {
+    "verdict": "not_established",
+    "summary": "The log shows the dev VM dropping the SSH session and later not answering on port 22. It shows no error from the 4b9c5c933b change. An indirect resource effect of that change cannot be excluded from this log.",
+    "against_direct_cause": [
+      "Compose config, image build and rollout passed with the new read-only mount and environment value.",
+      "The recreated source-ingest container reported Healthy at 16:05:12 and the scheduler started, so the added volume and SOURCE_INGEST_PIN_EVIDENCE_PATHS did not stop startup.",
+      "No Traceback, No space left or Cannot allocate line in the failed job log. Disk preflight passed with 85 GB free. openclaw gateway reported oom_kill=0 at 16:11:34 (that counter covers the gateway only, not the host)."
+    ],
+    "not_excluded": [
+      "With evidence paths now set, the pin source can resolve, so the dry_run retention sweep that the controller tick calls (services/source_ingestion/controller_worker.py run_retention_sweep) may do scanning it did not do before. The deploy log does not show whether or when it ran, or its memory use.",
+      "source-ingest has mem_limit 6g by default, which bounds that container but does not show host headroom."
+    ],
+    "needed_to_decide": "Human/Ops read-only check of the dev VM for 16:05Z-16:17Z: GCE instance operations (stop, reset, preemption, host error), serial console or journal (kernel OOM, sshd, shutdown), and source-ingest logs for POST /api/source-ingest/retention/run."
+  },
+  "environment_risk": "Compensation never reached the VM, so which backend version is running there is unverified. This task did not connect to the VM or probe it.",
+  "code_changes": "None. No regression test added because causation by 4b9c5c933b is not established. No minimal fix diff is proposed for the original card's files.",
+  "concurrent_work": "Open PRs listed at observed_at (limit 30): #9222 is the original card and #9248 audits build-input inventory; neither title addresses this deploy failure.",
+  "reproduce": [
+    "gh api repos/ajoe734/pantheon/actions/runs/51616011842",
+    "gh api repos/ajoe734/pantheon/actions/runs/51616011842/jobs",
+    "gh run view 51616011842 --repo ajoe734/pantheon --log-failed | grep -nE 'closed by remote host|environment lease lost|Connection timed out|rollback incomplete'",
+    "gh run list --repo ajoe734/pantheon --workflow 'Pantheon Nonprod Deploy' --limit 8",
+    "git diff 43be04901d 4b9c5c933b -- docker-compose.yml services/source_ingestion"
+  ],
+  "manifest_sync_required": false
+}
