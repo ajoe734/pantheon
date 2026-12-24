@@ -1419,8 +1419,10 @@ FIXED_DEFECT_REATTEMPT_OUTCOMES: tuple[FixedDefectOutcome, ...] = (
             "SemanticExtractionClient applied the interactive 8000/1000 token limits "
             "after paid HYPOTHESIS_CARD answers arrived without sending max_output_tokens"
         ),
-        required_substrings=("budget_breach",),
-        excluded_substrings=("no model call made", "> 3072"),
+        # Both halves of the old 8000/1000 message: "> 1000" alone also matches
+        # a card turn's "> 100000" input limit.
+        required_substrings=("budget_breach", "> 8000 or output ", "> 1000"),
+        excluded_substrings=("no model call made",),
     ),
     FixedDefectOutcome(
         code="compiler_proposer_15s_deadline_timeout",

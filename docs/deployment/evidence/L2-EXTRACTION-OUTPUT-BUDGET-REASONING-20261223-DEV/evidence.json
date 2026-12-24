@@ -1,0 +1,92 @@
+{
+  "task_id": "L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223-DEV",
+  "original_task_id": "L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223",
+  "resume_point": "the original task takes the merged dev version; hosted timeout rate and probe:discovery-pipeline acceptance stay there",
+  "carried_from": "local anchor 0b3f16f52c (compose, configure script, thinkingDefault and their test left out)",
+  "recorded_on": "2026-12-23",
+  "manifest_sync_required": false,
+  "design": "PANTHEON_L2_EXTRACTION_MAX_OUTPUT_TOKENS (default 3072, compose unchanged) is the answer budget; semantic_extraction.hypothesis_card_token_limits() adds a 3072 reasoning reserve and clamps to 1024-8192. Card extraction and the compile proposer both use that result. Thinking level is not pinned.",
+  "hosted_measurements": {
+    "source": "docs/operations/problem-register.md 2026-12-23 instance and the original task brief; not re-read by this owner",
+    "served_model": "openai-api-2/gpt-6.2-sol",
+    "thinking_level": "medium",
+    "successful_output_tokens": [
+      2763,
+      2959
+    ],
+    "successful_reasoning_tokens": [
+      1821,
+      1970
+    ],
+    "output_tokens_per_second": 78,
+    "failing_first_call_seconds": "about 40"
+  },
+  "incomplete_reason": {
+    "provider_reason_confirmed": false,
+    "inference": "max_output_tokens: successful turns sit just under 3072 and a failing first call lasts about as long as 3072 tokens at 78 tokens/s (39.4 s)",
+    "not_available": "the existing hosted samples record reasoning-only output, usage 0 and non_deliverable_terminal_turn, not incomplete_details.reason; no live provider call was made"
+  },
+  "offline_reproduction": {
+    "run_by": "original task session; not rerun here",
+    "image": "ghcr.io/openclaw/openclaw:2026.7.1",
+    "setup": "docker --network none; fake openai-responses provider answering reasoning only + incomplete_details.reason=max_output_tokens (the reason is injected, so it does not confirm the real one)",
+    "provider_requests_received": 3,
+    "gateway_log": "reasoning-only assistant turn detected, retrying 1/2 and 2/2, then retries exhausted",
+    "terminal_sse": "response.completed status=failed, text \"Agent couldn't generate a response. Please try again.\" (with warning sign)"
+  },
+  "resubmission": {
+    "configurable": false,
+    "reason": "maxReasoningOnlyRetryAttempts = 2 and maxEmptyResponseRetryAttempts = 1 are constants in the pinned release",
+    "handling": "the larger limit removes the trigger; a run that still ends without an answer is typed OPENCLAW_RESPONSES_NO_DELIVERABLE_TEXT (HTTP 503), recorded by the ledger as transport_error, not timeout. It fails when the gateway ends the run, not before its resubmissions."
+  },
+  "sizing": {
+    "answer_budget": 3072,
+    "reasoning_reserve": 3072,
+    "sent_max_output_tokens": {
+      "before": 3072,
+      "after": 6144,
+      "bounds": [
+        1024,
+        8192
+      ]
+    },
+    "worst_case_seconds": "6144 / 78 = 78.8, plus up to about 5 s overhead = about 84 s; client deadline 90 s",
+    "overhead_source": "failing first calls ended at 38-44 s; 3072 / 78 = 39.4 s",
+    "residual": [
+      "an env override above about 3400 sends more than can finish in 90 s at 78 tokens/s",
+      "if reasoning used all 6144 tokens, the gateway resubmission would be cut at the deadline and recorded as timeout",
+      "thinking level is not pinned, so a change of the model default changes reasoning use"
+    ]
+  },
+  "cost": {
+    "price_usd_per_million_tokens": {
+      "input": 2.0,
+      "output": 10.0
+    },
+    "price_source": "third-party trackers (https://pricepertoken.com/pricing-page/model/openai-gpt-6.2-sol), read 2026-12-23 by the original task session; not verified on the OpenAI pricing page or an invoice",
+    "assumption": "15000 input tokens per call (not measured), one provider request per call, no cache discount",
+    "ceiling_usd_per_call": {
+      "before_3072": 0.061,
+      "after_6144": 0.091
+    },
+    "ceiling_usd_per_day_at_400_calls": {
+      "before_3072": 24.3,
+      "after_6144": 36.6
+    },
+    "note": "a turn that exhausts the limit can make up to 3 billed provider requests because of the gateway resubmissions"
+  },
+  "retry_classification": {
+    "affected": true,
+    "file": "services/source_ingestion/hypothesis_card.py",
+    "finding": "client_interactive_token_budget_breach excluded only '> 3072', so a post-call budget_breach under the 6144 limit matched that old defect and the source was re-driven once",
+    "status": "fixed; scope approved by the operator 2026-12-24",
+    "rule": "requires both '> 8000 or output ' and '> 1000' (the old interactive limits); '> 1000' alone also matches a '> 100000' input limit"
+  },
+  "verification": {
+    "recorded_on": "2026-12-24, after rebase on current origin/dev",
+    "extraction_compiler_wiring_suites": "408 passed",
+    "adapter_suite": "364 passed and 3 real-gateway container tests failed on a 022-mode copy run with umask 077 (container could not read its config); those 3 passed when rerun with umask 022",
+    "deploy_and_model_pool_contracts": "39 passed, files unchanged"
+  },
+  "hosted_acceptance": "not part of this task"
+}
