@@ -16,13 +16,8 @@ PANTHEON_DEPLOY_CONTROLLER_CONTRACT_VERSION="dev-root-isolation-v1"
 # 150-180 seconds. Keep the compose default fail-closed at 120 seconds, while
 # managed dev deploys explicitly allow one slow tick plus scheduling headroom.
 DEV_LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS="${DEV_LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS:-300}"
-# Strict by default: the dev deploy must not silently re-force stub/permissive
-# auth on every run. docker-compose.yml's own PANTHEON_BFF_AUTH_STUB/MODE
-# defaults are strict/false, but this script always passes an explicit value
-# into the compose environment (see PANTHEON_BFF_AUTH_STUB= below), which
-# overrides the compose file default regardless of what it says. Operators who
-# need a permissive dev session must opt in explicitly via
-# DEV_BFF_AUTH_STUB=true DEV_BFF_AUTH_MODE=permissive.
+# Strict by default. This script always passes an explicit value that overrides the
+# compose default; opt in with DEV_BFF_AUTH_STUB=true DEV_BFF_AUTH_MODE=permissive.
 DEV_BFF_AUTH_STUB="${DEV_BFF_AUTH_STUB:-false}"
 DEV_BFF_AUTH_MODE="${DEV_BFF_AUTH_MODE:-strict}"
 DEV_BFF_AUTH_READINESS_TIMEOUT_SECONDS="${DEV_BFF_AUTH_READINESS_TIMEOUT_SECONDS:-120}"
@@ -42,11 +37,8 @@ DEV_PERSONA_RANKING_TOKEN_FILE="${DEV_PERSONA_RANKING_TOKEN_FILE:-${PERSONA_RANK
 DEV_PERSONA_ALLOCATION_TOKEN_FILE="${DEV_PERSONA_ALLOCATION_TOKEN_FILE:-${PERSONA_ALLOCATION_TOKEN_FILE:-/run/pantheon-principals/PERSONA_ALLOCATION_TOKEN}}"
 DEV_SHADOW_REPLAY_AGENT_ID="${DEV_SHADOW_REPLAY_AGENT_ID:-${PANTHEON_SHADOW_REPLAY_AGENT_ID:-}}"
 DEV_SHADOW_REPLAY_POLICY_URL="${DEV_SHADOW_REPLAY_POLICY_URL:-${PANTHEON_SHADOW_REPLAY_POLICY_URL:-}}"
-# Governed verifier/dev-login credentials for the strict auth cutover. These
-# must come from a secret source (GitHub Actions secrets in CI), never from
-# compose file defaults. When strict mode is requested without them, the
-# preflight gate below refuses to deploy rather than shipping a strict-looking
-# BFF where every protected route is actually unusable.
+# Verifier/dev-login credentials come from a secret source, never compose defaults.
+# Strict mode without them is refused by the preflight gate.
 DEV_BFF_JWT_SECRET="${DEV_BFF_JWT_SECRET:-}"
 DEV_PAPER_PRINCIPALS_AUTHORIZED="${DEV_PAPER_PRINCIPALS_AUTHORIZED:-false}"
 PANTHEON_DEV_CAPITAL_JWT_SECRET="${PANTHEON_DEV_CAPITAL_JWT_SECRET:-$DEV_BFF_JWT_SECRET}"
@@ -547,6 +539,7 @@ configure_management_ai_dev_env() {
 }
 
 configure_management_ai_dev_kernel_env() {
+  : "${DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN:=}" "${DEV_OPENCLAW_ANTHROPIC_API_KEY_2:=}" "${DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2:=}"
   if [[ "$DEPLOY_ENV" != "dev" ]]; then
     return
   fi
@@ -1530,12 +1523,8 @@ PY
   fi
 }
 
-# One required scheduled/async worker per twelve-loop lane. The deploy fails
-# closed if the selected profile set does not resolve every one of these, so a
-# narrowed PANTHEON_DEV_COMPOSE_PROFILES can no longer silently deactivate a
-# loop. source-ingest-scheduler and source-ingest-agora-projector are
-# deliberately absent: they stay opt-in behind the bounded egress profile that
-# validate_source_refresh_profile guards.
+# One required scheduled/async worker per twelve-loop lane; fail closed if omitted.
+# source-ingest-scheduler and source-ingest-agora-projector stay opt-in.
 REQUIRED_LOOP_WORKERS=(
   # source_ingestion
   source-ingest
@@ -1625,19 +1614,10 @@ curl_with_retry() {
 wait_for_exact_bff_lifecycle_readiness() {
   local url="$1"
 
-  # Full root replacements must re-stamp the lifecycle bundle when the
-  # deployment SHA changes. The current hosted state is about 3 GiB and the
-  # fail-closed atomic republish has taken about 8 minutes before the exact SHA
-  # becomes observable. Give that deployment-pending phase a bounded 600-second
-  # window; acceptance still requires the exact SHA and accepted live truth.
-  # Once exact trusted recovery is observable, grant only monotonic recovery a
-  # bounded 180-second extension (780 seconds total).
-  # If an exact/live projector briefly becomes generally unavailable during
-  # dependency warm-up, retain that exact evidence for at most 30 seconds and
-  # require /livez or /bff/version to keep proving the same running target.
-  # Compose separately gates /livez, so each invocation gets its own
-  # lifecycle-readiness acceptance budget; image/process startup cannot
-  # consume it.
+  # Root replacement republishes the lifecycle bundle (about 8 minutes): allow 600s for
+  # a pending exact SHA, plus 180s only for monotonic trusted recovery (780s total).
+  # A briefly unavailable projector keeps exact evidence for at most 30s while /livez
+  # or /bff/version proves the same target. Each invocation has its own budget.
   python3 scripts/wait_for_bff_lifecycle_readiness.py \
     --url "$url" \
     --expected-deployment-sha "${PANTHEON_DEPLOY_SHA}" \
@@ -2290,11 +2270,8 @@ for requested_symbol in spot_symbols:
     if connector_id not in connector_ids or not any(str(source_id).startswith(expected_prefix) for source_id in source_ids):
         raise SystemExit(f"active paper snapshot lacks official exchange lineage for {requested_symbol}")
     if is_taiwan_symbol(canonical_symbol):
-        # Governed Taiwan (Asia/Taipei) market-session freshness rule shared
-        # with market_snapshot_admission: admits the latest official close
-        # across weekends/evidenced holidays instead of a flat 24h gate,
-        # while still fail-closing weekday staleness, a stale refresh
-        # receipt, unverifiable calendar evidence, and non-official lineage.
+        # Asia/Taipei market-session freshness shared with market_snapshot_admission;
+        # fail closed on stale or unverifiable calendar, receipt or lineage.
         observed_at_raw = snapshot.get("observed_at")
         refresh_dt = timestamp(observed_at_raw) if observed_at_raw else None
         ev = snapshot.get("calendar_evidence")
@@ -2700,11 +2677,8 @@ TW_MONITORED_CLOSE_PY
   } | docker exec -i "${cid}" python3 - >"${out_path}" 2>/dev/null || return 1
 }
 
-# Reads FinMind broker coverage records through the real strict JWT/tenant
-# boundary using a bounded per-run bundle + source-record read instead of an
-# unbounded /api/source-ingest/source-records full-table scan. A short-lived
-# HS256 token is minted inside the source-ingest container from its own runtime
-# verifier env, so no secret reaches the host command line, logs or stdout.
+# Bounded per-run FinMind broker coverage read via the strict JWT/tenant boundary.
+# The short-lived HS256 token is minted in the container and never leaves it.
 fetch_finmind_source_records() {
   local out_path="$1" since="${2:-}" cid=""
   cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
@@ -2786,12 +2760,10 @@ print(json.dumps({"source_records": records}))
 FINMIND_RECORDS_PY
 }
 
-# Whole-market tw_broker_top defaults to per-symbol requests with a durable session cursor.
-# SponsorPro whole-day parquet is available only with FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true.
-# It runs inside the bounded
-# running source-ingest container against its own market_data_store; the token is passed by name from
-# this environment (docker exec -e NAME, never a value on a command line) and is never printed.
-# Sets BROKER_WHOLE_MARKET_JSON to the run receipt (counts, requests, bytes, coverage, status).
+# Whole-market tw_broker_top: per-symbol requests with a durable session cursor
+# (whole-day parquet only with FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true), in the
+# running source-ingest container. The token is passed by name and never printed.
+# Sets BROKER_WHOLE_MARKET_JSON to the run receipt.
 run_finmind_broker_whole_market() {
   local cid="" out="" rc=0 check_only="${1:-false}"
   BROKER_WHOLE_MARKET_JSON=""
@@ -3416,11 +3388,9 @@ if missing:
     emit("proceed", reason="closed_session_missing", session_date=str(session_date), symbols=missing, **missing_extras)
 if admission_failure:
     emit("error", reason="existing_snapshot_admission_failed", detail=admission_failure)
-# TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 + TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204:
-# a session covered only by provisional collector closes (active Paper or monitored SnapshotUniverse
-# cash members) still lacks its official OpenAPI rows. Once the official next-morning publication
-# time has passed, proceed and report exact same-session pending_session_symbols so the existing
-# bounded official refresh carries them into request["symbols"] without widening active Paper history.
+# Sessions covered only by provisional collector closes lack official rows: after
+# publication time, report them as pending_session_symbols so the bounded refresh
+# requests them without widening active Paper history.
 pending_official, pending_session_symbols, prior_session_pending = _collect_pending_official(session_date)
 if pending_official:
     pending_kwargs = {
@@ -3458,13 +3428,9 @@ source_ingest_restore_clock() {
   python3 -c 'import time; print(int(time.monotonic()))'
 }
 
-# Run 46114700528: restore start 06:21:15Z, first ready 06:24:27Z (193s rounded up). Run 46323645365
-# (2026-11-30): source-ingest first answered 280s after its recreate, and the restored steady
-# controller still needs one tick before /readyz turns 200; its 300s restore wait ended at 302s
-# without one. 420s plus 5s diagnostic read, a shared 120s starting-posture recheck and 5s final
-# readyz read leave 50s for orchestration inside the 600s restore reserve. Curl time counts against
-# the deadline; each call is capped at 5s. Status 75 distinguishes readiness exhaustion from
-# image/env/recreate failures.
+# Restore readiness can exceed 300s after a recreate. 420s + 5s diagnostic read, 120s
+# posture recheck and 5s final read leave 50s within the 600s restore reserve.
+# Curl time counts; calls are capped at 5s. 75 = readiness exhaustion only.
 wait_for_source_ingest_restore_readiness() {
   local deadline now remaining call_bound pause started
   started="$(source_ingest_restore_clock)"
@@ -3489,16 +3455,10 @@ wait_for_source_ingest_restore_readiness() {
   done
 }
 
-# TW-REFRESH-BOUNDED-ENTER-READINESS-20261130 (run 46323645365): a bounded runtime stops the steady
-# controller before it recreates source-ingest, so the controller heartbeat /readyz requires (at
-# most 300s old) goes stale while source-ingest still cold-starts (first answer 177s, about 200s
-# and 280s after a recreate on 2026-11-30). Inside a bounded window that stale heartbeat is caused
-# by the window itself: a 503 whose only failing dependency is source_freshness with
-# controller_stale=true counts as ready. Every other 503 (controller readback warm-up or its error,
-# snapshot lookup, search posture) and every non-JSON answer still fails. The bounded scheduler's
-# own tick refreshes the heartbeat. Prints "ready" or "controller_stale" when ready.
-# One log line of typed readiness facts only. Exception messages, arbitrary reason strings,
-# dependency names and details can contain credentials or environment values; never echo them.
+# A bounded runtime stops the steady controller before recreating source-ingest, so
+# the /readyz heartbeat goes stale during cold start: a 503 whose only failing
+# dependency is source_freshness with controller_stale=true counts as ready; every
+# other 503 or non-JSON answer fails. Prints "ready" or "controller_stale".
 source_ingest_readyz_failure_summary() {
   python3 -c 'import json, sys
 raw = sys.stdin.read()
@@ -3638,10 +3598,8 @@ if action == "bounded":
     bounded_dataset = os.environ.get("SOURCE_INGEST_BOUNDED_DATASET") or ""
     if bounded_dataset:
         env["SOURCE_INGEST_BOUNDED_DATASET"] = bounded_dataset
-    # FinMind reads env://FINMIND_API_TOKEN; the recorded container env may carry
-    # an old or empty value, so the supplied secret overrides it for this window only.
-    # Restore rebuilds env from the recorded pre-environment, so the old value returns.
-    # One bounded runtime per run: the token is carried when the run has a FinMind profile.
+    # A supplied FINMIND_API_TOKEN overrides the recorded one for this window only;
+    # restore rebuilds the recorded pre-environment.
     if os.environ.get("PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN") == "true" or os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") in ("tw-finmind-broker-daily-report", "tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation", "tw-finmind-kbar-1m"):
         finmind_token = os.environ.get("FINMIND_API_TOKEN") or ""
         if not finmind_token:
@@ -3668,11 +3626,8 @@ elif action == "restore":
     controlled = ("PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "SOURCE_INGEST_CONTROLLER_MODE")
     restored_env = dict(x.split("=", 1) for x in pre_list if "=" in x)
     restored_env.update({k: env[k] for k in controlled if k != "SOURCE_INGEST_CONTROLLER_MODE" or k in restored_env})
-# "compose up --no-build" starts whatever image the Compose name resolves to, and
-# a stale plain tag left by an earlier failed deploy once pointed at a rejected
-# candidate. Pin source-ingest to the recorded running image ID with a Compose
-# override so neither the bounded refresh nor its restore depends on any tag, and
-# stop before recreating unless the pinned image exists locally under that exact ID.
+# "up --no-build" trusts image names and a stale tag can point at a rejected build:
+# pin source-ingest to the recorded running image ID, which must exist locally.
 if expected_img:
     import atexit, shutil, tempfile
     pin_dir = tempfile.mkdtemp(prefix="source-ingest-pin-")
@@ -4298,12 +4253,9 @@ conn_dict = adapter.connector().to_dict()
 conn_dict.pop("schema_version", None)
 fetch_cfg = adapter.fetch_config()
 if is_finmind:
-    # The adapter's own request is empty; bind the first bounded batch here. Every scheduled
-    # batch job carries its own symbols in job_parameters, which override request.symbols, so
-    # all batches are processed. max_records is the per-job top-N buy+sell budget and must stay
-    # within the generic provider_owned_adapter guard.
-    # Fundamentals jobs are bounded by the rule's max_symbols_per_run and the adapter's
-    # fail-closed 500-record cap (an over-cap window raises; it is never truncated).
+    # Bind the first batch; scheduled job_parameters symbols override request.symbols.
+    # max_records is the per-job top-N budget, within the adapter guard. Fundamentals
+    # are bounded by max_symbols_per_run and the adapter's 500-record cap (raises).
     rows_per_symbol = 1 if is_fund else int(adapter.max_rank) * 2
     per_job_budget = 500 if is_fund else rows_per_symbol * FINMIND_MAX_SYMBOLS_PER_JOB
     if per_job_budget > FINMIND_FETCH_MAX_RECORDS_CAP:
@@ -4317,10 +4269,8 @@ if is_finmind:
     ]
     if not is_fund and any(len(batch) * rows_per_symbol > FINMIND_FETCH_MAX_RECORDS_CAP for batch in finmind_batches):
         raise SystemExit("FinMind fanout produced a batch exceeding the fetch.max_records guard")
-    # The adapter's fetch_config() also carries provider-descriptive keys (base_url, endpoint,
-    # secret_ref_id, dataset, history_start, max_rank) that the strict ConfiguredFetchBody DTO
-    # forbids; their intent already lives in adapter_config (secret_ref_id, max_rank) and the
-    # registered adapter token. Keep only the typed fetch-body keys; DTO stays strict.
+    # Keep only typed fetch-body keys; the strict ConfiguredFetchBody DTO forbids the
+    # provider-descriptive fetch_config() keys (their intent is in adapter_config).
     typed_fetch_keys = ("mode", "adapter", "adapter_config", "next_watermark")
     fetch_cfg = {
         **{key: fetch_cfg[key] for key in typed_fetch_keys if key in fetch_cfg},
@@ -4336,11 +4286,8 @@ else:
     if list(adapter_cfg.get("contracts") or []) != contracts:
         raise SystemExit(f"Adapter fetch_config contracts mismatch: {adapter_cfg.get('contracts')!r} != {contracts!r}")
 
-# All bounded refresh connectors (FinMind fundamentals, FinMind broker, and TAIFEX SSF) are
-# allowlisted by exact connector id in the persona source reconciler, which is the single writer
-# of persona_source_reconciliation and decides require_connector_approved from that allowlist.
-# The refresh registers the bare adapter contract (no marker and no injected approval metadata)
-# so a repeated run matches the reconciler-owned persisted contract (RC2).
+# The persona source reconciler alone writes approval, by exact connector id;
+# register the bare adapter contract so repeated runs match its persisted one.
 
 
 def request_json(url: str, *, method: str = "GET", payload: dict | None = None, timeout: float = 30.0) -> dict:
@@ -4416,11 +4363,8 @@ if personas and isinstance(personas[0], dict):
     }
 
 if not is_fund and reconcile_persona is not None:
-    # TAIFEX SSF and FinMind broker are not in default_desired_state.json, so the steady
-    # authoritative snapshot retires them (status=disabled + retired_by_authoritative_snapshot)
-    # between runs, and a fresh store does not yet hold them. Reconcile the single target
-    # requirement through the reconciler first so it writes/restores its own marker and enabled
-    # status before the bare adapter contract registration binds the run-scoped fetch config.
+    # TAIFEX SSF and FinMind broker are not in default_desired_state.json: reconcile the
+    # target first (restores marker and enabled status), then register the contract.
     reconcile_resp = request_json(
         f"{api_url}/api/source-ingest/persona-source-provisioning/reconcile",
         method="POST",
@@ -4966,13 +4910,9 @@ execute_taiwan_refresh_preflight_only() {
   return 0
 }
 
-# SOURCE-BROKER-TWO-YEAR-BACKFILL-HOSTED-20261127: resumable two-year FinMind broker-branch backfill
-# into governed keyed/tw_broker_top (compact top-20 buy/sell rows per symbol, no side directory).
-# Runs inside the bounded runtime the refresh uses (--bounded-runtime-run with cgroup memory.peak
-# capture and one steady restore, guarded before start and before each session by
-# bounded_runtime_market_open_guard); the token is passed by name only (docker exec -e FINMIND_API_TOKEN)
-# and is never printed while redacted Python stderr reaches the step log. Also supports read-only
-# two-year coverage verification (BROKER_BACKFILL_VERIFY_ONLY=true, egress=deny, no token).
+# Resumable two-year FinMind broker-branch backfill into keyed/tw_broker_top, inside
+# the bounded runtime (memory.peak capture, market-open guard, one steady restore).
+# Token passed by name, never printed; BROKER_BACKFILL_VERIFY_ONLY=true is read-only.
 run_finmind_broker_backfill() {
   local output_path="${1:-}" cid="" out="" rc=0 verify_only="${BROKER_BACKFILL_VERIFY_ONLY:-false}"
   local allowed_hosts="${PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS:-api.finmindtrade.com,storage.googleapis.com}"
@@ -5347,10 +5287,8 @@ verify_source_ingest_container_counts() {
   return "${rc}"
 }
 
-# PIDs of refresh-only invocations of this run that are still alive on the host (a refresh
-# whose runner step timed out or was cancelled keeps running remotely). Matched by the run id
-# and call markers in the process environment; the steady check itself (STEADY_CHECK=true)
-# and this shell are never matched. STEADY_CHECK_PROC_ROOT exists for tests only.
+# Live host PIDs of this run's refresh-only calls (run id and call markers); never the
+# steady check or this shell. STEADY_CHECK_PROC_ROOT is for tests only.
 steady_check_find_refresh_orphans() {
   local proc_root="${STEADY_CHECK_PROC_ROOT:-/proc}" run_id="${PANTHEON_REFRESH_RUN_ID:-}" d pid env_text
   [[ -n "${run_id}" ]] || return 0
@@ -5426,13 +5364,10 @@ except Exception:
 }
 
 # ---------------------------------------------------------------------------------------------
-# One bounded runtime per refresh run (TW-REFRESH-ONE-BOUNDED-RUNTIME-PER-RUN-20261120).
-# The first profile call of a run that needs a refresh records the steady posture in a state
-# directory on this host, stops the steady controller and recreates source-ingest ONCE into the
-# bounded runtime (egress = union of the hosts of the run; FinMind token only when the run has a
-# FinMind profile). Later profile calls reuse it and only start and remove their own one-shot
-# containers. The steady check of the same run restores the steady posture ONCE from that state.
-# BOUNDED_RUNTIME_STATE_ROOT exists for tests only.
+# One bounded runtime per refresh run: the first profile records the steady posture,
+# stops the steady controller and recreates source-ingest once (run-wide egress; token
+# only with a FinMind profile). Later profiles reuse it; the steady check restores once.
+# BOUNDED_RUNTIME_STATE_ROOT is for tests only.
 # ---------------------------------------------------------------------------------------------
 bounded_runtime_state_dir() {
   printf '%s/pantheon-bounded-runtime-%s' "${BOUNDED_RUNTIME_STATE_ROOT:-/tmp}" "${PANTHEON_REFRESH_RUN_ID:-}"
@@ -5534,17 +5469,11 @@ except Exception:
     sys.exit(1)' "${dir}/pre_env.json"
 }
 
-# A record only describes the stack while the bounded runtime it recorded is still in place. Retires (without
-# restoring anything) a record that (a) was never entered (BR_PHASE=captured, BR_ENTER_COUNT=0) or (b) was
-# superseded by a later release (the running source-ingest image differs from BR_IMAGE_ID, or none of the
-# recorded steady containers exists any more), and only when no pantheon-bounded-refresh-* container exists
-# and the steady posture verifies healthy (steady_posture_problem). An entered same-image record whose
-# exact pre-environment and all recorded running containers match is retired as restored_in_place. Retiring = one receipt line in the log and
-# in BOUNDED_RUNTIME_RETIRED_LOG (capped to its last BOUNDED_RUNTIME_RETIRED_LOG_LINES lines; its name does not
-# match the record glob), then the record directory is deleted, so a dead run leaves at most one receipt.
-# Returns 0 when retired; 1 when the record must be restored as recorded (TW-REFRESH-STALE-BOUNDED-RUNTIME-
-# RECORD-BLOCKS-REFRESH-20261127: run 45985422058 left a captured, never entered record whose image no longer
-# existed, and every later refresh failed trying to restore it).
+# Retire (restoring nothing) a record that was never entered or was superseded by a
+# later release, only with no pantheon-bounded-refresh-* container and a healthy
+# steady posture; an entered same-image record with exact pre-environment and running
+# containers is restored_in_place. Leaves one receipt line in the capped
+# BOUNDED_RUNTIME_RETIRED_LOG. Returns 0 when retired, 1 to restore as recorded.
 bounded_runtime_retire_if_not_in_place() {
   local dir="$1" current_image="$2" cid="${3:-}" retire_reason="" steady_id steady_left=0 reason="" waited_cids=" " receipt log cap
   [[ -z "$(docker ps -a -q --filter 'name=^pantheon-bounded-refresh-' 2>/dev/null || true)" ]] || return 1
@@ -5586,13 +5515,10 @@ print(json.dumps({"retired": {"current_image": a[3], "phase": a[1], "reason": a[
   return 0
 }
 
-# Restores the steady posture of ONE bounded runtime from its recorded state: the recorded
-# pre-environment (so neither the run egress union nor the FinMind token stays), the recorded image,
-# the stopped steady controller and projector, then removes created leftovers and checks the counts.
-# A record whose bounded runtime is no longer in place is retired instead (bounded_runtime_retire_if_not_in_place).
-# Sets BOUNDED_RUNTIME_SUMMARY_JSON, and BOUNDED_RUNTIME_RESTORE_FAILED_PART (comma separated: record_incomplete,
-# recorded_image_missing, source_ingest_restore, steady_container_start, container_counts, controller_mode) on
-# failure. Removes the state directory only when everything succeeded; a failed restore keeps the record.
+# Restore ONE bounded runtime from its record (pre-environment, image, stopped
+# services, leftovers, counts), or retire it if no longer in place. Sets
+# BOUNDED_RUNTIME_SUMMARY_JSON and, on failure, BOUNDED_RUNTIME_RESTORE_FAILED_PART.
+# The state directory is removed only on success.
 bounded_runtime_restore_from_state() {
   local dir="$1" restore_rc=0 cid current_image="" parts=() sched_cid sched_mode readiness_rc=0 reason="" waited_cids=" "
   BOUNDED_RUNTIME_SUMMARY_JSON=""; BOUNDED_RUNTIME_RETIRE_REASON=""; BOUNDED_RUNTIME_RESTORE_FAILED_PART=""
@@ -6356,10 +6282,8 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     extra_bounded_env_args+=(-e SOURCE_INGEST_DESIRED_STATE_PATH=/data/source-ingest/bounded-refresh/desired_state.json)
   fi
 
-  # Every FinMind symbol batch (25 symbols each) is its own frontier item and one tick claims at
-  # most max_concurrency items, while the controller rejects any remaining backlog. Size the
-  # concurrency and the bounded tick count so every batch drains: batches up to the API cap finish in a
-  # single tick; more need ceil(batches/cap) ticks (hard cap 24 ticks).
+  # Each 25-symbol batch is a frontier item and backlog is rejected: size concurrency
+  # and ticks so every batch drains (hard cap 24 ticks).
   local bounded_max_ticks=1 bounded_concurrency=1
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" == "tw-finmind-broker-daily-report" ]]; then
     local finmind_symbol_count finmind_batch_count
@@ -6569,11 +6493,8 @@ try:
     assert auth.get("interactionCapabilityReady") is True, f"auth.interactionCapabilityReady={interaction_ready!r}"
     assert auth.get("verifierReady") is True, f"auth.verifierReady={verifier_ready!r}"
 except AssertionError as err:
-    # Deployed configuration cannot change while we poll. Retrying a posture
-    # violation only converts a precise "this build came up with the wrong auth
-    # posture" into a vague "contract not satisfied within Ns timeout", which
-    # sends whoever reads it hunting for a slow dependency that does not exist.
-    # Fail immediately with the real reason instead (exit 2 = terminal).
+    # Deployed configuration cannot change while polling: a posture violation fails
+    # immediately (exit 2 = terminal) instead of timing out.
     terminal_markers = ("auth.mode=", "auth.stub=", "auth.sessionKind=")
     detail = str(err)
     if any(marker in detail for marker in terminal_markers):
@@ -6582,11 +6503,7 @@ except AssertionError as err:
     print(f"contract assertion failed: {detail}")
     sys.exit(1)
 
-# Assistant provider health is observability only, never a release gate. The BFF
-# computes ready/authReady without it on purpose (see _bff_auth_readiness: "a
-# provider outage or probe failure must never flip a validly authenticated
-# strict session to not-ready"), so a provider credential outage must not block
-# or roll back an otherwise healthy release.
+# Assistant provider health is observability only, never a release gate.
 if provider_ready is not True:
     print(f"advisory: assistant provider not ready (providerReady={provider_ready!r}, provider={provider_info!r})")
 ' "${PANTHEON_DEPLOY_SHA}" "${readiness_payload}" 2>&1)"; then
@@ -6680,11 +6597,8 @@ preserve_known_deploy_runtime_state() {
   local exclude_file
 
   if [[ -e "$planning_pointer_path" || -L "$planning_pointer_path" ]]; then
-    # Resolve the session from the current runtime pointer before stashing or
-    # detaching. The validator is loaded from the exact target commit so this
-    # first deployment of a validator change does not depend on the old
-    # checkout containing the helper. It accepts only canonical repo-relative
-    # planning session paths and rejects traversal and symlink escapes.
+    # Resolve the session before stash/detach, with the validator from the target commit;
+    # only canonical repo-relative session paths (no traversal or symlink escape).
     planning_session_path="$({
       git show "${PANTHEON_DEPLOY_SHA}:scripts/deploy_planning_runtime_paths.py" \
         || error "target commit is missing the planning runtime path validator"
@@ -6697,12 +6611,8 @@ preserve_known_deploy_runtime_state() {
     if [[ ! -e "$path" ]]; then
       continue
     fi
-    # Runtime-owned untracked files may not be readable by the deploy user.
-    # Register them in this checkout's private exclude file before asking git
-    # for worktree status; otherwise `git stash --include-untracked` attempts
-    # to open the file and aborts the deployment with EACCES. The file remains
-    # in place across the detached checkout and the repository-level ignore in
-    # the target commit makes this local exclusion unnecessary thereafter.
+    # Privately exclude runtime-owned untracked files first: an unreadable one makes
+    # `git stash --include-untracked` abort with EACCES.
     if ! git ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
       exclude_file="$(git rev-parse --git-path info/exclude)"
       mkdir -p "$(dirname "$exclude_file")"
@@ -6711,12 +6621,8 @@ preserve_known_deploy_runtime_state() {
       fi
       continue
     fi
-    # Skip gitignored runtime paths (e.g. .orchestrator/metrics,
-    # .orchestrator/watchdog-state.json). `git checkout` never touches ignored
-    # files, so they survive the detach untouched and do not need stashing; and
-    # `git stash push -- <ignored-pathspec>` hard-errors ("paths are ignored by
-    # .gitignore"), which under `set -e` aborts the whole deploy. Only tracked
-    # paths can be clobbered by checkout, so only those need preserving.
+    # Skip gitignored paths: checkout never touches them and `git stash push` on them
+    # errors out, aborting the deploy. Only tracked paths need preserving.
     if git check-ignore -q -- "$path"; then
       continue
     fi
@@ -7567,15 +7473,9 @@ verify_steady_stack_complete() {
   verify_exact_component_deployment "${stack_services[@]}"
 }
 
-# Services whose image this release builds AND labels with the release SHA,
-# derived from docker-compose.yml (never a hand-kept list): a service with a
-# build section that passes GIT_SHA as a build arg or sets the
-# org.opencontainers.image.revision label. All profiles are rendered so the
-# bounded dev-paper-principals issuer is covered. A service on a prebuilt or
-# third-party image (e.g. openclaw-gateway, fixed tag, no GIT_SHA arg) is not
-# listed, so its older revision label is not a release mismatch. Prints nothing
-# when the Compose config cannot be rendered; callers then fail closed and
-# require the revision for every service.
+# Services this release builds and labels with the release SHA, derived from all
+# compose profiles (GIT_SHA build arg or revision label). Prints nothing if Compose
+# cannot render; callers then require the revision for every service.
 release_labelled_services() {
   GIT_SHA="${GIT_SHA:-${PANTHEON_DEPLOY_SHA:-${DEPLOY_SHA:-}}}" \
     docker compose -p pantheon -f docker-compose.yml --profile '*' config --format json 2>/dev/null \
@@ -7707,12 +7607,8 @@ verify_exact_component_deployment() {
       image="$(docker inspect --format '{{.Config.Image}}' "$container_id" 2>/dev/null || true)"
       image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
       compose_image_id="$(docker compose -p pantheon -f docker-compose.yml images -q "$service" 2>/dev/null || true)"
-      # Docker Compose v2 has emitted both canonical ``sha256:<digest>`` and
-      # bare 64-character digests from ``images -q`` across supported
-      # releases. Docker inspect remains canonical, so normalize only the
-      # well-formed bare representation before comparing the two identities.
-      # Any other output (including multiple IDs) stays unchanged and fails
-      # the strict format check below.
+      # Compose may print bare or sha256:-prefixed image IDs: normalize only a
+      # well-formed bare digest; anything else fails the strict check below.
       if [[ "$compose_image_id" =~ ^[0-9a-f]{64}$ ]]; then
         compose_image_id="sha256:${compose_image_id}"
       fi
@@ -8407,15 +8303,9 @@ prune_dev_docker_storage_for_build() {
   docker_storage_diagnostics "after prune"
 }
 
-# Build cache size in bytes, or "unknown". Asks the daemon that
-# `docker system df` and `docker builder prune` talk to for its build cache only
-# (GET /system/df?type=build-cache), so no image, container or volume walk can
-# stall it. BuildCacheUsage.TotalSize is the number Docker 29 prints in the
-# `docker system df` "Build Cache" row (every record, shared ones included), in
-# exact bytes; the cap is parsed the way Docker parses --keep-storage (binary).
-# The CLI offers no such query without buildx, which the Dev host lacks. Exit 65
-# means the daemon or builder identity cannot be confirmed (non-local endpoint,
-# or BUILDX_BUILDER naming another builder).
+# Build cache bytes (or "unknown") via GET /system/df?type=build-cache only, so no
+# image/container/volume walk can stall it; Dev has no buildx. The cap is parsed as
+# binary like --keep-storage. Exit 65: daemon or builder identity unconfirmed.
 # Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s).
 dev_docker_builder_cache_bytes() {
   local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
@@ -8431,12 +8321,8 @@ dev_docker_builder_cache_bytes() {
   if ! command -v timeout >/dev/null 2>&1; then
     return 127
   fi
-  # The raw response is piped to the parser (a Bash variable drops NUL bytes).
-  # Docker omits a zero TotalSize, so its absence is zero only for an empty cache
-  # or when complete records add up to zero; every record carries Size. Duplicate,
-  # unknown or misplaced fields, mistyped, contradictory or beyond-int64 (Bash
-  # arithmetic) usage is unknown, as are record lists that disagree with the
-  # totals. An empty record list proves no zero.
+  # Pipe raw bytes (variables drop NULs). A missing zero TotalSize counts as zero only
+  # if complete records prove it; malformed or inconsistent usage is unknown.
   local usage="" rc=0
   usage="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" bash -c '
     context="$(docker context show)" || exit
@@ -8500,12 +8386,9 @@ print(int(float(m.group(1)) * units[m.group(2).lower()]))
 ' "$1"
 }
 
-# Brings the Docker build cache back under the cap after a build, on both the
-# root and bff component paths. Protection of every compose container image is
-# a precondition (skip when it fails); no `-a`/`-af` builder prune is ever used.
-# Never fails the deploy, but a skipped/timed-out/failed/over-cap prune is
-# reported as not done (with cache size before/after) in the log and, through an
-# ADVISORY_CHECK_RESULT line, in the workflow deploy summary.
+# Cap the build cache after a build (root and bff). Requires protecting all compose
+# container images; never uses -a/-af. Never fails the deploy, but reports a missed
+# cap in the log and an ADVISORY_CHECK_RESULT line.
 cap_dev_docker_builder_cache_after_build() {
   local phase="${1:-after_build}"
   if [[ "${PANTHEON_DEPLOY_ENV}" != "dev" ]]; then
@@ -8773,7 +8656,8 @@ with_dev_bff_runtime_env() {
   local proof_flag="$2"
   shift 2
   local bridge_line
-  while IFS= read -r bridge_line; do
+  while IFS= read -r bridge_line
+  do
     export "${bridge_line}"
   done < <(memory_llm_bridge_env)
   # Preserve the caller's selection: root rollout supplies root profiles,
@@ -9033,14 +8917,10 @@ ARTIFACT_PY
     fi
   fi
 
-  # The trusted driver checks the external manifest seal, all exact identities,
-  # immutable prior Compose bytes, guard pulses, image readbacks and owner
-  # preservation. It restores allowlisted baseline paths and historical auth
-  # booleans from the sealed manifest, never from candidate defaults;
-  # no issuer, source checkout, FE switch or Caddy write belongs in this lane.
-  # auto = whole-stack for a baseline restore of a v2 baseline (both compensation
-  # entry points); the roundtrip baseline restore passes images and keeps the
-  # three-image scope. The driver, not this shell, enforces what is allowed.
+  # The trusted driver verifies the sealed manifest, identities and prior Compose bytes
+  # and restores only sealed baseline values; no issuer, checkout, FE or Caddy writes.
+  # auto = whole stack for a v2 baseline restore; the roundtrip passes images and keeps
+  # the three-image scope. The driver enforces what is allowed.
   local artifact_scope="${PANTHEON_DEV_ARTIFACT_SCOPE:-auto}"
   [[ "${artifact_scope}" =~ ^(auto|images|stack)$ ]] || error "artifact scope must be auto, images or stack"
   # Explicit opt-in only (exact-artifact roundtrip); ordinary releases never pass the flag.
@@ -9255,12 +9135,8 @@ steady_service_rows() {
   done
 }
 
-# The steady service set a profile must keep running, derived from
-# docker-compose.yml (never from what happens to be running): every service of
-# the selected profiles whose resolved restart policy is unless-stopped/always.
-# One-shot services (restart no / on-failure) and services outside the selected
-# profiles are not in the set; the bounded source refresh resolves the scheduler
-# to restart "no", so it is excluded only while that bounded policy is active.
+# Steady set = unless-stopped/always services of the selected profiles, derived from
+# docker-compose.yml, never from what is running.
 expected_steady_services() {
   env COMPOSE_PROFILES="${PANTHEON_DEV_COMPOSE_PROFILES:-}" \
     ${SOURCE_INGEST_CONTROLLER_RESTART_POLICY:+SOURCE_INGEST_CONTROLLER_RESTART_POLICY="${SOURCE_INGEST_CONTROLLER_RESTART_POLICY}"} \
@@ -9329,12 +9205,8 @@ for service, image in sorted(expected.items()):
 ' "${baseline}"
 }
 
-# Recreates one steady service on the image recorded in the baseline. A service
-# the candidate rebuilt under the same tag (e.g. dev-paper-principal-issuer, which
-# is built and started by its own section) keeps the candidate image after the
-# sealed restore; the baseline image is still present by ID, so re-point the
-# Compose tag at it and recreate without building. Prints the failure reason and
-# returns 1 when the service cannot be brought back.
+# Recreate a steady service on its baseline image ID, re-pointing a Compose tag the
+# candidate rebuilt, without building. Prints the reason and returns 1 on failure.
 recreate_steady_service_on_baseline_image() {
   local service="$1" image_id="$2" ref
   [[ -n "${image_id}" ]] || { echo "no baseline image recorded"; return 1; }
@@ -9383,11 +9255,8 @@ COMPOSE_REF_PY
     || { echo "recreate on the baseline image failed"; return 1; }
 }
 
-# Per-run Compose image reference map (DEV-COMPENSATION-RETAG-BASELINE-20261208).
-# The steady baseline above lives in a mktemp file that a separate compensation
-# process cannot read, so the reference -> image ID map is also written into the
-# release-artifacts baseline folder of this run: one "service|reference|image_id"
-# line per expected steady service. Never prints resolved Compose config.
+# Per-run "service|reference|image_id" map in the release-artifacts baseline folder,
+# readable by a separate compensation process. Never prints resolved Compose config.
 dev_compose_image_refs_file() {
   [[ -n "${PANTHEON_DEV_ARTIFACT_RUN_ID:-}" && -n "${PANTHEON_DEV_ARTIFACT_ATTEMPT:-}" && -n "${PANTHEON_DEV_ARTIFACT_CANDIDATE_ID:-}" ]] || return 1
   printf '%s/baseline-%s-%s-%s/compose-image-refs.txt\n' \
@@ -9877,12 +9746,8 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     snapshot_remote_state pantheon docker-compose.yml
     prepare_deploy_worktree
     prepare_dev_paper_principals
-    # Keep the requested immutable identity in the environment for every
-    # Compose call in this root deployment.  In particular, the lifecycle
-    # projector is force-recreated after the full stack build; a command-local
-    # GIT_SHA on only the first `compose up` would recreate that projector with
-    # the compose default (`unknown`) and make the exact-SHA readiness gate
-    # impossible to satisfy.
+    # Export the identity for every Compose call: a later recreate without it would
+    # default GIT_SHA to "unknown" and fail the exact-SHA readiness gate.
     export GIT_SHA="${PANTHEON_DEPLOY_SHA}"
     # Same reasoning for the projector freshness budget: the forced projector
     # recreate below runs without the first `compose up` command prefix and
@@ -9893,14 +9758,9 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     # same tenant as the BFF that creates the dev DeploymentPlans. Otherwise
     # healthy workers poll the generic Compose tenant (default) indefinitely.
     export PANTHEON_DEPLOYMENT_TENANT_ID="${PANTHEON_DEV_BFF_TENANT_ID}"
-    # Dev deploys activate the required persistent root compose profile: openclaw.
-    # Dormant smoke profiles (e.g. dormant-smoke for MLflow/FinRL/RLlib/Ray-Tune/Qlib/TRL/experiments),
-    # one-off smoke profiles (activation-ready-smoke, openclaw-activation-ready-e2e, smoke, source-search-bounded),
-    # and optional integrations are kept out of the default persistent root deploy to prevent
-    # deployment timeouts and host memory exhaustion.
-    #
-    # Required loop workers are deployed via the root profile (backward-compatible with openclaw).
-    # Operators can supply explicit profiles via PANTHEON_DEV_COMPOSE_PROFILES when running bounded verifications.
+    # Dev deploys only the required persistent root profile (openclaw); dormant, smoke
+    # and optional profiles are excluded to avoid timeouts and memory exhaustion.
+    # Override with PANTHEON_DEV_COMPOSE_PROFILES for bounded verifications.
     PANTHEON_DEV_COMPOSE_PROFILES="${PANTHEON_DEV_COMPOSE_PROFILES:-root}"
     [[ "${PANTHEON_DEV_COMPOSE_PROFILES}" == openclaw* ]] && PANTHEON_DEV_COMPOSE_PROFILES="${PANTHEON_DEV_COMPOSE_PROFILES/openclaw/root}"
     if [[ "${DEV_PAPER_PRINCIPALS_SUPPORTED}" == true ]]; then
@@ -9962,13 +9822,8 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     with_dev_bff_runtime_env "${PANTHEON_DEPLOY_SHA}" "${PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED}" \
       run_dev_candidate_compose up -d \
       || rollback_dev_bff_on_failure "docker_compose_up"
-    # `up -d --build` only recreates a container Compose judges to need it.
-    # The incremental lifecycle projector restarts automatically
-    # (unless-stopped) with a bounded mem_limit, but a restart policy does not
-    # replace a hung-but-running container. If it wedged mid-poll on a prior
-    # deploy without its config changing, Compose leaves it in place and the
-    # exact-SHA readiness gate below can never observe a fresh publish. Force
-    # it every root deploy so a wedged projector cannot silently survive.
+    # Force-recreate the lifecycle projector every root deploy: `up` and restart policies
+    # leave a hung-but-running one in place, which blocks the exact-SHA readiness gate.
     run_dev_candidate_compose up -d --force-recreate --no-deps loop-run-projector-scheduler \
       || rollback_dev_bff_on_failure "projector_recreate"
     # Phase 4: Post-Deploy Bounded Verification
@@ -9988,11 +9843,8 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     retire_dormant_and_one_off_profile_containers \
       || rollback_dev_bff_on_failure "retire_dormant_profiles"
     run_dev_advisory_check dev_paper_fleet paper_fleet verify_dev_paper_fleet
-    # Root deployment replaces the lifecycle projector and BFF together. The
-    # BFF can become HTTP-ready while /readyz still reports the prior projector
-    # identity, so use the same exact-deployment, bounded recovery gate as the
-    # later residual restart smoke. A wrong or missing projector SHA can retry
-    # only inside the ordinary base window and can never grant the extension.
+    # BFF can be HTTP-ready while /readyz reports the prior projector: use the same
+    # exact-deployment bounded recovery gate as the residual restart smoke.
     wait_for_exact_bff_lifecycle_readiness \
       http://127.0.0.1:18001/readyz \
       || rollback_dev_bff_on_failure "bff_lifecycle_readiness"
