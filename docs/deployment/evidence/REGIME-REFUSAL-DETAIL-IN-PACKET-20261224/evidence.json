@@ -4,13 +4,13 @@
   "owner": "Antigravity2",
   "reviewer": "Claude2",
   "register_class": "RC3 WP3.1 follow-up row of 2026-12-24 (regime inputs) in docs/operations/problem-register.md",
-  "summary": "observe_regime now keeps both detail.code and detail.detail from structured POST /api/registry/regime/evaluate refusals, normalized to a single line, redacted for URLs/tokens/secrets, and capped at 300 characters with a visible truncation marker. Code-only, plain-string, and missing-body refusals keep their exact previous reasons.",
+  "summary": "observe_regime now keeps both detail.code and detail.detail from structured POST /api/registry/regime/evaluate refusals, normalized to a single line, redacted for URLs/tokens/secrets (including quoted JSON and single-quoted credential pairs), and capped at 300 characters with a visible truncation marker. Standard single-line code-only, plain-string, and absent/non-mapping refusals keep their exact previous reasons.",
   "behaviour_notes": [
     "Structured {code, detail} refusal bodies produce evaluate_refused:<status>:<code>:<detail> (e.g. evaluate_refused:409:session_data_incomplete:missing_datasets:taifex_market_positions).",
     "Reasons are normalized to a single line by collapsing ASCII/Unicode control characters (including CR, LF, tab, U+0085, U+2028, U+2029) to spaces and stripping outer whitespace.",
     "Reasons are bounded at REGIME_REFUSAL_REASON_MAX_CHARS = 300 characters; longer reasons are truncated with the visible suffix '...[truncated]'.",
-    "Only body['detail'] is inspected (never transport URLs, headers, tokens, exception messages, or sibling body fields). URLs, Bearer/Basic credentials, JWTs, and explicit credential key=value/key:value pairs inside detail text are replaced with '[redacted]', while plain phrases such as 'Invalid token' are preserved unchanged.",
-    "Structured refusals with empty/whitespace/non-string detail keep evaluate_refused:<status>:<code> without a trailing colon; missing/empty code falls back to evaluate_refused:<status>:unknown; plain-string and absent/non-mapping bodies keep their exact existing reasons.",
+    "Only body['detail'] is inspected (never transport URLs, headers, tokens, exception messages, or sibling body fields). URLs, Bearer/Basic credentials, JWTs, and explicit credential key=value/key:value pairs (including quoted JSON and single-quoted forms such as {\"token\": \"...\"} and 'password': '...') inside detail text are replaced with '[redacted]', while plain phrases such as 'Invalid token' and unrelated keys such as \"note\": \"ok\" are preserved unchanged.",
+    "Structured refusals with empty/whitespace/non-string detail keep evaluate_refused:<status>:<code> without a trailing colon; missing/empty code falls back to evaluate_refused:<status>:unknown; standard single-line plain-string (e.g. 'Insufficient role', 'Invalid token') and absent/non-mapping bodies keep their exact previous reasons, while any refusal text (including plain strings) containing control characters, URLs/tokens/secrets, or exceeding 300 characters is normalized to one line, redacted, and capped at 300 characters with '...[truncated]'.",
     "No other change to the daily cycle: zero new calls, writers, or scheduled jobs."
   ],
   "prompt_size_effect_per_persona": {
@@ -107,24 +107,20 @@
   "test_data": "Real FastAPI registry route POST /api/registry/regime/evaluate with real _observations_loader against a tmp_path market_data_store containing only normalized/tw_index_daily and normalized/tw_market_breadth_daily (reproducing the 2026-12-24 5-missing-datasets 409 body), plus empty governed observations (producing tw_index_daily.close_not_visible), plus real HTTP transport tests carrying query-string secrets, JWT bearer headers, and sibling body fields, plus parametrized real registry {code, detail} shapes from services/registry/regime/routes.py and evaluator.py.",
   "verification": [
     {
-      "command": "$PANTHEON_PY -m pytest -q services/persona/test_persona_cycle_controller.py",
-      "result": "219 passed, 1 warning, 1 error in 277.72s (setup error on test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker: npm ci failed to mkdir /home/chloe_ong_dev_cctech_support_com/.gemini-agy2/.npm)"
+      "command": "npm_config_cache=\"$TMPDIR/npm-cache\" $PANTHEON_PY -m pytest -q services/persona/test_persona_cycle_controller.py",
+      "result": "220 passed, 5 warnings in 238.88s (0:03:58)"
     },
     {
-      "command": "npm_config_cache=\"$TMPDIR/npm-cache\" $PANTHEON_PY -m pytest -q services/persona/test_persona_cycle_controller.py -k test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker",
-      "result": "1 passed, 219 deselected, 4 warnings in 24.50s"
-    },
+      "command": "$PANTHEON_PY -m pytest -q services/registry/regime services/memory/test_mental_models.py services/persona/test_meeting_triggers.py acceptance/test_regime_hosted.py services/persona/test_tool_experience.py services/evaluation/tests/test_outlier_attribution.py",
+      "result": "296 passed, 1 skipped, 1 warning in 239.10s (0:03:59)"
+    }
+  ],
+  "residual_findings": [
     {
-      "command": "$PANTHEON_PY -m pytest -q services/registry/regime services/memory/test_mental_models.py services/persona/test_meeting_triggers.py acceptance/test_regime_hosted.py",
-      "result": "272 passed, 1 skipped, 1 warning in 161.38s"
-    },
-    {
-      "command": "$PANTHEON_PY -m pytest -q services/persona/test_tool_experience.py services/registry/test_regime_evaluate_memory_bound.py",
-      "result": "23 passed, 1 skipped, 1 warning in 120.64s"
-    },
-    {
-      "command": "$PANTHEON_PY -m pytest -q services/evaluation/tests/test_outlier_attribution.py",
-      "result": "5 passed, 1 warning in 2.39s"
+      "scope": "outside_task_scope",
+      "category": "ci_runner_timeout",
+      "file": "scripts/test_dev_acceptance_stage.py",
+      "summary": "Test sweep (shard 0) failed solely on FAIL 600.0s scripts/test_dev_acceptance_stage.py TIMEOUT after 600s on PR #9259 run 51644832647 (job 159637324304, 343/344 passed) and identically on sibling PR task/REGIME-FIT-CHILD-PROCESS-20261224 run 51642994977. The file runs 454 tests taking ~408-458s on normal runners and has zero references to persona_cycle_controller, observe_regime, or evaluate_refused. Service suites failed solely as the aggregator for Test sweep (shard 0). Coordinator should attach this to a CI/runner-budget problem-register class."
     }
   ],
   "hosted": {

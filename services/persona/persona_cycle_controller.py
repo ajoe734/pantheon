@@ -1562,9 +1562,9 @@ _REGIME_REFUSAL_REDACT_PATTERNS = (
     re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+"),
     re.compile(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
     re.compile(
-        r"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|service[_-]?token"
-        r"|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key"
-        r"|token|secret|password|passwd|authorization)\s*[:=]\s*\S+"
+        r"""(?i)["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|service[_-]?token"""
+        r"""|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key"""
+        r"""|token|secret|password|passwd|authorization)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)"""
     ),
 )
 

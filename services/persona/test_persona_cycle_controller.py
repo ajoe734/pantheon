@@ -2407,6 +2407,27 @@ def test_observe_regime_refusal_never_leaks_url_token_or_secrets():
     for secret in ("secret.example", "https://", "EMBED_BEARER", "TOPSECRET_JWT", "EMBED_KEY", "EMBED_TOK"):
         assert secret not in embedded["reason"]
 
+    quoted = regime_consumer.observe_regime(
+        lambda m, p, b: (
+            409,
+            {
+                "detail": {
+                    "code": "session_data_incomplete",
+                    "detail": (
+                        '{"token": "JSON_SECRET_TOK", "api_key": "JSON SECRET KEY", "note": "ok"} '
+                        "'password': 'SINGLE_QUOTED_PW'"
+                    ),
+                }
+            },
+        ),
+        session="2026-12-24",
+        strategy_ids=["s"],
+    )
+    assert "[redacted]" in quoted["reason"]
+    assert '"note": "ok"' in quoted["reason"]
+    for secret in ("JSON_SECRET_TOK", "JSON SECRET KEY", "SINGLE_QUOTED_PW"):
+        assert secret not in quoted["reason"]
+
 
 def test_daily_cycle_distinguishes_missing_datasets_from_invisible_close_over_real_registry_route(
     system, monkeypatch, tmp_path
