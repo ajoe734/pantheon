@@ -1823,6 +1823,75 @@ def test_cycle_requests_macro_regime_shift_consultation_only_on_a_change(system,
     assert "consult_requests" not in third                      # slowdown -> slowdown
 
 
+def test_daily_cycles_use_the_latest_complete_session_and_reuse_the_stored_result(system, monkeypatch):
+    """Hosted timing: the 10:00Z cycle of 2026-12-24 runs before that day's index arrives."""
+    from services.registry.regime.store import get_regime_store
+    transport, _calls, _session, regime_routes = _registry_transport(monkeypatch)
+    from services.registry.regime.tests import test_evaluator as evaluator_fixtures
+    rows = evaluator_fixtures.hosted_observations()
+    monkeypatch.setattr(regime_routes, "_observations_loader", lambda: (lambda: rows))
+    today = {"session": "2026-12-24"}
+    monkeypatch.setattr(regime_consumer, "session_for_run", lambda run_: today["session"])
+    monkeypatch.setattr(regime_routes, "utc_now_iso", lambda: today["session"] + "T10:02:00Z")
+    results = []
+
+    def recording(method, path, body=None):
+        status, response = transport(method, path, body)
+        if method == "POST":
+            results.append(response)
+        return status, response
+
+    controller, _state, owner, _pool = system
+    controller.owners.regime_transport = recording
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    regime = packet["persona_cycle"]["regime"]
+    assert (regime["requested_session"], regime["session"]) == ("2026-12-24", "2026-12-23")
+    record = get_regime_store().list_regimes(strategy_id="momentum", states=("active",))[0]["record"]
+    assert record["window_end"].startswith("2026-12-23")
+    assert packet["orient"]["regime_state_ref"] == "regime-state://" + record["regime_id"]
+    assert regime["market_state"]["session"] == "2026-12-23" and regime["macro"]["session"] == "2026-12-23"
+    # Two more evaluations of the same cycle (the other two personas), then the next cycle on a day without
+    # new data: 2026-12-25 is a holiday and 2026-12-24 has no rows, so 2026-12-23 is still the latest.
+    for _ in range(2):
+        again = regime_consumer.observe_regime(recording, session="2026-12-24", strategy_ids=["momentum"])
+        assert again["regime_state_ref"] == regime["regime_state_ref"]
+    today["session"] = "2026-12-25"
+    next_cycle = controller.consume_run(persona, "job-1", run(2))["persona_cycle"]
+    assert next_cycle["regime"]["regime_state_ref"] == regime["regime_state_ref"]
+    assert "consult_requests" not in next_cycle
+    assert [r["sets"][0]["computed"] for r in results] == [True, False, False, False]
+    assert len(get_regime_store().list_market_states("TW", served_only=False)) == 1
+
+
+def test_active_record_of_another_session_is_not_read_as_the_evaluated_one():
+    def transport(method, path, body=None):
+        if method == "POST":
+            return 200, {"session": "2026-12-22", "evaluated_session": "2026-12-22", "sets": []}
+        if "/strategies/" in path:
+            return 200, {"regime_id": "r-old", "state": "active", "window_end": "2026-12-18T23:59:59Z"}
+        return 404, None
+
+    out = regime_consumer.observe_regime(transport, session="2026-12-23", strategy_ids=["momentum"])
+    assert out["reason"] == "no_active_record_for_pool_strategies" and out["records"] == {}
+    assert (out["requested_session"], out["session"]) == ("2026-12-23", "2026-12-22")
+
+
+def test_cycle_never_counts_a_repeated_evaluated_session_as_a_macro_shift(system, monkeypatch):
+    controller, _state, owner, _pool = system
+    sequence = iter([("2026-12-18", "expansion"), ("2026-12-22", "slowdown"), ("2026-12-22", "slowdown")])
+
+    def regime(persona, observe, run_):
+        session, macro = next(sequence)
+        return {"status": "unavailable", "reason": "test", "session": session, "regime_state_ref": None,
+                "regime_tag": "", "records": {}, "macro": {"state": macro, "session": session}}
+    monkeypatch.setattr(controller.owners, "regime", regime)
+    persona = owner.list_json()[0]
+    _first, second, third = (controller.consume_run(persona, "job-1", run(n))["persona_cycle"] for n in (1, 2, 3))
+    assert second["consult_requests"][0]["trigger_rule"] == "macro_regime_shift"
+    assert "consult_requests" not in third
+
+
 # --- deliberative meeting triggers (MEETING-TRIGGERS-R2-20261116) ---------------------------------------------
 def _meeting_controller(controller, opener, *, records=(), weekday=None):
     from services.persona import meeting_triggers as mt
