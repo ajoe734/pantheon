@@ -1,22 +1,25 @@
 {
  "task_id": "TEMPLATE-SEARCH-RUN-BUDGET-20261224",
  "owner": "Claude",
- "implemented_by": "Claude2 (ed3db4557b); Claude: measurement, evidence, register",
+ "implemented_by": "Claude2 (ed3db4557b); Claude: measurement, coordinator decision (7221e25769), evidence, register",
  "reviewer": "Antigravity2",
- "code_commit": "ed3db4557b0338944aad265396ced4f8260b6097",
- "status": "blocked_for_decision: see open_items",
- "change": "One search evaluates at most RUN_BUDGET=10 new templates and starts none once RUN_TIME_BUDGET_SECONDS=600 have passed since it began; services/research/main.py no longer passes run_budget=1. release_free_memory() runs between evaluations before the guard reads memory. Timing probe rows report evaluations and reason. Thresholds, trial counting, family budget, survivorship refusal and memory guard are unchanged.",
+ "code_commit": "7221e25769",
+ "status": "ready_for_review",
+ "change": "One search evaluates at most RUN_BUDGET=10 new templates and starts none once RUN_TIME_BUDGET_SECONDS=600 have passed since it began; services/research/main.py no longer passes run_budget=1. release_free_memory() runs between evaluations before the guard reads memory. Timing probe rows report evaluations and reason. Thresholds, trial counting, family budget, survivorship refusal and memory guard are unchanged. Coordinator decision 2026-12-24T02:35Z: the first evaluation of a search process reserves SEARCH_COLD_BYTES, later ones EVALUATION_MEMORY_INCREMENT_BYTES (448 MiB); 90 percent rule, check before every evaluation, service pages in the sum and refusal on unreadable values are unchanged. The run record in research_runs.json holds only the receipts written or reused by that run (ids in run_attempt_ids) and demand_receipt_count; the demand row keeps the full copy. Old run records are not rewritten.",
  "reason_readers": "No reader compares the exact string. Passed through by services/control-plane/bff/console_gap/alpha_factory.py and bff/research/routes/tasks.py; acceptance/discovery_pipeline_day.py template_search and gate_attempts stages read the counters. Covered by test_both_budget_stops_read_as_a_normal_end.",
  "changed_assertions": [
   "test_weekend_search_receipts_and_latest_run: the real caller now has budget 10, so the template list is the whole library and the expected counts are RUN_BUDGET and 2*RUN_BUDGET instead of 1 and 2; weekend, failure and receipt-retention assertions are kept.",
-  "setup_search / build default run_budget 50 -> RUN_BUDGET, because 50 is now above the allowed maximum; the parametrized case [50] is now [RUN_BUDGET]."
+  "setup_search / build default run_budget 50 -> RUN_BUDGET, because 50 is now above the allowed maximum; the parametrized case [50] is now [RUN_BUDGET].",
+  "test_memory_guard_is_read_before_each_evaluation_and_stops_a_later_one: the grown process is now 1000 MiB (800 + 448 passes) and the recorded increment is 448 MiB.",
+  "test_guard_after_an_attempt_keeps_the_existing_partial_run_reason[memory]: the refusal after one evaluation records 448 MiB instead of 640 MiB.",
+  "test_weekend_search_receipts_and_latest_run: the run record is compared with the demand record restricted to run_attempt_ids, plus demand_receipt_count."
  ],
  "validation": [
   {
-   "command": "python -m pytest -q -n 4 --dist=loadfile services/research/tests/{test_template_demand_search,test_template_search_same_day_reuse,test_template_match_receipts,test_template_pass_governance_wiring,test_template_search_process,test_research_demand}.py scripts/test_probe_template_search_timing.py",
+   "command": "python -m pytest -q -n 4 --dist=loadfile services/research/tests/{test_template_demand_search,test_template_search_same_day_reuse,test_template_match_receipts,test_template_pass_governance_wiring,test_template_search_process,test_research_demand,test_persona_cycle_demand_integration,test_research_store_pinned_reads,test_research_orchestrator_http_service}.py services/research/alpha_replication/{test_replication_entries_read,test_replication_controller}.py scripts/test_probe_template_search_timing.py acceptance/test_persona_pool_refill_day.py",
    "environment": "fresh Python 3.12 venv installed as the research-suite CI job does",
    "exit": 0,
-   "summary": "183 passed in 373.55s"
+   "summary": "366 passed in 331.09s"
   },
   {
    "command": "python -m pytest -q -n 4 --dist=loadfile acceptance/test_discovery_pipeline_day.py services/control-plane/bff/tests/{test_research_tasks_read,test_bff_alpha_factory_contract,test_bff_research_tasks_reason}.py",
@@ -24,7 +27,7 @@
    "summary": "191 passed in 34.82s"
   },
   {
-   "not_run": "the whole services/research suite (left to CI)"
+   "not_run": "the rest of services/research (left to CI)"
   }
  ],
  "measurement": {
@@ -437,9 +440,154 @@
      "cgroup_memory_peak_mib": 699.0859375,
      "cgroup_memory_max_mib": 1536.0
     }
+   },
+   "guard_on_warm_increment": {
+    "code_commit": "7221e25769",
+    "service_rss_mib": 180.0,
+    "harness_change": "run-pad: the parent holds a ballast so its resident size is 180 MiB; fixture store also mounted at /data/source-ingest/market_data_store",
+    "evaluations": [
+     {
+      "n": 1,
+      "template": "registry:reg-alpha-template-alpha101--101-cfaf4c1a",
+      "seconds": 17.89,
+      "since_start": 22.7,
+      "rss_after_mib": 521.7,
+      "peak_rss_mib": 521.7,
+      "peak_child_plus_service_mib": 701.6,
+      "peak_cgroup_anon_mib": 568.1
+     },
+     {
+      "n": 2,
+      "template": "registry:reg-alpha-template-alpha101--12-d40377b4",
+      "seconds": 22.02,
+      "since_start": 45.4,
+      "rss_after_mib": 477.6,
+      "peak_rss_mib": 521.7,
+      "peak_child_plus_service_mib": 701.6,
+      "peak_cgroup_anon_mib": 568.1
+     },
+     {
+      "n": 3,
+      "template": "registry:reg-alpha-template-alpha101--23-211b9b5d",
+      "seconds": 50.92,
+      "since_start": 97.2,
+      "rss_after_mib": 699.6,
+      "peak_rss_mib": 699.6,
+      "peak_child_plus_service_mib": 879.6,
+      "peak_cgroup_anon_mib": 711.0
+     },
+     {
+      "n": 4,
+      "template": "registry:reg-alpha-template-alpha101--26-c2e642fb",
+      "seconds": 25.58,
+      "since_start": 123.8,
+      "rss_after_mib": 707.2,
+      "peak_rss_mib": 707.2,
+      "peak_child_plus_service_mib": 887.2,
+      "peak_cgroup_anon_mib": 729.7
+     },
+     {
+      "n": 5,
+      "template": "registry:reg-alpha-template-alpha101--35-7a5db5c5",
+      "seconds": 18.68,
+      "since_start": 143.3,
+      "rss_after_mib": 713.5,
+      "peak_rss_mib": 713.5,
+      "peak_child_plus_service_mib": 893.4,
+      "peak_cgroup_anon_mib": 729.7
+     },
+     {
+      "n": 6,
+      "template": "registry:reg-alpha-template-alpha101--43-9c1981b1",
+      "seconds": 19.62,
+      "since_start": 163.8,
+      "rss_after_mib": 705.1,
+      "peak_rss_mib": 713.5,
+      "peak_child_plus_service_mib": 893.4,
+      "peak_cgroup_anon_mib": 729.7
+     },
+     {
+      "n": 7,
+      "template": "registry:reg-alpha-template-alpha101--46-78c45267",
+      "seconds": 56.29,
+      "since_start": 221.0,
+      "rss_after_mib": 707.3,
+      "peak_rss_mib": 713.5,
+      "peak_child_plus_service_mib": 893.4,
+      "peak_cgroup_anon_mib": 729.7
+     },
+     {
+      "n": 8,
+      "template": "registry:reg-alpha-template-alpha101--53-3c6944c0",
+      "seconds": 28.29,
+      "since_start": 250.9,
+      "rss_after_mib": 707.8,
+      "peak_rss_mib": 713.5,
+      "peak_child_plus_service_mib": 893.4,
+      "peak_cgroup_anon_mib": 729.7
+     },
+     {
+      "n": 9,
+      "template": "registry:reg-alpha-template-alpha101--54-9eabff18",
+      "seconds": 41.46,
+      "since_start": 293.8,
+      "rss_after_mib": 708.3,
+      "peak_rss_mib": 714.4,
+      "peak_child_plus_service_mib": 894.4,
+      "peak_cgroup_anon_mib": 729.7
+     },
+     {
+      "n": 10,
+      "template": "registry:reg-alpha-template-alpha101--6-445ac9f6",
+      "seconds": 45.37,
+      "since_start": 340.5,
+      "rss_after_mib": 706.9,
+      "peak_rss_mib": 714.4,
+      "peak_child_plus_service_mib": 894.4,
+      "peak_cgroup_anon_mib": 729.7
+     }
+    ],
+    "guard_reads_child_mib": [
+     242.6,
+     442.5,
+     449.2,
+     684.2,
+     689.6,
+     689.7,
+     689.7,
+     690.0,
+     691.0,
+     691.0
+    ],
+    "result": {
+     "reason": "run_budget_exhausted",
+     "evaluations": 10,
+     "elapsed_seconds": 340.8,
+     "receipt_bytes": [
+      4691,
+      4694,
+      21472,
+      21396,
+      4692,
+      4692,
+      21427,
+      4694,
+      21906,
+      21394
+     ],
+     "demand_file_bytes": [
+      1940,
+      293442
+     ],
+     "peak_rss_mib": 714.4,
+     "peak_child_plus_service_mib": 894.4,
+     "peak_cgroup_anon_mib": 729.7,
+     "cgroup_memory_peak_mib": 917.1796875,
+     "cgroup_memory_max_mib": 1536.0
+    }
    }
   },
-  "finding": "With the unchanged guard the search stops after 3 evaluations: market_evaluation_over_memory (child+service 795119616 + 671088640 > 90% of 1610612736). The third template (alpha101:#23) lifts child RSS from about 455 to 690 MiB and it stays. With the guard opened for measurement only, 10 evaluations take 311 s, child peak 719.5 MiB and child plus service 792.4 MiB (51.6% of the limit): the guard's +640 MiB cold-start increment, not observed use, is what stops the search. Hosted demands have tried different templates, so their stop point can differ.",
+  "finding": "guard_on, guard_on_without_release and guard_opened were taken with the earlier guard (640 MiB reserved before every evaluation), which stopped after 3. With the coordinator decision of 2026-12-24T02:35Z (448 MiB after the first evaluation) guard_on_warm_increment completes 10 evaluations with the real guard on and 180 MiB of service pages: 340.8 s, child peak 714.4 MiB, child plus service 894.4 MiB, cgroup peak 917.2 of 1536 MiB. Largest guard sum: 691 + 180 + 448 = 1319 MiB, below 1382.4. Hosted demands have tried different templates, so their stop point can differ.",
   "harness_source": "\"\"\"One template search, as hosted runs it: a parent holding the service import and one child interpreter.\n  python -B search_rss.py build|run|run-notrim\n\"\"\"\nimport gzip, json, os, re, subprocess, sys, tempfile, threading, time\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n\nEXPORT, STORE = \"/fx/twse_daily_2y.json.gz\", \"/store\"\nAS_OF = datetime(2026, 11, 13, 10, 0, tzinfo=timezone.utc)\nPAGE = os.sysconf(\"SC_PAGE_SIZE\")\nMIB = 1024 ** 2\n\n\ndef rss(pid=\"self\"):\n    return int(Path(f\"/proc/{pid}/statm\").read_text().split()[1]) * PAGE\n\n\ndef cg(name):\n    try:\n        return int(Path(\"/sys/fs/cgroup/\" + name).read_text()) / MIB\n    except (OSError, ValueError):\n        return None\n\n\ndef anon():\n    return next(int(l.split()[1]) for l in open(\"/sys/fs/cgroup/memory.stat\") if l.startswith(\"anon \")) / MIB\n\n\ndef build():\n    from services.source_ingestion import daily_bars_store as dbs\n    raw = json.load(gzip.open(EXPORT))\n    recs = [r for r in raw[\"records\"] if re.fullmatch(r\"\\d{4,6}\", str(r[\"symbol\"]))]\n    keep = set(sorted({str(r[\"symbol\"]) for r in recs})[:60])\n    days = {}\n    for r in recs:\n        if str(r[\"symbol\"]) in keep:\n            ohlcv = {\"open\": r[\"open\"], \"high\": r[\"high\"], \"low\": r[\"low\"], \"close\": r[\"close\"],\n                     \"volume\": float(r[\"volume_shares\"]), \"adjusted\": False}\n            days.setdefault(r[\"date\"], []).append({\n                \"market\": \"TW\", \"symbol\": f\"{r['symbol']}.TW\", \"trade_date\": r[\"date\"], **ohlcv,\n                \"traded_value\": float(r[\"turnover_twd\"]), \"trading_status\": \"traded\",\n                \"available_time\": datetime.fromisoformat(r[\"date\"] + \"T08:00:00+00:00\"),\n                \"source_id\": \"rec\", \"ingest_run_id\": \"run-1\", \"lineage_ref\": \"run-1\",\n                \"content_hash\": dbs._sha(ohlcv)})\n    store = dbs.DailyBarsStore(Path(STORE))\n    for day in sorted(days):\n        store.write_day(day, days[day], ingest_run_id=\"run-1\")\n    from services.source_ingestion.corporate_action_reader import persist_verified_actions\n    persist_verified_actions(Path(STORE), [])\n    print(\"built\", len(days), len(keep))\n\n\ndef child(tmp, trim, guarded):\n    peak = {\"rss\": 0, \"combined\": 0, \"anon\": 0}\n\n    def sample():\n        while True:\n            own = rss()\n            peak[\"rss\"] = max(peak[\"rss\"], own / MIB)\n            peak[\"combined\"] = max(peak[\"combined\"], (own + rss(os.getppid())) / MIB)\n            peak[\"anon\"] = max(peak[\"anon\"], anon())\n            time.sleep(0.02)\n\n    threading.Thread(target=sample, daemon=True).start()\n    os.environ[\"RESEARCH_ORCHESTRATOR_EVENT_STORE_BOOTSTRAP\"] = \"0\"\n    from services.research.main import _run_template_search_body  # noqa: F401  what the real child imports\n    from services.research import template_demand_search as tds, governed_market_dataset as gmd\n    from services.research.alpha_replication import admission, revalidation_worker\n    from services.research.alpha_replication.shared_stores import SharedReplicationGate, SharedBacktestRunStore\n    from services.research.research_demand import ResearchDemandStore\n    from services.registry.alpha_template import load_library_templates, build_alpha_template_registry_payload\n    if not trim:\n        revalidation_worker.release_free_memory = lambda: None\n    started = time.monotonic()\n    count = [0]\n    real_evaluate, real_rss = admission.evaluate_template_candidate, tds.process_rss_bytes\n\n    def evaluate(**kwargs):\n        t = time.monotonic()\n        out = real_evaluate(**kwargs)\n        count[0] += 1\n        print(json.dumps({\"n\": count[0], \"template\": kwargs[\"source_ref\"], \"status\": out.admission_status.value,\n                          \"seconds\": round(time.monotonic() - t, 2), \"since_start\": round(time.monotonic() - started, 1),\n                          \"rss_after_mib\": round(rss() / MIB, 1), \"peak_rss_mib\": round(peak[\"rss\"], 1),\n                          \"peak_child_plus_service_mib\": round(peak[\"combined\"], 1),\n                          \"peak_cgroup_anon_mib\": round(peak[\"anon\"], 1)}), flush=True)\n        return out\n\n    admission.evaluate_template_candidate = evaluate\n\n    def guard_rss(path=tds.PROC_STATM_PATH):\n        value = real_rss(path)\n        print(json.dumps({\"guard_read\": str(path), \"mib\": round(value / MIB, 1)}), flush=True)\n        return value\n\n    tds.process_rss_bytes = guard_rss\n    if not guarded:  # measurement only: keep evaluating past the guard, inside the same 1536 MiB container\n        tds.container_memory_limit_bytes = lambda *a, **k: 2 ** 40\n\n    def context(demand):\n        ds = gmd.load_settled_market_dataset(strategy_id=demand[\"demand_id\"], as_of=AS_OF,\n                                             policy=gmd.settled_market_policy())\n        universe = sorted({str(r[\"instrument\"]) for r in ds[\"records\"]})\n        market = tds.market_from_dataset(ds, project_non_traded=True, classify_filers=False)\n        # The fixture store has no suspension or delisting captures: attestation is assumed, not measured.\n        market[\"includes_delisted\"] = market[\"includes_suspended\"] = True\n        print(json.dumps({\"dataset\": {\"symbols\": len(universe), \"sessions\": len(market[\"trading_sessions\"]),\n                                      \"records\": len(ds[\"records\"])}, \"rss_mib\": round(rss() / MIB, 1)}), flush=True)\n        views = []\n        for t in load_library_templates():\n            rid, payload = build_alpha_template_registry_payload(t)\n            views.append({\"entry\": {\"registry_id\": rid, \"artifact_type\": \"alpha_template\", \"owner_tenant\": \"__builtin__\",\n                                    \"checksum\": payload.checksum, \"metadata\": payload.metadata}})\n        return {\"universe\": universe, \"dataset\": {**ds, \"candidate_pool_market\": market}, \"templates\": views}\n\n    store = ResearchDemandStore(Path(tmp) / \"demands.json\")\n    demand = store.open(\"tenant-dev\", {\"persona_id\": \"persona-measure\", \"mandate\": \"TW equity\", \"missing_datasets\": [],\n                                       \"tried_families\": [], \"short_measure\": \"effective_bets\", \"pool_version\": 0})\n    gate = SharedReplicationGate(trial_counter_path=Path(tmp) / \"trials.json\",\n                                 backtest_run_store=SharedBacktestRunStore(Path(tmp) / \"runs.json\"))\n    search = tds.TemplateDemandSearch(store=store, gate=gate, context_loader=context,\n                                      lock_path=Path(tmp) / \"search.lock\",\n                                      service_statm_path=Path(f\"/proc/{os.getppid()}/statm\"))\n    before = (Path(tmp) / \"demands.json\").stat().st_size\n    row = search.run(demand)\n    record = row[\"discovery\"][\"template_search\"]\n    receipts = [len(json.dumps(r, separators=(\",\", \":\"), default=str).encode()) for r in record[\"attempts\"].values()]\n    print(json.dumps({\"result\": {\"reason\": record[\"reason\"], \"evaluations\": record[\"templates_attempted\"],\n                                 \"elapsed_seconds\": round(time.monotonic() - started, 1),\n                                 \"receipt_bytes\": receipts, \"demand_file_bytes\": [before, (Path(tmp) / \"demands.json\").stat().st_size],\n                                 \"peak_rss_mib\": round(peak[\"rss\"], 1),\n                                 \"peak_child_plus_service_mib\": round(peak[\"combined\"], 1),\n                                 \"peak_cgroup_anon_mib\": round(peak[\"anon\"], 1),\n                                 \"cgroup_memory_peak_mib\": cg(\"memory.peak\"), \"cgroup_memory_max_mib\": cg(\"memory.max\")}}), flush=True)\n\n\nif sys.argv[1] == \"build\":\n    build()\nelif sys.argv[1] == \"_child\":\n    child(sys.argv[2], sys.argv[3] == \"trim\", sys.argv[4] == \"guarded\")\nelse:\n    os.environ[\"RESEARCH_ORCHESTRATOR_EVENT_STORE_BOOTSTRAP\"] = \"0\"\n    import services.research.main  # noqa: F401  the waiting service's resident pages\n    print(json.dumps({\"service_rss_mib\": round(rss() / MIB, 1)}), flush=True)\n    rc = subprocess.run([sys.executable, \"-B\", __file__, \"_child\", tempfile.mkdtemp(),\n                         \"notrim\" if \"notrim\" in sys.argv[1] else \"trim\",\n                         \"open\" if \"open\" in sys.argv[1] else \"guarded\"]).returncode\n    print(json.dumps({\"child_returncode\": rc}))\n"
  },
  "runtime_budget": {
@@ -460,28 +608,38 @@
    "mean_compact": 13105,
    "per_receipt_in_indented_demand_file": 29092
   },
-  "demand_file_growth_per_day_4_demands_bytes": 1163680,
+  "demand_file_growth_per_day_4_demands_bytes": 1166008,
   "cap_receipts_per_demand": 171,
   "cap_bytes_per_demand": 4974732,
-  "cleanup_actual": "Demand rows are never removed. project_demand compacts gate and artifact bodies 60 days after a closed demand's expires_at. The brief's 'receipts are removed with the demand' does not match services/research/research_demand.py.",
+  "cleanup_actual": "Demand rows stay; project_demand compacts receipt bodies 60 days after a closed demand expires. Cap 171 receipts per demand, about 4974732 bytes in the indented demand file.",
   "run_record_growth": {
-   "why": "main._template_search_result returns the demand's cumulative receipts and each run record in research_runs.json stores them (indent=2, whole-file rewrite, cap 5000 records).",
-   "estimate_one_run_at_171_receipts_bytes": 4974732,
-   "estimate_per_demand_30_days_bytes_at_10_per_day": 64409688,
-   "estimate_per_demand_30_days_bytes_at_1_per_day": 6720252,
-   "note": "Estimate from the measured mean receipt over 21 trading days, not a measurement of research_runs.json. With the guard stopping at 3 per day it is between the two.",
-   "manifest_says": "research_runs.json: about 2 KB per run, file at cap about 10 MB"
+   "what": "each template_search run record holds only that run's receipts",
+   "per_run_max_bytes": 291502,
+   "per_run_basis": "10 receipts measured in the indented demand file (293442 - 1940)",
+   "growth_per_day_4_demands_max_bytes": 1166008,
+   "per_demand_lifetime_receipt_bytes_about": 4974732,
+   "file_bound": "RESEARCH_STORE_MAX_RUNS=5000 records; a record limit, not a byte limit. 5000 records of 291502 bytes would be about 1.46 GB, which at 4 new-receipt runs a day is over 3 years and needs more than 171 templates per demand lifetime.",
+   "exception": "a receipt whose registration keeps failing is written again by every run"
   }
  },
  "manifest_sync_required": true,
  "manifest_proposed_entry": {
   "name": "research_runs.json",
-  "change": "template_search runs hold the demand's cumulative receipts, up to 171 per run; size and growth_per_day must be restated after the decision in open_items"
+  "size": "about 2 KB per run; a template_search run adds its own receipts, about 29 KB each, at most 10 (about 290 KB)",
+  "growth_per_day": "template search: at most about 1.2 MB with 4 open demands (10 new evaluations each), about 5 MB per demand over its life",
+  "cap": "unchanged: 5000 records (RESEARCH_STORE_MAX_RUNS); no byte limit"
  },
- "open_items": [
-  "Acceptance 7 states receipts are removed with the demand; they are not (see runtime_budget.cleanup_actual).",
-  "Run records copy cumulative receipts; 10 per day grows research_runs.json much faster than the manifest entry states. Decide: accept, store only this run's receipts in the run record (changes what run readers and probes see), or follow-up task.",
-  "Memory guard stops at 3 evaluations in the local measurement; within acceptance 6, but 10 per search is not reached there."
- ],
- "hosted_acceptance": "Pending operator task after deploy: next trading day, every open demand with untried templates shows more than 1 evaluation and the timing probe exits 0."
+ "open_items": [],
+ "hosted_acceptance": "Pending operator task after deploy: next trading day, every open demand with untried templates shows more than 1 evaluation and the timing probe exits 0.",
+ "run_record_readers": {
+  "services/control-plane/bff/console_gap/alpha_factory.py": "run: reason, templates_attempted, excluded; counts run attempts only when the counter is missing, which now counts that run only. Demand: reason.",
+  "services/control-plane/bff/research/routes/tasks.py": "run: reason only. Demand: reason. No receipts read.",
+  "services/control-plane/bff/agora/servant/institutional_knowledge.py": "demand: discovery.template_search.attempts.",
+  "template_match_receipts (services/research/tests/test_template_match_receipts.py)": "demand: match_evaluations and receipts.",
+  "acceptance/discovery_pipeline_day.py": "neither store directly: alpha factory items (counters and reasons).",
+  "scripts/probe_template_search_timing.py": "run: gate timestamps of receipts first made in that run (>= run_at); those are in the run record.",
+  "scripts/probe_template_search_same_day_reuse.py": "run and demand, deduplicated by (demand, attempt, gate run); every receipt stays in the demand row.",
+  "no_reader_needs_cumulative_bodies": true,
+  "files_outside_contract_changed": []
+ }
 }
