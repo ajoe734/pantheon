@@ -144,7 +144,7 @@ def test_reproduce_nothing_deletes_past_retention_or_expired_warrants_today(worl
     MEASURED["reproduce"] = {"partitions_past_retention": len(past), "bytes_past_retention": sum(before[d] for d in past),
                              "expired_warrant_symbols_in_bars": expired_stored, "partitions": len(before)}
     report = _sweeper(world, mode="dry_run").run()
-    assert report["status"] == "completed" and report["mode"] == "dry_run"
+    assert report["status"] == "dry_run" and report["mode"] == "dry_run"
     assert {d: world.bars.read_manifest(d)["bytes"] for d in world.bars.dates()} == before  # nothing deleted
 
 
@@ -461,7 +461,7 @@ def test_the_sweeper_runs_at_most_once_per_trading_day_and_not_on_a_weekend(worl
     s = _sweeper(world, mode="dry_run")
     first = s.run_if_due()
     assert first["ran"] is True
-    assert s.run_if_due() == {"ran": False, "reason": "already_ran_today", "run_date": TODAY, "status": "completed"}
+    assert s.run_if_due() == {"ran": False, "reason": "already_ran_today", "run_date": TODAY, "status": "dry_run"}
     assert _sweeper(world, today="2026-11-14").run_if_due()["reason"] == "not_a_trading_day"  # Saturday
 
 
@@ -806,3 +806,114 @@ def test_the_sliced_rewrite_produces_the_same_digest_and_a_readable_verified_dat
     assert world.bars.verify_day(day)["verified"]
     assert world.bars.read_manifest(day)["content_digest"] == DailyBarsStore.day_digest(
         world.bars._read_day_rows(world.bars.read_manifest(day)).values())
+
+
+# ---- 10. the compose wiring (SOURCE-RETENTION-PINS-WIRED-20261224) ---------------------------------------------
+
+
+def _compose_source_ingest() -> dict:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((Path(__file__).resolve().parents[3] / "docker-compose.yml").read_text(encoding="utf-8"))
+    return compose["services"]["source-ingest"]
+
+
+def _compose_default(value: str) -> str:
+    """``${NAME:-default}`` -> default."""
+    return value[value.index(":-") + 2:-1] if value.startswith("${") else value
+
+
+def test_compose_keeps_retention_report_only_and_mounts_the_evidence_read_only():
+    service = _compose_source_ingest()
+    env = service["environment"]
+    assert env["SOURCE_INGEST_RETENTION_SWEEP_MODE"] == "dry_run"  # fixed, not overridable from the host
+    assert env["SOURCE_INGEST_RECEIPT_RETENTION_DAYS"] == "0"
+    assert env["MARKET_SNAPSHOT_STORE"] == "${MARKET_SNAPSHOT_STORE:-dual}"
+    volumes = service["volumes"]
+    assert "runtime-data:/data/runtime:ro" in volumes
+    assert "research-orchestrator-data:/data/research-orchestrator:ro" in volumes
+    assert [v for v in volumes if not v.endswith(":ro")] == ["source-ingest-data:/data/source-ingest"]
+    for entry in _compose_default(env["SOURCE_INGEST_PIN_EVIDENCE_PATHS"]).split(":"):
+        assert entry.startswith(("!", "/data/runtime/", "/data/research-orchestrator/")), entry
+        assert not entry.endswith((".lock", "research_runs.json")), entry
+
+
+def _hosted_evidence(data: Path, dataset_end: str, paper_day: str) -> str:
+    """The hosted evidence layout under ``data``; returns the compose pin paths re-rooted there."""
+    gate = data / "research-orchestrator" / "alpha-replication"
+    paper = data / "runtime" / "paper-performance"
+    gate.mkdir(parents=True)
+    (paper / "member-books").mkdir(parents=True)
+    dataset_id = f"gmd-{dataset_end}-2bf5c0d835c4f9357e61e4479a5c232ecef98797"
+    ref = f"daily_bars:{dataset_id}"
+    row = {"dataset_id": dataset_id, "source_dataset_refs": [ref]}
+    (gate / "backtest_runs.json").write_text(json.dumps({"bt-1": row}))
+    (gate / "replication_admissions.jsonl").write_text(json.dumps(row) + "\n")
+    (gate / "alpha_replication_queue.jsonl").write_text(json.dumps(row) + "\n")
+    (gate / "alpha_revalidation_loop_records.json").write_text(json.dumps({"records": [row]}))
+    (gate / "research_runs.json").write_text("not scanned")
+    source_ref = f"daily_bars:{paper_day}:tw-official:twse_daily_quotes:TWSE:2330:h1"  # member book open source
+    (paper / "paper-account-a.json").write_text(json.dumps({
+        "schema_version": "paper_performance_ledger.v1", "turnover_by_session": {paper_day: 1.0}}))
+    (paper / "rb-a-0123456789ab.json").write_text(json.dumps({"source_dataset_refs": [ref]}))
+    (paper / "rb-a-0123456789ab.json.lock").write_text("not json")
+    (paper / "rb-a-0123456789ab.json.lifecycle-outbox.json").write_text("not scanned")
+    (paper / "member-books" / "book.json").write_text(json.dumps({
+        "schema_version": "member_virtual_books.v1",
+        "books": {"k": {"observations": [{"event_time": f"{paper_day}T05:30:00Z", "source_ref": source_ref}]}}}))
+    configured = _compose_default(_compose_source_ingest()["environment"]["SOURCE_INGEST_PIN_EVIDENCE_PATHS"])
+    return configured.replace("/data/", f"{data}/")
+
+
+def test_the_daily_run_on_hosted_row_shapes_reports_would_delete_counts_per_store(world):
+    dataset_end, paper_day = world.recent[-100], world.recent[-50]
+    paths = _hosted_evidence(world.tmp / "data", dataset_end, paper_day)
+    community = keyed_dataset_store(world.root, "tw_community_daily")  # 180 days
+    record = lambda day: {"symbol": "2330", "trade_date": day, "platform": "ptt", "metadata": {}}
+    community.write_records([record(d) for d in ("2026-01-02", "2026-01-03", *_weekdays("2026-11-12", 10))], ingest_run_id="r")
+    snap = _snapshot_store(world.tmp)
+    before = {d: world.bars.read_manifest(d) for d in world.bars.dates()}
+    pins = PinSource(paths.split(":"), run_files_root=world.root)
+
+    report = _sweeper(world, mode="dry_run", pins=pins, snapshot=snap).run()
+
+    assert report["status"] == "dry_run" and report["mode"] == "dry_run", report["reason"]
+    assert report["pins"]["files_read"] == 7 and report["pins"]["pinned_datasets"] == 1
+    stores = report["stores"]
+    # days up to the dataset end day and the paper session stay; the other 98 later days lose 8 expired warrants
+    assert stores["daily_bars"]["would_delete_rows"] == 98 * len(WARRANTS_EXPIRED)
+    assert stores["daily_bars"]["pinned_dates_kept"] == len([d for d in before if d <= dataset_end]) + 1
+    assert stores["snapshot_current"]["would_delete_rows"] == len(WARRANTS_EXPIRED)
+    # 01-02 is a stored trade day of the gate dataset (kept); 01-03, a Saturday, is in no reference
+    assert stores["keyed"]["would_delete_partitions"] == 1 and stores["keyed"]["pinned_dates_kept"] == 1
+    assert stores["lineage"]["would_delete_partitions"] == 0
+    assert all(s["deleted_rows"] == 0 and s["deleted_partitions"] == 0 for s in stores.values())
+    assert {d: world.bars.read_manifest(d) for d in world.bars.dates()} == before
+    assert {"2026-01-02", "2026-01-03"} <= set(community.partitions())
+    assert snap.snapshot_current_stats()["record_count"] == 40 + len(WARRANTS_EXPIRED) + 10
+
+
+# ---- 11. MARKET_SNAPSHOT_STORE dual, then back to journal ------------------------------------------------------
+
+
+def test_the_journal_is_complete_after_a_dual_period_and_rollback_needs_no_data_step(tmp_path, monkeypatch):
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+    from services.source_ingestion.tests import test_snapshot_current_record_store as current
+
+    path = tmp_path / "latest_market_snapshots.jsonl"
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", _compose_default(
+        _compose_source_ingest()["environment"]["MARKET_SNAPSHOT_STORE"]))
+    dual = LatestMarketSnapshotStore(path)
+    for day_index in range(3, 9):  # more than the 5 trading day comparison window
+        current._batch_days(dual, [day_index], keys=7)
+        assert all(dual.get(current._symbol(i)) is not None for i in range(7))
+    dual.delete_symbols([current._symbol(6)], reason="expired")
+    health = dual.journal_stats()
+    assert health["store_mode"] == "dual" and health["snapshot_current"]["mismatch_count"] == 0
+    expected = {key: snap.to_dict() for key, snap in dual.reload().items()}
+    assert len(expected) == 6
+
+    monkeypatch.setenv("MARKET_SNAPSHOT_STORE", "journal")
+    Path(str(path) + ".current.sqlite3").unlink()  # the journal alone holds everything
+    journal = LatestMarketSnapshotStore(path)
+    assert journal.store_mode == "journal"
+    assert {key: snap.to_dict() for key, snap in journal.reload().items()} == expected

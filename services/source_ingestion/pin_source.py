@@ -40,7 +40,8 @@ Governed dataset ids (SOURCE-RETENTION-PINS-WIRED-20261224): gate receipts name 
 ``gmd-<end day>-<40 hex>`` (services/research/governed_market_dataset.py), with no run id and no trade date. Such a
 reference pins the newest ``GOVERNED_WINDOW_DAYS`` stored trade days up to and including its end day, which is the
 window the id was derived from. It needs the market data store: without it, or when the end day is not stored, the
-reference is unresolved. A logical id (``LOGICAL_DATASET_IDS``) selects "the current data" and names no day, so it
+reference is unresolved. A dated reference (``daily_bars:<day>:<source_id>``, ``daily_bars://<symbol>/<day>``) pins
+that day. A logical id (``LOGICAL_DATASET_IDS``) selects "the current data" and names no day, so it
 pins nothing. Any other string that claims to name governed daily bars (``daily_bars:``, ``gmd-``,
 ``governed-market:``) is unresolved: it raises and never counts as unpinned. Other dataset families (for example the
 ``dataset-...`` research fixtures of recorded paper jobs) do not name daily bars days; only the run ids and dates
@@ -86,6 +87,9 @@ DATE_KEYS = frozenset({"trade_date"})
 DATE_LIST_KEYS = frozenset({"trade_dates"})
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _GMD_RE = re.compile(r"(?<![A-Za-z0-9_])gmd-(\d{4}-\d{2}-\d{2})-[0-9a-f]{40}(?![0-9a-f])")
+# Dated daily bars references name their trade day: member books write ``daily_bars:<day>:<source_id>``
+# (member_virtual_book.governed_official_open_source) and universe seeds ``daily_bars://<symbol>/<day>``.
+_DATED_REF_RE = re.compile(r"^daily_bars:(?:(\d{4}-\d{2}-\d{2})(?::.*)?|//[^/\s]+/(\d{4}-\d{2}-\d{2}))$")
 _TAIPEI = timezone(timedelta(hours=8))
 
 
@@ -143,7 +147,10 @@ def _walk(node: Any, refs: _Refs, depth: int = 0) -> None:
     if isinstance(node, str):
         for match in _GMD_RE.finditer(node):
             refs.datasets[match.group(0)] = match.group(1)
-        if _unresolved_daily_bars_ref(node.strip()):
+        dated = _DATED_REF_RE.match(node.strip())
+        if dated:
+            refs.dates.add(dated.group(1) or dated.group(2))
+        elif _unresolved_daily_bars_ref(node.strip()):
             refs.unresolved.add(node.strip()[:100])
     elif isinstance(node, list):
         for item in node:

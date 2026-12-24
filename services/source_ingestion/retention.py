@@ -20,7 +20,7 @@ Fail closed (a readable reason in the report and the health payload, nothing del
 * the listing is unreadable or older than the last trading day -> no daily bars are deleted (neither warrants nor
   retention: the delisted-share rule needs a current listing), no snapshot record is deleted.
 
-Dry run is the default. The real run needs ``SOURCE_INGEST_RETENTION_SWEEP_MODE=delete``. A real run refuses to delete
+Dry run is the default and reports status ``dry_run``. The real run needs ``SOURCE_INGEST_RETENTION_SWEEP_MODE=delete``. A real run refuses to delete
 more than ``MAX_DELETE_SHARE`` (20 %) of a store in one run unless ``SOURCE_INGEST_RETENTION_ALLOW_LARGE_DELETE=1``.
 It runs at most once per trading day (the report file records the day) and raises ``alarm`` in the health payload when
 no run happened for ``ALARM_AFTER_TRADING_DAYS`` (2) trading days.
@@ -212,6 +212,8 @@ class RetentionSweeper:
         }
         try:
             self._sweep(report, today=today, real=real, override=override)
+            if not real and report["status"] == "completed":
+                report["status"] = "dry_run"  # planned only; "completed" means a real run
         except Exception as exc:  # noqa: BLE001 - a failed sweep is reported, never raised into the controller tick
             report["status"] = "failed"
             report["reason"] = f"{type(exc).__name__}: {exc}"[:300]

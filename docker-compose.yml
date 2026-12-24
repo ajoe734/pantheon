@@ -365,8 +365,8 @@ services:
       SOURCE_INGEST_CONTROLLER_TOKEN_FILE: /data/source-ingest/controller_token
       # Stored-snapshot projection shared with completed ingest; paper reads via Source API.
       SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH: /data/source-ingest/latest_market_snapshots.jsonl
-      # Snapshot store (design 4.2 S1). The dev value is dual: SQLite is written beside the journal and compared,
-      # and reads stay on the journal. MARKET_SNAPSHOT_STORE=journal falls back with no data step.
+      # Snapshot store (design 4.2 S1). The dev value is dual: the journal is still written, SQLite is written
+      # beside it, and reads come from SQLite and are compared with the journal. MARKET_SNAPSHOT_STORE=journal falls back with no data step.
       MARKET_SNAPSHOT_STORE: ${MARKET_SNAPSHOT_STORE:-dual}
       # Evidence that can reference an ingest run or a trade date (read only mounts below). Entries: file,
       # file name pattern, or !pattern to leave names out. Missing or unreadable evidence blocks every deletion.

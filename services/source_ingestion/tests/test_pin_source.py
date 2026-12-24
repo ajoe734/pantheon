@@ -218,6 +218,14 @@ def test_an_unresolved_daily_bars_reference_refuses(tmp_path, ref):
     assert source.health()["resolved"] is False
 
 
+def test_dated_daily_bars_references_of_member_books_pin_their_day(tmp_path):
+    refs = ["daily_bars:2026-12-09:tw-official:q:TWSE:2330:h",  # governed_official_open_source
+            "daily_bars:2026-11-18:collector:collector-tw-twse-price-history:twse-price-history-2026-11-18-0050:deadbeef1234",
+            "daily_bars://2330.TWSE/2026-11-19"]
+    (tmp_path / "book.json").write_text(json.dumps({"rows": [{"source_ref": r} for r in refs]}))
+    assert PinSource([tmp_path]).read().trade_dates == {"2026-12-09", "2026-11-18", "2026-11-19"}
+
+
 def test_a_governed_reference_without_a_store_refuses_and_a_logical_id_pins_nothing(tmp_path):
     with pytest.raises(PinSourceUnavailable, match="no market data store root"):
         PinSource([_gate_receipt(tmp_path, GMD)]).read()
