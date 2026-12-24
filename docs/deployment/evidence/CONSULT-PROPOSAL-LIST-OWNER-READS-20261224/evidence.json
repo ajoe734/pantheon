@@ -1,0 +1,155 @@
+{
+  "task_id": "CONSULT-PROPOSAL-LIST-OWNER-READS-20261224",
+  "evidence_level": "functional only; no hosted, VM or SSH access. Hosted verification belongs to the operator acceptance task.",
+  "base_commit": "788e9026044f935d4704db32ea240b536efd2fae",
+  "change": [
+    "list_meeting_proposals_view runs inside shared_owner_reads(): one owner GET per (URL, X-Tenant-Id) per list read, including the failed outcome; dropped when the request ends.",
+    "read_downstream_status answers a final recorded status from the ledger without an owner request.",
+    "read_downstream_status rewrites the ledger only when status or updated_at differs from the recorded pair."
+  ],
+  "final_status_proof": {
+    "research_demand": {
+      "final_from_ledger": [
+        "expired",
+        "satisfied"
+      ],
+      "owner_code": [
+        "services/research/research_demand.py:64 is_demand_expired: row.get(\"status\") == \"open\" and _parse(row[\"expires_at\"]) <= now",
+        "services/research/research_demand.py:247 reconcile: != (tenant_id, persona_id, \"open\"): continue",
+        "services/research/research_demand.py:274 and :320 record_discovery/record_template_search: if row[\"status\"] != \"open\": ... raise DemandError"
+      ]
+    },
+    "evolution_proposal": {
+      "final_from_ledger": [
+        "superseded"
+      ],
+      "owner_code": [
+        "services/control-plane/governance/evolution_decision.py:623/:655/:688/:829 require PROPOSED/REVIEWED/REVIEWED/APPROVED; :733 requires PROPOSED; :764 paper operator requires PROPOSED or REVIEWED; :883 cancel requires PROPOSED/REVIEWED/APPROVED",
+        "services/control-plane/governance/evolution_decision.py:908 supersede: if self.decision_state == SUPERSEDED: raise EvolutionDecisionError(\"Decision is already superseded\")"
+      ],
+      "note": "executed, rejected and canceled keep the live read because supersede() accepts them."
+    },
+    "harness_patch": {
+      "final_from_ledger": [
+        "rolled_back",
+        "governance_required"
+      ],
+      "owner_code": [
+        "services/persona/harness.py:601 rollback: or row[\"status\"] not in {\"committed\", \"observed\"} -> patch_is_not_active_experiment",
+        "services/persona/harness.py:611 precheck/activate: if row[\"status\"] in {\"committed\", \"rolled_back\", \"observed\", \"governance_required\"}: raise HarnessError(\"patch_already_terminal\", 409)",
+        "services/persona/harness.py:532 record_comparison requires previewed; services/persona/harness_adoption.py:151 observation requires committed; harness.py:503 re-proposing an id returns the stored row"
+      ],
+      "note": "committed and observed keep the live read because rollback accepts them."
+    },
+    "lesson_candidate": {
+      "final_from_ledger": [
+        "rejected",
+        "quarantined",
+        "expired",
+        "merged"
+      ],
+      "owner_code": [
+        "services/persona/lesson_governance.py:1204-1205 submit_review allows only proposed (or pending_review)",
+        "services/persona/lesson_governance.py:1248 decide allows only proposed, pending_review, endorsed",
+        "services/persona/lesson_governance.py:1304 merge requires endorsed; :1021 create refuses an existing id"
+      ],
+      "note": "endorsed keeps the live read."
+    },
+    "lesson_rule": {
+      "final_from_ledger": [
+        "harness_proposed",
+        "pending_governance_decision"
+      ],
+      "owner_code": [
+        "services/persona/lesson_rule_proposals.py:281 convert: if record.get(\"status\") in (\"pending_governance_decision\", \"harness_proposed\"): return record",
+        "services/persona/lesson_rule_proposals.py:279 and :287 are the only writers of the record; :287 is reached only from _deliver, after the :281 return"
+      ],
+      "note": "These two names read as pending, but the lesson-rule record itself never moves on from them. A future owner writer must remove them from the table."
+    },
+    "pool_decision": {
+      "final_from_ledger": [
+        "refused",
+        "applied"
+      ],
+      "owner_code": [
+        "services/control-plane/persona/persona_strategy_pool.py:491 \"versions\": versions + [body] (append only); :952 the refusal writer copies the record and keeps versions; GET versions/{n} returns one stored version"
+      ],
+      "note": "requires_approved_envelope keeps the live read although the version is immutable: meeting dispatch records it as the default when a reply has no execution_status, so the recorded value alone does not prove the owner's value."
+    },
+    "governance_approval": {
+      "final_from_ledger": [
+        "revoked",
+        "superseded"
+      ],
+      "owner_code": [
+        "services/control-plane/governance/approval_decision.py:355/:383/:465 accept_review, decide and revoke require proposed, under_review, decided",
+        "services/governance/paper_approval_scope.py:643 and :738 the only supersede path (governance/main.py close_superseded) requires proposed or under_review"
+      ],
+      "note": "A decided outcome (approved, rejected) keeps the live read because revoke accepts it."
+    },
+    "agora_candidate_decision": {
+      "final_from_ledger": [
+        "approved",
+        "rejected",
+        "cancelled"
+      ],
+      "owner_code": [
+        "services/control-plane/bff/agora/candidate_decisions/service.py:58 _TERMINAL_STATES = frozenset({\"approved\", \"rejected\", \"cancelled\"})",
+        "service.py:245 decide: if current[\"state\"] in _TERMINAL_STATES: raise; :257 is the only state transition after creation"
+      ]
+    }
+  },
+  "measurement": {
+    "method": "Same throwaway script against origin/dev and this branch; list_meeting_proposals_view with a temporary ledger (plus 17 action receipts) and an owner stub sleeping 90 ms; median of 5 reads on the same ledger. The script is not committed.",
+    "hosted_shape": {
+      "before": {
+        "owner_requests": 5,
+        "median_ms": 489,
+        "max_ms": 498
+      },
+      "after": {
+        "owner_requests": 1,
+        "median_ms": 94,
+        "max_ms": 94
+      },
+      "body_equal": true,
+      "items": 6
+    },
+    "30_open_one_persona": {
+      "before": {
+        "owner_requests": 30,
+        "median_ms": 2967,
+        "max_ms": 3003
+      },
+      "after": {
+        "owner_requests": 1,
+        "median_ms": 121,
+        "max_ms": 124
+      },
+      "body_equal": true,
+      "items": 30
+    },
+    "target_ms": 150
+  },
+  "tests": {
+    "command": "python -m pytest -q services/consultation/tests/",
+    "whole_directory_before_new_tests": "508 passed, 18 skipped",
+    "test_meeting_outputs_with_new_tests": "15 passed",
+    "changed_existing_assertions": "none; tests were only added",
+    "acceptance_map": {
+      "1,6": "test_hosted_shape_list_read_sends_one_owner_request_and_keeps_the_body",
+      "2": "test_only_owner_final_statuses_are_answered_from_the_ledger",
+      "3": "test_open_demand_shows_its_new_status_on_the_next_list_read",
+      "4": "test_ledger_is_rewritten_only_when_the_owner_answer_changes",
+      "5": "test_failed_owner_url_is_asked_once_and_leaves_other_proposals_alone",
+      "7": "measurement above",
+      "8": "diff touches only meeting_outputs.py, meetings.py, the test and this file"
+    }
+  },
+  "behaviour_notes": [
+    "A final-status proposal now shows its recorded status even when its owner is down; before, it showed the status stored in the meeting synthesis.",
+    "The meeting detail view shares read_downstream_status, so it also skips final statuses and unchanged writes; it has no request-scoped reuse.",
+    "Where an owner reply carries no timestamp the existing fallback is the current time, so updated_at differs and the ledger is still rewritten. research_demand replies carry created_at and are not affected."
+  ],
+  "manifest_sync_required": false
+}

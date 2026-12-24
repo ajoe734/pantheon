@@ -39,11 +39,14 @@ os.environ.setdefault("PANTHEON_MEMORY_DATA_DIR", str(Path(_TMP_ROOT) / "mem"))
 from services.consultation.meeting_outputs import (  # noqa: E402
     FORBIDDEN_APPROVED_OR_APPLIED_STATES,
     SUPPORTED_PROPOSAL_KINDS,
+    MeetingOutputRoutingError,
     dispatch_proposals,
     list_dispatched_proposals,
     output_routing_context,
     read_downstream_status,
 )
+from services.consultation.meetings import list_meeting_proposals_view  # noqa: E402
+from services.research.research_demand import ResearchDemandStore  # noqa: E402
 from services.foundation.reliable_delivery import AtomicJsonRecordStore  # noqa: E402
 from services.governance import main as governance_main  # noqa: E402
 from services.governance.pg_store import (  # noqa: E402
@@ -1735,3 +1738,214 @@ def test_configured_token_file_failures_fail_closed_without_alias_or_jwt_fallbac
     with pytest.raises(MeetingOutputRoutingError, match="Configured service credential unavailable"):
         read_downstream_status(f"prop-fc-lc-{failure_mode}")
     assert owner_harness["call_log"] == []
+
+
+# --- CONSULT-PROPOSAL-LIST-OWNER-READS-20261224: one owner read per question ---
+
+_LIST_T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+
+class _Meetings:
+    def __init__(self, proposals: list[dict[str, Any]]) -> None:
+        self.meeting = {"meeting_id": MEETING_ID, "tenant_id": TENANT, "synthesis": {"proposals": proposals}}
+
+    def list_meetings(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(self.meeting)]
+
+
+def _ledger_row(pid: str, persona: str, demand_id: str | None, status: str, at: str) -> dict[str, Any]:
+    return {
+        "proposal_id": pid, "meeting_id": MEETING_ID, "tenant_id": TENANT, "kind": "research_demand",
+        "sponsor_persona_id": persona, "downstream_target": "/api/research/persona-demands",
+        "downstream_id": demand_id, "status": status, "error": None if demand_id else "owner refused",
+        "updated_at": at, "dispatched_at": at if demand_id else None, "attempt_count": 1,
+        "idempotency_key": f"meeting-output:{MEETING_ID}:{pid}", "request_meta": {},
+    }
+
+
+def _hosted_shape(tmp_path: Path) -> dict[str, Any]:
+    """The hosted ledger of 2026-12-24: 6 research_demand proposals and 17 action receipts."""
+    clock = {"now": _LIST_T0}
+    demands = ResearchDemandStore(tmp_path / "research_demands.json", now=lambda: clock["now"])
+
+    def open_demand(persona: str) -> dict[str, Any]:
+        return demands.open(TENANT, {
+            "persona_id": persona, "mandate": "paper mandate", "missing_datasets": ["tw_intraday_kbar"],
+            "tried_families": [], "short_measure": "effective_bets", "pool_version": 0})
+
+    a, b = open_demand("persona-a"), open_demand("persona-b")
+    clock["now"] = _LIST_T0 + timedelta(days=40)
+    c = open_demand("persona-c")
+    rows = [_ledger_row(f"prop-a{n}", "persona-a", a["demand_id"], "expired", a["created_at"]) for n in (1, 2, 3)]
+    rows += [
+        _ledger_row("prop-b", "persona-b", b["demand_id"], "expired", b["created_at"]),
+        _ledger_row("prop-c-failed", "persona-c", None, "failed", c["created_at"]),
+        _ledger_row("prop-c-open", "persona-c", c["demand_id"], "open", c["created_at"]),
+    ]
+    records = {row["proposal_id"]: row for row in rows}
+    records.update({
+        f"action-receipt-{n}": {"request": {"review": n}, "receipt": {"status": "recorded"}} for n in range(17)
+    })
+    ledger = tmp_path / "meeting_output_dispatches.json"
+    ledger.write_text(json.dumps({"proposals": records}, indent=2, sort_keys=True), encoding="utf-8")
+    proposals = [
+        {
+            "proposal_id": row["proposal_id"], "meeting_id": MEETING_ID, "kind": row["kind"],
+            "sponsor_persona_id": row["sponsor_persona_id"], "payload": {"short_measure": "effective_bets"},
+            "citations": ["ooda://packet-1"],
+            "downstream": {"target": row["downstream_target"], "id": row["downstream_id"], "status": row["status"]},
+        }
+        for row in rows
+    ]
+    urls: list[str] = []
+    failures: dict[str, Any] = {}
+
+    def transport(method: str, url: str, headers: Mapping[str, str], body: Any) -> tuple[int, dict[str, Any]]:
+        assert method == "GET"
+        urls.append(url)
+        persona = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["persona_id"][0]
+        if persona in failures:
+            if isinstance(failures[persona], Exception):
+                raise failures[persona]
+            return failures[persona], {"detail": "owner unavailable"}
+        return 200, {"demands": demands.list(TENANT, persona)}
+
+    return {
+        "clock": clock, "demands": demands, "store": _Meetings(proposals), "ledger": ledger, "urls": urls,
+        "failures": failures, "transport": transport, "c_demand": c,
+    }
+
+
+def _list(shape: Mapping[str, Any], **filters: Any) -> list[dict[str, Any]]:
+    shape["urls"].clear()
+    with output_routing_context(transport=shape["transport"], store_path=shape["ledger"]):
+        return list_meeting_proposals_view(shape["store"], tenant_id=TENANT, **filters)["items"]
+
+
+def _statuses(items: list[dict[str, Any]]) -> dict[str, str]:
+    return {item["proposal_id"]: item["downstream"]["status"] for item in items}
+
+
+_HOSTED_STATUSES = {
+    "prop-a1": "expired", "prop-a2": "expired", "prop-a3": "expired", "prop-b": "expired",
+    "prop-c-failed": "failed", "prop-c-open": "open",
+}
+
+
+def test_hosted_shape_list_read_sends_one_owner_request_and_keeps_the_body(tmp_path: Path) -> None:
+    shape = _hosted_shape(tmp_path)
+
+    items = _list(shape)
+
+    assert len(shape["urls"]) == 1 and shape["urls"][0].endswith("persona_id=persona-c")
+    assert items == shape["store"].meeting["synthesis"]["proposals"]
+    assert _statuses(items) == _HOSTED_STATUSES
+    assert set(_statuses(_list(shape, status="open"))) == {"prop-c-open"}
+    assert set(_statuses(_list(shape, status="expired"))) == {"prop-a1", "prop-a2", "prop-a3", "prop-b"}
+    assert set(_statuses(_list(shape, persona_id="persona-c"))) == {"prop-c-failed", "prop-c-open"}
+    assert len(_list(shape, meeting_id=MEETING_ID)) == 6
+    assert _list(shape, meeting_id="another-meeting") == []
+
+
+@pytest.mark.parametrize("outcome", ["satisfied", "expired"])
+def test_open_demand_shows_its_new_status_on_the_next_list_read(tmp_path: Path, outcome: str) -> None:
+    shape = _hosted_shape(tmp_path)
+    assert _statuses(_list(shape))["prop-c-open"] == "open"
+    if outcome == "satisfied":
+        joined_at = (shape["clock"]["now"] + timedelta(seconds=1)).isoformat()
+        shape["demands"].reconcile(TENANT, "persona-c", [{"artifact_ref": "strat-1", "joined_at": joined_at}])
+    else:
+        shape["clock"]["now"] += timedelta(days=31)
+
+    assert _statuses(_list(shape, status=outcome))["prop-c-open"] == outcome
+    assert len(shape["urls"]) == 1
+    # The new status is final, so the read after it needs no owner request at all.
+    assert _statuses(_list(shape))["prop-c-open"] == outcome
+    assert shape["urls"] == []
+
+
+def test_ledger_is_rewritten_only_when_the_owner_answer_changes(tmp_path: Path) -> None:
+    shape = _hosted_shape(tmp_path)
+    ledger = shape["ledger"]
+    os.utime(ledger, ns=(1_000_000_000, 1_000_000_000))
+    before = ledger.read_bytes()
+
+    _list(shape)
+    _list(shape)
+
+    assert ledger.read_bytes() == before and ledger.stat().st_mtime_ns == 1_000_000_000
+
+    shape["clock"]["now"] += timedelta(days=31)
+    _list(shape)
+
+    records = json.loads(ledger.read_text(encoding="utf-8"))["proposals"]
+    assert records["prop-c-open"]["status"] == "expired" and ledger.stat().st_mtime_ns != 1_000_000_000
+    assert [key for key in records if key.startswith("action-receipt-")] and len(records) == 23
+    assert records["action-receipt-0"] == {"request": {"review": 0}, "receipt": {"status": "recorded"}}
+    os.utime(ledger, ns=(2_000_000_000, 2_000_000_000))
+    _list(shape)
+    assert ledger.stat().st_mtime_ns == 2_000_000_000
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("owner timed out"), 503])
+def test_failed_owner_url_is_asked_once_and_leaves_other_proposals_alone(tmp_path: Path, failure: Any) -> None:
+    shape = _hosted_shape(tmp_path)
+    records = json.loads(shape["ledger"].read_text(encoding="utf-8"))["proposals"]
+    for n in (1, 2, 3):  # still open in the ledger, so all three need the same failing URL
+        records[f"prop-a{n}"]["status"] = "open"
+        shape["store"].meeting["synthesis"]["proposals"][n - 1]["downstream"]["status"] = "open"
+    shape["ledger"].write_text(json.dumps({"proposals": records}), encoding="utf-8")
+    shape["failures"]["persona-a"] = failure
+
+    items = _list(shape)
+
+    assert sorted(url.rsplit("=", 1)[-1] for url in shape["urls"]) == ["persona-a", "persona-c"]
+    assert items == shape["store"].meeting["synthesis"]["proposals"]
+    # The next request asks again: a failure is not remembered across reads.
+    del shape["failures"]["persona-a"]
+    assert _statuses(_list(shape))["prop-a1"] == "expired"
+    assert len(shape["urls"]) == 2
+
+
+def test_only_owner_final_statuses_are_answered_from_the_ledger(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def transport(method: str, url: str, headers: Mapping[str, str], body: Any) -> tuple[int, dict[str, Any]]:
+        calls.append(url)
+        return 503, {"detail": "owner unavailable"}
+
+    ledger = tmp_path / "meeting_output_dispatches.json"
+    final = {
+        "research_demand": ["expired", "satisfied"],
+        "evolution_proposal": ["superseded"],
+        "harness_patch": ["rolled_back", "governance_required"],
+        "lesson_candidate": ["rejected", "quarantined", "expired", "merged"],
+        "lesson_rule": ["harness_proposed", "pending_governance_decision"],
+        "pool_decision": ["refused", "applied"],
+        "governance_approval": ["revoked", "superseded"],
+        "agora_candidate_decision": ["approved", "rejected", "cancelled"],
+    }
+    live = {
+        "research_demand": "open",
+        "evolution_proposal": "executed",
+        "harness_patch": "observed",
+        "lesson_candidate": "endorsed",
+        "lesson_rule": "governance_delivery_pending",
+        "pool_decision": "requires_approved_envelope",
+        "governance_approval": "rejected",
+        "agora_candidate_decision": "deferred",
+    }
+    assert set(final) == set(live) == SUPPORTED_PROPOSAL_KINDS
+    cases = [(kind, status, True) for kind, statuses in final.items() for status in statuses]
+    cases += [(kind, status, False) for kind, status in live.items()]
+    for kind, status, is_final in cases:
+        row = {**_ledger_row("prop-1", SPONSOR, "downstream:v1", status, "2026-12-01T00:00:00Z"), "kind": kind}
+        ledger.write_text(json.dumps({"proposals": {"prop-1": row}}), encoding="utf-8")
+        calls.clear()
+        if is_final:
+            answer = read_downstream_status("prop-1", store_path=ledger, transport=transport)
+            assert (answer["status"], calls) == (status, []), kind
+        else:
+            with pytest.raises(MeetingOutputRoutingError):
+                read_downstream_status("prop-1", store_path=ledger, transport=transport)
+            assert len(calls) == 1, (kind, status)
