@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -237,3 +238,159 @@ def test_real_persona_strategy_discovery_runs_in_named_vectorbt_job():
     named = inv.covered_files(inv.REPO_ROOT, with_sweep=False)
     assert named.get(target) == "whole"
     assert target not in inv.sweep_files(inv.REPO_ROOT)
+
+
+@pytest.mark.parametrize("of,shards_str,ok", [
+    (3, "[0, 1, 2]", True),
+    (3, "[0, 1]", False),
+    (3, "[0, 2]", False),
+    (3, "[0, 1, 2, 3]", False),
+    (2, "[0, 1, 2]", False),
+])
+def test_sweep_three_shards_matrix_coverage_and_mismatch_detection(tmp_path, of, shards_str, ok):
+    sweep = (
+        SWEEP_STEP
+        .replace("[0, 1]", shards_str)
+        .replace("--of 2", f"--of {of}")
+    )
+    wf = CMD_WORKFLOW + sweep
+    root = make_repo(tmp_path, {"scripts/test_one.py": "", "scripts/test_new.py": ""}, wf)
+    errors = run_check(root)
+    if ok:
+        assert errors == []
+    else:
+        assert any(f"must be exactly 0..{of - 1}" in e for e in errors)
+        assert any("scripts/test_new.py" in e for e in errors)
+
+
+def _workflow_job_block(workflow_text: str, job_id: str) -> str:
+    m = re.search(rf"(?m)^  {re.escape(job_id)}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)", workflow_text, re.S)
+    assert m, f"job {job_id!r} not found in branch-ci.yml"
+    return m.group(1)
+
+
+def _workflow_step_block(job_block: str, step_name: str) -> str:
+    m = re.search(
+        rf"(?m)^      - name: {re.escape(step_name)}\n(.*?)(?=^      - (?:name|uses): |\Z)",
+        job_block,
+        re.S,
+    )
+    assert m, f"step {step_name!r} not found in job block"
+    return m.group(1)
+
+
+def test_real_workflow_test_sweep_three_shards_and_bounds():
+    wf_text = (inv.REPO_ROOT / ".github/workflows/branch-ci.yml").read_text(encoding="utf-8")
+    sweep = _workflow_job_block(wf_text, "test-sweep")
+    assert re.search(r"(?m)^    timeout-minutes:\s*30\s*$", sweep)
+    assert re.search(r"(?m)^      fail-fast:\s*false\s*$", sweep)
+    assert re.search(r"(?m)^        shard:\s*\[0,\s*1,\s*2\]\s*$", sweep)
+
+    install_step = _workflow_step_block(sweep, "Install test dependencies")
+    assert re.search(r"(?m)^        timeout-minutes:\s*10\s*$", install_step)
+
+    run_step = _workflow_step_block(sweep, "Run sweep shard")
+    assert re.search(r"(?m)^        timeout-minutes:\s*25\s*$", run_step)
+    m_run = re.search(r"(?m)^        run: \|\n((?:          .*\n?)+)", run_step)
+    assert m_run, "Run sweep shard script block missing"
+    run_cmd = [
+        line.strip()
+        for line in textwrap.dedent(m_run.group(1)).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert run_cmd == [
+        "python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 3 --jobs 4 --batch-size 10 --timeout 600"
+    ]
+
+    agg = _workflow_job_block(wf_text, "service-suites")
+    assert re.search(r"(?m)^    name:\s*Service suites\s*$", agg)
+    m_needs = re.search(r"(?m)^    needs:\n((?:      - .+\n)+)", agg)
+    assert m_needs, "service-suites needs block missing"
+    needs = re.findall(r"(?m)^      - ([\w-]+)\s*$", m_needs.group(1))
+    assert "test-sweep" in needs
+    assert "test-inventory-guard" in needs
+
+    m_leg = re.search(r"(?m)^          LEG_RESULTS:\s*>-\n((?:            .+\n)+)", agg)
+    assert m_leg, "service-suites LEG_RESULTS block missing"
+    legs = re.findall(r"needs\.([\w-]+)\.result", m_leg.group(1))
+    assert "test-sweep" in legs
+    assert "test-inventory-guard" in legs
+
+
+def test_service_suites_aggregator_rejects_sweep_or_guard_non_success():
+    wf_text = (inv.REPO_ROOT / ".github/workflows/branch-ci.yml").read_text(encoding="utf-8")
+    agg = _workflow_job_block(wf_text, "service-suites")
+    m_leg = re.search(r"(?m)^          LEG_RESULTS:\s*>-\n((?:            .+\n)+)", agg)
+    assert m_leg, "service-suites LEG_RESULTS block missing"
+    legs = re.findall(r"needs\.([\w-]+)\.result", m_leg.group(1))
+    assert "test-sweep" in legs and "test-inventory-guard" in legs
+
+    m_run = re.search(r"(?m)^        run: \|\n((?:          .*\n?)+)", agg)
+    assert m_run, "service-suites run script block missing"
+    run_script = textwrap.dedent(m_run.group(1))
+
+    for docs_only in ("", "false"):
+        all_ok = " ".join("success" for _ in legs)
+        rc_ok = subprocess.run(
+            ["bash", "-c", run_script],
+            env={"LEG_RESULTS": all_ok, "DOCS_ONLY": docs_only, "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+        ).returncode
+        assert rc_ok == 0
+
+        for target in ("test-sweep", "test-inventory-guard"):
+            for bad in ("failure", "cancelled", "skipped"):
+                results = " ".join(bad if name == target else "success" for name in legs)
+                rc = subprocess.run(
+                    ["bash", "-c", run_script],
+                    env={"LEG_RESULTS": results, "DOCS_ONLY": docs_only, "PATH": "/usr/bin:/bin"},
+                    capture_output=True,
+                ).returncode
+                assert rc == 1, f"expected failure for {target}={bad} (docs_only={docs_only!r})"
+
+
+def test_real_sweep_three_shards_partition_matches_total_file_count():
+    all_files = inv.sweep_files(inv.REPO_ROOT)
+    assert all_files
+
+    split_2 = [[f for f in all_files if inv.shard_of(f, 2) == s] for s in range(2)]
+    split_3 = [[f for f in all_files if inv.shard_of(f, 3) == s] for s in range(3)]
+
+    flat_2 = [f for bucket in split_2 for f in bucket]
+    flat_3 = [f for bucket in split_3 for f in bucket]
+
+    assert sorted(flat_2) == sorted(all_files)
+    assert sorted(flat_3) == sorted(all_files)
+    assert len(flat_3) == len(set(flat_3))
+    assert len(flat_3) == len(flat_2) == len(all_files)
+    assert all(bucket for bucket in split_3)
+
+
+def test_heavy_solo_order_spreads_across_shards_and_schedules_first():
+    assert len(inv.HEAVY_SOLO_ORDER) == len(inv.HEAVY_SOLO_FILES)
+    for path in inv.HEAVY_SOLO_ORDER:
+        assert (inv.REPO_ROOT / path).is_file(), f"missing heavy solo file: {path}"
+
+    assert {inv.shard_of(p, 3) for p in inv.HEAVY_SOLO_ORDER[:3]} == {0, 1, 2}
+
+    for shards in (1, 2, 3, 4):
+        counts = [sum(1 for p in inv.HEAVY_SOLO_ORDER if inv.shard_of(p, shards) == s) for s in range(shards)]
+        assert max(counts) - min(counts) <= 1, f"unbalanced heavy counts for shards={shards}: {counts}"
+
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            inv.shard_of("scripts/test_one.py", bad)
+
+    sample = [
+        "pkg/test_regular.py",
+        inv.HEAVY_SOLO_ORDER[4],
+        inv.HEAVY_SOLO_ORDER[0],
+        inv.HEAVY_SOLO_ORDER[2],
+    ]
+    planned = inv.plan_batches(sample, batch_size=10)
+    assert planned == [
+        [inv.HEAVY_SOLO_ORDER[0]],
+        [inv.HEAVY_SOLO_ORDER[2]],
+        [inv.HEAVY_SOLO_ORDER[4]],
+        ["pkg/test_regular.py"],
+    ]
