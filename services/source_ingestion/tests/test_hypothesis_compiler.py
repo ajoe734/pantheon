@@ -495,7 +495,7 @@ def test_proposer_deadline_and_output_limit_sized_from_measured_proposal_answers
     for env_name in (se.HYPOTHESIS_CARD_DEADLINE_ENV, se.HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV):
         monkeypatch.delenv(env_name, raising=False)
     assert proposer_deadline_seconds() == 90.0
-    assert proposer_max_output_tokens() == 3072
+    assert proposer_max_output_tokens() == 6144
     assert proposer_max_output_tokens() >= int(1.9 * MEASURED_PROPOSAL_OUTPUT_TOKENS["screen_entry_formatted"])
     assert proposer_max_output_tokens() >= int(1.3 * MEASURED_PROPOSAL_OUTPUT_TOKENS["alpha101_max_compact"])
 
@@ -509,7 +509,7 @@ def test_proposer_deadline_and_output_limit_sized_from_measured_proposal_answers
     proposer = client_proposer(client)
     proposer(_card(), hc.catalogue_summary())
     assert seen[-1]["timeout_seconds"] == 90.0
-    assert seen[-1]["max_output_tokens"] == 3072
+    assert seen[-1]["max_output_tokens"] == 6144
     assert proposer.last_usage == {"input_tokens": 2100, "output_tokens": 896}
 
     # Dynamic env override applies to both deadline and max_output_tokens.
@@ -517,7 +517,7 @@ def test_proposer_deadline_and_output_limit_sized_from_measured_proposal_answers
     monkeypatch.setenv(se.HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV, "4096")
     proposer(_card(), hc.catalogue_summary())
     assert seen[-1]["timeout_seconds"] == 60.0
-    assert seen[-1]["max_output_tokens"] == 4096
+    assert seen[-1]["max_output_tokens"] == 7168
 
 
 def test_proposer_call_metered_in_ledger_with_own_outcome_and_usage(tmp_path):

@@ -343,6 +343,9 @@ class PoolAutonomyCycle:
         # Act
         self._step = "act"
         receipts, learned = self._act(persona, pool, observe, health, decision, tried, packet_id)
+        # Regime model fit: ask the research owner if a fit is due (design R11/R12); never waits or fails the cycle.
+        self._step = "regime_fit"
+        regime_fit = self._request_regime_fit(persona)
         # Discovery: each open demand drives the existing persona strategy discovery (design 6.6)
         self._step = "discover"
         discovery = self._discover(persona, pool)
@@ -361,8 +364,39 @@ class PoolAutonomyCycle:
                 "health": health}, "orient": orient,
                 "decide": {k: v for k, v in decision.items() if k not in ("candidate", "member")}
                          | ({"candidate_ref": decision["candidate"]["artifact_ref"]} if "candidate" in decision else {}),
-                "act": {"receipts": receipts, "paper_only": True, "discovery": discovery, "publication": publication}, "learn": {"memory_entries": [e["outcome"] for e in learned], "memory_write_errors": memory_errors,
+                "act": {"receipts": receipts, "paper_only": True, "discovery": discovery, "publication": publication,
+                        "regime_fit": regime_fit},
+                "learn": {"memory_entries": [e["outcome"] for e in learned], "memory_write_errors": memory_errors,
                 "tried_families": sorted({str(e["family"]) for e in learned if e.get("family") and e["outcome"] in TRIED_OUTCOMES})}}
+
+    def _request_regime_fit(self, persona: Mapping[str, Any]) -> dict[str, Any]:
+        """Ask the research owner to fit regime models when due; never raises or blocks the cycle."""
+        ports = self.ports
+        if not hasattr(ports, "request_regime_model_fit"):
+            return {"status": "not_attempted", "reason": "regime_fit_port_unconfigured"}
+        try:
+            response = ports.request_regime_model_fit(persona)
+        except Exception as exc:  # noqa: BLE001 - owner failure never fails the persona cycle
+            code = (
+                getattr(exc, "code", None)
+                or getattr(exc, "status_code", None)
+                or getattr(getattr(exc, "response", None), "status_code", None)
+            )
+            if isinstance(code, int) and not isinstance(code, bool):
+                reason = f"{type(exc).__name__}:http_{code}"
+            else:
+                reason = f"{type(exc).__name__}: {str(exc)[:160]}"
+            return {"status": "failed", "reason": reason}
+        if not isinstance(response, Mapping):
+            return {"status": "failed", "reason": "regime_fit_response_invalid"}
+        status = response.get("status")
+        if not isinstance(status, str) or not status.strip():
+            return {"status": "failed", "reason": "regime_fit_status_missing"}
+        record: dict[str, Any] = {"status": status.strip()}
+        for key in ("run_id", "last_run_id", "reason", "next_due_date", "replayed"):
+            if response.get(key) is not None:
+                record[key] = response[key]
+        return record
 
     def _discover(self, persona, pool) -> list[dict[str, Any]]:
         """Run discovery for every open demand; one demand's failure never stops the others.
@@ -925,6 +959,13 @@ class HttpPoolCyclePorts(PoolPublishPort):
     def record_discovery(self, persona, demand_id, record):
         return self._call("POST", "research", f"/api/research/persona-demands/{quote(demand_id, safe='')}/actions",
                           persona, record)
+
+    def request_regime_model_fit(self, persona, *, market: str = "TW") -> Mapping[str, Any]:
+        """Ask the research owner to fit regime models if due (design R11/R12).
+
+        The persona side holds no due rule and does not wait for the background run.
+        """
+        return self._call("POST", "research", "/api/research/regime-models/fit", persona, {"market": market})
 
     def discover_for_demand(self, persona, demand):
         """The existing discovery scorer, filtered by the demand. Unconfigured sources fail closed."""

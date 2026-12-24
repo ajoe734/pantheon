@@ -367,3 +367,64 @@ def test_invalid_scores_fail_the_record():
     ms["axes"]["trend"]["medium"]["probabilities"] = {"up": 0.9, "mean_reverting": 0.5, "down": 0.1}
     with pytest.raises(ValueError, match="regime_scores_invalid"):
         _derive(ms)
+
+
+# -- latest complete session (REGIME-LATEST-COMPLETE-SESSION-20261224) ---------------------------
+
+# UTC time of day each input of a session arrived on hosted for 2026-12-23.
+HOSTED_ARRIVAL = {"tw_index_daily": "12:20:00", "tw_market_breadth_daily": "12:20:00",
+                  "tw_market_institutional_flows": "14:52:00", "tw_market_margin_balances": "23:35:00",
+                  "taifex_market_positions": "23:35:00", "taifex_market_put_call": "23:35:00"}
+
+
+def hosted_observations(last: str = "2026-12-23"):
+    """The fitted rows moved onto the governed trading days ending at ``last``, with hosted arrival times."""
+    from datetime import date, timedelta
+
+    from services.execution.lean_runtime.instrument_candidates import is_trading_day
+
+    old, day, new = sessions(), date.fromisoformat(last), []
+    while len(new) < len(old):
+        if is_trading_day(day):
+            new.append(day.isoformat())
+        day -= timedelta(days=1)
+    moved = dict(zip(old, reversed(new)))
+    out = []
+    for o in observations():
+        if o["dataset"] not in HOSTED_ARRIVAL:  # monthly macro keeps its own dates
+            out.append(o)
+            continue
+        day_ = moved.get(str(o["event_time"])[:10])
+        if day_ is None:
+            continue
+        at = f"{day_}T{HOSTED_ARRIVAL[o['dataset']]}Z"
+        out.append({**o, "event_time": day_, "available_time": at, "ingest_time": at})
+    return out
+
+
+@pytest.mark.parametrize("requested,now,expected", [
+    ("2026-12-23", "2026-12-23T10:02:00Z", "2026-12-22"),  # the day's index arrives at 12:20Z
+    ("2026-12-23", "2026-12-23T13:00:00Z", "2026-12-23"),
+    ("2026-12-21", "2026-12-21T10:02:00Z", "2026-12-18"),  # Monday evaluates Friday
+    ("2026-12-25", "2026-12-25T10:02:00Z", "2026-12-23"),  # 12-25 is a holiday: one session older
+])
+def test_latest_complete_session_follows_hosted_arrival(requested, now, expected):
+    assert E.latest_complete_session(hosted_observations(), requested, now=now) == expected
+
+
+@pytest.mark.parametrize("requested,now,last", [
+    ("2026-12-24", "2026-12-24T10:02:00Z", "2026-12-22"),  # 12-23 and 12-24 missing
+    ("2026-12-28", "2026-12-28T10:02:00Z", "2026-12-23"),  # 12-24 and 12-28 missing
+])
+def test_latest_complete_session_refuses_stale_data_with_both_dates(requested, now, last):
+    with pytest.raises(E.EvaluationRefused) as refused:
+        E.latest_complete_session(hosted_observations(last), requested, now=now)
+    assert refused.value.code == "session_data_incomplete"
+    assert refused.value.detail == f"tw_index_daily.close_stale:requested={requested},evaluated={last}"
+
+
+def test_latest_complete_session_refuses_when_no_close_is_visible():
+    rows = [o for o in hosted_observations() if o["dataset"] != "tw_index_daily"]
+    with pytest.raises(E.EvaluationRefused) as refused:
+        E.latest_complete_session(rows, "2026-12-23", now="2026-12-23T13:00:00Z")
+    assert refused.value.detail.endswith("requested=2026-12-23,evaluated=none")

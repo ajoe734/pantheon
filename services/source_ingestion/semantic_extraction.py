@@ -78,11 +78,14 @@ def hypothesis_card_deadline_seconds(value: Any = None) -> float:
 
 
 # HYPOTHESIS_CARD turns have their own token limits; the interactive turn keeps
-# the client's 8 000 input / 1 000 output. Hosted answers after the 2026-11-26
-# switch needed 1 438-2 061 output tokens (all discarded as budget_breach at
-# 1 000), so the output default is 3 072, about 1.5x the largest measured
-# answer. The output limit is sent with the call (`max_output_tokens`), so the
-# model stops there instead of being paid for and then discarded. The input
+# the client's 8 000 input / 1 000 output. The output limit is sent with the call
+# (`max_output_tokens`) and a reasoning model counts its reasoning tokens against
+# it, so the limit sent is the answer budget (env, default 3 072) plus a
+# reasoning reserve, kept inside the bounds. Hosted 2026-12-23 successful answers
+# used 2 763-2 959 output tokens (1 821-1 970 reasoning) and long articles used
+# up a 3 072 limit with no answer text. At the default 6 144 and the measured ~78
+# output tokens/s plus ~5 s overhead, a turn that uses all of it ends in ~84 s,
+# inside the 90 s deadline; the 8 192 bound would need ~110 s. The input
 # limit is checked on the prompt before the call: the prompt text is cut at
 # 20 000 characters (`hypothesis_card.MAX_PROMPT_TEXT_CHARS`), at most about
 # 20 000 tokens for CJK text by the estimate below plus about 4 000 for the
@@ -90,6 +93,7 @@ def hypothesis_card_deadline_seconds(value: Any = None) -> float:
 HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV = "PANTHEON_L2_EXTRACTION_MAX_OUTPUT_TOKENS"
 HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_DEFAULT = 3072
 HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_BOUNDS = (1024, 8192)
+HYPOTHESIS_CARD_REASONING_RESERVE_TOKENS = 3072
 HYPOTHESIS_CARD_MAX_INPUT_TOKENS_ENV = "PANTHEON_L2_EXTRACTION_MAX_INPUT_TOKENS"
 HYPOTHESIS_CARD_MAX_INPUT_TOKENS_DEFAULT = 40_000
 HYPOTHESIS_CARD_MAX_INPUT_TOKENS_BOUNDS = (8_000, 100_000)
@@ -109,16 +113,20 @@ def _bounded_int_env(name: str, default: int, bounds: tuple[int, int]) -> int:
 
 def hypothesis_card_token_limits() -> dict[str, int]:
     """Bounded HYPOTHESIS_CARD token limits (env override, else the defaults)."""
+    answer_tokens = _bounded_int_env(
+        HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV,
+        HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_DEFAULT,
+        HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_BOUNDS,
+    )
     return {
         "max_input_tokens": _bounded_int_env(
             HYPOTHESIS_CARD_MAX_INPUT_TOKENS_ENV,
             HYPOTHESIS_CARD_MAX_INPUT_TOKENS_DEFAULT,
             HYPOTHESIS_CARD_MAX_INPUT_TOKENS_BOUNDS,
         ),
-        "max_output_tokens": _bounded_int_env(
-            HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_ENV,
-            HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_DEFAULT,
-            HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_BOUNDS,
+        "max_output_tokens": min(
+            HYPOTHESIS_CARD_MAX_OUTPUT_TOKENS_BOUNDS[1],
+            answer_tokens + HYPOTHESIS_CARD_REASONING_RESERVE_TOKENS,
         ),
     }
 

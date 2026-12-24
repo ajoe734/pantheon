@@ -322,3 +322,77 @@ def test_reader_follows_source_ingest_run_file_and_keyed_trees(tmp_path, monkeyp
     for d in keyed:
         (root / "keyed" / d).mkdir(parents=True)
     assert missing_input_datasets(root) == []
+
+
+# -- latest complete session (REGIME-LATEST-COMPLETE-SESSION-20261224) ---------------------------
+
+
+def _hosted(monkeypatch, now, rows=None):
+    rows = S.hosted_observations() if rows is None else rows
+    monkeypatch.setattr(routes, "_observations_loader", lambda: (lambda: rows))
+    monkeypatch.setattr(routes, "utc_now_iso", lambda: now)
+
+
+def _evaluate(client, headers, session, **extra):
+    return client.post("/api/registry/regime/evaluate", headers=headers, json={"session": session, **extra})
+
+
+def test_opt_in_stores_and_reads_under_the_evaluated_session_only(client, seeded, monkeypatch):
+    a = seeded[0]
+    _hosted(monkeypatch, "2026-12-23T10:02:00Z")
+    body = _evaluate(client, a, "2026-12-23", latest_complete_session=True).json()
+    assert (body["requested_session"], body["evaluated_session"], body["session"]) == (
+        "2026-12-23", "2026-12-22", "2026-12-22")
+    assert body["sets"][0]["computed"] is True
+    store = get_regime_store()
+    assert [m["session"] for m in store.list_market_states("TW", served_only=False)] == ["2026-12-22"]
+    record = store.list_regimes(served_only=False)[0]["record"]
+    assert record["window_end"] == "2026-12-22T23:59:59Z"
+    assert client.get("/api/registry/regime/market-state/TW/2026-12-23", headers=a).status_code == 404
+    # The next request on a day without new data returns the stored result.
+    _hosted(monkeypatch, "2026-12-23T12:00:00Z")
+    again = _evaluate(client, a, "2026-12-23", latest_complete_session=True).json()
+    assert again["evaluated_session"] == "2026-12-22" and again["sets"][0]["computed"] is False
+    assert len(store.list_market_states("TW", served_only=False)) == 1
+
+
+def test_without_opt_in_the_response_and_refusal_are_unchanged(client, seeded, monkeypatch):
+    a = seeded[0]
+    now = "2026-12-23T10:02:00Z"
+    _hosted(monkeypatch, now, rows=S.E.visible_at(S.hosted_observations(), now))
+    refused = _evaluate(client, a, "2026-12-23")
+    assert refused.status_code == 409 and refused.json()["detail"] == {
+        "code": "session_data_incomplete", "detail": "tw_index_daily.close_not_visible_for_session"}
+    ok = _evaluate(client, a, "2026-12-22")
+    assert ok.status_code == 200 and set(ok.json()) == {"market", "session", "sets"}
+
+
+def test_opt_in_never_reads_a_row_available_after_the_request(client, seeded, monkeypatch):
+    a = seeded[0]
+    rows = S.hosted_observations()
+    close = next(o for o in rows if o["dataset"] == "tw_index_daily" and o["event_time"] == "2026-12-23")
+    late = {**close, "value": close["value"] * 0.5, "available_time": "2026-12-23T20:00:00Z",
+            "ingest_time": "2026-12-23T20:00:00Z"}  # same session day, so only the request time excludes it
+    _hosted(monkeypatch, "2026-12-23T13:00:00Z", rows=rows + [late])
+    assert _evaluate(client, a, "2026-12-23", latest_complete_session=True).json()["evaluated_session"] == "2026-12-23"
+    stored = get_regime_store().list_market_states("TW", "2026-12-23", served_only=False)[0]
+    visible = S.E.visible_at(rows, "2026-12-23T13:00:00Z")
+    assert stored["input_digest"] == S.E.input_digest(visible, "2026-12-23", "2026-12-23T13:00:00Z")
+    assert stored["input_digest"] != S.E.input_digest(visible + [late], "2026-12-23", "2026-12-23T23:00:00Z")
+
+
+def test_opt_in_refuses_stale_data_and_keeps_no_regime_model(client, seeded, monkeypatch):
+    a = seeded[0]
+    _hosted(monkeypatch, "2026-12-28T10:02:00Z")
+    stale = _evaluate(client, a, "2026-12-28", latest_complete_session=True)
+    assert stale.status_code == 409 and stale.json()["detail"] == {
+        "code": "session_data_incomplete",
+        "detail": "tw_index_daily.close_stale:requested=2026-12-28,evaluated=2026-12-23"}
+    assert get_regime_store().list_market_states("TW", served_only=False) == []
+    assert _evaluate(client, a, "not-a-date", latest_complete_session=True).status_code == 422
+    reset_store()
+    fresh = _jwt()
+    _register_spec(client, fresh, "strat-a")
+    _hosted(monkeypatch, "2026-12-23T10:02:00Z")
+    none = _evaluate(client, fresh, "2026-12-23", latest_complete_session=True)
+    assert none.status_code == 409 and none.json()["detail"]["code"] == "no_regime_model"
