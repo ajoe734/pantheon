@@ -3,7 +3,7 @@
   "evidence_type": "functional",
   "owner": "Antigravity2",
   "reviewer": "Claude2",
-  "base_commit": "e1d1a131f47a1d4cc453005e3b6c408d19396037",
+  "base_commit": "dcd5423b2f2bd749c626b7ba1b19db3a03d1c609",
   "register_classes": [
     "RC3 WP3.1 (2026-12-22 tw_institutional_flow full copies; second reader at risk)",
     "WP2.2 (REGIME-DATA-HOSTED-ACCEPTANCE-20261114)"
@@ -18,7 +18,7 @@
       "decision": "Second decision after 18:12:05Z blocker: persona packet refusal detail moved out of this task to REGIME-REFUSAL-DETAIL-IN-PACKET-20261224; services/persona is untouched. Registry 409 detail listing genuinely absent datasets satisfies acceptance item 6 here."
     }
   ],
-  "summary": "Resolved all seven regime inputs to their physical dataset directories via the single feature-catalogue mapping (feature_catalogue.normalized_dataset_for backed by DATASET_SPECS), filtered tw_macro_ndc strictly to the three ndc_ series in tw_macro_series with earliest available_time preserved across unchanged re-ingests, kept only TAIEX close observations from tw_index_daily while still counting every normalized row, deduplicated TAIFEX positions and put/call per (session, entity) by newest available ingest_time while keeping same-ingest_time value conflicts withheld, and left tw_market_institutional_flows and tw_market_margin_balances unopened and recorded withheld with full_market_session_rule_not_defined.",
+  "summary": "Resolved all seven regime inputs to their physical dataset directories via the single feature-catalogue mapping (feature_catalogue.normalized_dataset_for backed by DATASET_SPECS), filtered tw_macro_ndc strictly to the three ndc_ series in tw_macro_series with order-independent version folding (one entry per (key, available_time), sorted and adjacent-equal collapsed once after all files are read so reverting A->B->A corrections are preserved regardless of run-file order), kept only TAIEX close observations from tw_index_daily while still counting every normalized row, deduplicated TAIFEX positions and put/call per (session, entity) by newest available ingest_time (using min(now, evaluated_session end-of-day) for non-index datasets under latest_complete_session) while keeping same-ingest_time value conflicts withheld, and left tw_market_institutional_flows and tw_market_margin_balances unopened and recorded withheld with full_market_session_rule_not_defined.",
   "acceptance": {
     "1_single_catalogue_mapping_and_ndc_only": {
       "status": "passed_functional",
@@ -41,7 +41,7 @@
         "timeout_source": "services/persona/persona_cycle_controller.py:1416"
       },
       "measured": {
-        "fixture_build_seconds": 26.162,
+        "fixture_build_seconds": 14.332,
         "file_counts": {
           "tw_macro_series": 5104,
           "tw_index_daily": 4128,
@@ -50,45 +50,45 @@
           "tw_market_breadth_daily": 24
         },
         "disk_bytes": {
-          "tw_macro_series": 18356356,
-          "tw_index_daily": 38786553,
-          "taifex_options_chip": 2900612,
-          "taifex_futures_chip": 3489042,
-          "tw_market_breadth_daily": 10680
+          "tw_macro_series": 2457784,
+          "tw_index_daily": 37944075,
+          "taifex_options_chip": 335936,
+          "taifex_futures_chip": 121647,
+          "tw_market_breadth_daily": 10968
         },
         "disk_mib": {
-          "tw_macro_series": 17.51,
-          "tw_index_daily": 36.99,
-          "taifex_options_chip": 2.77,
-          "taifex_futures_chip": 3.33,
+          "tw_macro_series": 2.34,
+          "tw_index_daily": 36.19,
+          "taifex_options_chip": 0.32,
+          "taifex_futures_chip": 0.12,
           "tw_market_breadth_daily": 0.01
         },
         "loader_untimed": {
-          "elapsed_seconds": 5.486,
-          "total_observations": 2148,
+          "elapsed_seconds": 2.135,
+          "total_observations": 2220,
           "notes_summary": {
             "tw_index_daily": {"rows": 90816, "observations": 1500, "status": "ok", "withheld_count": 0},
             "tw_market_breadth_daily": {"rows": 24, "observations": 48, "status": "ok", "withheld_count": 0},
             "tw_market_institutional_flows": {"rows": 0, "observations": 0, "status": "withheld", "reason": "full_market_session_rule_not_defined", "withheld_count": 1},
             "tw_market_margin_balances": {"rows": 0, "observations": 0, "status": "withheld", "reason": "full_market_session_rule_not_defined", "withheld_count": 1},
-            "taifex_market_positions": {"rows": 2898, "observations": 96, "status": "ok", "withheld_count": 1},
-            "taifex_market_put_call": {"rows": 2800, "observations": 0, "status": "ok", "withheld_count": 46},
-            "tw_macro_ndc": {"rows": 5104, "observations": 504, "status": "ok", "withheld_count": 0}
+            "taifex_market_positions": {"rows": 246, "observations": 168, "status": "ok", "withheld_count": 0},
+            "taifex_market_put_call": {"rows": 724, "observations": 0, "status": "ok", "withheld_count": 46},
+            "tw_macro_ndc": {"rows": 504, "observations": 504, "status": "ok", "withheld_count": 0}
           }
         },
         "evaluate_http_untimed": {
           "status_code": 200,
           "evaluated_session": "2026-12-23",
-          "elapsed_seconds": 4.619
+          "elapsed_seconds": 2.581
         },
         "evaluate_http_tracemalloc": {
           "status_code": 200,
           "evaluated_session": "2026-12-23",
-          "elapsed_seconds": 21.357,
-          "tracemalloc_current_mib": 0.36,
-          "tracemalloc_peak_mib": 7.95,
-          "ru_maxrss_before_kib": 827988,
-          "ru_maxrss_after_kib": 827988,
+          "elapsed_seconds": 11.066,
+          "tracemalloc_current_mib": 0.48,
+          "tracemalloc_peak_mib": 7.92,
+          "ru_maxrss_before_kib": 572240,
+          "ru_maxrss_after_kib": 572240,
           "ru_maxrss_delta_kib": 0,
           "axes_summary": {
             "volatility_short": true,
@@ -100,15 +100,15 @@
           }
         },
         "benchmark_notes": [
-          "Run on idle CPU in two passes: Pass 1 untimed (tracemalloc OFF) measured true wall-clock elapsed_seconds=4.619 s (4.3x below 20.0 s timeout); Pass 2 (tracemalloc ON over freshly re-seeded store) measured peak traced allocation 7.95 MiB (25x below 200.0 MiB bound).",
+          "Re-run on idle CPU after fixing order-independent folding and latest_complete_session TAIFEX cutoff in two passes: Pass 1 untimed (tracemalloc OFF) measured true wall-clock elapsed_seconds=2.581 s (7.7x below 20.0 s timeout); Pass 2 (tracemalloc ON over freshly reset store) measured peak traced allocation 7.92 MiB (25x below 200.0 MiB bound) and 0 KiB RSS delta.",
           "In the synthetic benchmark fixture, taifex_options_chip cycled timestamps across 7 hours while varying PutCallVolumeRatio% across 5 values, intentionally producing same-ingest_time conflicting values that stayed withheld across all 46 sessions (clean completion when ingest_time advances is proved directly in test_features.py and test_routes.py).",
-          "Optimization note: an initial benchmark run emitting all ~30 non-TAIEX indices and OHLC fields from tw_index_daily produced ~180k observations and slowed evaluate/input_digest; filtering tw_index_daily to TAIEX close observations (while still counting all rows) plus line-level 'ndc_' pre-filtering for tw_macro_ndc and per-call timestamp parse caching brought untimed evaluate down to 4.619 s and tracemalloc peak to 7.95 MiB."
+          "Optimization note: filtering tw_index_daily to TAIEX close observations (while still counting all rows) plus line-level 'ndc_' pre-filtering for tw_macro_ndc and per-call timestamp parse caching keeps untimed evaluate at 2.581 s and tracemalloc peak at 7.92 MiB. Note also that the previous synthetic fixture had multiple rows per file for macro/taifex; the fresh run uses 1 row per file for macro noise and options (exact hosted file counts: 5104 macro, 4128 index, 724 options, 41 futures, 24 breadth)."
         ]
       }
     },
     "5_point_in_time_and_unchanged_invariants": {
       "status": "passed_functional",
-      "detail": "services/registry/regime/routes.py passes decision_time (now when latest_complete_session=True, else body.session) into load_governed_observations while preserving 0-arg monkeypatch compatibility for existing tests. Unchanged macro re-ingests keep the earliest available_time that established a value, while genuine revisions are preserved and remain invisible until their available_time. TAIFEX versions newer than decision_time are ignored so earlier versions remain visible. market_chip_observations completeness rules, record_cap=500, RISK_APPETITE_INPUTS, and RegimeConfig.min_input_sessions=500 are unchanged (asserted by test_unchanged_invariants_and_fit_identity)."
+      "detail": "Correction of d5b5f2f8b0 reopen finding: the earlier _fold_series_observation folded equal-value versions while still reading files, so A@t1, B@t2, A@t3 read as t1,t3,t2 discarded A@t3 before B arrived and served superseded B forever. Fixed by keeping one (ingest_time, obs) entry per (key, available_time) using deterministic max (ingest_time, value) during file iteration, then calling _compact_series_versions once per key after all files are read to sort by available_time and collapse adjacent equal values. Reverting A -> B -> A corrections and earliest available_time per value run are now read-order independent across tw_macro_ndc, tw_index_daily close, and tw_market_breadth_daily (proved across all 6 file-order permutations plus interleaved repeated runs in test_series_folding_is_read_order_independent_for_reverting_corrections). Also fixed the non-blocking latest_complete_session TAIFEX dedup cutoff finding: services/registry/regime/routes.py loads tw_index_daily at now to resolve evaluated_session, then loads all non-index datasets (including TAIFEX) with cutoff = min(now, evaluated_session end-of-day) while preserving 0-arg monkeypatch compatibility and the full 7-dataset missing_input_datasets check (proved in test_latest_complete_session_taifex_dedup_uses_evaluated_session_cutoff for both next-day and same-day cutoffs). market_chip_observations completeness rules, record_cap=500, RISK_APPETITE_INPUTS, and RegimeConfig.min_input_sessions=500 are unchanged (asserted by test_unchanged_invariants_and_fit_identity)."
     },
     "6_amended_absent_dataset_refusal": {
       "status": "passed_functional",
@@ -154,10 +154,9 @@
     }
   ],
   "verification": [
-    {"command": ".venv-pantheon/bin/python3 \"$TMPDIR/bench_hosted_scale.py\"", "result": "exit 0; untimed evaluate=4.619 s (<20 s), tracemalloc peak=7.95 MiB (<200 MiB), HTTP 200, macro available (2026-09, expansion), tw_macro_ndc=504 obs, flow/margin unopened/withheld"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/regime/tests/test_features.py services/research/regime/tests/test_models.py services/research/regime/tests/test_registration.py services/research/regime/tests/test_schedule.py services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py", "result": "exit 0; 184 passed in 367.11s"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/regime/tests/ services/registry/test_regime_evaluate_memory_bound.py", "result": "exit 0; 68 passed, 2 skipped in 179.81s"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/regime/tests/test_validation.py services/research/tests/test_regime_research_route.py", "result": "exit 0; 24 passed in 306.53s"}
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/regime/tests/test_features.py services/registry/regime/tests/ services/registry/test_regime_evaluate_memory_bound.py services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py", "result": "exit 0; 200 passed, 2 skipped, 1 warning in 181.91s"},
+    {"command": ".venv-pantheon/bin/python3 \"$TMPDIR/bench_hosted_scale.py\"", "result": "exit 0; loader=2.135 s (2220 obs), untimed evaluate=2.581 s (<20 s), tracemalloc evaluate=11.066 s, tracemalloc peak=7.92 MiB (<200 MiB), RSS delta=0 KiB, HTTP 200, macro available (2026-09, expansion), tw_macro_ndc=504 obs, flow/margin unopened/withheld"},
+    {"command": "python3 scripts/git/diff_budget.py --base origin/dev", "result": "exit 0; production +281/-38 (+243), test +556/-3 (+553), docs/evidence +196/-5 (+191)"}
   ],
   "residual_findings": [
     {

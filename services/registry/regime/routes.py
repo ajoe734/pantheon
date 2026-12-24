@@ -49,7 +49,7 @@ def _store_root() -> str:
     return os.environ.get(STORE_ROOT_ENV) or DEFAULT_STORE_ROOT
 
 
-def _observations_loader(decision_time: Any = None):
+def _observations_loader(decision_time: Any = None, datasets: Optional[tuple[str, ...]] = None):
     def load():
         from pathlib import Path
 
@@ -61,7 +61,7 @@ def _observations_loader(decision_time: Any = None):
         missing = missing_input_datasets(root)
         if missing:
             raise EvaluationRefused("session_data_incomplete", "missing_datasets:" + ",".join(missing))
-        return load_governed_observations(root, decision_time=decision_time)[0]
+        return load_governed_observations(root, decision_time=decision_time, datasets=datasets)[0]
 
     return load
 
@@ -84,8 +84,17 @@ def _preflight_observations(body: "EvaluateRequest", now: str) -> tuple[list, st
     if not SESSION_RE.match(body.session):
         raise EvaluationRefused("invalid_session", body.session)
     if _observations_loader is _DEFAULT_OBSERVATIONS_LOADER:
-        decision_time = now if body.latest_complete_session else body.session
-        observations = _observations_loader(decision_time)()
+        if body.latest_complete_session:
+            from services.research.regime.features import REGIME_INPUT_DATASETS
+            from services.source_ingestion.feature_catalogue import parse_time
+
+            index_obs = visible_at(_observations_loader(now, ("tw_index_daily",))(), now)
+            evaluated = latest_complete_session(index_obs, body.session, now=now)
+            cutoff = min(parse_time(now), parse_time(evaluated, end_of_day=True))
+            rest = tuple(d for d in REGIME_INPUT_DATASETS if d != "tw_index_daily")
+            other_obs = visible_at(_observations_loader(cutoff, rest)(), now)
+            return index_obs + other_obs, evaluated
+        observations = _observations_loader(body.session)()
     else:
         observations = _observations_loader()()
     if body.latest_complete_session:

@@ -454,6 +454,85 @@ def test_evaluate_succeeds_over_hosted_physical_store_and_409s_on_absent_dir(cli
     }
 
 
+def test_latest_complete_session_taifex_dedup_uses_evaluated_session_cutoff(monkeypatch, tmp_path):
+    """With latest_complete_session=True, non-index datasets use min(now, evaluated end-of-day)."""
+    import json
+    from services.research.regime.features import TAIEX_ENTITY, read_series
+    from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+
+    root = tmp_path / "market_data_store"
+    for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
+                     "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
+        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+
+    idx_path = root / "normalized" / "tw_index_daily" / "date=2026-12-23" / "run-1.jsonl"
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
+    idx_path.write_text(json.dumps({
+        "source_id": "tw-twse-mi-index", "connector_id": "c-idx", "dataset": "tw_index_daily",
+        "metadata": {
+            "dataset": "tw_index_daily",
+            "available_time": "2026-12-23T12:20:00Z",
+            "ingest_time": "2026-12-23T12:20:00Z",
+            "normalized_row": {
+                "dataset": "tw_index_daily", "date": "2026-12-23", "series_id": TAIEX_ENTITY,
+                "close": 23000.0,
+                "available_time": "2026-12-23T12:20:00Z",
+                "ingest_time": "2026-12-23T12:20:00Z",
+            },
+        },
+    }, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def _opt_row(ts: str, vol_ratio: str, oi_ratio: str) -> dict:
+        return TaifexDerivativesChipAdapter().normalized_rows_from_payload([{
+            "Date": "20261223", "ContractCode": "TXO", "CallVolume": "10", "PutVolume": "9",
+            "PutCallVolumeRatio%": vol_ratio, "CallOI": "10", "PutOI": "5", "PutCallOIRatio%": oi_ratio,
+            "available_time": ts, "ingest_time": ts,
+        }], dataset="taifex_options_chip", contracts=["TXO"])[0]
+
+    for fname, row in (
+        ("run-1.jsonl", _opt_row("2026-12-23T16:30:00Z", "90.00", "50.00")),
+        ("run-2.jsonl", _opt_row("2026-12-24T08:00:00Z", "98.66", "57.75")),
+    ):
+        op = root / "normalized" / "taifex_options_chip" / "date=2026-12-23" / fname
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps({
+            "source_id": "taifex", "connector_id": "c-taifex", "dataset": "taifex_options_chip",
+            "metadata": {"dataset": "taifex_options_chip", "available_time": row["available_time"],
+                         "ingest_time": row["ingest_time"], "normalized_row": row},
+        }) + "\n", encoding="utf-8")
+
+    monkeypatch.setenv(routes.STORE_ROOT_ENV, str(root))
+    monkeypatch.setattr(routes, "_observations_loader", _REAL_LOADER)
+
+    # Next-day request evaluating 2026-12-23 must keep Copy 1 (50.0), not let Copy 2 replace/hide it.
+    obs, evaluated = routes._preflight_observations(
+        routes.EvaluateRequest(session="2026-12-24", latest_complete_session=True),
+        now="2026-12-24T10:02:00Z",
+    )
+    assert evaluated == "2026-12-23"
+    pc = read_series(obs, "taifex_market_put_call", "open_interest_ratio", decision_time="2026-12-23", entity="TW")
+    assert len(pc) == 1 and float(pc.iloc[-1]) == 50.0
+
+    # Same-day cutoff: Copy 3 at 20:00Z must be excluded when now=17:00Z (min(now, end_of_day) == now).
+    copy3 = _opt_row("2026-12-23T20:00:00Z", "105.00", "65.00")
+    op3 = root / "normalized" / "taifex_options_chip" / "date=2026-12-23" / "run-3.jsonl"
+    op3.write_text(json.dumps({
+        "source_id": "taifex", "connector_id": "c-taifex", "dataset": "taifex_options_chip",
+        "metadata": {"dataset": "taifex_options_chip", "available_time": copy3["available_time"],
+                     "ingest_time": copy3["ingest_time"], "normalized_row": copy3},
+    }) + "\n", encoding="utf-8")
+
+    obs_same, eval_same = routes._preflight_observations(
+        routes.EvaluateRequest(session="2026-12-23", latest_complete_session=True),
+        now="2026-12-23T17:00:00Z",
+    )
+    assert eval_same == "2026-12-23"
+    pc_same = read_series(
+        obs_same, "taifex_market_put_call", "open_interest_ratio", decision_time="2026-12-23", entity="TW"
+    )
+    assert len(pc_same) == 1 and float(pc_same.iloc[-1]) == 50.0
+
+
 # -- latest complete session (REGIME-LATEST-COMPLETE-SESSION-20261224) ---------------------------
 
 

@@ -416,45 +416,31 @@ def _taifex_entity_and_signature(dataset: str, row: Mapping[str, Any], day: str)
 
 
 def _fold_series_observation(
-    kept: dict[tuple[str, str, str, str], list[tuple[Any, str, dict[str, Any]]]],
+    kept: dict[tuple[str, str, str, str], dict[Any, tuple[str, dict[str, Any]]]],
     obs: dict[str, Any],
     avail_dt: Any,
 ) -> None:
-    """Fold one non-chip observation into ``kept``, collapsing unchanged re-ingests while keeping
-    distinct point-in-time revisions and preserving the earliest ``available_time`` per value."""
+    """Record one non-chip observation per ``(key, available_time)`` without order-dependent
+    deduplication; adjacent equal values are collapsed once after all files are read."""
     ingest_str = str(obs.get("ingest_time") or "")
     key = (str(obs["dataset"]), str(obs["field"]), str(obs["entity"]), str(obs["event_time"]))
-    versions = kept.get(key)
-    if versions is None:
-        kept[key] = [(avail_dt, ingest_str, obs)]
-        return
-    if len(versions) == 1:
-        cur_dt, cur_ingest, cur_obs = versions[0]
-        if avail_dt == cur_dt:
-            if ingest_str >= cur_ingest:
-                versions[0] = (avail_dt, ingest_str, obs)
-            return
-        if obs["value"] == cur_obs["value"]:
-            if avail_dt < cur_dt:
-                versions[0] = (avail_dt, ingest_str, obs)
-            return
-    for idx, (cur_dt, cur_ingest, _) in enumerate(versions):
-        if avail_dt == cur_dt:
-            if ingest_str >= cur_ingest:
-                versions[idx] = (avail_dt, ingest_str, obs)
-            break
-        if avail_dt < cur_dt:
-            versions.insert(idx, (avail_dt, ingest_str, obs))
-            break
-    else:
-        versions.append((avail_dt, ingest_str, obs))
-    # Collapse adjacent equal values so the earliest available_time that established a value wins.
-    compacted = [versions[0]]
-    for item in versions[1:]:
-        if item[2]["value"] == compacted[-1][2]["value"]:
+    by_avail = kept.setdefault(key, {})
+    existing = by_avail.get(avail_dt)
+    if existing is None or (ingest_str, obs["value"]) >= (existing[0], existing[1]["value"]):
+        by_avail[avail_dt] = (ingest_str, obs)
+
+
+def _compact_series_versions(
+    by_avail: Mapping[Any, tuple[str, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Sort one key's versions by ``available_time`` and collapse adjacent equal values once."""
+    compacted: list[dict[str, Any]] = []
+    for avail_dt in sorted(by_avail):
+        obs = by_avail[avail_dt][1]
+        if compacted and obs["value"] == compacted[-1]["value"]:
             continue
-        compacted.append(item)
-    kept[key] = compacted
+        compacted.append(obs)
+    return compacted
 
 
 def missing_input_datasets(store_root: str | Path) -> list[str]:
@@ -487,6 +473,7 @@ def load_governed_observations(
     store_root: str | Path,
     *,
     decision_time: Any = None,
+    datasets: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Read governed feature observations from the source-ingestion normalized store.
 
@@ -517,7 +504,8 @@ def load_governed_observations(
     cutoff = parse_time(decision_time, end_of_day=True) if decision_time is not None else None
     observations: list[dict[str, Any]] = []
     notes: dict[str, Any] = {}
-    for dataset in REGIME_INPUT_DATASETS:
+    selected_datasets = REGIME_INPUT_DATASETS if datasets is None else tuple(datasets)
+    for dataset in selected_datasets:
         if dataset in WITHHELD_FULL_MARKET_DATASETS:
             reason = WITHHELD_FULL_MARKET_DATASETS[dataset]
             notes[dataset] = {
@@ -589,7 +577,7 @@ def load_governed_observations(
             finally:
                 by_day.clear()
         else:
-            kept: dict[tuple[str, str, str, str], list[tuple[Any, str, dict[str, Any]]]] = {}
+            kept: dict[tuple[str, str, str, str], dict[Any, tuple[str, dict[str, Any]]]] = {}
             line_filter = "ndc_" if dataset == "tw_macro_ndc" else None
             for record in _normalized_rows(root, dataset, line_contains=line_filter):
                 meta = record.get("metadata") or {}
@@ -632,8 +620,8 @@ def load_governed_observations(
                     if cutoff is not None and avail_dt > cutoff:
                         continue
                     _fold_series_observation(kept, obs, avail_dt)
-            for versions in kept.values():
-                for _, _, obs in versions:
+            for by_avail in kept.values():
+                for obs in _compact_series_versions(by_avail):
                     observations.append(obs)
                     note["observations"] += 1
             kept.clear()
