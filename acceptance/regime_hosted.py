@@ -6,6 +6,8 @@ join keys. Human/Ops separately verifies release identity and capture provenance
 
 * models.json: approved Registry entry.to_dict() rows used by the market set.
   Model weights may be omitted (metadata.model), retain checksum and validation.
+  Keep approval_decision_id, approver, approved_at, owner_tenant and the whole
+  approval_evidence: it must have been valid for that entry when approved.
 * market.json: GET /api/registry/regime/market-state/TW/{session} response.
 * evaluations.json: two chronological {request_id, tenant_id, response} receipts
   for successful evaluate calls. Never issue calls to fill gaps.
@@ -32,6 +34,7 @@ from pathlib import Path
 from jsonschema import Draft7Validator, FormatChecker
 
 from acceptance.persona_day import is_probe_or_test_row
+from services.governance.approval_authority import ApprovalEvidence
 from services.execution.lean_runtime.instrument_candidates import is_trading_day
 from services.persona import persona_cycle_controller as controller
 from services.registry.regime.evaluator import HORIZONS, MARKET, MAX_STALE_DAYS, MODEL_AXES, MODEL_FAMILY, model_set_version
@@ -42,7 +45,6 @@ FILES = ("models", "market", "evaluations", "strategies", "roster", "runs", "pac
 
 # Pin the paper receipt contract from services/research/regime/{features,registration}.py.
 # Reading a capture must not require the model training environment.
-APPROVER = "regime-validation-gate"
 VOLATILITY_CADENCE = {"short": 1, "medium": 5}
 GATE_LIMITS = {"history": 2450, "refits": 3, "label_stability": 0.8,
                "expected_duration_sessions": 5, "switches_per_year": 6}
@@ -110,7 +112,8 @@ def validation(entry, meta):
          and report["method"] == meta["model_family"], "validation_mismatch")
     protocol = report["protocol"]
     rows, cadence = report["sessions"], protocol["cadence_sessions"]
-    need(positive(rows) and positive(cadence) and rows == meta["training_sessions"]
+    # The report counts frame rows; the model records the market sessions those rows span.
+    need(positive(rows) and positive(cadence) and rows * cadence == meta["training_sessions"]
          and protocol["inference"] == "filtered_online_only"
          and protocol["window"] == "expanding", "training_history_invalid")
     expected_cadence = VOLATILITY_CADENCE[meta["horizon"]] if meta["axis"] == "volatility" else 1
@@ -135,7 +138,21 @@ def validation(entry, meta):
                   else value >= threshold >= limit), "validation_gate_failed")
 
 
-def check_models(entries, session):
+def check_approval(entry, tenant):
+    """The decision Registry stored with the entry, judged as of the moment it approved."""
+    decision_id, approver, evidence = (entry.get(k) for k in ("approval_decision_id", "approver", "approval_evidence"))
+    need(text(decision_id) and text(approver) and isinstance(evidence, dict), "paper_approval_missing")
+    approved_at = timestamp(entry["approved_at"])
+    try:
+        ApprovalEvidence.model_validate(evidence).require_valid(now=approved_at, expected={
+            "decision_id": decision_id, "actor_id": approver, "tenant_id": tenant,
+            "target_type": "registry_entry", "target_id": entry["registry_id"],
+            "target_version": entry["version"], "candidate_digest": entry["checksum"]})
+    except ValueError as exc:  # ApprovalInvalid, or a payload that is not decision evidence
+        raise Unproven("paper_approval_invalid") from exc
+
+
+def check_models(entries, tenant, session):
     chosen = {}
     ids = set()
     for entry in entries:
@@ -157,9 +174,9 @@ def check_models(entries, session):
              and meta["regime_classifier"] is True and meta["model_artifact_id"] == artifact
              and method == ("markov_switching" if axis == "volatility" else "jumpmodels-cjm") and text(library)
              and meta["model_version"] == f"{method}@{library}/{artifact}", "model_version_invalid")
-        need(entry["artifact_state"] == "approved" and meta["scope"] == "paper"
-             and entry["approver"] == APPROVER
-             and entry["approval_decision_id"] == f"regime-validation:{artifact}", "paper_approval_missing")
+        need(entry["artifact_state"] == "approved" and meta["scope"] == "paper", "paper_approval_missing")
+        need(entry["owner_tenant"] == tenant, "model_tenant_mismatch")
+        check_approval(entry, tenant)
         refs = meta["input_refs"]
         need(isinstance(refs, list) and refs and all(r.startswith("feature://") for r in refs)
              and entry["lineage"]["source_dataset_refs"] == refs
@@ -386,7 +403,7 @@ def evaluate(receipts, *, tenant, session):
              "invalid_scope")
         if not missing and not errors:
             stage = "models"
-            models = check_models(data["models"], session)
+            models = check_models(data["models"], tenant, session)
             stage = "market"
             market, state_id = check_market(data["market"], models, session)
             stage = "strategies"

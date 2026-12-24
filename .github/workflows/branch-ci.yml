@@ -1139,7 +1139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1157,9 +1157,10 @@ jobs:
       - name: Run sweep shard
         timeout-minutes: 25
         run: |
-          # scripts/test_dev_tw_market_refresh.py (223 tests, scheduled solo via HEAVY_SOLO_FILES)
-          # takes ~313s on GitHub Actions, so per-file/batch timeout must exceed 300s.
-          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 2 --jobs 4 --batch-size 10 --timeout 600
+          # scripts/test_dev_acceptance_stage.py (~458s) and scripts/test_dev_tw_market_refresh.py
+          # (~319s), scheduled solo via HEAVY_SOLO_FILES, exceed 300s on GitHub Actions, so
+          # per-file/batch timeout stays at 600s.
+          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 3 --jobs 4 --batch-size 10 --timeout 600
 
   # Aggregator: keeps the required check name "Service suites" stable for
   # branch protection and .orchestrator/config.json required_status_checks.

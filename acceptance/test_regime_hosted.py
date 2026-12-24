@@ -1,4 +1,8 @@
-"""Offline contract examples. No fits, Registry mutations or hosted evidence."""
+"""Offline contract examples. No fits or hosted evidence.
+
+Model receipts come from the real RegistryService rules over an in-memory store, approved
+against a test-only decision reader. No Governance decision is created anywhere.
+"""
 import copy
 import json
 import subprocess
@@ -9,16 +13,69 @@ from pathlib import Path
 import pytest
 
 from acceptance import regime_hosted as probe
+from services.governance.approval_authority import ApprovalEvidence
 from services.persona import persona_cycle_controller as controller
+from services.registry import split_api
+from services.registry.models import ArtifactState, ArtifactType, RegistryEntryCreate
 from services.registry.regime.evaluator import derive_record, model_set_version
 from services.registry.regime.profiles import RegimeProfile
+from services.registry.storage import RegistryStore
 
 DAY, TENANT, NOW = "2026-12-02", "tenant-a", "2026-12-02T09:00:00Z"
 SID, PID, JOB = "family-a", "persona-a", "job-a"
 INPUT = "feature://tw_index_daily/close"
 
 
-def approved_receipt():
+APPROVED_AT, EXPIRES_AT = "2026-12-01T10:00:00Z", "2099-01-01T00:00:00Z"
+
+
+class DecisionReader:
+    """Stands in for the Governance exact-ID read."""
+
+    def __init__(self, evidence):
+        self.evidence = evidence
+
+    def get(self, decision_id):
+        assert decision_id == self.evidence["decision_id"]
+        return ApprovalEvidence.model_validate(self.evidence)
+
+
+def decision_for(entry):
+    return {
+        "decision_id": "decision-a", "tenant_id": TENANT, "target_type": "registry_entry",
+        "target_id": entry.registry_id, "target_version": entry.version, "candidate_digest": entry.checksum,
+        "decision_state": "decided", "decision": "approved", "actor_id": "reviewer-a",
+        "actor_role": "governance_reviewer", "risk_level": "medium", "decided_at": "2026-12-01T09:00:00Z",
+        "recorded_at": "2026-12-01T09:00:00Z", "expires_at": EXPIRES_AT, "conditions": [],
+        "controller_record_ref": "governance://decision-a", "authority_status": "authoritative",
+        "version": 1, "event_id": "event-a",
+    }
+
+
+def register_and_approve(receipt, *, approve=True):
+    """draft -> candidate -> approved through RegistryService; returns entry.to_dict()."""
+    actor = {"id": "unit", "tenant": TENANT}
+    registry = split_api.RegistryService(RegistryStore())
+    rid = "registry-a"
+    registry.register(RegistryEntryCreate(
+        artifact_type=ArtifactType.MODEL_ARTIFACT, artifact_state=ArtifactState.DRAFT,
+        storage_ref={"backend": "inline", "path": "inline:regime"},
+        **{k: receipt[k] for k in ("strategy_id", "version", "lineage", "checksum", "evaluation_summary", "metadata")},
+    ), rid, actor=actor)
+    registry.advance_artifact_state(rid, ArtifactState.CANDIDATE, actor=actor, command_key="candidate")
+    if approve:
+        base = registry.get(rid).entry
+        registry.approval_reader = DecisionReader(decision_for(base))
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(split_api, "utc_now_iso", lambda: APPROVED_AT)
+            registry.advance_artifact_state(
+                rid, ArtifactState.APPROVED, approval_decision_id="decision-a", command_key="approved", actor=actor,
+                expected_artifact_state=base.artifact_state, expected_version=base.version,
+                expected_updated_at=base.updated_at)
+    return registry.get(rid).entry.to_dict()
+
+
+def approved_receipt(*, approve=True):
     family = "regime-tw-volatility-short"
     checksum = "a" * 64
     artifact = f"{family}-{checksum[:16]}"
@@ -32,18 +89,16 @@ def approved_receipt():
         "folds": [{"train_sessions": n, "test_sessions": 122} for n in (2450, 2572, 2694)],
         "protocol": {"cadence_sessions": 1, "window": "expanding", "inference": "filtered_online_only"},
     }
-    return {
-        "registry_id": "registry-a", "artifact_state": "approved", "strategy_id": family,
-        "version": "1.73770.99844", "artifact_type": "model_artifact", "checksum": checksum,
-        "approver": "regime-validation-gate", "approval_decision_id": f"regime-validation:{artifact}",
-        "approved_at": "2026-12-01T10:00:00Z", "lineage": {"source_dataset_refs": [INPUT]},
+    return register_and_approve({
+        "strategy_id": family, "version": "1.73770.99844", "checksum": checksum,
+        "lineage": {"source_dataset_refs": [INPUT]},
         "evaluation_summary": {"model_version": version, "validation": validation},
         "metadata": {"regime_classifier": True, "scope": "paper", "axis": "volatility", "horizon": "short",
                      "library": "statsmodels 0.14.4", "model_family": "markov_switching", "model_version": version,
                      "market": "TW", "model_artifact_id": artifact, "validation_status": "validated",
                      "training_sessions": 2816, "training_start": "2015-01-05", "training_end": "2026-11-30",
                      "input_refs": [INPUT]},
-    }
+    }, approve=approve)
 
 
 def packet_for(persona, run, market, record):
@@ -147,7 +202,20 @@ runpy.run_module("acceptance.regime_hosted", run_name="__main__")
 
 @pytest.mark.parametrize("path,value", [
     ("models.0.version", ""), ("models.0.approval_decision_id", None), ("models.0.artifact_state", "candidate"),
-    ("models.0.approver", "other"), ("models.0.evaluation_summary.validation.protocol.cadence_sessions", 5),
+    ("models.0.approver", "other"), ("models.0.approval_decision_id", "other"),
+    ("models.0.approver", None), ("models.0.approval_decision_id", None), ("models.0.approval_evidence", None),
+    ("models.0.approval_evidence", {}), ("models.0.owner_tenant", "tenant-b"), ("models.0.approved_at", None),
+    ("models.0.approval_evidence.decision_id", "other"), ("models.0.approval_evidence.actor_id", "other"),
+    ("models.0.approval_evidence.tenant_id", "tenant-b"), ("models.0.approval_evidence.target_type", "strategy_spec"),
+    ("models.0.approval_evidence.target_id", "registry-b"), ("models.0.approval_evidence.target_version", "1.0.0"),
+    ("models.0.approval_evidence.candidate_digest", "c" * 64), ("models.0.approval_evidence.candidate_digest", None),
+    ("models.0.approval_evidence.decision_state", "proposed"), ("models.0.approval_evidence.decision", "rejected"),
+    ("models.0.approval_evidence.revoked_at", APPROVED_AT),
+    ("models.0.approval_evidence.superseded_by", "decision-b"),
+    ("models.0.approval_evidence.conditions", ["paper only after review"]),
+    ("models.0.approval_evidence.authority_status", "advisory"),
+    ("models.0.approval_evidence.expires_at", APPROVED_AT), ("models.0.approval_evidence.expires_at", None),
+    ("models.0.evaluation_summary.validation.protocol.cadence_sessions", 5),
     ("models.0.metadata.scope", "live"), ("models.0.metadata.model_version", "unregistered"),
     ("models.0.evaluation_summary.validation.passed", False),
     ("models.0.evaluation_summary.validation.gates.history.value", 20),
@@ -186,6 +254,57 @@ def test_rejects_conflicting_receipts(tmp_path, capture, path, value):
     assert report["exit_code"] == 1 and report["reasons"]
     if path.startswith("packets.1."):
         assert report["counts"]["checked_packets"] == 1
+
+
+def test_registry_exports_the_approval_fields_the_check_reads():
+    entry = approved_receipt()
+    assert entry["artifact_state"] == "approved" and entry["owner_tenant"] == TENANT
+    assert entry["approval_decision_id"] == "decision-a" and entry["approver"] == "reviewer-a"
+    assert entry["approved_at"] == APPROVED_AT
+    evidence = entry["approval_evidence"]
+    assert evidence == ApprovalEvidence.model_validate(decision_for(split_api.RegistryEntry.from_dict(entry))).model_dump()
+
+
+def test_accepts_the_entry_research_registers_once_registry_approves_it():
+    """Real fit and registration; a five-session cadence separates report rows from market sessions."""
+    pytest.importorskip("statsmodels")
+    from services.research.regime import features as F, registration as R, validation as V
+    from services.research.tests.test_regime_research_route import FakeRegistry, synthetic_observations
+
+    config = F.RegimeConfig()
+    observations, _, _ = synthetic_observations(3641, seed=0, with_breadth=False, with_chip=False, with_macro=False)
+    inputs = F.build_volatility_inputs(observations, decision_time="2035-01-01T00:00:00Z", horizon="medium",
+                                       config=config)
+    model, report = V.fit_and_validate(inputs, config)
+    client = FakeRegistry()
+    client.ACTOR = {"id": "unit", "tenant": TENANT}
+    registered = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config)
+    base = client.service.get(registered.registry_id).entry
+    client.service.approval_reader = DecisionReader(decision_for(base))
+    client.service.advance_artifact_state(
+        registered.registry_id, ArtifactState.APPROVED, approval_decision_id="decision-a", command_key="approved",
+        actor=client.ACTOR, expected_artifact_state=base.artifact_state, expected_version=base.version,
+        expected_updated_at=base.updated_at)
+    entry = json.loads(json.dumps(client.entries[registered.registry_id]))
+    assert entry["metadata"]["training_sessions"] == 5 * entry["evaluation_summary"]["validation"]["sessions"]
+    assert probe.check_models([entry], TENANT, "2035-01-02") == {("volatility", "medium"): entry}
+
+
+def test_expiry_is_judged_at_approval_time_not_capture_time(tmp_path, capture):
+    capture["models"][0]["approval_evidence"]["expires_at"] = "2026-12-01T10:00:01Z"  # long past today
+    assert check(tmp_path, capture)["exit_code"] == 0
+
+
+def test_candidate_model_does_not_pass(tmp_path, capture):
+    capture["models"] = [approved_receipt(approve=False)]
+    assert check(tmp_path, capture)["reasons"] == ["models.paper_approval_missing"]
+
+
+def test_retired_self_filled_gate_approval_does_not_pass(tmp_path, capture):
+    model = capture["models"][0]
+    model.update(approver="regime-validation-gate", approval_evidence=None,
+                 approval_decision_id=f"regime-validation:{model['metadata']['model_artifact_id']}")
+    assert check(tmp_path, capture)["reasons"] == ["models.paper_approval_missing"]
 
 
 @pytest.mark.parametrize("name", probe.FILES)
