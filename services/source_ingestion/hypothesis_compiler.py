@@ -1058,10 +1058,11 @@ def proposal_contract_example() -> dict:
 #   (~1 237 tokens, qlib_alpha158:WVMA10/30/60), 4 400 bytes (~1 467 tokens, alpha101:#9) and
 #   6 944 bytes (~2 315 tokens, alpha101:#46).
 # Sizing the proposer output limit from hypothesis_card_token_limits()["max_output_tokens"]
-# (default 3 072, env PANTHEON_L2_EXTRACTION_MAX_OUTPUT_TOKENS clamped 1 024..8 192) gives
-# ~1.94x the formatted screen_entry proposal (1 582 tokens), ~3.43x the compact screen_entry
-# proposal (896 tokens), and ~1.33x the largest compact compiled rule across the 171-template
-# library (2 315 tokens).
+# (default 6 144: a 3 072 answer budget, env PANTHEON_L2_EXTRACTION_MAX_OUTPUT_TOKENS, plus the
+# reasoning reserve, at most 8 192). Reasoning tokens count against it: after ~1 970 of them
+# (hosted 2026-12-23 maximum on successful card turns) ~4 170 remain, ~1.8x the largest compact
+# compiled rule across the 171-template library (2 315 tokens) and ~2.6x the formatted
+# screen_entry proposal (1 582 tokens).
 MEASURED_PROPOSAL_OUTPUT_TOKENS: dict[str, int] = {
     "legacy_compact": 297,
     "legacy_formatted": 572,
