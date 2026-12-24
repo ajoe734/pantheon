@@ -1,0 +1,69 @@
+{
+  "task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-4",
+  "parent_task_id": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_date": "2026-12-24",
+  "resume_point": "Parent owner Claude takes the merged dev version and keeps: hosted readback of the first configure run (SESSION_CLEANUP lines), the daily report red/green readback, and hosted acceptance.",
+  "builds_on": [
+    "...-DEV (volume measurement)",
+    "...-DEV-2 (pinned image facts)",
+    "...-DEV-3 (session.maintenance budget)"
+  ],
+  "manifest_sync_required": false,
+  "changes": {
+    "red_light": "scripts/measure_hosted_storage.py: exceeded_size (red) per agent when agents/<agent>/sessions bytes > 768 MiB (805306368), mapped to the five gateway_session_directory runtime_budgets entries. Unavailable measurement stays a warning with no totals. Metadata only.",
+    "cleanup": "scripts/openclaw-configure-shared-model-pool.sh: after config writes, stop openclaw-gateway, run `node dist/index.js sessions cleanup --enforce --store <agent>/sessions/sessions.json --json` for every agent store from the existing one-off container, then `compose restart`. No new schedule.",
+    "failure": "Any store that cannot be read or cleaned prints SESSION_CLEANUP status=failed, the script prints OPENCLAW_SESSION_CLEANUP_FAILED, no success line, exit 1. The unchanged deploy script treats that as shared_model_pool failure and runs its rollback, so one damaged sessions.json blocks deploys until repaired."
+  },
+  "offline_reproduction": {
+    "image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "network": "none",
+    "results": [
+      "Unreferenced .jsonl, .trajectory.jsonl and .trajectory-path.json 31 days old are removed; the same files 29 days old stay; files of a live entry (31 days old) and sessions.json stay. Age limit = pruneAfter = 30d.",
+      "--all-agents covered only the agents listed in the config (structured-extraction, memory-index in the probe); main, a persona and a research-child directory were not listed. So each store is named with --store.",
+      "A sessions.json that is not JSON is treated as empty: cleanup exited 0, removed the files of the live session (6 removed instead of 3) and rewrote the store as {}. The step therefore validates each store first and refuses a damaged one.",
+      "*.jsonl.bak.* and unknown files (notes.txt) are not removed.",
+      "Without --store the CLI tries the gateway first; in the probe it failed with GatewayCredentialsRequiredError. --store stays local."
+    ]
+  },
+  "what_is_removed": {
+    "beyond_trajectories": "Unreferenced primary transcripts and compaction checkpoints older than 30 days are removed too (native behaviour, no narrower option).",
+    "entries": "The same run applies session.maintenance to each store: entries over 30 days or over 500 are removed (transcript renamed to *.deleted.<time>), including in directories of agents that stopped writing, which the gateway alone never pruned. Directories over 768 MiB are also trimmed to 614 MiB.",
+    "not_cleaned": "A sessions directory without sessions.json is left alone."
+  },
+  "worst_case_between_cleanups": {
+    "cadence": "each configure/deploy only; there is no schedule, so the interval has no upper limit",
+    "orphans_main": "estimated about 6 MB/day. Right after a run up to about 180 MB (30 days of young orphans) remains, plus about 6 MB per day until the next run.",
+    "hard_bound": "session.maintenance still trims a directory above 768 MiB when its store is written; about 20 directories give a theoretical total of about 15 GiB. Estimate."
+  },
+  "first_run_estimate": {
+    "basis": "hosted readings of 2026-12-23 quoted from earlier cards; no hosted read in this card",
+    "main": "749 trajectories, 167 MB of orphans on 2026-12-23; only those older than 30 days at run time are removed. Age distribution not measured, so between 0 and about 167 MB of that reading.",
+    "structured_extraction": "812 MB, above the budget: if the gateway has not trimmed it first, about 200 MB of the oldest archives.",
+    "other": "Entries older than 30 days in idle persona/research directories are pruned; count not measured."
+  },
+  "availability": "The gateway is stopped during the cleanup so nothing else writes a sessions.json. Local probe: about 2.5 s for one tiny store; about 1 minute for 20-25 stores is an estimate, hosted not measured. compose stop left the one-off configure container running and compose restart started the gateway again (Compose v5.5.0, local check). The EXIT trap restarts the gateway if the script ends inside the window; SIGKILL or host loss would leave it stopped.",
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_schedules": 0,
+    "growth_per_day": "0 B (removal only; report adds at most one finding per agent)"
+  },
+  "not_covered": [
+    "No VM, SSH or hosted read.",
+    "The hosted image is built FROM the 2026.7.1 tag; its base digest was not compared with the tested digest.",
+    "The full configure script was run against a fake docker; the inline cleanup step was run in the pinned image. No end-to-end compose deploy.",
+    "A valid-JSON store that the release would partly discard for reasons other than a non-object entry or an unsafe sessionId was not tested."
+  ],
+  "verification": [
+    {
+      "command": "python -m pytest -q -rs scripts/test_measure_hosted_storage.py scripts/test_check_storage_manifest.py scripts/test_dev_storage_budget_workflow.py scripts/test_openclaw_shared_model_pool_contract.py",
+      "result": "122 passed, 0 skipped, 15 subtests passed (contract file alone: 41 passed, including two pinned-image tests)"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "passed, no failures"
+    }
+  ],
+  "ci_note": "No workflow runs scripts/test_openclaw_shared_model_pool_contract.py. The reviewer should run it (needs pytest and services/openclaw-gateway-adapter/requirements.txt, and the pinned image)."
+}

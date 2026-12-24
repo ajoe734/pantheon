@@ -7719,8 +7719,8 @@
    "size": "93,379 bytes per child in the real OpenClaw test with a one-answer child (trajectory 83,284; transcript 1,634; pointer 268; sessions.json 8,193) plus one shared 4,874-byte file per agent; hosted bytes unmeasured, a child with real tool calls writes more",
    "growth_driver": "research children spawned by ordinary persona daily cycles",
    "growth_per_day": "about 560 KB per trading day at 6 children of the measured size; about 12.3 MB at the 30-day steady state",
-   "cap": "OpenClaw session.maintenance defaults: 500 entries per agent (about 140 MB for 3 agents at the measured size) and 30 days; no byte budget (maxDiskBytes) is set",
-   "cleanup": "OpenClaw session.maintenance (mode enforce by default) runs on writes of the child agent's session store and removes entries over 30 days or over 500 with their trajectory; a removed transcript is kept as *.deleted.<time> for up to 30 more days. The real OpenClaw test seeds a 31-day-old child and asserts that the next spawn removes it. An agent that stops spawning is not pruned and does not grow",
+   "cap": "session.maintenance (one global value): 500 entries per agent (about 140 MB for 3 agents at the measured size), 30 days and maxDiskBytes=768mb per agent sessions directory, highWaterBytes=614mb; the daily report is red above 768 MiB",
+   "cleanup": "OpenClaw session.maintenance (mode enforce by default) runs on writes of the child agent's session store and removes entries over 30 days or over 500 with their trajectory; a removed transcript is kept as *.deleted.<time> for up to 30 more days. The real OpenClaw test seeds a 31-day-old child and asserts that the next spawn removes it. An agent that stops spawning does not grow and is pruned at the next configure/deploy by `openclaw sessions cleanup --enforce`",
    "bound_proof": {
     "file": "services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py",
     "contains": "One finished child from 31 days ago"
@@ -8729,7 +8729,7 @@
    "growth_driver": "structured calls",
    "growth_per_day": "estimated 150-500 sessions (6.5-24 MB of archives, read 2026-12-16..23) until the budget; 0 net at steady state",
    "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
-   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. Every configure/deploy also runs `openclaw sessions cleanup --enforce` on each agent store with the gateway stopped, which removes unreferenced transcripts and trajectories older than 30 days (agents that stopped writing included). The daily report is red when the directory exceeds 768 MiB. Takes effect when the configure step runs on deploy",
    "bound_proof": {
     "file": "scripts/openclaw-configure-shared-model-pool.sh",
     "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
@@ -8749,10 +8749,10 @@
    "cadence": "event driven; no new job",
    "count_at_hosted_scale": "21 live, 749 trajectories, 9 archives read on 2026-12-23",
    "size": "381 MB on 2026-12-23 (read); <= 768 MB (estimate until a hosted reading)",
-   "growth_driver": "persona cron runs whose removed entries leave trajectories behind",
-   "growth_per_day": "estimated about 6 MB of orphan trajectories; they are removed only once the directory passes 768 MB; 0 net at steady state",
+   "growth_driver": "persona cron runs whose removed entries leave trajectories behind, removed once 30 days old by the deploy-time cleanup",
+   "growth_per_day": "estimated about 6 MB of orphan trajectories; removed at the first configure/deploy after they are 30 days old (about 180 MB plus 6 MB per day without a deploy, never past the 768 MB budget); 0 net at steady state",
    "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
-   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. Every configure/deploy also runs `openclaw sessions cleanup --enforce` on each agent store with the gateway stopped, which removes unreferenced transcripts and trajectories older than 30 days (agents that stopped writing included). The daily report is red when the directory exceeds 768 MiB. Takes effect when the configure step runs on deploy",
    "bound_proof": {
     "file": "scripts/openclaw-configure-shared-model-pool.sh",
     "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
@@ -8775,7 +8775,7 @@
    "growth_driver": "Hindsight background model calls",
    "growth_per_day": "estimated under 1 MB of archives (2.8 MB of archives read in total); at most 500 sessions; 0 net at steady state",
    "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
-   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. Every configure/deploy also runs `openclaw sessions cleanup --enforce` on each agent store with the gateway stopped, which removes unreferenced transcripts and trajectories older than 30 days (agents that stopped writing included). The daily report is red when the directory exceeds 768 MiB. Takes effect when the configure step runs on deploy",
    "bound_proof": {
     "file": "scripts/openclaw-configure-shared-model-pool.sh",
     "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
@@ -8798,7 +8798,7 @@
    "growth_driver": "persona and consultation turns",
    "growth_per_day": "estimated under 1 MB per directory (not measured); 0 net at steady state",
    "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
-   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. Every configure/deploy also runs `openclaw sessions cleanup --enforce` on each agent store with the gateway stopped, which removes unreferenced transcripts and trajectories older than 30 days (agents that stopped writing included). The daily report is red when the directory exceeds 768 MiB. Takes effect when the configure step runs on deploy",
    "bound_proof": {
     "file": "scripts/openclaw-configure-shared-model-pool.sh",
     "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
