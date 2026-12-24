@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from services.registry.split_api import RegistryError
+from services.registry.split_api import RegistryConflictError, RegistryError
 
 from services.research.regime import features as F
 from services.research.regime import models as M
@@ -84,6 +84,68 @@ def test_same_fit_gets_the_same_artifact_id_and_idempotency_key():
     R.register_regime_model(a, model, report, input_refs=inputs.input_refs, config=config)
     R.register_regime_model(b, model, report, input_refs=inputs.input_refs, config=config)
     assert a.calls[0][2] == b.calls[0][2] == f"regime-model:{R.artifact_id_for(model)}"
+
+
+def test_identical_fit_under_another_run_reuses_the_entry_unchanged():
+    config = small_config(max_switches_per_year=40.0)
+    inputs, model, report = _fit(config)
+    client = FakeRegistry()
+    first = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                    source_run_id="rrun-1")
+    before = client.entries
+    again = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                    source_run_id="rrun-2")
+    assert again == first
+    assert client.entries == before and len(before) == 1
+    assert before[first.registry_id]["lineage"]["source_run_ids"] == ["rrun-1"]
+
+
+def test_leftover_draft_is_advanced_and_an_approved_entry_is_left_approved():
+    config = small_config(max_switches_per_year=40.0)
+    inputs, model, report = _fit(config)
+
+    class Interrupted(FakeRegistry):
+        def advance(self, registry_id, body):
+            raise ConnectionError("lost")
+
+    client = Interrupted()
+    with pytest.raises(ConnectionError):
+        R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                source_run_id="rrun-1")
+    client.__class__ = FakeRegistry
+    resumed = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                      source_run_id="rrun-2")
+    assert resumed.artifact_state == "candidate" and resumed.reason == R.PENDING_APPROVAL
+    assert client.entries[resumed.registry_id]["lineage"]["source_run_ids"] == ["rrun-1"]
+
+    stored = client.service.store.get(resumed.registry_id)
+    listed = {**stored.to_dict(), "artifact_state": "approved"}
+    client.list_entries = lambda strategy_id: [listed]
+    writes = len(client.calls)
+    again = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                    source_run_id="rrun-3")
+    assert again.artifact_state == "approved" and again.reason == report.reason
+    assert len(client.calls) == writes
+
+
+@pytest.mark.parametrize("change", ["report", "input_refs", "scope"])
+def test_same_fit_with_different_content_is_still_a_conflict(change):
+    config = small_config(max_switches_per_year=40.0)
+    inputs, model, report = _fit(config)
+    client = FakeRegistry()
+    R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config, source_run_id="rrun-1")
+    before = client.entries
+    refs, scope = list(inputs.input_refs), "paper"
+    if change == "report":
+        report.metrics = {**report.metrics, "changed": 1}
+    elif change == "input_refs":
+        refs.append("feature://other")
+    else:
+        scope = "live"
+    with pytest.raises(RegistryConflictError):
+        R.register_regime_model(client, model, report, input_refs=refs, config=config, market_scope=scope,
+                                source_run_id="rrun-2")
+    assert client.entries == before
 
 
 def test_run_regime_research_registers_every_available_axis_and_reports_the_rest():
