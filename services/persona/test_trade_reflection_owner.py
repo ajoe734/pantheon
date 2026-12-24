@@ -427,6 +427,121 @@ def test_openclaw_provider_request_schema_is_the_canonical_slice(monkeypatch: py
     assert json.loads(sent[0].data)["extraction_schema"] == provider_extraction_schema()
 
 
+def test_openclaw_provider_request_body_includes_every_scope_label_and_meaning(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.persona.trade_reflection_pipeline import (
+        LESSON_SCOPE_DESCRIPTIONS,
+        LESSON_SCOPE_LABELS,
+        provider_extraction_schema,
+    )
+    from services.persona.write_owner import OpenClawReflectionProvider
+
+    sent = _patch_transport(monkeypatch)
+    OpenClawReflectionProvider(adapter_url="http://adapter:8104", token="explicit").reflect(
+        facts={"episode": "ep-1"}, trigger="episode_closed"
+    )
+    body = json.loads(sent[0].data)
+    schema = body["extraction_schema"]
+    assert schema == provider_extraction_schema()
+    lesson_props = schema["properties"]["lesson_candidates"]["items"]["properties"]
+    assert lesson_props["scope"]["enum"] == list(LESSON_SCOPE_LABELS)
+    serialized_schema = json.dumps(schema, ensure_ascii=False)
+    for label in LESSON_SCOPE_LABELS:
+        assert label in lesson_props["scope"]["description"]
+        assert LESSON_SCOPE_DESCRIPTIONS[label] in lesson_props["scope"]["description"]
+        assert label in serialized_schema
+        assert LESSON_SCOPE_DESCRIPTIONS[label] in serialized_schema
+    assert "proposed_change" in lesson_props["proposed_change"]["description"]
+    assert "topic belongs in proposed_change" in lesson_props["proposed_change"]["description"].lower()
+
+
+def test_stored_free_text_reflection_loads_unchanged_and_bad_new_scope_fails_without_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+
+    legacy_row = {
+        "reflection_id": str(uuid.uuid4()),
+        "trade_episode_id": str(uuid.uuid4()),
+        "persona_id": "p-alpha",
+        "reflection_version": 1,
+        "trigger": "episode_closed",
+        "facts_snapshot_ref": "facts://sha256/legacy",
+        "facts_snapshot_hash": "sha256:legacy",
+        "expected_vs_actual": {
+            "thesis": "held",
+            "entry_quality": None,
+            "exit_quality": None,
+            "sizing": None,
+            "timing": None,
+            "risk_adherence": None,
+        },
+        "counterfactuals": [],
+        "attribution": "process",
+        "mistakes": [],
+        "what_worked": [],
+        "unknowns": [],
+        "followups": [],
+        "lesson_candidates": [
+            {
+                "lesson_candidate_id": str(uuid.uuid4()),
+                "scope": "Paper-trade performance attribution",
+                "proposed_change": "Review exit attribution",
+                "supporting_episode_ids": [str(uuid.uuid4())],
+                "confidence": 0.6,
+                "expiry": "2026-12-16T00:00:00Z",
+            }
+        ],
+        "model": "mock-model-v1",
+        "provider": "mock-openclaw",
+        "prompt_template": "persona-trade-reflection-v1",
+        "version": "1.0.0",
+        "generated_at": "2026-11-16T00:00:00Z",
+        "evidence_coverage": "complete",
+        "review_state": "proposed",
+    }
+
+    class BadScopeProvider:
+        name = "mock-openclaw"
+        model = "mock-model-v1"
+
+        def reflect(self, *, facts: dict[str, Any], trigger: str) -> dict[str, Any]:
+            return {
+                "expected_vs_actual": {"thesis": "supported"},
+                "attribution": "process",
+                "counterfactuals": [],
+                "lesson_candidates": [
+                    {"scope": "Paper-trade performance attribution", "proposed_change": "bad", "confidence": 0.5}
+                ],
+                "mistakes": [],
+                "what_worked": [],
+                "unknowns": [],
+                "followups": [],
+            }
+
+    with tempfile.TemporaryDirectory() as td:
+        client, owner, _ = _setup_app(td, monkeypatch, provider=BadScopeProvider())
+        ok, _ = owner.try_metadata_cas(
+            "p-alpha",
+            guard=lambda cur: True,
+            metadata_updates=lambda cur: {"trade_reflections": [legacy_row]},
+            actor_id="fixture",
+        )
+        assert ok
+
+        readback = client.get("/api/personas/p-alpha/trade-reflections", headers=_auth_header("tenant-1"))
+        assert readback.status_code == 200
+        assert readback.json()["data"] == [legacy_row]
+
+        retry = client.post(
+            "/api/personas/p-alpha/trade-journal/ep-1/reflection:retry",
+            headers={**_auth_header("tenant-1"), "Idempotency-Key": "k-bad-scope"},
+            json={"reason": "test bad scope"},
+        )
+        assert retry.status_code == 503
+        after = client.get("/api/personas/p-alpha/trade-reflections", headers=_auth_header("tenant-1"))
+        assert after.json()["data"] == [legacy_row]
+
+
 class _StubLessonRegistrar:
     """Test double for the memory service lesson registry (these tests do not exercise registration)."""
     configured = True

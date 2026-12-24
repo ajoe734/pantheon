@@ -112,8 +112,14 @@
         "required": ["lesson_candidate_id", "scope", "proposed_change", "supporting_episode_ids", "confidence", "expiry"],
         "properties": {
           "lesson_candidate_id": { "type": "string", "format": "uuid" },
-          "scope": { "type": "string" },
-          "proposed_change": { "type": "string" },
+          "scope": {
+            "type": "string",
+            "description": "New reflections must use one of the six fixed labels: strategy, regime, pattern, execution, risk, or policy. Legacy stored rows may retain free-text scopes and remain human-endorsement-only."
+          },
+          "proposed_change": {
+            "type": "string",
+            "description": "Specific lesson topic, rationale, and free-text proposed adjustment. Place the topic here, not in scope."
+          },
           "supporting_episode_ids": {
             "type": "array",
             "items": { "type": "string", "format": "uuid" }

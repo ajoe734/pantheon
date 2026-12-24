@@ -7,22 +7,33 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import uuid
 import pytest
+import httpx
+import socket
+import threading
+import time
+import uvicorn
 import yaml
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 main = importlib.import_module("services.memory.main")
-from services.persona.lesson_governance import utc_now
+from services.knowledge import case_file as case_files
+from services.persona import lesson_governance
+from services.persona.lesson_cycle import LessonCycle, lesson_summary
+from services.persona.lesson_governance import mint_memory_service_authorization, utc_now
 from services.runtime_auth_inbound import encode_jwt_hs256
 
 JWT_SECRET = "memory-lesson-test-secret"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "control-plane" / "governance"))
+from approval_decision import ApprovalDecision  # noqa: E402  (same module the governance app stores)
 
 _ALL_OWNER_URL_ENV_KEYS = (
     "PANTHEON_GOVERNANCE_APPROVAL_API_URL",
@@ -194,6 +205,13 @@ def test_api_decide_gate_check_failure(client: TestClient) -> None:
     assert "Endorsement blocked by evaluation gates" in resp.json()["detail"]["message"]
 
 
+def _journal_for(candidate: dict) -> None:
+    """Record the candidate's supporting episodes with the journal owner; merge reads their tags there."""
+    for episode_id in candidate["trade_episode_ids"]:
+        JOURNAL[episode_id] = {"trade_episode_id": episode_id, "persona_id": candidate["persona_id"],
+                               "tenant_id": candidate.get("tenant_id") or "tenant-alpha"}
+
+
 def test_api_decide_and_merge_success(client: TestClient) -> None:
     episodes = [
         {"trade_episode_id": "ep1", "persona_id": "persona-macro", "tenant_id": "tenant-alpha", "regime": "bull_market"},
@@ -204,6 +222,7 @@ def test_api_decide_and_merge_success(client: TestClient) -> None:
         "scope": "strategy",
         "trade_episode_ids": ["ep1", "ep2", "ep3"],
     })
+    _journal_for(payload)
     client.post("/api/memory/trade-lessons", json=payload)
 
     decide_payload = {
@@ -460,6 +479,7 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
         "target_env": "paper",
         "promotion_stage": "proposed",
     })
+    _journal_for(payload)
     client.post("/api/memory/trade-lessons", json=payload)
 
     lesson_approval_id = f"apv-tlc-{uuid.uuid4().hex[:12]}"
@@ -1212,6 +1232,7 @@ def test_api_merge_revalidate_receipt_sensitive(client: TestClient, monkeypatch)
         "scope": "risk",
         "proposed_change": "Change leverage limit from 2x to 3x",
     })
+    _journal_for(payload)
     client.post("/api/memory/trade-lessons", json=payload)
 
     audit_receipt_id = str(uuid.uuid4())
@@ -1653,14 +1674,152 @@ def test_pattern_gate_ignores_unrelated_episodes(client):
 @pytest.mark.parametrize("scope", ["strategy", "regime", "pattern"])
 def test_padded_pattern_scope_cannot_bypass_sample_and_regime_gates(client, tmp_path, monkeypatch, scope):
     lessons = [{"scope": padded, "proposed_change": f"prefer pullbacks {n}", "confidence": 0.7} for n, padded in enumerate((f" {scope} ", f"  {scope.upper()}\t"))]
-    _run_reflection(monkeypatch, tmp_path, client, lessons)
+    # 1. New reflections reject padded/uppercase scopes before anything is registered in Memory.
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", _reflection_tests.JWT_SECRET)
+    telemetry = {EP_A: {"trade_episode_id": EP_A, "persona_id": "p-alpha", "tenant_id": "tenant-1", "status": "closed", "realized_pnl": 1.0}}
+    JOURNAL.update(telemetry)
+    _, owner, _ = _reflection_tests._setup_app(str(tmp_path), monkeypatch, provider=_LessonProvider(lessons), telemetry_data=telemetry)
+    from services.persona.write_owner import create_app
+    persona_client = TestClient(create_app(
+        owner=owner, reflection_provider=_LessonProvider(lessons), telemetry_fetcher=lambda e, t, a: telemetry.get(e),
+        lesson_registrar=MemoryLessonRegistrar("http://memory.test", urlopen_fn=_bridge(client)),
+    ))
     auth = _memory_auth(client)
-    for cand in client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"]:
-        cid = cand["lesson_candidate_id"]
+    rejected = persona_client.post(
+        f"/api/personas/p-alpha/trade-reflections/{EP_A}:retry",
+        json={"reason": "reject padded scope"},
+        headers={**_reflection_tests._auth_header("tenant-1"), "Idempotency-Key": f"k-{uuid.uuid4().hex}"},
+    )
+    assert rejected.status_code == 503, rejected.text
+    assert client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"] == []
+
+    # 2. Posting padded/uppercase scopes directly to Memory still cannot bypass sample and cross-regime gates.
+    for n, lesson in enumerate(lessons):
+        payload = make_valid_candidate_payload({
+            "persona_id": "p-alpha",
+            "tenant_id": "tenant-1",
+            "trade_episode_ids": [EP_A],
+            "scope": lesson["scope"],
+            "proposed_change": lesson["proposed_change"],
+            "confidence": lesson["confidence"],
+        })
+        created = client.post("/api/memory/trade-lessons", json=payload, headers=auth)
+        assert created.status_code == 201, created.text
+        cid = payload["lesson_candidate_id"]
         review = _record_review(client, cid)
         resp = client.post(f"/api/memory/trade-lessons/{cid}/paper-endorse", json={"risk_review": review}, headers=auth)
-        assert resp.status_code == 422, resp.text
+        assert resp.status_code == 422, (n, resp.text)
         assert client.get(f"/api/memory/trade-lessons/{cid}", headers=auth).json()["review_state"] != "merged"
+        assert main._persona_store().get(f"pmem-lesson-{cid}") is None
+
+
+def test_reflection_to_candidate_to_govern_execution_vs_sizing(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from services.persona.consult_triggers import RISK_PERSONA_ID
+    from services.persona.lesson_cycle import LessonCycle
+
+    clean_change = "enter on pullbacks after opening spread normalizes"
+    sizing_change = "reduce entry sizing when opening spread widens"
+    _run_reflection(
+        monkeypatch,
+        tmp_path,
+        client,
+        [
+            {"scope": "execution", "proposed_change": clean_change, "confidence": 0.8},
+            {"scope": "execution", "proposed_change": sizing_change, "confidence": 0.8},
+        ],
+    )
+    auth = _memory_auth(client)
+    candidates = client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"]
+    assert len(candidates) == 2
+    by_change = {c["proposed_change"]: c for c in candidates}
+    clean_id = by_change[clean_change]["lesson_candidate_id"]
+    sizing_id = by_change[sizing_change]["lesson_candidate_id"]
+
+    asked = []
+
+    def risk_turn(persona_id, prompt):
+        asked.append((persona_id, prompt))
+        return SimpleNamespace(
+            status="completed",
+            persona_id=persona_id,
+            decision=json.dumps({"verdict": "approve", "reason": "no control weakened"}),
+        )
+
+    def memory_http(method, url, headers, body):
+        path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+        if method == "GET":
+            resp = client.get(path, headers=headers)
+        else:
+            resp = client.post(path, headers=headers, json=body)
+        return resp.status_code, resp.json()
+
+    monkeypatch.setenv("PERSONA_JWT_SECRET", _reflection_tests.JWT_SECRET)
+    governed = LessonCycle(
+        turn_runner=risk_turn,
+        memory_url="http://memory.test",
+        http=memory_http,
+        env={"PERSONA_JWT_SECRET": _reflection_tests.JWT_SECRET, "PANTHEON_MEMORY_API_URL": "http://memory.test"},
+    ).govern({"persona_id": "p-alpha", "tenant_id": "tenant-1"})
+    results = {r["lesson_candidate_id"]: r for r in governed["results"]}
+
+    assert [p for p, _ in asked] == [RISK_PERSONA_ID]
+    assert clean_id in asked[0][1]
+    assert sizing_id not in asked[0][1]
+
+    assert results[clean_id]["status"] == "merged"
+    assert client.get(f"/api/memory/trade-lessons/{clean_id}", headers=auth).json()["review_state"] == "merged"
+    assert main._persona_store().get(f"pmem-lesson-{clean_id}") is not None
+
+    assert results[sizing_id]["status"] == "skipped"
+    assert results[sizing_id]["reason"] == "human_endorsement_required"
+    assert client.get(f"/api/memory/trade-lessons/{sizing_id}", headers=auth).json()["review_state"] == "proposed"
+    assert main._persona_store().get(f"pmem-lesson-{sizing_id}") is None
+
+
+def test_legacy_free_text_candidates_load_unchanged_and_cannot_paper_endorse(client, monkeypatch):
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", _reflection_tests.JWT_SECRET)
+    JOURNAL[EP_A] = {
+        "trade_episode_id": EP_A,
+        "persona_id": "p-alpha",
+        "tenant_id": "tenant-1",
+        "status": "closed",
+        "realized_pnl": 1.0,
+    }
+    legacy_scopes = (
+        "Paper-trade performance attribution",
+        "Scheduled paper-trade review",
+        "Runtime reconciliation",
+        "Paper-trade evidence",
+        "pre-trade governance",
+        "position sizing",
+        "post-trade telemetry",
+        "exit attribution",
+        "scheduled_pattern/exit auditability",
+    )
+    auth = _memory_auth(client)
+    created_ids = {}
+    for scope in legacy_scopes:
+        payload = make_valid_candidate_payload({
+            "persona_id": "p-alpha",
+            "tenant_id": "tenant-1",
+            "trade_episode_ids": [EP_A],
+            "scope": scope,
+            "proposed_change": "legacy candidate note",
+        })
+        resp = client.post("/api/memory/trade-lessons", json=payload, headers=auth)
+        assert resp.status_code == 201, resp.text
+        created_ids[payload["lesson_candidate_id"]] = scope
+
+    listed = {c["lesson_candidate_id"]: c for c in client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"]}
+    for cid, scope in created_ids.items():
+        assert listed[cid]["scope"] == scope
+        assert listed[cid]["review_state"] == "proposed"
+        review = _record_review(client, cid)
+        refused = client.post(f"/api/memory/trade-lessons/{cid}/paper-endorse", json={"risk_review": review}, headers=auth)
+        assert refused.status_code == 422
+        assert "human endorsement" in refused.text
+        assert client.get(f"/api/memory/trade-lessons/{cid}", headers=auth).json()["review_state"] == "proposed"
         assert main._persona_store().get(f"pmem-lesson-{cid}") is None
 
 
@@ -1783,3 +1942,209 @@ def test_journal_reader_calls_the_owner_with_the_service_credential(monkeypatch)
     monkeypatch.delenv("PANTHEON_TELEMETRY_SERVICE_TOKEN")
     with pytest.raises(RuntimeError, match="not configured"):
         _REAL_READ_JOURNAL_EPISODE("e1", "tenant-1")
+
+
+# -- human-endorsed lessons are merged by the daily cycle (LESSON-HUMAN-ENDORSED-MERGE-20261224) --------------
+# Real rows of 2026-12-24 (id, persona, free-text scope, expiry); real Memory and Governance apps over HTTP,
+# the real LessonCycle and case-file composer. The journal owner is the JOURNAL table above.
+_ROW_PERSONA_A, _ROW_PERSONA_B = "persona-2448c7053e33ea48da47", "persona-ee7112a829d38b9135ac"
+_ROWS = (
+    ("9fdb7fd8-48a9-494f-a08d-76258a72d24a", _ROW_PERSONA_A, "Paper-trade evidence", "2027-01-06T23:49:00Z"),
+    ("5652100a-3df7-4aaa-ad19-cf11608db40a", _ROW_PERSONA_A, "Runtime reconciliation", "2027-01-06T23:49:00Z"),
+    ("44f6a369-42e9-48c9-87b4-d2860c33f344", _ROW_PERSONA_B, "Scheduled paper-trade review", "2027-01-16T23:41:00Z"),
+    ("55c2155b-0d20-454f-a95c-20533d42c795", _ROW_PERSONA_B, "Paper-trade performance attribution",
+     "2027-01-16T23:41:00Z"),
+)
+_ROW_TENANT = "tenant-dev"
+_ROW_NOW = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+
+
+@contextlib.contextmanager
+def _served(app):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if not server.started:
+        pytest.fail("test server did not start")
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+@pytest.fixture
+def rows(client, tmp_path, monkeypatch):
+    from services.governance import main as governance
+
+    # The rows expire in January 2027: pin the expiry clock to the day they were endorsed.
+    monkeypatch.setattr(lesson_governance, "is_expired",
+                        lambda c, now=None, _real=lesson_governance.is_expired: _real(c, now or _ROW_NOW))
+    for name, value in {"PERSONA_JWT_SECRET": JWT_SECRET, "PERSONA_JWT_ISSUER": "test-issuer",
+                        "PERSONA_JWT_AUDIENCE": "test-owners", "PANTHEON_GOVERNANCE_JWT_SECRET": JWT_SECRET,
+                        "PANTHEON_GOVERNANCE_JWT_ISSUER": "test-issuer",
+                        "PANTHEON_GOVERNANCE_JWT_AUDIENCE": "test-owners"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(governance, "store",
+                        governance.build_approval_decision_store(str(tmp_path / "approvals.json")))
+    operator = {"Authorization": "Bearer " + encode_jwt_hs256(
+        {"sub": "op-alice", "roles": ["operator"], "tenant_id": _ROW_TENANT, "exp": 4102444800,
+         "iss": "test-issuer", "aud": "test-owners"}, secret=JWT_SECRET)}
+    with _served(governance.app) as governance_url, _served(main.app) as memory_url:
+        monkeypatch.setenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL", governance_url)
+        monkeypatch.setenv("PANTHEON_MEMORY_API_URL", memory_url)
+
+        def approve(candidate, decision_id, **over):
+            record = make_governance_decision(decision_id, candidate, over)
+            governance.store.put(ApprovalDecision.from_dict({"created_at": record["decided_at"], **record}))
+
+        def endorse(row=_ROWS[0], **over):
+            cid, persona, scope, expiry = row
+            candidate = make_valid_candidate_payload({
+                "lesson_candidate_id": cid, "persona_id": persona, "tenant_id": _ROW_TENANT, "scope": scope,
+                "expiry": expiry, "target_env": "paper", "proposed_change": "Record the fill evidence before review",
+                "trade_episode_ids": [f"{cid}-e1", f"{cid}-e2"], **over})
+            assert client.post("/api/memory/trade-lessons", json=candidate, headers=operator).status_code == 201
+            for episode_id in candidate["trade_episode_ids"]:
+                JOURNAL[episode_id] = {"trade_episode_id": episode_id, "persona_id": persona,
+                                       "tenant_id": _ROW_TENANT, "strategy_id": "trend", "instrument_id": "2330.TW"}
+            approval_id = f"apr-{cid}"
+            approve(candidate, approval_id)
+            response = client.post(f"/api/memory/trade-lessons/{cid}/decide", headers=operator, json={
+                "action": "endorse", "operator_id": "op-alice", "reason": "reviewed",
+                "approval_decision_id": approval_id})
+            assert response.status_code == 200 and response.json()["review_state"] == "endorsed", response.text
+            return candidate
+
+        def govern(persona=_ROW_PERSONA_A):
+            cycle = LessonCycle(turn_runner=lambda *a: pytest.fail("no risk turn for an endorsed lesson"),
+                                memory_url=memory_url, now=lambda: _ROW_NOW)
+            return cycle.govern({"persona_id": persona, "tenant_id": _ROW_TENANT})
+
+        yield SimpleNamespace(endorse=endorse, approve=approve, govern=govern, memory_url=memory_url)
+
+
+def _state(candidate_id: str) -> str:
+    return main._candidate_store().get(candidate_id)["review_state"]
+
+
+def _entry(candidate_id: str):
+    return main._persona_store().get(f"pmem-lesson-{candidate_id}")
+
+
+def test_previously_endorsed_real_rows_are_merged_with_journal_tags_and_found_by_the_case_file(rows):
+    for row in _ROWS:
+        rows.endorse(row)
+    for persona in (_ROW_PERSONA_A, _ROW_PERSONA_B):
+        summary = lesson_summary({"lesson_governance": rows.govern(persona)})
+        assert summary["endorsed_merged"] == 2 and summary["endorsed_waiting"] == 0, summary
+        assert rows.govern(persona)["results"] == []  # second pass: nothing left, no second entry
+    for cid, persona, _scope, _expiry in _ROWS:
+        assert _state(cid) == "merged"
+        assert {"family:trend", "underlying:2330"} <= set(_entry(cid).content["tags"])
+    assert len(main._persona_store().list(persona_id=_ROW_PERSONA_A)) == 2
+
+    roles = ("researcher", "persona_session")
+    token = encode_jwt_hs256({"sub": "cycle", "roles": list(roles), "tenant_id": _ROW_TENANT, "exp": 4102444800},
+                             secret=JWT_SECRET)
+    case = case_files.compose_case_file(
+        case_files.Subject(decision_type="weight_change", persona_id=_ROW_PERSONA_A, tenant_id=_ROW_TENANT,
+                           strategy_family="trend", underlyings=("2330",), member_artifact_refs=("reg",)),
+        case_files.Caller(actor_id="cycle", actor_roles=roles, session_id="s", persona_id=_ROW_PERSONA_A),
+        case_files.Owners(memory=case_files.OwnerEndpoint(rows.memory_url, token)))
+    assert {i["source_id"] for i in case["groups"]["lessons"]["items"]} == {
+        f"pmem-lesson-{_ROWS[0][0]}", f"pmem-lesson-{_ROWS[1][0]}"}
+
+
+@pytest.mark.parametrize("change,reason", [
+    (None, "governance_approval_missing"),
+    ({"decision_state": "revoked", "revoked_at": "2026-12-24T09:00:00Z"}, "governance_approval_refused"),
+    ({"decision": "rejected"}, "governance_approval_refused"),
+    ({"expires_at": "2000-01-01T00:00:00Z"}, "governance_approval_expired"),
+    ({"persona_id": _ROW_PERSONA_B}, "governance_approval_mismatch"),
+    ({"tenant_id": "tenant-other"}, "governance_approval_missing"),
+])
+def test_cycle_merge_reverifies_the_stored_approval(rows, monkeypatch, tmp_path, change, reason):
+    from services.governance import main as governance
+
+    candidate = rows.endorse()
+    cid = candidate["lesson_candidate_id"]
+    if change is None:
+        monkeypatch.setattr(governance, "store",
+                            governance.build_approval_decision_store(str(tmp_path / "empty.json")))
+    else:
+        rows.approve(candidate, f"apr-{cid}", **change)
+    result = rows.govern()["results"][0]
+    assert result["status"] == "merge_waiting" and reason in result["reason"], result
+    assert _state(cid) == "endorsed" and _entry(cid) is None
+
+
+def test_unreachable_journal_keeps_the_lesson_endorsed_until_the_next_cycle(rows, monkeypatch):
+    cid = rows.endorse()["lesson_candidate_id"]
+    reader = main._read_journal_episode
+
+    def down(*_args):
+        raise RuntimeError("trade journal owner is not configured")
+
+    monkeypatch.setattr(main, "_read_journal_episode", down)
+    result = rows.govern()["results"][0]
+    assert result["status"] == "merge_waiting" and "supporting_episodes_unavailable" in result["reason"]
+    assert _state(cid) == "endorsed" and _entry(cid) is None
+    monkeypatch.setattr(main, "_read_journal_episode", reader)
+    assert rows.govern()["results"][0]["status"] == "merged"
+
+
+def test_crash_after_the_memory_write_recovers_without_a_second_entry(rows, monkeypatch):
+    cid = rows.endorse()["lesson_candidate_id"]
+    real_update = lesson_governance.TradeLessonCandidateStore.update
+
+    def crash(self, candidate):
+        raise OSError("process stopped")
+
+    monkeypatch.setattr(lesson_governance.TradeLessonCandidateStore, "update", crash)
+    assert rows.govern()["results"][0]["status"] == "merge_waiting"
+    written = _entry(cid)
+    assert _state(cid) == "endorsed" and written is not None
+    monkeypatch.setattr(lesson_governance.TradeLessonCandidateStore, "update", real_update)
+    assert rows.govern()["results"][0]["status"] == "merged"
+    assert _state(cid) == "merged" and len(main._persona_store().list(persona_id=_ROW_PERSONA_A)) == 1
+    assert _entry(cid).written_at == written.written_at
+
+
+@pytest.mark.parametrize("over,reason,refusal", [
+    ({"expiry": "2026-12-01T00:00:00Z"}, "candidate_expired", "Cannot merge expired"),
+    ({"target_env": "canary", "promotion_stage": "canary_approved"}, "not_paper_target", "lesson_governance_role"),
+    ({"target_env": "live", "promotion_stage": "live_approved"}, "not_paper_target", "lesson_governance_role"),
+])
+def test_expired_canary_and_live_lessons_are_not_merged(rows, over, reason, refusal):
+    cid = rows.endorse()["lesson_candidate_id"]
+    store = main._candidate_store()
+    store.update({**store.get(cid), **over})
+    result = rows.govern()["results"][0]
+    assert result["status"] == "merge_waiting" and result["reason"] == reason
+    # the route itself refuses the service identity too
+    auth = mint_memory_service_authorization(_ROW_TENANT, roles=("persona-svc", "approval_reader"), service="t")
+    response = httpx.post(f"{rows.memory_url}/api/memory/trade-lessons/{cid}/merge", headers={"Authorization": auth})
+    assert response.status_code in {403, 422} and refusal in response.text, response.text
+    assert _state(cid) == "endorsed" and _entry(cid) is None
+
+
+def test_cycle_identity_reads_approvals_only_with_the_read_role_and_cannot_decide(rows):
+    cid = rows.endorse()["lesson_candidate_id"]
+
+    def post(path, roles, **kw):
+        auth = mint_memory_service_authorization(_ROW_TENANT, roles=roles, service="t")
+        return httpx.post(f"{rows.memory_url}/api/memory/trade-lessons/{cid}/{path}",
+                          headers={"Authorization": auth}, **kw)
+
+    without = post("merge", ("persona-svc",))
+    assert without.status_code == 403 and "governance_authorization_denied" in without.text
+    decide = post("decide", ("persona-svc", "approval_reader"),
+                  json={"action": "reject", "operator_id": "persona-service", "reason": "x"})
+    assert decide.status_code == 403 and _state(cid) == "endorsed"

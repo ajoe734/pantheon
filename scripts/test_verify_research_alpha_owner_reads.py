@@ -259,3 +259,135 @@ def test_cli(tmp_path):
         assert result.returncode == code
         assert json.loads(result.stdout)["passed"] is (code == 0)
         assert not result.stderr and "private-marker" not in result.stdout
+
+
+def _hosted_legacy_parent_snapshot():
+    snap = json.loads(json.dumps(sample()).replace(TENANT, "tenant-dev"))
+    for rid, adapter in (("rrun-20261016-006", "vectorbt"), ("rrun-20261016-007", "evidence_synthesis")):
+        snap["runs"]["body"].append(dict(
+            run_id=rid,
+            task_id="rtask-20261016-003",
+            tenant_id="tenant-dev",
+            adapter=adapter,
+            dispatch_mode="real",
+            requested_mode="real",
+            status="completed",
+            created_at=NOW,
+            updated_at=NOW,
+            parameters={"tenant_id": "tenant-dev"},
+        ))
+    snap["runs"]["total"] = len(snap["runs"]["body"])
+    for page in snap["alpha_pages"]:
+        page["body"]["meta"]["surfaces"]["alpha_factory_runs"]["runs_used"] = 3
+    return snap
+
+
+def test_legacy_unscoped_parent_two_runs_accepted_within_excluded_cap():
+    snap = _hosted_legacy_parent_snapshot()
+    report = verify_snapshot(snap, "tenant-dev")
+    assert report["passed"], report
+    assert report["counts"]["owner_runs"] == 5
+    assert report["counts"]["excluded_unscoped"] == 1
+    assert report["counts"]["alpha_runs_used"] == 3
+
+    nested_only = _hosted_legacy_parent_snapshot()
+    del nested_only["runs"]["body"][4]["tenant_id"]
+    for page in nested_only["alpha_pages"]:
+        page["body"]["meta"]["surfaces"]["alpha_factory_runs"]["runs_used"] = 2
+    report_nested = verify_snapshot(nested_only, "tenant-dev")
+    assert report_nested["passed"], report_nested
+    assert report_nested["counts"]["owner_runs"] == 5
+    assert report_nested["counts"]["alpha_runs_used"] == 2
+
+
+def test_legacy_unscoped_parent_rejected_when_distinct_absent_parents_exceed_cap():
+    snap = _hosted_legacy_parent_snapshot()
+    snap["runs"]["body"][4]["task_id"] = "rtask-20261016-004"
+    report = verify_snapshot(snap, "tenant-dev")
+    assert not report["passed"]
+    assert report["failures"] == ["runs[4].unknown_task"]
+
+    snap["tasks"]["excluded_unscoped_count"] = 2
+    for page in snap["research_pages"]:
+        page["body"]["meta"]["excluded_unscoped_count"] = 2
+        page["body"]["meta"]["surfaces"]["research_tasks"]["excluded_unscoped_count"] = 2
+    ok = verify_snapshot(snap, "tenant-dev")
+    assert ok["passed"], ok
+    assert ok["counts"]["excluded_unscoped"] == 2
+
+
+def test_absent_parent_rejected_when_excluded_zero_or_missing_or_run_unstamped():
+    zero_cap = _hosted_legacy_parent_snapshot()
+    zero_cap["tasks"]["excluded_unscoped_count"] = 0
+    report_zero = verify_snapshot(zero_cap, "tenant-dev")
+    assert not report_zero["passed"]
+    assert report_zero["failures"] == ["runs[3].unknown_task"]
+
+    missing_cap = _hosted_legacy_parent_snapshot()
+    del missing_cap["tasks"]["excluded_unscoped_count"]
+    report_missing = verify_snapshot(missing_cap, "tenant-dev")
+    assert not report_missing["passed"]
+
+    unstamped = _hosted_legacy_parent_snapshot()
+    del unstamped["runs"]["body"][3]["tenant_id"]
+    del unstamped["runs"]["body"][3]["parameters"]["tenant_id"]
+    report_unstamped = verify_snapshot(unstamped, "tenant-dev")
+    assert not report_unstamped["passed"]
+    assert report_unstamped["failures"] == ["runs[3].unknown_task"]
+
+    from scripts.verify_research_alpha_owner_reads import Invalid, resolve_run_owners
+
+    hosted_runs = [
+        dict(run_id="rrun-20261016-006", task_id="rtask-20261016-003", tenant_id="tenant-dev",
+             parameters={"tenant_id": "tenant-dev"}),
+    ]
+    for cap in (None, 0):
+        with pytest.raises(Invalid, match="unknown_task"):
+            resolve_run_owners(hosted_runs, {}, "tenant-dev", cap)
+
+
+def test_resolve_run_owners_present_unscoped_and_conflict_rules():
+    from scripts.verify_research_alpha_owner_reads import Invalid, resolve_run_owners
+
+    present_unscoped = {"rtask-20261016-003": None}
+    good_runs = [
+        dict(run_id="rrun-20261016-006", task_id="rtask-20261016-003", tenant_id="tenant-dev",
+             parameters={"tenant_id": "tenant-dev"}),
+        dict(run_id="rrun-20261016-007", task_id="rtask-20261016-003", tenant_id="tenant-dev",
+             parameters={"tenant_id": "tenant-dev"}),
+    ]
+    assert resolve_run_owners(good_runs, present_unscoped, "tenant-dev") == ["tenant-dev", "tenant-dev"]
+
+    for bad_run, pattern in (
+        (dict(run_id="r-none", task_id="rtask-20261016-003", parameters={}), "ownership"),
+        (dict(run_id="r-other", task_id="rtask-20261016-003", tenant_id="other",
+              parameters={"tenant_id": "other"}), "ownership"),
+        (dict(run_id="r-conflict", task_id="rtask-20261016-003", tenant_id="tenant-dev",
+              parameters={"tenant_id": "other"}), "conflicting_tenant"),
+    ):
+        with pytest.raises(Invalid, match=pattern):
+            resolve_run_owners([bad_run], present_unscoped, "tenant-dev")
+
+    present_stamped = {"t1": "tenant-dev", "t2": "other"}
+    assert resolve_run_owners([
+        dict(run_id="r1", task_id="t1"),
+        dict(run_id="r2", task_id="t1", tenant_id="tenant-dev"),
+        dict(run_id="r3", task_id="t2"),
+        dict(run_id="r4", task_id="t2", parameters={"tenantId": "other"}),
+    ], present_stamped, "tenant-dev") == ["tenant-dev", "tenant-dev", "other", "other"]
+
+    for bad_run, pattern in (
+        (dict(run_id="r5", task_id="t1", tenant_id="other"), "ownership"),
+        (dict(run_id="r6", task_id="t2", tenant_id="tenant-dev"), "ownership"),
+        (dict(run_id="r7", task_id="t1", tenant_id="tenant-dev", tenantId="other"), "conflicting_tenant"),
+    ):
+        with pytest.raises(Invalid, match=pattern):
+            resolve_run_owners([bad_run], present_stamped, "tenant-dev")
+
+    for bad_run, pattern in (
+        (dict(run_id="r8", task_id="rtask-20261016-003", tenant_id="other"), "ownership"),
+        (dict(run_id="r9", task_id="rtask-20261016-003", tenant_id="tenant-dev",
+              parameters={"tenant_id": "other"}), "conflicting_tenant"),
+    ):
+        with pytest.raises(Invalid, match=pattern):
+            resolve_run_owners([bad_run], {}, "tenant-dev", 1)

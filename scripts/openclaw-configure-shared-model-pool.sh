@@ -41,6 +41,18 @@ CLAUDE_TOOLSEARCH_BATCH='[
   {"path":"agents.defaults.cliBackends[\"claude-cli\"].resumeArgs","value":["-p","--output-format","stream-json","--include-partial-messages","--verbose","--setting-sources","user","--allowedTools","mcp__openclaw__*","--disallowedTools","ScheduleWakeup,CronCreate,Bash(run_in_background:true),Monitor","--tools","ToolSearch","--resume","{sessionId}"]}
 ]'
 
+# Session store bound of the pinned release (2026.7.1). session.maintenance is one
+# global value that the Gateway applies to each agent's sessions directory on its
+# own, whenever that store is written. Entries older than pruneAfter or beyond
+# maxEntries are removed (transcript renamed to *.deleted.<time>, deleted after
+# pruneAfter). Above maxDiskBytes the Gateway deletes archives and files no entry
+# references, oldest first, down to highWaterBytes; only if that is not enough
+# does it evict the oldest entries. The budget is therefore kept well above the
+# estimated live set (about 360 MB at 550 entries) so live transcripts stay.
+SESSION_MAINTENANCE_BATCH='[
+  {"path":"session.maintenance","value":{"mode":"enforce","pruneAfter":"30d","maxEntries":500,"resetArchiveRetention":"30d","maxDiskBytes":"768mb","highWaterBytes":"614mb"}}
+]'
+
 cd "$REPO_ROOT"
 
 # Standard input is detached for every compose call: docker compose exec -T
@@ -59,7 +71,12 @@ compose() {
 # EXIT trap removes it on failure. Only live-state reads (readyz, cgroup
 # counters) still use compose exec into the serving gateway.
 CFG_CTR="pantheon-openclaw-configure-$$"
-cfg_cleanup() { docker rm -f "$CFG_CTR" >/dev/null 2>&1 || true; }
+gateway_stopped=false
+cfg_cleanup() {
+  # Never leave the gateway down if the script ends inside the cleanup window.
+  [[ "$gateway_stopped" != true ]] || compose restart openclaw-gateway >/dev/null 2>&1 || true
+  docker rm -f "$CFG_CTR" >/dev/null 2>&1 || true
+}
 trap cfg_cleanup EXIT
 gateway_cgroup_line() {
   local peak events
@@ -227,6 +244,7 @@ chain_batch="$(jq -n -c --argjson c "$effective_chain" --argjson models "$live_m
         else {"path":("agents.defaults.models[\"" + $r + "\"]"),"value":{"agentRuntime":{"id":"openclaw"}}} end ]')"
 
 openclaw config set --batch-json "$MODEL_POOL_BATCH"
+openclaw config set --batch-json "$SESSION_MAINTENANCE_BATCH" >/dev/null
 if [[ "$write_chain" == true ]]; then
   openclaw config set --batch-json "$chain_batch" >/dev/null
 fi
@@ -508,9 +526,77 @@ jq -n -c -r --arg s "$persona_chain_status" --arg rc "$persona_chain_rc" \
   '"ADVISORY_CHECK_RESULT " + ({check:"persona_agent_model_chain",status:$s,mode:"advisory",
     reason:(if $s == "passed" then "" else "exit_" + $rc end),scope:"configure_script"} | tojson)'
 
+# Age-based removal of session files that no sessions.json entry references (for
+# example the trajectories cron runs leave behind). session.maintenance only
+# removes those once a directory is over maxDiskBytes. OpenClaw's own cleanup
+# removes unreferenced transcripts and trajectories older than pruneAfter (30d)
+# and applies the same session.maintenance to the entries. It runs:
+# - per store: --all-agents only covers agents listed in the config, so it
+#   misses main and research-child directories;
+# - with the gateway stopped, so nothing else writes a sessions.json meanwhile;
+# - only on a readable sessions.json: the pinned release treats a damaged one as
+#   empty and then deletes the transcripts it referenced.
+IFS= read -r -d '' session_cleanup_script <<'SESSION_CLEANUP_JS' || true
+// SESSION_STORE_CLEANUP
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFileSync } = require("child_process");
+
+const stateDir = (process.env.OPENCLAW_STATE_DIR || "").trim() || path.join(os.homedir(), ".openclaw");
+const agentsDir = path.join(stateDir, "agents");
+let failed = 0;
+
+function assertReadableStore(storePath) {
+  const store = JSON.parse(fs.readFileSync(storePath, "utf8"));
+  const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  if (!isObject(store)) throw new Error("sessions.json is not an object");
+  for (const entry of Object.values(store)) {
+    if (!isObject(entry) || (entry.sessionId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.sessionId))) {
+      throw new Error("sessions.json has a malformed entry");
+    }
+  }
+}
+
+const agents = fs.existsSync(agentsDir) ? fs.readdirSync(agentsDir).sort() : [];
+for (const agent of agents) {
+  const storePath = path.join(agentsDir, agent, "sessions", "sessions.json");
+  try {
+    // A directory without a store is left alone.
+    if (!fs.existsSync(storePath)) continue;
+    assertReadableStore(storePath);
+    const output = execFileSync(
+      process.execPath,
+      ["dist/index.js", "sessions", "cleanup", "--enforce", "--store", storePath, "--json"],
+      { encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const summary = JSON.parse(output.slice(output.indexOf("{")));
+    if (summary.applied !== true) throw new Error("cleanup did not report applied");
+    console.log("SESSION_CLEANUP " + JSON.stringify({
+      agent,
+      status: "ok",
+      entries_before: summary.beforeCount,
+      entries_after: summary.appliedCount,
+      unreferenced_removed: summary.unreferencedArtifacts.removedFiles,
+      unreferenced_freed_bytes: summary.unreferencedArtifacts.freedBytes,
+    }));
+  } catch (err) {
+    failed += 1;
+    const reason = String((err && err.message) || err).split("\n")[0].slice(0, 200);
+    console.log("SESSION_CLEANUP " + JSON.stringify({ agent, status: "failed", reason }));
+  }
+}
+process.exit(failed ? 1 : 0);
+SESSION_CLEANUP_JS
+
 # OpenClaw reports that a restart is required after config mutation. Apply it
 # here so deployment never advertises routes that only exist on disk.
+gateway_stopped=true
+compose stop openclaw-gateway
+session_cleanup_rc=0
+cfg_node -e "$session_cleanup_script" || session_cleanup_rc=$?
 compose restart openclaw-gateway
+gateway_stopped=false
 ready=false
 for _ in $(seq 1 30); do
   if compose exec -T openclaw-gateway \
@@ -534,6 +620,8 @@ jq -e --argjson chain "$effective_chain" '. == $chain[0]' <<<"$primary" >/dev/nu
 jq -e --argjson chain "$effective_chain" '. == $chain[1:]' <<<"$fallbacks" >/dev/null
 jq -e '. == true' <<<"$responses_enabled" >/dev/null
 jq -e '. == true' <<<"$skip_bootstrap" >/dev/null
+openclaw config get session.maintenance --json \
+  | jq -e --argjson batch "$SESSION_MAINTENANCE_BATCH" '. == $batch[0].value' >/dev/null
 openclaw config get agents.list --json \
   | jq -e 'map(select(.id == "structured-extraction")) | length == 1 and .[0].tools.deny == ["*"] and .[0].tools.exec.security == "deny"' >/dev/null
 openclaw config get agents.list --json \
@@ -548,6 +636,13 @@ if [[ "$write_chain" == true ]]; then
   jq -e --argjson chain "$effective_chain" \
     '. as $m | $chain | all(.[]; . as $r | ($m | has($r)) and $m[$r].agentRuntime.id == "openclaw")' \
     <<<"$configured" >/dev/null
+fi
+
+# Before every success line, so a failed cleanup is never reported as success
+# (nor masked by the advisory chain status).
+if [[ "$session_cleanup_rc" -ne 0 ]]; then
+  printf 'OPENCLAW_SESSION_CLEANUP_FAILED exit=%s: see the SESSION_CLEANUP lines above.\n' "$session_cleanup_rc" >&2
+  exit 1
 fi
 
 openclaw --version

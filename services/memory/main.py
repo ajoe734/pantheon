@@ -52,6 +52,7 @@ from services.persona.lesson_governance import (
     TradeLessonCandidateError,
     classify_governance_decision,
     deployment_plan_errors,
+    episode_context_tags,
     extract_deployment_plan_ref,
     is_expired,
     is_sensitive_change,
@@ -2196,9 +2197,16 @@ async def merge_trade_lesson(
     if (actor_roles is not None and set(actor_roles) != set(ctx.roles)) or (x_actor_roles is not None and set(_split_csv_values([x_actor_roles])) != set(ctx.roles)):
         raise HTTPException(status_code=403, detail="Actor roles do not match verified identity")
     effective_id, effective_roles = ctx.actor_id, sorted(ctx.roles)
-    _authorize_lesson_action(effective_id, effective_roles, action="lesson.merge")
+    # The persona cycle (``persona-svc``) may only finish a paper lesson that is already endorsed; it gets
+    # no decide authority. Every other caller, and every non-paper target, needs the governance lesson roles.
+    persona_service = "persona-svc" in {str(r).lower() for r in effective_roles}
+    if not persona_service:
+        _authorize_lesson_action(effective_id, effective_roles, action="lesson.merge")
 
     candidate = _owned_lesson(candidate_id, tenant_id)
+    paper = str(candidate.get("target_env") or "paper").strip().lower() == "paper"
+    if persona_service and not paper:
+        _authorize_lesson_action(effective_id, effective_roles, action="lesson.merge")
 
     # Revalidate approved receipt at merge for sensitive changes or canary/live target_env
     if requires_governance_approval(candidate):
@@ -2231,8 +2239,11 @@ async def merge_trade_lesson(
                 phase="merge",
             )
 
+    # A paper lesson gets the same retrieval tags as the automatic paper path, from the journal owner's own
+    # episode records. An unreadable journal leaves it endorsed (503/422); no tag is ever invented.
+    tags = episode_context_tags(candidate, _supporting_episodes(candidate)) if paper else []
     try:
-        updated = _governance_service().merge_to_memory(candidate_id, _persona_store())
+        updated = _governance_service().merge_to_memory(candidate_id, _persona_store(), context_tags=tags)
     except TradeLessonCandidateError as exc:
         raise HTTPException(status_code=422, detail={"error": "merge_failed", "message": str(exc)}) from exc
     return updated

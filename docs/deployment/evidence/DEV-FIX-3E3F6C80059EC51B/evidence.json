@@ -1,0 +1,24 @@
+{
+  "task_id": "DEV-FIX-3E3F6C80059EC51B",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "problem_id": "research-run-terminal-event-race",
+  "origin_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "resume_point": "DEV-FIX-050C566C8854DC34 / PR 9234: after this merges, sync dev normally and re-run the Research suite if the same failure recurs. PR 9234's branch is not modified by this task.",
+  "base_sha": "52c5463fedc1dc045e13d21777804914a8591dbb",
+  "root_cause": "_finish_run (services/research/main.py) stores the terminal run (put_run) before appending run_completed to the event store (append_event). The test's _wait returned on terminal status alone, so the 'before' snapshot could miss the event.",
+  "change": "services/research/tests/test_regime_research_route.py only: _wait requires terminal status and the persisted run_completed event; the three-personas test delays append_event of run_completed by 1.0s (controlled fault injection), asserts the event is persisted before the snapshot, and joins the executor thread before the byte-identical comparison. No sleep replaces a condition wait; the byte-identical assertion is unchanged.",
+  "verification": {
+    "environment": "Python 3.12.3, fresh venv with the branch-ci.yml Research suite install steps; pip check clean",
+    "command": "python -m pytest -p no:cacheprovider -W ignore services/research/tests/test_regime_research_route.py",
+    "pre_fix_reproduction": "Delay and thread join applied, _wait unchanged, -k three_personas: 3/3 runs failed at `assert _store_snapshot(module) == before`; the differing file was research_events.jsonl (run_completed appended after the 'before' snapshot).",
+    "post_fix_same_delay": "-k three_personas: 3/3 runs passed",
+    "full_file": {"passed": 8, "failed": 0, "skipped": 0, "exit_code": 0}
+  },
+  "production_reader_check": {
+    "result": "No production reader found that requires terminal status and the event-store entry to become visible together; product write order is left unchanged.",
+    "basis": "Repo search of services/ and scripts/ found no non-test caller of list_events outside services/research/store.py itself. The run record carries status and events in the same put_run, and scripts/project_research_to_bff_surfaces.py reads run['events'] from that record. Consumers outside this repository were not checked."
+  },
+  "not_done": "No deployment, no live state or service changes, services/research/main.py untouched (PR 9229 in review).",
+  "manifest_sync_required": false
+}

@@ -2522,3 +2522,269 @@ def test_tenant_scoped_task_and_run_reads_carry_independent_totals(monkeypatch: 
     for params in ({}, {"task_id": b1["task"]}, {"status": "completed"}):
         orphaned = client.get("/api/research-orchestrator/runs", params=params, headers=headers("tenant-b"))
         assert orphaned.status_code >= 500, (params, orphaned.status_code)
+
+
+def test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "legacy-parent-owner-test-secret-0123456789"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", "pantheon-test-issuer")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", "pantheon-test-audience")
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    # Real hosted row shape: unstamped legacy parent with environment only.
+    module.store.put_task({
+        "task_id": "rtask-20261016-003",
+        "title": "Legacy research task",
+        "objective": "Hosted shape legacy task without tenant stamp",
+        "constraints": {"environment": "research"},
+        "created_at": "2026-10-16T01:00:00Z",
+    })
+    module.store.put_run({
+        "run_id": "rrun-20261016-006",
+        "task_id": "rtask-20261016-003",
+        "adapter": "vectorbt",
+        "status": "completed",
+        "tenant_id": "tenant-dev",
+        "parameters": {"tenant_id": "tenant-dev", "strategy_id": "strat-legacy-006"},
+        "created_at": "2026-10-16T01:06:00Z",
+    })
+    module.store.put_run({
+        "run_id": "rrun-20261016-007",
+        "task_id": "rtask-20261016-003",
+        "adapter": "evidence_synthesis",
+        "status": "failed",
+        "tenant_id": "tenant-dev",
+        "parameters": {"tenant_id": "tenant-dev", "stage": "evidence_synthesis"},
+        "created_at": "2026-10-16T01:07:00Z",
+    })
+    # Unstamped run under unstamped parent: returned to no tenant, kept in export total.
+    module.store.put_run({
+        "run_id": "rrun-20261016-008",
+        "task_id": "rtask-20261016-003",
+        "adapter": "stub",
+        "status": "completed",
+        "parameters": {},
+        "created_at": "2026-10-16T01:08:00Z",
+    })
+    # Stamped tenant-dev parent with unstamped run: follows parent tenant-dev.
+    module.store.put_task({
+        "task_id": "rtask-20261224-001",
+        "title": "Stamped dev parent",
+        "objective": "Verify unstamped run inherits parent stamp",
+        "constraints": {"tenant_id": "tenant-dev", "environment": "research"},
+        "created_at": "2026-12-24T01:00:00Z",
+    })
+    module.store.put_run({
+        "run_id": "rrun-20261224-001",
+        "task_id": "rtask-20261224-001",
+        "adapter": "stub",
+        "status": "completed",
+        "parameters": {},
+        "created_at": "2026-12-24T01:01:00Z",
+    })
+    # Stamped tenant-other parent with stamped tenant-other run.
+    module.store.put_task({
+        "task_id": "rtask-20261224-002",
+        "title": "Stamped other parent",
+        "objective": "Verify cross-tenant isolation",
+        "constraints": {"tenant_id": "tenant-other", "environment": "research"},
+        "created_at": "2026-12-24T01:02:00Z",
+    })
+    module.store.put_run({
+        "run_id": "rrun-20261224-002",
+        "task_id": "rtask-20261224-002",
+        "adapter": "stub",
+        "status": "completed",
+        "tenant_id": "tenant-other",
+        "parameters": {"tenant_id": "tenant-other"},
+        "created_at": "2026-12-24T01:03:00Z",
+    })
+
+    tasks_before = module.store.tasks_path.read_text(encoding="utf-8")
+    runs_before = module.store.runs_path.read_text(encoding="utf-8")
+
+    def headers(tenant: str) -> dict[str, str]:
+        token = _strict_retry_jwt(secret=secret, sub="reader", roles=["viewer"], tenant_id=tenant)
+        return {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
+
+    # Unpaged reads.
+    dev_all = client.get("/api/research-orchestrator/runs", headers=headers("tenant-dev"))
+    assert dev_all.status_code == 200, dev_all.text
+    dev_ids = [r["run_id"] for r in dev_all.json()]
+    assert len(dev_ids) == 3
+    assert set(dev_ids) == {"rrun-20261016-006", "rrun-20261016-007", "rrun-20261224-001"}
+    assert dev_all.headers["X-Total-Count"] == "3"
+    assert dev_all.headers["X-Export-Total-Count"] == "5"
+
+    other_all = client.get("/api/research-orchestrator/runs", headers=headers("tenant-other"))
+    assert other_all.status_code == 200, other_all.text
+    assert [r["run_id"] for r in other_all.json()] == ["rrun-20261224-002"]
+    assert other_all.headers["X-Total-Count"] == "1"
+    assert other_all.headers["X-Export-Total-Count"] == "5"
+
+    # Filtered by task_id.
+    dev_task = client.get(
+        "/api/research-orchestrator/runs",
+        params={"task_id": "rtask-20261016-003"},
+        headers=headers("tenant-dev"),
+    )
+    assert dev_task.status_code == 200, dev_task.text
+    assert {r["run_id"] for r in dev_task.json()} == {"rrun-20261016-006", "rrun-20261016-007"}
+    assert dev_task.headers["X-Total-Count"] == "3"
+    assert dev_task.headers["X-Export-Total-Count"] == "5"
+
+    other_task = client.get(
+        "/api/research-orchestrator/runs",
+        params={"task_id": "rtask-20261016-003"},
+        headers=headers("tenant-other"),
+    )
+    assert other_task.status_code == 200, other_task.text
+    assert other_task.json() == []
+    assert other_task.headers["X-Total-Count"] == "1"
+    assert other_task.headers["X-Export-Total-Count"] == "5"
+
+    # Filtered by status.
+    dev_completed = client.get(
+        "/api/research-orchestrator/runs",
+        params={"status": "completed"},
+        headers=headers("tenant-dev"),
+    )
+    assert dev_completed.status_code == 200, dev_completed.text
+    assert {r["run_id"] for r in dev_completed.json()} == {"rrun-20261016-006", "rrun-20261224-001"}
+    assert dev_completed.headers["X-Total-Count"] == "3"
+    assert dev_completed.headers["X-Export-Total-Count"] == "5"
+
+    dev_failed = client.get(
+        "/api/research-orchestrator/runs",
+        params={"status": "failed"},
+        headers=headers("tenant-dev"),
+    )
+    assert dev_failed.status_code == 200, dev_failed.text
+    assert {r["run_id"] for r in dev_failed.json()} == {"rrun-20261016-007"}
+    assert dev_failed.headers["X-Total-Count"] == "3"
+    assert dev_failed.headers["X-Export-Total-Count"] == "5"
+
+    other_failed = client.get(
+        "/api/research-orchestrator/runs",
+        params={"status": "failed"},
+        headers=headers("tenant-other"),
+    )
+    assert other_failed.status_code == 200, other_failed.text
+    assert other_failed.json() == []
+    assert other_failed.headers["X-Total-Count"] == "1"
+    assert other_failed.headers["X-Export-Total-Count"] == "5"
+
+    # Filtered by both task_id and status.
+    dev_both = client.get(
+        "/api/research-orchestrator/runs",
+        params={"task_id": "rtask-20261016-003", "status": "completed"},
+        headers=headers("tenant-dev"),
+    )
+    assert dev_both.status_code == 200, dev_both.text
+    assert {r["run_id"] for r in dev_both.json()} == {"rrun-20261016-006"}
+    assert dev_both.headers["X-Total-Count"] == "3"
+    assert dev_both.headers["X-Export-Total-Count"] == "5"
+
+    # Unauthenticated read still returns all 5 rows.
+    anon = client.get("/api/research-orchestrator/runs")
+    assert anon.status_code == 200, anon.text
+    assert len(anon.json()) == 5
+
+    # No stored record is rewritten.
+    assert module.store.tasks_path.read_text(encoding="utf-8") == tasks_before
+    assert module.store.runs_path.read_text(encoding="utf-8") == runs_before
+
+
+@pytest.mark.parametrize(
+    ("case_name", "task_id", "bad_run"),
+    [
+        (
+            "row_vs_parameters_conflict_under_unstamped_parent",
+            "rtask-20261016-003",
+            {
+                "run_id": "rrun-bad-params-conflict",
+                "task_id": "rtask-20261016-003",
+                "adapter": "vectorbt",
+                "status": "completed",
+                "tenant_id": "tenant-dev",
+                "parameters": {"tenant_id": "tenant-other"},
+            },
+        ),
+        (
+            "row_vs_metadata_conflict_under_unstamped_parent",
+            "rtask-20261016-003",
+            {
+                "run_id": "rrun-bad-meta-conflict",
+                "task_id": "rtask-20261016-003",
+                "adapter": "evidence_synthesis",
+                "status": "completed",
+                "tenant_id": "tenant-dev",
+                "parameters": {},
+                "metadata": {"tenantId": "tenant-other"},
+            },
+        ),
+        (
+            "run_disagrees_with_stamped_parent",
+            "rtask-20261224-001",
+            {
+                "run_id": "rrun-bad-parent-mismatch",
+                "task_id": "rtask-20261224-001",
+                "adapter": "stub",
+                "status": "completed",
+                "tenant_id": "tenant-other",
+                "parameters": {"tenant_id": "tenant-other"},
+            },
+        ),
+        (
+            "missing_parent_task",
+            "rtask-missing-parent",
+            {
+                "run_id": "rrun-bad-missing-parent",
+                "task_id": "rtask-missing-parent",
+                "adapter": "vectorbt",
+                "status": "completed",
+                "tenant_id": "tenant-dev",
+                "parameters": {"tenant_id": "tenant-dev"},
+            },
+        ),
+    ],
+)
+def test_verified_run_reads_fail_closed_on_missing_parent_or_conflicting_stamps(
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    task_id: str,
+    bad_run: dict,
+) -> None:
+    secret = "legacy-parent-failclosed-secret-0123456789"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", "pantheon-test-issuer")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", "pantheon-test-audience")
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    module.store.put_task({
+        "task_id": "rtask-20261016-003",
+        "title": "Legacy unstamped parent",
+        "objective": "Hosted shape without tenant",
+        "constraints": {"environment": "research"},
+    })
+    module.store.put_task({
+        "task_id": "rtask-20261224-001",
+        "title": "Stamped dev parent",
+        "objective": "Conflict check",
+        "constraints": {"tenant_id": "tenant-dev", "environment": "research"},
+    })
+    module.store.put_run(bad_run)
+
+    token = _strict_retry_jwt(secret=secret, sub="reader", roles=["viewer"], tenant_id="tenant-dev")
+    headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-dev"}
+
+    for params in ({}, {"task_id": task_id}, {"status": "completed"}):
+        resp = client.get("/api/research-orchestrator/runs", params=params, headers=headers)
+        assert resp.status_code == 503, (case_name, params, resp.status_code, resp.text)
+        assert resp.json() == {"detail": "Incomplete research source read"}, (case_name, params, resp.json())

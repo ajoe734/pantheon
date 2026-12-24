@@ -22,6 +22,36 @@ _REFLECTION_VALIDATOR = Draft7Validator(REFLECTION_SCHEMA)
 _LESSON_SCHEMA = REFLECTION_SCHEMA["properties"]["lesson_candidates"]["items"]
 SERVER_LESSON_FIELDS = ("lesson_candidate_id", "supporting_episode_ids", "expiry")
 PROVIDER_ARRAYS = ("mistakes", "what_worked", "unknowns", "followups")
+LESSON_SCOPE_LABELS: tuple[str, ...] = (
+    "strategy",
+    "regime",
+    "pattern",
+    "execution",
+    "risk",
+    "policy",
+)
+LESSON_SCOPE_DESCRIPTIONS: dict[str, str] = {
+    "strategy": "trading thesis, signal selection, or strategy-level logic",
+    "regime": "market-regime classification or regime-dependent behavior",
+    "pattern": "recurring multi-episode trade behavior or setup pattern",
+    "execution": "order entry/exit timing, fill quality, slippage, or execution mechanics",
+    "risk": "risk controls, drawdown, stop-loss, leverage, exposure, or position sizing (requires human approval)",
+    "policy": "governance, compliance, capital allocation, operating mandate, or live-promotion rules (requires human approval)",
+}
+_PROPOSED_CHANGE_DESCRIPTION = (
+    "Specific lesson topic and free-text proposed adjustment. "
+    "The topic belongs in proposed_change, not in scope."
+)
+
+
+def _lesson_scope_description() -> str:
+    """Human- and model-readable definitions for every allowed lesson scope label."""
+    items = "; ".join(f"{label}: {LESSON_SCOPE_DESCRIPTIONS[label]}" for label in LESSON_SCOPE_LABELS)
+    return (
+        "Must be exactly one of the fixed scope labels. "
+        f"{items}. "
+        "Do not put a free-text topic in scope; the topic belongs in proposed_change."
+    )
 
 
 class ReflectionProvider(Protocol):
@@ -57,14 +87,26 @@ def reflection_schema_errors(row: Mapping[str, Any]) -> list[str]:
 def provider_extraction_schema() -> dict[str, Any]:
     """Provider-owned slice of the canonical reflection schema; server fields stay server-owned."""
     props = REFLECTION_SCHEMA["properties"]
+    lesson_props = {
+        k: deepcopy(v) for k, v in _LESSON_SCHEMA["properties"].items() if k not in SERVER_LESSON_FIELDS
+    }
+    lesson_props["scope"] = {
+        "type": "string",
+        "enum": list(LESSON_SCOPE_LABELS),
+        "description": _lesson_scope_description(),
+    }
+    lesson_props["proposed_change"] = {
+        "type": "string",
+        "description": _PROPOSED_CHANGE_DESCRIPTION,
+    }
     lesson = {
         "type": "object",
-        "properties": {k: v for k, v in _LESSON_SCHEMA["properties"].items() if k not in SERVER_LESSON_FIELDS},
+        "properties": lesson_props,
         "required": [k for k in _LESSON_SCHEMA["required"] if k not in SERVER_LESSON_FIELDS],
         "additionalProperties": False,
     }
     properties = {
-        key: props[key] for key in ("expected_vs_actual", "attribution", "counterfactuals", *PROVIDER_ARRAYS)
+        key: deepcopy(props[key]) for key in ("expected_vs_actual", "attribution", "counterfactuals", *PROVIDER_ARRAYS)
     }
     properties["lesson_candidates"] = {"type": "array", "items": lesson}
     return {
@@ -209,6 +251,14 @@ class TradeReflectionPipeline:
         errors = reflection_schema_errors(artifact)
         if errors:
             raise ReflectionError(f"provider output violates canonical reflection schema: {errors[0]}")
+        allowed_scopes = set(LESSON_SCOPE_LABELS)
+        for lesson in artifact["lesson_candidates"]:
+            scope = lesson.get("scope")
+            if not isinstance(scope, str) or scope not in allowed_scopes:
+                raise ReflectionError(
+                    f"provider output has disallowed lesson scope {scope!r}; "
+                    f"allowed labels: {', '.join(LESSON_SCOPE_LABELS)}"
+                )
         return artifact
 
 

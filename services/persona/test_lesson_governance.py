@@ -289,6 +289,22 @@ def test_successful_endorse_and_merge(
     assert entry.content["structured_payload"]["reflection_version"] == "v1"
 
 
+def test_merge_retry_refuses_an_existing_entry_with_different_content(
+    governance_service: LessonGovernanceService, memory_store: PersonaMemoryStore
+) -> None:
+    candidate = make_valid_candidate({"scope": "execution"})
+    cid = candidate["lesson_candidate_id"]
+    governance_service.store.create(candidate)
+    governance_service.decide(cid, action="endorse", operator_id="op", reason="ok", audit_receipt_id=str(uuid.uuid4()),
+                              governance_approval=make_valid_governance_approval(candidate))
+    governance_service.merge_to_memory(cid, memory_store)
+    stored = governance_service.store.get(cid)
+    governance_service.store.update({**stored, "review_state": "endorsed", "proposed_change": "something else"})
+    with pytest.raises(TradeLessonCandidateError, match="different content"):
+        governance_service.merge_to_memory(cid, memory_store)
+    assert governance_service.store.get(cid)["review_state"] == "endorsed"
+
+
 def test_lineage_version_regex_validation(governance_service: LessonGovernanceService) -> None:
     # Invalid reflection_version (missing 'v' prefix)
     invalid_candidate1 = make_valid_candidate({"reflection_version": "1.0"})
@@ -781,3 +797,68 @@ def test_service_identity_minting_is_tenant_bound_and_fails_closed(monkeypatch):
     claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
     assert claims["sub"] == "who" and claims["tenant_id"] == "t" and claims["allowed_tenants"] == ["t"] and claims["roles"] == ["risk"]
     assert claims["exp"] - claims["iat"] == 120
+
+
+REAL_HOSTED_FREE_TEXT_SCOPES = (
+    "Paper-trade performance attribution",
+    "Scheduled paper-trade review",
+    "Runtime reconciliation",
+    "Paper-trade evidence",
+    "pre-trade governance",
+    "position sizing",
+    "post-trade telemetry",
+    "exit attribution",
+    "scheduled_pattern/exit auditability",
+)
+
+
+def test_eligibility_constants_remain_unchanged():
+    from services.persona.lesson_governance import (
+        HUMAN_APPROVAL_ROLES,
+        MIN_PATTERN_EPISODES,
+        PAPER_ONLY_SCOPES,
+        PATTERN_SCOPES,
+        _SENSITIVE_KEYWORDS,
+    )
+
+    assert PAPER_ONLY_SCOPES == frozenset({"strategy", "regime", "pattern", "execution"})
+    assert PATTERN_SCOPES == frozenset({"strategy", "regime", "pattern"})
+    assert MIN_PATTERN_EPISODES == 3
+    assert HUMAN_APPROVAL_ROLES == frozenset({"governance_reviewer", "risk_owner", "governance_committee"})
+    for word in ("policy", "risk", "capital", "live", "leverage", "limit", "sizing", "stop loss", "position size"):
+        assert word in _SENSITIVE_KEYWORDS
+
+
+@pytest.mark.parametrize("scope", ("risk", "policy"))
+def test_risk_and_policy_scopes_always_require_human_approval(scope: str):
+    cand = make_valid_candidate({"scope": scope, "proposed_change": "keep cleaner journal notes"})
+    assert not is_paper_only_eligible(cand)
+    assert is_sensitive_change(cand)
+
+
+@pytest.mark.parametrize("scope", ("strategy", "regime", "pattern", "execution"))
+@pytest.mark.parametrize("word", ("sizing", "leverage", "stop loss", "risk", "policy", "capital", "live"))
+def test_sensitive_wording_forces_human_approval_even_on_paper_scopes(scope: str, word: str):
+    clean = make_valid_candidate({"scope": scope, "proposed_change": "wait for opening spread normalization"})
+    assert is_paper_only_eligible(clean)
+    sensitive = make_valid_candidate({"scope": scope, "proposed_change": f"adjust {word} after opening"})
+    assert not is_paper_only_eligible(sensitive)
+    assert is_sensitive_change(sensitive)
+
+
+def test_real_hosted_free_text_scopes_reload_without_rewrite_and_stay_human_only(tmp_json_path: Path):
+    store = TradeLessonCandidateStore(path=tmp_json_path)
+    created = []
+    for scope in REAL_HOSTED_FREE_TEXT_SCOPES:
+        cand = make_valid_candidate({"scope": scope, "proposed_change": "review note"})
+        store.create(cand)
+        created.append(cand)
+        assert not is_paper_only_eligible(cand)
+        assert is_sensitive_change(cand)
+
+    reloaded = TradeLessonCandidateStore(path=tmp_json_path)
+    for cand in created:
+        row = reloaded.get(cand["lesson_candidate_id"])
+        assert row is not None
+        assert row["scope"] == cand["scope"]
+        assert not is_paper_only_eligible(row)
