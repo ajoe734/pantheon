@@ -1378,8 +1378,10 @@ def transport_from_env(env: Mapping[str, str], tenant: str) -> Transport | None:
     return http_transport(base, token, tenant) if base and token else None
 
 
-def _unavailable(reason: str, session: str) -> dict[str, Any]:
-    return {"status": "unavailable", "reason": reason, "session": session, "regime_state_ref": None,
+def _unavailable(reason: str, session: str, requested: str | None = None) -> dict[str, Any]:
+    """``session`` is the evaluated session; on a refusal nothing was evaluated and it is the requested one."""
+    return {"status": "unavailable", "reason": reason, "session": session,
+            "requested_session": requested or session, "regime_state_ref": None,
             "regime_tag": "", "records": {}, "macro": None, "market_state": None}
 
 
@@ -1488,12 +1490,20 @@ def lesson_endorsement_waiting(
     return out
 
 
+def _record_of_session(record: Mapping[str, Any], session: str) -> bool:
+    """A stored record's window ends on the session it was evaluated for."""
+    return str(record.get("window_end") or session)[:10] == session
+
+
 def observe_regime(transport: Transport | None, *, session: str, strategy_ids: Sequence[str]) -> dict[str, Any]:
-    """Evaluate for the session, then read the active record of each strategy. Never raises."""
+    """Evaluate the latest complete session up to ``session``, then read that session's active records
+    and market state. Never raises."""
     if transport is None:
         return _unavailable("registry_unconfigured", session)
+    requested = session
     try:
-        status, body = transport("POST", "/api/registry/regime/evaluate", {"session": session, "market": MARKET})
+        status, body = transport("POST", "/api/registry/regime/evaluate",
+                                 {"session": requested, "market": MARKET, "latest_complete_session": True})
         if status != 200:
             detail = body.get("detail") if isinstance(body, dict) else None
             code = detail.get("code") if isinstance(detail, dict) else None
@@ -1502,13 +1512,16 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
             if not isinstance(code, str):
                 code = None
             return _unavailable(f"evaluate_refused:{status}:{code or 'unknown'}"[:160], session)
+        # A registry without the opt-in evaluates the requested session and omits the field.
+        session = str((body if isinstance(body, dict) else {}).get("evaluated_session") or requested)
         records: dict[str, dict[str, Any]] = {}
         missing: list[str] = []
         for sid in dict.fromkeys(strategy_ids):
             code, record = transport("GET", f"/api/registry/regime/strategies/{quote(sid, safe='')}/active", None)
             if (code == 200 and isinstance(record, dict) and record.get("regime_id")
                     and record.get("state", "active") == "active"
-                    and record.get("model_status", "approved") == "approved"):
+                    and record.get("model_status", "approved") == "approved"
+                    and _record_of_session(record, session)):
                 records[sid] = record
             else:
                 missing.append(sid)
@@ -1525,28 +1538,32 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
                 if axis.get("available") and axis.get("state"):
                     macro = {"state": axis["state"], "session": session, "as_of": axis.get("as_of_session")}
         if not records:
-            out = _unavailable("no_active_record_for_pool_strategies" if strategy_ids else "no_pool_strategies", session)
+            out = _unavailable("no_active_record_for_pool_strategies" if strategy_ids else "no_pool_strategies",
+                               session, requested)
             out["macro"] = macro
             out["market_state"] = market_state
             return out
         first = next((s for s in strategy_ids if s in records), None)
         rec = records[first]
-        return {"status": "observed", "reason": None, "session": session,
+        return {"status": "observed", "reason": None, "session": session, "requested_session": requested,
                 "regime_state_ref": REF_PREFIX + rec["regime_id"], "regime_tag": str(rec.get("regime_class") or ""),
                 "records": {s: _summarize_regime_record(s, r) for s, r in records.items()},
                 "missing_strategies": missing, "macro": macro, "market_state": market_state}
     except Exception as exc:  # the cycle runs without a regime rather than inventing one
-        return _unavailable(f"registry_unavailable:{type(exc).__name__}", session)
+        return _unavailable(f"registry_unavailable:{type(exc).__name__}", session, requested)
 
 
 def previous_macro(snapshots: Mapping[str, Mapping[str, Any]], persona: Mapping[str, Any], session: str) -> dict | None:
-    """Latest macro state this persona stored in an earlier session's cycle packet."""
+    """Latest macro state this persona stored for this evaluated session or an earlier one.
+
+    A packet for the same session wins, so evaluating one session again never counts as a shift.
+    """
     best = None
     for p in snapshots.values():
         if p.get("tenant_id") != persona["tenant_id"] or persona["persona_id"] not in p.get("persona_ids", []):
             continue
         macro = ((p.get("persona_cycle") or {}).get("regime") or {}).get("macro")
-        if macro and macro.get("session") and macro["session"] < session and (
+        if macro and macro.get("session") and macro["session"] <= session and (
                 best is None or macro["session"] > best["session"]):
             best = macro
     return best
@@ -2472,7 +2489,8 @@ class PersonaCycleController:
                         code, record = transport("GET", f"/api/registry/regime/strategies/{quote(sid, safe='')}/active", None)
                         if (code == 200 and isinstance(record, dict) and record.get("regime_id")
                                 and record.get("state", "active") == "active"
-                                and record.get("model_status", "approved") == "approved"):
+                                and record.get("model_status", "approved") == "approved"
+                                and _record_of_session(record, str(regime.get("session") or ""))):
                             regime["records"][sid] = _summarize_regime_record(sid, record)
                     except Exception:
                         continue
