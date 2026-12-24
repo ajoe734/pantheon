@@ -1554,6 +1554,67 @@ def _record_of_session(record: Mapping[str, Any], session: str) -> bool:
     return str(record.get("window_end") or session)[:10] == session
 
 
+REGIME_REFUSAL_REASON_MAX_CHARS = 300
+_REGIME_REFUSAL_TRUNCATION_MARKER = "...[truncated]"
+_REGIME_REFUSAL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\x85]+")
+_REGIME_REFUSAL_SECRET_KEYS = (
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|service[_-]?token"
+    r"|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key"
+    r"|token|secret|password|passwd|authorization)"
+)
+_REGIME_REFUSAL_REDACT_PATTERNS = (
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+"),
+    re.compile(
+        r"(?i)\b(?:bearer|basic)\s+"
+        r"(?!(?:token|auth(?:orization)?|header|credentials?|scheme)\b)"
+        r"[A-Za-z0-9._~+/=-]+"
+    ),
+    re.compile(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+    re.compile(
+        rf"""(?i)(?:["']{_REGIME_REFUSAL_SECRET_KEYS}["']\s*[:=]"""
+        rf"""|\b{_REGIME_REFUSAL_SECRET_KEYS}\b\s*=)\s*(?:"[^"]*"|'[^']*'|\S+)"""
+    ),
+    re.compile(
+        rf"""(?i)\b{_REGIME_REFUSAL_SECRET_KEYS}\b(?::(?:"[^"]*"|'[^']*'|\S+)|\s*:\s*(?:"[^"]*"|'[^']*'))"""
+    ),
+    re.compile(
+        r"(?i)\bauthorization\b\s*:\s*(?:(?:bearer|basic|token)\s+)?"
+        r"(?!(?:required|invalid|missing|failed|is)\b)\S+"
+    ),
+)
+
+
+def _sanitize_regime_refusal_part(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = _REGIME_REFUSAL_CONTROL_RE.sub(" ", raw).strip()
+    if not text:
+        return None
+    for pattern in _REGIME_REFUSAL_REDACT_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+    return text
+
+
+def _format_regime_refusal_reason(status: int, body: Any) -> str:
+    detail = body.get("detail") if isinstance(body, Mapping) else None
+    code = detail.get("code") if isinstance(detail, Mapping) else None
+    if not code and isinstance(detail, str):
+        code = detail
+    if not isinstance(code, str) or not code:
+        code = None
+    if isinstance(detail, Mapping) and code:
+        extra = _sanitize_regime_refusal_part(detail.get("detail"))
+        if extra:
+            clean_code = _sanitize_regime_refusal_part(code)
+            if clean_code:
+                reason = f"evaluate_refused:{status}:{clean_code}:{extra}"
+                if len(reason) > REGIME_REFUSAL_REASON_MAX_CHARS:
+                    keep = REGIME_REFUSAL_REASON_MAX_CHARS - len(_REGIME_REFUSAL_TRUNCATION_MARKER)
+                    reason = reason[:keep] + _REGIME_REFUSAL_TRUNCATION_MARKER
+                return reason
+    return f"evaluate_refused:{status}:{code or 'unknown'}"[:160]
+
+
 def observe_regime(transport: Transport | None, *, session: str, strategy_ids: Sequence[str]) -> dict[str, Any]:
     """Evaluate the latest complete session up to ``session``, then read that session's active records
     and market state. Never raises."""
@@ -1564,13 +1625,7 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
         status, body = transport("POST", "/api/registry/regime/evaluate",
                                  {"session": requested, "market": MARKET, "latest_complete_session": True})
         if status != 200:
-            detail = body.get("detail") if isinstance(body, dict) else None
-            code = detail.get("code") if isinstance(detail, dict) else None
-            if not code and isinstance(detail, str):
-                code = detail
-            if not isinstance(code, str):
-                code = None
-            return _unavailable(f"evaluate_refused:{status}:{code or 'unknown'}"[:160], session)
+            return _unavailable(_format_regime_refusal_reason(status, body), session)
         # A registry without the opt-in evaluates the requested session and omits the field.
         session = str((body if isinstance(body, dict) else {}).get("evaluated_session") or requested)
         records: dict[str, dict[str, Any]] = {}
