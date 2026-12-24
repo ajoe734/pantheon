@@ -4037,6 +4037,12 @@ def _launch_template_search(request: dict) -> str | None:
     return launch(request)
 
 
+def _run_search_record(record: dict, receipts: Mapping[str, Any]) -> dict:
+    """Run-record view of a search: only this run's receipts; the demand row keeps the one full copy."""
+    own = {aid: receipts[aid] for aid in record.get("run_attempt_ids") or () if aid in receipts}
+    return {**record, "attempts": own, "demand_receipt_count": len(receipts)}
+
+
 def _template_search_result(request: dict) -> dict:
     failure = _launch_template_search(request)
     demand = _search_demand(request)
@@ -4044,9 +4050,10 @@ def _template_search_result(request: dict) -> dict:
     # A resumed run can have the same run_id and created_at as an earlier
     # invocation. Only this invocation's final committed record is conclusive.
     current = result.get("search_id") == request["search_id"]
+    receipts = result.get("attempts") or {}
     if not failure:
         if current and result.get("reason"):
-            return result
+            return _run_search_record(result, receipts)
         if demand and demand["status"] != "open":
             return {"reason": "demand_closed"}
         failure = "child_result_missing"
@@ -4059,7 +4066,7 @@ def _template_search_result(request: dict) -> dict:
     if demand and demand["status"] == "open":
         # The demand owner merges any receipts committed before the child died.
         research_demand_store.record_template_search(request["tenant_id"], request["demand_id"], record)
-    return record
+    return _run_search_record(record, receipts)
 
 
 def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
