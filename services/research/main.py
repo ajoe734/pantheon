@@ -4211,6 +4211,12 @@ class _RegimeRegistryClient:
         return [entry for entry in entries if entry.get("owner_tenant") == self.tenant_id]
 
 
+def _launch_regime_fit(request: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    from services.research.regime.fit_process import launch
+
+    return launch(request)
+
+
 def _execute_regime_fit(run_id: str, params: Dict[str, Any]) -> None:
     # Share the template search slot so regime fitting and template search never run concurrently
     # inside the 1536 MiB research container.
@@ -4219,37 +4225,62 @@ def _execute_regime_fit(run_id: str, params: Dict[str, Any]) -> None:
 
 
 def _execute_regime_fit_in_slot(run_id: str, params: Dict[str, Any]) -> None:
-    run = get_run(run_id)
-    if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
-        return
-    run.update(status="running", updated_at=utc_now())
-    saved = store.put_run(run)
-    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
-        return
+    with _plan_progress_lock:
+        run = get_run(run_id)
+        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
+            return
+        run.update(status="running", updated_at=utc_now())
+        saved = store.put_run(run)
+        if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+            return
     tenant_id = str(params.get("tenant_id") or "")
     if not tenant_id:
         raise _RetrainFailure("resolve_tenant", "run parameters carry no tenant_id")
-    from services.research.regime.features import load_governed_observations
-    from services.research.regime.registration import run_regime_research
 
     root = _regime_store_root()
     if not root.is_dir():
         raise _RetrainFinished("unavailable", "governed_regime_data_missing:store_root_not_found")
-    observations, notes = load_governed_observations(root)
     pinned = os.environ.get("RESEARCH_REGIME_TRUSTED_NOW")
     decision_time = pinned or datetime.now(timezone.utc).isoformat()
+    market = str(params.get("market") or "TW")
+    payload, failure = _launch_regime_fit({
+        "run_id": run_id,
+        "market": market,
+        "store_root": str(root),
+        "decision_time": decision_time,
+    })
+    with _plan_progress_lock:
+        run = get_run(run_id)
+        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
+            return
+    if failure is not None:
+        raise _RetrainFailure("regime_fit", f"regime_fit_unavailable:{failure}")
+    assert payload is not None
+    if payload.get("status") == "unavailable":
+        raise _RetrainFinished("unavailable", str(payload.get("reason") or "governed_regime_data_missing"))
+    if payload.get("status") != "ok":
+        raise _RetrainFailure("regime_fit", f"regime_fit_unavailable:{payload.get('reason') or 'child_result_invalid'}")
+
+    from services.research.regime.registration import complete_regime_research_registrations
+
     try:
-        result = run_regime_research(observations, decision_time=decision_time, client=_RegimeRegistryClient(tenant_id),
-                                     source_run_id=run_id)
+        result = complete_regime_research_registrations(
+            payload["summary"], payload.get("prepared") or (), client=_RegimeRegistryClient(tenant_id),
+        )
     except _OwnerRejection as exc:
         raise _RetrainFinished("registry_rejected", f"HTTP {exc.status}: {exc.detail}") from None
-    run = get_run(run_id)
-    if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
-        return
-    run["regime_fit"] = {**result, "data_notes": notes}
-    saved = store.put_run(run)
-    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
-        return
+    fit_record = {**result, "data_notes": payload.get("data_notes") or {}}
+    child_peak = payload.get("child_peak_rss_bytes")
+    if isinstance(child_peak, int) and not isinstance(child_peak, bool) and child_peak > 0:
+        fit_record["child_peak_rss_bytes"] = child_peak
+    with _plan_progress_lock:
+        run = get_run(run_id)
+        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
+            return
+        run["regime_fit"] = fit_record
+        saved = store.put_run(run)
+        if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+            return
     reason = "approved:" + ",".join(result["approved"]) if result["approved"] else (
         "candidates_only" if result["status"] == "completed" else "governed_regime_data_unavailable")
     raise _RetrainFinished("regime_fit_" + result["status"], reason)
