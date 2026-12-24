@@ -1,0 +1,179 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "branch": "task/RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224",
+  "base_ref": "origin/dev",
+  "base_commit": "52c5463fedc1dc045e13d21777804914a8591dbb",
+  "register_class": "RC2 WP2.1 in docs/operations/problem-register.md (row \"WP2.1 instance 2026-12-24\" of the research run list)",
+  "related_merged_prs": [
+    {
+      "task_id": "RESEARCH-RUNS-LEGACY-PARENT-OWNER-20261224",
+      "pr_number": 9226,
+      "merge_commit": "52c5463fedc1dc045e13d21777804914a8591dbb",
+      "approved_head": "5bcdbb159b046a1584a818046f40052972cac587",
+      "scope": "Updated _tenant_runs in services/research/main.py to fall back to the run's own single tenant stamp when its parent task exists without one."
+    },
+    {
+      "task_id": "RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224-DEV",
+      "pr_number": 9231,
+      "merge_commit": "17d60528d498c16e3cacfcfe4da64309b2dcfd48",
+      "approved_head": "7404027e817db25b23316d5dc463a255a9bae133",
+      "scope": "Added shared tenant_stamp and resolve_run_owners in scripts/verify_research_alpha_owner_reads.py, reused by scripts/build_research_alpha_owner_export.py with duplicate _stamp removed, plus unit tests."
+    }
+  ],
+  "delivery_state": "source_review_pending",
+  "delivery_truth": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "vm_or_ssh_accessed": false,
+    "operator_keys_read": false
+  },
+  "summary": "Completed the remaining parent-task verification obligation on top of PR #9226 (service fallback in _tenant_runs) and PR #9231 (shared tenant_stamp/resolve_run_owners helper in verify_research_alpha_owner_reads.py reused by build_research_alpha_owner_export.py). Added an end-to-end three-way test comparing real authenticated Research HTTP service reads, build_research_alpha_owner_export.collect_reads -> build_export, and verify_research_alpha_owner_reads.verify_snapshot on the hosted legacy-parent row shape (rtask-20261016-003 with constraints {\"environment\": \"research\"} and no tenant key; rrun-20261016-006 vectorbt and rrun-20261016-007 evidence_synthesis stamped tenant-dev on the row and in parameters), plus negative fail-closed checks and a dedicated test for under-reported excluded_unscoped_count on full captures.",
+  "scoped_artifacts": [
+    "scripts/build_research_alpha_owner_export.py",
+    "scripts/test_build_research_alpha_owner_export.py",
+    "scripts/verify_research_alpha_owner_reads.py",
+    "scripts/test_verify_research_alpha_owner_reads.py",
+    "docs/deployment/evidence/RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224/evidence.json"
+  ],
+  "changed_files_in_this_pr": [
+    "scripts/test_build_research_alpha_owner_export.py",
+    "docs/deployment/evidence/RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224/evidence.json"
+  ],
+  "acceptance_mapping": [
+    {
+      "criterion": 1,
+      "summary": "A run carrying exactly the export tenant stamp whose parent is absent from the scoped task list is accepted only while present_unscoped + distinct absent_parents <= excluded_unscoped_count of the same capture (implemented via shared resolve_run_owners landed in PR #9231).",
+      "files": [
+        "scripts/verify_research_alpha_owner_reads.py",
+        "scripts/build_research_alpha_owner_export.py"
+      ],
+      "tests": [
+        "scripts/test_verify_research_alpha_owner_reads.py::test_legacy_unscoped_parent_two_runs_accepted_within_excluded_cap",
+        "scripts/test_verify_research_alpha_owner_reads.py::test_legacy_unscoped_parent_rejected_when_distinct_absent_parents_exceed_cap",
+        "scripts/test_build_research_alpha_owner_export.py::test_legacy_unscoped_parent_full_and_scoped_captures_match_verifier",
+        "scripts/test_build_research_alpha_owner_export.py::test_legacy_unscoped_parent_scoped_capture_negative_cases",
+        "scripts/test_build_research_alpha_owner_export.py::test_full_capture_rejects_excluded_unscoped_count_below_present_unscoped"
+      ]
+    },
+    {
+      "criterion": 2,
+      "summary": "With excluded_unscoped_count zero or missing such a run still fails with unknown_task; a run without any stamp whose parent is absent always fails with unknown_task.",
+      "files": [
+        "scripts/verify_research_alpha_owner_reads.py",
+        "scripts/build_research_alpha_owner_export.py"
+      ],
+      "tests": [
+        "scripts/test_verify_research_alpha_owner_reads.py::test_absent_parent_rejected_when_excluded_zero_or_missing_or_run_unstamped",
+        "scripts/test_build_research_alpha_owner_export.py::test_legacy_unscoped_parent_scoped_capture_negative_cases",
+        "scripts/test_build_research_alpha_owner_export.py::test_three_way_service_read_export_and_verifier_match_on_legacy_unstamped_parent"
+      ]
+    },
+    {
+      "criterion": 3,
+      "summary": "A run whose stamps disagree with each other (conflicting_tenant) or with a present parent (ownership) still fails closed across service, builder, and verifier.",
+      "files": [
+        "scripts/verify_research_alpha_owner_reads.py",
+        "scripts/build_research_alpha_owner_export.py",
+        "services/research/main.py"
+      ],
+      "tests": [
+        "scripts/test_verify_research_alpha_owner_reads.py::test_resolve_run_owners_present_unscoped_and_conflict_rules",
+        "scripts/test_build_research_alpha_owner_export.py::test_legacy_unscoped_parent_full_capture_negative_cases",
+        "scripts/test_build_research_alpha_owner_export.py::test_legacy_unscoped_parent_scoped_capture_negative_cases",
+        "scripts/test_build_research_alpha_owner_export.py::test_three_way_service_read_export_and_verifier_match_on_legacy_unstamped_parent"
+      ]
+    },
+    {
+      "criterion": 4,
+      "summary": "Builder and verifier share the single tenant_stamp and resolve_run_owners rule in verify_research_alpha_owner_reads.py (duplicate _stamp removed in PR #9231). The new end-to-end test compares the real Research HTTP service read, collect_reads -> build_export, and verify_snapshot on identical rows and asserts exact three-way equality (5 runs) plus matching fail-closed refusals.",
+      "files": [
+        "scripts/verify_research_alpha_owner_reads.py",
+        "scripts/build_research_alpha_owner_export.py",
+        "scripts/test_build_research_alpha_owner_export.py"
+      ],
+      "tests": [
+        "scripts/test_build_research_alpha_owner_export.py::test_legacy_unscoped_parent_full_and_scoped_captures_match_verifier",
+        "scripts/test_build_research_alpha_owner_export.py::test_three_way_service_read_export_and_verifier_match_on_legacy_unstamped_parent"
+      ]
+    },
+    {
+      "criterion": 5,
+      "summary": "Tests use the hosted row shape: parent rtask-20261016-003 with constraints {\"environment\": \"research\"} and no tenant key, and two runs rrun-20261016-006 (vectorbt) and rrun-20261016-007 (evidence_synthesis) carrying tenant-dev on the row and in parameters.",
+      "files": [
+        "scripts/test_verify_research_alpha_owner_reads.py",
+        "scripts/test_build_research_alpha_owner_export.py"
+      ],
+      "tests": [
+        "scripts/test_verify_research_alpha_owner_reads.py::test_legacy_unscoped_parent_two_runs_accepted_within_excluded_cap",
+        "scripts/test_build_research_alpha_owner_export.py::test_legacy_unscoped_parent_full_and_scoped_captures_match_verifier",
+        "scripts/test_build_research_alpha_owner_export.py::test_three_way_service_read_export_and_verifier_match_on_legacy_unstamped_parent"
+      ]
+    },
+    {
+      "criterion": 6,
+      "summary": "No existing refusal of the verifier was removed for any other field; all existing tests in verify, build, readback, and targeted Research HTTP service suites pass unchanged.",
+      "files": [
+        "scripts/verify_research_alpha_owner_reads.py",
+        "scripts/test_verify_research_alpha_owner_reads.py",
+        "scripts/test_build_research_alpha_owner_export.py"
+      ],
+      "tests": [
+        "scripts/test_verify_research_alpha_owner_reads.py",
+        "scripts/test_build_research_alpha_owner_export.py",
+        "scripts/test_evolution_research_owner_readback.py",
+        "services/research/tests/test_research_orchestrator_http_service.py"
+      ]
+    },
+    {
+      "criterion": 7,
+      "summary": "No existing test was modified, weakened, or deleted; only new test functions were appended to scripts/test_build_research_alpha_owner_export.py.",
+      "files": [
+        "scripts/test_build_research_alpha_owner_export.py"
+      ],
+      "tests": []
+    }
+  ],
+  "changed_test_justifications": [],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_schedules": 0,
+    "new_daemons": 0,
+    "new_tables": 0,
+    "new_migrations": 0,
+    "new_persistent_writers": 0,
+    "cadence": "unchanged (read-only/offline export reducer, verifier, and pytest suites)",
+    "hosted_count_and_bytes": "unchanged",
+    "growth_per_day": "0 bytes/day",
+    "cap": "unchanged",
+    "cleanup": "unchanged",
+    "manifest_sync_required": false
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_verify_research_alpha_owner_reads.py",
+      "exit_code": 0,
+      "summary": "83 passed, 2 warnings in 7.48s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_build_research_alpha_owner_export.py",
+      "exit_code": 0,
+      "summary": "125 passed, 15 warnings in 70.88s (0:01:10)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_evolution_research_owner_readback.py",
+      "exit_code": 0,
+      "summary": "87 passed in 62.02s (0:01:02)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py -k \"legacy_unstamped_parent or independent_totals\"",
+      "exit_code": 0,
+      "summary": "2 passed, 47 deselected, 27 warnings in 2.55s"
+    }
+  ],
+  "hosted_acceptance_note": "Deferred to the later operator acceptance task after deploy. No VM or SSH access was used and no operator keys were read in this task; functional evidence only.",
+  "residual_findings": []
+}
