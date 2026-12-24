@@ -581,3 +581,160 @@ def test_oversized_registration_trace_fails_without_partial_results():
     demand = {"status": "open", "demand_id": "rd", "tenant_id": TENANT, "persona_id": PERSONA["persona_id"],
               "discovery": {"template_search": {"attempts": attempts}}}
     assert _registration_trace(PERSONA, [demand], []) == {"error": "registration_trace_limit"}
+
+
+def _registry_ticket_spec(
+    strategy_id: str,
+    registry_id: str,
+    *,
+    title: str,
+    hypothesis: str,
+    metadata: dict,
+    venues=("NYSE",),
+    asset_classes=("futures",),
+    cadence="intraday",
+    risk_profile="high",
+) -> dict:
+    spec = {
+        "strategy_id": strategy_id,
+        "title": title,
+        "hypothesis": hypothesis,
+        "market_scope": {"symbols": ["2330"], "venues": list(venues), "asset_classes": list(asset_classes),
+                         "frequency": "daily"},
+        "data_dependencies": [{"ref": "ohlcv", "kind": "dataset"}],
+        "execution_profile": {"signal_schema_version": "research-signal-v1", "quantity_type": "PERCENT_PORTFOLIO",
+                              "execution_mode_hint": "paper", "rebalance_cadence": cadence},
+        "governance": {"approval_required": True, "risk_profile": risk_profile},
+        "provenance": {"source_kind": "workflow", "source_refs": ["src-note"], "created_at": "2026-06-09T00:00:00Z"},
+        "citation_bundle": {"evidence_refs": [{"ref_id": "evref-1"}]},
+    }
+    return {
+        "entry": {
+            "registry_id": registry_id,
+            "strategy_id": strategy_id,
+            "artifact_state": "draft",
+            "artifact_type": "strategy_spec",
+            "metadata": {**metadata, "strategy_spec": spec},
+            "lineage": {},
+        },
+        "deployment_stage": None,
+    }
+
+
+def test_match_requests_spec_declared_family_not_crowded_out_by_title_words(tmp_path):
+    world = World(tmp_path, [])
+    world.registry_specs = [
+        _registry_ticket_spec(
+            "spec-crowd",
+            "reg-crowd",
+            title="Alpha Beta Carry Delta Equity Factor Gamma Hedge",
+            hypothesis="Additional nonfamily narrative words persist.",
+            metadata={"strategy_family": "momentum"},
+        )
+    ]
+    out = world.run()
+    assert out["status"] == "completed"
+    demand = only_demand(world)
+    last = demand["discovery"]["last_run"]
+    assert last["matched"] == 1
+    reqs = last["match_requests"]
+    assert len(reqs) == 1
+    assert reqs[0]["matched_object_type"] == "strategy_spec"
+    assert reqs[0]["matched_object_id"] == "spec-crowd"
+    assert 40 <= reqs[0]["score"] < 65
+    assert reqs[0]["families"] == ["momentum"]
+
+
+def test_match_requests_seed_declared_family_not_crowded_out_by_text_words(tmp_path):
+    crowded_seed = seed(
+        "seed-crowd",
+        family="momentum",
+        required=("ohlcv",),
+        hypothesis="Alpha beta carry delta equity factor gamma hedge persists.",
+        feature_hints=["alpha", "beta", "carry"],
+        confidence=0.45,
+        market_scope=["NYSE"],
+        asset_class=["futures"],
+        holding_period="intraday",
+        backend_hint=None,
+        risk_notes=["high"],
+    )
+    world = World(tmp_path, [crowded_seed])
+    out = world.run()
+    assert out["status"] == "completed"
+    last = only_demand(world)["discovery"]["last_run"]
+    assert last["matched"] == 1
+    reqs = last["match_requests"]
+    assert len(reqs) == 1
+    assert reqs[0]["matched_object_type"] == "strategy_spec_seed"
+    assert reqs[0]["matched_object_id"] == "seed-crowd"
+    assert 40 <= reqs[0]["score"] < 70
+    assert reqs[0]["families"] == ["momentum"]
+
+
+def test_match_requests_without_declared_family_stays_empty_for_spec_and_seed(tmp_path):
+    undeclared_seed = seed(
+        "seed-undeclared",
+        required=("ohlcv",),
+        hypothesis="Alpha beta momentum carry delta equity factor gamma persists.",
+        feature_hints=["momentum", "alpha"],
+        confidence=0.45,
+        market_scope=["NYSE"],
+        asset_class=["futures"],
+        holding_period="intraday",
+        backend_hint=None,
+        risk_notes=["high"],
+        metadata={
+            "source_license_scope": "open",
+            "access_scope": ["research", "strategy_seed"],
+            "entitlement_tags": [],
+            "source_status": "active",
+            "execution_route": "none",
+            "data_backfill_available": False,
+        },
+    )
+    world = World(tmp_path, [undeclared_seed])
+    world.registry_specs = [
+        _registry_ticket_spec(
+            "spec-undeclared",
+            "reg-undeclared",
+            title="Alpha Beta Momentum Carry Delta Equity Factor Gamma",
+            hypothesis="Momentum persists over time.",
+            metadata={},
+        )
+    ]
+    out = world.run()
+    assert out["status"] == "completed"
+    last = only_demand(world)["discovery"]["last_run"]
+    assert last["matched"] == 2
+    reqs = last["match_requests"]
+    assert len(reqs) == 2
+    assert {r["matched_object_id"] for r in reqs} == {"seed-undeclared", "spec-undeclared"}
+    for req in reqs:
+        assert req["families"] == []
+
+
+def test_match_requests_declared_family_preserved_when_family_score_is_zero(tmp_path):
+    world = World(tmp_path, [])
+    world.registry_specs = [
+        _registry_ticket_spec(
+            "spec-carry",
+            "reg-carry",
+            title="TWSE Rotation Strategy",
+            hypothesis="Cross asset carry persists.",
+            metadata={"strategy_family": "carry"},
+            venues=("TWSE",),
+            asset_classes=("equity",),
+            cadence="swing",
+            risk_profile="high",
+        )
+    ]
+    out = world.run()
+    assert out["status"] == "completed"
+    last = only_demand(world)["discovery"]["last_run"]
+    assert last["matched"] == 1
+    reqs = last["match_requests"]
+    assert len(reqs) == 1
+    assert reqs[0]["matched_object_id"] == "spec-carry"
+    assert 40 <= reqs[0]["score"] < 65
+    assert reqs[0]["families"] == ["carry"]

@@ -461,9 +461,15 @@ class PoolAutonomyCycle:
         for m in matches:
             if (m.get("recommended_action") or {}).get("type") != "create_research_ticket" or not m.get("match_id"):
                 continue
-            families = sorted({tok.strip().lower() for f in m.get("matched_fields") or []
-                               if isinstance(f, Mapping) and f.get("field") == "strategy_family"
-                               for tok in str(f.get("strategy_value") or "").split(",") if tok.strip()})
+            meta = m.get("metadata")
+            raw_families = meta.get("declared_strategy_families") if isinstance(meta, Mapping) else None
+            if isinstance(raw_families, str):
+                items: Any = (raw_families,)
+            elif isinstance(raw_families, (list, tuple, set)):
+                items = raw_families
+            else:
+                items = ()
+            families = sorted({item.strip().lower() for item in items if isinstance(item, str) and item.strip()})
             out.append({"match_id": m["match_id"], "matched_object_type": m.get("matched_object_type"),
                         "matched_object_id": m.get("matched_object_id"), "score": m.get("score"),
                         "families": families[:8]})
@@ -1063,7 +1069,8 @@ class HttpPoolCyclePorts(PoolPublishPort):
     # Only what ``persona_strategy_discovery`` reads from a StrategySpec (``_candidate_from_strategy_spec``
     # and the demand pre-filter), plus the registry id and lineage the cycle has always carried.
     SCORER_SPEC_KEYS = frozenset({
-        "strategy_id", "id", "spec_version_id", "title", "name", "hypothesis", "strategy_family", "source_kind",
+        "strategy_id", "id", "spec_version_id", "title", "name", "hypothesis", "strategy_family",
+        "strategy_families", "family", "source_kind",
         "market_scope", "execution_profile", "governance", "provenance", "citation_bundle", "evidence_refs",
         "derived_from_source_refs", "source_refs", "data_dependencies", "lifecycle_state", "status", "allowed_use",
         "metadata", "mechanism", "mechanism_status", "mechanism_support", "negative_memory_match",
