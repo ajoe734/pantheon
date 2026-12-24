@@ -3583,3 +3583,148 @@ def test_dev_plan_editable_still_refuses_reassigned_recovery(sandbox):
     pre_dispatch = row("editable", generation=4, worker_recovery=deepcopy(REASSIGNED_POINTER))
     journal = sandbox(pre_dispatch)
     refused(journal, {"next": "note"})
+
+
+# ---------------------------------------------------------------------------
+# unavailable-owner-closeout-hosted-wait
+# ---------------------------------------------------------------------------
+
+def no_hosted_duty(task):
+    task["artifacts"] = [a for a in task["artifacts"] if not a.startswith("acceptance/")]
+
+
+def test_unavailable_owner_without_hosted_obligation_is_closed(sandbox, monkeypatch, tmp_path):
+    card = paused_card(sandbox, monkeypatch, tmp_path, prepare=no_hosted_duty)
+    assert card.cycle()
+    board = saved_board(card)
+    item = board["tasks"][0]
+    assert item["status"] == "review_approved" and not item.get("waiting_for")
+    assert "hosted" not in item["completion_tracks"] and not board.get("blockers")
+    for _ in range(3):
+        assert not card.cycle()
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "reconcile_merged_done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    archived = api.load_archived_snapshot("prior")["task"]
+    assert archived["status"] == "done" and not saved_board(card)["tasks"]
+    assert {k: archived.get(k) for k in FROZEN} == {k: card.task.get(k) for k in FROZEN}
+
+
+def superseded_wait_card(sandbox, monkeypatch, tmp_path, *, edit=None, prepare=no_hosted_duty):
+    """A card exactly as the former unconditional external_wait left it on the board."""
+    card = paused_card(sandbox, monkeypatch, tmp_path, prepare=prepare)
+    stamp = "2026-12-24T17:37:43Z"
+    merge = card.task["integration_receipt"]["merge_commit_sha"]
+    message = (f"Landed {merge} with independent approval; Codex unavailable "
+               "(terminal_quota:codex). Awaiting hosted acceptance before closeout.")
+    with transaction() as (board, _):
+        task = board["tasks"][0]
+        task["unavailable_owner_closeout"] = dict(
+            owner="Codex", head_sha=task["review_binding"]["head_sha"], merge_commit_sha=merge,
+            reason="terminal_quota:codex", recorded_at=stamp)
+        task["completion_tracks"] = {
+            "functional": dict(status="done", evidence=["merge:" + merge],
+                               updated_at=stamp, updated_by="Orchestrator"),
+            "hosted": dict(status="external_wait", updated_at=stamp, updated_by="Orchestrator")}
+        task.update(status="blocked", waiting_for="Human/Ops", next=message)
+        api.mark_handoffs_done(board, "prior")
+        board["blockers"] = [dict(
+            task_id="prior", owner="Codex", waiting_for="Human/Ops", status="open",
+            kind="external", blocker_kind="external", message=message, created_at=stamp,
+            task_generation=api.task_assignment_generation(task))]
+        if edit:
+            edit(board)
+        api.sync_all(board, refresh_views=False)
+    card.task = saved_board(card)["tasks"][0]
+    return card
+
+
+def test_superseded_wait_is_released_and_closed(sandbox, monkeypatch, tmp_path):
+    card = superseded_wait_card(sandbox, monkeypatch, tmp_path)
+    assert card.cycle()
+    board = saved_board(card)
+    item = board["tasks"][0]
+    assert item["status"] == "review_approved" and not item.get("waiting_for")
+    assert "hosted" not in item["completion_tracks"]
+    assert all(b["status"] == "resolved" for b in board["blockers"])
+    for _ in range(3):
+        assert not card.cycle()
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "reconcile_merged_done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    archived = api.load_archived_snapshot("prior")["task"]
+    assert archived["status"] == "done" and not saved_board(card)["tasks"]
+    assert {k: archived.get(k) for k in FROZEN} == {k: card.task.get(k) for k in FROZEN}
+
+
+def _hosted_field(**fields):
+    return lambda board: board["tasks"][0]["completion_tracks"]["hosted"].update(fields)
+
+
+@pytest.mark.parametrize("edit", [
+    _hosted_field(required_probes=["probe:round-trip"]),
+    _hosted_field(message="deploy still outstanding"),
+    _hosted_field(updated_by="Human/Ops"),
+    _hosted_field(updated_at="2026-12-24T18:00:00Z"),
+    lambda board: board["tasks"][0]["artifacts"].append("acceptance/probes/round-trip"),
+    lambda board: board["tasks"][0]["artifacts"].append("acceptance/probes"),
+    lambda board: board["tasks"][0].update(manual_hold=True),
+    lambda board: board["tasks"][0].update(next="Human/Ops is checking this"),
+    lambda board: board["tasks"][0].update(waiting_for="Antigravity"),
+    lambda board: board["blockers"][0].update(message="operator hold"),
+    lambda board: board["blockers"][0].update(requested_artifacts=["src/x.py"]),
+    lambda board: board["blockers"].append(dict(board["blockers"][0], message="second")),
+], ids=["required_probes", "tracked", "other_writer", "later_update", "probe", "probe_dir",
+        "manual_hold", "next", "waiting_for", "blocker_text", "scope_request", "second_blocker"])
+def test_other_waits_are_never_released(sandbox, monkeypatch, tmp_path, edit):
+    card = superseded_wait_card(sandbox, monkeypatch, tmp_path, edit=edit)
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+
+@pytest.mark.parametrize("declared,artifacts,missing", [
+    ({"status": "pending"}, [], True),
+    ({"status": "pending", "required_probes": ["probe:round-trip"]}, [], False),
+    (None, ["acceptance/probes/round-trip"], False),
+    (None, ["pantheon:acceptance/probes"], True),
+])
+def test_declared_hosted_obligation_keeps_waiting(
+        sandbox, monkeypatch, tmp_path, declared, artifacts, missing):
+    def declare(task):
+        no_hosted_duty(task)
+        task["artifacts"] += artifacts
+        if declared:
+            task["completion_tracks"] = {"hosted": deepcopy(declared)}
+
+    card = paused_card(sandbox, monkeypatch, tmp_path, prepare=declare)
+    # The owner's own `done` owes the same proof for a declared track.
+    if declared:
+        with pytest.raises(SystemExit, match="declared hosted completion"):
+            api.validate_hosted_completion(card.task)
+    assert card.cycle()
+    item = saved_board(card)["tasks"][0]
+    assert item["status"] == "blocked" and item["waiting_for"] == "Human/Ops"
+    hosted = item["completion_tracks"]["hosted"]
+    assert hosted["status"] == "external_wait"
+    assert hosted.get("required_probes") == (declared or {}).get("required_probes")
+    assert ("Missing completion_tracks.hosted.required_probes" in item["next"]) is missing
+    # A new wait is never mistaken for a superseded one.
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and closeout.route(item) != "reconcile_merged_done"
+    assert store.load_snapshot(card.journal) == before
+
+
+def test_installed_adapter_closes_superseded_wait(sandbox, monkeypatch, tmp_path):
+    card = superseded_wait_card(sandbox, monkeypatch, tmp_path)
+    assert card.cycle()
+    manager(monkeypatch)
+    import merged_recovery
+
+    result = merged_recovery.poll_taskstore(
+        config(tmp_path), api.load_state(), {"workers": {}}, lambda: None)
+    assert result["prior"]["status"] == "done", result

@@ -125,6 +125,50 @@ def test_real_recorded_index_and_breadth_rows_fail_closed_with_recorded_reasons(
     assert all("registration" not in a for a in result["axes"])
 
 
+def _write_observations_store(root: Path, observations) -> None:
+    """Persist governed observations in real normalized JSONL layout under ``root``."""
+    import json
+
+    by_dataset_day: dict[tuple[str, str], dict[str, dict]] = {}
+    for obs in observations:
+        dataset = obs["dataset"]
+        day = obs["event_time"]
+        entity = obs["entity"]
+        bucket = by_dataset_day.setdefault((dataset, day), {})
+        if dataset == "tw_index_daily":
+            row = bucket.setdefault(entity, {
+                "dataset": dataset, "date": day, "series_id": entity,
+                "available_time": obs["available_time"], "ingest_time": obs["ingest_time"],
+            })
+            row[obs["field"]] = obs["value"]
+        elif dataset == "tw_market_breadth_daily":
+            row = bucket.setdefault("TW", {
+                "dataset": dataset, "date": day,
+                "available_time": obs["available_time"], "ingest_time": obs["ingest_time"],
+            })
+            row[obs["field"]] = obs["value"]
+        else:
+            raise ValueError(f"unsupported dataset in fixture writer: {dataset}")
+    for (dataset, day), rows in sorted(by_dataset_day.items()):
+        part = root / "normalized" / dataset / f"date={day}"
+        part.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps({
+                "source_id": "tw-twse-mi-index",
+                "dataset": dataset,
+                "metadata": {
+                    "dataset": dataset,
+                    "normalized_dataset": dataset,
+                    "available_time": row["available_time"],
+                    "ingest_time": row["ingest_time"],
+                    "normalized_row": row,
+                },
+            }, ensure_ascii=False)
+            for row in rows.values()
+        ]
+        (part / "rows.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def test_fit_request_registers_models_through_the_registry_owner(research, monkeypatch, tmp_path):
     """Route -> run executor -> registry calls, over synthetic observations (protocol test only)."""
     module, client = research
@@ -133,9 +177,7 @@ def test_fit_request_registers_models_through_the_registry_owner(research, monke
     monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(root))
     monkeypatch.setenv("RESEARCH_REGIME_TRUSTED_NOW", "2030-01-01T00:00:00+00:00")
     observations, _, _ = synthetic_observations(1400, seed=9, with_chip=False, with_macro=False)
-    import services.research.regime.features as features
-
-    monkeypatch.setattr(features, "load_governed_observations", lambda r: (observations, {"synthetic": True}))
+    _write_observations_store(root, observations)
     registry = FakeRegistry()
     seen = []
 
@@ -658,3 +700,369 @@ def test_real_pool_cycle_ports_drive_fastapi_route_to_candidate_pending_approval
         assert res["act"]["regime_fit"]["last_run_id"] == run_id
     assert _store_snapshot(module) == before
     assert len(module.store.list_runs()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Child-process isolation, failure handling, serialization, and cancellation
+# (REGIME-FIT-CHILD-PROCESS-20261224)
+# ---------------------------------------------------------------------------
+
+
+def _join_worker(run_id: str, timeout: float = 120.0) -> None:
+    for worker in threading.enumerate():
+        if worker.name == f"retrain-executor-{run_id}":
+            worker.join(timeout)
+            assert not worker.is_alive(), f"worker for {run_id} did not terminate"
+
+
+def _seed_regime_fit_run(module, run_id: str = "rrun-fit-1", tenant_id: str = TENANT, market: str = "TW"):
+    params = {"action_type": "regime_classifier_fit", "tenant_id": tenant_id, "market": market}
+    module.store.put_task({"task_id": run_id, "status": "running", "tenant_id": tenant_id})
+    module.store.put_run({
+        "id": run_id, "run_id": run_id, "task_id": run_id, "tenant_id": tenant_id,
+        "adapter": "regime_classifier_fit", "status": "queued", "paper_only": True,
+        "created_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:00:00Z",
+        "parameters": params, "events": [],
+    })
+    return run_id, params
+
+
+def test_regime_fit_runs_in_child_process_without_importing_training_libraries(tmp_path):
+    """Run _execute_regime_fit in a fresh parent interpreter with zero pre-loaded training libs."""
+    import json
+    import subprocess
+
+    store_root = tmp_path / "store"
+    _, decision_time = _write_taiex_store(store_root, n=3650, seed=0, stay=0.992)
+    repo_root = str(Path(__file__).resolve().parents[3])
+    script = (
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"os.environ['RESEARCH_ORCHESTRATOR_EVENT_STORE_BOOTSTRAP'] = '0'\n"
+        f"os.environ['RESEARCH_ORCHESTRATOR_DATA_DIR'] = {str(tmp_path / 'research')!r}\n"
+        f"os.environ['RESEARCH_REGIME_STORE_ROOT'] = {str(store_root)!r}\n"
+        f"os.environ['RESEARCH_REGIME_TRUSTED_NOW'] = {decision_time!r}\n"
+        f"os.environ['REGISTRY_STORE_BACKEND'] = 'memory'\n"
+        "def rss_bytes():\n"
+        "    pages = int(Path('/proc/self/statm').read_text().split()[1])\n"
+        "    return pages * os.sysconf('SC_PAGE_SIZE')\n"
+        "import services.research.main as m\n"
+        "from services.research import template_search_process as launcher\n"
+        "launched = []\n"
+        "orig_launch = launcher.launch_module\n"
+        "def watch(module, request, *, timeout=None):\n"
+        "    launched.append(module)\n"
+        "    return orig_launch(module, request, timeout=timeout)\n"
+        "launcher.launch_module = watch\n"
+        "reg_entries = {}\n"
+        "reg_seq = [0]\n"
+        "def fake_call(**kw):\n"
+        "    if kw['method'] == 'GET':\n"
+        "        sid = kw['url'].split('/strategies/')[1].split('/entries')[0]\n"
+        "        return [{'entry': e} for e in reg_entries.values() if e['strategy_id'] == sid]\n"
+        "    if kw['url'].endswith('/api/registry/entries'):\n"
+        "        reg_seq[0] += 1\n"
+        "        rid = f'reg-{reg_seq[0]}'\n"
+        "        e = {**kw['body'], 'registry_id': rid, 'owner_tenant': kw['tenant_id']}\n"
+        "        reg_entries[rid] = e\n"
+        "        return {'entry': e}\n"
+        "    rid = kw['url'].split('/entries/')[1].split('/advance')[0]\n"
+        "    reg_entries[rid]['artifact_state'] = kw['body']['target_state']\n"
+        "    return {'entry': reg_entries[rid]}\n"
+        "m._retrain_call = fake_call\n"
+        "m.store.put_task({'task_id': 'rrun-iso', 'status': 'running', 'tenant_id': 'tenant-a'})\n"
+        "m.store.put_run({\n"
+        "    'id': 'rrun-iso', 'run_id': 'rrun-iso', 'task_id': 'rrun-iso', 'tenant_id': 'tenant-a',\n"
+        "    'adapter': 'regime_classifier_fit', 'status': 'queued', 'paper_only': True,\n"
+        "    'created_at': '2026-12-24T10:00:00Z', 'updated_at': '2026-12-24T10:00:00Z',\n"
+        "    'parameters': {'action_type': 'regime_classifier_fit', 'tenant_id': 'tenant-a', 'market': 'TW'},\n"
+        "    'events': [],\n"
+        "})\n"
+        "before = rss_bytes()\n"
+        "outcome = None\n"
+        "try:\n"
+        "    m._execute_regime_fit('rrun-iso', m.get_run('rrun-iso')['parameters'])\n"
+        "except m._RetrainFinished as done:\n"
+        "    outcome = (done.outcome, done.reason)\n"
+        "after = rss_bytes()\n"
+        "forbidden = {\n"
+        "    'numpy', 'pandas', 'scipy', 'statsmodels', 'sklearn', 'ruptures',\n"
+        "    'pantheon_vendor_jumpmodels', 'vectorbt',\n"
+        "    'services.research.regime.features', 'services.research.regime.models',\n"
+        "    'services.research.regime.validation',\n"
+        "}\n"
+        "found = sorted(mod for mod in sys.modules if mod in forbidden or mod.split('.')[0] in forbidden)\n"
+        "run = m.get_run('rrun-iso')\n"
+        "print(json.dumps({\n"
+        "    'outcome': outcome,\n"
+        "    'rss_before': before,\n"
+        "    'rss_after': after,\n"
+        "    'rss_delta': after - before,\n"
+        "    'child_peak_rss_bytes': run['regime_fit'].get('child_peak_rss_bytes'),\n"
+        "    'forbidden': found,\n"
+        "    'launched': launched,\n"
+        "    'registered': len(reg_entries),\n"
+        "    'status': run['regime_fit']['status'],\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["outcome"] == ["regime_fit_completed", "candidates_only"], data
+    assert data["status"] == "completed" and data["registered"] == 2
+    assert data["child_peak_rss_bytes"] and data["child_peak_rss_bytes"] > 0
+    assert data["forbidden"] == [], data["forbidden"]
+    assert data["launched"] == ["services.research.regime.fit_process"]
+    assert data["rss_delta"] <= 32 * 1024**2, data
+
+
+def test_regime_fit_registry_rejection_preserves_outcome_and_reason(research, monkeypatch, tmp_path):
+    module, client = research
+    store_root = tmp_path / "store"
+    _, decision_time = _write_taiex_store(store_root, n=3650, seed=0, stay=0.992)
+    monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(store_root))
+    monkeypatch.setenv("RESEARCH_REGIME_TRUSTED_NOW", decision_time)
+
+    def reject(**kw):
+        if kw["method"] == "GET":
+            return []
+        raise module._OwnerRejection(400, "duplicate_model_artifact")
+
+    monkeypatch.setattr(module, "_retrain_call", reject)
+    resp = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+    assert resp.status_code == 202
+    run = _wait(module, resp.json()["run_id"])
+    assert run["status"] == "completed"
+    assert run["outcome"] == "registry_rejected"
+    assert run["outcome_reason"] == "HTTP 400: duplicate_model_artifact"
+    assert "regime_fit" not in run
+
+
+def install_regime_fit_child_fixtures():
+    """Loaded by sitecustomize.py only inside disposable child-failure test interpreters."""
+    import json as _json
+    import os
+    import signal
+
+    mode = os.environ["REGIME_FIT_TEST_MODE"]
+    if mode == "timeout":
+        time.sleep(60)
+    if mode == "crash":
+        print(os.environ.get("REGIME_FIT_TEST_SECRET", ""), file=sys.stderr, flush=True)
+        os._exit(7)
+    if mode == "signal":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "no_result":
+        os._exit(0)
+    if mode == "invalid_result":
+        req = _json.load(sys.stdin)
+        Path(req["result_path"]).write_text("{not-valid-json", encoding="utf-8")
+        os._exit(0)
+    if mode == "body_error":
+        import services.research.regime.features as features
+
+        def boom(_store_root):
+            raise RuntimeError("corrupt_partition")
+
+        features.load_governed_observations = boom
+
+
+@pytest.mark.parametrize("mode,expected_code", [
+    ("crash", "child_exit:7"),
+    ("signal", "child_signal:9"),
+    ("timeout", "child_timeout"),
+    ("no_result", "child_result_missing"),
+    ("invalid_result", "child_result_invalid"),
+    ("body_error", "RuntimeError:corrupt_partition"),
+    ("start_failed", "child_start_failed"),
+])
+def test_regime_fit_child_failures_end_run_failed_with_readable_reason(
+        research, monkeypatch, tmp_path, capfd, mode, expected_code):
+    import os
+    import signal
+    import subprocess
+    from services.research.regime import fit_process
+
+    module, _ = research
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(store_root))
+    monkeypatch.setenv("REGIME_FIT_TEST_MODE", mode)
+    monkeypatch.setenv("REGIME_FIT_TEST_SECRET", "super-secret-fit-token")
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(
+        "try:\n"
+        "    from services.research.tests.test_regime_research_route import install_regime_fit_child_fixtures\n"
+        "    install_regime_fit_child_fixtures()\n"
+        "except BaseException:\n"
+        "    import os\n"
+        "    os._exit(79)\n",
+        encoding="utf-8",
+    )
+    repo_root = str(Path(__file__).resolve().parents[3])
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(site_dir), repo_root]))
+    if mode == "timeout":
+        monkeypatch.setattr(fit_process, "TIMEOUT_SECONDS", 0.2)
+    if mode == "start_failed":
+        def fail_spawn(*args, **kwargs):
+            raise OSError("cannot exec python")
+
+        monkeypatch.setattr(subprocess, "run", fail_spawn)
+
+    spawned = []
+    real_popen = subprocess.Popen
+
+    def watch_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    if mode != "start_failed":
+        monkeypatch.setattr(subprocess, "Popen", watch_popen)
+
+    run_id, params = _seed_regime_fit_run(module, run_id=f"rrun-fail-{mode}")
+    module._trigger_retrain_execution(run_id, params)
+    _join_worker(run_id, timeout=30.0)
+
+    run = module.get_run(run_id)
+    assert run["status"] == "failed"
+    assert module.store.get_task(run_id)["status"] == "failed"
+    assert run["failed_step"] == "regime_fit"
+    assert run["rejection"]["detail"] == f"regime_fit_unavailable:{expected_code}"
+    assert "super-secret-fit-token" not in capfd.readouterr().err + str(run)
+    if mode != "start_failed":
+        assert len(spawned) == 1 and spawned[0].returncode is not None
+        if mode == "timeout":
+            assert spawned[0].returncode == -signal.SIGKILL
+
+
+def test_regime_fit_and_template_search_never_overlap_and_cancellation_stays_canceled(
+        research, monkeypatch, tmp_path):
+    module, _ = research
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(store_root))
+    _fail_if_registry_called(module, monkeypatch)
+
+    # 1. Fit and template search never overlap on _template_search_slot.
+    events = []
+    lock = threading.Lock()
+    active = [0]
+    overlap = [False]
+    fit_entered = threading.Event()
+    fit_release = threading.Event()
+
+    def fake_launch_fit(request):
+        with lock:
+            active[0] += 1
+            if active[0] > 1:
+                overlap[0] = True
+            events.append("fit_start")
+        fit_entered.set()
+        assert fit_release.wait(10.0)
+        with lock:
+            events.append("fit_end")
+            active[0] -= 1
+        return {
+            "status": "ok",
+            "summary": {
+                "market": "TW", "decision_time": "2026-12-24T10:00:00Z",
+                "paper_only": True, "no_language_model": True,
+                "status": "unavailable", "axes": [], "approved": [],
+                "config": {}, "proposals": [],
+            },
+            "prepared": [],
+            "data_notes": {},
+            "child_peak_rss_bytes": 1024,
+        }, None
+
+    def fake_launch_search(request):
+        with lock:
+            active[0] += 1
+            if active[0] > 1:
+                overlap[0] = True
+            events.append("search_start")
+            time.sleep(0.05)
+            events.append("search_end")
+            active[0] -= 1
+        return "child_exit:1"
+
+    monkeypatch.setattr(module, "_launch_regime_fit", fake_launch_fit)
+    monkeypatch.setattr(module, "_launch_template_search", fake_launch_search)
+
+    demand = module.research_demand_store.open(TENANT, {
+        "persona_id": "p-slot", "mandate": "TW equity", "missing_datasets": [],
+        "tried_families": [], "short_measure": "effective_bets", "pool_version": 0,
+    })
+    s_params = {"action_type": "template_search", "tenant_id": TENANT,
+                "persona_id": "p-slot", "demand_id": demand["demand_id"]}
+    module.store.put_task({"task_id": "rrun-search-slot", "status": "running", "tenant_id": TENANT})
+    module.store.put_run({
+        "id": "rrun-search-slot", "run_id": "rrun-search-slot", "task_id": "rrun-search-slot",
+        "tenant_id": TENANT, "adapter": "template_demand_gate", "status": "queued",
+        "created_at": "2026-12-24T10:00:00Z", "parameters": s_params, "events": [],
+    })
+    fit_id, fit_params = _seed_regime_fit_run(module, run_id="rrun-fit-slot")
+    module._trigger_retrain_execution(fit_id, fit_params)
+    assert fit_entered.wait(5.0)
+    module._trigger_retrain_execution("rrun-search-slot", s_params)
+    time.sleep(0.2)
+    assert module.get_run("rrun-search-slot")["status"] == "queued"
+    fit_release.set()
+    _join_worker(fit_id, 30.0)
+    _join_worker("rrun-search-slot", 30.0)
+    assert not overlap[0]
+    assert events == ["fit_start", "fit_end", "search_start", "search_end"]
+
+    # 2. Cancelling a queued fit while the slot is held starts no child and stays canceled.
+    spawned = []
+    monkeypatch.setattr(module, "_launch_regime_fit", lambda req: spawned.append(req) or (None, "child_exit:1"))
+    queued_id, queued_params = _seed_regime_fit_run(module, run_id="rrun-fit-wait-cancel")
+    assert module._template_search_slot.acquire(blocking=False)
+    try:
+        module._trigger_retrain_execution(queued_id, queued_params)
+        time.sleep(0.15)
+        module.cancel_run(queued_id)
+    finally:
+        module._template_search_slot.release()
+    _join_worker(queued_id, 30.0)
+    assert spawned == []
+    assert module.get_run(queued_id)["status"] == "canceled"
+
+    # 3. Cancelling an in-flight fit leaves the run canceled with zero registry writes.
+    inflight_entered = threading.Event()
+    inflight_release = threading.Event()
+
+    def slow_fit(req):
+        inflight_entered.set()
+        assert inflight_release.wait(10.0)
+        return {
+            "status": "ok",
+            "summary": {
+                "market": "TW", "decision_time": "2026-12-24T10:00:00Z",
+                "paper_only": True, "no_language_model": True,
+                "status": "unavailable", "axes": [], "approved": [],
+                "config": {}, "proposals": [],
+            },
+            "prepared": [{"axis_index": 0, "prepared": {"payload": {"strategy_id": "x"}}}],
+            "data_notes": {},
+            "child_peak_rss_bytes": 1024,
+        }, None
+
+    monkeypatch.setattr(module, "_launch_regime_fit", slow_fit)
+    inflight_id, inflight_params = _seed_regime_fit_run(module, run_id="rrun-fit-inflight-cancel")
+    module._trigger_retrain_execution(inflight_id, inflight_params)
+    assert inflight_entered.wait(5.0)
+    module.cancel_run(inflight_id)
+    inflight_release.set()
+    _join_worker(inflight_id, 30.0)
+    canceled_run = module.get_run(inflight_id)
+    assert canceled_run["status"] == "canceled"
+    assert "regime_fit" not in canceled_run

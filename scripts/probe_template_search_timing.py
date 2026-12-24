@@ -11,6 +11,7 @@ For each template_search run of the day it prints, in seconds:
   gate           one value per freshly evaluated attempt: the attempt's gate.timestamp minus the previous
                  attempt's gate.timestamp (the first attempt: minus run_at). Reused receipts take no gate time.
   gate_to_done   the last gate.timestamp -> the run's completed_at (or updated_at)
+  evaluations    the number of templates the run evaluated (reused receipts not counted), with its reason
 
 then the median and maximum gate seconds over the day. Exit 0 only when the median is at most 60 s, the
 maximum at most 150 s, at least one gate was measured, and every run that evaluated something new has gate
@@ -80,6 +81,9 @@ def audit(day, runs):
             errors.append({"gate_without_run_at": run_id})
         gates.extend(durations)
         rows.append({"run_id": run_id, "start_to_gate": seconds(run_at, created), "gate": durations,
+                     # The run's own counter; runs recorded without it show their measured gate times.
+                     "evaluations": result.get("templates_attempted", len(stamps)),
+                     "reason": result.get("reason"),
                      "gate_to_done": seconds(done, stamps[-1]) if stamps else None})
     if not rows:
         errors.append("no_template_search_runs")
