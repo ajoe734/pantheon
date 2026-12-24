@@ -481,7 +481,7 @@ def test_time_split_boundary_timezone_and_unknown(probe):
     assert (split["at_or_before"]["case_files"], split["after"]["case_files"],
             split["unknown"]["case_files"]) == (1, 1, 4)
     assert split["unknown"]["relevant"] == 4
-    # Meeting reads carry no composed_at today: unknown, never inferred from the meeting.
+    # A meeting read without composed_at stays unknown, never inferred from the meeting.
     meeting = {"status": "ok", "items": GOOD, "truncated": False, "question": case("x")["groups"]["evidence"]["question"]}
     report = _split(probe, [case("p1"), case("p2")], meeting=meeting)
     assert report["diagnostics"]["time_split"]["unknown"]["case_files"] == 3

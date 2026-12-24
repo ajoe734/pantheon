@@ -899,6 +899,38 @@ def test_probe_judges_the_real_meeting_shape_and_no_question_reason():
     assert probe._judge(found[0])["verdict"] == "no_question"
 
 
+@pytest.mark.parametrize("composed_at,group", [
+    ("2026-12-22T04:51:34Z", "after"),
+    ("2026-12-22T04:51:33Z", "at_or_before"),
+    ("2026-12-22T04:51:32Z", "at_or_before"),
+    (None, "unknown"),
+])
+def test_probe_time_split_reads_the_case_file_time_from_the_real_meeting_shape(composed_at, group):
+    from services.control_plane.bff.meetings.client import shape_meeting_detail
+    probe = _load_probe()
+    case = _question_case_file()
+    if composed_at is None:
+        del case["composed_at"]
+    else:
+        case["composed_at"] = composed_at
+    # Meeting times are all after the cut: none of them may stand in for the case file's own time.
+    later = "2026-12-23T00:00:00Z"
+    detail = shape_meeting_detail(
+        {"meeting_id": "mtg-1", "case_file": case, "created_at": later, "scheduled_at": later,
+         "started_at": later, "updated_at": later},
+        is_operator=True, caller_user_id="op", snapshot_at=later)
+    assert detail["evidence_search"]["composed_at"] == composed_at
+    responses = {"/bff/meetings?page_size=50": {"items": [{"meeting_id": "mtg-1"}]},
+                 "/bff/meetings/mtg-1": {"data": detail},
+                 "/bff/ooda/packets?page_size=100": {"items": []}}
+    report = probe.run(responses.__getitem__, probe._parse_instant(probe.FIXED_AFTER))
+    split = report["diagnostics"]["time_split"]
+    assert {name: split[name]["case_files"] for name in ("after", "at_or_before", "unknown")} == {
+        **dict.fromkeys(("after", "at_or_before", "unknown"), 0), group: 1}
+    # The split is diagnostic only: the cumulative verdict does not depend on the cut.
+    assert report["passed"] and report["relevant"] == 1
+
+
 @pytest.mark.parametrize("source", ["daily_cycle", "meeting"])
 @pytest.mark.parametrize("outcome,status,count,reason", [
     ("hits", "ok", 3, None),

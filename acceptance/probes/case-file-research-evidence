@@ -29,10 +29,10 @@ it; unset or blank keeps FIXED_AFTER. run() called without a cut adds no split. 
 case files, their verdicts and ``search_http_5xx`` counts, grouped by the case file's own ``composed_at`` as
 ``after`` (later than the cut), ``at_or_before`` (the cut instant included) and ``unknown`` (missing, not text,
 no offset or unparseable; never counted as ``after``). ``composed_at`` is read back as projected, never inferred
-from meeting time. /bff/ooda/packets projects it; /bff/meetings/{id} ``evidence_search`` does not today, so meeting
-case files land in ``unknown`` until the BFF projects it. The split is diagnostic only: ``passed``, thresholds, the
-verdicts and the exit code stay those of the cumulative population, so an old failure is never filtered out. An
-invalid override exits 1.
+from meeting time. /bff/ooda/packets and /bff/meetings/{id} ``evidence_search`` both project it; a backend serving
+an older BFF omits it from meetings, and those case files land in ``unknown``. The split is diagnostic only:
+``passed``, thresholds, the verdicts and the exit code stay those of the cumulative population, so an old failure is
+never filtered out. An invalid override exits 1.
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
 Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no case file from the new composer
 exists yet).
