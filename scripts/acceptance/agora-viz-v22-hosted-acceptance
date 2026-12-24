@@ -4,7 +4,7 @@
 
 Runs scripts/verify_agora_viz_v22_hosted_acceptance.py against the deployed pair. Every run executes live read-only
 assertions (identity parity, CSP baseline, lazy bundle, Agora fail-closed routes, storage manifest) regardless of evidence. Exit 0 only for overall_status=accepted (delivery_states.accepted=yes),
-77 skipped (no real evidence document yet: acceptance is NOT claimed), 1 failed. Never mutates hosted state.
+77 skipped (no real evidence document yet, or evidence_for_other_release: acceptance is NOT claimed), 1 failed. Never mutates hosted state.
 """
 import os
 import sys
