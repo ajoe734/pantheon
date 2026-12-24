@@ -12206,7 +12206,7 @@ def reconcile_unavailable_approved_closeouts(
             root = worker_worktree_source_root(
                 config, repository_id=validate_task_repository_scope(config, task)
             )
-            rewrite_dev_closeout.verify_unavailable_closeout(api, config, task, root)
+            rewrite_dev_closeout.verify_unavailable_closeout(api, config, task, root, runtime=state)
             digest = api.task_mutation_cas_digest(task)
             with canonical_task_state_lock_file(
                 config_path(config, "status_file"), shared=False, nonblocking=False
@@ -12219,7 +12219,9 @@ def reconcile_unavailable_approved_closeouts(
                     or api.task_mutation_cas_digest(current) != digest
                 ):
                     continue
-                message = rewrite_dev_closeout.enter_acceptance(api, config, fresh, current, reason)
+                message = rewrite_dev_closeout.enter_acceptance(
+                    api, config, fresh, current, reason, runtime=state
+                )
                 timestamp = utc_now()
                 event = {
                     "event_id": "unavailable-owner-closeout-"

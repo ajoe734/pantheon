@@ -1,13 +1,18 @@
 """Dev closeout. Fetch immutable evidence before the write lock, then check the live assignment."""
+from collections.abc import Mapping
 from pathlib import Path
 import re
 
-from common import config_path
+from common import config_path, display_name_for, normalize_agent_id
 from rewrite import dev_plan as plan
 from rewrite.dev_plan import _require
 
 # Written only by enter_acceptance. It binds one landed delivery and its owner.
 UNAVAILABLE_OWNER = "unavailable_owner_closeout"
+_SETTLED_WORKERS = frozenset({"completed", "failed", "superseded"})
+_SETTLED_QUEUE = frozenset({
+    "completed", "done", "failed", "cancelled", "canceled", "superseded", "skipped", "expired",
+})
 
 
 def unavailable_owner_marker(task):
@@ -41,12 +46,233 @@ def route(task):
         return "reconcile_merged_done"
 
 
-def _unreserved(api, task, *, owner_unavailable=False, live=None):
+def _canonical_actor(api, live, value):
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    raw = value.strip()
+    agents = live.get("agents") if isinstance(live, Mapping) else None
+    if isinstance(agents, Mapping):
+        agent_id = normalize_agent_id(raw)
+        if agent_id and agent_id in agents:
+            return display_name_for(live, agent_id)
+        raw_cf = raw.casefold()
+        for aid, cfg in agents.items():
+            if str(aid).casefold() == raw_cf:
+                return display_name_for(live, aid)
+            if isinstance(cfg, Mapping):
+                for field in ("display_name", "name"):
+                    if str(cfg.get(field) or "").strip().casefold() == raw_cf:
+                        return display_name_for(live, aid)
+    return api.canonical_agent_name(raw)
+
+
+def _validate_worker_recovery(api, task) -> bool:
+    """Validate recovery pointer; allow a settled-epoch reassigned pointer only here.
+
+    Returns True only when the reassigned-recovery allowance was used, so
+    callers must enforce the full runtime holder fence before proceeding.
+    Global recovery predicates in ai_status and worker_recovery stay unchanged.
+    """
+    try:
+        api._dependency_contract_validate_worker_recovery(task["id"], task)
+    except api.DependencyContractBusy:
+        recovery = task.get(api.WORKER_RECOVERY_TASK_KEY)
+        if not isinstance(recovery, Mapping):
+            raise
+        status = recovery.get("status")
+        receipt_id = recovery.get("receipt_id")
+        if (not isinstance(status, str) or status.strip() != "reassigned"
+                or not isinstance(receipt_id, str) or not receipt_id.strip()):
+            raise
+        try:
+            current_gen = api.task_assignment_generation(task)
+        except (TypeError, ValueError, RuntimeError):
+            raise
+        task_gen = recovery.get("task_generation")
+        fence_gen = recovery.get("fence_generation")
+        repl_gen = recovery.get("replacement_generation")
+        if (type(current_gen) is not int or current_gen < 1
+                or any(type(v) is not int for v in (task_gen, fence_gen, repl_gen))
+                or not (1 <= task_gen <= fence_gen <= repl_gen == current_gen)):
+            raise
+        normalized_task = {
+            **task,
+            api.WORKER_RECOVERY_TASK_KEY: {**recovery, "status": "materialized"},
+        }
+        api._dependency_contract_validate_worker_recovery(task["id"], normalized_task)
+        return True
+    return False
+
+
+def _validate_unavailable_runtime_fence(api, live, runtime, task, *, reassigned_recovery=False):
+    """Prove no live worker, lease, reservation, or non-owner delivery holds the task."""
+    _require(isinstance(runtime, Mapping) and runtime.get("version") == 2,
+             "runtime admission snapshot unavailable")
+    key = task["id"]
+    owner_actor = _canonical_actor(api, live, task.get("owner"))
+    _require(bool(owner_actor), "missing owner identity for runtime fence")
+
+    def _records(value, label):
+        _require(isinstance(value, Mapping), f"runtime {label} is malformed")
+        for record_key, item in value.items():
+            _require(isinstance(item, Mapping), f"runtime {label} record is malformed")
+            yield record_key, item
+
+    workers = runtime.get("workers")
+    for _run_id, worker in _records(workers, "workers"):
+        status = str(worker.get("status") or "").strip()
+        if status in _SETTLED_WORKERS:
+            continue
+        worker_task_id = worker.get("task_id")
+        _require(isinstance(worker_task_id, str) and worker_task_id.strip(),
+                 "unattributable active worker")
+        _require(worker_task_id != key and worker.get("workspace_task_id") != key,
+                 f"active worker for {key}")
+
+    queue = runtime.get("queue")
+    _require(isinstance(queue, Mapping), "runtime queue is malformed")
+    queue_events = queue.get("events")
+    for _event_id, record in _records(queue_events, "queue.events"):
+        status = str(record.get("status") or "").strip()
+        if status in _SETTLED_QUEUE:
+            continue
+        intent = record.get("intent")
+        _require(isinstance(intent, Mapping), "runtime queue intent is malformed")
+        intent_task_id = intent.get("task_id")
+        _require(isinstance(intent_task_id, str) and intent_task_id.strip(),
+                 "unattributable queued intent")
+        bound = (
+            intent_task_id,
+            record.get("task_id"),
+            intent.get("workspace_task_id"),
+            record.get("workspace_task_id"),
+        )
+        if key not in bound:
+            continue
+        _require(status in {"queued", "pending"},
+                 "affected task has an in-flight dispatch event")
+        _require(intent_task_id == key and record.get("task_id", key) == key,
+                 "ambiguous queued delivery for task")
+        _require(all(record.get(f) in (None, "") for f in (
+            "lease_owner", "run_id", "lease_acquired_at", "lease_expires_at",
+        )), "affected task has a leased dispatch event")
+        raw_targets = [
+            v for v in (
+                intent.get("target_display_name"),
+                intent.get("target_agent"),
+                record.get("target_agent"),
+            )
+            if isinstance(v, str) and v.strip()
+        ]
+        _require(bool(raw_targets), "queued delivery missing target actor")
+        resolved_targets = [_canonical_actor(api, live, v) for v in raw_targets]
+        _require(all(t and t.casefold() == owner_actor.casefold() for t in resolved_targets),
+                 "queued delivery targets another actor")
+
+    worktrees = runtime.get("worker_worktrees", {})
+    _require(isinstance(worktrees, Mapping), "runtime worktree leases are malformed")
+    leases = worktrees.get("leases", {})
+    for workspace, lease in _records(leases, "worktree leases"):
+        if key not in (workspace, lease.get("task_id"), lease.get("workspace_task_id")):
+            continue
+        if reassigned_recovery:
+            _require(False, "affected task has a worktree lease")
+        _require(lease.get("task_id") == lease.get("workspace_task_id") == key
+                 and not lease.get("active") and lease.get("released", True) is True
+                 and lease.get("status", "released") == "released",
+                 "affected task has a worktree lease")
+        api._dependency_contract_inactive_worktree_lease(key, task, lease, queue_events)
+
+    supervisor = runtime.get("supervisor", {})
+    _require(isinstance(supervisor, Mapping), "runtime supervisor is malformed")
+    reservations = supervisor.get("runtime_phase_reservations", {})
+    for _name, reservation in _records(reservations, "phase reservations"):
+        _require(reservation.get("task_id") != key,
+                 "affected task has an off-lock phase reservation")
+        for launch_key in ("launch_intent", "launch_receipt"):
+            launch = reservation.get(launch_key)
+            if launch is None:
+                continue
+            _require(isinstance(launch, Mapping),
+                     f"unattributable off-lock {launch_key}")
+            if launch_key == "launch_receipt" and "worker" in launch:
+                _require(launch.get("task_id") != key and launch.get("workspace_task_id") != key,
+                         "affected task has an off-lock launch reservation")
+                worker_payload = launch.get("worker")
+                _require(isinstance(worker_payload, Mapping),
+                         "runtime launch_receipt worker is malformed")
+                launch = worker_payload
+            launch_task_id = launch.get("task_id")
+            _require(isinstance(launch_task_id, str) and launch_task_id.strip(),
+                     "unattributable off-lock launch reservation")
+            _require(launch_task_id != key and launch.get("workspace_task_id") != key,
+                     "affected task has an off-lock launch reservation")
+
+    if reassigned_recovery:
+        receipts = runtime.get("worker_recovery_receipts", {})
+        _require(isinstance(receipts, Mapping), "runtime worker_recovery_receipts is malformed")
+        receipt_id = str(task[api.WORKER_RECOVERY_TASK_KEY]["receipt_id"]).strip()
+        if receipt_id in receipts:
+            runtime_receipt = receipts[receipt_id]
+            _require(isinstance(runtime_receipt, Mapping)
+                     and str(runtime_receipt.get("status") or "").strip() == "reassigned",
+                     "runtime worker recovery receipt is not reassigned")
+            replacement = runtime_receipt.get("replacement")
+            if replacement is not None:
+                _require(isinstance(replacement, Mapping),
+                         "runtime worker recovery replacement is malformed")
+                run_id = replacement.get("worker_run_id")
+                if run_id is not None and str(run_id).strip():
+                    run_worker = workers.get(str(run_id).strip())
+                    _require(isinstance(run_worker, Mapping)
+                             and str(run_worker.get("status") or "").strip() in _SETTLED_WORKERS,
+                             "runtime worker recovery replacement worker is not settled")
+                for field in ("agent", "owner"):
+                    raw_actor = replacement.get(field)
+                    if raw_actor is not None and str(raw_actor).strip():
+                        _require(_canonical_actor(api, live, raw_actor).casefold() == owner_actor.casefold(),
+                                 "runtime worker recovery replacement targets another actor")
+
+
+def _validate_landed_source(api, live, task, *, owner_unavailable=False):
+    if not owner_unavailable:
+        plan._validate_landed_source(api, live, task)
+        return
+    receipt = api.integration_receipt.parse_integration_receipt(task.get("integration_receipt"))
+    generation = api.task_assignment_generation(task)
+    if receipt and 1 <= receipt["task_generation"] < generation:
+        _require(api.integration_receipt.integration_receipt_consumes_candidate(task, config=live),
+                 "missing or stale landed receipt")
+        normalized = {
+            **task,
+            "integration_receipt": {**task["integration_receipt"], "task_generation": generation},
+        }
+        plan._validate_landed_source(api, live, normalized)
+        return
+    plan._validate_landed_source(api, live, task)
+
+
+def _validate_hosted_wait(api, state, task, *, owner_unavailable=False):
+    if owner_unavailable and _validate_worker_recovery(api, task):
+        normalized = {
+            **task,
+            api.WORKER_RECOVERY_TASK_KEY: {
+                **task[api.WORKER_RECOVERY_TASK_KEY],
+                "status": "materialized",
+            },
+        }
+        plan._validate_hosted_wait(api, state, normalized)
+        return
+    plan._validate_hosted_wait(api, state, task)
+
+
+def _unreserved(api, task, *, owner_unavailable=False, live=None) -> bool:
     allow = {"review_file", "review_binding", "delivery_binding", "github_review_bridge",
              "integration_receipt", "merge_sha", "review_evidence", "artifact_conflict_guard"}
+    reassigned_recovery = False
     if owner_unavailable:
         # A lost closeout lease of the paused owner is history once it is settled.
-        api._dependency_contract_validate_worker_recovery(task["id"], task)
+        reassigned_recovery = _validate_worker_recovery(api, task)
     _require(not any(task.get(k) for k in plan._RESERVED - allow)
              and (owner_unavailable or not task.get("worker_recovery"))
              and not any(task.get(k) for k in ("execution_resources", "pending_review_decision",
@@ -61,6 +287,7 @@ def _unreserved(api, task, *, owner_unavailable=False, live=None):
     if "dev_bridge" in task:
         # The supervisor passes its config: its environment names no config file.
         plan._verify_bridge(api, task, live=live)
+    return reassigned_recovery
 
 
 def ordinary(api, task, command):
@@ -119,7 +346,7 @@ def prepare(api, task, command, read_deployment=None):
     """Called only by the local manager. No caller-supplied CLI evidence is accepted."""
     ordinary(api, task, command)
     live = api.load_config()
-    plan._validate_landed_source(api, live, task)
+    _validate_landed_source(api, live, task, owner_unavailable=unavailable_owner_marker(task))
     receipt = task["integration_receipt"]
     _require(task.get("github_review_bridge", {}).get("decision") == "approve",
              "independent approval tag required")
@@ -167,19 +394,20 @@ def awaits_unavailable_owner(task):
             and not (unavailable_owner_marker(task) and _hosted_proven(task)))
 
 
-def verify_unavailable_closeout(api, live, task, root):
+def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
     """Slow git and GitHub proof of the landed, independently approved head. No writes."""
     _require(awaits_unavailable_owner(task) and not task.get("waiting_for"),
              "not an approved closeout awaiting its owner")
-    _unreserved(api, task, owner_unavailable=True, live=live)
-    plan._validate_landed_source(api, live, task)
+    reassigned = _unreserved(api, task, owner_unavailable=True, live=live)
+    _validate_unavailable_runtime_fence(api, live, runtime, task, reassigned_recovery=reassigned)
+    _validate_landed_source(api, live, task, owner_unavailable=True)
     _require(task.get("github_review_bridge", {}).get("decision") == "approve",
              "independent approval tag required")
     _verify_git(api, task, task["integration_receipt"], root)
     _approval_history(api, task, config_path(live, "activity_log"))
 
 
-def enter_acceptance(api, live, state, task, reason):
+def enter_acceptance(api, live, state, task, reason, *, runtime=None):
     """Under the task lock, hand a verified card to acceptance without reassigning it.
 
     Delivery, approval, owner and reviewer stay as they are. An unproven hosted
@@ -189,7 +417,8 @@ def enter_acceptance(api, live, state, task, reason):
     key, owner = task["id"], task["owner"]
     _require(awaits_unavailable_owner(task) and not task.get("waiting_for")
              and not api.has_terminal_fact(state, key), "closeout changed")
-    _unreserved(api, task, owner_unavailable=True, live=live)
+    reassigned = _unreserved(api, task, owner_unavailable=True, live=live)
+    _validate_unavailable_runtime_fence(api, live, runtime, task, reassigned_recovery=reassigned)
     # The closeout needs every track done, and only these two are settled here.
     _require(not _hosted_proven(task) or all(
         t.get("status") == "done" for name, t in task["completion_tracks"].items()
@@ -232,12 +461,13 @@ def admit(api, state, task, command):
     _require(not api.has_terminal_fact(state, key)
              and proof["merge"] == task["integration_receipt"]["merge_commit_sha"]
              and proof["head"] == task["review_binding"]["head_sha"], "delivery changed")
-    plan._validate_landed_source(api, live, task)
+    owner_unavailable = unavailable_owner_marker(task)
+    _validate_landed_source(api, live, task, owner_unavailable=owner_unavailable)
     plan._validate_handoff_runtime(api, runtime, key)
     api._dependency_contract_runtime_fence(runtime, {key}, {t["id"]: t for t in state["tasks"]})
     opened = [b for b in state.get("blockers", []) if b["task_id"] == key and b["status"] != "resolved"]
     if command == "resume_integration":
-        plan._validate_hosted_wait(api, state, task)
+        _validate_hosted_wait(api, state, task, owner_unavailable=owner_unavailable)
         _require(len(opened) <= 1 and not any(b.get(k) for b in opened for k in plan._RESERVED)
                  and all(b.get("kind") in (None, "external") and not b.get("requested_artifacts")
                          for b in opened), "unrelated blocker")

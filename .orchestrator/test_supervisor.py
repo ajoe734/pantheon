@@ -26851,5 +26851,170 @@ class SupervisorRecoveryDispatchCostTests(unittest.TestCase):
         self.assertEqual(len(mat_events), 1)
 
 
+class UnavailableApprovedCloseoutReassignedRecoveryTests(unittest.TestCase):
+    def _setup_board(self):
+        temp = tempfile.TemporaryDirectory(dir="/var/tmp")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        config = config_fixture()
+        config.setdefault("paths", {}).update(
+            {
+                "status_file": str(root / "ai-status.json"),
+                "activity_log": str(root / "ai-activity-log.jsonl"),
+                "state_file": str(root / "state.json"),
+            }
+        )
+        config["branch_workflow"] = {"dev_branch": "dev"}
+        health = healthy_delivery_health(config)
+        account = supervisor.agent_account_id(config, "codex")
+        health["accounts"][account] = {
+            "state": "retry_after",
+            "reason_kind": "quota_terminal",
+            "retry_at": "2999-01-01T00:00:00Z",
+        }
+        task = task_fixture(
+            task_id="SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+            owner="Codex",
+            reviewer="Claude",
+            status="review_approved",
+        )
+        task["generation"] = 4
+        task["worker_recovery"] = {
+            "receipt_id": "lost-lease-bb7fecae631b7fceb542f72eafee2ff9a509dc4304b2986ca26e97046d95d140",
+            "status": "reassigned",
+            "task_generation": 3,
+            "fence_generation": 4,
+            "replacement_generation": 4,
+        }
+        task["review_binding"] = {
+            "pr": 9142,
+            "head_branch": "task/SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+            "head_sha": "a" * 40,
+            "base": "dev",
+        }
+        task["integration_receipt"] = {
+            "version": 1,
+            "repository": "ajoe734/pantheon",
+            "target_branch": "dev",
+            "pr": 9142,
+            "head_sha": "a" * 40,
+            "merge_commit_sha": "b" * 40,
+            "result": "landed",
+            "task_generation": 2,
+        }
+        state = {
+            "version": 2,
+            "workers": {},
+            "queue": {
+                "events": {
+                    "evt-codex-pending": {
+                        "status": "pending",
+                        "intent": {
+                            "event_id": "evt-codex-pending",
+                            "event_key": "key-codex-pending",
+                            "task_id": task["id"],
+                            "task_generation": 4,
+                            "reason": "owned_finalize_dispatch",
+                            "target_agent": "codex",
+                            "target_display_name": "Codex",
+                        },
+                    }
+                }
+            },
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "apply_post_dispatch_maintenance": {
+                        "token": "phase-1",
+                        "reserved_at": "2026-12-24T05:00:00Z",
+                    }
+                }
+            },
+            "delivery_health": health,
+        }
+        status = {"tasks": [task], "blockers": [], "handoffs": []}
+        (root / "ai-status.json").write_text(json.dumps(status), encoding="utf-8")
+        return root, config, state, status, task
+
+    def test_reconcile_forwards_runtime_to_verify_and_enter_acceptance(self) -> None:
+        root, config, state, status, task = self._setup_board()
+        seen = []
+        supervisor._APPROVED_CLOSEOUT_REFUSALS.clear()
+
+        def fake_verify(api, live, t, repo_root, *, runtime=None):
+            seen.append(("verify", runtime))
+
+        def fake_enter(api, live, fresh, current, reason, *, runtime=None):
+            seen.append(("enter", runtime))
+            current["status"] = "blocked"
+            current["waiting_for"] = "Human/Ops"
+            current["unavailable_owner_closeout"] = {
+                "owner": current["owner"],
+                "head_sha": current["review_binding"]["head_sha"],
+                "merge_commit_sha": current["integration_receipt"]["merge_commit_sha"],
+                "reason": reason,
+            }
+            return "moved"
+
+        def fake_write(_cfg, fresh, source=None):
+            (root / "ai-status.json").write_text(json.dumps(fresh), encoding="utf-8")
+
+        def fake_load(_cfg):
+            return json.loads((root / "ai-status.json").read_text(encoding="utf-8"))
+
+        fake_api = mock.Mock()
+        fake_api.task_mutation_cas_digest.return_value = "d" * 64
+        with (
+            mock.patch.object(supervisor, "load_status", side_effect=fake_load),
+            mock.patch.object(supervisor, "_ai_status_module", return_value=fake_api),
+            mock.patch.object(supervisor, "worker_worktree_source_root", return_value=root),
+            mock.patch.object(supervisor, "validate_task_repository_scope", return_value="pantheon"),
+            mock.patch.object(supervisor, "canonical_task_state_lock_file", return_value=nullcontext()),
+            mock.patch.object(supervisor, "write_status", side_effect=fake_write),
+            mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
+            mock.patch.object(supervisor, "write_activity_log"),
+            mock.patch.object(supervisor.rewrite_dev_closeout, "verify_unavailable_closeout", side_effect=fake_verify),
+            mock.patch.object(supervisor.rewrite_dev_closeout, "enter_acceptance", side_effect=fake_enter),
+        ):
+            self.assertTrue(supervisor.reconcile_unavailable_approved_closeouts(config, state))
+            self.assertFalse(supervisor.reconcile_unavailable_approved_closeouts(config, state))
+
+        self.assertEqual(seen, [("verify", state), ("enter", state)])
+        with mock.patch.object(supervisor, "load_status", side_effect=fake_load):
+            self.assertTrue(supervisor.reconcile_queue_intents(config, state))
+        self.assertEqual(state["queue"]["events"]["evt-codex-pending"]["status"], "completed")
+
+    def test_reconcile_refuses_active_worker_lease_and_inflight_delivery(self) -> None:
+        cases = (
+            ("active_worker", lambda s, tid: s["workers"].update({"w1": {"task_id": tid, "status": "running"}})),
+            ("worktree_lease", lambda s, tid: s.update({"worker_worktrees": {"leases": {tid: {"task_id": tid, "active": True}}}})),
+            ("inflight_queue", lambda s, tid: s["queue"]["events"]["evt-codex-pending"].update({"status": "started"})),
+        )
+        for name, mutate in cases:
+            with self.subTest(case=name):
+                root, config, state, status, task = self._setup_board()
+                mutate(state, task["id"])
+                supervisor._APPROVED_CLOSEOUT_REFUSALS.clear()
+                activity_events = []
+
+                def fake_load(_cfg, r=root):
+                    return json.loads((r / "ai-status.json").read_text(encoding="utf-8"))
+
+                with (
+                    mock.patch.object(supervisor, "load_status", side_effect=fake_load),
+                    mock.patch.object(supervisor, "worker_worktree_source_root", return_value=root),
+                    mock.patch.object(supervisor, "validate_task_repository_scope", return_value="pantheon"),
+                    mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, e: activity_events.append(e)),
+                ):
+                    result = supervisor.reconcile_unavailable_approved_closeouts(config, state)
+                self.assertFalse(result)
+                after = json.loads((root / "ai-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(after["tasks"][0]["status"], "review_approved")
+                if name != "active_worker":
+                    self.assertTrue(
+                        any(e.get("type") == "approved_closeout_owner_unavailable_refused" for e in activity_events),
+                        activity_events,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
