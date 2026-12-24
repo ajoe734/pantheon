@@ -1653,14 +1653,152 @@ def test_pattern_gate_ignores_unrelated_episodes(client):
 @pytest.mark.parametrize("scope", ["strategy", "regime", "pattern"])
 def test_padded_pattern_scope_cannot_bypass_sample_and_regime_gates(client, tmp_path, monkeypatch, scope):
     lessons = [{"scope": padded, "proposed_change": f"prefer pullbacks {n}", "confidence": 0.7} for n, padded in enumerate((f" {scope} ", f"  {scope.upper()}\t"))]
-    _run_reflection(monkeypatch, tmp_path, client, lessons)
+    # 1. New reflections reject padded/uppercase scopes before anything is registered in Memory.
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", _reflection_tests.JWT_SECRET)
+    telemetry = {EP_A: {"trade_episode_id": EP_A, "persona_id": "p-alpha", "tenant_id": "tenant-1", "status": "closed", "realized_pnl": 1.0}}
+    JOURNAL.update(telemetry)
+    _, owner, _ = _reflection_tests._setup_app(str(tmp_path), monkeypatch, provider=_LessonProvider(lessons), telemetry_data=telemetry)
+    from services.persona.write_owner import create_app
+    persona_client = TestClient(create_app(
+        owner=owner, reflection_provider=_LessonProvider(lessons), telemetry_fetcher=lambda e, t, a: telemetry.get(e),
+        lesson_registrar=MemoryLessonRegistrar("http://memory.test", urlopen_fn=_bridge(client)),
+    ))
     auth = _memory_auth(client)
-    for cand in client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"]:
-        cid = cand["lesson_candidate_id"]
+    rejected = persona_client.post(
+        f"/api/personas/p-alpha/trade-reflections/{EP_A}:retry",
+        json={"reason": "reject padded scope"},
+        headers={**_reflection_tests._auth_header("tenant-1"), "Idempotency-Key": f"k-{uuid.uuid4().hex}"},
+    )
+    assert rejected.status_code == 503, rejected.text
+    assert client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"] == []
+
+    # 2. Posting padded/uppercase scopes directly to Memory still cannot bypass sample and cross-regime gates.
+    for n, lesson in enumerate(lessons):
+        payload = make_valid_candidate_payload({
+            "persona_id": "p-alpha",
+            "tenant_id": "tenant-1",
+            "trade_episode_ids": [EP_A],
+            "scope": lesson["scope"],
+            "proposed_change": lesson["proposed_change"],
+            "confidence": lesson["confidence"],
+        })
+        created = client.post("/api/memory/trade-lessons", json=payload, headers=auth)
+        assert created.status_code == 201, created.text
+        cid = payload["lesson_candidate_id"]
         review = _record_review(client, cid)
         resp = client.post(f"/api/memory/trade-lessons/{cid}/paper-endorse", json={"risk_review": review}, headers=auth)
-        assert resp.status_code == 422, resp.text
+        assert resp.status_code == 422, (n, resp.text)
         assert client.get(f"/api/memory/trade-lessons/{cid}", headers=auth).json()["review_state"] != "merged"
+        assert main._persona_store().get(f"pmem-lesson-{cid}") is None
+
+
+def test_reflection_to_candidate_to_govern_execution_vs_sizing(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from services.persona.consult_triggers import RISK_PERSONA_ID
+    from services.persona.lesson_cycle import LessonCycle
+
+    clean_change = "enter on pullbacks after opening spread normalizes"
+    sizing_change = "reduce entry sizing when opening spread widens"
+    _run_reflection(
+        monkeypatch,
+        tmp_path,
+        client,
+        [
+            {"scope": "execution", "proposed_change": clean_change, "confidence": 0.8},
+            {"scope": "execution", "proposed_change": sizing_change, "confidence": 0.8},
+        ],
+    )
+    auth = _memory_auth(client)
+    candidates = client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"]
+    assert len(candidates) == 2
+    by_change = {c["proposed_change"]: c for c in candidates}
+    clean_id = by_change[clean_change]["lesson_candidate_id"]
+    sizing_id = by_change[sizing_change]["lesson_candidate_id"]
+
+    asked = []
+
+    def risk_turn(persona_id, prompt):
+        asked.append((persona_id, prompt))
+        return SimpleNamespace(
+            status="completed",
+            persona_id=persona_id,
+            decision=json.dumps({"verdict": "approve", "reason": "no control weakened"}),
+        )
+
+    def memory_http(method, url, headers, body):
+        path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+        if method == "GET":
+            resp = client.get(path, headers=headers)
+        else:
+            resp = client.post(path, headers=headers, json=body)
+        return resp.status_code, resp.json()
+
+    monkeypatch.setenv("PERSONA_JWT_SECRET", _reflection_tests.JWT_SECRET)
+    governed = LessonCycle(
+        turn_runner=risk_turn,
+        memory_url="http://memory.test",
+        http=memory_http,
+        env={"PERSONA_JWT_SECRET": _reflection_tests.JWT_SECRET, "PANTHEON_MEMORY_API_URL": "http://memory.test"},
+    ).govern({"persona_id": "p-alpha", "tenant_id": "tenant-1"})
+    results = {r["lesson_candidate_id"]: r for r in governed["results"]}
+
+    assert [p for p, _ in asked] == [RISK_PERSONA_ID]
+    assert clean_id in asked[0][1]
+    assert sizing_id not in asked[0][1]
+
+    assert results[clean_id]["status"] == "merged"
+    assert client.get(f"/api/memory/trade-lessons/{clean_id}", headers=auth).json()["review_state"] == "merged"
+    assert main._persona_store().get(f"pmem-lesson-{clean_id}") is not None
+
+    assert results[sizing_id]["status"] == "skipped"
+    assert results[sizing_id]["reason"] == "human_endorsement_required"
+    assert client.get(f"/api/memory/trade-lessons/{sizing_id}", headers=auth).json()["review_state"] == "proposed"
+    assert main._persona_store().get(f"pmem-lesson-{sizing_id}") is None
+
+
+def test_legacy_free_text_candidates_load_unchanged_and_cannot_paper_endorse(client, monkeypatch):
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", _reflection_tests.JWT_SECRET)
+    JOURNAL[EP_A] = {
+        "trade_episode_id": EP_A,
+        "persona_id": "p-alpha",
+        "tenant_id": "tenant-1",
+        "status": "closed",
+        "realized_pnl": 1.0,
+    }
+    legacy_scopes = (
+        "Paper-trade performance attribution",
+        "Scheduled paper-trade review",
+        "Runtime reconciliation",
+        "Paper-trade evidence",
+        "pre-trade governance",
+        "position sizing",
+        "post-trade telemetry",
+        "exit attribution",
+        "scheduled_pattern/exit auditability",
+    )
+    auth = _memory_auth(client)
+    created_ids = {}
+    for scope in legacy_scopes:
+        payload = make_valid_candidate_payload({
+            "persona_id": "p-alpha",
+            "tenant_id": "tenant-1",
+            "trade_episode_ids": [EP_A],
+            "scope": scope,
+            "proposed_change": "legacy candidate note",
+        })
+        resp = client.post("/api/memory/trade-lessons", json=payload, headers=auth)
+        assert resp.status_code == 201, resp.text
+        created_ids[payload["lesson_candidate_id"]] = scope
+
+    listed = {c["lesson_candidate_id"]: c for c in client.get("/api/memory/trade-lessons", headers=auth).json()["candidates"]}
+    for cid, scope in created_ids.items():
+        assert listed[cid]["scope"] == scope
+        assert listed[cid]["review_state"] == "proposed"
+        review = _record_review(client, cid)
+        refused = client.post(f"/api/memory/trade-lessons/{cid}/paper-endorse", json={"risk_review": review}, headers=auth)
+        assert refused.status_code == 422
+        assert "human endorsement" in refused.text
+        assert client.get(f"/api/memory/trade-lessons/{cid}", headers=auth).json()["review_state"] == "proposed"
         assert main._persona_store().get(f"pmem-lesson-{cid}") is None
 
 

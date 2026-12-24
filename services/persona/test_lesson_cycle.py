@@ -208,3 +208,112 @@ def test_summary_makes_blocked_steps_visible():
         "lesson_staging": [{"status": "registered"}], "lesson_rules": [{"proposal_id": "lrp-1"}]})
     assert summary == {"governance": "completed", "governance_reason": None, "merged": 1, "rejected": 1,
                        "blocked": 1, "staged": 1, "rule_proposals": 1}
+
+
+def test_memory_candidate_format_uses_single_scope_label_constant():
+    from services.persona.lesson_cycle import MEMORY_CANDIDATE_FORMAT
+    from services.persona.trade_reflection_pipeline import LESSON_SCOPE_LABELS
+
+    assert f'"scope": one of {"|".join(LESSON_SCOPE_LABELS)}' in MEMORY_CANDIDATE_FORMAT
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"scope": "risk"},
+        {"scope": "policy"},
+        {"scope": "execution"},
+        {"scope": "Paper-trade performance attribution"},
+        {"scope": "execution", "proposed_change": "adjust position sizing"},
+        {"target_env": "canary"},
+    ],
+)
+def test_expired_candidates_report_candidate_expired_before_eligibility(over):
+    memory, turn = Memory([candidate(expiry="2000-01-01T00:00:00Z", **over)]), risk()
+    result = cycle(memory, turn).govern(PERSONA)["results"][0]
+    assert result == {"lesson_candidate_id": "lc-1", "status": "skipped", "reason": "candidate_expired"}
+    assert not turn.asked
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+
+
+def test_expired_foreign_candidate_still_reports_foreign_candidate():
+    memory, turn = Memory([candidate(persona_id="p-other", expiry="2000-01-01T00:00:00Z")]), risk()
+    result = cycle(memory, turn).govern(PERSONA)["results"][0]
+    assert result == {"lesson_candidate_id": "lc-1", "status": "skipped", "reason": "foreign_candidate"}
+    assert not turn.asked
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+
+
+def test_hosted_15_candidate_snapshot_separates_11_expired_from_4_live_human_waiting():
+    from services.persona.persona_cycle_controller import lesson_endorsement_waiting
+
+    hosted_now = datetime(2026, 12, 24, 0, 0, 0, tzinfo=timezone.utc)
+    scopes = [
+        "Paper-trade performance attribution",
+        "Scheduled paper-trade review",
+        "Runtime reconciliation",
+        "Paper-trade evidence",
+        "pre-trade governance",
+        "position sizing",
+        "post-trade telemetry",
+        "exit attribution",
+        "scheduled_pattern/exit auditability",
+    ]
+    rows = []
+    # 9 of 2026-11-16 (expired 2026-12-16)
+    for idx, scope in enumerate(scopes, start=1):
+        rows.append(
+            candidate(
+                idx,
+                scope=scope,
+                created_at=f"2026-11-16T00:00:{idx:02d}Z",
+                expiry="2026-12-16T00:00:00Z",
+            )
+        )
+    # 2 of 2026-11-23 (expired 2026-12-23)
+    for idx in (10, 11):
+        rows.append(
+            candidate(
+                idx,
+                scope=scopes[idx % len(scopes)],
+                created_at=f"2026-11-23T00:00:{idx:02d}Z",
+                expiry="2026-12-23T00:00:00Z",
+            )
+        )
+    # 2 of 2026-12-07 (live until 2027-01-06)
+    for idx in (12, 13):
+        rows.append(
+            candidate(
+                idx,
+                scope=scopes[idx % len(scopes)],
+                created_at=f"2026-12-07T00:00:{idx:02d}Z",
+                expiry="2027-01-06T00:00:00Z",
+            )
+        )
+    # 2 of 2026-12-17 (live until 2027-01-16)
+    for idx in (14, 15):
+        rows.append(
+            candidate(
+                idx,
+                scope=scopes[idx % len(scopes)],
+                created_at=f"2026-12-17T00:00:{idx:02d}Z",
+                expiry="2027-01-16T00:00:00Z",
+            )
+        )
+
+    memory, turn = Memory(rows), risk()
+    governed = LessonCycle(turn_runner=turn, http=memory, env=ENV, now=lambda: hosted_now).govern(PERSONA)
+    by_id = {r["lesson_candidate_id"]: r for r in governed["results"]}
+    expired_ids = {f"lc-{i}" for i in range(1, 12)}
+    live_ids = {f"lc-{i}" for i in range(12, 16)}
+
+    assert all(by_id[cid]["status"] == "skipped" and by_id[cid]["reason"] == "candidate_expired" for cid in expired_ids)
+    assert all(by_id[cid]["status"] == "skipped" and by_id[cid]["reason"] == "human_endorsement_required" for cid in live_ids)
+    assert not turn.asked
+    assert [c for c in memory.calls if c[0] == "POST"] == []
+
+    waiting = lesson_endorsement_waiting(governed, "pkt-1")
+    assert waiting is not None
+    assert waiting["human_endorsement_required_count"] == 4
+    assert set(waiting["human_endorsement_candidate_ids"]) == live_ids
+    assert expired_ids.isdisjoint(waiting["human_endorsement_candidate_ids"])

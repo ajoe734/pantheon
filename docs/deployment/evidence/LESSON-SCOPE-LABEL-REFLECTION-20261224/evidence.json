@@ -1,0 +1,192 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "LESSON-SCOPE-LABEL-REFLECTION-20261224",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "branch": "task/LESSON-SCOPE-LABEL-REFLECTION-20261224",
+  "base_ref": "origin/dev",
+  "base_commit_initial": "79724d8fa8d6a647b4cde1a914a7a3de7930dd3b",
+  "register_class": "persona loop learning rows in docs/operations/problem-register.md (instance 2026-12-24)",
+  "delivery_state": "source_review_pending",
+  "delivery_truth": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "vm_or_ssh_accessed": false,
+    "operator_keys_read": false
+  },
+  "summary": "Enforces the six fixed LESSON_SCOPE_LABELS (strategy, regime, pattern, execution, risk, policy) for new trade reflections via a single constant shared across provider_extraction_schema(), TradeReflectionPipeline._artifact(), and LessonCycle MEMORY_CANDIDATE_FORMAT, while preserving free-text legacy stored rows without rewrite or quarantine, leaving eligibility rules in lesson_governance.py untouched, and checking candidate expiry before eligibility in LessonCycle.govern().",
+  "scoped_artifacts": [
+    "services/persona/persona_trade_reflection.schema.json",
+    "services/persona/trade_reflection_pipeline.py",
+    "services/persona/lesson_governance.py",
+    "services/persona/lesson_cycle.py",
+    "services/telemetry/trade_journal_contract.md",
+    "services/persona/test_trade_reflection_pipeline.py",
+    "services/persona/test_trade_reflection_contracts.py",
+    "services/persona/test_trade_reflection_owner.py",
+    "services/persona/test_trade_pattern_review.py",
+    "services/persona/test_lesson_governance.py",
+    "services/persona/test_lesson_cycle.py",
+    "services/memory/test_lesson_governance_api.py",
+    "docs/deployment/evidence/LESSON-SCOPE-LABEL-REFLECTION-20261224/evidence.json"
+  ],
+  "unchanged_declared_artifacts": [
+    "services/persona/lesson_governance.py"
+  ],
+  "design": {
+    "single_constant": "LESSON_SCOPE_LABELS = ('strategy', 'regime', 'pattern', 'execution', 'risk', 'policy') in services/persona/trade_reflection_pipeline.py drives provider_extraction_schema() (enum + per-label definitions), TradeReflectionPipeline._artifact() allowlist check, and MEMORY_CANDIDATE_FORMAT in services/persona/lesson_cycle.py.",
+    "prompt_delivery": "OpenClawReflectionProvider.reflect() in services/persona/write_owner.py sends provider_extraction_schema() as extraction_schema to /api/openclaw-adapter/assistant/providers/openclaw/structured. services/openclaw-gateway-adapter/assistant_openclaw_provider.py invoke_structured() serializes json.dumps(extraction_schema) into the instruction and enforces enum via _validate_extraction_arguments(). No changes to write_owner.py were required.",
+    "new_reflection_enforcement": "TradeReflectionPipeline._artifact() validates every new reflection's lesson_candidates[].scope against LESSON_SCOPE_LABELS with exact string membership (no strip, lowercase, alias, or silent mapping) and raises ReflectionError on any disallowed value so existing retry/dead-letter handling applies.",
+    "legacy_row_compatibility": "services/persona/persona_trade_reflection.schema.json keeps lesson_candidates.items.properties.scope as a plain string (with the six labels documented in description) so reflection_schema_errors() keeps accepting stored free-text rows. harness.py, trade_pattern_review.py, and write_owner.py _quarantine_invalid all rely on reflection_schema_errors(), so no legacy row is quarantined or rewritten.",
+    "expiry_before_eligibility": "LessonCycle.govern() now checks is_expired(candidate, self.now()) immediately after foreign_candidate and before target_env/is_paper_only_eligible, so expired candidates report status='skipped', reason='candidate_expired' rather than 'human_endorsement_required' and can never be endorsed."
+  },
+  "acceptance_mapping": [
+    {
+      "criterion": 1,
+      "summary": "New trade reflections only write the six fixed scope labels from one shared constant used by reflection schema, prompt, and daily cycle format.",
+      "files": [
+        "services/persona/trade_reflection_pipeline.py",
+        "services/persona/lesson_cycle.py",
+        "services/persona/persona_trade_reflection.schema.json"
+      ],
+      "tests": [
+        "services/persona/test_trade_reflection_pipeline.py::test_single_scope_constant_drives_extraction_schema_and_daily_cycle_format",
+        "services/persona/test_trade_reflection_pipeline.py::test_allowed_scope_labels_pass_new_reflection",
+        "services/persona/test_lesson_cycle.py::test_memory_candidate_format_uses_single_scope_label_constant"
+      ]
+    },
+    {
+      "criterion": 2,
+      "summary": "Reflection prompt/extraction schema defines each label and states the topic belongs in proposed_change; disallowed labels are rejected through existing retry path and never silently mapped.",
+      "files": [
+        "services/persona/trade_reflection_pipeline.py"
+      ],
+      "tests": [
+        "services/persona/test_trade_reflection_owner.py::test_openclaw_provider_request_body_includes_every_scope_label_and_meaning",
+        "services/persona/test_trade_reflection_pipeline.py::test_disallowed_scope_labels_are_rejected_and_never_mapped",
+        "services/persona/test_trade_reflection_pipeline.py::test_disallowed_scope_triggers_retry_and_accepts_valid_second_attempt",
+        "services/persona/test_trade_reflection_pipeline.py::test_provider_extraction_schema_is_enforced_by_openclaw_adapter_validator"
+      ]
+    },
+    {
+      "criterion": 3,
+      "summary": "Eligibility rules unchanged (lesson_governance.py has zero diff); risk, policy, and sensitive wording remain human-only.",
+      "files": [
+        "services/persona/lesson_governance.py"
+      ],
+      "tests": [
+        "services/persona/test_lesson_governance.py::test_eligibility_constants_remain_unchanged",
+        "services/persona/test_lesson_governance.py::test_risk_and_policy_scopes_always_require_human_approval",
+        "services/persona/test_lesson_governance.py::test_sensitive_wording_forces_human_approval_even_on_paper_scopes"
+      ]
+    },
+    {
+      "criterion": 4,
+      "summary": "Stored reflections and candidates with real hosted free-text scopes still load in every reader, are not quarantined or rewritten, and stay human-only.",
+      "files": [
+        "services/persona/persona_trade_reflection.schema.json",
+        "services/persona/trade_reflection_pipeline.py"
+      ],
+      "tests": [
+        "services/persona/test_trade_reflection_pipeline.py::test_stored_free_text_reflection_remains_valid_for_reader_checks",
+        "services/persona/test_trade_reflection_contracts.py::test_reflection_schema_keeps_plain_string_scope_for_legacy_rows_and_documents_labels",
+        "services/persona/test_trade_reflection_contracts.py::test_stored_reflection_and_candidate_accept_real_hosted_free_text_scopes",
+        "services/persona/test_trade_reflection_owner.py::test_stored_free_text_reflection_loads_unchanged_and_bad_new_scope_fails_without_write",
+        "services/persona/test_trade_pattern_review.py::test_legacy_free_text_pattern_row_is_not_quarantined_or_rewritten_and_stays_valid_evidence",
+        "services/persona/test_lesson_governance.py::test_real_hosted_free_text_scopes_reload_without_rewrite_and_stay_human_only",
+        "services/memory/test_lesson_governance_api.py::test_legacy_free_text_candidates_load_unchanged_and_cannot_paper_endorse"
+      ]
+    },
+    {
+      "criterion": 5,
+      "summary": "End-to-end reflection -> candidate -> LessonCycle.govern() with recorded risk review merges one clean execution candidate and leaves one execution candidate containing 'sizing' as human_endorsement_required.",
+      "files": [
+        "services/memory/test_lesson_governance_api.py"
+      ],
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_reflection_to_candidate_to_govern_execution_vs_sizing"
+      ]
+    },
+    {
+      "criterion": 6,
+      "summary": "Expired candidates report candidate_expired before eligibility checks (11 expired vs 4 live in hosted snapshot) and cannot be endorsed.",
+      "files": [
+        "services/persona/lesson_cycle.py"
+      ],
+      "tests": [
+        "services/persona/test_lesson_cycle.py::test_expired_candidates_report_candidate_expired_before_eligibility",
+        "services/persona/test_lesson_cycle.py::test_expired_foreign_candidate_still_reports_foreign_candidate",
+        "services/persona/test_lesson_cycle.py::test_hosted_15_candidate_snapshot_separates_11_expired_from_4_live_human_waiting"
+      ]
+    },
+    {
+      "criterion": 7,
+      "summary": "Runtime budget stated: no new job, schedule, daemon, table, or persistent writer; candidates per reflection unchanged.",
+      "files": [
+        "docs/deployment/evidence/LESSON-SCOPE-LABEL-REFLECTION-20261224/evidence.json"
+      ],
+      "tests": []
+    },
+    {
+      "criterion": 8,
+      "summary": "Hosted criterion recorded for operator acceptance task after deploy.",
+      "files": [
+        "docs/deployment/evidence/LESSON-SCOPE-LABEL-REFLECTION-20261224/evidence.json"
+      ],
+      "tests": []
+    },
+    {
+      "criterion": 9,
+      "summary": "No existing test weakened or deleted; changed assertion justified below.",
+      "files": [
+        "services/memory/test_lesson_governance_api.py"
+      ],
+      "tests": [
+        "services/memory/test_lesson_governance_api.py::test_padded_pattern_scope_cannot_bypass_sample_and_regime_gates"
+      ]
+    }
+  ],
+  "changed_test_justifications": [
+    {
+      "test": "services/memory/test_lesson_governance_api.py::test_padded_pattern_scope_cannot_bypass_sample_and_regime_gates",
+      "why_changed": "Previously the test injected padded and uppercase scopes (' strategy ', '  STRATEGY\\t', etc.) through the reflection route (_run_reflection). Because new reflections must now reject any scope outside the exact six LESSON_SCOPE_LABELS, that reflection call is required to fail with HTTP 503 and register zero candidates.",
+      "how_intent_is_preserved": "Step 1 explicitly verifies the new reflection route rejects padded/uppercase scopes (HTTP 503, 0 candidates registered). Step 2 posts those exact padded/uppercase candidates directly to POST /api/memory/trade-lessons, records a risk review, calls POST /paper-endorse, and asserts HTTP 422, review_state != 'merged', and no persona memory entry written — preserving full sample and cross-regime gate coverage."
+    }
+  ],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_schedules": 0,
+    "new_daemons": 0,
+    "new_tables": 0,
+    "new_persistent_writers": 0,
+    "candidates_per_reflection": "unchanged",
+    "cadence": "unchanged (existing trade reflection and daily persona lesson cycle)",
+    "hosted_count_and_bytes": "unchanged (schema description text only affects outgoing extraction request payload by a few hundred bytes; stored row shape unchanged)",
+    "growth_per_day": "0 additional bytes/day",
+    "cap": "unchanged",
+    "cleanup": "unchanged (no new writer or store)",
+    "manifest_sync_required": false
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_trade_reflection_pipeline.py services/persona/test_trade_reflection_contracts.py services/persona/test_trade_reflection_owner.py services/persona/test_trade_pattern_review.py services/persona/test_lesson_governance.py services/persona/test_lesson_cycle.py services/memory/test_lesson_governance_api.py services/persona/tests/test_trade_lesson_loop_integration.py services/persona/test_harness.py services/telemetry/test_trade_journal_contracts.py",
+      "exit_code": 0,
+      "summary": "288 passed, 1 warning in 42.38s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"lesson\"",
+      "exit_code": 0,
+      "summary": "8 passed, 186 deselected in 7.56s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_trade_reflection_pipeline.py services/persona/test_trade_reflection_contracts.py services/persona/test_trade_reflection_owner.py services/persona/test_trade_pattern_review.py services/persona/test_lesson_governance.py services/persona/test_lesson_cycle.py services/memory/test_lesson_governance_api.py services/persona/tests/test_trade_lesson_loop_integration.py services/persona/test_persona_cycle_controller.py services/persona/test_harness.py services/telemetry/test_trade_journal_contracts.py",
+      "exit_code": 1,
+      "summary": "Earlier full run: 478 passed, 3 failed (all 3 fixed in tests and green in Suite A above), 1 error in fixture setup of unrelated test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker (sandbox npm ci failed: ENOENT mkdir '/home/chloe_ong_dev_cctech_support_com/.gemini-agy2/.npm'). All Python tests in test_persona_cycle_controller.py passed."
+    }
+  ],
+  "hosted_acceptance_criterion": "Deferred to the operator acceptance task after deploy (no VM/SSH access in this task): verify the next natural trade reflection writes an allowed label from LESSON_SCOPE_LABELS and the next daily cycle sends an eligible candidate to risk review; existing 11 expired candidates report candidate_expired while the 4 live free-text candidates stay waiting for human endorsement in the Persona Trade Journal.",
+  "residual_findings": [
+    "Separate follow-up already registered on origin/dev (commit 8736ae0147 / OPS-REGISTER-LESSON-MERGE-20261224): LESSON-HUMAN-ENDORSED-MERGE-20261224 tracks merging human-endorsed lessons into persona memory after this task."
+  ]
+}
