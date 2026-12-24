@@ -4477,10 +4477,11 @@ def _decode_run_cursor(cursor: str) -> Tuple[str, str]:
 
 
 def _tenant_runs(rows: List[Dict[str, Any]], tenant_id: str) -> List[Dict[str, Any]]:
-    """The tenant's runs: a run belongs to its parent task's tenant and its own stamp may only agree.
+    """The tenant's runs: owner comes from the parent task's stamp or, if unstamped, the run's stamp.
 
-    An orphan run (no parent task) or one stamped for a tenant its unstamped parent does not carry has
-    no knowable owner, so the whole read fails closed instead of silently dropping it.
+    A run with no parent task, conflicting stamps of its own, or a stamp that disagrees with a
+    stamped parent fails the whole read closed instead of silently dropping or misattributing it.
+    An unstamped run whose parent task is also unstamped has owner None and is returned to no tenant.
     """
     try:
         tasks = list(store.task_snapshot().items()) + list(query_plan_store.task_snapshot().items())
@@ -4491,10 +4492,11 @@ def _tenant_runs(rows: List[Dict[str, Any]], tenant_id: str) -> List[Dict[str, A
     for run in rows:
         if run.get("task_id") not in task_owner:
             raise _incomplete_source()
-        owner = task_owner[run.get("task_id")]
+        parent_owner = task_owner[run.get("task_id")]
         stamp = _row_owner_tenant(run, "run_id")
-        if stamp is not None and stamp != owner:
+        if parent_owner is not None and stamp is not None and stamp != parent_owner:
             raise _incomplete_source()
+        owner = parent_owner or stamp
         if owner == tenant_id:
             mine.append(run)
     return mine

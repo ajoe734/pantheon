@@ -1,0 +1,174 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "RESEARCH-RUNS-LEGACY-PARENT-OWNER-20261224",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "branch": "task/RESEARCH-RUNS-LEGACY-PARENT-OWNER-20261224",
+  "base_ref": "origin/dev",
+  "base_commit": "17d60528d498c16e3cacfcfe4da64309b2dcfd48",
+  "register_class": "RC2 WP2.1 in docs/operations/problem-register.md (row \"WP2.1 instance 2026-12-24\" and owner-totals row of 2026-12-22)",
+  "delivery_state": "source_review_pending",
+  "delivery_truth": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "vm_or_ssh_accessed": false,
+    "operator_keys_read": false
+  },
+  "coordinator_decision": {
+    "timestamp": "2026-12-24T02:48Z",
+    "summary": "Acceptance 5 (owner export builder follows the same rule) is removed from this task and moved to follow-up task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 (which depends on this task). scripts/build_research_alpha_owner_export.py and scripts/test_build_research_alpha_owner_export.py are left untouched here. Acceptance 6 is scoped to the service test only. Deliver services/research/main.py, services/research/tests/test_research_orchestrator_http_service.py, and this evidence file."
+  },
+  "summary": "Updated _tenant_runs in services/research/main.py so that when a parent task exists without any tenant stamp, a run carrying its own single tenant stamp belongs to that tenant instead of failing the entire GET /api/research-orchestrator/runs read with 503. Missing parents, conflicting run stamps, and stamps disagreeing with a stamped parent still fail closed with 503 \"Incomplete research source read\". Unstamped runs under unstamped parents remain unreturned to any tenant and stay in X-Export-Total-Count.",
+  "scoped_artifacts": [
+    "services/research/main.py",
+    "services/research/tests/test_research_orchestrator_http_service.py",
+    "scripts/build_research_alpha_owner_export.py",
+    "scripts/test_build_research_alpha_owner_export.py",
+    "docs/deployment/evidence/RESEARCH-RUNS-LEGACY-PARENT-OWNER-20261224/evidence.json"
+  ],
+  "unchanged_declared_artifacts": [
+    "scripts/build_research_alpha_owner_export.py",
+    "scripts/test_build_research_alpha_owner_export.py"
+  ],
+  "design": {
+    "service_rule": "In _tenant_runs (services/research/main.py), parent_owner = task_owner[run.get(\"task_id\")] and stamp = _row_owner_tenant(run, \"run_id\"). The read fails closed if the parent task is missing, if _row_owner_tenant finds conflicting stamps on the run itself (row, parameters, metadata), or if both parent_owner and stamp are non-None and disagree. Otherwise owner = parent_owner or stamp, and only rows with owner == tenant_id are returned.",
+    "docstring": "Updated _tenant_runs docstring to match the fallback rule and fail-closed conditions.",
+    "diff_surface": "Minimal change confined to _tenant_runs in services/research/main.py so it composes cleanly with TEMPLATE-SEARCH-RUN-BUDGET-20261224."
+  },
+  "acceptance_mapping": [
+    {
+      "criterion": 1,
+      "summary": "A verified read succeeds when a run carries one tenant stamp and its parent task exists without any stamp; the run belongs to its own tenant and is hidden from other tenants.",
+      "files": [
+        "services/research/main.py"
+      ],
+      "tests": [
+        "services/research/tests/test_research_orchestrator_http_service.py::test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_shape"
+      ]
+    },
+    {
+      "criterion": 2,
+      "summary": "Reads still fail closed (503 \"Incomplete research source read\") for missing parents, conflicting run stamps (row vs parameters, row vs metadata), and disagreement with a stamped parent; existing orphan test passes unchanged.",
+      "files": [
+        "services/research/main.py"
+      ],
+      "tests": [
+        "services/research/tests/test_research_orchestrator_http_service.py::test_tenant_scoped_task_and_run_reads_carry_independent_totals",
+        "services/research/tests/test_research_orchestrator_http_service.py::test_verified_run_reads_fail_closed_on_missing_parent_or_conflicting_stamps"
+      ]
+    },
+    {
+      "criterion": 3,
+      "summary": "An unstamped run follows its stamped parent; an unstamped run whose parent is also unstamped is not returned to any tenant and stays in X-Export-Total-Count.",
+      "files": [
+        "services/research/main.py"
+      ],
+      "tests": [
+        "services/research/tests/test_research_orchestrator_http_service.py::test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_shape"
+      ]
+    },
+    {
+      "criterion": 4,
+      "summary": "Unpaged reads and reads filtered by task_id, status, or both use _tenant_runs and count each run once in X-Total-Count and X-Export-Total-Count.",
+      "files": [
+        "services/research/main.py"
+      ],
+      "tests": [
+        "services/research/tests/test_research_orchestrator_http_service.py::test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_shape"
+      ]
+    },
+    {
+      "criterion": 5,
+      "summary": "REMOVED from this task per Coordinator Decision 2026-12-24T02:48Z; moved to RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 (depends on this task).",
+      "files": [],
+      "tests": []
+    },
+    {
+      "criterion": 6,
+      "summary": "Service test uses the hosted row shape: parent rtask-20261016-003 has constraints {\"environment\": \"research\"} with no tenant key; runs rrun-20261016-006 (vectorbt) and rrun-20261016-007 (evidence_synthesis) carry tenant_id \"tenant-dev\" on the row and in parameters.",
+      "files": [
+        "services/research/tests/test_research_orchestrator_http_service.py"
+      ],
+      "tests": [
+        "services/research/tests/test_research_orchestrator_http_service.py::test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_shape"
+      ]
+    },
+    {
+      "criterion": 7,
+      "summary": "No stored record is rewritten (asserted in test by comparing tasks_path and runs_path before and after reads), and no migration or new writer is added.",
+      "files": [
+        "services/research/main.py"
+      ],
+      "tests": [
+        "services/research/tests/test_research_orchestrator_http_service.py::test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_shape"
+      ]
+    },
+    {
+      "criterion": 8,
+      "summary": "Deferred to the coordinator/operator acceptance task after deploy: GET /bff/research-tasks?view=research returns rows with meta.surfaces.research_demands.status ok and probe:mgmt-strategy-meeting-research-readable passes.",
+      "files": [],
+      "tests": []
+    },
+    {
+      "criterion": 9,
+      "summary": "No existing test was modified, weakened, or deleted; only two new test functions were appended.",
+      "files": [
+        "services/research/tests/test_research_orchestrator_http_service.py"
+      ],
+      "tests": []
+    }
+  ],
+  "changed_test_justifications": [],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_schedules": 0,
+    "new_daemons": 0,
+    "new_tables": 0,
+    "new_migrations": 0,
+    "new_persistent_writers": 0,
+    "cadence": "unchanged (read-only HTTP GET /api/research-orchestrator/runs)",
+    "hosted_count_and_bytes": "unchanged (no stored records written or modified)",
+    "growth_per_day": "0 bytes/day",
+    "cap": "unchanged",
+    "cleanup": "unchanged",
+    "manifest_sync_required": false
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_research_owner_totals.py services/research/tests/test_regime_research_route.py",
+      "exit_code": 0,
+      "summary": "68 passed, 843 warnings in 126.10s (0:02:06)"
+    }
+  ],
+  "hosted_acceptance_criterion": "Deferred to operator acceptance after deploy (no VM/SSH access in this task): GET /bff/research-tasks?view=research returns rows with meta.surfaces.research_demands.status == \"ok\" and probe:mgmt-strategy-meeting-research-readable passes.",
+  "ci_return_triage": {
+    "pr_number": 9226,
+    "prior_head": "48af7bccf934c3857203de827fcd1e4d202e971d",
+    "failed_run_id": 51503820351,
+    "failed_job_id": 159181540710,
+    "failed_job_name": "Service suites (postgres)",
+    "failed_job_window_utc": "2026-12-24T04:38:54Z to 2026-12-24T04:39:12Z",
+    "root_cause": "Transient CI infrastructure rate limit unrelated to task code: Initialize containers (2026-12-24T04:38:55Z to 04:39:10Z) failed pulling public.ecr.aws/docker/library/postgres:16-alpine with 'Error response from daemon: toomanyrequests: Data limit exceeded' across 3 retries, causing GitHub Actions to skip checkout/setup-python/install steps and fail with '/usr/bin/python3: No module named pytest'. On the exact same head 48af7bccf9, Research suite (job 159181540862, 04:30:05Z to 04:43:18Z), Service suites (misc), Service suites (runtime), Service suites (heavy installs), Commit trailers, Runtime mirror guard, Test inventory guard, Python packaging provision, and Pantheon canonical review gate all succeeded. Concurrent Branch CI Gate runs 51508156065 and 51504798476 passed Service suites (postgres).",
+    "resolution": "Merged current origin/dev (17d60528d498c16e3cacfcfe4da64309b2dcfd48) onto PR #9226 without rebasing or force-pushing, kept the production diff minimal on _tenant_runs (origin/dev did not touch services/research/), re-verified test_research_orchestrator_http_service.py, test_research_owner_totals.py, and test_regime_research_route.py locally (68 passed, exit 0), and recorded the ECR Public CI pull rate limit as a residual finding for coordinator registration."
+  },
+  "prior_ci_return_triage": [
+    {
+      "pr_number": 9226,
+      "prior_head": "70bfd47126e80f15da65e68ef44629a63a353012",
+      "failed_run_id": 51495512933,
+      "failed_job_id": 159144357110,
+      "failed_job_name": "Research suite",
+      "aggregate_failed_job_id": 159161116733,
+      "aggregate_failed_job_name": "Service suites",
+      "failed_test": "services/research/tests/test_regime_research_route.py::test_three_personas_create_one_run_and_not_due_writes_nothing",
+      "root_cause": "Pre-existing concurrency race outside task scope: _wait() in services/research/tests/test_regime_research_route.py returns as soon as store.get_run(run_id)[\"status\"] becomes \"completed\", while _finish_run() (services/research/main.py:4629-4631) calls store.put_run(run) before store.append_event(events[-1]). Under parallel pytest -n 4 load, _store_snapshot(module) observed research_events.jsonl before run_completed (revt-20261224-002) was appended. Unrelated to _tenant_runs.",
+      "resolution": "Merged current origin/dev (c5375e9652eccd16ae65c2b9010a04f3fcd4a071) onto PR #9226 without rebasing or force-pushing, kept the production diff minimal on _tenant_runs, re-verified test_research_orchestrator_http_service.py, test_research_owner_totals.py, and test_regime_research_route.py locally, and recorded the pre-existing _finish_run()/_wait() race as a residual finding for coordinator registration."
+    }
+  ],
+  "residual_findings": [
+    "Owner export builder side remains open and is owned by follow-up task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 (per Coordinator Decision 2026-12-24T02:48Z). Note: sub-task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224-DEV (PR #9231) landed on origin/dev at 17d60528d498c16e3cacfcfe4da64309b2dcfd48; three-way comparison and hosted acceptance remain on parent task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224.",
+    "Pre-existing concurrency race (outside task scope, unrelated to _tenant_runs): services/research/main.py:4629-4631 (_finish_run calls store.put_run(run) before store.append_event(events[-1])) vs services/research/tests/test_regime_research_route.py::_wait (returns as soon as run['status'] == 'completed'). Under parallel pytest -n 4 load in Research suite run 51495512933 job 159144357110, test_three_personas_create_one_run_and_not_due_writes_nothing captured research_events.jsonl before run_completed (revt-20261224-002) was appended. Needs a register class and separate fix task.",
+    "CI infrastructure defect (outside task scope, unrelated to _tenant_runs): .github/workflows/branch-ci.yml:712 (Service suites (postgres)) pulls public.ecr.aws/docker/library/postgres:16-alpine unauthenticated from GitHub-hosted Azure runners and hits 'toomanyrequests: Data limit exceeded' (observed in Branch CI Gate run 51503820351, job 159181540710 at 2026-12-24T04:38:57Z to 04:39:10Z), causing false-red Service suites (postgres) checks and auto-integrator ci-red returns. Needs coordinator attachment to a register class or a new class."
+  ]
+}
