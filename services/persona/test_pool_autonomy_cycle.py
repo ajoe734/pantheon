@@ -1772,3 +1772,81 @@ def test_mid_score_matches_become_bounded_structured_research_requests():
     assert rows[0] == {"match_id": "psm-0", "matched_object_type": "strategy_spec", "matched_object_id": "reg-0",
                        "score": 50, "families": ["momentum", "reversal"]}
     assert all(r["match_id"] != "psm-seed" for r in rows)
+
+
+def test_older_port_without_regime_fit_skips_cleanly():
+    result = PoolAutonomyCycle(Ports(), now=lambda: "2026-12-24T10:00:00Z").run(PERSONA, observe(pool(member("a"))), "pk-rf-1")
+    assert result["status"] == "completed"
+    assert result["act"]["regime_fit"] == {"status": "not_attempted", "reason": "regime_fit_port_unconfigured"}
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ({"run_id": "rrun-1", "status": "queued", "replayed": False, "market": "TW"},
+         {"status": "queued", "run_id": "rrun-1", "replayed": False}),
+        ({"run_id": "rrun-1", "status": "running", "replayed": True, "market": "TW"},
+         {"status": "running", "run_id": "rrun-1", "replayed": True}),
+        ({"status": "not_due", "replayed": False, "market": "TW", "reason": "recent_approved_fit",
+          "next_due_date": "2027-06-24", "last_run_id": "rrun-0"},
+         {"status": "not_due", "replayed": False, "reason": "recent_approved_fit",
+          "next_due_date": "2027-06-24", "last_run_id": "rrun-0"}),
+    ],
+)
+def test_regime_fit_response_is_recorded_in_act_and_packet(response, expected):
+    ports = Ports()
+    seen = []
+
+    def request_fit(persona, *, market="TW"):
+        seen.append((persona["persona_id"], market))
+        return response
+
+    ports.request_regime_model_fit = request_fit
+    result = PoolAutonomyCycle(ports, now=lambda: "2026-12-24T10:00:00Z").run(PERSONA, observe(pool(member("a"))), "pk-rf-2")
+    assert result["status"] == "completed"
+    assert seen == [("p1", "TW")]
+    assert result["act"]["regime_fit"] == expected
+    packet = {"packet_id": "pk-rf-2", "observe": {"telemetry_refs": []}, "orient": {"evidence_bundle_refs": []},
+              "decide": {}, "act": {}, "learn": {"telemetry_refs": []}, "audit_refs": []}
+    apply_to_packet(packet, result)
+    assert packet["pool_autonomy"]["act"]["regime_fit"] == expected
+
+
+def test_regime_fit_errors_never_fail_cycle_or_leak_secrets():
+    from urllib.error import HTTPError
+
+    for exc, expected_prefix in [
+        (TimeoutError("request timed out"), "TimeoutError:"),
+        (ConnectionRefusedError("refused"), "ConnectionRefusedError:"),
+        (HTTPError("http://research/api/research/regime-models/fit", 403, "Bearer secret-tok", {}, None),
+         "HTTPError:http_403"),
+        (HTTPError("http://research/api/research/regime-models/fit", 429, "capacity reached", {}, None),
+         "HTTPError:http_429"),
+    ]:
+        ports = Ports()
+
+        def boom(persona, *, market="TW", _exc=exc):
+            raise _exc
+
+        ports.request_regime_model_fit = boom
+        result = PoolAutonomyCycle(ports, now=lambda: "2026-12-24T10:00:00Z").run(PERSONA, observe(pool(member("a"))), "pk-rf-3")
+        assert result["status"] == "completed"
+        rf = result["act"]["regime_fit"]
+        assert rf["status"] == "failed"
+        assert rf["reason"].startswith(expected_prefix)
+        assert "secret-tok" not in rf["reason"]
+
+
+def test_http_pool_cycle_ports_request_regime_model_fit_uses_research_transport():
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+
+    calls = []
+
+    def transport(method, service, path, tenant, body=None):
+        calls.append((method, service, path, tenant, body))
+        return {"run_id": "rrun-9", "status": "queued", "replayed": False}
+
+    ports = HttpPoolCyclePorts(transport, env={})
+    out = ports.request_regime_model_fit(PERSONA)
+    assert out == {"run_id": "rrun-9", "status": "queued", "replayed": False}
+    assert calls == [("POST", "research", "/api/research/regime-models/fit", "t1", {"market": "TW"})]

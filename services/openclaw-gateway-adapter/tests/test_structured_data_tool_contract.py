@@ -1571,3 +1571,33 @@ def test_opinion_replay_follows_the_served_chain_only_for_pool_default(routing_m
                 "persona-opinion-x", model_policy=configured, routing_mode=routing_mode)
             assert entry["model"] == agents[0]["model"] == gateway_default
             assert entry["tools"]["deny"] == ["*"]
+
+
+class TestGatewayNoAnswerIsItsOwnFailure:
+    """L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223: terminal events of the
+    pinned Gateway (2026.7.1, reproduced offline with a provider that answers
+    `incomplete: max_output_tokens` with reasoning only) after its own two
+    resubmissions."""
+
+    @pytest.mark.parametrize("status,text", [
+        ("failed", "\u26a0\ufe0f Agent couldn't generate a response. Please try again."),
+        ("completed", "No response from OpenClaw."),
+    ])
+    def test_no_answer_turn_is_typed_and_not_a_timeout_or_an_answer(self, status, text):
+        events = [
+            {"type": "response.output_text.done", "text": text},
+            {"type": "response.completed", "response": {"status": status, "output": [],
+             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}},
+        ]
+        with pytest.raises(OpenClawProviderError) as exc:
+            _invoke(_make_provider(), events)
+        assert exc.value.error_code == "OPENCLAW_RESPONSES_NO_DELIVERABLE_TEXT"
+        assert exc.value.status_code == 503
+        assert "timeout" not in str(exc.value).lower()
+
+    def test_other_failed_runs_keep_their_code(self):
+        events = [{"type": "response.completed", "response": {
+            "status": "failed", "error": {"code": "api_error", "message": "boom"}}}]
+        with pytest.raises(OpenClawProviderError) as exc:
+            _invoke(_make_provider(), events)
+        assert exc.value.error_code == "OPENCLAW_RESPONSES_FAILED"

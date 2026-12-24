@@ -289,9 +289,9 @@ def test_authenticated_adapter_contract_controller_tick_compiles(tmp_path, monke
     proposer_kw = seen_Invoke_kw[1]
     assert proposer_body["prompt"].startswith("Propose a factor_rule_v1")
     assert proposer_body["timeout_seconds"] == pytest.approx(88.0, abs=1.0)
-    assert proposer_body["max_output_tokens"] == 3072
+    assert proposer_body["max_output_tokens"] == 6144
     assert proposer_kw["timeout_seconds"] == pytest.approx(88.0, abs=1.0)
-    assert proposer_kw["max_output_tokens"] == 3072
+    assert proposer_kw["max_output_tokens"] == 6144
 
 
 def test_real_client_adapter_and_gateway_proposer_path_carries_deadline_and_limit(tmp_path, monkeypatch):
@@ -401,14 +401,14 @@ def test_real_client_adapter_and_gateway_proposer_path_carries_deadline_and_limi
         outcome = compiler.compile(_card(testability="testable"), source_id="src-1", digest="sha256:d1")
 
     assert outcome.status == COMPILED and outcome.artifact is not None, outcome.reason
-    # 1. Client -> Adapter payload carries the bounded deadline (60s - 2s margin = 58s) and max_output_tokens (4096).
+    # 1. Client -> Adapter payload carries the bounded deadline (60s - 2s margin = 58s) and max_output_tokens (7168).
     assert len(adapter_requests) == 1
     assert adapter_requests[0]["client_budget"] == pytest.approx(60.0, abs=1.5)
     assert adapter_requests[0]["body"]["timeout_seconds"] == pytest.approx(58.0, abs=1.0)
-    assert adapter_requests[0]["body"]["max_output_tokens"] == 4096
-    # 2. Adapter -> Gateway /v1/responses payload carries max_output_tokens (4096) and the bounded deadline (~58s).
+    assert adapter_requests[0]["body"]["max_output_tokens"] == 7168
+    # 2. Adapter -> Gateway /v1/responses payload carries max_output_tokens (7168) and the bounded deadline (~58s).
     assert len(gateway_requests) == 1
-    assert gateway_requests[0]["body"]["max_output_tokens"] == 4096
+    assert gateway_requests[0]["body"]["max_output_tokens"] == 7168
     assert gateway_requests[0]["gateway_budget"] == pytest.approx(58.0, abs=2.0)
     # 3. Ledger metered the proposer call and recorded the event with its outcome and usage.
     assert ledger.calls_today() == 1
