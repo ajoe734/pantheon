@@ -684,6 +684,52 @@ def _bound_search_excerpts(case, limit):
     return {**case, "groups": {**case["groups"], "evidence": {**evidence, "items": items}}}
 
 
+# Reference-only Observe sections, shortened in this order when every preview cut is not enough.
+_ADVISORY_OBSERVE_SECTIONS = ("tool_experiences", "tool_capability_requests", "lesson_endorsement_waiting")
+
+
+def _advisory_items(section):
+    items = section.get("candidates") if isinstance(section, Mapping) else section
+    return items if isinstance(items, list) else []
+
+
+def _keep_advisory_items(section, keep):
+    if not isinstance(section, Mapping):
+        return section[:keep]
+    candidates = section["candidates"][:keep]
+    kept = {c.get("lesson_candidate_id") for c in candidates}
+    result = {**section, "candidates": candidates, "truncated": True}
+    for key in ("candidate_ids", "human_endorsement_candidate_ids"):
+        if key in result:
+            result[key] = [i for i in result[key] if i in kept]
+    return result
+
+
+def _shortened_advisory(observe):
+    """Cumulative steps: drop a section's items from the end, then the section, then take the next one."""
+    for name in _ADVISORY_OBSERVE_SECTIONS:
+        if name not in observe:
+            continue
+        for keep in range(len(_advisory_items(observe[name])) - 1, 0, -1):
+            yield {**observe, name: _keep_advisory_items(observe[name], keep)}
+        observe = {k: v for k, v in observe.items() if k != name}
+        yield observe
+
+
+def _advisory_cuts(before, after):
+    """For the cycle record: section names, UTF-8 bytes before and after, items removed. No text."""
+    cuts = {}
+    for name in _ADVISORY_OBSERVE_SECTIONS:
+        if name not in before or (name in after and after[name] is before[name]):
+            continue
+        cuts[name] = {
+            "before": len(_compact_json(before[name]).encode()),
+            "after": len(_compact_json(after[name]).encode()) if name in after else 0,
+            "removed": len(_advisory_items(before[name])) - len(_advisory_items(after.get(name))),
+        }
+    return cuts
+
+
 def _largest_fitting_preview(render, maximum, best, budget):
     """Start from a known fit, including when a truncation marker costs more than the preview."""
     lo, hi = 1, maximum
@@ -698,10 +744,12 @@ def _largest_fitting_preview(render, maximum, best, budget):
 
 
 def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_details=None,
-                              budget=TURN_INPUT_BYTES_BUDGET):
-    """Cut in order: returned work, action sources, then evidence search previews.
+                              advisory_cuts=None, budget=TURN_INPUT_BYTES_BUDGET):
+    """Cut in order: returned work, action sources, evidence search previews, then advisory sections.
 
-    The final tier uses the same UTF-8 limit for cycle and proposal case files.
+    The search tier uses the same UTF-8 limit for cycle and proposal case files.
+    Advisory sections are shortened only with every preview at zero, after which
+    search previews are refilled; advisory_cuts receives what was not shown.
     On failure return the full projected prompt as before, and separately report
     its irreducible floor so turn_input_bytes still measures the refused input.
     """
@@ -733,11 +781,20 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
     cycle, proposals = previews(0)
     floor = render(required, cycle, proposals)
     size = len(floor.encode())
+    shown = required
+    if size > budget:
+        for shown in _shortened_advisory(required):
+            floor = render(shown, cycle, proposals)
+            size = len(floor.encode())
+            if size <= budget:
+                break
     if size <= budget:
+        if advisory_cuts is not None:
+            advisory_cuts.update(_advisory_cuts(required, shown))
         maximum = max((len(i["excerpt"].encode()) for cf in (case, *cases.values())
                        for i in cf.get("groups", {}).get("evidence", {}).get("items", [])
                        if i.get("kind") == "search_excerpt" and isinstance(i.get("excerpt"), str)), default=0)
-        return _largest_fitting_preview(lambda n: render(required, *previews(n)), maximum, floor, budget)
+        return _largest_fitting_preview(lambda n: render(shown, *previews(n)), maximum, floor, budget)
     if failure_details is not None:
         # Fixed buckets, no owner-provided keys or text in the failure record.
         parts = {"case_file": len(_compact_json(cycle).encode()),
@@ -746,7 +803,7 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
         if output is not None:
             parts["draft"] = len(_compact_json(output.model_dump(mode="json")).encode())
             parts["proposal_case_files"] = len(_compact_json(proposals).encode())
-        other = dict(required)
+        other = dict(shown)
         for key in ("books", "telemetry", "pool", "observations", "meeting_actions"):
             if key in other:
                 parts[key] = len(_compact_json(other.pop(key)).encode())
@@ -960,7 +1017,8 @@ def _project_case_history_for_prompt(case_file: Mapping[str, Any], root: str = "
     return result
 
 
-def _build_budgeted_case_prompt(persona, observe, cycle_case, output=None, proposal_cases=None, *, failure_details=None):
+def _build_budgeted_case_prompt(persona, observe, cycle_case, output=None, proposal_cases=None, *,
+                                failure_details=None, advisory_cuts=None):
     """One prompt projection and preview fitter for both ordinary turn entry points."""
     raw_cases = {str(i): dict(c) for i, c in (proposal_cases or {}).items()}
     original = _render_case_file_prompt(persona, observe, cycle_case)
@@ -976,7 +1034,8 @@ def _build_budgeted_case_prompt(persona, observe, cycle_case, output=None, propo
         history = _project_case_history_for_prompt(proposal, f"ProposalCaseFiles[{key}]", removed)
         projected = _project_case_file_for_prompt(history, bounded)
         cases[key] = _project_proposal_case_against_cycle_case(projected, case)
-    return _fit_prompt_within_budget(persona, bounded, case, output, cases, failure_details=failure_details)
+    return _fit_prompt_within_budget(persona, bounded, case, output, cases, failure_details=failure_details,
+                                     advisory_cuts=advisory_cuts)
 
 
 def build_case_file_prompt(persona: Mapping[str, Any], observe: Mapping[str, Any],
@@ -1718,7 +1777,12 @@ class PersonaCycleController:
             if not failure:
                 try:
                     tool_use = cycle.setdefault("tool_use", {})
-                    turn_prompt = _build_budgeted_case_prompt(persona, observe, cycle_case, failure_details=cycle)
+                    cuts: dict[str, Any] = {}
+                    turn_prompt = _build_budgeted_case_prompt(persona, observe, cycle_case, failure_details=cycle,
+                                                              advisory_cuts=cuts)
+                    if cuts:
+                        cycle["advisory_cuts"] = cuts
+                    experiences_removed = cuts.get("tool_experiences", {}).get("removed", 0)
                     cycle["turn_input_chars"] = len(turn_prompt)  # visible without gateway logs
                     cycle["turn_input_bytes"] = len(turn_prompt.encode("utf-8"))
                     cycle["largest_observe_keys"] = sorted(
@@ -1745,8 +1809,15 @@ class PersonaCycleController:
                               or set(output.proposals[i].case_file_item_ids) - case_file_item_ids(c) - set(returned)}
                     if unseen:
                         # The agent has not seen these decision-specific cases: show them, then re-decide.
+                        cuts = {}
                         revision_prompt = _build_budgeted_case_prompt(
-                            persona, observe, cycle_case, output, unseen, failure_details=cycle)
+                            persona, observe, cycle_case, output, unseen, failure_details=cycle,
+                            advisory_cuts=cuts)
+                        if cuts:
+                            cycle["revision_advisory_cuts"] = cuts
+                        # Items are dropped from the end, so the two turns together showed the longer prefix.
+                        experiences_removed = min(experiences_removed,
+                                                  cuts.get("tool_experiences", {}).get("removed", 0))
                         cycle["revision_turn_input_chars"] = len(revision_prompt)
                         cycle["revision_turn_input_bytes"] = len(revision_prompt.encode("utf-8"))
                         revised_turn, revised, revised_returned = self._brokered_turn(
@@ -1803,8 +1874,9 @@ class PersonaCycleController:
                     # Record explicit Persona disposition (adopted/ignored/retested) on loaded tool experiences.
                     if observe.get("tool_experiences"):
                         from services.persona.tool_experience import evaluate_tool_experience_decisions
+                        experiences = observe["tool_experiences"]
                         cycle["tool_experience_decisions"] = evaluate_tool_experience_decisions(
-                            observe.get("tool_experiences") or [],
+                            experiences[:len(experiences) - experiences_removed],
                             output,
                             tool_use,
                         )
