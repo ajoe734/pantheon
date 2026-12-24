@@ -239,3 +239,303 @@ class FakeRegistry:
         entry["artifact_state"] = body["target_state"]
         self.calls.append(("advance", body["target_state"], body.get("approver")))
         return {"entry": {"registry_id": registry_id, "artifact_state": body["target_state"]}}
+
+
+# ---------------------------------------------------------------------------
+# Schedule, slot serialization, and real HttpPoolCyclePorts -> FastAPI tests
+# (REGIME-FIT-CYCLE-CALLER-20261224)
+# ---------------------------------------------------------------------------
+
+
+def _store_snapshot(module) -> dict[str, bytes | None]:
+    paths = [module.store.tasks_path, module.store.runs_path, module.store.events_path]
+    return {p.name: p.read_bytes() if p.exists() else None for p in paths}
+
+
+def _write_taiex_store(root: Path, n: int = 3650, *, seed: int = 0, stay: float = 0.992) -> tuple[str, str]:
+    """Write ``n`` real-shape ``tw_index_daily`` normalized JSONL rows under ``root``."""
+    import json
+
+    _, ret = regime_path(n, seed=seed, stay=stay)
+    days = pd.bdate_range("2012-01-02", periods=n)
+    close = 8000.0 * np.exp(np.cumsum(ret))
+    part = root / "normalized" / "tw_index_daily" / "date=2026-12-23"
+    part.mkdir(parents=True, exist_ok=True)
+    decision_time = (days[-1] + pd.Timedelta(days=2)).strftime("%Y-%m-%dT00:00:00Z")
+    lines = []
+    for d, c in zip(days, close):
+        day = d.date().isoformat()
+        acquired = f"{day}T10:00:00Z"
+        lines.append(json.dumps({
+            "source_id": "tw-twse-mi-index",
+            "dataset": "tw_index_daily",
+            "metadata": {
+                "dataset": "tw_index_daily",
+                "normalized_dataset": "tw_index_daily",
+                "available_time": acquired,
+                "ingest_time": acquired,
+                "normalized_row": {
+                    "dataset": "tw_index_daily",
+                    "date": day,
+                    "series_id": TAIEX_ENTITY,
+                    "close": round(float(c), 4),
+                    "available_time": acquired,
+                    "ingest_time": acquired,
+                },
+            },
+        }, ensure_ascii=False))
+    (part / "taiex-history.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return days[-1].date().isoformat(), decision_time
+
+
+def test_three_personas_create_one_run_and_not_due_writes_nothing(research, monkeypatch, tmp_path):
+    module, client = research
+    monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(tmp_path / "absent"))
+    _fail_if_registry_called(module, monkeypatch)
+    monkeypatch.setattr(module, "utc_now", lambda: "2026-12-24T10:00:00Z")
+
+    first = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+    assert first.status_code == 202
+    run_id = first.json()["run_id"]
+    run = _wait(module, run_id)
+    assert run["status"] == "completed" and run["outcome"] == "unavailable"
+
+    before = _store_snapshot(module)
+    for _ in range(2):
+        again = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+        assert again.status_code == 200
+        body = again.json()
+        assert body["status"] == "not_due"
+        assert body["replayed"] is False
+        assert body["reason"] == "recent_fit_unavailable"
+        assert body["next_due_date"] == "2026-12-25"
+        assert body["last_run_id"] == run_id
+    assert _store_snapshot(module) == before
+    assert len(module.store.list_runs()) == 1
+
+
+def test_active_run_replays_same_run_for_other_personas_and_shares_template_slot(research, monkeypatch, tmp_path):
+    module, client = research
+    monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(tmp_path / "absent"))
+    _fail_if_registry_called(module, monkeypatch)
+    monkeypatch.setattr(module, "utc_now", lambda: "2026-12-24T10:00:00Z")
+
+    assert module._template_search_slot.acquire(blocking=False)
+    try:
+        first = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+        assert first.status_code == 202 and first.json()["status"] == "queued"
+        run_id = first.json()["run_id"]
+        # Second and third personas replay the same active run.
+        for _ in range(2):
+            replay = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+            assert replay.status_code == 202
+            assert replay.json()["run_id"] == run_id
+            assert replay.json()["replayed"] is True
+        # While template search holds the slot, the regime fit stays queued and never overlaps.
+        time.sleep(0.3)
+        assert module.store.get_run(run_id)["status"] == "queued"
+    finally:
+        module._template_search_slot.release()
+
+    finished = _wait(module, run_id)
+    assert finished["status"] == "completed" and finished["outcome"] == "unavailable"
+    assert len(module.store.list_runs()) == 1
+
+
+def test_route_cadence_windows_approved_candidates_and_canceled(research, monkeypatch, tmp_path):
+    module, client = research
+    clock = ["2026-12-24T10:00:00Z"]
+    monkeypatch.setattr(module, "utc_now", lambda: clock[0])
+
+    # Seed an approved run on 2026-12-24: due again after 182 days (2027-06-24).
+    module.store.put_run({
+        "id": "rrun-app-1", "run_id": "rrun-app-1", "task_id": "rtask-app-1",
+        "adapter": "regime_classifier_fit", "status": "completed", "outcome": "regime_fit_completed",
+        "tenant_id": TENANT, "idempotency_key": f"regime-fit:{TENANT}:TW:2026-12-24",
+        "created_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:01:00Z",
+        "completed_at": "2026-12-24T10:01:00Z",
+        "parameters": {"action_type": "regime_classifier_fit", "tenant_id": TENANT, "market": "TW"},
+        "regime_fit": {"status": "completed", "approved": ["markov_switching@0.15.0/regime-tw-volatility-medium-1"]},
+    })
+    before = _store_snapshot(module)
+    r1 = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+    assert r1.status_code == 200 and r1.json()["next_due_date"] == "2027-06-24"
+    assert r1.json()["reason"] == "recent_approved_fit"
+    assert _store_snapshot(module) == before
+
+    # Day 181: still not due.
+    clock[0] = "2027-06-23T23:59:00Z"
+    assert client.post(URL, headers=_cycle_headers(), json={"market": "TW"}).status_code == 200
+
+    # Day 182: due again. Use absent store so it completes unavailable and records today.
+    monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(tmp_path / "absent"))
+    clock[0] = "2027-06-24T00:00:01Z"
+    r2 = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+    assert r2.status_code == 202
+    _wait(module, r2.json()["run_id"])
+
+    # Candidates-only run on 2027-06-25: due again after 30 days (2027-07-25).
+    clock[0] = "2027-06-25T10:00:00Z"
+    module.store.put_run({
+        "id": "rrun-cand-1", "run_id": "rrun-cand-1", "task_id": "rtask-cand-1",
+        "adapter": "regime_classifier_fit", "status": "completed", "outcome": "regime_fit_completed",
+        "tenant_id": TENANT, "idempotency_key": f"regime-fit:{TENANT}:TW:2027-06-25",
+        "created_at": "2027-06-25T10:00:00Z", "updated_at": "2027-06-25T10:01:00Z",
+        "completed_at": "2027-06-25T10:01:00Z",
+        "parameters": {"action_type": "regime_classifier_fit", "tenant_id": TENANT, "market": "TW"},
+        "regime_fit": {"status": "completed", "approved": []},
+    })
+    r3 = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+    assert r3.status_code == 200 and r3.json()["next_due_date"] == "2027-07-25"
+    assert r3.json()["reason"] == "recent_fit_no_approved_models"
+
+    # Canceled run on 2027-07-25 blocks a second run on the same UTC day.
+    clock[0] = "2027-07-25T10:00:00Z"
+    module.store.put_run({
+        "id": "rrun-canc-1", "run_id": "rrun-canc-1", "task_id": "rtask-canc-1",
+        "adapter": "regime_classifier_fit", "status": "canceled",
+        "tenant_id": TENANT, "idempotency_key": f"regime-fit:{TENANT}:TW:2027-07-25",
+        "created_at": "2027-07-25T09:00:00Z", "updated_at": "2027-07-25T09:05:00Z",
+        "parameters": {"action_type": "regime_classifier_fit", "tenant_id": TENANT, "market": "TW"},
+    })
+    r4 = client.post(URL, headers=_cycle_headers(), json={"market": "TW"})
+    assert r4.status_code == 200 and r4.json()["next_due_date"] == "2027-07-26"
+    assert r4.json()["reason"] == "fit_run_already_recorded_today"
+
+
+def test_real_pool_cycle_ports_drive_fastapi_route_to_approved_medium_volatility(research, monkeypatch, tmp_path):
+    """Real HttpPoolCyclePorts._urllib -> real FastAPI route -> real normalized store -> FakeRegistry."""
+    import io
+    import json
+    from urllib.error import HTTPError
+    from urllib.parse import urlparse
+
+    import services.persona.pool_autonomy_cycle as pac
+    from scripts.issue_dev_paper_principals import issue_environment
+
+    module, client = research
+    store_root = tmp_path / "store"
+    _, decision_time = _write_taiex_store(store_root, n=3650, seed=0, stay=0.992)
+    monkeypatch.setenv("RESEARCH_REGIME_STORE_ROOT", str(store_root))
+    monkeypatch.setenv("RESEARCH_REGIME_TRUSTED_NOW", decision_time)
+    monkeypatch.setattr(module, "utc_now", lambda: "2026-12-24T10:00:00Z")
+
+    registry = FakeRegistry()
+    seen_registry = []
+
+    def fake_call(**kw):
+        seen_registry.append((kw["method"], kw["url"], kw["token_variable"], kw["tenant_id"]))
+        if kw["url"].endswith("/api/registry/entries"):
+            return registry.create_entry(kw["body"], idempotency_key=kw["extra_headers"]["Idempotency-Key"])
+        registry_id = kw["url"].split("/entries/")[1].split("/advance")[0]
+        return registry.advance(registry_id, kw["body"])
+
+    monkeypatch.setattr(module, "_retrain_call", fake_call)
+
+    class _Resp:
+        def __init__(self, content: bytes):
+            self._buf = io.BytesIO(content)
+
+        def read(self, *a):
+            return self._buf.read(*a)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _bridge_urlopen(request, timeout=15):
+        parsed = urlparse(request.full_url)
+        headers = dict(request.header_items())
+        content = request.data
+        resp = client.request(request.get_method(), parsed.path, content=content, headers=headers)
+        if resp.status_code >= 400:
+            raise HTTPError(request.full_url, resp.status_code, resp.text, {}, io.BytesIO(resp.content))
+        return _Resp(resp.content)
+
+    monkeypatch.setattr(pac, "urlopen", _bridge_urlopen)
+
+    issued = issue_environment({
+        "PANTHEON_ENV": "dev",
+        "PANTHEON_DEV_BFF_TENANT_ID": TENANT,
+        "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true",
+        "PANTHEON_DEV_BFF_JWT_SECRET": SECRET,
+        "PANTHEON_DEV_BFF_JWT_ISSUER": ISSUER,
+        "PANTHEON_DEV_BFF_JWT_AUDIENCE": AUDIENCE,
+    })
+    env = {
+        "RESEARCH_API_URL": "http://research.test",
+        "PERSONA_RESEARCH_SERVICE_TOKEN": issued["PERSONA_RESEARCH_SERVICE_TOKEN"],
+    }
+    persona = {"persona_id": "persona-1", "tenant_id": TENANT, "name": "P1", "mandate": "TW"}
+
+    # Missing credential fails closed and refuses unauthenticated requests.
+    unauth_ports = pac.HttpPoolCyclePorts(env={"RESEARCH_API_URL": "http://research.test"})
+    with pytest.raises(RuntimeError, match="owner_credential_unconfigured:research"):
+        unauth_ports.request_regime_model_fit(persona)
+    assert client.post(URL, json={"market": "TW"}).status_code in (401, 403)
+    assert client.post(URL, headers=_headers(), json={"market": "TW"}).status_code == 403
+    assert len(module.store.list_runs()) == 0
+
+    class _CyclePorts(pac.HttpPoolCyclePorts):
+        def current_pool(self, p):
+            return {"persona_id": p["persona_id"], "tenant_id": p["tenant_id"], "pool_version": 1, "members": []}
+
+        def reconcile_demands(self, p, members):
+            return []
+
+        def candidates(self, p, pool):
+            return []
+
+        def family(self, p, ref):
+            return None
+
+        def recall_tried_families(self, p):
+            return set()
+
+        def missing_datasets(self, p, pool):
+            return []
+
+        def open_demand(self, p, body):
+            return {"demand_id": "rd-1", "created": True}
+
+        def write_memory(self, p, entry):
+            return {"created": True}
+
+    ports = _CyclePorts(env=env)
+    cycle = pac.PoolAutonomyCycle(ports, now=lambda: "2026-12-24T10:00:00Z")
+    observe = {"pool": {"persona_id": "persona-1", "tenant_id": TENANT, "pool_version": 1, "members": []},
+               "pool_health": {"demand_reasons": []}, "unavailable": []}
+    result = cycle.run(persona, observe, "pk-1")
+    packet = {"packet_id": "pk-1", "observe": {"telemetry_refs": []}, "orient": {"evidence_bundle_refs": []},
+              "decide": {}, "act": {}, "learn": {"telemetry_refs": []}, "audit_refs": []}
+    pac.apply_to_packet(packet, result)
+
+    rf = packet["pool_autonomy"]["act"]["regime_fit"]
+    assert rf["status"] == "queued" and rf["run_id"]
+    run_id = rf["run_id"]
+
+    run = _wait(module, run_id)
+    assert run["status"] == "completed" and run["outcome"] == "regime_fit_completed", run.get("rejection")
+    assert run["paper_only"] is True
+    fit = run["regime_fit"]
+    assert fit["data_notes"]["tw_index_daily"]["rows"] == 3650
+    by_axis = {(a["axis"], a.get("horizon")): a for a in fit["axes"]}
+    med_vol = by_axis[("volatility", "medium")]
+    assert med_vol["registration"]["status"] == "approved", med_vol
+    assert med_vol["registration"]["model_version"] in fit["approved"]
+    assert all(c[2] == "RESEARCH_REGISTRY_SERVICE_TOKEN" and c[3] == TENANT for c in seen_registry)
+    assert all(e["metadata"]["scope"] == "paper" for e in registry.entries.values())
+
+    # Second and third persona calls on the same day answer not_due and write nothing.
+    before = _store_snapshot(module)
+    for idx in (2, 3):
+        p_other = {"persona_id": f"persona-{idx}", "tenant_id": TENANT, "name": f"P{idx}", "mandate": "TW"}
+        res = cycle.run(p_other, {**observe, "pool": {**observe["pool"], "persona_id": f"persona-{idx}"}}, f"pk-{idx}")
+        assert res["act"]["regime_fit"]["status"] == "not_due"
+        assert res["act"]["regime_fit"]["reason"] == "recent_approved_fit"
+        assert res["act"]["regime_fit"]["next_due_date"] == "2027-06-24"
+        assert res["act"]["regime_fit"]["last_run_id"] == run_id
+    assert _store_snapshot(module) == before
+    assert len(module.store.list_runs()) == 1

@@ -671,6 +671,19 @@ def _sanitize_failure_reason(reason: Any, message: Any = None) -> str:
     return f"SHA256_{digest}"
 
 
+# Texts the pinned Gateway (v2026.7.1) sends in place of an answer when a run
+# ends with nothing deliverable. A reasoning model that used up the output limit
+# gets here after the Gateway's own two "reasoning-only" resubmissions, which
+# are constants in that release and cannot be configured.
+_GATEWAY_NO_ANSWER_PREFIX = "\u26a0\ufe0f Agent couldn't generate a response."
+_GATEWAY_EMPTY_RUN_TEXT = "No response from OpenClaw."
+
+
+def _is_gateway_no_answer_text(text: str) -> bool:
+    reply = text.strip()
+    return reply == _GATEWAY_EMPTY_RUN_TEXT or reply.startswith(_GATEWAY_NO_ANSWER_PREFIX)
+
+
 def _format_failed_response_message(evt: Dict[str, Any]) -> str:
     resp = evt.get("response") if isinstance(evt.get("response"), dict) else {}
     err = resp.get("error") if resp.get("error") is not None else evt.get("error")
@@ -1818,6 +1831,15 @@ class AssistantOpenClawProvider:
                                         "call_id": item.get("call_id"),
                                     }
                                 )
+                    if not function_calls and _is_gateway_no_answer_text(reply):
+                        # 503: retryable "unavailable" for callers, never a
+                        # timeout, a wrong tool or an answer.
+                        return [{
+                            "type": "error",
+                            "error_code": "OPENCLAW_RESPONSES_NO_DELIVERABLE_TEXT",
+                            "status_code": 503,
+                            "message": "Gateway run ended with no deliverable answer text.",
+                        }], "return"
                     if nested_status == "failed":
                         return [{
                             "type": "error",

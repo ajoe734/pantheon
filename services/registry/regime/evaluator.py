@@ -14,7 +14,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -187,6 +187,45 @@ def session_complete(observations, session: str) -> Optional[str]:
     if close.empty or close.index[-1].date().isoformat() != session:
         return "tw_index_daily.close_not_visible_for_session"
     return None
+
+
+def visible_at(observations, now: str) -> list:
+    """The observations whose available time is not after the request time."""
+    from services.source_ingestion.feature_catalogue import parse_time
+
+    cutoff = parse_time(now)
+    return [o for o in observations if parse_time(o["available_time"]) <= cutoff]
+
+
+def latest_complete_session(observations, requested: str, *, now: str) -> str:
+    """Latest session on or before ``requested`` whose governed index close is visible at ``now``.
+
+    The close must also pass ``session_complete`` for its own session, so the resolved session is one
+    the evaluator can compute. Refused when that session is more than one trading session older than
+    the requested one. Trading sessions are governed calendar days (weekends and holidays excluded);
+    governed index dates decide which of them has data.
+    """
+    from services.execution.lean_runtime.instrument_candidates import is_trading_day
+    from services.research.regime.features import TAIEX_ENTITY, read_series
+
+    try:
+        target = date.fromisoformat(requested)
+    except ValueError:
+        raise EvaluationRefused("invalid_session", requested) from None
+    close = read_series(observations, "tw_index_daily", "close", decision_time=now, entity=TAIEX_ENTITY)
+    days = (stamp.date().isoformat() for stamp in reversed(close.index))
+    evaluated = next((d for d in days if d <= requested and session_complete(observations, d) is None), None)
+    if evaluated is None:
+        raise EvaluationRefused("session_data_incomplete",
+                                f"tw_index_daily.close_not_visible:requested={requested},evaluated=none")
+    day, older = date.fromisoformat(evaluated), 0
+    while day < target and older <= 1:
+        day += timedelta(days=1)
+        older += is_trading_day(day)
+    if older > 1:
+        raise EvaluationRefused("session_data_incomplete",
+                                f"tw_index_daily.close_stale:requested={requested},evaluated={evaluated}")
+    return evaluated
 
 
 # -- per-strategy records ------------------------------------------------------------------------
