@@ -439,3 +439,129 @@ def test_gate_to_registry_to_persona_ranks_supported_above_untested_without_inje
     assert supported.score_breakdown.evidence_quality == untested.score_breakdown.evidence_quality + 3.0
     assert supported.rank < untested.rank
     assert untested.blockers == ()
+
+
+def test_declared_strategy_families_come_only_from_structured_fields_and_pass_schema() -> None:
+    profile = extract_persona_strategy_profile(_persona())
+    validator = Draft7Validator(_schema())
+
+    declared_seed = _seed(
+        seed_id="seed-declared",
+        hypothesis="Alpha beta carry delta equity factor gamma hedge persists.",
+        feature_hints=["alpha", "beta", "carry"],
+        metadata={
+            "strategy_family": "mean-reversion",
+            "strategy_families": ["momentum, volume", "mean-reversion"],
+            "source_license_scope": "open",
+            "access_scope": ["research", "strategy_seed"],
+            "entitlement_tags": [],
+            "source_status": "active",
+            "execution_route": "none",
+        },
+    )
+    undeclared_seed = _seed(
+        seed_id="seed-undeclared",
+        hypothesis="Alpha beta momentum persists.",
+        feature_hints=["momentum", "alpha"],
+        metadata={
+            "source_license_scope": "open",
+            "access_scope": ["research", "strategy_seed"],
+            "entitlement_tags": [],
+            "source_status": "active",
+            "execution_route": "none",
+        },
+    )
+    declared_spec = _admitted_spec(
+        "spec-declared",
+        title="Alpha Beta Carry Delta Equity Factor Gamma Hedge",
+        hypothesis="Additional narrative words.",
+        provenance={"source_kind": "workflow", "source_refs": ["note-1"], "created_at": "2026-06-09T00:00:00Z"},
+        family="Mean-Reversion",
+        metadata={"strategy_family": "momentum"},
+    )
+    undeclared_spec = _admitted_spec(
+        "spec-undeclared",
+        title="Alpha Beta Momentum Carry",
+        hypothesis="Momentum persists.",
+        provenance={"source_kind": "workflow", "source_refs": ["note-2"], "created_at": "2026-06-09T00:00:00Z"},
+    )
+
+    matches = PersonaStrategyDiscoveryService().match_candidates(
+        profile,
+        strategy_seeds=[declared_seed, undeclared_seed],
+        strategy_specs=[declared_spec, undeclared_spec],
+        created_at="2026-06-10T00:00:00Z",
+    )
+    by_id = {m.matched_object_id: m.to_dict() for m in matches}
+    for payload in by_id.values():
+        validator.validate(payload)
+
+    assert by_id["seed-declared"]["metadata"]["declared_strategy_families"] == [
+        "mean_reversion",
+        "momentum",
+        "volume",
+    ]
+    assert by_id["seed-undeclared"]["metadata"]["declared_strategy_families"] == []
+    assert by_id["spec-declared"]["metadata"]["declared_strategy_families"] == [
+        "momentum",
+        "mean_reversion",
+    ]
+    assert by_id["spec-undeclared"]["metadata"]["declared_strategy_families"] == []
+
+
+def test_declared_strategy_families_do_not_change_scoring_thresholds_or_ranking() -> None:
+    profile = extract_persona_strategy_profile(_persona())
+    long_title_spec = _admitted_spec(
+        "spec-long",
+        title="Alpha Beta Carry Delta Equity Factor Gamma Hedge",
+        hypothesis="Additional narrative words persist.",
+        lifecycle_state="draft",
+        market_scope={"symbols": ["2330"], "venues": ["NYSE"], "asset_classes": ["futures"], "frequency": "daily"},
+        data_dependencies=[{"ref": "ohlcv", "kind": "dataset"}],
+        execution_profile={"signal_schema_version": "research-signal-v1", "quantity_type": "PERCENT_PORTFOLIO",
+                           "execution_mode_hint": "paper", "rebalance_cadence": "intraday"},
+        governance={"approval_required": True, "risk_profile": "high"},
+        metadata={"strategy_family": "momentum"},
+    )
+    undeclared_spec = _admitted_spec(
+        "spec-text",
+        title="Alpha Beta Momentum Carry",
+        hypothesis="Momentum persists.",
+        lifecycle_state="draft",
+        market_scope={"symbols": ["2330"], "venues": ["NYSE"], "asset_classes": ["futures"], "frequency": "daily"},
+        data_dependencies=[{"ref": "ohlcv", "kind": "dataset"}],
+        execution_profile={"signal_schema_version": "research-signal-v1", "quantity_type": "PERCENT_PORTFOLIO",
+                           "execution_mode_hint": "paper", "rebalance_cadence": "intraday"},
+        governance={"approval_required": True, "risk_profile": "high"},
+    )
+    undeclared_seed = _seed(
+        seed_id="seed-text",
+        hypothesis="Alpha beta momentum carry persists.",
+        feature_hints=["momentum"],
+        confidence=0.45,
+        market_scope=["NYSE"],
+        asset_class=["futures"],
+        holding_period="intraday",
+        required_data=["ohlcv"],
+        backend_hint=None,
+        risk_notes=["high"],
+        metadata={
+            "source_license_scope": "open",
+            "access_scope": ["research", "strategy_seed"],
+            "entitlement_tags": [],
+            "source_status": "active",
+            "execution_route": "none",
+        },
+    )
+
+    matches = PersonaStrategyDiscoveryService().match_candidates(
+        profile,
+        strategy_seeds=[undeclared_seed],
+        strategy_specs=[long_title_spec, undeclared_spec],
+        created_at="2026-06-10T00:00:00Z",
+    )
+    assert [(m.matched_object_id, m.rank, m.score, m.recommended_action.type) for m in matches] == [
+        ("seed-text", 1, 59.5, "create_research_ticket"),
+        ("spec-long", 2, 56.0, "create_research_ticket"),
+        ("spec-text", 3, 56.0, "create_research_ticket"),
+    ]
