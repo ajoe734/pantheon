@@ -3210,3 +3210,376 @@ def test_installed_adapter_finishes_unavailable_owner_card(sandbox, monkeypatch,
     assert first["prior"]["status"] == "review_approved", first
     second = poll()
     assert second["prior"]["status"] == "done", second
+
+
+# ---------------------------------------------------------------------------
+# unavailable-owner-closeout-reassigned-recovery
+# ---------------------------------------------------------------------------
+
+REASSIGNED_RECEIPT_ID = (
+    "lost-lease-bb7fecae631b7fceb542f72eafee2ff9a509dc4304b2986ca26e97046d95d140"
+)
+REASSIGNED_POINTER = {
+    "receipt_id": REASSIGNED_RECEIPT_ID,
+    "status": "reassigned",
+    "task_generation": 3,
+    "fence_generation": 4,
+    "replacement_generation": 4,
+}
+
+
+def reassigned_paused_card(
+    sandbox,
+    monkeypatch,
+    tmp_path,
+    *,
+    case="",
+    hosted_proven=False,
+    queue_record=None,
+    runtime_extra=None,
+    prepare=None,
+):
+    def _prepare(task):
+        task["generation"] = 4
+        task["worker_recovery"] = deepcopy(REASSIGNED_POINTER)
+        if isinstance(task.get("integration_receipt"), dict):
+            task["integration_receipt"]["task_generation"] = 2
+        if prepare:
+            prepare(task)
+
+    card = paused_card(
+        sandbox,
+        monkeypatch,
+        tmp_path,
+        case=case,
+        hosted_proven=hosted_proven,
+        prepare=_prepare,
+    )
+    default_queue_record = {
+        "status": "pending",
+        "intent": {
+            "event_id": "evt-codex-pending",
+            "event_key": "key-codex-pending",
+            "task_id": "prior",
+            "task_generation": 4,
+            "reason": "owned_finalize_dispatch",
+            "target_agent": "codex",
+            "target_display_name": "Codex",
+        },
+    }
+    card.state["queue"] = {
+        "events": {
+            "evt-codex-pending": (
+                deepcopy(queue_record) if queue_record is not None else default_queue_record
+            )
+        }
+    }
+    card.state["supervisor"] = {
+        "runtime_phase_reservations": {
+            "apply_post_dispatch_maintenance": {
+                "token": "phase-maintenance-1",
+                "reserved_at": api.iso_now(),
+            }
+        }
+    }
+    if runtime_extra:
+        for k, v in runtime_extra.items():
+            card.state[k] = deepcopy(v)
+    api.ORCHESTRATOR_STATE_FILE.write_text(json.dumps(card.state))
+    return card
+
+
+def test_unavailable_owner_reassigned_recovery_enters_acceptance_and_closes(
+    sandbox, monkeypatch, tmp_path
+):
+    card = reassigned_paused_card(sandbox, monkeypatch, tmp_path)
+    frozen_keys = FROZEN + ("worker_recovery",)
+
+    assert card.cycle()
+    after_first = store.load_snapshot(card.journal)
+    item = after_first["state"]["tasks"][0]
+    assert item["status"] == "blocked" and item["waiting_for"] == "Human/Ops"
+    assert {k: item.get(k) for k in frozen_keys} == {k: card.task.get(k) for k in frozen_keys}
+    assert item["completion_tracks"]["functional"]["status"] == "done"
+    assert item["completion_tracks"]["hosted"]["status"] == "external_wait"
+    assert after_first["state"]["blockers"][0]["kind"] == "external"
+    assert after_first["state"]["handoffs"][0]["status"] == "done"
+
+    assert not card.cycle()
+    assert store.load_snapshot(card.journal) == after_first
+
+    # Retire the stale pending Codex queue event through the supervisor's normal
+    # queue reconciliation, clear the finished maintenance phase reservation,
+    # and persist the settled runtime snapshot before hosted resume.
+    assert card.supervisor.reconcile_queue_intents(card.config, card.state)
+    assert card.state["queue"]["events"]["evt-codex-pending"]["status"] == "completed"
+    card.state["supervisor"].pop("runtime_phase_reservations", None)
+    api.ORCHESTRATOR_STATE_FILE.write_text(json.dumps(card.state))
+
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "resume_integration"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    resumed = saved_board(card)["tasks"][0]
+    assert resumed["status"] == "review_approved" and resumed["owner"] == "Codex"
+    assert {k: resumed.get(k) for k in frozen_keys} == {k: card.task.get(k) for k in frozen_keys}
+    assert not card.cycle()
+
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "reconcile_merged_done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    archived = api.load_archived_snapshot("prior")["task"]
+    assert archived["status"] == "done" and not saved_board(card)["tasks"]
+    assert {k: archived.get(k) for k in frozen_keys} == {k: card.task.get(k) for k in frozen_keys}
+
+
+@pytest.mark.parametrize("refusal", [
+    "pending_recovery",
+    "repl_gen_future",
+    "repl_gen_zero",
+    "inverted_gens",
+    "empty_receipt_id",
+    "future_integration_receipt",
+    "running_worker",
+    "recovery_pending_worker",
+    "unattributable_worker",
+    "active_lease",
+    "bare_lease",
+    "released_lease",
+    "borrowed_lease",
+    "queue_started",
+    "queue_launching",
+    "queue_retry_backoff",
+    "queue_lease_owner",
+    "queue_run_id",
+    "queue_other_actor",
+    "queue_missing_actor",
+    "queue_unattributable",
+    "phase_task_id",
+    "phase_launch_intent",
+    "phase_launch_receipt",
+    "receipt_pending",
+    "receipt_active_worker",
+    "receipt_other_actor",
+])
+def test_unavailable_owner_reassigned_recovery_refusals(
+    sandbox, monkeypatch, tmp_path, refusal
+):
+    queue_record = None
+    runtime_extra = None
+
+    def _prepare(task):
+        if refusal == "pending_recovery":
+            task["worker_recovery"] = {
+                "receipt_id": REASSIGNED_RECEIPT_ID,
+                "status": "pending",
+                "task_generation": 3,
+                "fence_generation": 4,
+            }
+        elif refusal == "repl_gen_future":
+            task["worker_recovery"]["replacement_generation"] = 5
+        elif refusal == "repl_gen_zero":
+            task["worker_recovery"]["replacement_generation"] = 0
+        elif refusal == "inverted_gens":
+            task["worker_recovery"]["task_generation"] = 4
+            task["worker_recovery"]["fence_generation"] = 3
+        elif refusal == "empty_receipt_id":
+            task["worker_recovery"]["receipt_id"] = ""
+        elif refusal == "future_integration_receipt":
+            task["integration_receipt"]["task_generation"] = 5
+
+    if refusal == "running_worker":
+        runtime_extra = {"workers": {"w1": {"task_id": "prior", "status": "running"}}}
+    elif refusal == "recovery_pending_worker":
+        runtime_extra = {"workers": {"w1": {"task_id": "prior", "status": "recovery_pending"}}}
+    elif refusal == "unattributable_worker":
+        runtime_extra = {"workers": {"w1": {"status": "running"}}}
+    elif refusal == "active_lease":
+        runtime_extra = {
+            "worker_worktrees": {"leases": {"prior": {"task_id": "prior", "active": True}}}
+        }
+    elif refusal == "bare_lease":
+        runtime_extra = {"worker_worktrees": {"leases": {"prior": {"task_id": "prior"}}}}
+    elif refusal == "released_lease":
+        runtime_extra = {
+            "worker_worktrees": {
+                "leases": {
+                    "prior": {
+                        "task_id": "prior",
+                        "workspace_task_id": "prior",
+                        "active": False,
+                        "released": True,
+                        "status": "released",
+                        "branch": "task/prior",
+                        "path": "/tmp/fixture",
+                        "status_root": str(api.STATUS_ROOT),
+                        "source_root": str(api.STATUS_ROOT),
+                        "repository_id": "pantheon",
+                        "base_ref": "origin/dev",
+                        "base_sha": "c" * 40,
+                        "last_used_at": api.iso_now(),
+                        "last_queue_event_id": "evt-done",
+                    }
+                }
+            }
+        }
+    elif refusal == "borrowed_lease":
+        runtime_extra = {
+            "worker_worktrees": {
+                "leases": {"other": {"task_id": "other", "workspace_task_id": "prior"}}
+            }
+        }
+    elif refusal in ("queue_started", "queue_launching", "queue_retry_backoff"):
+        queue_record = {
+            "status": refusal.removeprefix("queue_"),
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+            },
+        }
+    elif refusal == "queue_lease_owner":
+        queue_record = {
+            "status": "pending",
+            "lease_owner": "w1",
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+            },
+        }
+    elif refusal == "queue_run_id":
+        queue_record = {
+            "status": "pending",
+            "run_id": "w1",
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+            },
+        }
+    elif refusal == "queue_other_actor":
+        queue_record = {
+            "status": "pending",
+            "intent": {
+                "event_id": "evt-codex-pending",
+                "task_id": "prior",
+                "target_agent": "claude",
+                "target_display_name": "Claude",
+            },
+        }
+    elif refusal == "queue_missing_actor":
+        queue_record = {
+            "status": "pending",
+            "intent": {"event_id": "evt-codex-pending", "task_id": "prior"},
+        }
+    elif refusal == "queue_unattributable":
+        queue_record = {"status": "pending", "intent": {"event_id": "evt-orphan"}}
+    elif refusal == "phase_task_id":
+        runtime_extra = {
+            "supervisor": {
+                "runtime_phase_reservations": {"launch": {"task_id": "prior"}}
+            }
+        }
+    elif refusal == "phase_launch_intent":
+        runtime_extra = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "launch": {"launch_intent": {"task_id": "prior"}}
+                }
+            }
+        }
+    elif refusal == "phase_launch_receipt":
+        runtime_extra = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "launch": {"launch_receipt": {"worker": {"task_id": "prior"}}}
+                }
+            }
+        }
+    elif refusal == "receipt_pending":
+        runtime_extra = {
+            "worker_recovery_receipts": {REASSIGNED_RECEIPT_ID: {"status": "pending"}}
+        }
+    elif refusal == "receipt_active_worker":
+        runtime_extra = {
+            "workers": {"w-old": {"task_id": "other", "status": "running"}},
+            "worker_recovery_receipts": {
+                REASSIGNED_RECEIPT_ID: {
+                    "status": "reassigned",
+                    "replacement": {"worker_run_id": "w-old", "agent": "Codex"},
+                }
+            },
+        }
+    elif refusal == "receipt_other_actor":
+        runtime_extra = {
+            "worker_recovery_receipts": {
+                REASSIGNED_RECEIPT_ID: {
+                    "status": "reassigned",
+                    "replacement": {"agent": "Claude"},
+                }
+            }
+        }
+
+    card = reassigned_paused_card(
+        sandbox,
+        monkeypatch,
+        tmp_path,
+        queue_record=queue_record,
+        runtime_extra=runtime_extra,
+        prepare=_prepare,
+    )
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+
+def test_unavailable_owner_enter_acceptance_requires_clean_runtime(
+    sandbox, monkeypatch, tmp_path
+):
+    card = reassigned_paused_card(sandbox, monkeypatch, tmp_path)
+    state = saved_board(card)
+    task = state["tasks"][0]
+    with pytest.raises(ValueError, match="runtime admission snapshot unavailable"):
+        closeout.enter_acceptance(
+            api, card.config, state, task, "terminal_quota:codex", runtime=None
+        )
+    busy_runtime = {
+        "version": 2,
+        "workers": {"w1": {"task_id": "prior", "status": "running"}},
+        "queue": {"events": {}},
+    }
+    with pytest.raises(ValueError, match="active worker"):
+        closeout.enter_acceptance(
+            api, card.config, state, task, "terminal_quota:codex", runtime=busy_runtime
+        )
+
+
+def test_unavailable_owner_reassigned_recovery_invariance(
+    sandbox, monkeypatch, tmp_path
+):
+    from rewrite import worker_recovery
+
+    card = reassigned_paused_card(
+        sandbox, monkeypatch, tmp_path, case="owner_available"
+    )
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+    # Global predicates stay strict.
+    assert worker_recovery.task_has_active_worker_recovery(card.task) is True
+    with pytest.raises(api.DependencyContractBusy, match="has pending worker_recovery"):
+        api._dependency_contract_validate_worker_recovery(card.task["id"], card.task)
+
+
+def test_dev_plan_editable_still_refuses_reassigned_recovery(sandbox):
+    pre_dispatch = row("editable", generation=4, worker_recovery=deepcopy(REASSIGNED_POINTER))
+    journal = sandbox(pre_dispatch)
+    refused(journal, {"next": "note"})
