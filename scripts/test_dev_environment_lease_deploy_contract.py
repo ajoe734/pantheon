@@ -4226,3 +4226,152 @@ def test_rollback_baseline_step_rejects_unusable_admission(tmp_path, case, reaso
             "previous_frontend_sha": fixture["frontend_sha"],
         }))
     _assert_drift_rejected(tmp_path, fixture, reason)
+
+
+# Root 51616011842: the dev project lost billing while the VM stack was deploying.
+_CUT_OFF_ROOT = 51616011842
+_CUT_OFF_CANDIDATE = "4b9c5c933bf0005eed5541738bd4a01250a8aee6"
+_CUT_OFF_MANIFEST = "b57469be0fb83822f4844740b8c7d014bd0ba200"
+_CUT_OFF_FRONTEND = "3e7414bb17f9a2b9e73f36608f05a1b725420c99"
+_ADMIT_JOB = "Admit and switch exact FE/BFF release"
+
+
+def _cut_off_fixture(deploy_conclusion: str = "failure", switch_conclusion: str = "failure") -> dict:
+    def step(name, conclusion):
+        return {"name": name, "status": "completed", "conclusion": conclusion}
+
+    deploy = {
+        "name": "Deploy dev under shared environment lease",
+        "run_attempt": 1,
+        "conclusion": deploy_conclusion,
+        "steps": [
+            step("Capture exact hosted FE and BFF rollback baseline", "success"),
+            step("Capture actual prior artifacts under pinned dev lease", "success"),
+            step("Upload sealed prior artifact metadata before candidate mutation", "success"),
+            step("Deploy dev VM stack under lease", switch_conclusion),
+            step("Compensate dev deployment failure to exact hosted baseline", "failure"),
+        ],
+    }
+    admit = {"name": _ADMIT_JOB, "run_attempt": 1, "conclusion": "skipped", "steps": []}
+    verdict = {"name": "Post-deploy acceptance verdict", "run_attempt": 1, "conclusion": "skipped", "steps": []}
+    # As sealed by that Root before it switched anything.
+    sealed = {
+        "backend_switch_run_id": None,
+        "baseline_source": "accepted_frontend_pair_manifest+live_bff_match",
+        "candidate_backend_sha": _CUT_OFF_CANDIDATE,
+        "candidate_frontend_sha": _CUT_OFF_FRONTEND,
+        "observed_live_bff_sha": _CUT_OFF_MANIFEST,
+        "previous_backend_sha": _CUT_OFF_MANIFEST,
+        "previous_fe_manifest_backend_sha": _CUT_OFF_MANIFEST,
+        "previous_frontend_sha": _CUT_OFF_FRONTEND,
+        "release_candidate_id": "0913d2ca90765b3a913a79fdd4450755b5567b515edb796646d04410b8d3a3a6",
+        "schema_version": "pantheon.dev-release-rollback-baseline.v1",
+    }
+    return dict(
+        manifest_backend=_CUT_OFF_MANIFEST,
+        served_backend=_CUT_OFF_CANDIDATE,
+        frontend_sha=_CUT_OFF_FRONTEND,
+        backend_commits_on_dev=(_CUT_OFF_MANIFEST, _CUT_OFF_CANDIDATE),
+        frontend_commits_on_dev=(_CUT_OFF_FRONTEND,),
+        runs=[{"id": _CUT_OFF_ROOT, "run_attempt": 1, "status": "completed", "conclusion": "failure"}],
+        jobs_by_run={_CUT_OFF_ROOT: [deploy, admit, verdict]},
+        artifacts_by_run={_CUT_OFF_ROOT: [
+            {"id": 123, "name": f"pantheon-dev-release-admission-{_CUT_OFF_ROOT}-1", "expired": False},
+        ]},
+        artifact_zips={123: _admission_zip(json.dumps(sealed))},
+        current_run_id="51700000000",
+    )
+
+
+def _add_root_stopped_before_switch(fixture: dict, run_id: int) -> None:
+    fixture["runs"].append({"id": run_id, "run_attempt": 1, "status": "completed", "conclusion": "failure"})
+    fixture["jobs_by_run"][run_id] = [{
+        "name": "Deploy dev under shared environment lease",
+        "run_attempt": 1,
+        "conclusion": "failure",
+        "steps": [
+            {"name": "Capture exact hosted FE and BFF rollback baseline", "status": "completed",
+             "conclusion": "failure"},
+            {"name": "Deploy dev VM stack under lease", "status": "completed", "conclusion": "skipped"},
+        ],
+    }]
+
+
+@pytest.mark.parametrize("deploy_conclusion", ["failure", "cancelled"])
+@pytest.mark.parametrize("switch_conclusion", ["failure", "cancelled"])
+def test_rollback_baseline_step_accepts_root_51616011842_interrupted_deploy(
+    tmp_path, deploy_conclusion, switch_conclusion,
+):
+    fixture = _cut_off_fixture(deploy_conclusion, switch_conclusion)
+    # Later Roots rejected at the baseline step never switched and are not chosen.
+    _add_root_stopped_before_switch(fixture, _CUT_OFF_ROOT + 1)
+    proc, outputs, baseline, _ = _run_rollback_baseline_step(tmp_path, **fixture)
+    assert proc.returncode == 0, proc.stderr
+    assert outputs == {
+        "sha": _CUT_OFF_CANDIDATE,
+        "manifest_backend_sha": _CUT_OFF_MANIFEST,
+        "frontend_sha": _CUT_OFF_FRONTEND,
+    }
+    assert baseline["previous_backend_sha"] == baseline["observed_live_bff_sha"] == _CUT_OFF_CANDIDATE
+    assert baseline["previous_fe_manifest_backend_sha"] == _CUT_OFF_MANIFEST
+    assert baseline["backend_switch_run_id"] == str(_CUT_OFF_ROOT)
+    assert baseline["baseline_source"] == (
+        "accepted_frontend_pair_manifest+served_bff_after_interrupted_backend_deploy_root_51616011842"
+    )
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("served_backend", "candidate_backend_sha"),
+    ("manifest_backend", "previous_fe_manifest_backend_sha"),
+    ("frontend_sha", "previous_frontend_sha"),
+])
+def test_rollback_baseline_step_interrupted_deploy_rejects_changed_identity(tmp_path, field, reason):
+    fixture = _cut_off_fixture()
+    fixture[field] = "1" * 40
+    fixture["backend_commits_on_dev"] += (fixture[field],)
+    fixture["frontend_commits_on_dev"] += (fixture[field],)
+    _assert_drift_rejected(tmp_path, fixture, reason, _CUT_OFF_ROOT)
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled", None])
+def test_rollback_baseline_step_interrupted_deploy_rejects_any_admit_step(tmp_path, conclusion):
+    fixture = _cut_off_fixture()
+    jobs = fixture["jobs_by_run"][_CUT_OFF_ROOT]
+    fixture["runs"][0]["run_attempt"] = 2
+    jobs.append(dict(jobs[1], run_attempt=2, steps=[{"name": "Set up job", "conclusion": conclusion}]))
+    _assert_drift_rejected(tmp_path, fixture, "an Admit step ran", _CUT_OFF_ROOT)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("missing", "missing or ambiguous"),
+    ("ambiguous", "missing or ambiguous"),
+    ("expired", "expired admission"),
+])
+def test_rollback_baseline_step_interrupted_deploy_requires_one_live_admission(tmp_path, case, reason):
+    fixture = _cut_off_fixture()
+    artifacts = fixture["artifacts_by_run"][_CUT_OFF_ROOT]
+    if case == "missing":
+        artifacts.clear()
+    elif case == "ambiguous":
+        artifacts.append(dict(artifacts[0], id=124))
+    else:
+        artifacts[0]["expired"] = True
+    _assert_drift_rejected(tmp_path, fixture, reason, _CUT_OFF_ROOT)
+
+
+@pytest.mark.parametrize("deploy_conclusion,switch_conclusion,reason", [
+    ("failure", "success", "deploy job did not succeed"),
+    ("success", "failure", "switch step did not succeed"),
+    ("timed_out", "failure", "deploy job did not succeed"),
+    ("failure", "timed_out", "deploy job did not succeed"),
+])
+def test_rollback_baseline_step_rejects_other_unsuccessful_deploys(
+    tmp_path, deploy_conclusion, switch_conclusion, reason,
+):
+    fixture = _cut_off_fixture(deploy_conclusion, switch_conclusion)
+    _assert_drift_rejected(tmp_path, fixture, reason, _CUT_OFF_ROOT)
+
+
+def test_rollback_baseline_step_interrupted_deploy_with_skipped_switch_is_not_chosen(tmp_path):
+    fixture = _cut_off_fixture(switch_conclusion="skipped")
+    _assert_drift_rejected(tmp_path, fixture, "no completed backend-switching Root", _CUT_OFF_ROOT)

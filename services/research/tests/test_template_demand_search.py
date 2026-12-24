@@ -2747,3 +2747,184 @@ def test_both_budget_stops_read_as_a_normal_end(reason):
              'meta': {'surfaces': {k: {'status': 'ok'} for k in ('alpha_factory_demands', 'alpha_factory_runs')}}}
     assert stage_template_search(board, now)['status'] == 'passed'
     assert stage_gate_attempts(board, now)['status'] == 'passed'
+
+
+def install_baseline_search_child_fixtures():
+    """Loaded by sitecustomize.py only inside the disposable baseline-guard child test."""
+    import os
+    from services.research import governed_market_dataset, template_demand_search
+
+    log_path = Path(os.environ['SEARCH_BASELINE_RSS_LOG'])
+    real_rss = template_demand_search.process_rss_bytes
+    parent_statm = Path(f'/proc/{os.getppid()}/statm')
+
+    def record_rss(statm_path=template_demand_search.PROC_STATM_PATH):
+        value = real_rss(statm_path)
+        if Path(statm_path) == parent_statm:
+            with log_path.open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps({'service_rss_bytes': value}) + '\n')
+        return value
+
+    template_demand_search.process_rss_bytes = record_rss
+    # Use the explicit hosted 1536 MiB limit (1610612736 B) rather than the test host's cgroup limit.
+    template_demand_search.CGROUP_MEMORY_MAX_PATH = Path(os.environ['RESEARCH_ORCHESTRATOR_DATA_DIR']) / 'no-cgroup-max'
+    real_init = template_demand_search.TemplateDemandSearch.__init__
+
+    def patched_init(self, *args, **kwargs):
+        kwargs.setdefault('cgroup_memory_max_path', template_demand_search.CGROUP_MEMORY_MAX_PATH)
+        real_init(self, *args, **kwargs)
+
+    template_demand_search.TemplateDemandSearch.__init__ = patched_init
+
+    def load(*, strategy_id, as_of, policy):
+        return attested_view(history_days=120)
+
+    def owner(request, timeout):
+        if '/api/personas/' in request.full_url:
+            persona = request.full_url.split('/')[-1]
+            body = {'tenant_id': 'tenant-a', 'persona_id': persona}
+        else:
+            body = entries(os.environ.get('SEARCH_BASELINE_TEMPLATE_ID', 'qlib_alpha158:KMID'))
+        return io.BytesIO(json.dumps(body).encode())
+
+    import urllib.request
+
+    governed_market_dataset.load_settled_market_dataset = load
+    urllib.request.urlopen = owner
+
+
+def test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_same_service(tmp_path):
+    """Run search -> real regime fit -> search in one fresh service process at the hosted 1536 MiB limit."""
+    import os
+    import subprocess
+    import sys
+    from services.research import template_search_process
+    from services.research.tests.test_regime_research_route import _write_taiex_store
+
+    # AC7: guard constants and time/run budgets remain unchanged.
+    assert SEARCH_COLD_BYTES == 640 * 1024**2
+    assert EVALUATION_MEMORY_INCREMENT_BYTES == 448 * 1024**2
+    assert RUN_BUDGET == 10
+    assert RUN_TIME_BUDGET_SECONDS == 600.0
+    assert template_search_process.TIMEOUT_SECONDS == 1200
+
+    hosted_limit = 1610612736
+    store_root = tmp_path / 'regime-store'
+    _, decision_time = _write_taiex_store(store_root, n=3650, seed=0, stay=0.992)
+    site_dir = tmp_path / 'site'
+    site_dir.mkdir()
+    (site_dir / 'sitecustomize.py').write_text(
+        "try:\n"
+        "    import os\n"
+        "    if os.environ.get('SEARCH_BASELINE_CHILD_FIXTURE') == '1':\n"
+        "        from services.research.tests.test_template_demand_search import install_baseline_search_child_fixtures\n"
+        "        install_baseline_search_child_fixtures()\n"
+        "except BaseException:\n"
+        "    import os\n"
+        "    os._exit(78)\n",
+        encoding='utf-8',
+    )
+    rss_log = tmp_path / 'service_rss.jsonl'
+    repo_root = str(Path(__file__).resolve().parents[3])
+    data_dir = tmp_path / 'research'
+    script = (
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"os.environ['RESEARCH_ORCHESTRATOR_EVENT_STORE_BOOTSTRAP'] = '0'\n"
+        f"os.environ['RESEARCH_ORCHESTRATOR_DATA_DIR'] = {str(data_dir)!r}\n"
+        f"os.environ['ALPHA_REPLICATION_DATA_DIR'] = {str(tmp_path / 'alpha')!r}\n"
+        f"os.environ['RESEARCH_REPLICATION_TRIAL_COUNTER_PATH'] = {str(tmp_path / 'trials.json')!r}\n"
+        f"os.environ['RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES'] = {str(hosted_limit)!r}\n"
+        "os.environ['RESEARCH_PERSONA_SERVICE_TOKEN'] = 'local-fixture'\n"
+        "os.environ['RESEARCH_REGISTRY_SERVICE_TOKEN'] = 'local-fixture'\n"
+        f"os.environ['RESEARCH_REGIME_STORE_ROOT'] = {str(store_root)!r}\n"
+        f"os.environ['RESEARCH_REGIME_TRUSTED_NOW'] = {decision_time!r}\n"
+        "os.environ['REGISTRY_STORE_BACKEND'] = 'memory'\n"
+        f"os.environ['SEARCH_BASELINE_RSS_LOG'] = {str(rss_log)!r}\n"
+        "os.environ['SEARCH_BASELINE_CHILD_FIXTURE'] = '1'\n"
+        f"os.environ['PYTHONPATH'] = {os.pathsep.join([str(site_dir), repo_root])!r}\n"
+        "import services.research.main as m\n"
+        "reg_entries = {}\n"
+        "reg_seq = [0]\n"
+        "def fake_call(**kw):\n"
+        "    if kw['method'] == 'GET':\n"
+        "        sid = kw['url'].split('/strategies/')[1].split('/entries')[0]\n"
+        "        return [{'entry': e} for e in reg_entries.values() if e['strategy_id'] == sid]\n"
+        "    if kw['url'].endswith('/api/registry/entries'):\n"
+        "        reg_seq[0] += 1\n"
+        "        rid = f'reg-{reg_seq[0]}'\n"
+        "        e = {**kw['body'], 'registry_id': rid, 'owner_tenant': kw['tenant_id']}\n"
+        "        reg_entries[rid] = e\n"
+        "        return {'entry': e}\n"
+        "    rid = kw['url'].split('/entries/')[1].split('/advance')[0]\n"
+        "    reg_entries[rid]['artifact_state'] = kw['body']['target_state']\n"
+        "    return {'entry': reg_entries[rid]}\n"
+        "m._retrain_call = fake_call\n"
+        "def run_search(n, template_id):\n"
+        "    os.environ['SEARCH_BASELINE_TEMPLATE_ID'] = template_id\n"
+        "    d = m.research_demand_store.open('tenant-a', {\n"
+        "        'persona_id': f'p-{n}', 'mandate': 'TW equity', 'missing_datasets': [],\n"
+        "        'tried_families': [], 'short_measure': 'effective_bets', 'pool_version': 0,\n"
+        "    })\n"
+        "    rid = f'rrun-s-{n}'\n"
+        "    params = {'action_type': 'template_search', 'tenant_id': 'tenant-a',\n"
+        "              'persona_id': f'p-{n}', 'demand_id': d['demand_id']}\n"
+        "    m.store.put_task({'task_id': rid, 'status': 'running', 'tenant_id': 'tenant-a'})\n"
+        "    m.store.put_run({'id': rid, 'run_id': rid, 'task_id': rid, 'tenant_id': 'tenant-a',\n"
+        "                     'adapter': 'template_demand_gate', 'status': 'queued',\n"
+        "                     'created_at': '2026-12-03T23:59:59Z', 'parameters': params, 'events': []})\n"
+        "    try:\n"
+        "        m._execute_template_search(rid, params)\n"
+        "    except (m._RetrainFinished, m._RetrainFailure) as exc:\n"
+        "        return m.get_run(rid)['template_search']['reason'], type(exc).__name__\n"
+        "    raise AssertionError('search did not terminate')\n"
+        "s1_reason, s1_exc = run_search(1, 'qlib_alpha158:KMID')\n"
+        f"rss_log = Path({str(rss_log)!r})\n"
+        "readings_before = [json.loads(line)['service_rss_bytes'] for line in rss_log.read_text().splitlines()]\n"
+        "m.store.put_task({'task_id': 'rrun-fit', 'status': 'running', 'tenant_id': 'tenant-a'})\n"
+        "m.store.put_run({'id': 'rrun-fit', 'run_id': 'rrun-fit', 'task_id': 'rrun-fit', 'tenant_id': 'tenant-a',\n"
+        "                 'adapter': 'regime_classifier_fit', 'status': 'queued', 'paper_only': True,\n"
+        "                 'created_at': '2026-12-24T10:00:00Z',\n"
+        "                 'parameters': {'action_type': 'regime_classifier_fit', 'tenant_id': 'tenant-a', 'market': 'TW'},\n"
+        "                 'events': []})\n"
+        "try:\n"
+        "    m._execute_regime_fit('rrun-fit', m.get_run('rrun-fit')['parameters'])\n"
+        "except m._RetrainFinished as done:\n"
+        "    fit_outcome = (done.outcome, done.reason)\n"
+        "s2_reason, s2_exc = run_search(2, 'qlib_alpha158:KLEN')\n"
+        "readings_all = [json.loads(line)['service_rss_bytes'] for line in rss_log.read_text().splitlines()]\n"
+        "readings_after = readings_all[len(readings_before):]\n"
+        "forbidden = {\n"
+        "    'numpy', 'pandas', 'scipy', 'statsmodels', 'sklearn', 'ruptures',\n"
+        "    'pantheon_vendor_jumpmodels', 'vectorbt',\n"
+        "    'services.research.regime.features', 'services.research.regime.models',\n"
+        "    'services.research.regime.validation',\n"
+        "}\n"
+        "found = sorted(mod for mod in sys.modules if mod in forbidden or mod.split('.')[0] in forbidden)\n"
+        "fit_run = m.get_run('rrun-fit')\n"
+        "print(json.dumps({\n"
+        "    's1': [s1_reason, s1_exc],\n"
+        "    's2': [s2_reason, s2_exc],\n"
+        "    'fit_outcome': fit_outcome,\n"
+        "    'child_peak_rss_bytes': fit_run['regime_fit'].get('child_peak_rss_bytes'),\n"
+        "    'service_rss_before': readings_before[0],\n"
+        "    'service_rss_after': readings_after[0],\n"
+        "    'forbidden': found,\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, '-B', '-c', script],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data['s1'][0] == 'search_completed' and data['s1'][1] == '_RetrainFinished', data
+    assert data['s2'][0] == 'search_completed' and data['s2'][1] == '_RetrainFinished', data
+    assert 'market_evaluation_over_memory' not in data['s2'][0]
+    assert data['fit_outcome'] == ['regime_fit_completed', 'candidates_only'], data
+    assert data['child_peak_rss_bytes'] and data['child_peak_rss_bytes'] > 0
+    assert data['forbidden'] == [], data['forbidden']
+    assert abs(data['service_rss_after'] - data['service_rss_before']) <= 32 * 1024**2, data

@@ -1,9 +1,15 @@
+import contextlib
+import functools
+import io
 import json
+import logging
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import traceback
+import warnings
 from pathlib import Path
 
 import pytest
@@ -3705,26 +3711,143 @@ def _build_three_account_replacement_scenario(tmp_path: Path, *, zero_fill_flat:
     }
 
 
-def _run_continuity_cli(tmp_path: Path, scenario: dict, *, runtime_ids: list[str] | None = None,
-                        extra_args: list[str] | None = None, env: dict | None = None):
-    probe_path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+_PAPER_LEDGER_PROBE_PATH = (
+    Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+)
+
+
+@functools.lru_cache(maxsize=None)
+def _paper_ledger_probe_code():
+    return compile(_PAPER_LEDGER_PROBE_PATH.read_bytes(), str(_PAPER_LEDGER_PROBE_PATH), "exec", dont_inherit=True)
+
+
+def _run_probe_in_process(argv: list[str], *, cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    """Run the continuity probe as ``__main__`` in this process, as ``subprocess.run(text=True)`` would.
+
+    Each call executes the probe in a new namespace, so its module globals never outlive the call.
+    Environment, argv, sys.path, cwd and root logging handlers are restored afterwards.
+    """
+    saved_env, saved_argv, saved_path, saved_cwd = dict(os.environ), sys.argv, list(sys.path), os.getcwd()
+    root_logger = logging.getLogger()
+    saved_handlers, saved_level = root_logger.handlers, root_logger.level
+    stdout, stderr = io.StringIO(), io.StringIO()
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        sys.argv = list(argv)
+        os.chdir(cwd)
+        # A new interpreter has no root handlers: log warnings reach stderr, not pytest's capture.
+        root_logger.handlers, root_logger.level = [], logging.WARNING
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("default")
+            for hidden in (DeprecationWarning, PendingDeprecationWarning, ImportWarning, ResourceWarning):
+                warnings.simplefilter("ignore", hidden)
+            try:
+                exec(_paper_ledger_probe_code(), {"__name__": "__main__", "__file__": argv[0]})
+                returncode = 0
+            except SystemExit as exc:
+                returncode = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+                if exc.code is not None and not isinstance(exc.code, int):
+                    print(exc.code, file=sys.stderr)
+            except Exception:
+                traceback.print_exc()
+                returncode = 1
+            for item in caught:
+                stderr.write(warnings.formatwarning(item.message, item.category, item.filename, item.lineno))
+    finally:
+        root_logger.handlers, root_logger.level = saved_handlers, saved_level
+        os.chdir(saved_cwd)
+        sys.path[:] = saved_path
+        sys.argv = saved_argv
+        os.environ.clear()
+        os.environ.update(saved_env)
+    return subprocess.CompletedProcess(argv, returncode, stdout.getvalue(), stderr.getvalue())
+
+
+def _continuity_cli_args(tmp_path: Path, scenario: dict, *, runtime_ids: list[str] | None = None,
+                         extra_args: list[str] | None = None) -> list[str]:
     before_snap_path = tmp_path / "before_snapshot.json"
     after_snap_path = tmp_path / "after_snapshot.json"
     before_snap_path.write_text(json.dumps(scenario["before_snapshot"]), encoding="utf-8")
     after_snap_path.write_text(json.dumps(scenario["after_snapshot"]), encoding="utf-8")
-    cmd = [
-        sys.executable, str(probe_path), "--verify-replacement",
+    args = [
+        "--verify-replacement",
         "--before-snapshot", str(before_snap_path),
         "--before-state-root", str(scenario["before_root"]),
         "--after-snapshot", str(after_snap_path),
         "--after-state-root", str(scenario["after_root"]),
     ]
     for rid in runtime_ids or []:
-        cmd.extend(["--runtime-id", rid])
+        args.extend(["--runtime-id", rid])
     if extra_args:
-        cmd.extend(extra_args)
+        args.extend(extra_args)
+    return args
+
+
+def _run_continuity_cli(tmp_path: Path, scenario: dict, *, runtime_ids: list[str] | None = None,
+                        extra_args: list[str] | None = None, env: dict | None = None):
+    args = _continuity_cli_args(tmp_path, scenario, runtime_ids=runtime_ids, extra_args=extra_args)
     run_env = {"PATH": os.environ.get("PATH", "")} if env is None else env
-    return subprocess.run(cmd, cwd=probe_path.parents[2], env=run_env, capture_output=True, text=True, timeout=30, check=False)
+    return _run_probe_in_process(
+        [str(_PAPER_LEDGER_PROBE_PATH), *args], cwd=_PAPER_LEDGER_PROBE_PATH.parents[2], env=run_env,
+    )
+
+
+def _fail_one_continuity_account(scenario: dict) -> dict:
+    """One unverifiable and one mismatched account on the real three-account rows: overall ``failed``."""
+    scenario["after_snapshot"]["histories"]["rt-3b65a843"]["complete"] = False
+    scenario["after_snapshot"]["trading_pulse"]["data"]["runtime_rows"][1]["executed_trade_count"] = 999
+    return scenario
+
+
+def test_paper_ledger_in_process_probe_runs_do_not_leak_state_in_either_order(tmp_path):
+    from services.execution.lean_runtime import paper_runtime
+
+    passing = _build_three_account_replacement_scenario(tmp_path / "passing")
+    failing = _fail_one_continuity_account(_build_three_account_replacement_scenario(tmp_path / "failing"))
+    runs = {
+        "passing": lambda: _run_continuity_cli(tmp_path / "passing", passing),
+        "failing": lambda: _run_continuity_cli(
+            tmp_path / "failing", failing, runtime_ids=["rt-3b65a843", "rt-3252fa75"],
+            env={"PANTHEON_TENANT_ID": "tenant-other", "PANTHEON_PERFORMANCE_STATE_ROOT": str(tmp_path)},
+        ),
+    }
+
+    def _process_state():
+        return (dict(os.environ), list(sys.argv), list(sys.path), os.getcwd(), sys.stdout, sys.stderr,
+                list(logging.getLogger().handlers), logging.getLogger().level, list(warnings.filters),
+                {name: id(value) for name, value in vars(paper_runtime).items()})
+
+    def _run_in_order(*names):
+        results = {}
+        for name in names:
+            before = _process_state()
+            done = runs[name]()
+            assert _process_state() == before, name
+            results[name] = (done.returncode, done.stdout, done.stderr)
+        return results
+
+    forward = _run_in_order("passing", "failing")
+    assert forward["passing"][0] == 0 and forward["failing"][0] == 1, forward
+    assert _run_in_order("failing", "passing") == forward
+
+
+@pytest.mark.parametrize("case, expected_exit", [("pass", 0), ("failure", 1), ("bad_argument", 2)])
+def test_paper_ledger_probe_executable_runs_with_empty_environment(tmp_path, case, expected_exit):
+    """The real file, started through its shebang, agrees with the in-process helper."""
+    scenario = _build_three_account_replacement_scenario(tmp_path)
+    if case == "failure":
+        _fail_one_continuity_account(scenario)
+    extra_args = ["--snapshot", str(tmp_path / "after_snapshot.json")] if case == "bad_argument" else None
+
+    args = _continuity_cli_args(tmp_path, scenario, extra_args=extra_args)
+    real = subprocess.run([str(_PAPER_LEDGER_PROBE_PATH), *args], cwd=tmp_path, env={},
+                          capture_output=True, text=True, timeout=30, check=False)
+    in_process = _run_continuity_cli(tmp_path, scenario, extra_args=extra_args, env={})
+
+    assert real.returncode == expected_exit, real.stdout + real.stderr
+    assert (in_process.returncode, in_process.stdout, in_process.stderr) == (real.returncode, real.stdout, real.stderr)
 
 
 def test_paper_ledger_replacement_continuity_catches_single_point_pass_reset_counterexample(tmp_path):

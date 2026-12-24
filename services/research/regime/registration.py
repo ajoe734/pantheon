@@ -16,11 +16,12 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence
 
-from services.research.regime.features import RegimeConfig
-from services.research.regime.models import JumpAxisModel, VolatilityModel
-from services.research.regime.validation import ValidationReport
+if TYPE_CHECKING:
+    from services.research.regime.features import RegimeConfig
+    from services.research.regime.models import JumpAxisModel, VolatilityModel
+    from services.research.regime.validation import ValidationReport
 
 SCOPE = "paper"
 PENDING_APPROVAL = "pending_governance_approval"
@@ -54,7 +55,7 @@ def library_version(model: VolatilityModel | JumpAxisModel) -> str:
 
 
 def artifact_id_for(model: VolatilityModel | JumpAxisModel, market: str = "TW") -> str:
-    axis = "volatility" if isinstance(model, VolatilityModel) else model.axis
+    axis = getattr(model, "axis", "volatility")
     return f"regime-{market.lower()}-{axis}-{model.horizon}-{model.fingerprint()[:16]}"
 
 
@@ -64,7 +65,7 @@ def model_version_for(model: VolatilityModel | JumpAxisModel, market: str = "TW"
 
 
 def strategy_family_for(model: VolatilityModel | JumpAxisModel, market: str = "TW") -> str:
-    axis = "volatility" if isinstance(model, VolatilityModel) else model.axis
+    axis = getattr(model, "axis", "volatility")
     return f"regime-{market.lower()}-{axis}-{model.horizon}"
 
 
@@ -85,19 +86,19 @@ def _same_fit(entry: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
             and all(k in stored and stored[k] == v for k, v in sent["metadata"].items()))
 
 
-def register_regime_model(
-    client: RegistryClient, model: VolatilityModel | JumpAxisModel, report: ValidationReport, *,
+def prepare_regime_model_payload(
+    model: VolatilityModel | JumpAxisModel, report: ValidationReport, *,
     input_refs: Sequence[str], config: RegimeConfig | None = None, market: str = "TW",
     source_run_id: str | None = None, storage_path: str = "", market_scope: str = SCOPE,
-) -> RegisteredModel:
-    """Create the entry as draft and move it to candidate; approval is left to Governance.
+) -> dict[str, Any]:
+    """Build the JSON-serializable Registry payload and metadata for one fitted model."""
+    if config is None:
+        from services.research.regime.features import RegimeConfig as _RegimeConfig
 
-    An entry already holding the same fit keeps its lineage and state; only a leftover draft is
-    moved on. A failed registry call raises; the caller fails the request closed.
-    """
-    config = config or RegimeConfig()
+        config = _RegimeConfig()
     artifact_id = artifact_id_for(model, market)
     version = model_version_for(model, market)
+    axis = getattr(model, "axis", "volatility")
     payload_json = json.dumps(model.to_dict(), sort_keys=True, separators=(",", ":"))
     checksum = hashlib.sha256(payload_json.encode()).hexdigest()
     lineage: dict[str, Any] = {"source_dataset_refs": sorted(set(input_refs))}
@@ -115,7 +116,7 @@ def register_regime_model(
         "evaluation_summary": {"validation": report.to_dict(), "model_version": version},
         "metadata": {
             "regime_classifier": True, "model_family": model.method, "model_version": version,
-            "model_artifact_id": artifact_id, "axis": getattr(model, "axis", "volatility"),
+            "model_artifact_id": artifact_id, "axis": axis,
             "horizon": model.horizon, "market": market, "library": model.library,
             "training_start": model.train_start, "training_end": model.train_end,
             "training_sessions": model.train_sessions, "validation_status": report.status,
@@ -123,6 +124,26 @@ def register_regime_model(
             "input_refs": sorted(set(input_refs)),
         },
     }
+    return {
+        "axis": axis,
+        "horizon": model.horizon,
+        "model_version": version,
+        "artifact_id": artifact_id,
+        "market_scope": market_scope,
+        "report_passed": bool(report.passed),
+        "report_reason": str(report.reason),
+        "train_sessions": int(model.train_sessions),
+        "min_training_sessions": int(config.min_training_sessions),
+        "payload": payload,
+    }
+
+
+def submit_prepared_regime_model(client: RegistryClient, prepared: Mapping[str, Any]) -> RegisteredModel:
+    """Create the entry as draft and move it to candidate; pure stdlib (no training imports)."""
+    payload = prepared["payload"]
+    artifact_id = str(prepared["artifact_id"])
+    version = str(prepared["model_version"])
+    market_scope = str(prepared["market_scope"])
     entry = next((e for e in client.list_entries(payload["strategy_id"]) if _same_fit(e, payload)), None)
     if entry is None:
         created = client.create_entry(payload, idempotency_key=f"regime-model:{artifact_id}")
@@ -136,14 +157,33 @@ def register_regime_model(
         advanced = client.advance(registry_id, {"target_state": "candidate", "expected_artifact_state": "draft",
                                                 "command_key": f"{artifact_id}:candidate"})
         state = str((advanced.get("entry", advanced)).get("artifact_state") or "candidate")
-    reason = report.reason
-    enough_history = model.train_sessions >= config.min_training_sessions
+    reason = str(prepared["report_reason"])
+    train_sessions = int(prepared["train_sessions"])
+    min_training_sessions = int(prepared["min_training_sessions"])
+    enough_history = train_sessions >= min_training_sessions
     if not enough_history:
-        reason = f"insufficient_training_history:{model.train_sessions}<{config.min_training_sessions}"
-    elif report.passed and market_scope == SCOPE and state == "candidate":
+        reason = f"insufficient_training_history:{train_sessions}<{min_training_sessions}"
+    elif bool(prepared["report_passed"]) and market_scope == SCOPE and state == "candidate":
         reason = PENDING_APPROVAL
-    return RegisteredModel(axis=getattr(model, "axis", "volatility"), horizon=model.horizon, model_version=version,
+    return RegisteredModel(axis=str(prepared["axis"]), horizon=str(prepared["horizon"]), model_version=version,
                            artifact_id=artifact_id, registry_id=registry_id, artifact_state=state, reason=reason)
+
+
+def register_regime_model(
+    client: RegistryClient, model: VolatilityModel | JumpAxisModel, report: ValidationReport, *,
+    input_refs: Sequence[str], config: RegimeConfig | None = None, market: str = "TW",
+    source_run_id: str | None = None, storage_path: str = "", market_scope: str = SCOPE,
+) -> RegisteredModel:
+    """Create the entry as draft and move it to candidate; approval is left to Governance.
+
+    An entry already holding the same fit keeps its lineage and state; only a leftover draft is
+    moved on. A failed registry call raises; the caller fails the request closed.
+    """
+    prepared = prepare_regime_model_payload(
+        model, report, input_refs=input_refs, config=config, market=market,
+        source_run_id=source_run_id, storage_path=storage_path, market_scope=market_scope,
+    )
+    return submit_prepared_regime_model(client, prepared)
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +191,89 @@ def register_regime_model(
 # ---------------------------------------------------------------------------
 
 MODEL_AXES = ("volatility", "trend", "risk_appetite")
+
+
+def fit_and_prepare_regime_research(
+    observations: Sequence[Mapping[str, Any]], *, decision_time: Any,
+    config: RegimeConfig | None = None, market: str = "TW", source_run_id: str | None = None,
+    axes: Sequence[str] = MODEL_AXES, horizons: Sequence[str] = ("short", "medium"),
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Fit and walk-forward validate all regime axes, returning JSON-serializable summary and payloads."""
+    from services.research.regime.features import (
+        BUILDERS, PROPOSALS, RegimeConfig as _RegimeConfig, build_macro_inputs,
+    )
+    from services.research.regime.validation import fit_and_validate
+
+    config = config or _RegimeConfig()
+    results: list[dict[str, Any]] = []
+    prepared: list[dict[str, Any]] = []
+    for axis in axes:
+        for horizon in horizons:
+            inputs = BUILDERS[axis](observations, decision_time=decision_time, horizon=horizon, config=config)
+            entry: dict[str, Any] = {"axis": axis, "horizon": horizon, "input_refs": list(inputs.input_refs)}
+            if not inputs.available:
+                entry.update(status="unavailable", reason=inputs.reason)
+                results.append(entry)
+                continue
+            model, report = fit_and_validate(inputs, config)
+            entry.update(status=report.status, reason=report.reason, validation=report.to_dict(), sessions=inputs.sessions)
+            if model is not None:
+                spec = prepare_regime_model_payload(
+                    model, report, input_refs=inputs.input_refs, config=config,
+                    market=market, source_run_id=source_run_id,
+                )
+                prepared.append({"axis_index": len(results), "prepared": spec})
+            results.append(entry)
+    macro_sessions, macro_inputs = build_macro_inputs(observations, decision_time=decision_time, config=config)
+    macro = {"axis": "macro", "method": "rule_based", "input_refs": list(macro_inputs.input_refs)}
+    if macro_inputs.available:
+        macro.update(status="available", sessions=len(macro_sessions), latest=macro_sessions[-1].__dict__)
+    else:
+        macro.update(status="unavailable", reason=macro_inputs.reason)
+    results.append(macro)
+    summary = {
+        "market": market,
+        "decision_time": str(decision_time),
+        "paper_only": True,
+        "no_language_model": True,
+        "status": "unavailable",
+        "axes": results,
+        "approved": [],
+        "config": config.to_dict(),
+        "proposals": list(PROPOSALS),
+    }
+    return summary, prepared
+
+
+def complete_regime_research_registrations(
+    summary: Mapping[str, Any], prepared: Sequence[Mapping[str, Any]], *, client: RegistryClient | None,
+) -> dict[str, Any]:
+    """Register prepared model payloads through ``client``; pure stdlib (no training imports)."""
+    axes = [dict(entry) for entry in summary["axes"]]
+    for item in prepared:
+        entry = axes[int(item["axis_index"])]
+        if client is None:
+            entry["registration"] = {"status": "not_requested"}
+        else:
+            registered = submit_prepared_regime_model(client, item["prepared"])
+            entry["registration"] = {
+                "status": registered.artifact_state,
+                "registry_id": registered.registry_id,
+                "model_version": registered.model_version,
+                "reason": registered.reason,
+            }
+    fitted = [r for r in axes if r.get("registration", {}).get("status") in ("candidate", "approved")]
+    return {
+        "market": summary["market"],
+        "decision_time": summary["decision_time"],
+        "paper_only": summary["paper_only"],
+        "no_language_model": summary["no_language_model"],
+        "status": "completed" if fitted else "unavailable",
+        "axes": axes,
+        "approved": [r["registration"]["model_version"] for r in fitted if r["registration"]["status"] == "approved"],
+        "config": summary["config"],
+        "proposals": summary["proposals"],
+    }
 
 
 def run_regime_research(
@@ -165,41 +288,8 @@ def run_regime_research(
     registered as a candidate; every registered model stays a candidate. The macro axis is a
     rule set (no fitted model) and is reported from the NDC series. No language model is used.
     """
-    from services.research.regime.features import BUILDERS, PROPOSALS, build_macro_inputs
-    from services.research.regime.validation import fit_and_validate
-
-    config = config or RegimeConfig()
-    results: list[dict[str, Any]] = []
-    for axis in axes:
-        for horizon in horizons:
-            inputs = BUILDERS[axis](observations, decision_time=decision_time, horizon=horizon, config=config)
-            entry: dict[str, Any] = {"axis": axis, "horizon": horizon, "input_refs": list(inputs.input_refs)}
-            if not inputs.available:
-                entry.update(status="unavailable", reason=inputs.reason)
-                results.append(entry)
-                continue
-            model, report = fit_and_validate(inputs, config)
-            entry.update(status=report.status, reason=report.reason, validation=report.to_dict(), sessions=inputs.sessions)
-            if model is None:
-                results.append(entry)
-                continue
-            if client is None:
-                entry.update(registration={"status": "not_requested"})
-            else:
-                registered = register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
-                                                   market=market, source_run_id=source_run_id)
-                entry.update(registration={"status": registered.artifact_state, "registry_id": registered.registry_id,
-                                           "model_version": registered.model_version, "reason": registered.reason})
-            results.append(entry)
-    macro_sessions, macro_inputs = build_macro_inputs(observations, decision_time=decision_time, config=config)
-    macro = {"axis": "macro", "method": "rule_based", "input_refs": list(macro_inputs.input_refs)}
-    if macro_inputs.available:
-        macro.update(status="available", sessions=len(macro_sessions), latest=macro_sessions[-1].__dict__)
-    else:
-        macro.update(status="unavailable", reason=macro_inputs.reason)
-    results.append(macro)
-    fitted = [r for r in results if r.get("registration", {}).get("status") in ("candidate", "approved")]
-    return {"market": market, "decision_time": str(decision_time), "paper_only": True, "no_language_model": True,
-            "status": "completed" if fitted else "unavailable", "axes": results,
-            "approved": [r["registration"]["model_version"] for r in fitted if r["registration"]["status"] == "approved"],
-            "config": config.to_dict(), "proposals": list(PROPOSALS)}
+    summary, prepared = fit_and_prepare_regime_research(
+        observations, decision_time=decision_time, config=config, market=market,
+        source_run_id=source_run_id, axes=axes, horizons=horizons,
+    )
+    return complete_regime_research_registrations(summary, prepared, client=client)

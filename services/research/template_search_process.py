@@ -11,16 +11,17 @@ import sys
 TIMEOUT_SECONDS = 1200
 
 
-def launch(request: dict) -> str | None:
-    """Return a bounded failure code. Never forward arbitrary owner output."""
+def launch_module(module: str, request: dict, *, timeout: float | None = None) -> str | None:
+    """Run ``python -B -m <module>`` with JSON stdin and return a bounded failure code."""
+    effective_timeout = TIMEOUT_SECONDS if timeout is None else timeout
     try:
         # run() kills and waits for the child on timeout. Inherit mounted
         # credentials as usual, without copying any of them to the protocol.
         child = subprocess.run(
-            [sys.executable, "-B", "-m", "services.research.template_search_process"],
+            [sys.executable, "-B", "-m", module],
             input=json.dumps(request).encode(),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=TIMEOUT_SECONDS, check=False,
+            timeout=effective_timeout, check=False,
         )
     except subprocess.TimeoutExpired:
         return "child_timeout"
@@ -31,6 +32,11 @@ def launch(request: dict) -> str | None:
     if child.returncode:
         return f"child_exit:{child.returncode}"
     return None
+
+
+def launch(request: dict) -> str | None:
+    """Return a bounded failure code. Never forward arbitrary owner output."""
+    return launch_module("services.research.template_search_process", request)
 
 
 def main() -> None:
