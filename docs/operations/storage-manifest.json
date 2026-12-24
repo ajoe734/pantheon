@@ -7015,13 +7015,13 @@
    },
    "cadence": "one ensure per BFF/persona process per risk-officer record digest (in-process memo; the adapter sync is itself idempotent and the route has no replay cache); no recurring job; one risk-officer turn per (pool, requested profile, input digest), reusing the governance proposal that already carries the draft",
    "cap": "one agent identity persona-risk-officer; ensure fixed record; MAX_EVIDENCE_ITEMS=8 and MAX_TEXT=400 bound the drafting prompt",
-   "cleanup": "none needed for the single agent; gateway session transcripts follow the existing gateway retention; retiring the agent is an operator persona-agent removal, not part of this task",
+   "cleanup": "none needed for the single agent; gateway session transcripts are bounded by session.maintenance (maxDiskBytes=768mb, pruneAfter=30d, see the persona and consultation agent session directory entry); retiring the agent is an operator persona-agent removal, not part of this task",
    "count_at_hosted_scale": "1 agent, 1 workspace directory, 1 SOUL.md (the fixed record yields a constant digest); 3 low pools => at most 3 drafting turns, 0 on retry",
    "growth_per_day": "0 B/day steady for the agent and SOUL (re-ensure rewrites the same files); drafting adds <=1 session transcript per new (pool, profile, input digest), i.e. 0 on a quiet day; lesson-cycle review turns are unchanged by this task",
    "name": "persona-risk-officer own agent ensure and drafting turn",
    "owner": "operator-bff (caller), openclaw-gateway-adapter (existing persona/ensure writer)",
    "register_class": "RC2",
-   "size": "agent registry entry <=2 KiB; SOUL.md <=8 KiB; memory cache bounded by the existing persona memory materializer; a turn adds one gateway session transcript per turn (existing gateway session retention)",
+   "size": "agent registry entry <=2 KiB; SOUL.md <=8 KiB; memory cache bounded by the existing persona memory materializer; a turn adds one gateway session transcript per turn (bounded by session.maintenance)",
    "task": "PAPER-RISK-OFFICER-AGENT-ENSURE-20261124",
    "writer": "integrations/openclaw/persona_agent_client.py ensure_risk_officer_agent -> existing POST /api/openclaw-adapter/agents/persona/ensure (persona_agent_sync: one agents.list entry, one SOUL.md, one memory-cache file in the gateway workspace); no new file, table or queue"
   },
@@ -8713,6 +8713,98 @@
     "services/source_ingestion/candidate_pool_market_feed.py",
     "services/source_ingestion/pipeline.py",
     "services/source_ingestion/market_data_storage.py"
+   ]
+  },
+  {
+   "name": "OpenClaw structured-extraction session directory (/home/node/.openclaw/agents/structured-extraction/sessions)",
+   "kind": "gateway_session_directory",
+   "owner": "openclaw-gateway",
+   "task": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-3",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "OpenClaw 2026.7.1 Gateway: transcript, trajectory, trajectory pointer and sessions.json entry per session; one new session per structured call (L2 cards and compile proposer, monitor-agent, other callers)",
+   "cadence": "event driven; no new job",
+   "count_at_hosted_scale": "516 live and 11,683 archives read on 2026-12-23; at most 549 live entries",
+   "size": "812 MB on 2026-12-23 (read); estimated live set <= 360 MB at 550 entries (about 655 KB each); directory <= 768 MB (estimate until a hosted reading)",
+   "growth_driver": "structured calls",
+   "growth_per_day": "estimated 150-500 sessions (6.5-24 MB of archives, read 2026-12-16..23) until the budget; 0 net at steady state",
+   "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "bound_proof": {
+    "file": "scripts/openclaw-configure-shared-model-pool.sh",
+    "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
+   },
+   "readers": [
+    "OpenClaw Gateway"
+   ]
+  },
+  {
+   "name": "OpenClaw main session directory (/home/node/.openclaw/agents/main/sessions)",
+   "kind": "gateway_session_directory",
+   "owner": "openclaw-gateway",
+   "task": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-3",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "OpenClaw 2026.7.1 Gateway: transcript, trajectory, trajectory pointer and sessions.json entry per session; persona cron runs, assistant conversations, readiness probes",
+   "cadence": "event driven; no new job",
+   "count_at_hosted_scale": "21 live, 749 trajectories, 9 archives read on 2026-12-23",
+   "size": "381 MB on 2026-12-23 (read); <= 768 MB (estimate until a hosted reading)",
+   "growth_driver": "persona cron runs whose removed entries leave trajectories behind",
+   "growth_per_day": "estimated about 6 MB of orphan trajectories; they are removed only once the directory passes 768 MB; 0 net at steady state",
+   "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "bound_proof": {
+    "file": "scripts/openclaw-configure-shared-model-pool.sh",
+    "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
+   },
+   "readers": [
+    "OpenClaw Gateway"
+   ]
+  },
+  {
+   "name": "OpenClaw memory-index session directory (/home/node/.openclaw/agents/memory-index/sessions)",
+   "kind": "gateway_session_directory",
+   "owner": "openclaw-gateway",
+   "task": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-3",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "OpenClaw 2026.7.1 Gateway: transcript, trajectory, trajectory pointer and sessions.json entry per session; one new session per memory LLM bridge request (daily budget 500)",
+   "cadence": "event driven; no new job",
+   "count_at_hosted_scale": "515 live and 550 archives read on 2026-12-23; at most 549 live entries",
+   "size": "136 MB on 2026-12-23 (read); estimated live set <= 135 MB; directory <= 768 MB",
+   "growth_driver": "Hindsight background model calls",
+   "growth_per_day": "estimated under 1 MB of archives (2.8 MB of archives read in total); at most 500 sessions; 0 net at steady state",
+   "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "bound_proof": {
+    "file": "scripts/openclaw-configure-shared-model-pool.sh",
+    "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
+   },
+   "readers": [
+    "OpenClaw Gateway"
+   ]
+  },
+  {
+   "name": "OpenClaw persona and consultation agent session directory (/home/node/.openclaw/agents/<persona or consultation agent>/sessions)",
+   "kind": "gateway_session_directory",
+   "owner": "openclaw-gateway",
+   "task": "OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-3",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "OpenClaw 2026.7.1 Gateway: transcript, trajectory, trajectory pointer and sessions.json entry per session; persona cycle, opinion, panel and consultation turns",
+   "cadence": "event driven; no new job",
+   "count_at_hosted_scale": "about 20 workspaces (read 2026-11-27); each directory at most 549 live entries",
+   "size": "2-13 MB per directory on 2026-12-23 (read); <= 768 MB each",
+   "growth_driver": "persona and consultation turns",
+   "growth_per_day": "estimated under 1 MB per directory (not measured); 0 net at steady state",
+   "cap": "session.maintenance (one global value, applied to each agent sessions directory on its own): maxDiskBytes=768mb, highWaterBytes=614mb, maxEntries=500 (batched, up to 549), pruneAfter=30d, resetArchiveRetention=30d",
+   "cleanup": "OpenClaw 2026.7.1 session.maintenance (mode enforce) on writes of this agent's session store: entries over 30 days or 500 are removed (transcript renamed to *.deleted.<time>, deleted after 30 days); above 768 MB archives and files no entry references (orphan trajectories included) are deleted oldest first down to 614 MB, and only if still above that are the oldest entries evicted. An agent that stops writing is not cleaned and does not grow. Takes effect when the configure step runs on deploy",
+   "bound_proof": {
+    "file": "scripts/openclaw-configure-shared-model-pool.sh",
+    "contains": "\"maxDiskBytes\":\"768mb\",\"highWaterBytes\":\"614mb\""
+   },
+   "readers": [
+    "OpenClaw Gateway"
    ]
   }
  ]

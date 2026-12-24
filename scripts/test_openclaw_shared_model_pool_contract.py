@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -8,8 +9,17 @@ import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+from scripts.disposable_container import label_args  # noqa: E402
+
+PINNED_OPENCLAW_IMAGE = (
+    "ghcr.io/openclaw/openclaw:2026.7.1"
+    "@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c"
+)
 CONFIGURE_SCRIPT = REPO_ROOT / "scripts" / "openclaw-configure-shared-model-pool.sh"
 
 
@@ -343,6 +353,8 @@ elif cli[:2] == ["config", "set"]:
             store.setdefault("auth", {}).setdefault(kind, {})[key.rstrip('"]')] = op["value"]
         elif pth.startswith("models.providers."):
             store["providers"][pth[len("models.providers."):]] = op["value"]
+        elif pth == "session.maintenance":
+            store["sessionMaintenance"] = op["value"]
         elif pth == "agents.defaults.skipBootstrap":
             store["skipBootstrap"] = op["value"]
         elif pth == "agents.defaults.model.primary":
@@ -373,6 +385,8 @@ elif cli[:2] == ["config", "get"]:
         print(json.dumps(store["providers"]))
     elif path == "agents.defaults.cliBackends":
         print(json.dumps(store["cliBackends"]))
+    elif path == "session.maintenance":
+        print(json.dumps(store.get("sessionMaintenance")))
     elif path == "agents.defaults.skipBootstrap":
         print(json.dumps(store.get("skipBootstrap")))
     elif path == "agents.defaults.model":
@@ -850,3 +864,114 @@ def test_incomplete_or_unreachable_persona_reconcile_is_reported_and_never_fails
     assert result.returncode == 0 and _advisory(result)["status"] == "failed"
     assert "PERSONA_MODEL_CHAIN_RECONCILE status=request_failed" in result.stdout
     assert any("restart" in a for a in calls)
+
+
+SESSION_MAINTENANCE = {
+    "mode": "enforce", "pruneAfter": "30d", "maxEntries": 500, "resetArchiveRetention": "30d",
+    "maxDiskBytes": "768mb", "highWaterBytes": "614mb",
+}
+
+
+def _session_maintenance() -> dict:
+    text = CONFIGURE_SCRIPT.read_text(encoding="utf-8")
+    batch = re.search(r"SESSION_MAINTENANCE_BATCH='(\[.*?\])'", text, re.DOTALL)
+    assert batch, "session maintenance batch missing"
+    (operation,) = json.loads(batch.group(1))
+    assert operation["path"] == "session.maintenance"
+    return operation["value"]
+
+
+def test_session_maintenance_is_set_explicitly_before_validate_and_restart(tmp_path) -> None:
+    assert _session_maintenance() == SESSION_MAINTENANCE
+    result, calls = _run_model_pool_script(tmp_path, token_present=False)
+    assert result.returncode == 0, result.stderr
+    assert result.final_config["sessionMaintenance"] == SESSION_MAINTENANCE
+    written = next(i for i, a in enumerate(calls) if "set" in a and '"session.maintenance"' in a[-1])
+    validation = next(i for i, a in enumerate(calls) if a[-2:] == ["config", "validate"])
+    assert written < validation < next(i for i, a in enumerate(calls) if "restart" in a)
+
+
+# Runs inside the pinned image: builds over-budget session directories (sparse
+# files, the real file name shapes) and lets one ordinary session store write
+# apply the maintenance read from openclaw.json.
+SESSION_STORE_PROBE = r"""
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+const stateDir = path.join(process.env.HOME, ".openclaw");
+fs.mkdirSync(stateDir, { recursive: true });
+fs.writeFileSync(path.join(stateDir, "openclaw.json"),
+  JSON.stringify({ session: { maintenance: JSON.parse(process.env.MAINTENANCE) } }));
+execFileSync("node", ["/app/dist/index.js", "config", "validate"], { stdio: "ignore" });
+const { v: updateSessionStore } = await import("/app/dist/store-CRMOBYMq.js");
+const MB = 1024 * 1024;
+const report = {};
+for (const agent of ["structured-extraction", "main"]) {
+  const dir = path.join(stateDir, "agents", agent, "sessions");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = (name, bytes, ageHours) => {
+    const full = path.join(dir, name);
+    fs.writeFileSync(full, "");
+    fs.truncateSync(full, bytes);
+    const when = new Date(Date.now() - ageHours * 3600e3);
+    fs.utimesSync(full, when, when);
+    return name;
+  };
+  const session = (id, bytes, ageHours) => [
+    file(`${id}.jsonl`, bytes, ageHours),
+    file(`${id}.trajectory.jsonl`, 2 * bytes, ageHours),
+    file(`${id}.trajectory-path.json`, 268, ageHours),
+  ];
+  const live = [];
+  const entries = {};
+  for (let i = 0; i < 3; i++) {
+    const id = crypto.randomUUID();
+    // Older than every removable file: age alone must not select a live file.
+    live.push(...session(id, 40 * MB, 100 + i));
+    entries[`agent:${agent}:openresponses:${crypto.randomUUID()}`] =
+      { sessionId: id, sessionFile: path.join(dir, `${id}.jsonl`), updatedAt: Date.now() - i * 1000 };
+  }
+  // A cron run whose entry is gone: its trajectory and pointer stayed behind.
+  const orphan = session(crypto.randomUUID(), 100 * MB, 50).slice(1);
+  fs.rmSync(path.join(dir, orphan[0].replace(".trajectory.jsonl", ".jsonl")));
+  const archive = (ageHours) => file(
+    `${crypto.randomUUID()}.jsonl.deleted.${new Date(Date.now() - ageHours * 3600e3).toISOString().replaceAll(":", "-")}`,
+    150 * MB, ageHours);
+  const oldArchive = archive(48);
+  const newArchive = archive(1);
+  await updateSessionStore(path.join(dir, "sessions.json"), (store) => { Object.assign(store, entries); });
+  const left = new Set(fs.readdirSync(dir));
+  report[agent] = {
+    liveMissing: live.filter((n) => !left.has(n)),
+    sessionsJsonEntries: Object.keys(JSON.parse(fs.readFileSync(path.join(dir, "sessions.json"), "utf8"))).length,
+    orphanLeft: orphan.filter((n) => left.has(n)).length,
+    oldArchiveLeft: left.has(oldArchive),
+    newArchiveLeft: left.has(newArchive),
+  };
+}
+console.log("PROBE " + JSON.stringify(report));
+"""
+
+
+def test_pinned_gateway_cleanup_keeps_live_transcripts_and_sessions_json() -> None:
+    present = shutil.which("docker") and subprocess.run(
+        ["docker", "image", "inspect", PINNED_OPENCLAW_IMAGE], capture_output=True, timeout=15,
+    ).returncode == 0
+    if not present:
+        if os.getenv("CI") != "true":
+            pytest.skip(f"docker pull {PINNED_OPENCLAW_IMAGE} to run the real session cleanup test")
+        subprocess.run(["docker", "pull", "-q", PINNED_OPENCLAW_IMAGE], check=True, timeout=240)
+    result = subprocess.run(
+        ["docker", "run", "--rm", "-i", "--network", "none", *label_args("openclaw-session-cap", 1),
+         "-e", "MAINTENANCE=" + json.dumps(_session_maintenance()),
+         "--entrypoint", "node", PINNED_OPENCLAW_IMAGE, "--input-type=module"],
+        input=SESSION_STORE_PROBE, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    line = next(l for l in result.stdout.splitlines() if l.startswith("PROBE "))
+    # 360 MB live + 300 MB orphan (200 + pointer) + 300 MB archives > 768 MB:
+    # the oldest removable files go until the directory is under 614 MB.
+    expected = {"liveMissing": [], "sessionsJsonEntries": 3, "orphanLeft": 0,
+                "oldArchiveLeft": False, "newArchiveLeft": True}
+    assert json.loads(line[6:]) == {"structured-extraction": expected, "main": expected}

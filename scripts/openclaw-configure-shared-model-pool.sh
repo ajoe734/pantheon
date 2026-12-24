@@ -41,6 +41,18 @@ CLAUDE_TOOLSEARCH_BATCH='[
   {"path":"agents.defaults.cliBackends[\"claude-cli\"].resumeArgs","value":["-p","--output-format","stream-json","--include-partial-messages","--verbose","--setting-sources","user","--allowedTools","mcp__openclaw__*","--disallowedTools","ScheduleWakeup,CronCreate,Bash(run_in_background:true),Monitor","--tools","ToolSearch","--resume","{sessionId}"]}
 ]'
 
+# Session store bound of the pinned release (2026.7.1). session.maintenance is one
+# global value that the Gateway applies to each agent's sessions directory on its
+# own, whenever that store is written. Entries older than pruneAfter or beyond
+# maxEntries are removed (transcript renamed to *.deleted.<time>, deleted after
+# pruneAfter). Above maxDiskBytes the Gateway deletes archives and files no entry
+# references, oldest first, down to highWaterBytes; only if that is not enough
+# does it evict the oldest entries. The budget is therefore kept well above the
+# estimated live set (about 360 MB at 550 entries) so live transcripts stay.
+SESSION_MAINTENANCE_BATCH='[
+  {"path":"session.maintenance","value":{"mode":"enforce","pruneAfter":"30d","maxEntries":500,"resetArchiveRetention":"30d","maxDiskBytes":"768mb","highWaterBytes":"614mb"}}
+]'
+
 cd "$REPO_ROOT"
 
 # Standard input is detached for every compose call: docker compose exec -T
@@ -227,6 +239,7 @@ chain_batch="$(jq -n -c --argjson c "$effective_chain" --argjson models "$live_m
         else {"path":("agents.defaults.models[\"" + $r + "\"]"),"value":{"agentRuntime":{"id":"openclaw"}}} end ]')"
 
 openclaw config set --batch-json "$MODEL_POOL_BATCH"
+openclaw config set --batch-json "$SESSION_MAINTENANCE_BATCH" >/dev/null
 if [[ "$write_chain" == true ]]; then
   openclaw config set --batch-json "$chain_batch" >/dev/null
 fi
@@ -534,6 +547,8 @@ jq -e --argjson chain "$effective_chain" '. == $chain[0]' <<<"$primary" >/dev/nu
 jq -e --argjson chain "$effective_chain" '. == $chain[1:]' <<<"$fallbacks" >/dev/null
 jq -e '. == true' <<<"$responses_enabled" >/dev/null
 jq -e '. == true' <<<"$skip_bootstrap" >/dev/null
+openclaw config get session.maintenance --json \
+  | jq -e --argjson batch "$SESSION_MAINTENANCE_BATCH" '. == $batch[0].value' >/dev/null
 openclaw config get agents.list --json \
   | jq -e 'map(select(.id == "structured-extraction")) | length == 1 and .[0].tools.deny == ["*"] and .[0].tools.exec.security == "deny"' >/dev/null
 openclaw config get agents.list --json \
