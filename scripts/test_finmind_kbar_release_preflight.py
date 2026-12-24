@@ -3598,6 +3598,7 @@ def _enqueue_without_running(world: _CatchUpWorld, day: str) -> None:
 
     with mock.patch.object(world.client, "request", request):
         assert world.run(day)["status"] == "skipped"
+    time.sleep(1.1)  # the owner orders queued jobs by a whole-second timestamp
 
 
 def test_repeated_failure_waits_the_receipt_backoff_and_leaves_nothing_queued(tmp_path, monkeypatch):
