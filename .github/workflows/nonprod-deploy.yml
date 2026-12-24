@@ -551,7 +551,7 @@ jobs:
                   echo "Root ${GITHUB_RUN_ID:-unknown}: Hosted BFF drift identity is not contained in Pantheon dev." >&2
                   exit 1
                 }
-              backend_switch_run_id="$(
+              drift_match="$(
                 python3 - "${observed_previous}" "${manifest_backend}" "${previous_frontend}" \
                   "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID:-}" <<'DRIFT_PY'
           import io
@@ -658,13 +658,21 @@ jobs:
           else:
               reject(f"no completed backend-switching Root run found for current Root {current_run_id}.")
 
-          if deploy_job.get("conclusion") != "success":
-              reject("deploy job did not succeed.")
-          if deploy_step.get("status") != "completed" or deploy_step.get("conclusion") != "success":
-              reject("backend switch step did not succeed.")
+          # A deploy cut off mid-switch is explained only while Admit never ran.
+          stopped = ("failure", "cancelled")
+          interrupted = (deploy_job.get("conclusion") in stopped
+                         and deploy_step.get("status") == "completed"
+                         and deploy_step.get("conclusion") in stopped)
+          if not interrupted:
+              if deploy_job.get("conclusion") != "success":
+                  reject("deploy job did not succeed.")
+              if deploy_step.get("status") != "completed" or deploy_step.get("conclusion") != "success":
+                  reject("backend switch step did not succeed.")
           for job in jobs:
               if job.get("name") == "Admit and switch exact FE/BFF release":
                   for step in steps(job):
+                      if interrupted and step.get("conclusion") != "skipped":
+                          reject("an Admit step ran after the interrupted backend deploy.")
                       if (step["name"] == "Compensate rejected release to exact hosted baseline"
                               and step.get("conclusion") != "skipped"):
                           reject("Admit compensation was not skipped.")
@@ -713,12 +721,16 @@ jobs:
               if baseline.get(field) != expected:
                   reject(f"rollback-baseline.json {field} does not match hosted {expected}.")
 
-          print(run_id)
+          print(run_id, "interrupted" if interrupted else "completed")
           DRIFT_PY
               )"
+              read -r backend_switch_run_id switch_outcome <<<"${drift_match}"
               previous="${observed_previous}"
-              echo "Hosted BFF ${observed_previous} matches Root ${backend_switch_run_id} (sealed backend switch, frontend unchanged); taking served BFF as previous_backend_sha while keeping FE manifest backend ${manifest_backend} for frontend predecessor checks." >&2
+              echo "Hosted BFF ${observed_previous} matches Root ${backend_switch_run_id} (${switch_outcome} sealed backend switch, frontend unchanged); taking served BFF as previous_backend_sha while keeping FE manifest backend ${manifest_backend} for frontend predecessor checks." >&2
               baseline_source="${deployment_state}_frontend_pair_manifest+served_bff_after_backend_switch"
+              if [[ "${switch_outcome}" == "interrupted" ]]; then
+                baseline_source="${deployment_state}_frontend_pair_manifest+served_bff_after_interrupted_backend_deploy_root_${backend_switch_run_id}"
+              fi
             fi
           else
             echo "Hosted BFF version endpoint is unavailable; recovering from the ${deployment_state} frontend pair manifest." >&2
