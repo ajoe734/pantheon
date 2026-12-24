@@ -2,7 +2,7 @@
   "task_id": "INTRADAY-KBAR-MISSED-SESSION-20261224",
   "scope": "functional evidence only; no VM, SSH or hosted access was used",
   "design": {
-    "plan": "run_finmind_kbar_1m_session runs intraday_backfill.print_session_plan inside the source-ingest container (live store, zero provider calls) and passes KBAR_SESSION_PLAN to finmind_kbar_1m_run.py",
+    "plan": "finmind_kbar_1m_run.py runs intraday_backfill.print_session_plan inside the source-ingest container named by KBAR_API_CONTAINER_ID (live store, zero provider calls, 60s exec timeout); run_finmind_kbar_1m_session passes only that id; a set KBAR_SESSION_PLAN overrides the exec",
     "window": "5 newest governed trading days including the run day; only symbols with no stored, quarantined, provider-empty or non-trading entry are listed",
     "execution": "newest session first with all active symbols (unchanged), then each missed session newest-first through the same schedule -> run-scheduled -> run_post_close_session path, with only the missing symbols",
     "preflight_script": "unchanged"
@@ -58,9 +58,23 @@
     "batch_1": "pytest -n 8 test_finmind_kbar_release_preflight.py test_intraday_*.py test_finmind_kbar.py: 1539 passed",
     "batch_2": "pytest -n 8 test_dev_tw_market_refresh.py test_dev_tw_market_refresh_workflow.py test_deploy_nonprod_vm.py test_intraday_hosted_native_records.py: 829 passed, 2 skipped, 3 failed",
     "preexisting_failures": "the 3 failures (test_deploy_nonprod_vm.py interrupt_while_entering, interrupt_at_any_profile[0-TERM-143], steady_check_fails_when_source_ingest_was_killed_for_memory) also fail on an unchanged origin/dev export, where that file had 12 failures; the failing set varies between runs",
-    "review_fix_batch": "after the PR 9262 review fixes: pytest -n 8 test_finmind_kbar_release_preflight.py test_intraday_*.py test_finmind_kbar.py: 1546 passed"
+    "review_fix_batch": "after the PR 9262 review fixes: pytest -n 8 test_finmind_kbar_release_preflight.py test_intraday_*.py test_finmind_kbar.py: 1546 passed",
+    "size_bound_fix": {
+      "bound": "scripts/fetch_dev_artifact_evidence.py _read_regular_file: 524288 bytes",
+      "deploy_nonprod_vm_sh_bytes": {
+        "origin_dev": 524205,
+        "reviewed_head_43b2a886f8": 524793,
+        "now": 524242
+      },
+      "release_preflight": "pytest test_finmind_kbar_release_preflight.py: 190 passed",
+      "intraday_and_kbar": "pytest -n 8 test_intraday_*.py test_finmind_kbar.py: 1358 passed",
+      "refresh_and_deploy": "pytest -n 8 test_dev_tw_market_refresh.py test_dev_tw_market_refresh_workflow.py test_deploy_nonprod_vm.py test_dev_environment_lease_deploy_contract.py: 1045 passed, 2 skipped, 3 failed; the 3 failed tests pass when rerun serially on this branch and on an origin/dev export",
+      "restore": "the two size-bound tests named in the review pass; test_deploy_nonprod_artifact_restore.py has 6 failures on this branch (before the origin/dev merge) and the same 6 test names fail on an origin/dev export"
+    }
   },
-  "changed_assertions": [],
+  "changed_assertions": [
+    "test_shell_passes_live_store_plan_from_the_api_container_to_the_run, added by this task, is replaced because the docker exec moved into run.py: test_run_reads_the_live_store_plan_from_the_api_container covers the exec and its failure with the real run.py and store, and test_shell_hands_the_api_container_id_to_the_run covers the shell handoff and the override"
+  ],
   "known_limits": [
     "A reconciled late session moves the connector watermark back to that older date until the next reconciled newest session; no consumer of this watermark was found for tw_price_1m and configured.py is outside this task",
     "If any late session fails, the receipt status is failed even though the newest session is stored",
