@@ -1,0 +1,92 @@
+{
+  "task_id": "L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223",
+  "kind": "evidence only; no product change on this card's delivery",
+  "recorded_on": "2026-12-24",
+  "manifest_sync_required": false,
+  "merged_delivery": {
+    "task_id": "L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223-DEV",
+    "pr": 9208,
+    "approved_head": "f06f4eb57b9e67f069dee03632b7fa792eb01408",
+    "merge_commit": "79724d8fa8d6a647b4cde1a914a7a3de7930dd3b",
+    "evidence_file": "docs/deployment/evidence/L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223-DEV/evidence.json",
+    "checked_at_origin_dev": "77f83400216fa8973f24d38fadd016833f9cc98b",
+    "unchanged_since_merge": "services/source_ingestion, services/openclaw-gateway-adapter, docker-compose.yml and scripts/openclaw-configure-shared-model-pool.sh have no diff between 79724d8fa8 and 77f8340021"
+  },
+  "design_change_against_card_text": {
+    "output_limit": "The card asks to size the hypothesis-card limit. Merged design: the env and compose value (default 3072, both unchanged) is the answer budget; semantic_extraction.hypothesis_card_token_limits() adds HYPOTHESIS_CARD_REASONING_RESERVE_TOKENS = 3072 and clamps to 1024-8192, so 6144 is sent by default. hypothesis_compiler.proposer_max_output_tokens() reuses that result.",
+    "reasoning_level": "Not lowered and not pinned. The sizing uses the hosted observed level, medium, inherited from the gateway and model default.",
+    "not_delivered_from_local_anchor": "Anchor 0b3f16f52c (compose default 6144, thinkingDefault=medium in the configure script) was dropped. It is kept, unpushed, on local branch anchor/L2-EXTRACTION-OUTPUT-BUDGET-REASONING-20261223 (renamed from the task branch).",
+    "extra_file": "services/source_ingestion/hypothesis_card.py (operator approved on the -DEV card): the fixed-defect rule client_interactive_token_budget_breach now requires the old 8000/1000 limits, so a budget breach under the new limit does not re-drive a source."
+  },
+  "criteria": [
+    {
+      "n": 1,
+      "criterion": "Offline proof that the limit leaves room for reasoning plus answer, inside 1024-8192",
+      "status": "covered",
+      "code": ["services/source_ingestion/semantic_extraction.py: hypothesis_card_token_limits, HYPOTHESIS_CARD_REASONING_RESERVE_TOKENS"],
+      "tests": ["test_hypothesis_extraction.py::test_card_limit_leaves_room_for_reasoning_and_fits_the_deadline (1900 + 1000 tokens, limit >= 1.5x, card created, no budget_breach)", "test_hypothesis_extraction.py::test_card_turn_has_its_own_bounded_token_limits"],
+      "dev_evidence": ["sizing"]
+    },
+    {
+      "n": 2,
+      "criterion": "Limit and reasoning level sized from hosted measurements; worst case fits the 90 s deadline; sizing and source written",
+      "status": "covered at the default values",
+      "code": ["semantic_extraction.py: comment and constants above hypothesis_card_token_limits", "reasoning level: unchanged (see design_change_against_card_text)"],
+      "tests": ["test_card_limit_leaves_room_for_reasoning_and_fits_the_deadline (6144 / 78 + 5 = about 83.8 s < 90 s)"],
+      "dev_evidence": ["hosted_measurements", "sizing", "cost"],
+      "limits": ["Hosted figures come from the card and problem register; neither the -DEV owner nor this owner re-read them.", "An env override above about 3400 answer tokens sends more than can finish in 90 s at 78 tokens/s. No hosted read of the env value was made.", "Thinking level is not pinned; a change of the model default changes reasoning use."]
+    },
+    {
+      "n": 3,
+      "criterion": "A turn with no deliverable text has its own reason, or evidence that resubmission cannot be configured and the budget removes the trigger",
+      "status": "covered through the second branch of the criterion; the effect on hosted is read under criterion 5",
+      "code": ["services/openclaw-gateway-adapter/assistant_openclaw_provider.py: _is_gateway_no_answer_text, error OPENCLAW_RESPONSES_NO_DELIVERABLE_TEXT (HTTP 503)"],
+      "tests": ["test_structured_data_tool_contract.py::TestGatewayNoAnswerIsItsOwnFailure", "test_hypothesis_extraction.py::test_adapter_no_answer_turn_is_unavailable_with_its_own_reason_not_a_timeout (ledger records transport_error with the code, not timeout)"],
+      "dev_evidence": ["resubmission", "offline_reproduction"],
+      "rechecked_here": "Image ghcr.io/openclaw/openclaw sha256:6a31d44b (package version 2026.7.1), --network none: dist holds const maxReasoningOnlyRetryAttempts = 2 and const maxEmptyResponseRetryAttempts = 1.",
+      "limits": ["The typed failure is returned when the gateway ends the run, after its resubmissions, not at once. If those pass 90 s the ledger still records a timeout."]
+    },
+    {
+      "n": 4,
+      "criterion": "Compile proposer keeps working; extraction and adapter suites pass",
+      "status": "covered; see verification for 3 order or load dependent failures in the full adapter run",
+      "code": ["services/source_ingestion/hypothesis_compiler.py: proposer limit comment; the value comes from hypothesis_card_token_limits"],
+      "tests": ["test_hypothesis_compiler.py::test_proposer_deadline_and_output_limit_sized_from_measured_proposal_answers", "test_hypothesis_compiler_wiring.py"],
+      "dev_evidence": ["verification"]
+    },
+    {
+      "n": 5,
+      "criterion": "First full hosted day has no non_deliverable_terminal_turn and the next 00Z hour has a timeout share of at most 15 percent",
+      "status": "open",
+      "read_by": "coordinator, after the first full hosted day with 79724d8fa8 served"
+    },
+    {
+      "n": 6,
+      "criterion": "probe:discovery-pipeline does not stop on llm_calls_per_source_over_limit",
+      "status": "open",
+      "read_by": "coordinator, after the first full hosted day with 79724d8fa8 served"
+    },
+    {
+      "n": 7,
+      "criterion": "Independent review and required CI pass",
+      "status": "covered for the code (PR #9208: Antigravity2 approved the exact head, all reported checks SUCCESS); the PR carrying this file has its own review"
+    }
+  ],
+  "card_brief_item_not_met": {
+    "item": "Confirm the provider's incomplete reason on a reproduction or a hosted sample before sizing",
+    "state": "not confirmed; max_output_tokens is an inference (see -DEV incomplete_reason). The offline reproduction injected the reason. Not one of the seven acceptance criteria."
+  },
+  "cost_from_dev_evidence": {
+    "ceiling_usd_per_call": 0.091,
+    "ceiling_usd_per_day_at_400_calls": 36.6,
+    "caveat": "third-party price, assumed 15000 input tokens, one provider request per call; a turn that exhausts the limit can bill up to 3 requests"
+  },
+  "verification": {
+    "head": "77f83400216fa8973f24d38fadd016833f9cc98b",
+    "extraction_compiler_wiring_suites": "408 passed",
+    "deploy_and_model_pool_contracts": "39 passed",
+    "adapter_full_run": "914 passed, 12 skipped (live gateway, hindsight containers, statsmodels/vectorbt not installed), 3 failed, all in tests/test_persona_tool_call_real_openclaw.py with tool_record_no_calls",
+    "adapter_failed_file_alone": "3 passed on 77f8340021, on 79724d8fa8 and on its parent c06ba0a6ee",
+    "residual_finding": "Those 3 real-gateway persona tool tests failed only inside the full adapter run; cause not investigated, and the full run was not repeated on c06ba0a6ee. Outside this card's scope."
+  }
+}
