@@ -1,0 +1,15 @@
+{
+  "task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222-DEV",
+  "original_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "base": "a7698e73525eaad4121d472d703019b647b6b145",
+  "change": "acceptance/probes/case-file-research-evidence: optional ACCEPTANCE_CASE_FILE_AFTER adds diagnostics.time_split (after / at_or_before / unknown) only",
+  "composed_at_read_surfaces": {
+    "/bff/ooda/packets/{id} case_file_view.case_files[]": "projected (owner.py project_packet)",
+    "/bff/meetings/{id} evidence_search": "NOT projected (meetings/client.py _shape_evidence_search); meeting case files are grouped as unknown"
+  },
+  "unchanged": ["cumulative passed/threshold/exit code", "state_probes.json", "BFF", "original task product code"],
+  "validation": "python -m pytest -q acceptance/test_case_file_research_evidence.py -> 53 passed",
+  "runtime_budget": "no new writer, job or emitter; read-only probe, extra output <= one small JSON object within the 2000-char stage tail",
+  "manifest_sync_required": false,
+  "hosted_run": "pending, executed by coordinator"
+}
