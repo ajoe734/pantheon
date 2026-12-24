@@ -1,0 +1,30 @@
+{
+  "task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222-DEV-2",
+  "original_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "previous_delivery": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222-DEV",
+  "base": "7117e57923be1b41989cbfc31904a51cbd8b259f",
+  "change": "acceptance/probes/case-file-research-evidence main() passes FIXED_AFTER when ACCEPTANCE_CASE_FILE_AFTER is unset or blank, so diagnostics.time_split is always emitted from the command line; run() without a cut is unchanged",
+  "fixed_cut": {
+    "value": "2026-12-22T04:51:33Z",
+    "meaning": "completion (updatedAt) of the first successful dev deploy run serving a backend that contains the fix; the later of the recorded instants, not the merge time",
+    "workflow": "nonprod-deploy.yml",
+    "run_id": 50966010354,
+    "run_url": "https://github.com/ajoe734/pantheon/actions/runs/50966010354",
+    "run_conclusion": "success",
+    "served_backend_commit": "95ad18ff728672812d65380eb25183d4aa7f6809",
+    "served_backend_records": [
+      "artifact pantheon-cross-repo-release-50966010354-1 release-controller-accepted.json: backend.commit and pre_dispatch_verification.observed_bff_sha, outcome accepted, completed_at 2026-12-22T04:39:15Z",
+      "artifact pantheon-dev-deployment-posture-50966010354-1: backendSourceCommitSha, observed on the pantheon-operator-bff-1 container at 2026-12-22T04:29:17Z"
+    ],
+    "ancestry_check": "git merge-base --is-ancestor 95ad18ff728672812d65380eb25183d4aa7f6809 95ad18ff728672812d65380eb25183d4aa7f6809 -> exit 0 (served commit is the fix merge itself)"
+  },
+  "unchanged": ["cumulative passed/thresholds/verdicts/exit codes", "run() without a cut", "workflow settings", "repo variables", "hosted environment", "original task product code"],
+  "known_limit": "/bff/meetings/{id} evidence_search does not project composed_at, so meeting case files are grouped as unknown",
+  "validation": {
+    "reproduction_before_fix": "test_main_splits_at_the_proven_deploy_unless_overridden unset and blank cases: KeyError 'time_split' (2 failed, 54 passed)",
+    "after_fix": "pytest -q acceptance/test_case_file_research_evidence.py scripts/test_dev_acceptance_stage.py services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py services/control-plane/bff/tests/test_case_file_views.py -> 609 passed, 1 skipped, exit 0"
+  },
+  "runtime_budget": "no new writer, job or emitter; read-only probe, one small JSON object more within the existing 2000-char stage tail",
+  "manifest_sync_required": false,
+  "hosted_run": "pending; the original task reads the next Dev State Probes run whose served backend version contains this change (the probe file comes from the served backend, not the workflow version)"
+}
