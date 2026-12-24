@@ -827,6 +827,31 @@ def _collector_cover_session_close(trade_date: str) -> datetime:
     return datetime(day.year, day.month, day.day, 5, 30, tzinfo=timezone.utc)  # 13:30 Asia/Taipei
 
 
+def _collector_cover_calendar_evidence(
+    collector_close_cover: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Governed TWSE calendar proof bound to a verified cover carrying a TWSE close.
+
+    TWSE calendar proof is never relabelled as TPEx proof; it is only used when
+    judging a verified two-venue collector cover that itself contains an admitted
+    ``collector-tw-twse-price-history`` close for ``trade_date``.
+    """
+    lineage = collector_close_cover.get("lineage")
+    trade_date = str(collector_close_cover.get("trade_date") or "").strip()
+    if not trade_date or not isinstance(lineage, Sequence):
+        return None
+    if not any(
+        isinstance(entry, Mapping)
+        and entry.get("collector_source_id") == "collector-tw-twse-price-history"
+        and str(entry.get("trade_date") or "").strip() == trade_date
+        for entry in lineage
+    ):
+        return None
+    from .connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    return governed_taiwan_calendar_evidence(venue="TWSE", trade_date=trade_date)
+
+
 def _iso_date_after(run_date: str, session_date: Any) -> bool:
     from datetime import date as _date
 
@@ -1482,6 +1507,7 @@ def _validate_terminal_readback(
                         invalid.append(f"{connector_id}:source_data_stale[market_input_invalid]")
                     else:
                         from services.execution.market_snapshot_admission import (
+                            MAX_TW_REFRESH_RECEIPT_AGE_SECONDS,
                             evaluate_taiwan_market_freshness,
                         )
 
@@ -1493,15 +1519,49 @@ def _validate_terminal_readback(
                             max_refresh_age_seconds=max_source_age or 86400,
                             calendar_evidence=cal_ev,
                         )
-                        if not tw_ok and tw_reason == "market_input_stale" and collector_cover_applies:
-                            tw_ok, tw_reason, _tw_detail = evaluate_taiwan_market_freshness(
-                                event_time_dt=_collector_cover_event_time(collector_close_cover["trade_date"]),
-                                now_dt=eval_now_dt,
-                                refresh_receipt_dt=collector_close_cover["receipt_at"],
-                                lineage={**lineage, "collector_close": collector_close_cover["lineage"]},
-                                max_refresh_age_seconds=max_source_age or 86400,
-                                calendar_evidence=cal_ev,
+                        if not tw_ok and collector_cover_applies:
+                            cover_eligible_reason = (
+                                tw_reason == "market_input_stale"
+                                or (
+                                    cal_ev is None
+                                    and (
+                                        tw_reason == "market_input_calendar_unverifiable"
+                                        or (
+                                            tw_reason == "market_input_stale_refresh"
+                                            and refresh_receipt_dt is not None
+                                            and refresh_receipt_dt
+                                            >= _collector_cover_session_close(
+                                                collector_close_cover["trade_date"]
+                                            )
+                                            and (eval_now_dt - refresh_receipt_dt).total_seconds()
+                                            <= MAX_TW_REFRESH_RECEIPT_AGE_SECONDS
+                                        )
+                                    )
+                                )
                             )
+                            if cover_eligible_reason:
+                                cover_cal_ev = (
+                                    cal_ev
+                                    if cal_ev is not None
+                                    else _collector_cover_calendar_evidence(collector_close_cover)
+                                )
+                                cover_ok, _cover_reason, _cover_detail = (
+                                    evaluate_taiwan_market_freshness(
+                                        event_time_dt=_collector_cover_event_time(
+                                            collector_close_cover["trade_date"]
+                                        ),
+                                        now_dt=eval_now_dt,
+                                        refresh_receipt_dt=collector_close_cover["receipt_at"],
+                                        lineage={
+                                            **lineage,
+                                            "collector_close": collector_close_cover["lineage"],
+                                        },
+                                        max_refresh_age_seconds=max_source_age or 86400,
+                                        calendar_evidence=cover_cal_ev,
+                                    )
+                                )
+                                if cover_ok:
+                                    tw_ok, tw_reason, _tw_detail = True, None, None
                         if not tw_ok:
                             reason_tag = f"[{tw_reason}]" if tw_reason else ""
                             tag_entry = f"{connector_id}:source_data_stale{reason_tag}"
