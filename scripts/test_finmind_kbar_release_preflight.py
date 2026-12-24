@@ -3,13 +3,21 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import importlib
+import io
 import json
 import os
 import shutil
 import socketserver
 import subprocess
+import sys
 import threading
+import time
+import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -3367,3 +3375,378 @@ def test_valid_paired_emoji_surrogate_escapes_are_preserved(tmp_path: Path) -> N
     ok_up = [e for e in _events(ok_events) if e["event"] == "compose_up"]
     assert len(ok_up) == 2
     assert ok_up[1]["env"]["PANTHEON_EXTERNAL_EGRESS"] == "deny"
+
+
+# --- INTRADAY-KBAR-MISSED-SESSION-20261224 -------------------------------------------------------
+# Real owner path: real run.py, real SourceIngestionRuntime app, real intraday store and K2/K3.
+# Only the FinMind HTTP read, the clock and the disk probe are replaced.
+_CATCH_UP_SYMBOLS = ("0050", "2317", "2330")
+_HELD_SESSIONS = ("2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23")
+
+
+def _kbar_rows(symbol: str, day: str) -> list[dict]:
+    start = datetime.fromisoformat(f"{day}T09:00:00")
+    return [{"date": day, "minute": (start + timedelta(minutes=i)).strftime("%H:%M:%S"), "stock_id": symbol,
+             "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 5} for i in range(271)]
+
+
+class _CatchUpWorld:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, held=_HELD_SESSIONS) -> None:
+        from fastapi.testclient import TestClient
+
+        from services.source_ingestion import intraday_backfill as ib
+        from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher, KBarHourlyBudget
+        from services.source_ingestion.intraday_store import IntradayStore
+
+        self.now = datetime(2026, 12, 28, 10, 50, tzinfo=timezone.utc)
+        self.calls: list[tuple[str, str]] = []
+        self.fail: dict[tuple[str, str], BaseException] = {}
+        self.empty: set[tuple[str, str]] = set()
+        usage = SimpleNamespace(free=1000 * 1024**3)
+        self.store = IntradayStore(tmp_path / "intraday", usage_fn=lambda _p: usage)
+        for day in held:
+            for symbol in _CATCH_UP_SYMBOLS:
+                self.store.put_symbol_day(symbol, day, self._stored_rows(symbol, day), raw_envelope={"symbol": symbol})
+
+        monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setenv("INTRADAY_STORE_ROOT", str(tmp_path / "intraday"))
+        monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", "source-test-secret")
+        monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+        monkeypatch.setenv("FINMIND_API_TOKEN", "finmind-test-token")
+        monkeypatch.setenv("SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS", "1")
+        monkeypatch.setattr(IntradayStore, "from_env", classmethod(lambda cls, **kw: self.store))
+        budget = KBarHourlyBudget(4500)
+        monkeypatch.setattr(ib, "shared_kbar_budget", lambda: budget)
+        monkeypatch.setattr(ib, "_utc_now", lambda: self.now)
+
+        def fake_fetch(_fetcher, symbol, day):
+            self.calls.append((symbol, day))
+            if (symbol, day) in self.fail:
+                raise self.fail[(symbol, day)]
+            rows = [] if (symbol, day) in self.empty else _kbar_rows(symbol, day)
+            return {"data": rows}, {"fetched_at": self.now.isoformat().replace("+00:00", "Z")}
+
+        monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch)
+        monkeypatch.delitem(sys.modules, "services.source_ingestion.main", raising=False)
+        module = importlib.reload(importlib.import_module("services.source_ingestion.main"))
+        self.client = TestClient(module.app)
+        self.token = module.runtime.controller_token
+        # the deployed controller publishes its tenant identity; controller-owned runs require it
+        from services.source_ingestion.controller_state import ControllerState, ControllerStateStore
+
+        ControllerStateStore(module.runtime.CONTROLLER_STATE_PATH).save(ControllerState(
+            controller_id="kbar-test", controller_name="kbar-test", environment="dev",
+            tenant_id="tenant-dev", deployment={}))
+
+    @staticmethod
+    def _stored_rows(symbol: str, day: str) -> list[dict]:
+        out = []
+        for row in _kbar_rows(symbol, day):
+            start = datetime.fromisoformat(f"{day}T{row['minute']}+08:00")
+            out.append({"symbol": symbol, "session_date": day, "bar_start": start.isoformat(),
+                        "bar_end": (start + timedelta(minutes=1)).isoformat(), "open": 100.0, "high": 101.0,
+                        "low": 99.0, "close": 100.0, "volume": 5, "fetched_at": f"{day}T10:50:00Z"})
+        return out
+
+    def plan(self, session_date: str) -> str:
+        from services.source_ingestion.intraday_backfill import print_session_plan
+
+        out = io.StringIO()
+        env = {"KBAR_SESSION_DATE": session_date, "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": ",".join(_CATCH_UP_SYMBOLS)}
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            print_session_plan()
+        return out.getvalue().strip()
+
+    def run(self, session_date: str = "2026-12-28", *, timeout: str = "900", extra_env: dict | None = None) -> dict:
+        def urlopen(req, timeout=None):
+            path = "/" + req.full_url.split("://", 1)[1].split("/", 1)[1]
+            resp = self.client.request(req.get_method(), path, content=req.data, headers=dict(req.header_items()))
+            if resp.status_code >= 400:
+                raise urllib.error.HTTPError(req.full_url, resp.status_code, "err", {}, io.BytesIO(resp.content))
+            return contextlib.closing(io.BytesIO(resp.content))
+
+        env = {"SOURCE_INGEST_API_URL": "http://runtime.test", "SOURCE_INGEST_CONTROLLER_TOKEN": self.token,
+               "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": ",".join(_CATCH_UP_SYMBOLS),
+               "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": timeout, "KBAR_SESSION_DATE": session_date,
+               "KBAR_SESSION_PLAN": self.plan(session_date), **(extra_env or {})}
+        real_gmtime = time.gmtime
+        gmtime = lambda *a: real_gmtime(*a) if a else real_gmtime(self.now.timestamp())
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", urlopen), \
+                mock.patch("time.gmtime", gmtime), contextlib.redirect_stdout(out):
+            with pytest.raises(SystemExit):
+                exec(compile(REAL_RUN.read_text(encoding="utf-8"), "KBAR_RUN_PY", "exec"), {"__name__": "__kbar__"})
+        return json.loads(out.getvalue().strip().splitlines()[-1])
+
+
+def _by_day(receipt: dict) -> dict[str, tuple[str, str]]:
+    return {s["session_date"]: (s["result"], s["reason"]) for s in receipt["sessions"]}
+
+
+def test_missed_session_is_fetched_by_the_next_refresh_newest_first(tmp_path, monkeypatch):
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    receipt = world.run("2026-12-28")
+
+    assert receipt["status"] == "completed" and receipt["session_date"] == "2026-12-28", receipt
+    # newest first, then only the missed day: no holiday (12-25), weekend or stored day is requested
+    assert world.calls == [(s, d) for d in ("2026-12-28", "2026-12-24") for s in _CATCH_UP_SYMBOLS]
+    assert [s["session_date"] for s in receipt["sessions"]] == [
+        "2026-12-28", "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21"]
+    assert _by_day(receipt)["2026-12-24"] == ("fetched", "pending_official")
+    assert _by_day(receipt)["2026-12-23"] == ("skipped", "already_stored")
+    for symbol in _CATCH_UP_SYMBOLS:
+        rows = world.store.read_rows(symbol, "2026-12-24")
+        assert len(rows) == 271
+        assert {r["fetched_at"] for r in rows} == {"2026-12-28T10:50:00Z"}
+        # never available as of its own session day: unreconciled bars have no availability time yet
+        assert all(not str(r.get("bar_availability_ts") or "").startswith("2026-12-24") for r in rows)
+        assert world.store.symbol_day_status(symbol, "2026-12-24") == "accepted"
+
+    again = world.run("2026-12-28")
+    assert again["status"] == "completed" and len(world.calls) == 6
+    assert _by_day(again)["2026-12-24"] == ("skipped", "already_stored")
+
+
+def test_quarantined_and_provider_empty_sessions_are_not_fetched_again(tmp_path, monkeypatch):
+    world = _CatchUpWorld(tmp_path, monkeypatch, held=("2026-12-21", "2026-12-23"))
+    world.empty = {(s, "2026-12-22") for s in _CATCH_UP_SYMBOLS}
+    first = world.run("2026-12-28")
+    assert first["status"] == "completed", first
+    assert world.store.symbol_day_status("0050", "2026-12-22") == "provider_empty"
+    world.store.quarantine_symbol_day("0050", "2026-12-23", reason="conflicting_duplicate_minute_bars",
+                                      detail={}, incoming_rows=[], raw_envelope={"symbol": "0050"})
+    before = len(world.calls)
+    second = world.run("2026-12-28")
+    assert second["status"] == "completed" and len(world.calls) == before, second
+
+
+def test_one_failed_late_session_is_reported_and_the_others_still_run(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch, held=("2026-12-21", "2026-12-23"))
+    world.fail = {("2317", "2026-12-24"): FinMindFetchError("boom")}
+    receipt = world.run("2026-12-28")
+    assert receipt["status"] == "failed" and receipt["reason"] == "kbar_catch_up_session_failed", receipt
+    days = _by_day(receipt)
+    assert days["2026-12-28"][0] == "fetched"
+    assert days["2026-12-24"] == ("failed", "kbar_run_failed")
+    assert days["2026-12-22"][0] == "fetched", days
+
+
+def test_failed_newest_session_does_not_hide_the_late_ones(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    world.fail = {("0050", "2026-12-28"): FinMindFetchError("boom")}
+    receipt = world.run("2026-12-28")
+    assert receipt["status"] == "failed" and receipt["reason"] == "kbar_run_failed", receipt
+    assert _by_day(receipt)["2026-12-28"] == ("failed", "kbar_run_failed")
+    assert _by_day(receipt)["2026-12-24"][0] == "fetched"
+
+
+@pytest.mark.parametrize("failing_day", ["2026-12-28", "2026-12-24"])
+def test_provider_quota_answer_stops_the_whole_run(tmp_path, monkeypatch, failing_day):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindQuotaError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch, held=("2026-12-21", "2026-12-23"))
+    world.fail = {("0050", failing_day): FinMindQuotaError("402")}
+    receipt = world.run("2026-12-28")
+    assert receipt["status"] == "failed" and receipt["reason"] == "provider_402_quota_stop", receipt
+    assert world.calls[-1] == ("0050", failing_day)
+    assert _by_day(receipt)["2026-12-22"] == ("skipped", "provider_402_quota_stop")
+
+
+@pytest.mark.parametrize(("now", "timeout", "reason"), [
+    ((11, 6), "900", "broker_window_imminent"),
+    ((13, 10), "900", "broker_window_imminent"),
+    ((10, 50), "30", "run_timeout_budget"),
+])
+def test_late_sessions_respect_broker_window_and_run_timeout(tmp_path, monkeypatch, now, timeout, reason):
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    world.now = datetime(2026, 12, 28, *now, tzinfo=timezone.utc)
+    receipt = world.run("2026-12-28", timeout=timeout)
+    assert receipt["status"] == "completed", receipt
+    assert world.calls == [(s, "2026-12-28") for s in _CATCH_UP_SYMBOLS]
+    assert _by_day(receipt)["2026-12-24"] == ("skipped", reason)
+
+
+def test_no_further_session_is_queued_once_the_owner_does_not_run_one(tmp_path, monkeypatch):
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    real_request = world.client.request
+
+    def request(method, path, **kw):
+        if path.endswith("/run-scheduled"):
+            return SimpleNamespace(status_code=200, content=json.dumps(
+                {"ran": [], "failed": [], "skipped": ["tw-finmind-kbar-1m"]}).encode())
+        return real_request(method, path, **kw)
+
+    monkeypatch.setattr(world.client, "request", request)
+    receipt = world.run("2026-12-28")
+    assert receipt["status"] == "skipped", receipt
+    assert _by_day(receipt)["2026-12-24"] == ("skipped", "not_attempted_after:kbar_not_run")
+
+
+def _enqueue_without_running(world: _CatchUpWorld, day: str) -> None:
+    """A job an earlier refresh queued while the owner was cooling and therefore never claimed."""
+    real_request = world.client.request
+
+    def request(method, path, **kw):
+        if path.endswith("/run-scheduled"):
+            return SimpleNamespace(status_code=200, content=json.dumps(
+                {"ran": [], "failed": [], "skipped": ["tw-finmind-kbar-1m"]}).encode())
+        return real_request(method, path, **kw)
+
+    with mock.patch.object(world.client, "request", request):
+        assert world.run(day)["status"] == "skipped"
+    time.sleep(1.1)  # the owner orders queued jobs by a whole-second timestamp
+
+
+def test_repeated_failure_waits_the_receipt_backoff_and_leaves_nothing_queued(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    runtime = sys.modules["services.source_ingestion.main"].runtime
+    runtime.FRONTIER_BACKOFF_SECONDS = 3
+    monkeypatch.setenv("SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS", "3")
+    world.fail = {(s, "2026-12-28"): FinMindFetchError("boom") for s in _CATCH_UP_SYMBOLS}
+    # the first refresh has no time for the late session, so nothing succeeds and the failure stays counted
+    first = world.run("2026-12-28", timeout="30")
+    assert _by_day(first)["2026-12-24"] == ("skipped", "run_timeout_budget"), first
+    time.sleep(4)  # the first 3s cooldown is over; the same failure again doubles it to 6s
+    waits: list[float] = []
+    real_sleep = time.sleep
+    monkeypatch.setattr(time, "sleep", lambda s: (waits.append(s), real_sleep(s)))
+    receipt = world.run("2026-12-28")
+
+    assert [w for w in waits if w >= 1] == [8.0], (waits, receipt)
+    assert _by_day(receipt)["2026-12-24"][0] == "fetched", receipt
+    assert world.store.symbol_day_status("0050", "2026-12-24") == "accepted"
+    assert [i for i in runtime.store.list_frontier() if i.status in {"queued", "retry", "running"}] == []
+
+
+def test_older_queued_job_is_run_and_the_newest_session_still_runs_in_this_refresh(tmp_path, monkeypatch):
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    _enqueue_without_running(world, "2026-12-24")
+    receipt = world.run("2026-12-28")
+
+    assert receipt["status"] == "completed", receipt
+    assert world.calls == [(s, d) for d in ("2026-12-24", "2026-12-28") for s in _CATCH_UP_SYMBOLS]
+    assert _by_day(receipt)["2026-12-28"][0] == "fetched"
+    assert _by_day(receipt)["2026-12-24"] == ("fetched", "ran_from_earlier_queued_job")
+
+
+def test_claimed_older_session_is_never_reported_as_the_requested_one(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    _enqueue_without_running(world, "2026-12-24")
+    world.fail = {(s, "2026-12-24"): FinMindFetchError("boom") for s in _CATCH_UP_SYMBOLS}
+    receipt = world.run("2026-12-28")
+
+    assert receipt["status"] == "failed" and receipt["reason"] == "claimed_session_mismatch", receipt
+    assert _by_day(receipt)["2026-12-28"] == ("failed", "claimed_session_mismatch")
+    assert _by_day(receipt)["2026-12-24"] == ("skipped", "not_attempted_after:claimed_session_mismatch")
+    assert {d for _, d in world.calls} == {"2026-12-24"}
+
+
+@pytest.mark.parametrize("crosses_while", ["planned_wait", "oversleep"])
+def test_cooldown_wait_never_crosses_into_the_broker_window(tmp_path, monkeypatch, crosses_while):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    world.fail = {("0050", "2026-12-28"): FinMindFetchError("boom")}
+    waits: list[float] = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        world.now = datetime(2026, 12, 28, 11, 6, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    if crosses_while == "planned_wait":  # 11:04:59 plus the 3s cooldown passes 11:05
+        world.now = datetime(2026, 12, 28, 11, 4, 59, tzinfo=timezone.utc)
+    receipt = world.run("2026-12-28")
+
+    assert _by_day(receipt)["2026-12-24"] == ("skipped", "broker_window_imminent"), receipt
+    assert {d for _, d in world.calls} == {"2026-12-28"}
+    assert bool([w for w in waits if w >= 1]) == (crosses_while == "oversleep")
+
+
+def test_late_session_with_an_official_row_reconciles_at_its_real_time(tmp_path, monkeypatch):
+    from services.source_ingestion.intraday_reconcile import read_reconciled_rows
+    from services.source_ingestion.tests.test_intraday_volume_basis import _closing_report_line, _write_jsonl
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    day = "2026-12-24"
+    official_root = tmp_path / "data" / "market_data_store"
+    lines = []
+    for symbol in _CATCH_UP_SYMBOLS:
+        body = {"symbol": symbol, "symbol_canonical": f"{symbol}.TWSE", "date": day, "market": "TWSE",
+                "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+                "volume": 271 * 5 * 1000, "available_time": f"{day}T06:30:00Z"}
+        lines.append({"metadata": {"body": json.dumps(body)}})
+        # sessions from 2026-12-15 take their volume basis from the same-day close capture
+        lines.append(_closing_report_line(symbol, day, h=101.0, c=100.0, volume_shares=271 * 5 * 1000,
+                                          collector_capture_time=f"{day}T06:40:00Z"))
+    _write_jsonl(official_root, day, lines)
+    receipt = world.run("2026-12-28")
+
+    assert receipt["status"] == "completed", receipt
+    assert _by_day(receipt)[day] == ("fetched", "reconciled")
+    for symbol in _CATCH_UP_SYMBOLS:
+        rows = read_reconciled_rows(world.store, symbol, day)
+        assert len(rows) == 271
+        assert {r["fetched_at"] for r in rows} == {"2026-12-28T10:50:00Z"}
+        assert {r["bar_availability_ts"] for r in rows} == {"2026-12-28T10:50:00Z"}
+
+
+@pytest.mark.parametrize("exec_fails", [False, True])
+def test_run_reads_the_live_store_plan_from_the_api_container(tmp_path, monkeypatch, exec_fails):
+    """No KBAR_SESSION_PLAN: the real run.py asks a docker that runs the real helper against the real store."""
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/usr/bin/env bash\n" + ("exit 1\n" if exec_fails else
+        '[[ "$1" == exec ]] || exit 2\nshift\nwhile [[ "$1" == -e ]]; do export "$2"; shift 2; done\n'
+        '[[ "$1" == cid-source-ingest && "$2" == python3 ]] || exit 3\nshift 2\n'
+        f'PYTHONPATH={ROOT} INTRADAY_STORE_ROOT={tmp_path / "intraday"} exec {sys.executable} "$@"\n'),
+        encoding="utf-8")
+    docker.chmod(0o755)
+
+    receipt = world.run(extra_env={"KBAR_SESSION_PLAN": "", "KBAR_API_CONTAINER_ID": "cid-source-ingest",
+                                   "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+    if exec_fails:
+        assert (receipt["status"], receipt["reason"]) == ("failed", "kbar_catch_up_plan_unavailable")
+        assert receipt["catch_up"] == "plan_error:plan_exec_failed"
+        assert {day for _, day in world.calls} == {"2026-12-28"}
+    else:
+        assert (receipt["status"], receipt["catch_up"]) == ("completed", "ok")
+        assert _by_day(receipt)["2026-12-24"][0] == "fetched"
+        assert {day for _, day in world.calls} == {"2026-12-28", "2026-12-24"}
+
+
+@pytest.mark.parametrize("override", ["", '{"sessions": []}'])
+def test_shell_hands_the_api_container_id_to_the_run(tmp_path, override):
+    """The deploy function passes the container id and leaves a KBAR_SESSION_PLAN override alone."""
+    managed = tmp_path / "managed"
+    (managed / "scripts").mkdir(parents=True)
+    (managed / "scripts" / "finmind_kbar_1m_run.py").write_text(
+        "import json, os\nprint(json.dumps({'connector_id': 'tw-finmind-kbar-1m', 'dataset': 'tw_price_1m',"
+        " 'status': 'failed', 'reason': 'probe', 'detail': json.dumps([os.environ.get('KBAR_API_CONTAINER_ID'),"
+        " os.environ.get('KBAR_SESSION_PLAN', '')])}))\n", encoding="utf-8")
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    functions = script[script.index("_finmind_kbar_1m_guarded_exec() {"):script.index("# Records the call id of this invocation")]
+    env = {**os.environ, "PANTHEON_REMOTE_DIR": str(managed), "KBAR_SESSION_DATE": "2026-12-28",
+           "SOURCE_INGEST_CONTROLLER_TOKEN": "probe-controller-token"}
+    env.pop("KBAR_SESSION_PLAN", None)
+    if override:
+        env["KBAR_SESSION_PLAN"] = override
+    proc = subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + functions +
+         '\nrun_finmind_kbar_1m_session cid-source-ingest\nprintf "%s" "$KBAR_1M_JSON"'],
+        capture_output=True, text=True, timeout=60, env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(json.loads(proc.stdout)["detail"]) == ["cid-source-ingest", override]
