@@ -4159,8 +4159,8 @@ def _search_demand_templates(rows: List[Dict[str, Any]]) -> None:
 
 # --- Regime classifier research (REGIME-RESEARCH-CLASSIFIER-20261115) ---
 # Fits and walk-forward validates the regime axis models over governed index/breadth/chip rows
-# and registers them as registry model_artifact entries (candidate, or approved for paper only
-# when validation passed). Runs as a normal Research run requested by the persona pool cycle,
+# and registers them as registry model_artifact entries. They stay candidates: Registry approval
+# needs a Governance decision, which nothing here requests or issues. Runs as a normal Research run requested by the persona pool cycle,
 # like template search. Paper only; no language model; no placeholder history.
 _REGIME_FIT_ADAPTER = "regime_classifier_fit"
 
@@ -4184,7 +4184,7 @@ class _RegimeRegistryClient:
         self.tenant_id = tenant_id
         self.base = os.getenv("PANTHEON_REGISTRY_URL", "http://registry:8087").rstrip("/")
 
-    def _call(self, step: str, method: str, path: str, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> Any:
+    def _call(self, step: str, method: str, path: str, body: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None) -> Any:
         return _retrain_call(step=step, service="registry", method=method, tenant_id=self.tenant_id,
                              token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN", url=self.base + path, body=body,
                              extra_headers=headers)
@@ -4196,6 +4196,12 @@ class _RegimeRegistryClient:
     def advance(self, registry_id: str, body: Dict[str, Any]) -> Any:
         return self._call("advance_regime_model", "POST",
                           f"/api/registry/entries/{urllib.parse.quote(registry_id, safe='')}/advance", dict(body))
+
+    def list_entries(self, strategy_id: str) -> List[Dict[str, Any]]:
+        views = self._call("list_regime_models", "GET",
+                           f"/api/registry/strategies/{urllib.parse.quote(strategy_id, safe='')}/entries")
+        entries = [view["entry"] for view in views]
+        return [entry for entry in entries if entry.get("owner_tenant") == self.tenant_id]
 
 
 def _execute_regime_fit(run_id: str, params: Dict[str, Any]) -> None:

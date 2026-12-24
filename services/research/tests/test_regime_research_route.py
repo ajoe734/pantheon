@@ -25,7 +25,7 @@ import pandas as pd
 from services.registry.service import (
     AdvanceRequest, RegistryEntryOrDraftRequest, _resolve_entry_or_draft_payload,
 )
-from services.registry.split_api import RegistryError, RegistryService
+from services.registry.split_api import RegistryConflictError, RegistryError, RegistryService
 from services.registry.storage import RegistryStore
 from services.research.regime.features import TAIEX_ENTITY, RegimeConfig
 from services.research.tests.test_persona_demand_routes_auth import (
@@ -157,6 +157,17 @@ def test_fit_request_registers_models_through_the_registry_owner(research, monke
     assert {e["artifact_type"] for e in registry.entries.values()} == {"model_artifact"}
     assert all(e["lineage"]["source_run_ids"] == [first.json()["run_id"]] for e in registry.entries.values())
 
+    # The next due run over unchanged data completes and leaves the registered entries as they were.
+    before = registry.entries
+    monkeypatch.setattr(module, "utc_now", lambda: "2031-01-01T00:00:00Z")
+    second = client.post(URL, headers=_cycle_headers(), json={})
+    assert second.status_code == 202 and second.json()["run_id"] != first.json()["run_id"]
+    rerun = _wait(module, second.json()["run_id"])
+    assert rerun["outcome"] == "regime_fit_completed", rerun.get("outcome_reason")
+    assert registry.entries == before
+    assert [a.get("registration") for a in rerun["regime_fit"]["axes"]] == [
+        a.get("registration") for a in result["axes"]]
+
 
 # ---------------------------------------------------------------------------
 # Shared synthetic-shape fixtures for the regime unit tests (protocol tests only; never evidence of
@@ -224,7 +235,7 @@ def synthetic_observations(n: int = 1500, seed: int = 0, *, with_breadth=True, w
 
 
 class FakeRegistry:
-    """Registry client over the real ``RegistryService`` rules (in-memory store), recording every call.
+    """Registry client over the real ``RegistryService`` rules (in-memory store), recording every write.
 
     Create and advance parse the same request models and reach the same service methods as the
     HTTP routes, so whatever the Registry owner refuses raises ``RegistryError`` here too.
@@ -251,6 +262,10 @@ class FakeRegistry:
             self.registry_ids.append(view.entry.registry_id)
         return {"entry": view.entry.to_dict()}
 
+    def list_entries(self, strategy_id):
+        entries = [view.entry.to_dict() for view in self.service.list_by_strategy(strategy_id)]
+        return [entry for entry in entries if entry["owner_tenant"] == self.ACTOR["tenant"]]
+
     def advance(self, registry_id, body):
         self.calls.append(("advance", body["target_state"], body.get("approver")))
         request = AdvanceRequest(**body)
@@ -263,14 +278,65 @@ class FakeRegistry:
 
 
 def _registry_call(module, registry: FakeRegistry, kw):
-    """``_retrain_call`` stand-in: a Registry refusal surfaces as the owner's HTTP 400."""
+    """``_retrain_call`` stand-in: a Registry refusal surfaces as the owner's HTTP 400 or 409."""
     try:
+        if kw["method"] == "GET":
+            strategy_id = kw["url"].split("/strategies/")[1].split("/entries")[0]
+            return [{"entry": entry} for entry in registry.list_entries(strategy_id)]
         if kw["url"].endswith("/api/registry/entries"):
             return registry.create_entry(kw["body"], idempotency_key=kw["extra_headers"]["Idempotency-Key"])
         registry_id = kw["url"].split("/entries/")[1].split("/advance")[0]
         return registry.advance(registry_id, kw["body"])
     except RegistryError as exc:
-        raise module._OwnerRejection(400, str(exc)) from exc
+        raise module._OwnerRejection(409 if isinstance(exc, RegistryConflictError) else 400, str(exc)) from exc
+
+
+def test_rerun_over_the_real_registry_http_routes_reuses_entries(research, monkeypatch):
+    """Research's own client and issued principal against the Registry app (in-memory store)."""
+    import io
+    from urllib.error import HTTPError
+    from urllib.parse import urlparse
+
+    import services.registry.service as registry_app
+    from scripts.issue_dev_paper_principals import issue_environment
+    from services.research.regime import features as F
+    from services.research.regime import registration as R
+    from services.research.regime import validation as V
+
+    module, _ = research
+    issued = issue_environment({
+        "PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": TENANT,
+        "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true", "PANTHEON_DEV_BFF_JWT_SECRET": SECRET,
+        "PANTHEON_DEV_BFF_JWT_ISSUER": ISSUER, "PANTHEON_DEV_BFF_JWT_AUDIENCE": AUDIENCE,
+    })
+    monkeypatch.setenv("RESEARCH_REGISTRY_SERVICE_TOKEN", issued["RESEARCH_REGISTRY_SERVICE_TOKEN"])
+    monkeypatch.delenv("RESEARCH_REGISTRY_SERVICE_TOKEN_FILE", raising=False)
+    for key, value in {"AUTH_MODE": "strict", "JWT_SECRET": SECRET, "JWT_ISSUER": ISSUER,
+                       "JWT_AUDIENCE": AUDIENCE, "MFA_REQUIRED": "false"}.items():
+        monkeypatch.setenv("PANTHEON_REGISTRY_" + key, value)
+    owner = FakeRegistry().service
+    monkeypatch.setattr(registry_app, "get_registry_service", lambda: owner)
+    registry = TestClient(registry_app.app)
+
+    def bridge(request, timeout=15):
+        response = registry.request(request.get_method(), urlparse(request.full_url).path,
+                                    content=request.data, headers=dict(request.header_items()))
+        if response.status_code >= 400:
+            raise HTTPError(request.full_url, response.status_code, response.text, {}, io.BytesIO(response.content))
+        return io.BytesIO(response.content)
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", bridge)
+
+    config = small_config(max_switches_per_year=40.0)
+    observations, _, _ = synthetic_observations(1700, seed=7)
+    inputs = F.build_volatility_inputs(observations, decision_time=DECISION_TIME, horizon="short", config=config)
+    model, report = V.fit_and_validate(inputs, config)
+    client = module._RegimeRegistryClient(TENANT)
+    first, again = [R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                            source_run_id=run_id) for run_id in ("rrun-1", "rrun-2")]
+    assert again == first and first.artifact_state == "candidate"
+    stored = [view.entry for view in owner.list_by_strategy(R.strategy_family_for(model))]
+    assert [(e.registry_id, e.lineage.source_run_ids) for e in stored] == [(first.registry_id, ["rrun-1"])]
 
 
 # ---------------------------------------------------------------------------
