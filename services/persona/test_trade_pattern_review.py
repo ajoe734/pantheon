@@ -266,6 +266,38 @@ def test_recovery_failure_keeps_old_row_untouched_and_valid_rows_never_recharge(
     assert stack["provider"].calls == 2  # failed attempt + one recovery; valid pair never recharged
 
 
+def test_legacy_free_text_pattern_row_is_not_quarantined_or_rewritten_and_stays_valid_evidence(stack):
+    from services.persona.harness import EvidenceReference, _reflection_evidence
+
+    legacy = _row(stack, ["ep-1", "ep-2"])
+    legacy["lesson_candidates"] = [
+        {**legacy["lesson_candidates"][0], "scope": "Paper-trade performance attribution"},
+        {**legacy["lesson_candidates"][0], "lesson_candidate_id": "11111111-1111-4111-8111-111111111111",
+         "scope": "scheduled_pattern/exit auditability"},
+    ]
+    _seed(stack, [legacy])
+
+    same = stack["client"].post(URL, json={"tenant_id": "tenant-1"}, headers=SERVICE).json()["data"]
+    assert same["status"] == "unchanged" and stack["provider"].calls == 0
+    assert _stored(stack) == [legacy]
+
+    stack["rows"].extend([_episode("ep-3"), _episode("ep-4")])
+    nxt = stack["client"].post(URL, json={"tenant_id": "tenant-1"}, headers=SERVICE).json()["data"]
+    assert nxt["status"] == "reviewed" and stack["provider"].calls == 1
+    rows = _stored(stack)
+    assert rows[0] == legacy
+    assert rows[0]["review_state"] == "proposed"
+    assert [c["scope"] for c in rows[0]["lesson_candidates"]] == [
+        "Paper-trade performance attribution",
+        "scheduled_pattern/exit auditability",
+    ]
+    assert set(rows[1]["covered_episode_ids"]) == {"ep-3", "ep-4"}
+
+    persona = stack["owner"].get("p-alpha")
+    ref = EvidenceReference(kind="trade_reflection", ref=legacy["reflection_id"], moment=legacy["facts_snapshot_ref"])
+    assert _reflection_evidence(persona, ref) is True
+
+
 class _StubLessonRegistrar:
     """Test double for the memory service lesson registry (these tests do not exercise registration)."""
     configured = True
