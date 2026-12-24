@@ -38,6 +38,7 @@ from services.persona.lesson_governance import (
     supporting_episode_minimum,
 )
 from services.persona.lesson_rule_proposals import LESSON_MEMORY_PREFIX, MAX_LESSONS, LessonRuleRequest
+from services.persona.trade_reflection_pipeline import LESSON_SCOPE_LABELS
 
 MAX_REVIEWS_PER_CYCLE = 5
 CANDIDATE_TTL_DAYS_ENV = "PERSONA_LESSON_CANDIDATE_TTL_DAYS"
@@ -45,7 +46,7 @@ DEFAULT_CANDIDATE_TTL_DAYS = 90
 RULE_KINDS = ("harness_patch", "gate_check", "pool_policy")
 _NAMESPACE = uuid.UUID("b3a6f0a2-4c1e-5d0b-9d41-2f6f5c1f7a10")
 MEMORY_CANDIDATE_FORMAT = (
-    'Each memory_candidates entry must be {"scope": one of strategy|regime|pattern|execution|risk|policy, '
+    f'Each memory_candidates entry must be {{"scope": one of {"|".join(LESSON_SCOPE_LABELS)}, '
     '"proposed_change": text, "confidence": number 0..1}; it is staged for governed review, never written as memory. '
     'A harness_patch proposal that cites lesson items of the case file may carry parameters.lesson_rule = '
     '{"kind": "harness_patch"|"gate_check"|"pool_policy", "spec": {...}, "expected_effect": text}.'
@@ -134,10 +135,10 @@ class LessonCycle:
             out["results"].append(result)
             if candidate.get("tenant_id") != tenant or candidate.get("persona_id") != pid:
                 result.update(status="skipped", reason="foreign_candidate")
-            elif candidate.get("target_env", "paper") != "paper" or not is_paper_only_eligible(candidate):
-                result.update(status="skipped", reason="human_endorsement_required")
             elif is_expired(candidate, self.now()):
                 result.update(status="skipped", reason="candidate_expired")
+            elif candidate.get("target_env", "paper") != "paper" or not is_paper_only_eligible(candidate):
+                result.update(status="skipped", reason="human_endorsement_required")
             elif len(set(candidate.get("trade_episode_ids") or [])) < supporting_episode_minimum(candidate):
                 result.update(status="skipped", reason="insufficient_supporting_episodes")
             elif reviews >= MAX_REVIEWS_PER_CYCLE:

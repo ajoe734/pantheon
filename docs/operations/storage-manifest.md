@@ -103,6 +103,19 @@ about 134 MB a day, so the two-year total is about 115 GB, **more than the 78 GB
 is therefore `unbounded`: packing postpones the full disk from February 2027 to roughly late summer 2027. Details:
 `deploy/collector/README.md` "Packing old market bundles".
 
+## OpenClaw gateway session directories (`OPENCLAW-GATEWAY-SESSION-STORE-CAP-20261223-DEV-3`, `runtime_budgets`)
+
+`/home/node/.openclaw/agents/*/sessions` on the `openclaw-data` volume, registered by hand (the discovery check does
+not see the upstream Gateway's writes). `scripts/openclaw-configure-shared-model-pool.sh` sets
+`session.maintenance`: `maxDiskBytes` 768 MB, `highWaterBytes` 614 MB, `maxEntries` 500, `pruneAfter` 30 days.
+
+The pinned release has one value for all agents, applied to each sessions directory separately. So every directory has
+the same 768 MB cap, sized for the largest one (`structured-extraction`), and there is no smaller cap per family. The
+theoretical total for about 20 directories is about 15 GB; the others were 2 to 381 MB on 2026-12-23. Sizes beyond the
+2026-12-23 reading are estimates until a hosted reading. Above the cap, archives and files no entry references go first;
+live transcripts and `sessions.json` stay unless the live set alone exceeds 614 MB. Orphan trajectories have no
+age-based removal (that needs `openclaw sessions cleanup --enforce` on a deploy or start path; left to the parent task).
+
 ## Bounded in-memory runtime caches (0 persistent writers)
 
 | cache | owner | cadence | hosted size & count | growth/day | cap & cleanup |
