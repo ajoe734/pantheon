@@ -1,0 +1,31 @@
+{
+  "task_id": "DEV-FIX-180F63FC5E913795",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "d065c387262ef1cc6fe381aa3242b6e0f2d8f0b8",
+  "shared_problem": "unavailable-owner-closeout-hosted-wait",
+  "original_task": "DEV-FIX-F782129403FBA80A",
+  "obligation_rule": {
+    "owner_path": "scripts/ai_status.py validate_hosted_completion: an undeclared completion_tracks.hosted owes nothing; a declared one must be done with evidence.",
+    "unavailable_owner_path": "Same rule. A task-bound acceptance/probes artifact also keeps the card waiting. Holds, sensitive work classes and external_acceptance are still refused by _unreserved."
+  },
+  "change": [
+    "route, awaits_unavailable_owner and enter_acceptance share _hosted_settled; the unconditional external_wait is removed.",
+    "A real wait records hosted.message and names the missing field when no deterministic probe can be derived from structured data.",
+    "A wait written by the former code is released through resume_integration only when the hosted record, next and the single open blocker all equal exactly what that code wrote."
+  ],
+  "reproduction_before_fix": "Isolated board, landed and approved card without probe artifacts, unavailable owner: the card became blocked with hosted external_wait, and closeout.prepare raised 'ValueError: no task-bound deterministic probe'.",
+  "verification": {
+    "test_dev_plan": "pytest -q .orchestrator/rewrite/test_dev_plan.py: baseline 629 passed, 35 skipped; after change 647 passed, 36 skipped. Tests are additions only.",
+    "installed_adapter": "DEV_PLAN_BOARD_DIR=<temporary copy of the installed adapter> pytest -k installed_adapter: 2 passed.",
+    "test_supervisor": "pytest -q .orchestrator/test_supervisor.py: 503 passed, 1 failed. RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart also fails with the base dev_closeout.py in this worker sandbox (read-only file system).",
+    "original_task_read_only_check": "On 2026-12-24 the live row of DEV-FIX-F782129403FBA80A matched the superseded-wait predicate and its exact blocker. Git, approval-history and runtime-fence checks were not run against it. Nothing was written."
+  },
+  "resume_point": "After this merges and the command runtime loads it, supervisor.reconcile_unavailable_approved_closeouts releases DEV-FIX-F782129403FBA80A to review_approved, then the Orchestrator reconcile_merged_done route closes it. No reimplementation or re-review.",
+  "limitations": [
+    "The release runs in the unavailable-owner pass, so it needs the owner (Antigravity) to still be terminal_quota or terminal_auth. If quota returns first, the card stays blocked for Human/Ops; changing that needs .orchestrator/supervisor.py, outside this task's artifacts.",
+    "A hosted record holding only status (and updated_at/updated_by) that the former code overwrote cannot be told apart on an already blocked card. command_milestone always writes message, so only a row written by other means could be affected.",
+    "Until released, route() still returns resume_integration for a superseded wait, and prepare refuses it naming the missing field."
+  ],
+  "manifest_sync_required": false
+}

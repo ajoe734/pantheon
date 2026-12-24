@@ -1,0 +1,43 @@
+{
+  "task_id": "DEV-FIX-F782129403FBA80A",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "recorded_on": "2026-12-24",
+  "base": "origin/dev 4b9c5c933b",
+  "problem_class": "build-input-reader-inventory-drift",
+  "original_task": "SOURCE-RETENTION-PINS-WIRED-20261224 (delivery and external acceptance stay with it; this task does not touch it or branch task/SOURCE-RETENTION-PINS-WIRED-20261224)",
+  "reconnect_location": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json (non_reader_sites); the original task picks this up by rebasing on dev after merge",
+  "proof_level": "functional only (local pytest). No deploy, VM or SSH access.",
+  "before": {
+    "command": "python3 -m pytest scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+    "result": "1 failed, 61 unaudited reader sites (all 'unaudited reader or changed reader scope')",
+    "sites_by_file": {
+      "acceptance/intraday_hosted.py": 7,
+      "deploy/collector/collector_stack/bundle.py": 5,
+      "scripts/ci_test_inventory.py": 9,
+      "scripts/probe_research_store_content_digests.py": 1,
+      "scripts/publish_index_t86_available_time_version.py": 7,
+      "services/execution/lean_runtime/instrument_candidates.py": 1,
+      "services/paper_fleet_reconciler/paper_fleet_reconciler.py": 1,
+      "services/source_ingestion/intraday_reconcile.py": 7,
+      "services/source_ingestion/market_data_storage.py": 2,
+      "services/source_ingestion/pin_source.py": 3,
+      "services/source_ingestion/research_store/backends.py": 1,
+      "services/source_ingestion/research_store/materialize.py": 9,
+      "services/source_ingestion/research_store/publish.py": 5,
+      "services/source_ingestion/runtime.py": 3
+    }
+  },
+  "dispositions": {
+    "audited_non_reader": "All 61 sites (59 distinct per-site keys; two pairs share an identical expression and fingerprint, so 59 rows were added). Targets checked by reading the code: runtime data stores (market data / research store / raw bundle / performance state roots, configured at runtime; pin_source paths come from SOURCE_INGEST_PIN_EVIDENCE_PATHS whose compose default is /data/research-orchestrator/...), not repository files. scripts/ci_test_inventory.py lines 372-389 are test file names inside the HEAVY_SOLO_ORDER ordering tuple (text only, never opened). One row per site was added to non_reader_sites, sorted by (file, kind, expression, fingerprint).",
+    "retained_reader": "none; no site reads a build input, so RETAINED_BUILD_INPUTS in scripts/auto_deploy_dev_pair.py is unchanged"
+  },
+  "changed_files": [
+    "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "docs/deployment/evidence/DEV-FIX-F782129403FBA80A/evidence.json"
+  ],
+  "not_changed": "scripts/auto_deploy_dev_pair.py, scripts/test_auto_deploy_dev_pair.py (no test deleted or relaxed), services/source_ingestion/pin_source.py, compose, docs/operations/storage-manifest.json, .github/workflows/branch-ci.yml (advisory setting and skip rules unchanged)",
+  "runtime_budget": "No recurring job, emitter or persistent writer added or changed; manifest_sync_required=false",
+  "residual_findings": [],
+  "delivery_state": "merged only once merged; not deployed, not accepted"
+}

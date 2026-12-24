@@ -5582,3 +5582,456 @@ def test_agora_empty_first_poll_has_a_receipt_without_a_fact(agora_desired, tmp_
     assert item["freshness"]["latest_receipt"]["raw_count"] == 0
     assert tick()["status"] == "ok"
     assert len(requests) == 1
+
+
+# --- TW-SAME-DAY-TPEX-CALENDAR-COVER-20261224 ---
+
+
+def _tpex_hosted_20261224_readback(
+    *,
+    now: datetime,
+    official_last_success_at: str = "2026-12-23T23:35:06Z",
+    official_calendar_evidence: dict[str, Any] | None = None,
+    include_twse_cover: bool = True,
+    include_tpex_cover: bool = True,
+    cover_trade_date: str = "2026-12-24",
+    twse_receipt_at: str = "2026-12-24T12:29:31Z",
+    tpex_receipt_at: str = "2026-12-24T12:27:58Z",
+    twse_receipt_present: bool = True,
+    tpex_receipt_present: bool = True,
+    require_freshness_within_1d: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], tuple[str, ...]]:
+    """Build real TPEx 00411A readback matching the 2026-12-24T17:47:40Z hosted case."""
+    from dataclasses import replace as dc_replace
+
+    from services.source_ingestion.connectors.taiwan_official import (
+        TaiwanOfficialMarketDatasetAdapter,
+    )
+    from services.source_ingestion.tests.test_taiwan_official_connectors import (
+        TPEX_PRICE_PAYLOAD,
+    )
+    from services.source_ingestion.tests.test_tw_close_reconcile import (
+        DAILY_QUOTES_URL,
+        MI_INDEX_URL,
+        TPEX,
+        TWSE,
+    )
+
+    assert governed_taiwan_calendar_evidence(venue="TPEx", trade_date="2026-12-23") is None
+    official_id = "tw-twse-tpex-official-market"
+    adapter = TaiwanOfficialMarketDatasetAdapter(max_records=10)
+    raw_row = {
+        **TPEX_PRICE_PAYLOAD[0],
+        "Date": "1151223",
+        "SecuritiesCompanyCode": "00411A",
+        "CompanyName": "主動統一台股增長",
+    }
+    (normalized_rec,) = adapter.records_from_payload(
+        "tw_price_daily",
+        "TPEx",
+        [raw_row],
+        source_dataset="tpex_mainboard_daily_close_quotes",
+        api_endpoint="https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
+        available_time="2026-12-23T05:30:00Z",
+        trace_id="trace-official-20261223",
+    )
+    assert normalized_rec.source_id.startswith("tw-official:tw_price_daily:TPEx:00411A:")
+    assert "calendar_evidence" not in normalized_rec.metadata
+    rec_meta = deepcopy(dict(normalized_rec.metadata))
+    rec_meta["source_ingest_run_id"] = "run-official-20261223"
+    if official_calendar_evidence is not None:
+        rec_meta["calendar_evidence"] = deepcopy(official_calendar_evidence)
+    normalized_rec = dc_replace(normalized_rec, metadata=rec_meta)
+
+    runtime_shape = create_runtime.__globals__["SourceIngestionRuntime"]._source_record_readback(
+        None, normalized_rec
+    )
+    assert runtime_shape is not None
+
+    actual = _collector_actual(connector_id=TWSE, definition_id=TWSE)
+    now_iso = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    actual["captured_at"] = now_iso
+    template = deepcopy(actual["connectors"][0])
+    connectors: list[dict[str, Any]] = []
+    collector_ids: list[str] = []
+
+    def _build_cover_connector(
+        cid: str,
+        url: str,
+        receipt_at: str,
+        receipt_present: bool,
+        run_id: str,
+    ) -> dict[str, Any]:
+        item = deepcopy(template)
+        digest = "d" * 64 if cid == TWSE else "e" * 64
+        event_iso = f"{cover_trade_date}T06:30:00Z"
+        capture_iso = f"{cover_trade_date}T12:20:00Z"
+        item["connector_id"] = cid
+        item["connector"]["connector_id"] = cid
+        item["connector"]["metadata"]["definition_id"] = cid
+        item["schedule"]["connector_id"] = cid
+        item["schedule"]["interval_seconds"] = 86400
+        item["source_health"]["source_id"] = cid
+        item["source_health"]["last_success_at"] = receipt_at
+        item["source_health"]["metadata"]["last_ingest_run_id"] = run_id
+        item["freshness"].update(
+            {
+                "status": "fresh",
+                "is_due": False,
+                "staleness_seconds": max(
+                    0,
+                    int(
+                        (
+                            now
+                            - datetime.fromisoformat(receipt_at.replace("Z", "+00:00"))
+                        ).total_seconds()
+                    ),
+                ),
+                "last_success_at": receipt_at,
+                "last_ingest_run_id": run_id,
+                "latest_run": {"ingest_run_id": run_id, "status": "completed"},
+            }
+        )
+        rec = item["latest_source_record"]
+        rec["connector_id"] = cid
+        rec["status"] = "normalized"
+        rec["metadata"] = {
+            "trade_date": cover_trade_date,
+            "collector": {
+                "source_id": cid,
+                "bundle_status": "complete",
+                "bundle_sha256": digest,
+            },
+            "collector_close": {
+                "provisional": True,
+                "official": False,
+                "collector_source_id": cid,
+                "exchange_endpoint": url,
+                "bundle_sha256": digest,
+                "trade_date": cover_trade_date,
+            },
+        }
+        rec["provenance"] = {
+            "available_time": capture_iso,
+            "event_time": event_iso,
+            "collector_capture_time": capture_iso,
+            "access_scope": "public",
+            "license_scope": "official_reference",
+            "source_ingest_run_id": run_id,
+            "tenant_id": "tenant-a",
+        }
+        item["latest_source_record_receipt"] = (
+            {
+                "ingest_run_id": run_id,
+                "connector_id": cid,
+                "status": "completed",
+                "finished_at": receipt_at,
+            }
+            if receipt_present
+            else None
+        )
+        return item
+
+    if include_twse_cover:
+        twse_url = MI_INDEX_URL.replace("20260611", cover_trade_date.replace("-", ""))
+        connectors.append(
+            _build_cover_connector(
+                TWSE,
+                twse_url,
+                twse_receipt_at,
+                twse_receipt_present,
+                f"run-twse-{cover_trade_date}",
+            )
+        )
+        collector_ids.append(TWSE)
+    if include_tpex_cover:
+        tpex_url = DAILY_QUOTES_URL.replace("2026/06/11", cover_trade_date.replace("-", "/"))
+        connectors.append(
+            _build_cover_connector(
+                TPEX,
+                tpex_url,
+                tpex_receipt_at,
+                tpex_receipt_present,
+                f"run-tpex-{cover_trade_date}",
+            )
+        )
+        collector_ids.append(TPEX)
+
+    official = deepcopy(template)
+    official_dt = datetime.fromisoformat(official_last_success_at.replace("Z", "+00:00"))
+    official["connector_id"] = official_id
+    official["connector"]["connector_id"] = official_id
+    official["connector"]["metadata"] = {"definition_id": official_id}
+    official["schedule"]["connector_id"] = official_id
+    official["schedule"]["interval_seconds"] = 86400
+    official["source_health"].update(
+        {
+            "source_id": official_id,
+            "status": "ok",
+            "last_success_at": official_last_success_at,
+            "metadata": {"last_ingest_run_id": "run-official-20261223"},
+        }
+    )
+    official["freshness"].update(
+        {
+            "status": "stale",
+            "is_due": False,
+            "staleness_seconds": max(0, int((now - official_dt).total_seconds())),
+            "last_success_at": official_last_success_at,
+            "last_ingest_run_id": "run-official-20261223",
+            "latest_run": {"ingest_run_id": "run-official-20261223", "status": "completed"},
+        }
+    )
+    official["latest_source_record"] = runtime_shape
+    official["latest_source_record_receipt"] = None
+    if require_freshness_within_1d:
+        official["desired_state"]["policy_gates"] = [
+            *official["desired_state"]["policy_gates"],
+            "require_freshness_within_1d",
+        ]
+        official["desired_state"]["policy_gate_results"]["require_freshness_within_1d"] = {
+            "passed": True,
+            "authority": "connector_auth_policy",
+        }
+    connectors.append(official)
+
+    actual["connectors"] = connectors
+    actual["connector_count"] = len(connectors)
+    actual["source_record_count"] = len(connectors)
+    reconcile = _collector_reconcile(*collector_ids, official_id)
+    return actual, reconcile, tuple(collector_ids)
+
+
+def _run_tpex_readback(
+    actual: dict[str, Any],
+    reconcile: dict[str, Any],
+    collector_ids: tuple[str, ...],
+    now: datetime,
+) -> None:
+    cs = actual["controller_state"]
+    _validate_terminal_readback_impl(
+        reconcile=reconcile,
+        schedule=_schedule(),
+        actual=actual,
+        expected_controller_id=cs["controller_id"],
+        expected_sequence_no=cs["sequence_no"],
+        expected_deployment=cs["deployment"],
+        collector_connector_ids=collector_ids,
+        now=now,
+    )
+
+
+def test_terminal_readback_accepts_tpex_prior_session_with_verified_two_venue_cover_hosted_20261224() -> None:
+    now = datetime(2026, 12, 24, 17, 47, 40, tzinfo=timezone.utc)
+    actual, reconcile, collector_ids = _tpex_hosted_20261224_readback(now=now)
+    official_record = next(
+        c["latest_source_record"]
+        for c in actual["connectors"]
+        if c["connector_id"] == "tw-twse-tpex-official-market"
+    )
+    assert "calendar_evidence" not in official_record["metadata"]
+    assert "calendar_evidence" not in official_record["provenance"]
+
+    _run_tpex_readback(actual, reconcile, collector_ids, now)
+
+    # TWSE calendar proof must not be written or relabelled onto the TPEx official record.
+    assert "calendar_evidence" not in official_record["metadata"]
+    assert "calendar_evidence" not in official_record["provenance"]
+
+    # The same record carrying governed TWSE calendar evidence keeps its accepted result with the cover.
+    twse_cal = governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-12-23")
+    assert twse_cal is not None
+    actual_with_cal, reconcile_with_cal, collector_ids_with_cal = _tpex_hosted_20261224_readback(
+        now=now,
+        official_calendar_evidence=twse_cal,
+    )
+    _run_tpex_readback(actual_with_cal, reconcile_with_cal, collector_ids_with_cal, now)
+
+
+def test_terminal_readback_tpex_cover_across_evening_preholiday_and_holiday_afternoon() -> None:
+    cal_2026 = governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-12-24")
+    assert cal_2026 is not None
+    assert "2026-12-25" in (cal_2026.get("holidays") or {})
+    twse_cal_20261223 = governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-12-23")
+    assert twse_cal_20261223 is not None
+
+    # a. Evening of session: 2026-12-24T13:00:00Z (21:00 Taipei on Thu 2026-12-24).
+    evening = datetime(2026, 12, 24, 13, 0, 0, tzinfo=timezone.utc)
+    _run_tpex_readback(*_tpex_hosted_20261224_readback(now=evening), evening)
+
+    # b. Night before holiday: 2026-12-24T17:47:40Z (01:47:40 Taipei on Fri 2026-12-25).
+    preholiday = datetime(2026, 12, 24, 17, 47, 40, tzinfo=timezone.utc)
+    _run_tpex_readback(*_tpex_hosted_20261224_readback(now=preholiday), preholiday)
+
+    # c. Afternoon of weekday holiday after the session: 2026-12-25T07:00:00Z (15:00 Taipei).
+    holiday_afternoon = datetime(2026, 12, 25, 7, 0, 0, tzinfo=timezone.utc)
+    # Default daily policy gates (no require_freshness_within_1d): exact hosted row accepted.
+    _run_tpex_readback(*_tpex_hosted_20261224_readback(now=holiday_afternoon), holiday_afternoon)
+
+    # Under require_freshness_within_1d=True (max_source_age=86400) on holiday afternoon:
+    # Official refresh <24h old -> accepted via cover + TWSE holiday calendar.
+    _run_tpex_readback(
+        *_tpex_hosted_20261224_readback(
+            now=holiday_afternoon,
+            official_last_success_at="2026-12-24T23:35:06Z",
+            require_freshness_within_1d=True,
+        ),
+        holiday_afternoon,
+    )
+    # Official refresh 25h old, post-12-24-close -> accepted for both TPEx and TWSE.
+    _run_tpex_readback(
+        *_tpex_hosted_20261224_readback(
+            now=holiday_afternoon,
+            official_last_success_at="2026-12-24T06:00:00Z",
+            require_freshness_within_1d=True,
+        ),
+        holiday_afternoon,
+    )
+    _run_tpex_readback(
+        *_tpex_hosted_20261224_readback(
+            now=holiday_afternoon,
+            official_last_success_at="2026-12-24T06:00:00Z",
+            official_calendar_evidence=twse_cal_20261223,
+            require_freshness_within_1d=True,
+        ),
+        holiday_afternoon,
+    )
+    # Official refresh 31.4h old, pre-12-24-close -> rejected with stale_refresh for both TPEx and TWSE.
+    for cal in (None, twse_cal_20261223):
+        with pytest.raises(
+            ControllerTickError,
+            match=r"tw-twse-tpex-official-market:source_data_stale\[market_input_stale_refresh\]",
+        ):
+            _run_tpex_readback(
+                *_tpex_hosted_20261224_readback(
+                    now=holiday_afternoon,
+                    official_last_success_at="2026-12-23T23:35:06Z",
+                    official_calendar_evidence=cal,
+                    require_freshness_within_1d=True,
+                ),
+                holiday_afternoon,
+            )
+
+    # d. Next trading session afternoon (Mon 2026-12-28 15:00 Taipei) with only the 2026-12-24 cover -> rejected.
+    next_session_afternoon = datetime(2026, 12, 28, 7, 0, 0, tzinfo=timezone.utc)
+    with pytest.raises(ControllerTickError, match=r"tw-twse-tpex-official-market:"):
+        _run_tpex_readback(
+            *_tpex_hosted_20261224_readback(
+                now=next_session_afternoon,
+                official_last_success_at="2026-12-28T06:00:00Z",
+            ),
+            next_session_afternoon,
+        )
+
+
+def test_terminal_readback_tpex_without_valid_cover_keeps_present_refusal_reason() -> None:
+    now = datetime(2026, 12, 24, 17, 47, 40, tzinfo=timezone.utc)
+
+    # a. Without cover.
+    with pytest.raises(
+        ControllerTickError,
+        match=r"tw-twse-tpex-official-market:source_data_stale\[market_input_calendar_unverifiable\]",
+    ):
+        _run_tpex_readback(
+            *_tpex_hosted_20261224_readback(
+                now=now,
+                include_twse_cover=False,
+                include_tpex_cover=False,
+            ),
+            now,
+        )
+
+    # b. One-venue cover (TWSE only, TPEx only, or one venue missing receipt).
+    for kwargs in (
+        {"include_twse_cover": True, "include_tpex_cover": False},
+        {"include_twse_cover": False, "include_tpex_cover": True},
+        {"twse_receipt_present": False},
+        {"tpex_receipt_present": False},
+    ):
+        with pytest.raises(
+            ControllerTickError,
+            match=r"tw-twse-tpex-official-market:source_data_stale\[market_input_calendar_unverifiable\]",
+        ):
+            _run_tpex_readback(*_tpex_hosted_20261224_readback(now=now, **kwargs), now)
+
+    # c. Cover of an older session (2026-12-23).
+    with pytest.raises(
+        ControllerTickError,
+        match=r"tw-twse-tpex-official-market:source_data_stale\[market_input_calendar_unverifiable\]",
+    ):
+        _run_tpex_readback(
+            *_tpex_hosted_20261224_readback(
+                now=now,
+                cover_trade_date="2026-12-23",
+                twse_receipt_at="2026-12-23T12:29:31Z",
+                tpex_receipt_at="2026-12-23T12:27:58Z",
+            ),
+            now,
+        )
+
+    # d. Same record WITH TWSE calendar_evidence and without cover keeps market_input_stale.
+    twse_cal = governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-12-23")
+    assert twse_cal is not None
+    with pytest.raises(
+        ControllerTickError,
+        match=r"tw-twse-tpex-official-market:source_data_stale\[market_input_stale\]",
+    ):
+        _run_tpex_readback(
+            *_tpex_hosted_20261224_readback(
+                now=now,
+                official_calendar_evidence=twse_cal,
+                include_twse_cover=False,
+                include_tpex_cover=False,
+            ),
+            now,
+        )
+
+    # e. Tampered calendar_evidence is never rescued by a valid two-venue cover.
+    tampered_cal = deepcopy(twse_cal)
+    tampered_cal["checksum"] = "0" * 64
+    with pytest.raises(
+        ControllerTickError,
+        match=r"tw-twse-tpex-official-market:source_data_stale\[market_input_calendar_unverifiable\]",
+    ):
+        _run_tpex_readback(
+            *_tpex_hosted_20261224_readback(
+                now=now,
+                official_calendar_evidence=tampered_cal,
+            ),
+            now,
+        )
+
+
+def test_collector_cover_calendar_evidence_bound_to_twse_close() -> None:
+    twse_close = {
+        "collector_source_id": "collector-tw-twse-price-history",
+        "trade_date": "2026-12-24",
+    }
+    tpex_close = {
+        "collector_source_id": "collector-tw-tpex-price-history",
+        "trade_date": "2026-12-24",
+    }
+    assert governed_taiwan_calendar_evidence(venue="TPEx", trade_date="2026-12-24") is None
+
+    bound = controller_worker._collector_cover_calendar_evidence(
+        {"trade_date": "2026-12-24", "lineage": [twse_close, tpex_close]}
+    )
+    assert bound is not None
+    assert bound["venue"] == "TWSE"
+    assert "2026-12-25" in bound["holidays"]
+
+    assert (
+        controller_worker._collector_cover_calendar_evidence(
+            {"trade_date": "2026-12-24", "lineage": [tpex_close]}
+        )
+        is None
+    )
+    assert (
+        controller_worker._collector_cover_calendar_evidence(
+            {
+                "trade_date": "2026-12-24",
+                "lineage": [{**twse_close, "trade_date": "2026-12-23"}, tpex_close],
+            }
+        )
+        is None
+    )

@@ -1,0 +1,287 @@
+{
+  "task": "REGIME-FIT-CHILD-PROCESS-20261224",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "root_cause_class": "RC2 (strategy-discovery)",
+  "base_commit": "dcd5423b2f2bd749c626b7ba1b19db3a03d1c609",
+  "hosted_behavior_claimed": false,
+  "delivery_state": "source_and_tests_ready_for_review",
+  "summary": {
+    "services/research/template_search_process.py": "Generalized the existing launcher by adding launch_module(module, request, *, timeout=None); launch(request) delegates to launch_module('services.research.template_search_process', request). TIMEOUT_SECONDS=1200 and main() are unchanged. No second launcher mechanism added.",
+    "services/research/regime/registration.py": "Moved training-type imports under TYPE_CHECKING and replaced isinstance(model, VolatilityModel) with getattr(model, 'axis', 'volatility') so the module imports only Python stdlib at import time. Split fit/payload preparation (prepare_regime_model_payload, fit_and_prepare_regime_research) from pure-stdlib Registry submission (submit_prepared_regime_model, complete_regime_research_registrations). register_regime_model and run_regime_research remain backwards-compatible wrappers.",
+    "services/research/regime/fit_process.py": "New pure-stdlib child entry point launched through template_search_process.launch_module. Lazily imports services.research.regime.features and fit_and_prepare_regime_research inside the disposable child only. Uses tempfile.TemporaryDirectory(prefix='regime-fit-child-') for the atomic result JSON (auto-removed on return), validates payload shape strictly, records child VmHWM/ru_maxrss as child_peak_rss_bytes, and reports bounded exception reasons without forwarding arbitrary output or secrets.",
+    "services/research/main.py": "Added _launch_regime_fit and updated _execute_regime_fit_in_slot to launch the disposable child process while still serialized on _template_search_slot. Checks cancellation_fence under _plan_progress_lock before starting the child, after the child exits (before Registry calls), and before writing run['regime_fit']. Records child_peak_rss_bytes on run['regime_fit'] when positive. Preserves registry_rejected and unavailable outcomes; child exit/signal/timeout/missing/invalid/error ends the run failed at step regime_fit with regime_fit_unavailable:<code>.",
+    "services/research/regime/tests/test_registration.py": "Added equivalence tests for prepare/submit and fit_and_prepare/complete (including JSON round-trip and idempotent reuse) plus a subprocess pure-import test asserting zero training libraries in sys.modules.",
+    "services/research/tests/test_regime_research_route.py": "Switched test_fit_request_registers_models_through_the_registry_owner fixture setup to write normalized JSONL rows on disk so it runs through the real child process with zero assertion changes. Added clean-parent isolation test (zero training imports, <=32 MiB RSS delta, child_peak_rss_bytes > 0, shared launcher called), registry_rejected outcome preservation test, parametrized child-failure tests (crash, signal, timeout, no_result, invalid_result, body_error, start_failed), and _template_search_slot serialization plus queued/in-flight cancellation tests.",
+    "services/research/tests/test_template_demand_search.py": "Added test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_same_service running search -> real regime fit -> search in one fresh service process under the hosted 1,610,612,736 B limit with distinct templates (qlib_alpha158:KMID and qlib_alpha158:KLEN) to prevent same-day reuse from bypassing the memory guard, asserting AC7 constants unchanged and <=32 MiB baseline RSS delta."
+  },
+  "hosted_size_measurement": {
+    "environment": "Fresh Python 3.12 service parent process (RESEARCH_ORCHESTRATOR_EVENT_STORE_BOOTSTRAP=0, REGISTRY_STORE_BACKEND=memory) running real template_search_process and regime.fit_process children; container memory limit configured at 1,610,612,736 B (1536 MiB). No VM or SSH access.",
+    "store": {
+      "source_templates": "Unedited official TWSE responses pushed through real collector spiders (test_collector_bundle_connector.regime_collector_files + pull_regime_records + MarketDataStorageWriter)",
+      "tw_index_daily_files": 4128,
+      "tw_index_daily_bytes": 57084523,
+      "tw_index_daily_mib": 54.44,
+      "tw_index_daily_mi_index_files": 284,
+      "tw_index_daily_hist_files": 3844,
+      "tw_index_daily_taiex_sessions": 4128,
+      "tw_index_daily_rows_loaded": 19748,
+      "tw_index_daily_observations": 63088,
+      "tw_market_breadth_daily_files": 310,
+      "tw_market_breadth_daily_bytes": 1069810,
+      "tw_market_breadth_daily_mib": 1.02,
+      "tw_market_breadth_daily_rows_loaded": 310,
+      "tw_market_breadth_daily_observations": 4340,
+      "decision_time": "2026-10-30T00:00:00Z"
+    },
+    "service_rss_before_bytes": 75657216,
+    "service_rss_after_bytes": 75665408,
+    "service_rss_delta_bytes": 8192,
+    "service_rss_before_mib": 72.15,
+    "service_rss_after_mib": 72.16,
+    "service_rss_delta_mib": 0.01,
+    "service_rss_delta_limit_mib": 32.0,
+    "child_peak_rss_bytes": 295202816,
+    "child_peak_rss_mib": 281.53,
+    "wall_seconds": 129.515,
+    "fit_outcome": [
+      "regime_fit_completed",
+      "candidates_only"
+    ],
+    "registered_count": 2,
+    "fit_run_json_bytes_compact": 21668,
+    "parent_training_modules_before": [],
+    "parent_training_modules_after": [],
+    "fitted_axes": [
+      {
+        "axis": "volatility",
+        "horizon": "short",
+        "status": "validated",
+        "reason": "validation_passed",
+        "registration_status": "candidate"
+      },
+      {
+        "axis": "volatility",
+        "horizon": "medium",
+        "status": "validated",
+        "reason": "validation_passed",
+        "registration_status": "candidate"
+      },
+      {
+        "axis": "trend",
+        "horizon": "short",
+        "status": "unavailable",
+        "reason": "tw_market_breadth_daily.history_short:310<500",
+        "registration_status": null
+      },
+      {
+        "axis": "trend",
+        "horizon": "medium",
+        "status": "unavailable",
+        "reason": "tw_market_breadth_daily.history_short:310<500",
+        "registration_status": null
+      },
+      {
+        "axis": "risk_appetite",
+        "horizon": "short",
+        "status": "unavailable",
+        "reason": "inputs_missing:tw_market_institutional_flows.foreign_net_shares,tw_market_institutional_flows.trust_net_shares,tw_market_institutional_flows.dealer_net_shares,tw_market_margin_balances.margin_balance,taifex_market_positions.tx_foreign_net_open_interest,taifex_market_put_call.open_interest_ratio,tw_market_breadth_daily.history",
+        "registration_status": null
+      },
+      {
+        "axis": "risk_appetite",
+        "horizon": "medium",
+        "status": "unavailable",
+        "reason": "inputs_missing:tw_market_institutional_flows.foreign_net_shares,tw_market_institutional_flows.trust_net_shares,tw_market_institutional_flows.dealer_net_shares,tw_market_margin_balances.margin_balance,taifex_market_positions.tx_foreign_net_open_interest,taifex_market_put_call.open_interest_ratio,tw_market_breadth_daily.history",
+        "registration_status": null
+      },
+      {
+        "axis": "macro",
+        "horizon": null,
+        "status": "unavailable",
+        "reason": "tw_macro_ndc.history_missing",
+        "registration_status": null
+      }
+    ],
+    "search_memory_guard_under_hosted_limit": {
+      "container_limit_bytes": 1610612736,
+      "search_before_fit": [
+        "search_completed",
+        "_RetrainFinished"
+      ],
+      "search_after_fit": [
+        "search_completed",
+        "_RetrainFinished"
+      ],
+      "guard_service_rss_before_fit_bytes": 75657216,
+      "guard_service_rss_after_fit_bytes": 75665408,
+      "guard_service_rss_delta_bytes": 8192,
+      "guard_service_rss_before_fit_mib": 72.15,
+      "guard_service_rss_after_fit_mib": 72.16,
+      "guard_service_rss_delta_mib": 0.01,
+      "market_evaluation_over_memory_triggered": false
+    }
+  },
+  "unchanged_invariants": {
+    "untouched_files": [
+      "services/research/regime/features.py",
+      "services/research/template_demand_search.py",
+      "docs/operations/storage-manifest.json"
+    ],
+    "template_search_guard_constants": {
+      "SEARCH_COLD_BYTES": 671088640,
+      "EVALUATION_MEMORY_INCREMENT_BYTES": 469762048,
+      "RUN_BUDGET": 10,
+      "RUN_TIME_BUDGET_SECONDS": 600.0,
+      "template_search_process.TIMEOUT_SECONDS": 1200
+    },
+    "no_second_launcher_mechanism": true,
+    "shared_slot_unchanged": "_template_search_slot",
+    "paper_only": true
+  },
+  "changed_assertions": {
+    "existing_tests_weakened_or_deleted": 0,
+    "existing_assertions_changed": 0,
+    "fixture_changes": [
+      "services/research/tests/test_regime_research_route.py::test_fit_request_registers_models_through_the_registry_owner: replaced in-process monkeypatch of services.research.regime.features.load_governed_observations with _write_observations_store(root, observations) writing the exact same synthetic_observations(1400, seed=9, with_chip=False, with_macro=False) as normalized JSONL so the test exercises the real child process. Zero assertions changed."
+    ]
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "storage_manifest_untouched": true,
+    "note": "Initial artifact contract omits docs/operations/storage-manifest.json; proposed entries below are handed off for serialized manifest sync.",
+    "writers": [
+      {
+        "name": "research_runs.json",
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "research_runs.json",
+        "cadence": "Unchanged: at most 1 regime_classifier_fit run per tenant, market, and UTC day (1 day after unavailable/failed/canceled, 30 days after candidates_only, 182 days after approved).",
+        "count_at_hosted_scale": "1 file plus transient .tmp sibling; bounded by RESEARCH_STORE_MAX_RUNS (default 5000).",
+        "size": "Adds one integer field child_peak_rss_bytes (~35 B) to run['regime_fit'] on completed/unavailable child runs. Measured compact hosted-scale run row: 21,668 B (2 of 7 axes fitted).",
+        "growth_per_day": "Delta from this task: <=35 B/day while retrying daily, or <1.2 B/day amortized across 30-182 day cadence (net 0 B/day once at 5000-row cap).",
+        "cap": "RESEARCH_STORE_MAX_RUNS=5000 (services/research/store.py).",
+        "cleanup": "Existing prune_record_map drops oldest terminal records on write when len(records) > cap.",
+        "bound_proof": {
+          "file": "services/research/store.py",
+          "contains": "RESEARCH_STORE_MAX_RUNS"
+        },
+        "proposed_manifest_entry_update": "Append child_peak_rss_bytes (~35 B additive field on regime_fit rows) to existing research_runs.json size note; cadence/cap/cleanup/bound_proof unchanged."
+      },
+      {
+        "name": "regime-fit-child-temp-result",
+        "owner": "research",
+        "kind": "temp_directory",
+        "pattern": "$TMPDIR/regime-fit-child-*/result.json",
+        "cadence": "At most 1 directory per regime_classifier_fit run (same cadence as research_runs.json; 0 created when store_root is missing or run is cancelled before spawn).",
+        "count_at_hosted_scale": "At most 1 active directory at a time (serialized by _template_search_slot); 0 persistent files after launch() returns.",
+        "size": "~20 KiB typical (2 of 7 axes fitted + prepared payloads) to ~60 KiB if all 6 axes fit; transient result.json.tmp sibling during atomic os.replace.",
+        "growth_per_day": "0 B/day steady state (deleted before launch() returns on success, failure, timeout, or exception).",
+        "cap": "1 concurrent directory serialized by _template_search_slot; max ~120 KiB transient peak.",
+        "cleanup": "tempfile.TemporaryDirectory context manager in services/research/regime/fit_process.py:launch removes directory and files immediately on exit (if parent is SIGKILLed mid-run, OS/supervisor temp cleanup removes it).",
+        "bound_proof": {
+          "file": "services/research/regime/fit_process.py",
+          "contains": "TemporaryDirectory"
+        },
+        "proposed_manifest_entry": {
+          "name": "regime-fit-child-result.json",
+          "owner": "research",
+          "kind": "temp_directory",
+          "pattern": "regime-fit-child-*/result.json",
+          "register_class": "RC2",
+          "bound_status": "bounded"
+        }
+      }
+    ]
+  },
+  "hosted_acceptance_criterion": "After deploy, on the next daily cycle that runs a regime classifier fit, no template search run ends with market_evaluation_over_memory (pending operator/coordinator hosted acceptance; not claimed here).",
+  "validation": {
+    "commands": [
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/regime/tests/test_schedule.py services/research/regime/tests/test_features.py services/research/regime/tests/test_models.py services/research/regime/tests/test_validation.py",
+        "exit_code": 0,
+        "result": "72 passed, 1 warning in 92.44s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_research_orchestrator_http_service.py",
+        "exit_code": 0,
+        "result": "49 passed, 615 warnings in 82.42s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_regime_research_route.py services/research/regime/tests/test_registration.py services/research/tests/test_template_search_process.py",
+        "exit_code": 1,
+        "result": "44 passed, 3 failed (pre-fix body_error __main__ patch and pre-fix FakeRegistry random registry_id comparison in 2 new split-equivalence tests; all 3 fixed and re-verified passing below), 329 warnings in 831.72s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_regime_research_route.py -k test_regime_fit_child_failures_end_run_failed_with_readable_reason",
+        "exit_code": 0,
+        "result": "7 passed, 12 deselected, 87 warnings in 33.13s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/regime/tests/test_registration.py -k \"test_prepare_and_submit or test_fit_and_prepare or test_registration_and_fit_process\"",
+        "exit_code": 0,
+        "result": "3 passed, 16 deselected, 1 warning in 223.53s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_template_search_process.py",
+        "exit_code": 0,
+        "result": "9 passed, 113 warnings in 61.70s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_template_demand_search.py",
+        "exit_code": 1,
+        "result": "111 passed, 1 failed (pre-edit test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_same_service using identical KMID template in both searches; fixed and passed below), 809 warnings in 735.15s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_template_demand_search.py -k test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_same_service",
+        "exit_code": 0,
+        "result": "1 passed, 111 deselected, 5 warnings in 70.96s"
+      },
+      {
+        "command": "$PANTHEON_PY $TMPDIR/measure_hosted_size.py",
+        "exit_code": 0,
+        "result": "service_rss_delta_bytes=8192 (+0.01 MiB), child_peak_rss_bytes=295202816 (281.53 MiB), guard_service_rss_delta_bytes=8192 (+0.01 MiB), parent_training_modules_after=[], both searches search_completed under 1610612736 B"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_template_search_process.py && $PANTHEON_PY -m pytest -q services/research/tests/test_template_demand_search.py -k test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_same_service (post origin/dev merge)",
+        "exit_code": 0,
+        "result": "9 passed, 113 warnings in 44.04s; 1 passed, 111 deselected, 5 warnings in 52.98s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/tests/test_regime_research_route.py (post origin/dev merge)",
+        "exit_code": 0,
+        "result": "19 passed, 219 warnings in 254.63s (0:04:14)"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/research/regime/tests/test_registration.py (post origin/dev merge)",
+        "exit_code": 0,
+        "result": "19 passed, 1 warning in 314.81s (0:05:14)"
+      }
+    ]
+  },
+  "ci_return_diagnosis": {
+    "prior_approved_head": "daca4a39945cf4c424394e0c2e163faad78ed438",
+    "prior_approved_by": "Claude2",
+    "prior_approved_at": "2026-12-24T18:49:49Z",
+    "pr_number": 9258,
+    "branch_ci_run_id": 51642994977,
+    "ci_checks_summary": "15 successful, 2 failing (Test sweep shard 0 + Service suites aggregator), 0 pending",
+    "research_suite_job_id": 159631168880,
+    "research_suite_conclusion": "success",
+    "research_suite_summary": "1926 passed, 117 skipped, 7218 warnings, 10 subtests passed in 1126.43s (0:18:46)",
+    "smoke_acceptance_job_id": 159631168774,
+    "smoke_acceptance_observed_status": "completed:success",
+    "smoke_acceptance_completed_at": "2026-12-24T19:10:33Z",
+    "failed_job_id": 159631168929,
+    "failed_job_name": "Test sweep (shard 0)",
+    "failed_test": "scripts/test_dev_acceptance_stage.py TIMEOUT after 600s (343 passed, 1 failed)",
+    "service_suites_aggregator_job_id": 159646427039,
+    "service_suites_aggregator_note": "Failed solely due to Test sweep (shard 0); leg results were 7 success / 1 failure.",
+    "unrelated_to_task_changes": true,
+    "problem_register_class": "required check that fails under CI load",
+    "problem_register_pr": 9263,
+    "owning_task": "CI-LEDGER-TESTS-IN-PROCESS-20261224",
+    "code_diff_from_prior_approved_head": "none (only origin/dev merge and this evidence refresh)"
+  }
+}

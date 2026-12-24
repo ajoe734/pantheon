@@ -288,3 +288,128 @@ def test_daily_volatility_preserves_session_count_and_reports_short_or_failed_re
     reg_failed = R.register_regime_model(FakeRegistry(), model_long, report_long,
                                          input_refs=inputs_long.input_refs, config=strict)
     assert reg_failed.artifact_state == "candidate" and reg_failed.reason.startswith("gates_failed:")
+
+
+def _entry_content(entry: dict) -> dict:
+    keys = (
+        "artifact_type", "strategy_id", "version", "artifact_state", "checksum",
+        "storage_ref", "evaluation_summary", "lineage", "metadata", "producer_run_id",
+        "owner_tenant",
+    )
+    return {k: entry.get(k) for k in keys}
+
+
+def _strip_registry_ids(out: dict) -> dict:
+    axes = []
+    for a in out["axes"]:
+        item = dict(a)
+        if "registration" in item and "registry_id" in item["registration"]:
+            reg = dict(item["registration"])
+            assert reg.pop("registry_id")
+            item["registration"] = reg
+        axes.append(item)
+    return {**out, "axes": axes}
+
+
+def test_prepare_and_submit_matches_register_regime_model():
+    import json
+
+    cases = [
+        ("pending", small_config(max_switches_per_year=40.0), "paper", False),
+        ("failed_gate", small_config(max_switches_per_year=0.1), "paper", False),
+        ("short_history", small_config(min_training_years=30.0), "paper", False),
+        ("live_scope", small_config(max_switches_per_year=40.0), "live", False),
+        ("forced_short_history", small_config(min_training_years=30.0), "paper", True),
+    ]
+    for label, config, scope, force_passed in cases:
+        inputs, model, report = _fit(config)
+        if force_passed:
+            report.passed = True
+        direct_client = FakeRegistry()
+        direct = R.register_regime_model(
+            direct_client, model, report, input_refs=inputs.input_refs, config=config,
+            source_run_id="rrun-1", market_scope=scope,
+        )
+        prepared = R.prepare_regime_model_payload(
+            model, report, input_refs=inputs.input_refs, config=config,
+            source_run_id="rrun-1", market_scope=scope,
+        )
+        round_tripped = json.loads(json.dumps(prepared))
+        split_client = FakeRegistry()
+        split = R.submit_prepared_regime_model(split_client, round_tripped)
+        assert split.registry_id and direct.registry_id, label
+        assert (split.axis, split.horizon, split.model_version, split.artifact_id,
+                split.artifact_state, split.reason) == (
+               direct.axis, direct.horizon, direct.model_version, direct.artifact_id,
+               direct.artifact_state, direct.reason), label
+        assert split_client.calls == direct_client.calls, label
+        assert [_entry_content(e) for e in split_client.entries.values()] == [
+            _entry_content(e) for e in direct_client.entries.values()
+        ], label
+
+        # Idempotent reuse on a second run preserves the first entry unchanged.
+        before = split_client.entries
+        prepared_again = R.prepare_regime_model_payload(
+            model, report, input_refs=inputs.input_refs, config=config,
+            source_run_id="rrun-2", market_scope=scope,
+        )
+        reused = R.submit_prepared_regime_model(split_client, json.loads(json.dumps(prepared_again)))
+        assert reused == split, label
+        assert split_client.entries == before, label
+
+
+def test_fit_and_prepare_then_complete_matches_run_regime_research():
+    import json
+
+    config = small_config(max_switches_per_year=40.0, jump_penalty_grid=(30.0,), refit_sessions=200)
+    no_chip, _, _ = synthetic_observations(1700, seed=7, with_chip=False)
+
+    direct_client = FakeRegistry()
+    direct_out = R.run_regime_research(
+        no_chip, decision_time=DECISION_TIME, client=direct_client, config=config,
+        horizons=("short",), source_run_id="rrun-split",
+    )
+    summary, prepared = R.fit_and_prepare_regime_research(
+        no_chip, decision_time=DECISION_TIME, config=config,
+        horizons=("short",), source_run_id="rrun-split",
+    )
+    summary_rt = json.loads(json.dumps(summary))
+    prepared_rt = json.loads(json.dumps(prepared))
+    split_client = FakeRegistry()
+    split_out = R.complete_regime_research_registrations(summary_rt, prepared_rt, client=split_client)
+    assert _strip_registry_ids(split_out) == _strip_registry_ids(direct_out)
+    assert split_client.calls == direct_client.calls
+    assert sorted(_entry_content(e)["strategy_id"] for e in split_client.entries.values()) == sorted(
+        _entry_content(e)["strategy_id"] for e in direct_client.entries.values()
+    )
+    by_sid_split = {e["strategy_id"]: _entry_content(e) for e in split_client.entries.values()}
+    by_sid_direct = {e["strategy_id"]: _entry_content(e) for e in direct_client.entries.values()}
+    assert by_sid_split == by_sid_direct
+
+    unrequested_direct = R.run_regime_research(
+        no_chip, decision_time=DECISION_TIME, client=None, config=config,
+        horizons=("short",), source_run_id="rrun-split",
+    )
+    unrequested_split = R.complete_regime_research_registrations(summary_rt, prepared_rt, client=None)
+    assert unrequested_split == unrequested_direct
+
+
+def test_registration_and_fit_process_import_no_training_libraries():
+    import subprocess
+    import sys
+
+    code = (
+        "import json, sys\n"
+        "import services.research.regime.registration\n"
+        "import services.research.regime.fit_process\n"
+        "forbidden = {\n"
+        "    'numpy', 'pandas', 'scipy', 'statsmodels', 'sklearn', 'ruptures',\n"
+        "    'pantheon_vendor_jumpmodels', 'vectorbt',\n"
+        "    'services.research.regime.features', 'services.research.regime.models',\n"
+        "    'services.research.regime.validation',\n"
+        "}\n"
+        "found = sorted(m for m in sys.modules if m in forbidden or m.split('.')[0] in forbidden)\n"
+        "print(json.dumps(found))\n"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "[]", proc.stdout

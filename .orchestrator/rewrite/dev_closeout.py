@@ -29,8 +29,59 @@ def unavailable_owner_marker(task):
 
 
 def _hosted_proven(task):
-    hosted = task.get("completion_tracks", {}).get("hosted", {})
-    return hosted.get("status") == "done" and bool(hosted.get("evidence"))
+    tracks = task.get("completion_tracks", {})
+    hosted = tracks.get("hosted") if isinstance(tracks, Mapping) else None
+    return (isinstance(hosted, Mapping) and hosted.get("status") == "done"
+            and bool(hosted.get("evidence")))
+
+
+def _probe_artifacts(task):
+    paths = (Path(str(raw).removeprefix("pantheon:")) for raw in task.get("artifacts", []))
+    return [p for p in paths if p.parts[:2] == ("acceptance", "probes")]
+
+
+def _hosted_settled(task):
+    """No hosted proof is outstanding.
+
+    As in the owner's own `done` (validate_hosted_completion), a declared hosted
+    track must be proven and an undeclared one owes nothing. A task-bound probe
+    artifact declares the obligation too.
+    """
+    tracks = task.get("completion_tracks", {})
+    if not isinstance(tracks, Mapping):
+        return False
+    if "hosted" in tracks:
+        return _hosted_proven(task)
+    return not _probe_artifacts(task)
+
+
+def _wait_message(record):
+    return (f"Landed {record.get('merge_commit_sha')} with independent approval; "
+            f"{record.get('owner')} unavailable ({record.get('reason')}). "
+            "Awaiting hosted acceptance before closeout.")
+
+
+def _superseded_wait(task):
+    """The wait formerly added to every unproven card, though none declared a hosted duty.
+
+    Its track holds nothing but what that write set. Any other hosted field, a
+    probe artifact or a changed `next` means someone else owns the wait.
+    """
+    if not (task.get("status") == "blocked" and task.get("waiting_for") == "Human/Ops"
+            and unavailable_owner_marker(task)):
+        return False
+    record, tracks = task[UNAVAILABLE_OWNER], task.get("completion_tracks")
+    hosted = tracks.get("hosted") if isinstance(tracks, Mapping) else None
+    return (hosted == dict(status="external_wait", updated_at=record.get("recorded_at"),
+                           updated_by="Orchestrator")
+            and not _probe_artifacts(task)
+            and task.get("next") == _wait_message(record))
+
+
+def _wait_blocker(api, task, message, created_at):
+    return dict(task_id=task["id"], owner=task["owner"], waiting_for="Human/Ops", status="open",
+                kind="external", blocker_kind="external", message=message, created_at=created_at,
+                task_generation=api.task_assignment_generation(task))
 
 
 def route(task):
@@ -42,7 +93,7 @@ def route(task):
         return "resume_integration"
     if task.get("status") == "review_approved" and (
             task.get("owner") == "Human/Ops"
-            or unavailable_owner_marker(task) and _hosted_proven(task)):
+            or unavailable_owner_marker(task) and _hosted_settled(task)):
         return "reconcile_merged_done"
 
 
@@ -304,13 +355,11 @@ def required_probes(task):
     # Only structured requirements or actual probe artifacts, never text in a blocker.
     hosted = task["completion_tracks"]["hosted"]
     ids = set(hosted.get("required_probes", []))
-    for raw in task.get("artifacts", []):
-        path = Path(raw.removeprefix("pantheon:"))
-        if len(path.parts) >= 3 and path.parts[:2] == ("acceptance", "probes"):
-            ids.add("probe:" + path.parts[2])
+    ids.update("probe:" + p.parts[2] for p in _probe_artifacts(task) if len(p.parts) >= 3)
     _require(ids and all(re.fullmatch(r"(?:probe|check):[\w.-]+", s) and
                          s != "check:deployed-pair-identity" for s in ids),
-             "no task-bound deterministic probe")
+             "no task-bound deterministic probe: completion_tracks.hosted.required_probes "
+         "or an acceptance/probes/<name> artifact is missing")
     return sorted(ids)
 
 
@@ -389,14 +438,17 @@ def _finalize_only_handoffs(state, task):
 
 def awaits_unavailable_owner(task):
     """Cheap prefilter. The supervisor alone decides whether the owner is unavailable."""
-    return (task.get("status") == "review_approved" and task.get("owner") != "Human/Ops"
-            and isinstance(task.get("integration_receipt"), dict)
-            and not (unavailable_owner_marker(task) and _hosted_proven(task)))
+    if task.get("owner") == "Human/Ops" or not isinstance(task.get("integration_receipt"), dict):
+        return False
+    if task.get("status") == "review_approved":
+        return not (unavailable_owner_marker(task) and _hosted_settled(task))
+    return _superseded_wait(task)
 
 
 def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
     """Slow git and GitHub proof of the landed, independently approved head. No writes."""
-    _require(awaits_unavailable_owner(task) and not task.get("waiting_for"),
+    _require(awaits_unavailable_owner(task)
+             and (_superseded_wait(task) or not task.get("waiting_for")),
              "not an approved closeout awaiting its owner")
     reassigned = _unreserved(api, task, owner_unavailable=True, live=live)
     _validate_unavailable_runtime_fence(api, live, runtime, task, reassigned_recovery=reassigned)
@@ -408,47 +460,67 @@ def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
 
 
 def enter_acceptance(api, live, state, task, reason, *, runtime=None):
-    """Under the task lock, hand a verified card to acceptance without reassigning it.
+    """Under the task lock, hand a verified card to closeout without reassigning it.
 
-    Delivery, approval, owner and reviewer stay as they are. An unproven hosted
-    track becomes a Human/Ops external wait, which the existing hosted route
-    resumes. Proven hosted evidence only needs the closeout marker.
+    Delivery, approval, owner and reviewer stay as they are. A card owing no
+    hosted proof, or already holding it, only needs the closeout marker. An
+    outstanding obligation becomes a Human/Ops external wait, which the existing
+    hosted route resumes. A superseded wait is released first.
     """
     key, owner = task["id"], task["owner"]
-    _require(awaits_unavailable_owner(task) and not task.get("waiting_for")
+    release = _superseded_wait(task)
+    _require(awaits_unavailable_owner(task) and (release or not task.get("waiting_for"))
              and not api.has_terminal_fact(state, key), "closeout changed")
     reassigned = _unreserved(api, task, owner_unavailable=True, live=live)
     _validate_unavailable_runtime_fence(api, live, runtime, task, reassigned_recovery=reassigned)
+    tracks = task.get("completion_tracks", {})
+    _require(isinstance(tracks, dict) and all(isinstance(t, dict) for t in tracks.values()),
+             "completion_tracks is not an object of track records")
+    opened = [b for b in state.get("blockers", [])
+              if b["task_id"] == key and b["status"] != "resolved"]
+    if release:
+        record = task[UNAVAILABLE_OWNER]
+        expected = _wait_blocker(api, task, _wait_message(record), record["recorded_at"])
+        _require(opened == [expected], "outstanding handoff or blocker")
+        tracks = {name: t for name, t in tracks.items() if name != "hosted"}
+        opened = []
+    settled = _hosted_settled(dict(task, completion_tracks=tracks))
     # The closeout needs every track done, and only these two are settled here.
-    _require(not _hosted_proven(task) or all(
-        t.get("status") == "done" for name, t in task["completion_tracks"].items()
+    _require(not settled or all(
+        t.get("status") == "done" for name, t in tracks.items()
         if name != "functional"), "unfinished completion track")
-    _require(not any(b["task_id"] == key and b["status"] != "resolved"
-                     for b in state.get("blockers", []))
-             and _finalize_only_handoffs(state, task), "outstanding handoff or blocker")
+    _require(not opened and _finalize_only_handoffs(state, task), "outstanding handoff or blocker")
     now, merge = api.iso_now(), task["integration_receipt"]["merge_commit_sha"]
-    task[UNAVAILABLE_OWNER] = dict(owner=owner, head_sha=task["review_binding"]["head_sha"],
-                                   merge_commit_sha=merge, reason=reason, recorded_at=now)
+    if release:
+        api.apply_task_lifecycle_transition(task, "resume_integration")
+        task.pop("waiting_for")
+        api.mark_blockers_resolved(state, key)
+    record = task[UNAVAILABLE_OWNER] = dict(
+        owner=owner, head_sha=task["review_binding"]["head_sha"],
+        merge_commit_sha=merge, reason=reason, recorded_at=now)
     task["last_update"] = now
-    tracks = task.setdefault("completion_tracks", {})
+    task["completion_tracks"] = tracks
     if tracks.get("functional", {}).get("status") != "done":
         tracks["functional"] = dict(status="done", evidence=[task["review_file"], "merge:" + merge],
                                     updated_at=now, updated_by="Orchestrator")
-    if _hosted_proven(task):
-        task["next"] = (f"{owner} unavailable ({reason}). Hosted evidence is recorded; "
+    if settled:
+        duty = ("Hosted evidence is recorded" if "hosted" in tracks
+                else "No hosted obligation is declared")
+        task["next"] = (f"{owner} unavailable ({reason}). {duty}; "
                         "Orchestrator closes the landed delivery.")
         return task["next"]
-    tracks["hosted"] = dict(tracks.get("hosted", {}), status="external_wait",
+    message = _wait_message(record)
+    hosted = tracks.get("hosted", {})
+    if not (hosted.get("required_probes") or any(len(p.parts) >= 3 for p in _probe_artifacts(task))):
+        message += (" Missing completion_tracks.hosted.required_probes "
+                    "or an acceptance/probes/<name> artifact.")
+    # The message marks this wait as a real obligation; see _superseded_wait.
+    tracks["hosted"] = dict(hosted, status="external_wait", message=message,
                             updated_at=now, updated_by="Orchestrator")
-    message = (f"Landed {merge} with independent approval; {owner} unavailable ({reason}). "
-               "Awaiting hosted acceptance before closeout.")
     api.apply_task_lifecycle_transition(task, "block")
     task.update(waiting_for="Human/Ops", next=message)
     api.mark_handoffs_done(state, key)
-    state.setdefault("blockers", []).append(dict(
-        task_id=key, owner=owner, waiting_for="Human/Ops", status="open", kind="external",
-        blocker_kind="external", message=message, created_at=now,
-        task_generation=api.task_assignment_generation(task)))
+    state.setdefault("blockers", []).append(_wait_blocker(api, task, message, now))
     return message
 
 
