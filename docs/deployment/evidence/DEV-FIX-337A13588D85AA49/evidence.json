@@ -1,0 +1,300 @@
+{
+ "task": "DEV-FIX-337A13588D85AA49",
+ "shared_problem": "regime-fit-storage-manifest-sync",
+ "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+ "reconnect": "The original card keeps its delivery and hosted acceptance unchanged. It takes the registered budgets from docs/operations/storage-manifest.json and should read finding REGIME-FIT-APPROVAL-ALWAYS-REFUSED before expecting an approved model.",
+ "owner": "Claude2",
+ "reviewer": "Antigravity2",
+ "base_commit": "2f16ed411e8ade06415d56f1741a75225aec8420",
+ "hosted_behavior_claimed": false,
+ "manifest_sync_required": false,
+ "registered": {
+  "runtime_budgets": [
+   "research_runs.json",
+   "research_tasks.json"
+  ],
+  "entries": [
+   "research_events.jsonl (stays unreviewed)",
+   "registry.entries (stays unreviewed)"
+  ],
+  "bound_status_counts_unchanged": {
+   "bounded": 53,
+   "unbounded": 17,
+   "unreviewed": 328
+  },
+  "entry_count_unchanged": 398
+ },
+ "measurement": {
+  "method": "Real Research route, scheduler, executor and file store; real Registry app with the memory backend (permissive auth, a 4xx raised as _OwnerRejection like _retrain_call). assume_approval=true fakes only the approved advance, to size a completed row. Observations are the synthetic test fixtures; sizes are not hosted measurements. Row bytes are what one record adds to the indent=2 map file.",
+  "environment": "Python 3.12, dependencies/locks/services-research.txt, pytest, httpx",
+  "results": [
+   {
+    "scenario": "data_missing",
+    "status": "completed",
+    "outcome": "unavailable",
+    "runs": 1,
+    "tasks": 1,
+    "run_row_bytes": 1717,
+    "task_row_bytes": 605,
+    "event_lines": 2,
+    "event_bytes": 542,
+    "axes_total": 0,
+    "axes_registered": 0,
+    "approved": 0,
+    "registry_payload_bytes": [],
+    "assume_approval": false,
+    "outcome_reason": "governed_regime_data_missing:store_root_not_found",
+    "next_call": {
+     "status": "not_due",
+     "reason": "recent_fit_unavailable",
+     "next_due_date": "2026-12-25"
+    },
+    "run_created": "2026-12-24"
+   },
+   {
+    "scenario": "index_only_3650",
+    "status": "completed",
+    "outcome": "registry_rejected",
+    "runs": 1,
+    "tasks": 1,
+    "run_row_bytes": 1795,
+    "task_row_bytes": 605,
+    "event_lines": 2,
+    "event_bytes": 581,
+    "axes_total": 0,
+    "axes_registered": 0,
+    "approved": 0,
+    "registry_payload_bytes": [
+     9054
+    ],
+    "assume_approval": false,
+    "outcome_reason": "HTTP 400: Caller-supplied approver is retired; use a Governance decision reference",
+    "next_call": {
+     "status": "not_due",
+     "reason": "recent_fit_failed",
+     "next_due_date": "2026-12-25"
+    },
+    "run_created": "2026-12-24"
+   },
+   {
+    "scenario": "all_series_3650_synthetic",
+    "status": "completed",
+    "outcome": "registry_rejected",
+    "runs": 1,
+    "tasks": 1,
+    "run_row_bytes": 1795,
+    "task_row_bytes": 605,
+    "event_lines": 2,
+    "event_bytes": 581,
+    "axes_total": 0,
+    "axes_registered": 0,
+    "approved": 0,
+    "registry_payload_bytes": [
+     7311
+    ],
+    "assume_approval": false,
+    "outcome_reason": "HTTP 400: Caller-supplied approver is retired; use a Governance decision reference",
+    "next_call": {
+     "status": "not_due",
+     "reason": "recent_fit_failed",
+     "next_due_date": "2026-12-25"
+    },
+    "run_created": "2026-12-24"
+   },
+   {
+    "scenario": "index_only_3650",
+    "status": "completed",
+    "outcome": "regime_fit_completed",
+    "runs": 1,
+    "tasks": 1,
+    "run_row_bytes": 32916,
+    "task_row_bytes": 605,
+    "event_lines": 2,
+    "event_bytes": 647,
+    "axes_total": 7,
+    "axes_registered": 2,
+    "approved": 2,
+    "registry_payload_bytes": [
+     9054,
+     9052
+    ],
+    "assume_approval": true,
+    "outcome_reason": "approved:markov_switching@0.15.0/regime-tw-volatility-short-b527fcce19cd9298,markov_switching@0.15.0/regime-tw-volatility-medium-99dd129a7de25b6e",
+    "next_call": {
+     "status": "not_due",
+     "reason": "recent_approved_fit",
+     "next_due_date": "2027-06-24"
+    },
+    "run_created": "2026-12-24"
+   },
+   {
+    "scenario": "all_series_3650_synthetic",
+    "status": "completed",
+    "outcome": "regime_fit_completed",
+    "runs": 1,
+    "tasks": 1,
+    "run_row_bytes": 62489,
+    "task_row_bytes": 605,
+    "event_lines": 2,
+    "event_bytes": 845,
+    "axes_total": 7,
+    "axes_registered": 6,
+    "approved": 5,
+    "registry_payload_bytes": [
+     7311,
+     7302,
+     8525,
+     8505,
+     8719,
+     8343
+    ],
+    "assume_approval": true,
+    "outcome_reason": "approved:markov_switching@0.15.0/regime-tw-volatility-short-c4eba92c608f04af,markov_switching@0.15.0/regime-tw-volatility-medium-736920ee3945f36d,jumpmodels-cjm@0.1.1/regime-tw-trend-medium-7ea6d83b16f1557e,jumpmodels-cjm@0.1.1/regime-tw-risk_appetite-short-3c6cb168a65f4407,jumpmodels-cjm@0.1.1/regime-tw-risk_appetite-medium-40a287f0b41d58a4",
+    "next_call": {
+     "status": "not_due",
+     "reason": "recent_approved_fit",
+     "next_due_date": "2027-06-24"
+    },
+    "run_created": "2026-12-24"
+   }
+  ],
+  "script": [
+   "# Run from the repo root: PYTHONPATH=. python measure.py  (locks/services-research.txt + pytest + httpx)",
+   "import json, os, sys, tempfile, time, urllib.parse",
+   "from pathlib import Path",
+   "os.environ[\"REGISTRY_STORE_BACKEND\"] = \"memory\"",
+   "from fastapi.testclient import TestClient",
+   "import services.research.regime.features as features",
+   "from services.research.tests import test_regime_research_route as t",
+   "from services.registry.service import app as registry_app",
+   "",
+   "SECRETS = {\"AUTH_MODE\": \"strict\", \"JWT_SECRET\": t.SECRET, \"JWT_ISSUER\": t.ISSUER,",
+   "           \"JWT_AUDIENCE\": t.AUDIENCE, \"MFA_REQUIRED\": \"false\"}",
+   "os.environ.update({\"PANTHEON_RESEARCH_\" + k: v for k, v in SECRETS.items()})",
+   "registry = TestClient(registry_app, headers={\"Authorization\": \"Bearer test-operator:operator\"})",
+   "real_loader = features.load_governed_observations",
+   "",
+   "def entry_bytes(obj):  # bytes one record adds to an indent=2 map file (research store _write_map)",
+   "    return len(json.dumps(obj, indent=2, ensure_ascii=True)) - 4 + 2",
+   "",
+   "def measure(label, mode, assume_approval=False):",
+   "    tmp = Path(tempfile.mkdtemp())",
+   "    module = t._load_service_module(data_dir=str(tmp / \"research\"))",
+   "    client = TestClient(module.app)",
+   "    entries = {}",
+   "    def call(**kw):",
+   "        if assume_approval and (kw.get(\"body\") or {}).get(\"target_state\") == \"approved\":",
+   "            return {\"entry\": {\"artifact_state\": \"approved\"}}  # hypothetical: Registry accepts",
+   "        r = registry.post(urllib.parse.urlparse(kw[\"url\"]).path, json=kw[\"body\"], headers=kw.get(\"extra_headers\") or {})",
+   "        if r.status_code >= 300:",
+   "            raise module._OwnerRejection(r.status_code, r.json()[\"detail\"])  # as _retrain_call does for 4xx",
+   "        e = r.json()[\"entry\"]",
+   "        entries[e[\"registry_id\"]] = e",
+   "        return r.json()",
+   "    module._retrain_call = call",
+   "    features.load_governed_observations = real_loader",
+   "    os.environ.pop(\"RESEARCH_REGIME_TRUSTED_NOW\", None)",
+   "    os.environ[\"RESEARCH_REGIME_STORE_ROOT\"] = str(tmp / \"absent\")",
+   "    if mode == \"index\":",
+   "        _, when = t._write_taiex_store(tmp / \"store\", n=3650, seed=0, stay=0.992)",
+   "        os.environ.update(RESEARCH_REGIME_STORE_ROOT=str(tmp / \"store\"), RESEARCH_REGIME_TRUSTED_NOW=when)",
+   "    elif mode == \"all\":",
+   "        obs, _, _ = t.synthetic_observations(3650, seed=0)",
+   "        (tmp / \"store\").mkdir()",
+   "        features.load_governed_observations = lambda r: (obs, {\"synthetic\": True})",
+   "        os.environ.update(RESEARCH_REGIME_STORE_ROOT=str(tmp / \"store\"), RESEARCH_REGIME_TRUSTED_NOW=t.DECISION_TIME)",
+   "    r = client.post(t.URL, headers=t._cycle_headers(), json={})",
+   "    assert r.status_code == 202, r.text",
+   "    run = t._wait(module, r.json()[\"run_id\"], timeout=500)",
+   "    s = module.store",
+   "    runs, tasks = json.loads(s.runs_path.read_text()), json.loads(s.tasks_path.read_text())",
+   "    lines = s.events_path.read_bytes().splitlines(keepends=True)",
+   "    axes = (run.get(\"regime_fit\") or {}).get(\"axes\") or []",
+   "    out = {\"scenario\": label, \"status\": run[\"status\"], \"outcome\": run[\"outcome\"],",
+   "           \"runs\": len(runs), \"tasks\": len(tasks),",
+   "           \"run_row_bytes\": entry_bytes(runs), \"task_row_bytes\": entry_bytes(tasks),",
+   "           \"event_lines\": len(lines), \"event_bytes\": sum(map(len, lines)),",
+   "           \"axes_total\": len(axes), \"axes_registered\": sum(1 for a in axes if a.get(\"registration\")),",
+   "           \"approved\": len((run.get(\"regime_fit\") or {}).get(\"approved\") or []),",
+   "           \"registry_payload_bytes\": [len(json.dumps(e, ensure_ascii=True, sort_keys=True)) for e in entries.values()]}",
+   "    again = client.post(t.URL, headers=t._cycle_headers(), json={}).json()",
+   "    out.update(assume_approval=assume_approval, outcome_reason=run.get(\"outcome_reason\"),",
+   "               next_call={k: again.get(k) for k in (\"status\", \"reason\", \"next_due_date\")},",
+   "               run_created=run[\"created_at\"][:10])",
+   "    print(json.dumps(out), flush=True)",
+   "",
+   "for args in ((\"data_missing\", \"absent\"), (\"index_only_3650\", \"index\"), (\"all_series_3650_synthetic\", \"all\"),",
+   "             (\"index_only_3650\", \"index\", True), (\"all_series_3650_synthetic\", \"all\", True)):",
+   "    registry_app_store = __import__(\"services.registry.storage\", fromlist=[\"x\"])",
+   "    registry_app_store.reset_store()",
+   "    measure(*args)"
+  ]
+ },
+ "research_runs_at_cap": {
+  "formula": "N equal rows: N x row_bytes + 2; N = RESEARCH_STORE_MAX_RUNS = 5000 (default)",
+  "data_missing": "5000 x 1717 + 2 = 8585002",
+  "registry_rejected_current_dev": "5000 x 1795 + 2 = 8975002",
+  "completed_index_only": "5000 x 32916 + 2 = 164580002",
+  "completed_all_series": "5000 x 62489 + 2 = 312445002",
+  "limits": "Upper figures assume every row is that regime row. The cap is shared with other run types, whose sizes were not re-measured. It bounds records, not bytes. The .tmp sibling doubles disk use during a rewrite. Completed fits recur every 30 or 182 days per tenant, so reaching the cap with completed rows is not a near-term state."
+ },
+ "differences_from_proposal": [
+  {
+   "item": "unavailable run row",
+   "proposed": "1418 B",
+   "measured": "1717 B"
+  },
+  {
+   "item": "completed run row",
+   "proposed": "about 20.7 KiB (2 axes), 40-50 KiB (6 axes)",
+   "measured": "32916 B (2 fitted), 62489 B (6 fitted)"
+  },
+  {
+   "item": "task row",
+   "proposed": "515 B",
+   "measured": "605 B"
+  },
+  {
+   "item": "events per run",
+   "proposed": "542 B",
+   "measured": "542 B unavailable, 581 B rejected, 647-845 B completed"
+  },
+  {
+   "item": "cadence after a passing fit",
+   "proposed": "182 days",
+   "measured": "next UTC day on current dev, see finding"
+  },
+  {
+   "item": "registry.entries bound_proof",
+   "proposed": "schedule.py cadence constants",
+   "registered": "none; a cadence is not a cap and there is no cleanup, so it stays unreviewed"
+  }
+ ],
+ "findings": [
+  {
+   "id": "REGIME-FIT-APPROVAL-ALWAYS-REFUSED",
+   "summary": "services/research/regime/registration.py advances candidate to approved with approver=regime-validation-gate. services/registry/split_api.py refuses any caller-supplied approver for APPROVED. The run ends outcome=registry_rejected, schedule.py classifies it as failed, and the fit is due again the next UTC day. No regime model can reach approved through this path, and the remaining axes are not registered. The research tests pass because their FakeRegistry accepts the approver.",
+   "evidence": "measurement.results entries with assume_approval=false and outcome=registry_rejected",
+   "not_fixed_here": "Outside this task's artifacts (manifest and evidence only); needs its own task. problem-register.md not edited, as instructed."
+  }
+ ],
+ "duplicate_check": "No commit on any fetched branch adds regime_classifier_fit to storage-manifest.json. PR #9229 (TEMPLATE-SEARCH-RUN-BUDGET-20261224) was open and unmerged; its sizes are not included and it was not touched. If it merges first, the research_runs.json text must be merged and recalculated.",
+ "not_done": [
+  "no deploy",
+  "no hosted read or write",
+  "no product code change",
+  "no problem-register.md change"
+ ],
+ "tests": {
+  "commands": [
+   {
+    "command": "python3 scripts/check_storage_manifest.py",
+    "result": "passed=true, 398 entries, 0 failures"
+   },
+   {
+    "command": "pytest -q scripts/test_check_storage_manifest.py",
+    "result": "11 passed"
+   }
+  ]
+ }
+}
