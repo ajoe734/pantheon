@@ -1,0 +1,20 @@
+{
+  "task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222-DEV-3",
+  "original_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "previous_delivery": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222-DEV-2",
+  "base": "2f16ed411e8ade06415d56f1741a75225aec8420",
+  "change": "services/control-plane/bff/meetings/client.py _shape_evidence_search returns the stored case_file composed_at as evidence_search.composed_at (null when the case file has none; never filled from meeting times), matching the read in agora/committee/owner.py",
+  "text_updates": [
+    "acceptance/probes/case-file-research-evidence module description",
+    "acceptance/test_case_file_research_evidence.py stale comment"
+  ],
+  "unchanged": ["FIXED_AFTER", "probe judging logic, thresholds, cumulative passed and exit codes", "Search ordering and timeout behaviour", "private memory filtering and visibility boundaries", "hosted environment and data", "original task card and its candidate"],
+  "validation": {
+    "reproduction_before_fix": "pytest services/control-plane/bff/tests/test_case_file_views.py -k time_split_reads -> 4 failed (KeyError 'composed_at'), 41 deselected; includes the three timed cases and the missing-value case",
+    "after_fix": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q services/control-plane/bff/tests/test_case_file_views.py services/control-plane/bff/tests/test_meetings_views.py acceptance/test_case_file_research_evidence.py scripts/test_dev_acceptance_stage.py services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py -> 656 passed, 1 skipped, exit 0"
+  },
+  "resume_point": "after merge, and once the hosted backend serves this change, the coordinator reads back the original task's hosted acceptance; meeting case files with a stored composed_at then leave the unknown group",
+  "runtime_budget": "no new writer, job or emitter; one read-only response field",
+  "manifest_sync_required": false,
+  "hosted_run": "not run by this task; no deployment or hosted data change"
+}
