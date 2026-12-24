@@ -1,0 +1,84 @@
+{
+ "task_id": "DEV-FIX-80BFF57DEC158CC0",
+ "owner": "Claude2",
+ "reviewer": "Antigravity2",
+ "problem": "storage-manifest-template-search-sync",
+ "source_task": "TEMPLATE-SEARCH-RUN-BUDGET-20261224",
+ "resume_point": "Registers the source task's manifest_sync_required entries. The source task, its candidate and its hosted acceptance are unchanged and stay with it.",
+ "manifest_sync_required": false,
+ "changed_entries": [
+  "research_demands.json (template search receipts)",
+  "research_runs.json"
+ ],
+ "prior_work_search": "No PR or branch among the recently updated unmerged refs adds these entries (gh pr list; git diff origin/dev...ref on the manifest).",
+ "comparison": [
+  {
+   "value": "new evaluations per search: 10",
+   "evidence": "runtime_budget.cadence",
+   "code": "RUN_BUDGET = 10",
+   "match": true
+  },
+  {
+   "value": "no new evaluation after 600 s",
+   "evidence": "runtime_budget.cadence",
+   "code": "RUN_TIME_BUDGET_SECONDS = 600.0",
+   "match": true
+  },
+  {
+   "value": "child timeout 1200 s",
+   "evidence": "runtime_budget.cadence",
+   "code": "template_search_process.TIMEOUT_SECONDS = 1200",
+   "match": true
+  },
+  {
+   "value": "mean receipt 13105 B compact, 29092 B indented",
+   "evidence": "runtime_budget.receipt_bytes",
+   "code": "no byte constant",
+   "match": "measurement only; mean of 10 rejected receipts, not re-measured here"
+  },
+  {
+   "value": "291502 B per run, 1166008 B/day for 4 demands",
+   "evidence": "runtime_budget.run_record_growth",
+   "code": "10 x receipts",
+   "match": "arithmetic holds (293442-1940; 4 x 291502); covers new evaluations only"
+  },
+  {
+   "value": "171 receipts, 4974732 B per demand",
+   "evidence": "runtime_budget.cap_bytes_per_demand",
+   "code": "once per demand per template; count of 171 from the code comment",
+   "match": "171 x 29092 = 4974732; not an enforced byte cap"
+  },
+  {
+   "value": "5000 run records",
+   "evidence": "manifest_proposed_entry.cap",
+   "code": "RESEARCH_STORE_MAX_RUNS default 5000",
+   "match": true
+  },
+  {
+   "value": "run record at most 10 receipts (about 290 KB)",
+   "evidence": "manifest_proposed_entry.size, bound_proof",
+   "code": "_run_search_record writes every id in run_attempt_ids; reuse and registration retry do not count against RUN_BUDGET",
+   "match": false,
+   "note": "10 bounds new evaluations only. Registered as such; a row can hold up to 171 receipts."
+  },
+  {
+   "value": "4 open demands",
+   "evidence": "manifest_proposed_entry.growth_per_day",
+   "code": "no constant; previous entry said 3 personas x 1 demand",
+   "match": "unverified, hosted file not read"
+  }
+ ],
+ "not_verified": [
+  "hosted file sizes and demand count",
+  "size of passing receipts and of reused references",
+  "about 60 MB pre-compaction demand-file estimate (4 x 3 x 4974732 B)"
+ ],
+ "validation": [
+  {
+   "command": "python3 scripts/check_storage_manifest.py",
+   "exit": 0,
+   "summary": "passed true, failures [], entries 406, bounded 53, unbounded 17, unreviewed 336, waivers 4"
+  }
+ ],
+ "unchanged": "No code, retention policy, cap, bound_proof or other manifest entry changed or removed."
+}
