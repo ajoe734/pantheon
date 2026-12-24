@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -262,50 +263,76 @@ def test_sweep_three_shards_matrix_coverage_and_mismatch_detection(tmp_path, of,
         assert any("scripts/test_new.py" in e for e in errors)
 
 
+def _workflow_job_block(workflow_text: str, job_id: str) -> str:
+    m = re.search(rf"(?m)^  {re.escape(job_id)}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)", workflow_text, re.S)
+    assert m, f"job {job_id!r} not found in branch-ci.yml"
+    return m.group(1)
+
+
+def _workflow_step_block(job_block: str, step_name: str) -> str:
+    m = re.search(
+        rf"(?m)^      - name: {re.escape(step_name)}\n(.*?)(?=^      - (?:name|uses): |\Z)",
+        job_block,
+        re.S,
+    )
+    assert m, f"step {step_name!r} not found in job block"
+    return m.group(1)
+
+
 def test_real_workflow_test_sweep_three_shards_and_bounds():
-    import yaml
+    wf_text = (inv.REPO_ROOT / ".github/workflows/branch-ci.yml").read_text(encoding="utf-8")
+    sweep = _workflow_job_block(wf_text, "test-sweep")
+    assert re.search(r"(?m)^    timeout-minutes:\s*30\s*$", sweep)
+    assert re.search(r"(?m)^      fail-fast:\s*false\s*$", sweep)
+    assert re.search(r"(?m)^        shard:\s*\[0,\s*1,\s*2\]\s*$", sweep)
 
-    wf = yaml.safe_load((inv.REPO_ROOT / ".github/workflows/branch-ci.yml").read_text(encoding="utf-8"))
-    sweep = wf["jobs"]["test-sweep"]
-    assert sweep["strategy"]["matrix"]["shard"] == [0, 1, 2]
-    assert sweep["strategy"]["fail-fast"] is False
-    assert sweep["timeout-minutes"] == 30
+    install_step = _workflow_step_block(sweep, "Install test dependencies")
+    assert re.search(r"(?m)^        timeout-minutes:\s*10\s*$", install_step)
 
-    steps = {s.get("name"): s for s in sweep["steps"] if s.get("name")}
-    assert steps["Install test dependencies"]["timeout-minutes"] == 10
-    assert steps["Run sweep shard"]["timeout-minutes"] == 25
+    run_step = _workflow_step_block(sweep, "Run sweep shard")
+    assert re.search(r"(?m)^        timeout-minutes:\s*25\s*$", run_step)
+    m_run = re.search(r"(?m)^        run: \|\n((?:          .*\n?)+)", run_step)
+    assert m_run, "Run sweep shard script block missing"
     run_cmd = [
         line.strip()
-        for line in steps["Run sweep shard"]["run"].splitlines()
+        for line in textwrap.dedent(m_run.group(1)).splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
     assert run_cmd == [
         "python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 3 --jobs 4 --batch-size 10 --timeout 600"
     ]
 
-    agg = wf["jobs"]["service-suites"]
-    assert agg["name"] == "Service suites"
-    assert "test-sweep" in agg["needs"]
-    assert "test-inventory-guard" in agg["needs"]
-    leg_results = agg["steps"][0]["env"]["LEG_RESULTS"]
-    assert "needs.test-sweep.result" in leg_results
-    assert "needs.test-inventory-guard.result" in leg_results
+    agg = _workflow_job_block(wf_text, "service-suites")
+    assert re.search(r"(?m)^    name:\s*Service suites\s*$", agg)
+    m_needs = re.search(r"(?m)^    needs:\n((?:      - .+\n)+)", agg)
+    assert m_needs, "service-suites needs block missing"
+    needs = re.findall(r"(?m)^      - ([\w-]+)\s*$", m_needs.group(1))
+    assert "test-sweep" in needs
+    assert "test-inventory-guard" in needs
+
+    m_leg = re.search(r"(?m)^          LEG_RESULTS:\s*>-\n((?:            .+\n)+)", agg)
+    assert m_leg, "service-suites LEG_RESULTS block missing"
+    legs = re.findall(r"needs\.([\w-]+)\.result", m_leg.group(1))
+    assert "test-sweep" in legs
+    assert "test-inventory-guard" in legs
 
 
 def test_service_suites_aggregator_rejects_sweep_or_guard_non_success():
-    import re
-    import yaml
-
-    wf = yaml.safe_load((inv.REPO_ROOT / ".github/workflows/branch-ci.yml").read_text(encoding="utf-8"))
-    agg = wf["jobs"]["service-suites"]
-    step = agg["steps"][0]
-    legs = re.findall(r"needs\.([\w-]+)\.result", step["env"]["LEG_RESULTS"])
+    wf_text = (inv.REPO_ROOT / ".github/workflows/branch-ci.yml").read_text(encoding="utf-8")
+    agg = _workflow_job_block(wf_text, "service-suites")
+    m_leg = re.search(r"(?m)^          LEG_RESULTS:\s*>-\n((?:            .+\n)+)", agg)
+    assert m_leg, "service-suites LEG_RESULTS block missing"
+    legs = re.findall(r"needs\.([\w-]+)\.result", m_leg.group(1))
     assert "test-sweep" in legs and "test-inventory-guard" in legs
+
+    m_run = re.search(r"(?m)^        run: \|\n((?:          .*\n?)+)", agg)
+    assert m_run, "service-suites run script block missing"
+    run_script = textwrap.dedent(m_run.group(1))
 
     for docs_only in ("", "false"):
         all_ok = " ".join("success" for _ in legs)
         rc_ok = subprocess.run(
-            ["bash", "-c", step["run"]],
+            ["bash", "-c", run_script],
             env={"LEG_RESULTS": all_ok, "DOCS_ONLY": docs_only, "PATH": "/usr/bin:/bin"},
             capture_output=True,
         ).returncode
@@ -315,7 +342,7 @@ def test_service_suites_aggregator_rejects_sweep_or_guard_non_success():
             for bad in ("failure", "cancelled", "skipped"):
                 results = " ".join(bad if name == target else "success" for name in legs)
                 rc = subprocess.run(
-                    ["bash", "-c", step["run"]],
+                    ["bash", "-c", run_script],
                     env={"LEG_RESULTS": results, "DOCS_ONLY": docs_only, "PATH": "/usr/bin:/bin"},
                     capture_output=True,
                 ).returncode
