@@ -1039,6 +1039,20 @@ PROPOSER_15S_DEADLINE_REASON = (
 )
 
 
+@pytest.mark.parametrize(("detail", "old_defect"), [
+    ("Usage exceeded limits: input 3 > 8000 or output 1820 > 1000", True),
+    ("Usage exceeded limits: input 9415 > 40000 or output 3100 > 3072", False),
+    ("Usage exceeded limits: input 9415 > 40000 or output 6200 > 6144", False),
+    ("Usage exceeded limits: input 9415 > 8000 or output 8300 > 8192", False),
+    ("Usage exceeded limits: input 9415 > 100000 or output 6200 > 6144", False),
+    ("input_budget_exceeded: estimated 9000 > 8000; no model call made", False),
+])
+def test_only_the_old_interactive_limits_are_the_fixed_budget_defect(detail, old_defect):
+    matched = hypothesis_card.fixed_defect_for_skip_reason(
+        f"hypothesis_extraction_failed: budget_breach: {detail}")
+    assert (getattr(matched, "code", None) == "client_interactive_token_budget_breach") is old_defect
+
+
 def test_fixed_defect_outcomes_checked_in_list_and_hosted_backlog_budget():
     from services.source_ingestion.hypothesis_card import (
         FIRST_RUN_RITUAL_MARKERS,

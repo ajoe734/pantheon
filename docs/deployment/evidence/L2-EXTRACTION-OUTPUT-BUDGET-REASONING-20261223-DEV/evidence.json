@@ -10,8 +10,14 @@
     "source": "docs/operations/problem-register.md 2026-12-23 instance and the original task brief; not re-read by this owner",
     "served_model": "openai-api-2/gpt-6.2-sol",
     "thinking_level": "medium",
-    "successful_output_tokens": [2763, 2959],
-    "successful_reasoning_tokens": [1821, 1970],
+    "successful_output_tokens": [
+      2763,
+      2959
+    ],
+    "successful_reasoning_tokens": [
+      1821,
+      1970
+    ],
     "output_tokens_per_second": 78,
     "failing_first_call_seconds": "about 40"
   },
@@ -36,7 +42,14 @@
   "sizing": {
     "answer_budget": 3072,
     "reasoning_reserve": 3072,
-    "sent_max_output_tokens": {"before": 3072, "after": 6144, "bounds": [1024, 8192]},
+    "sent_max_output_tokens": {
+      "before": 3072,
+      "after": 6144,
+      "bounds": [
+        1024,
+        8192
+      ]
+    },
     "worst_case_seconds": "6144 / 78 = 78.8, plus up to about 5 s overhead = about 84 s; client deadline 90 s",
     "overhead_source": "failing first calls ended at 38-44 s; 3072 / 78 = 39.4 s",
     "residual": [
@@ -46,22 +59,33 @@
     ]
   },
   "cost": {
-    "price_usd_per_million_tokens": {"input": 2.0, "output": 10.0},
+    "price_usd_per_million_tokens": {
+      "input": 2.0,
+      "output": 10.0
+    },
     "price_source": "third-party trackers (https://pricepertoken.com/pricing-page/model/openai-gpt-6.2-sol), read 2026-12-23 by the original task session; not verified on the OpenAI pricing page or an invoice",
     "assumption": "15000 input tokens per call (not measured), one provider request per call, no cache discount",
-    "ceiling_usd_per_call": {"before_3072": 0.061, "after_6144": 0.091},
-    "ceiling_usd_per_day_at_400_calls": {"before_3072": 24.3, "after_6144": 36.6},
+    "ceiling_usd_per_call": {
+      "before_3072": 0.061,
+      "after_6144": 0.091
+    },
+    "ceiling_usd_per_day_at_400_calls": {
+      "before_3072": 24.3,
+      "after_6144": 36.6
+    },
     "note": "a turn that exhausts the limit can make up to 3 billed provider requests because of the gateway resubmissions"
   },
   "retry_classification": {
     "affected": true,
     "file": "services/source_ingestion/hypothesis_card.py",
-    "finding": "client_interactive_token_budget_breach excludes only '> 3072', so a post-call budget_breach under the 6144 limit matches that old defect and the source is re-driven once (checked by calling fixed_defect_for_skip_reason)",
-    "status": "waiting for artifact scope approval"
+    "finding": "client_interactive_token_budget_breach excluded only '> 3072', so a post-call budget_breach under the 6144 limit matched that old defect and the source was re-driven once",
+    "status": "fixed; scope approved by the operator 2026-12-24",
+    "rule": "requires both '> 8000 or output ' and '> 1000' (the old interactive limits); '> 1000' alone also matches a '> 100000' input limit"
   },
   "verification": {
-    "extraction_compiler_wiring_suites": "402 tests pass (401 in the combined run, the remaining wiring test after updating its expectation)",
-    "adapter_suite": "367 passed on a umask-022 copy of the worktree; in the leased worktree (umask 077) 3 real-gateway container tests fail reading their mounted config",
+    "recorded_on": "2026-12-24, after rebase on current origin/dev",
+    "extraction_compiler_wiring_suites": "408 passed",
+    "adapter_suite": "364 passed and 3 real-gateway container tests failed on a 022-mode copy run with umask 077 (container could not read its config); those 3 passed when rerun with umask 022",
     "deploy_and_model_pool_contracts": "39 passed, files unchanged"
   },
   "hosted_acceptance": "not part of this task"
