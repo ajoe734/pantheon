@@ -45,6 +45,7 @@ from services.persona import consult_triggers
 from .meeting_outputs import (
     is_search_case_item,
     normalize_public_source_error,
+    shared_owner_reads,
     validate_public_meeting_item,
 )
 from .workflow_state import recovery_exhausted
@@ -6411,6 +6412,7 @@ def get_meeting_detail_view(
     return detail
 
 
+@shared_owner_reads()  # one owner request per URL in this list read; nothing outlives it
 def list_meeting_proposals_view(
     store: Any,
     *,
