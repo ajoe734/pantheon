@@ -21,7 +21,9 @@ from services.registry.strategy_artifact import validate_strategy_artifact
 from services.research.alpha_replication.shared_stores import SharedBacktestRunStore, SharedReplicationGate
 from services.research.research_demand import ResearchDemandStore
 from services.research.template_demand_search import (
-    SEARCH_COLD_BYTES, TemplateDemandSearch, compile_template, inputs_available, usable_symbols, market_from_dataset,
+    EVALUATION_MEMORY_INCREMENT_BYTES, RUN_BUDGET, RUN_TIME_BUDGET_SECONDS, SEARCH_COLD_BYTES, TemplateDemandSearch,
+    compile_template,
+    inputs_available, usable_symbols, market_from_dataset,
 )
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 from services.source_ingestion.tests.test_survivorship_attestation import window_store
@@ -334,7 +336,7 @@ def entries(*ids):
     return result
 
 
-def setup_search(tmp_path, *, templates=None, family_budget=500, run_budget=50, gate=None,
+def setup_search(tmp_path, *, templates=None, family_budget=500, run_budget=RUN_BUDGET, gate=None,
                  memory_limit_bytes=2 * 1024**3, now=None):
     store = ResearchDemandStore(tmp_path / 'demands.json', now=now)
     demand = store.open('tenant-a', BODY)
@@ -462,7 +464,7 @@ def test_registry_binding_mismatch_cannot_consume_a_trial(tmp_path, field, value
     assert not (tmp_path / 'trials.json').exists()
 
 
-@pytest.mark.parametrize('run_budget', [1, 50])
+@pytest.mark.parametrize('run_budget', [1, RUN_BUDGET])
 def test_passing_candidates_are_durable_linked_untested_and_each_family_is_counted(tmp_path, run_budget):
     """A gate double isolates receipt handling; real numerical admission is tested below."""
     class Gate:
@@ -621,8 +623,9 @@ def test_weekend_search_receipts_and_latest_run(tmp_path, monkeypatch, configure
     monkeypatch.setattr(store, '_now', lambda: now)
     monkeypatch.setattr(service, 'utc_now', lambda: now.strftime('%Y-%m-%dT%H:%M:%SZ'))
     store.open('tenant-a', BODY)
+    # More templates than one run's budget, so the real caller's budget is what stops each run.
     context = {'dataset': attested_view(history_days=120), 'universe': ['2330.TW', '0050.TW'],
-               'templates': entries('qlib_alpha158:KMID', 'qlib_alpha158:ROC5')}
+               'templates': entries()}
     loader = Mock(side_effect=[context, ValueError('market_boundary_empty'), context])
     monkeypatch.setattr(service, '_template_search_context', loader)
     evaluate = Mock(wraps=admission.evaluate_template_candidate)
@@ -645,7 +648,11 @@ def test_weekend_search_receipts_and_latest_run(tmp_path, monkeypatch, configure
         run = service.get_run(latest['run_id'])
         row, = store.list('tenant-a')
         result = row['discovery']['template_search']
-        assert run['template_search'] == {'demand_ref': row['demand_id'], **result}
+        # The run record holds only its own receipts; the demand row keeps them all.
+        own = {aid: result['attempts'][aid] for aid in result.get('run_attempt_ids', [])}
+        assert len(own) == result['templates_attempted']
+        assert run['template_search'] == {'demand_ref': row['demand_id'], **result, 'attempts': own,
+                                          'demand_receipt_count': len(result['attempts'])}
         assert tasks._project_demand(row, None)['last_template_search_reason'] == result['reason']
         item, = board(service.store.list_runs())['data']['scaffolded']
         assert item['latest_run_id'] == run['run_id']
@@ -659,28 +666,27 @@ def test_weekend_search_receipts_and_latest_run(tmp_path, monkeypatch, configure
     now = friday
     first, original = reconcile()
     assert first['reason_code'] == 'run_budget_exhausted'
-    assert first['templates_attempted'] == evaluate.call_count == len(original) == 1
-    aid, = original
-    assert original[aid]['attempt_day'] == '2026-12-18'
+    assert first['templates_attempted'] == evaluate.call_count == len(original) == RUN_BUDGET
+    assert {r['attempt_day'] for r in original.values()} == {'2026-12-18'}
     friday_runs = service.store.list_runs()
 
     # No weekend reconcile. Reading at or across 48h cannot advance the owner's timestamp.
     for age in (timedelta(days=1), timedelta(hours=48), timedelta(hours=48, seconds=1)):
         now = friday + age
         assert board(service.store.list_runs())['data']['scaffolded'] == [first]
-        assert loader.call_count == evaluate.call_count == 1
+        assert loader.call_count == 1 and evaluate.call_count == RUN_BUDGET
 
     now = friday + timedelta(days=3)
     failed, retained = reconcile()
     assert failed['outcome'] == 'failed' and failed['templates_attempted'] == 0
-    assert retained == original and evaluate.call_count == 1
+    assert retained == original and evaluate.call_count == RUN_BUDGET
     now += timedelta(minutes=1)
     latest, receipts = reconcile()
-    assert latest['outcome'] == 'completed' and latest['templates_attempted'] == 1
-    assert latest['attempt_count'] == 3 and len(receipts) == evaluate.call_count == 2
-    assert receipts[aid] == original[aid]
+    assert latest['outcome'] == 'completed' and latest['templates_attempted'] == RUN_BUDGET
+    assert latest['attempt_count'] == 3 and len(receipts) == evaluate.call_count == 2 * RUN_BUDGET
+    assert {aid: receipts[aid] for aid in original} == original
     assert {r['attempt_day'] for r in receipts.values()} == {'2026-12-18', '2026-12-21'}
-    assert len({r['template_id'] for r in receipts.values()}) == 2
+    assert len({r['template_id'] for r in receipts.values()}) == 2 * RUN_BUDGET
     assert all('reused_from' not in r for r in receipts.values())
     assert {call.kwargs['artifact']['artifact_id'] for call in evaluate.call_args_list} == set(receipts)
     # A stale run page still shows Friday even alongside a demand with Monday's receipt.
@@ -1347,7 +1353,8 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: next(costs))
     result = search.run(demand)['discovery']['template_search']
     assert result['templates_attempted'] == len(result['attempts']) == 1
-    expected = (f'market_evaluation_over_memory:1099511627776+{SEARCH_COLD_BYTES}:1073741824' if guard == 'memory'
+    expected = (f'market_evaluation_over_memory:1099511627776+{EVALUATION_MEMORY_INCREMENT_BYTES}:1073741824'
+                if guard == 'memory'
                 else 'market_evaluation_over_limit:61x520:31200')
     assert result['reason'] == expected
     assert sum(search.gate.counts.values()) == 1
@@ -2557,3 +2564,186 @@ def test_match_without_a_registered_template_family_is_closed_with_an_explicit_r
     evaluation = row['discovery']['template_search']['match_evaluations']['psm-5680a0e3ec85675f']
     assert evaluation['status'] == 'no_eligible_template'
     assert evaluation['reason'] == 'no_registered_template_for_families:carry'
+
+
+# --- TEMPLATE-SEARCH-RUN-BUDGET-20261224: several templates per search, bounded by count and by time ---
+
+def _attempted(row):
+    return [r['template_id'] for r in row['discovery']['template_search']['attempts'].values()]
+
+
+def test_one_search_evaluates_ten_new_templates_and_the_next_one_continues(tmp_path):
+    gate = _PassGate(passed=False)
+    search, store, demand, _ = setup_search(tmp_path, gate=gate, templates=entries())
+    assert (RUN_BUDGET, RUN_TIME_BUDGET_SECONDS, search.run_budget) == (10, 600.0, 10)
+    first = search.run(demand)
+    record = first['discovery']['template_search']
+    assert record['templates_attempted'] == len(gate.families) == 10
+    assert record['reason'] == 'run_budget_exhausted'
+    assert sum(gate.counts.values()) == 10  # one family trial per evaluation
+    second = search.run(demand)
+    assert second['discovery']['template_search']['templates_attempted'] == 10
+    assert len(_attempted(second)) == len(set(_attempted(second))) == 20 and sum(gate.counts.values()) == 20
+
+
+@pytest.mark.parametrize('seconds_each, evaluated', [(250, 3), (300, 2), (600, 1)])
+def test_no_evaluation_starts_once_the_time_budget_has_passed(tmp_path, seconds_each, evaluated):
+    elapsed = [0.0]
+
+    class SlowGate(_PassGate):
+        def evaluate_candidate(self, request):
+            elapsed[0] += seconds_each
+            return super().evaluate_candidate(request)
+
+    search, _, demand, _ = setup_search(tmp_path, gate=SlowGate(passed=False), templates=entries())
+    search.clock = lambda: elapsed[0]
+    record = search.run(demand)['discovery']['template_search']
+    assert record['templates_attempted'] == len(record['attempts']) == evaluated
+    assert record['reason'] == 'run_time_budget_exhausted'
+
+
+def test_time_spent_loading_the_market_counts_toward_the_time_budget(tmp_path):
+    elapsed = [0.0]
+    gate = _PassGate(passed=False)
+    search, _, demand, context = setup_search(tmp_path, gate=gate, templates=entries('qlib_alpha158:KMID'))
+    search.clock = lambda: elapsed[0]
+    search.context_loader = lambda d: elapsed.__setitem__(0, RUN_TIME_BUDGET_SECONDS) or context
+    record = search.run(demand)['discovery']['template_search']
+    assert record['reason'] == 'run_time_budget_exhausted' and not gate.families
+
+
+def test_search_killed_after_the_third_evaluation_keeps_its_receipts_and_never_repeats_them(tmp_path):
+    class Killed(BaseException):
+        """Not an Exception, so the search cannot catch it and write anything more."""
+
+    class DyingGate(_PassGate):
+        def evaluate_candidate(self, request):
+            if len(self.families) == 3:
+                raise Killed
+            return super().evaluate_candidate(request)
+
+    search, store, demand, context = setup_search(tmp_path, gate=DyingGate(passed=False), templates=entries())
+    with pytest.raises(Killed):
+        search.run(demand)
+    reloaded = ResearchDemandStore(store.path)
+    row, = reloaded.list('tenant-a')
+    kept = dict(row['discovery']['template_search']['attempts'])
+    assert len(kept) == 3
+    gate = _PassGate(passed=False)
+    resumed = TemplateDemandSearch(store=reloaded, gate=gate, context_loader=lambda d: context,
+                                   lock_path=tmp_path / 'search.lock', memory_limit_bytes=2 * 1024**3,
+                                   cgroup_memory_max_path=tmp_path / 'no-cgroup-memory.max')
+    after = resumed.run(row)['discovery']['template_search']['attempts']
+    assert {aid: after[aid] for aid in kept} == kept
+    assert len(after) == 13 and len({r['template_id'] for r in after.values()}) == 13
+    assert len(gate.families) == 10
+
+
+@pytest.mark.parametrize('failing', [False, True])
+def test_a_passed_template_and_a_registration_error_do_not_stop_the_search(tmp_path, failing):
+    class Registrar(_Registrar):
+        def register_passed_attempt(self, **kwargs):
+            registered = super().register_passed_attempt(**kwargs)
+            if failing:
+                raise RuntimeError('registry unavailable')
+            return registered
+
+    registrar = Registrar()
+    search, _, demand, _ = setup_search(tmp_path, gate=_PassGate(), templates=entries())
+    search.registrar = registrar
+    record = search.run(demand)['discovery']['template_search']
+    assert record['templates_attempted'] == len(registrar.calls) == 10
+    assert record['reason'] == 'run_budget_exhausted'
+    key = 'registration_error' if failing else 'registration'
+    assert all(key in receipt for receipt in record['attempts'].values())
+
+
+def test_memory_guard_is_read_before_each_evaluation_and_stops_a_later_one(tmp_path, monkeypatch):
+    from services.research import template_demand_search as search_module
+    from services.research.alpha_replication import revalidation_worker
+
+    events, mib = [], 1024**2
+    gate = _PassGate(passed=False)
+
+    def rss(*_):
+        events.append('guard')
+        return (100 if len(gate.families) < 3 else 1000) * mib
+
+    monkeypatch.setattr(search_module, 'process_rss_bytes', rss)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *_: 1536 * mib)
+    monkeypatch.setattr(revalidation_worker, 'release_free_memory', lambda: events.append('release'))
+    search, _, demand, _ = setup_search(tmp_path, gate=gate, templates=entries())
+    record = search.run(demand)['discovery']['template_search']
+    assert record['templates_attempted'] == len(gate.families) == 3
+    assert record['reason'] == (
+        f'market_evaluation_over_memory:{1000 * mib}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{1536 * mib}')
+    assert events == ['guard'] + ['release', 'guard'] * 3
+
+
+@pytest.mark.parametrize('warm_child_mib,evaluations', [(715, RUN_BUDGET), (760, 1)])
+def test_later_evaluations_reserve_the_warm_increment_with_the_service_pages(
+        tmp_path, monkeypatch, warm_child_mib, evaluations):
+    """Measured 60x487 child sizes with 180 MiB of service pages in a 1536 MiB container (limit 1382.4 MiB):
+    245 + 180 + 640 starts, 715 + 180 + 448 = 1343 continues, a grown process (760) is refused."""
+    from services.research import template_demand_search as search_module
+
+    mib, gate = 1024**2, _PassGate(passed=False)
+    service = tmp_path / 'service-statm'
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda path: mib * (
+        180 if path == service else warm_child_mib if gate.families else 245))
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *_: 1536 * mib)
+    search, _, demand, _ = setup_search(tmp_path, gate=gate, templates=entries())
+    search.service_statm_path = service
+    record = search.run(demand)['discovery']['template_search']
+    assert record['templates_attempted'] == len(gate.families) == evaluations
+    assert record['reason'] == ('run_budget_exhausted' if evaluations == RUN_BUDGET else
+                                f'market_evaluation_over_memory:{940 * mib}+{448 * mib}:{1536 * mib}')
+
+
+def test_run_record_holds_only_its_own_receipts_and_the_demand_total(tmp_path, monkeypatch, configured_owners):
+    module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    store = module.research_demand_store
+    demand = store.open('tenant-dev', {**BODY, 'persona_id': 'persona-template'})
+    keys = ('tenant-dev', demand['demand_id'])
+    store.record_template_search(*keys, {'attempts': {'earlier': {'status': 'rejected'}}})
+
+    def launch(request):
+        store.record_template_search(*keys, {
+            'search_id': request['search_id'], 'attempts': {'new': {'status': 'rejected'}},
+            'run_attempt_ids': ['new'], 'templates_attempted': 1, 'reason': 'search_completed'})
+        return failure
+
+    monkeypatch.setattr(module, '_launch_template_search', launch)
+    request = {'tenant_id': 'tenant-dev', 'persona_id': 'persona-template', 'demand_id': demand['demand_id']}
+    for failure in (None, 'child_exit_1'):
+        result = module._template_search_result({**request, 'search_id': f'search-{failure}'})
+        assert set(result['attempts']) == {'new'} and result['demand_receipt_count'] == 2
+        row, = store.list('tenant-dev', 'persona-template')
+        assert set(row['discovery']['template_search']['attempts']) == {'earlier', 'new'}
+
+    monkeypatch.setattr(module, '_launch_template_search', lambda _: 'child_exit_1')  # died before any commit
+    result = module._template_search_result({**request, 'search_id': 'search-dead'})
+    assert result['attempts'] == {} and result['demand_receipt_count'] == 2
+
+
+@pytest.mark.parametrize('reason', ['run_budget_exhausted', 'run_time_budget_exhausted'])
+def test_both_budget_stops_read_as_a_normal_end(reason):
+    """Every reader of the reason: BFF alpha factory, research task view, and both discovery probe stages."""
+    from acceptance.discovery_pipeline_day import stage_gate_attempts, stage_template_search
+    from services.control_plane.bff.console_gap import alpha_factory
+    from services.control_plane.bff.research.routes import tasks
+
+    now = datetime(2026, 12, 23, 10, 30, tzinfo=timezone.utc)
+    demand = {'demand_id': 'rd-796e24e24bf2055d3c42', 'persona_id': 'persona-template',
+              'discovery': {'template_search': {'reason': reason}}}
+    run = {'run_id': 'rrun-20261223-101', 'status': 'completed', 'updated_at': '2026-12-23T10:10:00Z',
+           'parameters': {'action_type': 'template_search', 'demand_id': demand['demand_id']},
+           'template_search': {'reason': reason, 'templates_attempted': 3, 'excluded_by_reason': {}, 'attempts': {}}}
+    item, = alpha_factory._search_items([demand], [run], {})
+    assert (item['reason_code'], item['reason'], item['templates_attempted']) == (reason, reason, 3)
+    assert tasks._project_demand({**demand, 'status': 'open', 'tried_families': []},
+                                 None)['last_template_search_reason'] == reason
+    board = {'data': {'scaffolded': [item], 'discovered': [], 'counts': {'passes': {'status': 'ok', 'value': 0}}},
+             'meta': {'surfaces': {k: {'status': 'ok'} for k in ('alpha_factory_demands', 'alpha_factory_runs')}}}
+    assert stage_template_search(board, now)['status'] == 'passed'
+    assert stage_gate_attempts(board, now)['status'] == 'passed'
