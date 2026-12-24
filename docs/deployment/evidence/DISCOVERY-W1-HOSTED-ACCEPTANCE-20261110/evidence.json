@@ -1,0 +1,253 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "DISCOVERY-W1-HOSTED-ACCEPTANCE-20261110",
+  "owner": "Human/Ops",
+  "reviewer": "Antigravity2",
+  "kind": "hosted read-only acceptance observation",
+  "verdict": "pass_with_operator_exceptions",
+  "release_identity": {
+    "bff": "69b8c3dcfbcaf18161594e3bfcbd8e88913f89c3",
+    "frontend": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+    "read_at": "2026-12-24T01:32Z to 01:36Z"
+  },
+  "operator_decision": {
+    "decided_by": "operator",
+    "decided_on": "2026-12-24",
+    "where": "operator conversation; the operator answered \"都同意\" to three listed decisions",
+    "decision": "Relax \"three consecutive days\" for low-frequency sources (trading holidays, NDC) and for sources that refuse the collector (arXiv, Instagram, DGBAS, strategy-seed-paper-corpus)."
+  },
+  "acceptance": {
+    "ac1_three_consecutive_days": {
+      "result": "20 of 23 enabled collector sources met; 3 use the operator exception",
+      "counting": "A day counts when the ingest ledger has at least one run of that source with normalized_count above 0. The criterion asks for any three days in a row, not for the same three days for all sources.",
+      "exceptions_used": {
+        "collector-paper-arxiv": "2 days (2026-11-14 and 2026-11-15); the host is paused after HTTP 403 from arXiv",
+        "collector-tw-macro-dgbas": "0 days; not offered: the site answers with a browser challenge and policy forbids a bypass",
+        "collector-tw-macro-ndc": "monthly source: records on 2026-11-13 and 2026-12-14"
+      },
+      "exception_not_needed": [
+        "collector-tw-trading-holidays",
+        "collector-tw-instagram-popular",
+        "strategy-seed-paper-corpus"
+      ],
+      "currently_not_delivering_although_met_earlier": {
+        "collector-tw-instagram-popular": "login redirect; last records 2026-12-04",
+        "strategy-seed-paper-corpus": "arXiv 403; last records 2026-11-19",
+        "collector-tw-trading-holidays": "yearly table; no new row since 2026-12-09"
+      },
+      "sources": {
+        "collector-gdelt": {
+          "longest_run_days": 22,
+          "from": "2026-12-03",
+          "to": "2026-12-24",
+          "last_day_with_records": "2026-12-24",
+          "meets_three_days": true
+        },
+        "collector-macro-dbnomics": {
+          "longest_run_days": 12,
+          "from": "2026-12-12",
+          "to": "2026-12-23",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-news-rss": {
+          "longest_run_days": 39,
+          "from": "2026-11-16",
+          "to": "2026-12-24",
+          "last_day_with_records": "2026-12-24",
+          "meets_three_days": true
+        },
+        "collector-paper-arxiv": {
+          "longest_run_days": 2,
+          "from": "2026-11-14",
+          "to": "2026-11-15",
+          "last_day_with_records": "2026-11-15",
+          "meets_three_days": false
+        },
+        "collector-paper-nber-rss": {
+          "longest_run_days": 17,
+          "from": "2026-11-21",
+          "to": "2026-12-07",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-paper-openalex": {
+          "longest_run_days": 8,
+          "from": "2026-12-16",
+          "to": "2026-12-23",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-cmoney-forum": {
+          "longest_run_days": 42,
+          "from": "2026-11-12",
+          "to": "2026-12-23",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-corporate-actions": {
+          "longest_run_days": 8,
+          "from": "2026-12-03",
+          "to": "2026-12-10",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-instagram-popular": {
+          "longest_run_days": 13,
+          "from": "2026-11-22",
+          "to": "2026-12-04",
+          "last_day_with_records": "2026-12-04",
+          "meets_three_days": true
+        },
+        "collector-tw-macro-cbc": {
+          "longest_run_days": 41,
+          "from": "2026-11-13",
+          "to": "2026-12-23",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-macro-dgbas": {
+          "longest_run_days": 0,
+          "from": null,
+          "to": null,
+          "last_day_with_records": null,
+          "meets_three_days": false
+        },
+        "collector-tw-macro-ndc": {
+          "longest_run_days": 1,
+          "from": "2026-12-14",
+          "to": "2026-12-14",
+          "last_day_with_records": "2026-12-14",
+          "meets_three_days": false
+        },
+        "collector-tw-ptt-stock": {
+          "longest_run_days": 26,
+          "from": "2026-11-28",
+          "to": "2026-12-23",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-threads": {
+          "longest_run_days": 27,
+          "from": "2026-11-28",
+          "to": "2026-12-24",
+          "last_day_with_records": "2026-12-24",
+          "meets_three_days": true
+        },
+        "collector-tw-tpex-price-history": {
+          "longest_run_days": 10,
+          "from": "2026-11-18",
+          "to": "2026-11-27",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-trading-holidays": {
+          "longest_run_days": 14,
+          "from": "2026-11-26",
+          "to": "2026-12-09",
+          "last_day_with_records": "2026-12-09",
+          "meets_three_days": true
+        },
+        "collector-tw-trading-suspension": {
+          "longest_run_days": 13,
+          "from": "2026-11-18",
+          "to": "2026-11-30",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-twse-index-breadth": {
+          "longest_run_days": 19,
+          "from": "2026-12-02",
+          "to": "2026-12-20",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-twse-price-history": {
+          "longest_run_days": 5,
+          "from": "2026-12-14",
+          "to": "2026-12-18",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-twse-t86": {
+          "longest_run_days": 12,
+          "from": "2026-12-12",
+          "to": "2026-12-23",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-tw-twse-taiex-history": {
+          "longest_run_days": 22,
+          "from": "2026-11-19",
+          "to": "2026-12-10",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "collector-youtube-finance": {
+          "longest_run_days": 23,
+          "from": "2026-12-01",
+          "to": "2026-12-23",
+          "last_day_with_records": "2026-12-23",
+          "meets_three_days": true
+        },
+        "strategy-seed-paper-corpus": {
+          "longest_run_days": 5,
+          "from": "2026-11-15",
+          "to": "2026-11-19",
+          "last_day_with_records": "2026-11-19",
+          "meets_three_days": true
+        }
+      }
+    },
+    "ac2_only_collector_host": {
+      "result": "met",
+      "read_at": "2026-12-24T01:34:49.031718+00:00",
+      "mode": "allowlist",
+      "allowed_host_count": 1,
+      "only_host_is_collector_host": true,
+      "decisions_of_the_served_policy_function": {
+        "https://export.arxiv.org/api/query": false,
+        "https://www.twse.com.tw/": false,
+        "https://www.tpex.org.tw/": false,
+        "https://api.finmindtrade.com/": false,
+        "https://www.instagram.com/": false,
+        "https://api.openalex.org/": false,
+        "https://www.googleapis.com/": false,
+        "https://example.com/": false,
+        "https://<collector-host>/": true
+      },
+      "limit": "The served policy function was evaluated in the running container; no connection was opened and no packet capture was made."
+    },
+    "ac3_page_shows_health_and_pause_reason": {
+      "result": "met",
+      "browser": "headless Chromium, operator session, 2026-12-24T01:32Z and 01:33Z, GET only",
+      "list": "44 sources with health and age",
+      "details": {
+        "collector-paper-arxiv": "degraded; paused; auto_paused_after_2_consecutive_blocks:http_403",
+        "collector-tw-instagram-popular": "degraded; paused; auto_paused_after_2_consecutive_blocks:login_redirect",
+        "strategy-seed-paper-corpus": "degraded; paused; auto_paused_after_2_consecutive_blocks:http_403",
+        "collector-tw-macro-dgbas": "degraded; shown as running with no reason (see residual findings)",
+        "collector-news-rss": "healthy; running"
+      }
+    }
+  },
+  "residual_findings": [
+    "The detail view shows DGBAS as running with no pause reason, while the controller reports offered=false with a reason; the operator cannot see why the source is empty.",
+    "The detail view prints datasets as \"[object Object]\".",
+    "The list shows NDC with an age of 31.9 days although records arrived on 2026-12-14.",
+    "The three findings are attached to the problem register in a separate change."
+  ],
+  "raw_reports": {
+    "location": "development host ~/claude-evidence/stuck-acceptance-20261224/raw/",
+    "sha256": {
+      "source_record_streaks_20261224.txt": "84947c346ca372b73636a2775c660835b6d3c7831ab1d8709a5ba90d925258a4",
+      "collector_offering_20261224.json": "d5a5c47fb70a71565deb82b5f032b0ff75f2146673f25f1676c5e3460b76077e",
+      "egress_policy_20261224.json": "f4951f2932cf14eaee8e1a5ed980bb81e18b8b122c17ad374c8509049e308c45",
+      "data_sources_list_browser_20261224.txt": "6ae3d489835005a21ada67c043bf687736d0975a527555a496ab97a718281d88",
+      "data_sources_detail_browser_20261224.txt": "44b4516a95d28ba0a45fd3963915472070c0ee90e25fab9e6a1ed532d35d9ca0",
+      "data_sources_list_20261224.png": "9d3444e3c4fe0484e40cddce18f9f839e46f79ffe7f33921e65dc2c8622f6a6e",
+      "data_sources_arxiv_detail_20261224.png": "0cd40f74c81868175b5697b70fe57f68057ab07af287a6411da3816093ec1736"
+    }
+  },
+  "method": "Read-only python on stdin through docker exec in the served source-ingest container and a real browser session. No write and no upstream request. No credential or host address is recorded."
+}

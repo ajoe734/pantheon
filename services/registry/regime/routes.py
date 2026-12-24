@@ -13,6 +13,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel
 
+from ..models import utc_now_iso
 from .evaluator import MARKET, EvaluationRefused, RegimeEvaluator
 from .store import get_regime_store
 
@@ -27,6 +28,8 @@ class EvaluateRequest(BaseModel):
     session: str
     market: str = MARKET
     verify_inputs: bool = False
+    # Opt-in: ``session`` is the requested session; evaluate the latest one with a visible index close.
+    latest_complete_session: bool = False
 
 
 # Least-privilege role accepted on POST /regime/evaluate only: absent from the registry write and read
@@ -63,23 +66,28 @@ def _observations_loader():
     return load
 
 
-def _preflight_observations(body: "EvaluateRequest") -> list:
+def _preflight_observations(body: "EvaluateRequest", now: str) -> tuple[list, str]:
     """Load and check the governed inputs before any registry entry is read.
 
     Refuses (nothing read from the registry) when the request is invalid, the store is absent, a declared
     input dataset has no normalized directory (each one is listed), or the session close is not visible.
+    Returns the observations and the session to evaluate. With ``latest_complete_session`` the
+    observations are those available at ``now`` and the session is the latest complete one.
     """
-    from .evaluator import SESSION_RE, session_complete
+    from .evaluator import SESSION_RE, latest_complete_session, session_complete, visible_at
 
     if body.market != MARKET:
         raise EvaluationRefused("unsupported_market", body.market)
     if not SESSION_RE.match(body.session):
         raise EvaluationRefused("invalid_session", body.session)
     observations = _observations_loader()()
+    if body.latest_complete_session:
+        observations = visible_at(observations, now)
+        return observations, latest_complete_session(observations, body.session, now=now)
     refusal = session_complete(observations, body.session)
     if refusal:
         raise EvaluationRefused("session_data_incomplete", refusal)
-    return observations
+    return observations, body.session
 
 
 def _scoped(ctx, row: dict) -> bool:
@@ -98,13 +106,17 @@ def evaluate(body: EvaluateRequest, authorization: Optional[str] = Header(defaul
 
     svc._authenticate_registry(authorization, required_roles=REGIME_EVALUATE_ROLES)
     try:
-        observations = _preflight_observations(body)
+        now = utc_now_iso()
+        observations, session = _preflight_observations(body, now)
         ctx, header_tenant = svc._strategy_spec_read_scope(authorization, x_tenant_id)
         strategies = svc.list_regime_evaluation_strategies(ctx, header_tenant)
         models = svc.list_regime_evaluation_models()
-        return RegimeEvaluator(get_regime_store(), lambda: observations).evaluate(
-            session=body.session, market=body.market, models=models, strategies=strategies,
+        result = RegimeEvaluator(get_regime_store(), lambda: observations, clock=lambda: now).evaluate(
+            session=session, market=body.market, models=models, strategies=strategies,
             verify_inputs=body.verify_inputs)
+        if body.latest_complete_session:
+            result = {**result, "requested_session": body.session, "evaluated_session": session}
+        return result
     except EvaluationRefused as exc:
         status = 422 if exc.code in ("invalid_session", "unsupported_market") else 409
         raise HTTPException(status_code=status, detail={"code": exc.code, "detail": exc.detail}) from exc
