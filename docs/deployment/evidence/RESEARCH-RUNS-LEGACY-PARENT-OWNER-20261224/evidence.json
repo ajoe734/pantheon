@@ -5,7 +5,7 @@
   "reviewer": "Claude2",
   "branch": "task/RESEARCH-RUNS-LEGACY-PARENT-OWNER-20261224",
   "base_ref": "origin/dev",
-  "base_commit": "33c732770260d911c077990ea875a7988fe1dd26",
+  "base_commit": "c5375e9652eccd16ae65c2b9010a04f3fcd4a071",
   "register_class": "RC2 WP2.1 in docs/operations/problem-register.md (row \"WP2.1 instance 2026-12-24\" and owner-totals row of 2026-12-22)",
   "delivery_state": "source_review_pending",
   "delivery_truth": {
@@ -136,13 +136,26 @@
   },
   "verification": [
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_research_owner_totals.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_research_owner_totals.py services/research/tests/test_regime_research_route.py",
       "exit_code": 0,
-      "summary": "60 passed, 747 warnings in 48.36s"
+      "summary": "68 passed, 843 warnings in 83.59s (0:01:23)"
     }
   ],
   "hosted_acceptance_criterion": "Deferred to operator acceptance after deploy (no VM/SSH access in this task): GET /bff/research-tasks?view=research returns rows with meta.surfaces.research_demands.status == \"ok\" and probe:mgmt-strategy-meeting-research-readable passes.",
+  "ci_return_triage": {
+    "pr_number": 9226,
+    "prior_head": "70bfd47126e80f15da65e68ef44629a63a353012",
+    "failed_run_id": 51495512933,
+    "failed_job_id": 159144357110,
+    "failed_job_name": "Research suite",
+    "aggregate_failed_job_id": 159161116733,
+    "aggregate_failed_job_name": "Service suites",
+    "failed_test": "services/research/tests/test_regime_research_route.py::test_three_personas_create_one_run_and_not_due_writes_nothing",
+    "root_cause": "Pre-existing concurrency race outside task scope: _wait() in services/research/tests/test_regime_research_route.py returns as soon as store.get_run(run_id)[\"status\"] becomes \"completed\", while _finish_run() (services/research/main.py:4629-4631) calls store.put_run(run) before store.append_event(events[-1]). Under parallel pytest -n 4 load, _store_snapshot(module) observed research_events.jsonl before run_completed (revt-20261224-002) was appended. Unrelated to _tenant_runs.",
+    "resolution": "Merged current origin/dev (c5375e9652eccd16ae65c2b9010a04f3fcd4a071) onto PR #9226 without rebasing or force-pushing, kept the production diff minimal on _tenant_runs, re-verified test_research_orchestrator_http_service.py, test_research_owner_totals.py, and test_regime_research_route.py locally, and recorded the pre-existing _finish_run()/_wait() race as a residual finding for coordinator registration."
+  },
   "residual_findings": [
-    "Owner export builder side remains open and is owned by follow-up task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 (per Coordinator Decision 2026-12-24T02:48Z): scripts/build_research_alpha_owner_export.py, scripts/test_build_research_alpha_owner_export.py, and inherited _OwnerCheck.verify() in scripts/verify_research_alpha_owner_reads.py:365 (which unconditionally requires run['task_id'] in tasks and raises runs[i].unknown_task when an unstamped parent is excluded)."
+    "Owner export builder side remains open and is owned by follow-up task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 (per Coordinator Decision 2026-12-24T02:48Z): scripts/build_research_alpha_owner_export.py, scripts/test_build_research_alpha_owner_export.py, and inherited _OwnerCheck.verify() in scripts/verify_research_alpha_owner_reads.py:365 (which unconditionally requires run['task_id'] in tasks and raises runs[i].unknown_task when an unstamped parent is excluded).",
+    "Pre-existing concurrency race (outside task scope, unrelated to _tenant_runs): services/research/main.py:4629-4631 (_finish_run calls store.put_run(run) before store.append_event(events[-1])) vs services/research/tests/test_regime_research_route.py::_wait (returns as soon as run['status'] == 'completed'). Under parallel pytest -n 4 load in Research suite run 51495512933 job 159144357110, test_three_personas_create_one_run_and_not_due_writes_nothing captured research_events.jsonl before run_completed (revt-20261224-002) was appended. Needs a register class and separate fix task."
   ]
 }
