@@ -2949,7 +2949,7 @@ def test_settlement_keeps_request_and_hold_checks(sandbox, monkeypatch, case):
 # approved-merged-closeout-owner-unavailable
 # ---------------------------------------------------------------------------
 
-def paused_card(sandbox, monkeypatch, tmp_path, *, case="", hosted_proven=False):
+def paused_card(sandbox, monkeypatch, tmp_path, *, case="", hosted_proven=False, prepare=None):
     """A landed, independently approved card whose owner Codex is out of quota."""
     import supervisor
     from test_supervisor import config_fixture, healthy_delivery_health
@@ -2980,6 +2980,8 @@ def paused_card(sandbox, monkeypatch, tmp_path, *, case="", hosted_proven=False)
         else:
             monkeypatch.setattr(gate, "inspect_proof_tag",
                                 lambda **k: SimpleNamespace(status="present"))
+    if prepare:
+        prepare(task)
     blockers = ([dict(task_id="prior", owner="Codex", waiting_for="Human/Ops", status="open")]
                 if case == "blocker" else [])
     handoff = {"task_id": "prior", "from": "Antigravity", "to": "Codex", "status": "pending",
@@ -3083,6 +3085,84 @@ def test_unavailable_owner_with_hosted_proof_is_closed(sandbox, monkeypatch, tmp
         apply(state, current, card.receipt)
         api.sync_all(state, refresh_views=False)
     assert api.load_archived_snapshot("prior")["task"]["status"] == "done"
+
+
+def test_supervisor_verifies_a_bridge_card_without_config_environment(sandbox, monkeypatch, tmp_path):
+    seen = []
+
+    def registered(api_, live):
+        seen.append(live)
+        raise ValueError("bridge check reached")
+
+    card = paused_card(sandbox, monkeypatch, tmp_path,
+                       prepare=lambda task: task.update(dev_bridge={"packet_id": "p"}))
+    monkeypatch.delenv("PANTHEON_LIVE_SUPERVISOR_CONFIG")
+    monkeypatch.setattr(closeout.plan, "_registered_dev_repos", registered)
+    assert not card.cycle()
+    assert seen == [card.config]
+
+
+def test_admitted_bridge_card_verifies_with_supervisor_config_only(sandbox, monkeypatch):
+    task = admitted_task(monkeypatch)
+    sandbox(task)
+    live = json.loads(Path(os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"]).read_text())
+    monkeypatch.delenv("PANTHEON_LIVE_SUPERVISOR_CONFIG")
+    with pytest.raises(KeyError, match="PANTHEON_LIVE_SUPERVISOR_CONFIG"):
+        closeout._unreserved(api, task, owner_unavailable=True)
+    closeout._unreserved(api, task, owner_unavailable=True, live=live)
+
+
+def test_supervisor_reads_approvals_from_its_configured_log(sandbox, monkeypatch, tmp_path):
+    card = paused_card(sandbox, monkeypatch, tmp_path)
+    events = list(api._activity_events_across_sources(api.LOG_FILE))
+    configured = tmp_path / "configured-activity.jsonl"
+    read = []
+
+    def history(path, **kwargs):
+        read.append(path)
+        return iter(events if path == configured else [])
+
+    monkeypatch.setattr(api, "_activity_events_across_sources", history)
+    card.config["paths"]["activity_log"] = str(configured)
+    assert card.cycle()
+    assert read == [configured]
+
+
+@pytest.mark.parametrize("extra,closes", [(None, True), ("operator", False)])
+def test_unavailable_owner_with_hosted_proof_never_wedges(
+        sandbox, monkeypatch, tmp_path, extra, closes):
+    def pending(task):
+        task["completion_tracks"]["functional"] = {"status": "pending"}
+        if extra:
+            task["completion_tracks"][extra] = {"status": "pending"}
+
+    card = paused_card(sandbox, monkeypatch, tmp_path, hosted_proven=True, prepare=pending)
+    before = store.load_snapshot(card.journal)
+    assert card.cycle() is closes
+    if not closes:
+        assert store.load_snapshot(card.journal) == before
+        return
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert current["completion_tracks"]["functional"]["status"] == "done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    assert api.load_archived_snapshot("prior")["task"]["status"] == "done"
+
+
+@pytest.mark.parametrize("missing", [None, ""])
+@pytest.mark.parametrize("field", ["owner", "head_sha", "merge_commit_sha"])
+def test_unavailable_marker_requires_every_identity(field, missing):
+    task = dict(owner="Codex", review_binding={"head_sha": "a"},
+                integration_receipt={"head_sha": "a", "merge_commit_sha": "c"},
+                unavailable_owner_closeout=dict(owner="Codex", head_sha="a", merge_commit_sha="c"))
+    assert closeout.unavailable_owner_marker(task)
+    records = [task["unavailable_owner_closeout"]] + {
+        "owner": [task], "head_sha": [task["review_binding"], task["integration_receipt"]],
+        "merge_commit_sha": [task["integration_receipt"]]}[field]
+    for record in records:
+        record[field] = missing
+    assert not closeout.unavailable_owner_marker(task)
 
 
 @pytest.mark.parametrize("case", [

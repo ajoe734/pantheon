@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 
+from common import config_path
 from rewrite import dev_plan as plan
 from rewrite.dev_plan import _require
 
@@ -12,10 +13,14 @@ UNAVAILABLE_OWNER = "unavailable_owner_closeout"
 def unavailable_owner_marker(task):
     record, binding, receipt = (task.get(k) for k in
                                 (UNAVAILABLE_OWNER, "review_binding", "integration_receipt"))
-    return (all(isinstance(v, dict) for v in (record, binding, receipt))
-            and record.get("owner") == task.get("owner")
-            and record.get("head_sha") == binding.get("head_sha") == receipt.get("head_sha")
-            and record.get("merge_commit_sha") == receipt.get("merge_commit_sha"))
+    if not all(isinstance(v, dict) for v in (record, binding, receipt)):
+        return False
+    # Every identity must be present: absent values must never match each other.
+    identities = ((record.get("owner"), task.get("owner")),
+                  (record.get("head_sha"), binding.get("head_sha")),
+                  (record.get("head_sha"), receipt.get("head_sha")),
+                  (record.get("merge_commit_sha"), receipt.get("merge_commit_sha")))
+    return all(isinstance(a, str) and a and a == b for a, b in identities)
 
 
 def _hosted_proven(task):
@@ -36,7 +41,7 @@ def route(task):
         return "reconcile_merged_done"
 
 
-def _unreserved(api, task, *, owner_unavailable=False):
+def _unreserved(api, task, *, owner_unavailable=False, live=None):
     allow = {"review_file", "review_binding", "delivery_binding", "github_review_bridge",
              "integration_receipt", "merge_sha", "review_evidence", "artifact_conflict_guard"}
     if owner_unavailable:
@@ -54,7 +59,8 @@ def _unreserved(api, task, *, owner_unavailable=False):
              and not str(task.get("gate_status", "")).startswith("pending_human"),
              "reserved work, hold or outstanding review")
     if "dev_bridge" in task:
-        plan._verify_bridge(api, task)
+        # The supervisor passes its config: its environment names no config file.
+        plan._verify_bridge(api, task, live=live)
 
 
 def ordinary(api, task, command):
@@ -138,11 +144,11 @@ def prepare(api, task, command, read_deployment=None):
     return result
 
 
-def _approval_history(api, task):
+def _approval_history(api, task, log_path=None):
     api._github_review_bridge_module()
     import task_review_merge_gate as gate
     approval = gate.load_approval_record(task["id"], events=[
-        e for e in api._activity_events_across_sources(api.LOG_FILE, source="Dev closeout")
+        e for e in api._activity_events_across_sources(log_path or api.LOG_FILE, source="Dev closeout")
         if e.get("task_id") == task["id"]])
     _require(not approval.is_operator_acceptance and not approval.revoked
              and not gate.integration_resume_error(task, approval), "invalid approval history")
@@ -165,15 +171,15 @@ def verify_unavailable_closeout(api, live, task, root):
     """Slow git and GitHub proof of the landed, independently approved head. No writes."""
     _require(awaits_unavailable_owner(task) and not task.get("waiting_for"),
              "not an approved closeout awaiting its owner")
-    _unreserved(api, task, owner_unavailable=True)
+    _unreserved(api, task, owner_unavailable=True, live=live)
     plan._validate_landed_source(api, live, task)
     _require(task.get("github_review_bridge", {}).get("decision") == "approve",
              "independent approval tag required")
     _verify_git(api, task, task["integration_receipt"], root)
-    _approval_history(api, task)
+    _approval_history(api, task, config_path(live, "activity_log"))
 
 
-def enter_acceptance(api, state, task, reason):
+def enter_acceptance(api, live, state, task, reason):
     """Under the task lock, hand a verified card to acceptance without reassigning it.
 
     Delivery, approval, owner and reviewer stay as they are. An unproven hosted
@@ -183,7 +189,11 @@ def enter_acceptance(api, state, task, reason):
     key, owner = task["id"], task["owner"]
     _require(awaits_unavailable_owner(task) and not task.get("waiting_for")
              and not api.has_terminal_fact(state, key), "closeout changed")
-    _unreserved(api, task, owner_unavailable=True)
+    _unreserved(api, task, owner_unavailable=True, live=live)
+    # The closeout needs every track done, and only these two are settled here.
+    _require(not _hosted_proven(task) or all(
+        t.get("status") == "done" for name, t in task["completion_tracks"].items()
+        if name != "functional"), "unfinished completion track")
     _require(not any(b["task_id"] == key and b["status"] != "resolved"
                      for b in state.get("blockers", []))
              and _finalize_only_handoffs(state, task), "outstanding handoff or blocker")
@@ -191,14 +201,14 @@ def enter_acceptance(api, state, task, reason):
     task[UNAVAILABLE_OWNER] = dict(owner=owner, head_sha=task["review_binding"]["head_sha"],
                                    merge_commit_sha=merge, reason=reason, recorded_at=now)
     task["last_update"] = now
-    if _hosted_proven(task):
-        task["next"] = (f"{owner} unavailable ({reason}). Hosted evidence is recorded; "
-                        "Orchestrator closes the landed delivery.")
-        return task["next"]
     tracks = task.setdefault("completion_tracks", {})
     if tracks.get("functional", {}).get("status") != "done":
         tracks["functional"] = dict(status="done", evidence=[task["review_file"], "merge:" + merge],
                                     updated_at=now, updated_by="Orchestrator")
+    if _hosted_proven(task):
+        task["next"] = (f"{owner} unavailable ({reason}). Hosted evidence is recorded; "
+                        "Orchestrator closes the landed delivery.")
+        return task["next"]
     tracks["hosted"] = dict(tracks.get("hosted", {}), status="external_wait",
                             updated_at=now, updated_by="Orchestrator")
     message = (f"Landed {merge} with independent approval; {owner} unavailable ({reason}). "

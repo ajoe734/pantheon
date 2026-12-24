@@ -12219,7 +12219,7 @@ def reconcile_unavailable_approved_closeouts(
                     or api.task_mutation_cas_digest(current) != digest
                 ):
                     continue
-                message = rewrite_dev_closeout.enter_acceptance(api, fresh, current, reason)
+                message = rewrite_dev_closeout.enter_acceptance(api, config, fresh, current, reason)
                 timestamp = utc_now()
                 event = {
                     "event_id": "unavailable-owner-closeout-"
