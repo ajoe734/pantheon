@@ -1,0 +1,48 @@
+{
+  "task_id": "SOURCE-RETENTION-PINS-WIRED-20261224-DEV",
+  "development_for": "SOURCE-RETENTION-PINS-WIRED-20261224",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_on": "2026-12-24",
+  "base": "origin/dev 62a79033a2f1666d4145974c98796da2c54d3047",
+  "compared_with": "read only: original branch head 9e5bae2239c06f0a85833a1254ee9d572c9cfb04 (PR 9222) and the review reopen of head a276ced3a4",
+  "proof_level": "functional only (local tests and compose config). No deploy, VM or SSH access.",
+  "change": {
+    "docker-compose.yml": "source-ingest MARKET_SNAPSHOT_STORE=${MARKET_SNAPSHOT_STORE:-dual}, with the same three lines and comment as the original branch",
+    "not_brought_over": "pin mounts, SOURCE_INGEST_PIN_EVIDENCE_PATHS, the retention switches and all retention or pin source code"
+  },
+  "health": {
+    "keys": [
+      "market_snapshot_store",
+      "latest_market_snapshot_journal.store_mode",
+      "latest_market_snapshot_journal.snapshot_current.mismatch_count"
+    ],
+    "note": "mismatch_count is nested under snapshot_current, which exists only in dual and sqlite mode. The counter is in memory and restarts at 0 on a service restart. If SQLite stats are unreadable the block carries state and reason and no mismatch_count, which must not be read as 0."
+  },
+  "rollback": "MARKET_SNAPSHOT_STORE=journal and recreate source-ingest; no data conversion. The test deletes the SQLite files before reading in journal mode.",
+  "other_reader": "scripts/deploy_nonprod_vm.sh load_monitored_close_snapshots reads SQLite when the container flag is dual; unchanged here, hosted behaviour not verified.",
+  "snapshot_database": {
+    "method": "local measurement in dual mode: 7 live daily snapshots built with the _record row shape of test_snapshot_current_record_store over 60 trade days; 17572 universe transitions simulated as symbols added in batches of 500 and withdrawn",
+    "at_7_live": {"live_bytes": 24544, "db_bytes": 29184, "shm_bytes": 32768, "wal_bytes_at_rest": 0, "journal_bytes": 5740050, "mismatch_count": 0},
+    "after_5_more_daily_rewrites": {"live_bytes": 24578, "db_bytes": 29184, "db_growth_bytes": 0, "mismatch_count": 0},
+    "after_17572_add_and_withdraw": {"live_records": 7, "live_bytes": 24578, "db_bytes": 29184, "db_growth_bytes": 0, "mismatch_count": 0},
+    "limits": "Growth is per live key, not per day: each key holds one record with a bounded window. Peak size during a batch was not sampled; only sizes after the writes returned.",
+    "differs_from_original_evidence": "PR 9222 evidence records 6656 bytes at 7 live records; its row shape is not the one measured here."
+  },
+  "runtime_budget": {
+    "new_persistent_writer": "latest_market_snapshots.jsonl.current.sqlite3 starts being written on dev; already registered in the storage manifest",
+    "cadence": "with every snapshot journal write",
+    "retention": "one row per live key; withdrawn keys are deleted and pages reclaimed by incremental vacuum"
+  },
+  "manifest_sync_required": false,
+  "verification": {
+    "new_tests": "python -m pytest -q services/source_ingestion/tests/test_snapshot_dual_compose.py: 3 passed",
+    "snapshot_store_subset": "same file plus test_snapshot_current_record_store.py with -k 'dual or health or mode or rollback or journal_is_complete or compose': 22 passed, 20 deselected",
+    "storage_manifest": "python3 scripts/check_storage_manifest.py: passed, no failures; compose_path discovered 83",
+    "compose_contracts": "69 passed: scripts/test_check_storage_manifest.py, test_current_l12_compose_wiring.py, test_paper_runtime_topology_contract.py, test_persona_tool_mcp_runtime_compose_contract.py, test_persona_cycle_owner_ports_compose_contract.py, test_source_ingest_scheduler_health_compose_contract.py, test_compose_memory_limits.py, test_tw_official_reconcile_after_collector.py, tests/integration/test_product_functional_compose_contract.py",
+    "compose_config": "docker compose --profile '*' config resolves MARKET_SNAPSHOT_STORE to dual, and to journal when the host variable is journal",
+    "pre_existing_advisory_failure": "test_repository_readers_are_covered_by_build_input_inventory fails on drift already on dev; no listed reader is in this task's files"
+  },
+  "existing_tests_changed": "none",
+  "return_to_original_task": "After merge, task/SOURCE-RETENTION-PINS-WIRED-20261224 syncs dev and keeps one copy of MARKET_SNAPSHOT_STORE. 0 mismatches after deploy and the 5 trade day comparison remain with the original task."
+}

@@ -1,0 +1,49 @@
+{
+  "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-3",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_commit": "2f16ed411e8ade06415d56f1741a75225aec8420",
+  "code_commit": "d59a1ef5b4798ba3534033c3dfc338d00a825429",
+  "scope": "Source and tests only. No deployment, no hosted data read or write, no approval created or signed, no Registry or Governance change.",
+  "reproduction": {
+    "state": "Unchanged registration.py, test client switched to the real RegistryService rules (in-memory store).",
+    "command": "python -m pytest -q services/research/tests/test_regime_research_route.py services/research/regime/tests/test_registration.py",
+    "result": "6 failed, 12 passed",
+    "observed": "The route run with a validated medium volatility model ended with outcome registry_rejected. Registry raised: Caller-supplied approver is retired; use a Governance decision reference."
+  },
+  "change": "register_regime_model stops after draft -> candidate. A paper model that passed validation with enough history records reason pending_governance_approval. The caller-supplied approver path and its assertions are removed.",
+  "verification": {
+    "command": "python -m pytest -q services/research/tests/test_regime_research_route.py services/research/regime services/registry/test_paper_scope_registry.py",
+    "exit_code": 0,
+    "passed": 107,
+    "environment": "Temporary venv with requirements.txt, services/research/runtime-requirements.txt, services/registry/requirements.txt, pytest, httpx. PR CI and independent review are not asserted here."
+  },
+  "approval_decision": {
+    "authorized_model_artifact_flow_found": false,
+    "checked": [
+      "The dev paper gate verifies only strategy_spec and execution_bundle candidates (services/governance/paper_approval_scope.py). Its scope was not extended.",
+      "Research holds no flow that proposes, looks up or consumes a decision for a regime model entry.",
+      "Registry approval needs a decided, unexpired Governance decision with target_type registry_entry, target_id registry_id, target_version and candidate_digest matching the entry, plus command_key and the caller's expected state, version and updated_at."
+    ],
+    "missing_flow": "Submit a decision request for each passing model candidate, have it reviewed and decided by an authorized principal, then advance the entry referencing that decision_id with the base state, version, updated_at and a command_key.",
+    "responsible": {
+      "policy": "Human/Ops decides whether an operator approves regime models by hand or whether a new, explicit grant lets an automated gate decide model_artifact candidates.",
+      "implementation": "A separately authorized task for the Governance owner (grant and candidate verification, if any) and the Research owner (submit, read and consume the decision)."
+    }
+  },
+  "consequences": [
+    "No regime model reaches approved until that flow exists. Fit runs report approved=[] with outcome_reason candidates_only.",
+    "The schedule therefore refits after 30 days (candidates only), not 182 days."
+  ],
+  "writers": {
+    "manifest_sync_required": false,
+    "reason": "No new or changed writer, job or store. The existing registry.entries writer creates at most 6 model_artifact entries per fit run; a passing model no longer cuts the run short. storage-manifest.json is untouched."
+  },
+  "follow_ups_outside_this_task": [
+    "acceptance/regime_hosted.py (from DEV-2) requires approved models with approver regime-validation-gate and approval_decision_id regime-validation:<artifact>. Current Registry rules cannot produce either, so that offline check cannot pass on real captures. It does not import registration.py, so its tests are not affected by this change. It needs updating once the approval flow is decided.",
+    "Observed with the real Registry rules: registering an identical fit again under a different source_run_id returns a 409 divergent idempotent replay, which ends the run as registry_rejected. This predates the change. It applies only when the training data is unchanged between runs.",
+    "The comment above _REGIME_FIT_ADAPTER in services/research/main.py still says passing models are approved for paper. main.py is outside this task's artifacts."
+  ],
+  "hand_back": "Return to REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115. After deployment, collect from the daily cycle: a regime_classifier_fit run with outcome regime_fit_completed, all axis and horizon entries present, and candidate model_artifact entries with pending_governance_approval where validation passed. Criteria there that require approved models remain unmet."
+}
