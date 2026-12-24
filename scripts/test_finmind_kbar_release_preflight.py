@@ -3586,6 +3586,118 @@ def test_no_further_session_is_queued_once_the_owner_does_not_run_one(tmp_path, 
     assert _by_day(receipt)["2026-12-24"] == ("skipped", "not_attempted_after:kbar_not_run")
 
 
+def _enqueue_without_running(world: _CatchUpWorld, day: str) -> None:
+    """A job an earlier refresh queued while the owner was cooling and therefore never claimed."""
+    real_request = world.client.request
+
+    def request(method, path, **kw):
+        if path.endswith("/run-scheduled"):
+            return SimpleNamespace(status_code=200, content=json.dumps(
+                {"ran": [], "failed": [], "skipped": ["tw-finmind-kbar-1m"]}).encode())
+        return real_request(method, path, **kw)
+
+    with mock.patch.object(world.client, "request", request):
+        assert world.run(day)["status"] == "skipped"
+
+
+def test_repeated_failure_waits_the_receipt_backoff_and_leaves_nothing_queued(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    runtime = sys.modules["services.source_ingestion.main"].runtime
+    runtime.FRONTIER_BACKOFF_SECONDS = 3
+    monkeypatch.setenv("SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS", "3")
+    world.fail = {(s, "2026-12-28"): FinMindFetchError("boom") for s in _CATCH_UP_SYMBOLS}
+    # the first refresh has no time for the late session, so nothing succeeds and the failure stays counted
+    first = world.run("2026-12-28", timeout="30")
+    assert _by_day(first)["2026-12-24"] == ("skipped", "run_timeout_budget"), first
+    time.sleep(4)  # the first 3s cooldown is over; the same failure again doubles it to 6s
+    waits: list[float] = []
+    real_sleep = time.sleep
+    monkeypatch.setattr(time, "sleep", lambda s: (waits.append(s), real_sleep(s)))
+    receipt = world.run("2026-12-28")
+
+    assert [w for w in waits if w >= 1] == [8.0], (waits, receipt)
+    assert _by_day(receipt)["2026-12-24"][0] == "fetched", receipt
+    assert world.store.symbol_day_status("0050", "2026-12-24") == "accepted"
+    assert [i for i in runtime.store.list_frontier() if i.status in {"queued", "retry", "running"}] == []
+
+
+def test_older_queued_job_is_run_and_the_newest_session_still_runs_in_this_refresh(tmp_path, monkeypatch):
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    _enqueue_without_running(world, "2026-12-24")
+    receipt = world.run("2026-12-28")
+
+    assert receipt["status"] == "completed", receipt
+    assert world.calls == [(s, d) for d in ("2026-12-24", "2026-12-28") for s in _CATCH_UP_SYMBOLS]
+    assert _by_day(receipt)["2026-12-28"][0] == "fetched"
+    assert _by_day(receipt)["2026-12-24"] == ("fetched", "ran_from_earlier_queued_job")
+
+
+def test_claimed_older_session_is_never_reported_as_the_requested_one(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    _enqueue_without_running(world, "2026-12-24")
+    world.fail = {(s, "2026-12-24"): FinMindFetchError("boom") for s in _CATCH_UP_SYMBOLS}
+    receipt = world.run("2026-12-28")
+
+    assert receipt["status"] == "failed" and receipt["reason"] == "claimed_session_mismatch", receipt
+    assert _by_day(receipt)["2026-12-28"] == ("failed", "claimed_session_mismatch")
+    assert _by_day(receipt)["2026-12-24"] == ("skipped", "not_attempted_after:claimed_session_mismatch")
+    assert {d for _, d in world.calls} == {"2026-12-24"}
+
+
+@pytest.mark.parametrize("crosses_while", ["planned_wait", "oversleep"])
+def test_cooldown_wait_never_crosses_into_the_broker_window(tmp_path, monkeypatch, crosses_while):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    world.fail = {("0050", "2026-12-28"): FinMindFetchError("boom")}
+    waits: list[float] = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        world.now = datetime(2026, 12, 28, 11, 6, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    if crosses_while == "planned_wait":  # 11:04:59 plus the 3s cooldown passes 11:05
+        world.now = datetime(2026, 12, 28, 11, 4, 59, tzinfo=timezone.utc)
+    receipt = world.run("2026-12-28")
+
+    assert _by_day(receipt)["2026-12-24"] == ("skipped", "broker_window_imminent"), receipt
+    assert {d for _, d in world.calls} == {"2026-12-28"}
+    assert bool([w for w in waits if w >= 1]) == (crosses_while == "oversleep")
+
+
+def test_late_session_with_an_official_row_reconciles_at_its_real_time(tmp_path, monkeypatch):
+    from services.source_ingestion.intraday_reconcile import read_reconciled_rows
+    from services.source_ingestion.tests.test_intraday_volume_basis import _closing_report_line, _write_jsonl
+
+    world = _CatchUpWorld(tmp_path, monkeypatch)
+    day = "2026-12-24"
+    official_root = tmp_path / "data" / "market_data_store"
+    lines = []
+    for symbol in _CATCH_UP_SYMBOLS:
+        body = {"symbol": symbol, "symbol_canonical": f"{symbol}.TWSE", "date": day, "market": "TWSE",
+                "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+                "volume": 271 * 5 * 1000, "available_time": f"{day}T06:30:00Z"}
+        lines.append({"metadata": {"body": json.dumps(body)}})
+        # sessions from 2026-12-15 take their volume basis from the same-day close capture
+        lines.append(_closing_report_line(symbol, day, h=101.0, c=100.0, volume_shares=271 * 5 * 1000,
+                                          collector_capture_time=f"{day}T06:40:00Z"))
+    _write_jsonl(official_root, day, lines)
+    receipt = world.run("2026-12-28")
+
+    assert receipt["status"] == "completed", receipt
+    assert _by_day(receipt)[day] == ("fetched", "reconciled")
+    for symbol in _CATCH_UP_SYMBOLS:
+        rows = read_reconciled_rows(world.store, symbol, day)
+        assert len(rows) == 271
+        assert {r["fetched_at"] for r in rows} == {"2026-12-28T10:50:00Z"}
+        assert {r["bar_availability_ts"] for r in rows} == {"2026-12-28T10:50:00Z"}
+
+
 @pytest.mark.parametrize("exec_fails", [False, True])
 def test_shell_passes_live_store_plan_from_the_api_container_to_the_run(tmp_path, exec_fails):
     """The deploy function itself, with a docker that runs the real helper against a real store."""

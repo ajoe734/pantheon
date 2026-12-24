@@ -65,9 +65,14 @@ RECON_KEY = "persona_source_reconciliation"
 conn.setdefault("metadata", {})[RECON_KEY] = {"managed_by": "persona_source_provisioning_reconciler"}
 # A late session starts only while the one bounded run timeout still has room for it.
 LATE_SESSION_MIN_SECONDS = 60.0
-# After a failed run the owner cools the whole connector (even a forced run) for this long. Scheduling
-# into the cooldown would leave a queued job that the next refresh claims ahead of its newest session.
+# After a failed run the owner cools the whole connector (even a forced run), longer on each repeat of
+# the same failure. Scheduling into the cooldown would leave a queued job that the next refresh claims
+# ahead of its newest session. The failed run's receipt states the backoff; this is the fallback.
 COOLDOWN_SECONDS = float(os.environ.get("SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS") or "60") + 2.0
+# Older queued jobs one session may run first before its own job is claimed.
+QUEUED_JOB_DRAIN_LIMIT = 5
+# Sessions an earlier queued job fetched during this run.
+drained_days = set()
 started = time.monotonic()
 # Failures that no other session of this run can get past.
 STOP_MARKERS = (("FinMindQuotaError", "provider_402_quota_stop"), ("402", "provider_402_quota_stop"),
@@ -96,10 +101,37 @@ def plan_sessions():
         return [], f"plan_invalid:{type(exc).__name__}", []
 
 
-def broker_window_imminent():
+def broker_window_imminent(wait=0.0):
+    """True when now, or any moment of the next ``wait`` seconds, is inside a broker window."""
     now = time.gmtime()
-    minutes = now.tm_hour * 60 + now.tm_min
-    return any(w - 25 <= minutes < w for w in (11 * 60 + 30, 13 * 60 + 30))
+    minutes = now.tm_hour * 60 + now.tm_min + now.tm_sec / 60
+    return any(minutes < w and minutes + wait / 60 >= w - 25 for w in (11 * 60 + 30, 13 * 60 + 30))
+
+
+def mine(ran, key):
+    return [r for r in (ran.get(key) or []) if isinstance(r, dict) and r.get("connector_id") in (None, cid)]
+
+
+def claimed_days(ran):
+    """Session dates of the queued jobs a run-scheduled answer actually claimed."""
+    jobs = [((r.get("frontier") or {}).get("job_parameters") or {}) for key in ("ran", "failed") for r in mine(ran, key)]
+    return [str(job["run_date"])[:10] for job in jobs if job.get("run_date")]
+
+
+def cooldown_seconds(items):
+    repeats = [(((i.get("receipt") or {}).get("typed_failure") or {}).get("failure_repeat") or {}) for i in items]
+    backoffs = [float(r["backoff_seconds"]) + 2.0 for r in repeats if r.get("backoff_seconds") is not None]
+    return max(backoffs, default=COOLDOWN_SECONDS)
+
+
+def stop_reason_in(text):
+    return next((reason for marker, reason in STOP_MARKERS if marker in text), None)
+
+
+def error_text(items):
+    # Match the error strings when there are any: ids in the full dump may contain "402".
+    errors = "; ".join(str(i.get("error")) for i in items if i.get("error"))
+    return errors, errors or json.dumps(items, default=str)
 
 
 def run_session(day, wanted, limit):
@@ -114,8 +146,23 @@ def run_session(day, wanted, limit):
         if not enqueued:
             reasons = [str(s.get("reason")) for s in (sched.get("skipped") or []) if isinstance(s, dict) and s.get("connector_id") == cid]
             return {"status": "skipped", "reason": ",".join(reasons) or "kbar_not_enqueued", "requests_made": 0}
-        ran = call("/api/source-ingest/run-scheduled", method="POST", limit=limit, payload={
-            "max_concurrency": 1, "force_connector_ids": [cid], "exclusive_connector_ids": [cid]})
+        deadline = time.monotonic() + limit
+        older = []
+        while True:
+            ran = call("/api/source-ingest/run-scheduled", method="POST",
+                       limit=max(1.0, deadline - time.monotonic()), payload={
+                           "max_concurrency": 1, "force_connector_ids": [cid], "exclusive_connector_ids": [cid]})
+            claimed = claimed_days(ran)
+            if not claimed or day in claimed:
+                break
+            # The owner claims its oldest queued job first, so one left by an earlier run went ahead of ours.
+            older += claimed
+            if mine(ran, "failed"):
+                break
+            drained_days.update(claimed)
+            if (len(older) >= QUEUED_JOB_DRAIN_LIMIT or broker_window_imminent()
+                    or deadline - time.monotonic() < LATE_SESSION_MIN_SECONDS):
+                break
         try:
             final = call(f"/api/source-ingest/connectors/{cid}")
         except Exception:  # noqa: BLE001
@@ -126,22 +173,27 @@ def run_session(day, wanted, limit):
                 "reason": "provider_402_quota_stop" if exc.code == 402 else f"http_{exc.code}"}
     except Exception as exc:  # noqa: BLE001 - non-blocking: every error is a receipt
         return {"status": "failed", "reason": f"kbar_run_error:{type(exc).__name__}", "stop": True}
-    bad = [f for f in (ran.get("failed") or []) if isinstance(f, dict) and f.get("connector_id") in (None, cid)]
+    bad = mine(ran, "failed")
     bad += [r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid
             and (r.get("error") or str(r.get("status") or r.get("outcome") or "").lower() in {"failed", "error", "dlq"})]
+    ran_mine = [r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid]
     intraday = ((final.get("state") or {}).get("intraday_outcome") or {}) if isinstance(final, dict) else {}
+    seen = claimed_days(ran) or ([str(intraday.get("session_date") or day)] if ran_mine else [])
+    if day not in seen and (seen or older):
+        # Our own job is still queued: never report another session's run as this one.
+        stop = stop_reason_in(error_text(bad)[1]) if bad else None
+        return {"status": "failed", "reason": stop or "claimed_session_mismatch", "stop": bool(stop),
+                "cooldown": cooldown_seconds(bad) if bad else 0.0, "left_queued": True,
+                "detail": f"requested {day}, owner ran {','.join(older or seen)}"[:300]}
     if str(intraday.get("session_date") or day) != day:
         intraday = {}
     istatus = str(intraday.get("status") or "")
     if bad:
-        text = json.dumps(bad, default=str)
-        errors = "; ".join(str(i.get("error")) for i in bad if isinstance(i, dict) and i.get("error"))
-        detail = (errors + " | " if errors else "") + text
-        # Match the error strings when there are any: ids in the full dump may contain "402".
-        marked = (errors or text) + str(intraday.get("error_type") or "")
-        stop = next((reason for marker, reason in STOP_MARKERS if marker in marked), None)
-        return dict(status="failed", reason=stop or "kbar_run_failed", stop=bool(stop), detail=detail[:300])
-    ran_mine = [r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid]
+        errors, marked = error_text(bad)
+        detail = (errors + " | " if errors else "") + json.dumps(bad, default=str)
+        stop = stop_reason_in(marked + str(intraday.get("error_type") or ""))
+        return dict(status="failed", reason=stop or "kbar_run_failed", stop=bool(stop), detail=detail[:300],
+                    cooldown=cooldown_seconds(bad))
     if not ran_mine:
         reasons = [str(s.get("reason")) for s in (ran.get("skipped") or []) if isinstance(s, dict) and s.get("connector_id") == cid]
         return {"status": "skipped", "reason": ",".join(reasons) or "kbar_not_run", "requests_made": 0,
@@ -150,7 +202,7 @@ def run_session(day, wanted, limit):
         ireason = str(intraday.get("reason") or "")
         detail = (ireason + " | " if ireason else "") + json.dumps(intraday, default=str)
         return {"status": "failed", "reason": "kbar_intraday_outcome_failed", "detail": detail[:300],
-                "intraday_status": istatus}
+                "intraday_status": istatus, "cooldown": COOLDOWN_SECONDS}
     return {"status": "completed", "enqueued": len(enqueued), "ran": len(ran_mine),
             "intraday_status": istatus or None, "backfill": intraday.get("backfill") or {}}
 
@@ -206,12 +258,16 @@ sessions = [session_entry(run_date, symbols, newest)]
 stop_reason = newest.get("reason") if newest.get("stop") or newest.get("reason") == "provider_402_quota_stop" else None
 late_failed = False
 # A session the owner did not run stays queued; scheduling more would stack jobs ahead of tomorrow's.
-halted = f"not_attempted_after:{newest['reason']}" if newest["status"] == "skipped" else None
-cooling = newest["status"] == "failed"
+def owner_left_queued(result):
+    return result["status"] == "skipped" or result.get("left_queued")
+
+
+halted = f"not_attempted_after:{newest['reason']}" if owner_left_queued(newest) else None
+cooldown = newest.get("cooldown", COOLDOWN_SECONDS) if newest["status"] == "failed" else 0.0
 for day, wanted in late:
     remaining = timeout - (time.monotonic() - started)
-    blocked = stop_reason or halted or ("broker_window_imminent" if broker_window_imminent() else None)
-    wait = COOLDOWN_SECONDS if cooling else 0.0
+    wait = cooldown
+    blocked = stop_reason or halted or ("broker_window_imminent" if broker_window_imminent(wait) else None)
     if not blocked and remaining - wait < max(LATE_SESSION_MIN_SECONDS, longest):
         blocked = "run_timeout_budget"
     if blocked:
@@ -220,16 +276,24 @@ for day, wanted in late:
         continue
     if wait:
         time.sleep(wait)
+        cooldown = 0.0
+        if broker_window_imminent():
+            sessions.append({"session_date": day, "result": "skipped", "reason": "broker_window_imminent",
+                             "symbols": len(wanted), "requests": 0})
+            continue
     began = time.monotonic()
     result = run_session(day, wanted, remaining - wait)
-    cooling = result["status"] == "failed"
+    cooldown = result.get("cooldown", COOLDOWN_SECONDS) if result["status"] == "failed" else 0.0
     longest = max(longest, time.monotonic() - began)
     sessions.append(session_entry(day, wanted, result))
     late_failed = late_failed or result["status"] == "failed"
-    if result["status"] == "skipped":
+    if owner_left_queued(result):
         halted = f"not_attempted_after:{result['reason']}"
     if result.get("stop") or result.get("reason") == "provider_402_quota_stop":
         stop_reason = result["reason"]
+for item in sessions:
+    if item["session_date"] in drained_days and item["reason"] == "already_stored":
+        item.update(result="fetched", reason="ran_from_earlier_queued_job", requests=None)
 sessions += [{"session_date": day, "result": "skipped", "reason": "already_stored", "symbols": 0, "requests": 0}
              for day in stored_days]
 sessions.sort(key=lambda item: item["session_date"], reverse=True)
