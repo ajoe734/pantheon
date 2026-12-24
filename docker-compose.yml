@@ -365,6 +365,9 @@ services:
       SOURCE_INGEST_CONTROLLER_TOKEN_FILE: /data/source-ingest/controller_token
       # Stored-snapshot projection shared with completed ingest; paper reads via Source API.
       SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH: /data/source-ingest/latest_market_snapshots.jsonl
+      # Snapshot store (design 4.2 S1). The dev value is dual: the journal is still written, SQLite is written
+      # beside it, and reads come from SQLite and are compared with the journal. MARKET_SNAPSHOT_STORE=journal falls back with no data step.
+      MARKET_SNAPSHOT_STORE: ${MARKET_SNAPSHOT_STORE:-dual}
       # Shared queue with strategy-distillation-worker for normalized SourceRecord commits.
       DISTILLATION_JOB_QUEUE_PATH: /data/source-ingest/distill_job_queue.jsonl
       STRATEGY_SPEC_SEED_STORE_PATH: /data/source-ingest/distill_seeds.jsonl
