@@ -249,6 +249,7 @@ class StrategyCandidate:
     execution_route: str | None = None
     execution_mode_hint: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    declared_strategy_families: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -738,6 +739,7 @@ class PersonaStrategyDiscoveryService:
                 "candidate_license_scope": candidate.license_scope,
                 "candidate_execution_mode_hint": candidate.execution_mode_hint,
                 "negative_memory_match": candidate.metadata.get("negative_memory_match"),
+                "declared_strategy_families": list(candidate.declared_strategy_families),
             },
         )
 
@@ -793,6 +795,16 @@ def _candidate_from_seed(seed: StrategySpecSeed | Mapping[str, Any]) -> Strategy
             raw.get("hypothesis"),
         ]
     )
+    declared_families = _declared_families(
+        [
+            metadata.get("strategy_family"),
+            metadata.get("strategy_families"),
+            metadata.get("family"),
+            raw.get("strategy_family"),
+            raw.get("strategy_families"),
+            raw.get("family"),
+        ]
+    )
     return StrategyCandidate(
         matched_object_type="strategy_spec_seed",
         matched_object_id=str(raw.get("seed_id") or ""),
@@ -824,6 +836,7 @@ def _candidate_from_seed(seed: StrategySpecSeed | Mapping[str, Any]) -> Strategy
         execution_route=_optional_text(metadata.get("execution_route") or lineage.get("execution_route")),
         execution_mode_hint=_optional_text(metadata.get("execution_mode_hint")),
         metadata=metadata,
+        declared_strategy_families=declared_families,
     )
 
 
@@ -873,6 +886,16 @@ def _candidate_from_strategy_spec(spec: Mapping[str, Any]) -> StrategyCandidate:
                 ["research_discovery", "rapid_eval_request"],
             ]
         )
+    )
+    declared_families = _declared_families(
+        [
+            metadata.get("strategy_family"),
+            metadata.get("strategy_families"),
+            metadata.get("family"),
+            raw.get("strategy_family"),
+            raw.get("strategy_families"),
+            raw.get("family"),
+        ]
     )
     return StrategyCandidate(
         matched_object_type="strategy_spec",
@@ -924,6 +947,7 @@ def _candidate_from_strategy_spec(spec: Mapping[str, Any]) -> StrategyCandidate:
         execution_route=_optional_text(metadata.get("execution_route")),
         execution_mode_hint=_optional_text(execution_profile.get("execution_mode_hint")),
         metadata=metadata,
+        declared_strategy_families=declared_families,
     )
 
 
@@ -1258,6 +1282,33 @@ def _truthy(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return str(value or "").strip().lower() in {"1", "true", "yes", "on", "allow", "allowed"}
+
+
+def _declared_family_strings(value: Any) -> list[str]:
+    if value in (None, "", [], ()):
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if "," in text:
+            return [part.strip() for part in text.split(",") if part.strip()]
+        return [text]
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        strings: list[str] = []
+        for item in value:
+            strings.extend(_declared_family_strings(item))
+        return strings
+    return []
+
+
+def _declared_families(values: Any) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for value in _declared_family_strings(values):
+        normalized = _normalize_token(value)
+        if normalized:
+            tokens.append(normalized)
+    return _unique_strings(tokens)
 
 
 def _stable_tokens(values: Any) -> tuple[str, ...]:
