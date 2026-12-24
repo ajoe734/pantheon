@@ -5,7 +5,7 @@
   "reviewer": "Claude2",
   "branch": "task/RESEARCH-RUNS-LEGACY-PARENT-OWNER-20261224",
   "base_ref": "origin/dev",
-  "base_commit": "c5375e9652eccd16ae65c2b9010a04f3fcd4a071",
+  "base_commit": "17d60528d498c16e3cacfcfe4da64309b2dcfd48",
   "register_class": "RC2 WP2.1 in docs/operations/problem-register.md (row \"WP2.1 instance 2026-12-24\" and owner-totals row of 2026-12-22)",
   "delivery_state": "source_review_pending",
   "delivery_truth": {
@@ -138,24 +138,37 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_research_owner_totals.py services/research/tests/test_regime_research_route.py",
       "exit_code": 0,
-      "summary": "68 passed, 843 warnings in 83.59s (0:01:23)"
+      "summary": "68 passed, 843 warnings in 126.10s (0:02:06)"
     }
   ],
   "hosted_acceptance_criterion": "Deferred to operator acceptance after deploy (no VM/SSH access in this task): GET /bff/research-tasks?view=research returns rows with meta.surfaces.research_demands.status == \"ok\" and probe:mgmt-strategy-meeting-research-readable passes.",
   "ci_return_triage": {
     "pr_number": 9226,
-    "prior_head": "70bfd47126e80f15da65e68ef44629a63a353012",
-    "failed_run_id": 51495512933,
-    "failed_job_id": 159144357110,
-    "failed_job_name": "Research suite",
-    "aggregate_failed_job_id": 159161116733,
-    "aggregate_failed_job_name": "Service suites",
-    "failed_test": "services/research/tests/test_regime_research_route.py::test_three_personas_create_one_run_and_not_due_writes_nothing",
-    "root_cause": "Pre-existing concurrency race outside task scope: _wait() in services/research/tests/test_regime_research_route.py returns as soon as store.get_run(run_id)[\"status\"] becomes \"completed\", while _finish_run() (services/research/main.py:4629-4631) calls store.put_run(run) before store.append_event(events[-1]). Under parallel pytest -n 4 load, _store_snapshot(module) observed research_events.jsonl before run_completed (revt-20261224-002) was appended. Unrelated to _tenant_runs.",
-    "resolution": "Merged current origin/dev (c5375e9652eccd16ae65c2b9010a04f3fcd4a071) onto PR #9226 without rebasing or force-pushing, kept the production diff minimal on _tenant_runs, re-verified test_research_orchestrator_http_service.py, test_research_owner_totals.py, and test_regime_research_route.py locally, and recorded the pre-existing _finish_run()/_wait() race as a residual finding for coordinator registration."
+    "prior_head": "48af7bccf934c3857203de827fcd1e4d202e971d",
+    "failed_run_id": 51503820351,
+    "failed_job_id": 159181540710,
+    "failed_job_name": "Service suites (postgres)",
+    "failed_job_window_utc": "2026-12-24T04:38:54Z to 2026-12-24T04:39:12Z",
+    "root_cause": "Transient CI infrastructure rate limit unrelated to task code: Initialize containers (2026-12-24T04:38:55Z to 04:39:10Z) failed pulling public.ecr.aws/docker/library/postgres:16-alpine with 'Error response from daemon: toomanyrequests: Data limit exceeded' across 3 retries, causing GitHub Actions to skip checkout/setup-python/install steps and fail with '/usr/bin/python3: No module named pytest'. On the exact same head 48af7bccf9, Research suite (job 159181540862, 04:30:05Z to 04:43:18Z), Service suites (misc), Service suites (runtime), Service suites (heavy installs), Commit trailers, Runtime mirror guard, Test inventory guard, Python packaging provision, and Pantheon canonical review gate all succeeded. Concurrent Branch CI Gate runs 51508156065 and 51504798476 passed Service suites (postgres).",
+    "resolution": "Merged current origin/dev (17d60528d498c16e3cacfcfe4da64309b2dcfd48) onto PR #9226 without rebasing or force-pushing, kept the production diff minimal on _tenant_runs (origin/dev did not touch services/research/), re-verified test_research_orchestrator_http_service.py, test_research_owner_totals.py, and test_regime_research_route.py locally (68 passed, exit 0), and recorded the ECR Public CI pull rate limit as a residual finding for coordinator registration."
   },
+  "prior_ci_return_triage": [
+    {
+      "pr_number": 9226,
+      "prior_head": "70bfd47126e80f15da65e68ef44629a63a353012",
+      "failed_run_id": 51495512933,
+      "failed_job_id": 159144357110,
+      "failed_job_name": "Research suite",
+      "aggregate_failed_job_id": 159161116733,
+      "aggregate_failed_job_name": "Service suites",
+      "failed_test": "services/research/tests/test_regime_research_route.py::test_three_personas_create_one_run_and_not_due_writes_nothing",
+      "root_cause": "Pre-existing concurrency race outside task scope: _wait() in services/research/tests/test_regime_research_route.py returns as soon as store.get_run(run_id)[\"status\"] becomes \"completed\", while _finish_run() (services/research/main.py:4629-4631) calls store.put_run(run) before store.append_event(events[-1]). Under parallel pytest -n 4 load, _store_snapshot(module) observed research_events.jsonl before run_completed (revt-20261224-002) was appended. Unrelated to _tenant_runs.",
+      "resolution": "Merged current origin/dev (c5375e9652eccd16ae65c2b9010a04f3fcd4a071) onto PR #9226 without rebasing or force-pushing, kept the production diff minimal on _tenant_runs, re-verified test_research_orchestrator_http_service.py, test_research_owner_totals.py, and test_regime_research_route.py locally, and recorded the pre-existing _finish_run()/_wait() race as a residual finding for coordinator registration."
+    }
+  ],
   "residual_findings": [
-    "Owner export builder side remains open and is owned by follow-up task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 (per Coordinator Decision 2026-12-24T02:48Z): scripts/build_research_alpha_owner_export.py, scripts/test_build_research_alpha_owner_export.py, and inherited _OwnerCheck.verify() in scripts/verify_research_alpha_owner_reads.py:365 (which unconditionally requires run['task_id'] in tasks and raises runs[i].unknown_task when an unstamped parent is excluded).",
-    "Pre-existing concurrency race (outside task scope, unrelated to _tenant_runs): services/research/main.py:4629-4631 (_finish_run calls store.put_run(run) before store.append_event(events[-1])) vs services/research/tests/test_regime_research_route.py::_wait (returns as soon as run['status'] == 'completed'). Under parallel pytest -n 4 load in Research suite run 51495512933 job 159144357110, test_three_personas_create_one_run_and_not_due_writes_nothing captured research_events.jsonl before run_completed (revt-20261224-002) was appended. Needs a register class and separate fix task."
+    "Owner export builder side remains open and is owned by follow-up task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224 (per Coordinator Decision 2026-12-24T02:48Z). Note: sub-task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224-DEV (PR #9231) landed on origin/dev at 17d60528d498c16e3cacfcfe4da64309b2dcfd48; three-way comparison and hosted acceptance remain on parent task RESEARCH-OWNER-EXPORT-LEGACY-PARENT-20261224.",
+    "Pre-existing concurrency race (outside task scope, unrelated to _tenant_runs): services/research/main.py:4629-4631 (_finish_run calls store.put_run(run) before store.append_event(events[-1])) vs services/research/tests/test_regime_research_route.py::_wait (returns as soon as run['status'] == 'completed'). Under parallel pytest -n 4 load in Research suite run 51495512933 job 159144357110, test_three_personas_create_one_run_and_not_due_writes_nothing captured research_events.jsonl before run_completed (revt-20261224-002) was appended. Needs a register class and separate fix task.",
+    "CI infrastructure defect (outside task scope, unrelated to _tenant_runs): .github/workflows/branch-ci.yml:712 (Service suites (postgres)) pulls public.ecr.aws/docker/library/postgres:16-alpine unauthenticated from GitHub-hosted Azure runners and hits 'toomanyrequests: Data limit exceeded' (observed in Branch CI Gate run 51503820351, job 159181540710 at 2026-12-24T04:38:57Z to 04:39:10Z), causing false-red Service suites (postgres) checks and auto-integrator ci-red returns. Needs coordinator attachment to a register class or a new class."
   ]
 }
