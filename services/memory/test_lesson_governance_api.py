@@ -1968,9 +1968,10 @@ def _served(app):
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + 15
-    while not server.started:
-        assert time.monotonic() < deadline, "test server did not start"
+    while not server.started and time.monotonic() < deadline:
         time.sleep(0.01)
+    if not server.started:
+        pytest.fail("test server did not start")
     try:
         yield f"http://127.0.0.1:{port}"
     finally:

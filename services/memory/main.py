@@ -2204,7 +2204,8 @@ async def merge_trade_lesson(
         _authorize_lesson_action(effective_id, effective_roles, action="lesson.merge")
 
     candidate = _owned_lesson(candidate_id, tenant_id)
-    if persona_service and str(candidate.get("target_env") or "paper").strip().lower() != "paper":
+    paper = str(candidate.get("target_env") or "paper").strip().lower() == "paper"
+    if persona_service and not paper:
         _authorize_lesson_action(effective_id, effective_roles, action="lesson.merge")
 
     # Revalidate approved receipt at merge for sensitive changes or canary/live target_env
@@ -2238,13 +2239,11 @@ async def merge_trade_lesson(
                 phase="merge",
             )
 
-    # Same retrieval tags as the automatic paper path, from the journal owner's own episode records.
-    # An unreadable journal leaves the lesson endorsed (503/422); no tag is ever invented.
-    episodes = _supporting_episodes(candidate)
+    # A paper lesson gets the same retrieval tags as the automatic paper path, from the journal owner's own
+    # episode records. An unreadable journal leaves it endorsed (503/422); no tag is ever invented.
+    tags = episode_context_tags(candidate, _supporting_episodes(candidate)) if paper else []
     try:
-        updated = _governance_service().merge_to_memory(
-            candidate_id, _persona_store(), context_tags=episode_context_tags(candidate, episodes)
-        )
+        updated = _governance_service().merge_to_memory(candidate_id, _persona_store(), context_tags=tags)
     except TradeLessonCandidateError as exc:
         raise HTTPException(status_code=422, detail={"error": "merge_failed", "message": str(exc)}) from exc
     return updated
