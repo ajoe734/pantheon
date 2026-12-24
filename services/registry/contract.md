@@ -459,11 +459,19 @@ store's `evaluator_commit` / `evaluator_invalidate`). Paper scope only; no place
 
 | Route | Auth | Behavior |
 |---|---|---|
-| `POST /api/registry/regime/evaluate` `{session, market="TW", verify_inputs=false}` | existing registry write roles; `X-Tenant-Id` as for strategy specs | Idempotent per market, session and model set version. The first call after the session's governed index close is visible reads the governed rows, stores the shared measurement and one RegimeState per visible strategy spec; later calls return the stored result without reading data. `verify_inputs=true` re-reads the inputs; changed inputs mark the stored rows `invalidated` and store revision N+1. 409 `session_data_incomplete` / `no_regime_model` / `governed_store_unavailable`: nothing is stored. |
+| `POST /api/registry/regime/evaluate` `{session, market="TW", verify_inputs=false, latest_complete_session=false}` | existing registry write roles; `X-Tenant-Id` as for strategy specs | Idempotent per market, session and model set version. The first call after the session's governed index close is visible reads the governed rows, stores the shared measurement and one RegimeState per visible strategy spec; later calls return the stored result without reading data. `verify_inputs=true` re-reads the inputs; changed inputs mark the stored rows `invalidated` and store revision N+1. 409 `session_data_incomplete` / `no_regime_model` / `governed_store_unavailable`: nothing is stored. |
 | `GET /api/registry/regime/market-state/{market}/{session}` | registry read roles | Stored measurement from approved models; never computes. |
 | `GET /api/registry/regime/states?strategy_id&session&market` | registry read roles, tenant-scoped | Stored records from approved models; never computes. |
 | `GET /api/registry/regime/strategies/{strategy_id}/active` | registry read roles, tenant-scoped | The strategy's active record, 404 if none. |
 
+- `latest_complete_session=true` makes `session` the requested session. The route keeps only rows whose available
+  time is not after the request time and evaluates the latest session on or before the requested one whose TAIEX
+  close is visible (at the request time and for that session). The response adds `requested_session` and
+  `evaluated_session`; `session` and every stored row carry the evaluated session. When the evaluated session is
+  more than one trading session (governed calendar: weekends and holidays excluded) older than the requested one,
+  or no close is visible, the answer is 409 `session_data_incomplete` with both dates in the detail. Index close is
+  the only completeness test: inputs that arrive later the same day are recorded as unavailable in that state.
+  Without the field the route behaves as described above.
 - Models: the latest `model_artifact` per (axis, horizon) with `metadata.regime_classifier`, separately for `approved`
   (paper scope) and `candidate`. Records from candidate models are stored `proposed` and never served.
 - Record lifecycle: approved-model records are stored `validated`, then `active`; the previous active record of the

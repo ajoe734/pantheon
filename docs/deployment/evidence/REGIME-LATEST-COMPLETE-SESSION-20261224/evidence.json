@@ -1,0 +1,26 @@
+{
+  "task_id": "REGIME-LATEST-COMPLETE-SESSION-20261224",
+  "evidence_type": "functional",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "source_commit": "b66f9e7107e865b5148d7d6add44ac6f3e30f105",
+  "summary": "The registry resolves the latest session with a visible TAIEX close when the request sets latest_complete_session; the daily persona cycle opts in and reads that session's market state and active records.",
+  "verification": [
+    {"command": "python -m pytest -q services/registry/regime services/persona/test_persona_cycle_controller.py", "result": "258 passed, 1 skipped, 1 error (test venv lacked httpx)"},
+    {"command": "python -m pytest -q services/persona/test_persona_cycle_controller.py -k 'cron_dispatched_cycle_turn or latest_complete or another_session or repeated_evaluated' (after installing httpx)", "result": "4 passed, including the test that errored above"},
+    {"command": "python -m pytest -q services/registry/test_regime_evaluate_memory_bound.py", "result": "4 passed, 1 skipped"},
+    {"command": "is_trading_day('2026-12-25') in a venv holding only dependencies/locks/services-registry.txt", "result": "False; the governed holiday catalog loads with registry image dependencies"}
+  ],
+  "test_data": "Governed observation row shape with the hosted arrival times of 2026-12-23 (index and breadth 12:20Z, institutional flows 14:52Z, margin and futures chip 23:35Z), moved onto governed trading days; values are the synthetic fitted-model fixture, not hosted values.",
+  "changed_existing_assertions": [],
+  "behaviour_notes": [
+    "previous_macro now also considers a packet of the same evaluated session, so evaluating one session again never counts as a shift.",
+    "An active record whose window ends on another session than the evaluated one is not read by the cycle.",
+    "The resolved session must pass the request-time check and the existing per-session check; a close backfilled after its own day ends (UTC) is skipped in favour of the previous session, within the one-session limit.",
+    "Index close is the only completeness test. An opt-in request between 12:20Z and 23:35Z for the same day stores a state whose later inputs are recorded unavailable, and it is not recomputed unless verify_inputs is set. The 10:00Z cycle evaluates an earlier day and does not hit this.",
+    "The governed holiday catalog covers 2026-2027; outside it weekdays count as trading days, which refuses more and never less."
+  ],
+  "runtime_budget": {"stored_market_states": "at most one per session and model set, unchanged", "new_jobs": 0, "new_writers": 0},
+  "manifest_sync_required": false,
+  "hosted": {"status": "not_verified", "criterion": "After deploy and after a regime model exists, the daily packet carries orient.regime_state_ref for the evaluated session.", "verified_by": "later operator acceptance task"}
+}
