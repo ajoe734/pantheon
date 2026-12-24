@@ -480,7 +480,8 @@ def missing_input_datasets(store_root: str | Path) -> list[str]:
 def _normalized_rows(root: Path, dataset: str, *, line_contains: str | None = None) -> Iterable[dict[str, Any]]:
     from services.source_ingestion.market_data_storage import normalized_dataset_base
 
-    base = normalized_dataset_base(root, normalized_dataset_for(dataset))
+    dataset = normalized_dataset_for(dataset)
+    base = normalized_dataset_base(root, dataset)
     if not base.is_dir():
         return
     for path in sorted(base.rglob("*.jsonl*")):

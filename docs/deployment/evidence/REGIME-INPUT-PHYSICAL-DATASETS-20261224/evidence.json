@@ -3,7 +3,7 @@
   "evidence_type": "functional",
   "owner": "Antigravity2",
   "reviewer": "Claude2",
-  "base_commit": "b72ccaf26c1d94794d168859449c391928239c7b",
+  "base_commit": "6f3911820a30f6092276030464c078c4a81a9daf",
   "register_classes": [
     "RC3 WP3.1 (2026-12-22 tw_institutional_flow full copies; second reader at risk)",
     "WP2.2 (REGIME-DATA-HOSTED-ACCEPTANCE-20261114)"
@@ -156,7 +156,8 @@
   "verification": [
     {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/regime/tests/test_features.py services/registry/regime/tests/ services/registry/test_regime_evaluate_memory_bound.py services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py scripts/test_publish_index_t86_available_time_version.py", "result": "exit 0; 221 passed, 2 skipped, 1 warning in 314.24s"},
     {"command": "REGISTRY_STORE_BACKEND=memory .venv-pantheon/bin/python3 \"$TMPDIR/bench_hosted_scale.py\"", "result": "exit 0; loader=2.493 s (4848 obs), untimed evaluate=3.492 s (<20 s), tracemalloc evaluate=16.29 s, tracemalloc peak=8.85 MiB (<200 MiB), RSS delta=0 KiB, HTTP 200, macro available (2026-09, expansion), tw_macro_ndc=504 obs, flow/margin unopened/withheld"},
-    {"command": "python3 scripts/git/diff_budget.py --base origin/dev", "result": "exit 0; production +342/-44 (+298), test +1006/-3 (+1003), docs/evidence +201/-5 (+196)"}
+    {"command": "python3 scripts/git/diff_budget.py --base origin/dev", "result": "exit 0; production +342/-44 (+298), test +1006/-3 (+1003), docs/evidence +201/-5 (+196)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cleanup_market_run_files.py services/research/regime/tests/test_features.py services/research/regime/tests/test_registration.py services/research/tests/test_regime_research_route.py services/registry/regime/tests/ services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py scripts/test_publish_index_t86_available_time_version.py", "result": "exit 0; 317 passed, 1 skipped, 219 warnings in 959.13s (includes scripts/test_cleanup_market_run_files.py::test_known_readers_list_matches_the_code passing after restoring normalized_dataset_base(root, dataset) in features._normalized_rows)"}
   ],
   "residual_findings": [
     {
