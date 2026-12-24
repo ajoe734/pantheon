@@ -270,3 +270,20 @@ def test_failed_search_is_not_masked_by_a_later_completion(reason):
     assert {"no_completed_search": "missing"} in report["errors"]
     assert len(report["errors"]) == 2
     assert any(err.get("reason", "").endswith(reason) for err in report["errors"])
+
+
+def test_timing_probe_reports_the_evaluations_of_each_run(pair):
+    from scripts.probe_template_search_timing import audit as timing_audit
+
+    search, first, _, context = pair
+    search.run_budget = 3
+    context["templates"] = entries("qlib_alpha158:KMID", "qlib_alpha158:ROC5", "qlib_alpha158:RSV5")
+    record = result(search.run(first))
+    run = {"parameters": {"action_type": "template_search"}, "created_at": record["run_at"],
+           "template_search": record}
+    day = date.fromisoformat(record["run_at"][:10])
+    row, = timing_audit(day, {"r": run})["runs"]
+    assert (row["evaluations"], len(row["gate"]), row["reason"]) == (3, 3, "search_completed")
+    del record["templates_attempted"]
+    row, = timing_audit(day, {"r": run})["runs"]
+    assert row["evaluations"] == 3

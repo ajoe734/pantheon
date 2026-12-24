@@ -42,7 +42,14 @@ from services.source_ingestion.hypothesis_compiler import attach_default_market_
 from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
 
 FAMILY_TRIAL_BUDGET = 500
-RUN_BUDGET = 50
+# One search per open demand per day (TEMPLATE-SEARCH-RUN-BUDGET-20261224). A demand lives 30 days, about 21
+# trading days, and there are 171 registered templates: at 1 evaluation a day it reaches 21 of them, at 10 a day
+# 210, so all 171 are reachable in 18 trading days. Reused receipts take no evaluation and are not counted.
+RUN_BUDGET = 10
+# No further evaluation starts once this long has passed since the search began (set-up and registration
+# retries included). 10 evaluations at the 56 s measured for a 60x501 market are 560 s. An evaluation started
+# just before the limit still finishes well inside template_search_process.TIMEOUT_SECONDS (1200 s).
+RUN_TIME_BUDGET_SECONDS = 600.0
 # Hard guards on one template evaluation (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125, re-derived by
 # TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 after the screen replay parses and indexes each bar once):
 # 1. Template-search memory: cold bound covers the 563 MiB hosted-shape replay.
@@ -1196,7 +1203,8 @@ class TemplateDemandSearch:
                  memory_increment_bytes: int = SEARCH_COLD_BYTES,
                  cgroup_memory_max_path: Path = CGROUP_MEMORY_MAX_PATH,
                  statm_path: Path = PROC_STATM_PATH,
-                 service_statm_path: Path | None = None):
+                 service_statm_path: Path | None = None,
+                 clock=time.monotonic):
         if not 0 < family_budget <= FAMILY_TRIAL_BUDGET or not 0 < run_budget <= RUN_BUDGET:
             raise ValueError("invalid_template_search_budget")
         self.store, self.gate, self.context_loader = store, gate, context_loader
@@ -1218,8 +1226,10 @@ class TemplateDemandSearch:
         self.cgroup_memory_max_path = Path(cgroup_memory_max_path)
         self.statm_path = Path(statm_path)
         self.service_statm_path = service_statm_path
+        self.clock = clock
 
     def run(self, demand):
+        started = self.clock()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         with self.lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1233,10 +1243,11 @@ class TemplateDemandSearch:
             timestamp = self.store._now().astimezone(timezone.utc).isoformat()
             sources = _reusable_attempts(rows, demand, timestamp[:10])
             del rows  # retain only compact references while running a backtest
-            return self._run(demand, timestamp, sources)
+            return self._run(demand, timestamp, sources, started)
 
-    def _run(self, demand, timestamp, sources):
+    def _run(self, demand, timestamp, sources, started):
         from services.research.alpha_replication.admission import evaluate_template_candidate
+        from services.research.alpha_replication.revalidation_worker import release_free_memory
         from services.research.candidate_registration import TemplateProofCapturingGate
 
         previous = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
@@ -1369,6 +1380,13 @@ class TemplateDemandSearch:
                 if new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
                     break
+                if self.clock() - started >= RUN_TIME_BUDGET_SECONDS:
+                    record["reason"] = "run_time_budget_exhausted"
+                    break
+                if new_attempts:
+                    # Return the previous backtest's freed pages before the guard measures this process: with the
+                    # governed loader, 10 evaluations rest near 640 MiB without this and near 553 MiB with it.
+                    release_free_memory()
                 increment = self.memory_increment_bytes
                 rss = process_rss_bytes(self.statm_path)
                 if self.service_statm_path is not None:

@@ -4023,7 +4023,7 @@ def _run_template_search_body(request: dict, *, service_statm_path: Path | None)
 
     search = TemplateDemandSearch(store=_EndDayDemandStore(), gate=gate,
                                   context_loader=_context_loader, lock_path=data_dir / "template_search.lock",
-                                  registrar=registrar, run_budget=1, service_statm_path=service_statm_path)
+                                  registrar=registrar, service_statm_path=service_statm_path)
     as_of_token = _ACTIVE_TEMPLATE_SEARCH_AS_OF.set(run_as_of)
     try:
         search.run(demand)

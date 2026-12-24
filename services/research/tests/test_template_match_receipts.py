@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from services.research.template_demand_search import RUN_BUDGET
 from services.research.tests.test_template_demand_search import entries, setup_search
 
 pytestmark = pytest.mark.usefixtures("isolated_search_memory")
@@ -53,7 +54,7 @@ class Registrar:
         return {"status": "approved", "registry_id": artifact["artifact_id"], "approval_decision_id": "apv-1"}
 
 
-def build(tmp_path, *, gate=None, registrar=None, templates=(MOMENTUM, VOLUME), run_budget=50):
+def build(tmp_path, *, gate=None, registrar=None, templates=(MOMENTUM, VOLUME), run_budget=RUN_BUDGET):
     search, store, demand, _ = setup_search(tmp_path, gate=gate or FamilyGate(), run_budget=run_budget,
                                             templates=entries(*templates))
     search.registrar = registrar or Registrar()
