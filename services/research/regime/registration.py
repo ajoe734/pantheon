@@ -1,8 +1,12 @@
 """Register fitted regime models as registry ``model_artifact`` entries (design R6, R9).
 
-Lifecycle: a model is created as ``draft`` and moved to ``candidate``. It moves on to
-``approved`` (paper scope) only when its walk-forward validation passed and its training
-history met the minimum; otherwise it stays a candidate. Live scope is never requested here.
+Lifecycle: a model is created as ``draft`` and moved to ``candidate``, where it stays.
+Registry approves only against a verifiable Governance decision, and no authorized flow issues
+one for a model artifact, so research never asks for approval. A paper model that passed
+validation with enough training history is reported as pending that decision.
+
+A later run over unchanged training data reuses the entry it already registered. The create
+request names the run that made it, so sending it again would be a divergent replay.
 
 ``model_version`` is ``<method>@<library version>/<artifact id>`` (design R6), where the
 artifact id is derived from the model's content so the same fit always maps to the same id.
@@ -18,8 +22,8 @@ from services.research.regime.features import RegimeConfig
 from services.research.regime.models import JumpAxisModel, VolatilityModel
 from services.research.regime.validation import ValidationReport
 
-APPROVER = "regime-validation-gate"
 SCOPE = "paper"
+PENDING_APPROVAL = "pending_governance_approval"
 
 
 class RegistryClient(Protocol):
@@ -28,6 +32,10 @@ class RegistryClient(Protocol):
     def create_entry(self, payload: Mapping[str, Any], *, idempotency_key: str) -> Mapping[str, Any]: ...
 
     def advance(self, registry_id: str, body: Mapping[str, Any]) -> Mapping[str, Any]: ...
+
+    def list_entries(self, strategy_id: str) -> Sequence[Mapping[str, Any]]:
+        """This tenant's entries of one strategy family."""
+        ...
 
 
 @dataclass
@@ -67,15 +75,25 @@ def _semver(model_fingerprint: str) -> str:
     return f"1.{n % 100000}.{(n // 100000) % 100000}"
 
 
+def _same_fit(entry: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+    """Whether ``entry`` already holds everything ``payload`` would register, apart from the run."""
+    sent = json.loads(json.dumps(payload))  # compare what the owner received
+    keys = ("artifact_type", "strategy_id", "version", "checksum", "storage_ref", "evaluation_summary")
+    stored = entry.get("metadata") or {}
+    return (all(entry.get(k) == sent[k] for k in keys)
+            and (entry.get("lineage") or {}).get("source_dataset_refs") == sent["lineage"]["source_dataset_refs"]
+            and all(k in stored and stored[k] == v for k, v in sent["metadata"].items()))
+
+
 def register_regime_model(
     client: RegistryClient, model: VolatilityModel | JumpAxisModel, report: ValidationReport, *,
     input_refs: Sequence[str], config: RegimeConfig | None = None, market: str = "TW",
     source_run_id: str | None = None, storage_path: str = "", market_scope: str = SCOPE,
 ) -> RegisteredModel:
-    """Create the entry as draft, move it to candidate, and approve it for paper only on a pass.
+    """Create the entry as draft and move it to candidate; approval is left to Governance.
 
-    A failed registry call raises; the caller fails the request closed. No approval is attempted
-    unless ``report.passed`` and the model was trained on at least ``min_training_sessions``.
+    An entry already holding the same fit keeps its lineage and state; only a leftover draft is
+    moved on. A failed registry call raises; the caller fails the request closed.
     """
     config = config or RegimeConfig()
     artifact_id = artifact_id_for(model, market)
@@ -85,7 +103,7 @@ def register_regime_model(
     lineage: dict[str, Any] = {"source_dataset_refs": sorted(set(input_refs))}
     if source_run_id:
         lineage["source_run_ids"] = [source_run_id]
-    entry = client.create_entry({
+    payload = {
         "artifact_type": "model_artifact",
         "strategy_id": strategy_family_for(model, market),
         "version": _semver(model.fingerprint()),
@@ -104,24 +122,26 @@ def register_regime_model(
             "scope": market_scope, "model": model.to_dict(), "no_language_model": True,
             "input_refs": sorted(set(input_refs)),
         },
-    }, idempotency_key=f"regime-model:{artifact_id}")
-    registry_id = str(entry.get("entry", entry).get("registry_id") or entry.get("registry_id") or "")
+    }
+    entry = next((e for e in client.list_entries(payload["strategy_id"]) if _same_fit(e, payload)), None)
+    if entry is None:
+        created = client.create_entry(payload, idempotency_key=f"regime-model:{artifact_id}")
+        registry_id = str(created.get("entry", created).get("registry_id") or created.get("registry_id") or "")
+        state = "draft"
+    else:
+        registry_id, state = str(entry.get("registry_id") or ""), str(entry.get("artifact_state") or "")
     if not registry_id:
         raise ValueError("registry_entry_without_id")
-    state = "draft"
-    entry = client.advance(registry_id, {"target_state": "candidate", "expected_artifact_state": "draft",
-                                         "command_key": f"{artifact_id}:candidate"})
-    state = str((entry.get("entry", entry)).get("artifact_state") or "candidate")
+    if state == "draft":
+        advanced = client.advance(registry_id, {"target_state": "candidate", "expected_artifact_state": "draft",
+                                                "command_key": f"{artifact_id}:candidate"})
+        state = str((advanced.get("entry", advanced)).get("artifact_state") or "candidate")
     reason = report.reason
     enough_history = model.train_sessions >= config.min_training_sessions
-    if report.passed and enough_history and market_scope == SCOPE:
-        entry = client.advance(registry_id, {
-            "target_state": "approved", "expected_artifact_state": "candidate", "approver": APPROVER,
-            "approval_decision_id": f"regime-validation:{artifact_id}", "command_key": f"{artifact_id}:approved"})
-        state = str((entry.get("entry", entry)).get("artifact_state") or "approved")
-        reason = "approved_for_paper"
-    elif not enough_history:
+    if not enough_history:
         reason = f"insufficient_training_history:{model.train_sessions}<{config.min_training_sessions}"
+    elif report.passed and market_scope == SCOPE and state == "candidate":
+        reason = PENDING_APPROVAL
     return RegisteredModel(axis=getattr(model, "axis", "volatility"), horizon=model.horizon, model_version=version,
                            artifact_id=artifact_id, registry_id=registry_id, artifact_state=state, reason=reason)
 
@@ -142,7 +162,7 @@ def run_regime_research(
 
     Fail-closed by construction: an axis whose inputs are missing is reported ``unavailable``
     with the reason and fits nothing; with too little history a model may be fitted but is only
-    registered as a candidate; nothing is approved unless validation passed. The macro axis is a
+    registered as a candidate; every registered model stays a candidate. The macro axis is a
     rule set (no fitted model) and is reported from the NDC series. No language model is used.
     """
     from services.research.regime.features import BUILDERS, PROPOSALS, build_macro_inputs

@@ -862,8 +862,8 @@
    "bound_status": "unreviewed",
    "cap": "none verified in code",
    "cleanup": "none found by the static inventory",
-   "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name); regime_classifier_fit (daily persona cycle, POST /api/research/regime-models/fit; DEV-FIX-337A13588D85AA49): 2 lines per queued run, at most 1 run per tenant, market and UTC day; 0 writes on replay or not_due. Next due: 1 day after unavailable, failed or canceled, 30 days after candidates only, 182 days after an approved model. On dev 2f16ed411e the Registry refuses the research approval (caller-supplied approver, HTTP 400), so a fit with a model that passes validation ends registry_rejected and is due again the next day",
+   "growth_per_day": "regime fit only, measured: 2 lines per run, 542 B unavailable, 581 B registry_rejected, 647-845 B completed; at most one run per tenant and day. Other writers unmeasured: no hosted measurement yet (RC3 WP3.3). Script: docs/deployment/evidence/DEV-FIX-337A13588D85AA49/evidence.json",
    "kind": "jsonl",
    "name": "research_events.jsonl",
    "owner": "research",
@@ -6213,8 +6213,8 @@
    "bound_status": "unreviewed",
    "cap": "none verified in code",
    "cleanup": "none found by the static inventory",
-   "growth_driver": "owner-store or SQL table rows written by the owner service",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; regime_classifier_fit (daily persona cycle, POST /api/research/regime-models/fit; DEV-FIX-337A13588D85AA49): one model_artifact row per fitted axis, at most 1 run per tenant, market and UTC day; 0 writes on replay or not_due. Next due: 1 day after unavailable, failed or canceled, 30 days after candidates only, 182 days after an approved model. On dev 2f16ed411e the Registry refuses the research approval (caller-supplied approver, HTTP 400), so a fit with a model that passes validation ends registry_rejected and is due again the next day",
+   "growth_per_day": "regime fit only: at most 6 rows per run (3 axes x 2 horizons) of about 7.3-9.1 KB payload each (measured, memory store, without indexes or command receipts), so under 55 KB per tenant and day. Current dev stops at the first refused approval (measured 1 row, 9054 B index only, 7311 B all series) and can add rows again the next day. Rows are never pruned. Other writers unmeasured: no hosted measurement yet (RC3 WP3.3). Script: docs/deployment/evidence/DEV-FIX-337A13588D85AA49/evidence.json",
    "kind": "schema_table",
    "name": "registry.entries",
    "owner": "schema:registry",
@@ -6815,6 +6815,134 @@
     "file": "services/source_ingestion/research_store/publish.py",
     "contains": "ORDER BY seen ASC LIMIT"
    }
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/alpha_replication_queue.jsonl",
+   "owner": "compose:research-orchestrator",
+   "growth_driver": "existing file written by alpha_replication/queue.py; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/alpha_revalidation_loop_records.json",
+   "owner": "compose:alpha-replication-worker",
+   "growth_driver": "existing file written by alpha_replication/revalidation_worker.py; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/backtest_runs.json",
+   "owner": "compose:research-orchestrator",
+   "growth_driver": "existing file written by the research service and the revalidation worker; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/replication_admissions.jsonl",
+   "owner": "compose:research-orchestrator",
+   "growth_driver": "existing file written by alpha_replication/admission.py; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/*.member-books.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler (legacy per binding books); source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/member-books/*.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/paper-account-*.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/rb-*.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
@@ -8248,11 +8376,11 @@
     "file": "services/research/store.py"
    },
    "bound_status": "bounded",
-   "cadence": "Event-driven, one rewrite per research task create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer",
+   "cadence": "Event-driven, one rewrite per research task create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer; regime_classifier_fit (daily persona cycle, POST /api/research/regime-models/fit; DEV-FIX-337A13588D85AA49): one task row per queued run, at most 1 run per tenant, market and UTC day; 0 writes on replay or not_due. Next due: 1 day after unavailable, failed or canceled, 30 days after candidates only, 182 days after an approved model. On dev 2f16ed411e the Registry refuses the research approval (caller-supplied approver, HTTP 400), so a fit with a model that passes validation ends registry_rejected and is due again the next day",
    "cap": "At most 5000 task records (env RESEARCH_STORE_MAX_TASKS); non-terminal tasks/runs are never pruned",
    "cleanup": "_put_record calls prune_record_map, which drops the oldest terminal (or status-less) records beyond the cap, ordered by updated/completed/created time then id",
    "count_at_hosted_scale": "One file plus one transient .tmp sibling; at most RESEARCH_STORE_MAX_TASKS (default 5000) records",
-   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net",
+   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net; regime fit adds at most one 605 B row per tenant and day",
    "kind": "owner_json_store",
    "name": "research_tasks.json",
    "owner": "research",
@@ -8260,7 +8388,7 @@
     "services/research/store.py"
    ],
    "register_class": "RC3",
-   "size": "about 2 KB per task; file at cap about 10 MB",
+   "size": "other research flows about 2 KB per task (earlier estimate, not re-measured); regime_classifier_fit task row 605 B measured on disk; 5000 x 605 + 2 = 3025002 B at the cap if every row were a regime task, about 10 MB at 2 KB per task. Script: docs/deployment/evidence/DEV-FIX-337A13588D85AA49/evidence.json",
    "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
    "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)"
   },
@@ -8270,11 +8398,11 @@
     "file": "services/research/store.py"
    },
    "bound_status": "bounded",
-   "cadence": "Event-driven, one rewrite per research run create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer",
+   "cadence": "Event-driven, one rewrite per research run create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer; regime_classifier_fit (daily persona cycle, POST /api/research/regime-models/fit; DEV-FIX-337A13588D85AA49): at most 1 run per tenant, market and UTC day; 0 writes on replay or not_due. Next due: 1 day after unavailable, failed or canceled, 30 days after candidates only, 182 days after an approved model. On dev 2f16ed411e the Registry refuses the research approval (caller-supplied approver, HTTP 400), so a fit with a model that passes validation ends registry_rejected and is due again the next day",
    "cap": "At most 5000 run records (env RESEARCH_STORE_MAX_RUNS); non-terminal tasks/runs are never pruned",
    "cleanup": "_put_record calls prune_record_map, which drops the oldest terminal (or status-less) records beyond the cap, ordered by updated/completed/created time then id",
    "count_at_hosted_scale": "One file plus one transient .tmp sibling; at most RESEARCH_STORE_MAX_RUNS (default 5000) records",
-   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net",
+   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net; regime fit adds at most one row per tenant and day: 1717 B unavailable, 1795 B registry_rejected (dev 2f16ed411e); a completed fit adds 32916-62489 B once per 30 or 182 days",
    "kind": "owner_json_store",
    "name": "research_runs.json",
    "owner": "research",
@@ -8282,7 +8410,7 @@
     "services/research/store.py"
    ],
    "register_class": "RC3",
-   "size": "about 2 KB per run; file at cap about 10 MB",
+   "size": "other research flows about 2 KB per run (earlier estimate, not re-measured). regime_classifier_fit rows measured on disk (indent=2): 1717 B unavailable, 1795 B registry_rejected, 32916 B completed with 2 of 7 axes fitted (index only), 62489 B completed with 6 of 7 (all series, synthetic). File of N equal rows = N x row + 2 B; at the 5000 cap: 5000 x 1795 + 2 = 8975002 B (current dev when a model passes validation), 5000 x 62489 + 2 = 312445002 B (if every row were the largest completed fit), and the .tmp sibling doubles it during a rewrite. The cap counts records, not bytes. Script: docs/deployment/evidence/DEV-FIX-337A13588D85AA49/evidence.json",
    "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
    "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)"
   },

@@ -365,6 +365,17 @@ services:
       SOURCE_INGEST_CONTROLLER_TOKEN_FILE: /data/source-ingest/controller_token
       # Stored-snapshot projection shared with completed ingest; paper reads via Source API.
       SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH: /data/source-ingest/latest_market_snapshots.jsonl
+      # Snapshot store (design 4.2 S1). The dev value is dual: the journal is still written, SQLite is written
+      # beside it, and reads come from SQLite and are compared with the journal. MARKET_SNAPSHOT_STORE=journal falls back with no data step.
+      MARKET_SNAPSHOT_STORE: ${MARKET_SNAPSHOT_STORE:-dual}
+      # Evidence that can reference an ingest run or a trade date (read only mounts below). Entries: file,
+      # file name pattern, or !pattern to leave names out. Missing or unreadable evidence blocks every deletion.
+      SOURCE_INGEST_PIN_EVIDENCE_PATHS: >-
+        ${SOURCE_INGEST_PIN_EVIDENCE_PATHS:-/data/research-orchestrator/alpha-replication/backtest_runs.json:/data/research-orchestrator/alpha-replication/replication_admissions.jsonl:/data/research-orchestrator/alpha-replication/alpha_replication_queue.jsonl:/data/research-orchestrator/alpha-replication/alpha_revalidation_loop_records.json:/data/runtime/paper-performance/paper-account-*.json:/data/runtime/paper-performance/rb-*.json:/data/runtime/paper-performance/member-books/*.json:/data/runtime/paper-performance/*.member-books.json:!*.lifecycle-outbox.json}
+      # Both deletion switches stay off: the sweeper only reports, and 0 keeps every ingest receipt (a resolved
+      # pin source would otherwise start dropping receipts older than 30 days). Enforcing is an operator decision.
+      SOURCE_INGEST_RETENTION_SWEEP_MODE: dry_run
+      SOURCE_INGEST_RECEIPT_RETENTION_DAYS: "0"
       # Shared queue with strategy-distillation-worker for normalized SourceRecord commits.
       DISTILLATION_JOB_QUEUE_PATH: /data/source-ingest/distill_job_queue.jsonl
       STRATEGY_SPEC_SEED_STORE_PATH: /data/source-ingest/distill_seeds.jsonl
@@ -408,6 +419,7 @@ services:
     volumes:
       - source-ingest-data:/data/source-ingest
       - runtime-data:/data/runtime:ro
+      - research-orchestrator-data:/data/research-orchestrator:ro
     ports:
       - "${SOURCE_INGEST_PORT:-18097}:8097"
     depends_on:

@@ -1,7 +1,9 @@
-"""Registry model_artifact registration: draft -> candidate, approved for paper only on a pass."""
+"""Registry model_artifact registration: draft -> candidate, under the real Registry rules."""
 from __future__ import annotations
 
 import pytest
+
+from services.registry.split_api import RegistryConflictError, RegistryError
 
 from services.research.regime import features as F
 from services.research.regime import models as M
@@ -18,14 +20,14 @@ def _fit(config):
     return inputs, model, report
 
 
-def test_passing_model_is_registered_draft_candidate_approved_with_versioned_name():
+def test_passing_model_stays_candidate_pending_governance_approval_with_versioned_name():
     config = small_config(max_switches_per_year=40.0)
     inputs, model, report = _fit(config)
     assert report.passed, report.reason
     client = FakeRegistry()
     registered = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config)
-    assert [c[:2] for c in client.calls] == [("create", "draft"), ("advance", "candidate"), ("advance", "approved")]
-    assert registered.artifact_state == "approved" and registered.reason == "approved_for_paper"
+    assert [c[:2] for c in client.calls] == [("create", "draft"), ("advance", "candidate")]
+    assert registered.artifact_state == "candidate" and registered.reason == R.PENDING_APPROVAL
     method, rest = registered.model_version.split("@")
     lib_version, artifact_id = rest.split("/")
     assert method == "markov_switching" and lib_version == "0.15.0"
@@ -34,7 +36,19 @@ def test_passing_model_is_registered_draft_candidate_approved_with_versioned_nam
     assert entry["artifact_type"] == "model_artifact"
     assert entry["metadata"]["scope"] == "paper" and entry["metadata"]["no_language_model"] is True
     assert entry["lineage"]["source_dataset_refs"] and entry["evaluation_summary"]["validation"]["passed"] is True
-    assert client.calls[-1][2] == R.APPROVER
+    assert entry["artifact_state"] == "candidate" and not entry.get("approver")
+
+
+def test_registry_refuses_a_caller_supplied_approval():
+    config = small_config(max_switches_per_year=40.0)
+    inputs, model, report = _fit(config)
+    client = FakeRegistry()
+    registered = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config)
+    with pytest.raises(RegistryError, match="Caller-supplied approver is retired"):
+        client.advance(registered.registry_id, {
+            "target_state": "approved", "expected_artifact_state": "candidate", "approver": "regime-validation-gate",
+            "approval_decision_id": "regime-validation:x", "command_key": "x:approved"})
+    assert client.entries[registered.registry_id]["artifact_state"] == "candidate"
 
 
 def test_failed_validation_stays_candidate():
@@ -55,11 +69,11 @@ def test_less_than_minimum_training_history_stays_candidate_even_if_gates_would_
     registered = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config)
     assert registered.artifact_state == "candidate"
     assert registered.reason.startswith("insufficient_training_history:")
-    # Even a forced pass flag cannot approve a model trained on too little history.
+    # A forced pass flag does not make a model trained on too little history pending approval.
     report.passed = True
     client2 = FakeRegistry()
     assert R.register_regime_model(client2, model, report, input_refs=inputs.input_refs,
-                                   config=config).artifact_state == "candidate"
+                                   config=config).reason.startswith("insufficient_training_history:")
 
 
 def test_same_fit_gets_the_same_artifact_id_and_idempotency_key():
@@ -72,6 +86,68 @@ def test_same_fit_gets_the_same_artifact_id_and_idempotency_key():
     assert a.calls[0][2] == b.calls[0][2] == f"regime-model:{R.artifact_id_for(model)}"
 
 
+def test_identical_fit_under_another_run_reuses_the_entry_unchanged():
+    config = small_config(max_switches_per_year=40.0)
+    inputs, model, report = _fit(config)
+    client = FakeRegistry()
+    first = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                    source_run_id="rrun-1")
+    before = client.entries
+    again = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                    source_run_id="rrun-2")
+    assert again == first
+    assert client.entries == before and len(before) == 1
+    assert before[first.registry_id]["lineage"]["source_run_ids"] == ["rrun-1"]
+
+
+def test_leftover_draft_is_advanced_and_an_approved_entry_is_left_approved():
+    config = small_config(max_switches_per_year=40.0)
+    inputs, model, report = _fit(config)
+
+    class Interrupted(FakeRegistry):
+        def advance(self, registry_id, body):
+            raise ConnectionError("lost")
+
+    client = Interrupted()
+    with pytest.raises(ConnectionError):
+        R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                source_run_id="rrun-1")
+    client.__class__ = FakeRegistry
+    resumed = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                      source_run_id="rrun-2")
+    assert resumed.artifact_state == "candidate" and resumed.reason == R.PENDING_APPROVAL
+    assert client.entries[resumed.registry_id]["lineage"]["source_run_ids"] == ["rrun-1"]
+
+    stored = client.service.store.get(resumed.registry_id)
+    listed = {**stored.to_dict(), "artifact_state": "approved"}
+    client.list_entries = lambda strategy_id: [listed]
+    writes = len(client.calls)
+    again = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                    source_run_id="rrun-3")
+    assert again.artifact_state == "approved" and again.reason == report.reason
+    assert len(client.calls) == writes
+
+
+@pytest.mark.parametrize("change", ["report", "input_refs", "scope"])
+def test_same_fit_with_different_content_is_still_a_conflict(change):
+    config = small_config(max_switches_per_year=40.0)
+    inputs, model, report = _fit(config)
+    client = FakeRegistry()
+    R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config, source_run_id="rrun-1")
+    before = client.entries
+    refs, scope = list(inputs.input_refs), "paper"
+    if change == "report":
+        report.metrics = {**report.metrics, "changed": 1}
+    elif change == "input_refs":
+        refs.append("feature://other")
+    else:
+        scope = "live"
+    with pytest.raises(RegistryConflictError):
+        R.register_regime_model(client, model, report, input_refs=refs, config=config, market_scope=scope,
+                                source_run_id="rrun-2")
+    assert client.entries == before
+
+
 def test_run_regime_research_registers_every_available_axis_and_reports_the_rest():
     config = small_config(max_switches_per_year=40.0, jump_penalty_grid=(30.0,), refit_sessions=200)
     no_chip, _, _ = synthetic_observations(1700, seed=7, with_chip=False)
@@ -79,11 +155,11 @@ def test_run_regime_research_registers_every_available_axis_and_reports_the_rest
     out = R.run_regime_research(no_chip, decision_time=DECISION_TIME, client=client, config=config,
                                 horizons=("short",), source_run_id="rrun-test")
     by_axis = {r["axis"]: r for r in out["axes"]}
-    assert by_axis["volatility"]["registration"]["status"] in ("candidate", "approved")
-    assert by_axis["trend"]["registration"]["status"] in ("candidate", "approved")
+    assert by_axis["volatility"]["registration"]["status"] == "candidate"
+    assert by_axis["trend"]["registration"]["status"] == "candidate"
     assert by_axis["risk_appetite"]["status"] == "unavailable" and "inputs_missing" in by_axis["risk_appetite"]["reason"]
     assert by_axis["macro"]["status"] == "available" and by_axis["macro"]["method"] == "rule_based"
-    assert out["paper_only"] and out["no_language_model"] and out["proposals"]
+    assert out["paper_only"] and out["no_language_model"] and out["proposals"] and out["approved"] == []
     assert all(e["lineage"]["source_run_ids"] == ["rrun-test"] for e in client.entries.values())
 
 
@@ -115,8 +191,8 @@ def test_medium_volatility_728_rows_records_3640_sessions_and_consistent_metadat
 
     client = FakeRegistry()
     registered = R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config)
-    assert registered.artifact_state == "approved" and registered.reason == "approved_for_paper"
-    assert [c[:2] for c in client.calls] == [("create", "draft"), ("advance", "candidate"), ("advance", "approved")]
+    assert registered.artifact_state == "candidate" and registered.reason == R.PENDING_APPROVAL
+    assert [c[:2] for c in client.calls] == [("create", "draft"), ("advance", "candidate")]
     entry = client.entries[registered.registry_id]
     assert entry["metadata"]["training_sessions"] == 3640
     assert entry["metadata"]["model"]["train_sessions"] == 3640
@@ -135,14 +211,14 @@ def test_medium_volatility_history_threshold_is_checked_separately_from_validati
     assert failed_reg.artifact_state == "candidate" and failed_reg.reason.startswith("gates_failed:")
     assert ("advance", "approved") not in [c[:2] for c in client.calls]
 
-    # Even with a passing validation report and >= 2450 training sessions, non-paper scope cannot be approved.
+    # Non-paper scope is never reported as pending a paper approval.
     config = F.RegimeConfig()
     inputs_ok, model_ok, report_ok = _medium_vol_fit(3641, seed=0, config=config)
     assert report_ok.passed
     live_client = FakeRegistry()
     live_reg = R.register_regime_model(live_client, model_ok, report_ok, input_refs=inputs_ok.input_refs,
                                        config=config, market_scope="live")
-    assert live_reg.artifact_state == "candidate"
+    assert live_reg.artifact_state == "candidate" and live_reg.reason == report_ok.reason
     assert ("advance", "approved") not in [c[:2] for c in live_client.calls]
 
 
@@ -177,16 +253,16 @@ def test_medium_volatility_489_vs_490_rows_history_boundary():
     c490_pass = FakeRegistry()
     reg_490_pass = R.register_regime_model(c490_pass, model_490, passing_report,
                                            input_refs=inputs_490.input_refs, config=config)
-    assert reg_490_pass.artifact_state == "approved" and reg_490_pass.reason == "approved_for_paper"
+    assert reg_490_pass.artifact_state == "candidate" and reg_490_pass.reason == R.PENDING_APPROVAL
     assert c490_pass.entries[reg_490_pass.registry_id]["metadata"]["training_sessions"] == 2450
 
-    # Governance scope still blocks approval at the 490-row boundary.
+    # Non-paper scope is not pending a paper approval at the 490-row boundary either.
     c490_live = FakeRegistry()
     assert R.register_regime_model(c490_live, model_490, passing_report, input_refs=inputs_490.input_refs,
                                    config=config, market_scope="live").artifact_state == "candidate"
 
 
-def test_daily_volatility_preserves_session_count_and_blocks_short_or_failed_approval():
+def test_daily_volatility_preserves_session_count_and_reports_short_or_failed_reason():
     default_config = F.RegimeConfig()
     inputs_short = F.build_volatility_inputs(OBS, decision_time=DECISION_TIME, horizon="short", config=default_config)
     model_short, report_short = V.fit_and_validate(inputs_short, default_config)

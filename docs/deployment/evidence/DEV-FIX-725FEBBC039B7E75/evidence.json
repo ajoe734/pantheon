@@ -1,0 +1,376 @@
+{
+  "task_id": "DEV-FIX-725FEBBC039B7E75",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "problem_id": "ci-test-sweep-shard-timeout",
+  "origin_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "resume_point": "After this PR merges to dev, SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 and other candidate branches sync dev normally. Neither the original task nor its DEV-3 candidate branch was modified (note: PR #9239 merged independently to dev as 5c0d729ef0a7 while this PR ran).",
+  "base_sha": "2f16ed411e8ade06415d56f1741a75225aec8420",
+  "merged_dev_sha": "b57469be0fb83822f4844740b8c7d014bd0ba200",
+  "pr_number": 9244,
+  "pr_url": "https://github.com/ajoe734/pantheon/pull/9244",
+  "initial_commit_sha": "65261998231d92b1d12e11bf540d519a7382116a",
+  "implementation_commit_sha": "a76a88ed53da4ea0b55087e1b2f09c59bd162662",
+  "dedup_check": {
+    "origin_dev": "2f16ed411e8ade06415d56f1741a75225aec8420",
+    "open_dev_prs_checked": 20,
+    "duplicate_fix_found": false,
+    "note": "No open PR targeting dev modifies .github/workflows/branch-ci.yml, scripts/ci_test_inventory.py, or scripts/test_ci_test_inventory.py."
+  },
+  "reproduction": {
+    "run_id": 51561843227,
+    "head_branch": "task/SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222-DEV-3",
+    "head_sha": "6380b28b1437d94ffea6c564f23ea42a354afe66",
+    "attempt_1_shard_0": {
+      "job_id": 159359770652,
+      "conclusion": "failure",
+      "reason": "The action 'Run sweep shard' has timed out after 25 minutes.",
+      "files": 509,
+      "batches": 109,
+      "passed": 509,
+      "failed": 0,
+      "wall_s": 1510,
+      "step_duration_s": 1510.0,
+      "job_duration_s": 1550.0,
+      "step_window_utc": "2026-12-24T10:10:40Z -> 2026-12-24T10:35:50Z"
+    },
+    "attempt_1_shard_1": {
+      "job_id": 159359770757,
+      "conclusion": "success",
+      "files": 472,
+      "batches": 101,
+      "passed": 472,
+      "failed": 0,
+      "wall_s": 733,
+      "step_duration_s": 733.0,
+      "job_duration_s": 766.0,
+      "step_window_utc": "2026-12-24T10:09:54Z -> 2026-12-24T10:22:07Z"
+    },
+    "attempt_2_shard_0": {
+      "job_id": 159386487215,
+      "conclusion": "success",
+      "files": 509,
+      "batches": 109,
+      "passed": 509,
+      "failed": 0,
+      "wall_s": 881,
+      "step_duration_s": 881.0,
+      "job_duration_s": 922.0,
+      "step_window_utc": "2026-12-24T10:57:04Z -> 2026-12-24T11:11:45Z"
+    }
+  },
+  "root_cause": "test-sweep split 981 subtraction-selected test files across only 2 shards (509 on shard 0, 472 on shard 1), and shard 0 held 10 of the 15 declared HEAVY_SOLO_FILES. On a slower runner (run 51561843227 attempt 1), shard 0 finished all 509 tests cleanly (0 failures) at wall 1510s (25m10s), hitting the 25-minute step cap and failing Service suites. In addition, naive crc32 % 3 places the top 3 slowest files (test_dev_acceptance_stage.py 457.8s, test_dev_tw_market_refresh.py 318.8s, test_cockpit_tenant_read_model.py 189.5s) all onto shard 2, and test_dev_acceptance_stage.py was missing from HEAVY_SOLO_FILES (its 10-file batch ran 503.6s).",
+  "change": {
+    ".github/workflows/branch-ci.yml": "In jobs.test-sweep only: changed strategy.matrix.shard from [0, 1] to [0, 1, 2] and --of 2 to --of 3. Kept job/step names, timeout-minutes (job 30m, install 10m, run 25m), fail-fast: false, --jobs 4, --batch-size 10, --timeout 600, service-suites, and all other jobs unchanged.",
+    "scripts/ci_test_inventory.py": "Kept _sweep_declared() and check() exact 0..N-1 validation unchanged. Replaced HEAVY_SOLO_FILES literal set with ordered HEAVY_SOLO_ORDER (20 files ordered heaviest-first by run 51561843227 timings, adding the 5 >75s files missing from the prior 15-file set) with HEAVY_SOLO_FILES preserved as a frozenset alias. Updated shard_of() to snake-assign HEAVY_SOLO_ORDER across shards (raising ValueError for shards <= 0) while preserving crc32 % shards for all other files. Updated plan_batches() to schedule HEAVY_SOLO_ORDER files heaviest-first before isolated-state files and directory batches.",
+    "scripts/test_ci_test_inventory.py": "Added 5 regression tests covering 3-shard matrix/of mismatch detection, real branch-ci.yml 3-shard & timeout/aggregator contract, Service suites rejecting failure/cancelled/skipped for test-sweep and test-inventory-guard, exact 981-file partition parity between 2 and 3 shards, and heavy-solo snake-balance and scheduling order (stdlib-only workflow parsing; no pyyaml dependency)."
+  },
+  "before_after_shards": {
+    "before_2_shards": {
+      "source_run_id": 51561843227,
+      "total_files": 981,
+      "shards": [
+        {
+          "shard": 0,
+          "of": 2,
+          "files": 509,
+          "batches": 109,
+          "attempt_1_wall_s": 1510,
+          "attempt_1_conclusion": "failure (25m step timeout)",
+          "attempt_2_wall_s": 881,
+          "attempt_2_conclusion": "success"
+        },
+        {
+          "shard": 1,
+          "of": 2,
+          "files": 472,
+          "batches": 101,
+          "attempt_1_wall_s": 733,
+          "attempt_1_conclusion": "success"
+        }
+      ]
+    },
+    "after_3_shards": {
+      "source_run_id": 51578692572,
+      "source_head_sha": "a76a88ed53da4ea0b55087e1b2f09c59bd162662",
+      "source_url": "https://github.com/ajoe734/pantheon/actions/runs/51578692572",
+      "total_files": 981,
+      "shards": [
+        {
+          "job_id": 159446164261,
+          "name": "Test sweep (shard 0)",
+          "conclusion": "success",
+          "shard": 0,
+          "of": 3,
+          "files": 344,
+          "batches": 77,
+          "passed": 344,
+          "failed": 0,
+          "wall_s": 571,
+          "step_started_at": "2026-12-24T12:47:49Z",
+          "step_completed_at": "2026-12-24T12:57:20Z",
+          "step_duration_s": 571.0,
+          "job_duration_s": 614.0,
+          "fallbacks": []
+        },
+        {
+          "job_id": 159446166134,
+          "name": "Test sweep (shard 1)",
+          "conclusion": "success",
+          "shard": 1,
+          "of": 3,
+          "files": 323,
+          "batches": 76,
+          "passed": 323,
+          "failed": 0,
+          "wall_s": 486,
+          "step_started_at": "2026-12-24T12:02:56Z",
+          "step_completed_at": "2026-12-24T12:11:02Z",
+          "step_duration_s": 486.0,
+          "job_duration_s": 525.0,
+          "fallbacks": []
+        },
+        {
+          "job_id": 159446165826,
+          "name": "Test sweep (shard 2)",
+          "conclusion": "success",
+          "shard": 2,
+          "of": 3,
+          "files": 314,
+          "batches": 79,
+          "passed": 314,
+          "failed": 0,
+          "wall_s": 531,
+          "step_started_at": "2026-12-24T12:02:16Z",
+          "step_completed_at": "2026-12-24T12:11:07Z",
+          "step_duration_s": 531.0,
+          "job_duration_s": 566.0,
+          "fallbacks": [
+            "2026-12-24T12:08:19.3735304Z batch fallback (exit 1, 10 files in services/control-plane/bff/tests): rerunning individually for isolation and exact reporting",
+            "2026-12-24T12:10:06.5766011Z WARN batch-isolation fallback: batch failed (exit 1) but all 10 files passed individually: services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py, services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py, services/control-plane/bff/tests/test_cockpit_pnl_today_reasons.py, services/control-plane/bff/tests/test_cockpit_section_start_order.py, services/control-plane/bff/tests/test_command_replay_conflict.py, services/control-plane/bff/tests/test_command_target_binding_entry_points.py, services/control-plane/bff/tests/test_console_data_agora_projection.py, services/control-plane/bff/tests/test_console_data_rankings_projection.py, services/control-plane/bff/tests/test_console_data_route_workflows_projection.py, services/control-plane/bff/tests/test_control_room_borrowed_reads.py"
+          ]
+        }
+      ]
+    }
+  },
+  "local_verification": {
+    "python": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)",
+    "commands": [
+      {
+        "command": "pytest -q scripts/test_ci_test_inventory.py scripts/test_ci_docs_only_change.py scripts/test_ci_runtime_suite_bounds.py scripts/test_branch_ci_postgres_images.py scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request",
+        "result": "115 passed, 1 failed (advisory reader guard; see residual_findings_outside_scope)"
+      },
+      {
+        "command": "pytest -q scripts/test_ci_test_inventory.py (with sys.modules['yaml'] = None on a76a88ed53da4ea0b55087e1b2f09c59bd162662)",
+        "result": "29 passed in 1.91s"
+      },
+      {
+        "command": "python3 -m unittest scripts.test_branch_ci_gate_selection (on a76a88ed53da4ea0b55087e1b2f09c59bd162662)",
+        "result": "Ran 31 tests in 8.901s \u2014 OK"
+      },
+      {
+        "command": "python3 scripts/ci_test_inventory.py check",
+        "result": "test inventory ok (exit 0)"
+      },
+      {
+        "command": "python3 scripts/check_test_wall_clock.py check",
+        "result": "test wall-clock check: ok (exit 0)"
+      }
+    ]
+  },
+  "ci_verification": {
+    "implementation_commit_run": {
+      "run_id": 51578692572,
+      "head_sha": "a76a88ed53da4ea0b55087e1b2f09c59bd162662",
+      "attempt": 2,
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/51578692572",
+      "jobs": [
+        {
+          "id": 159446164261,
+          "name": "Test sweep (shard 0)",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:47:10Z",
+          "completed_at": "2026-12-24T12:57:24Z",
+          "duration_s": 614.0
+        },
+        {
+          "id": 159446164559,
+          "name": "Commit trailers",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T11:49:46Z",
+          "completed_at": "2026-12-24T11:50:10Z",
+          "duration_s": 24.0
+        },
+        {
+          "id": 159446165815,
+          "name": "Test inventory guard",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T11:59:06Z",
+          "completed_at": "2026-12-24T11:59:59Z",
+          "duration_s": 53.0
+        },
+        {
+          "id": 159446165826,
+          "name": "Test sweep (shard 2)",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:01:43Z",
+          "completed_at": "2026-12-24T12:11:09Z",
+          "duration_s": 566.0
+        },
+        {
+          "id": 159446165830,
+          "name": "Classify docs-only change",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T11:54:07Z",
+          "completed_at": "2026-12-24T11:54:23Z",
+          "duration_s": 16.0
+        },
+        {
+          "id": 159446165905,
+          "name": "Smoke acceptance",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T11:56:06Z",
+          "completed_at": "2026-12-24T12:46:15Z",
+          "duration_s": 3009.0
+        },
+        {
+          "id": 159446166084,
+          "name": "Python packaging provision",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:01:59Z",
+          "completed_at": "2026-12-24T12:02:30Z",
+          "duration_s": 31.0
+        },
+        {
+          "id": 159446166134,
+          "name": "Test sweep (shard 1)",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:02:18Z",
+          "completed_at": "2026-12-24T12:11:03Z",
+          "duration_s": 525.0
+        },
+        {
+          "id": 159446166141,
+          "name": "Service suites (postgres)",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:00:33Z",
+          "completed_at": "2026-12-24T12:06:25Z",
+          "duration_s": 352.0
+        },
+        {
+          "id": 159446166220,
+          "name": "Research suite",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:01:02Z",
+          "completed_at": "2026-12-24T12:14:28Z",
+          "duration_s": 806.0
+        },
+        {
+          "id": 159446166296,
+          "name": "Service suites (heavy installs)",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T11:58:12Z",
+          "completed_at": "2026-12-24T12:03:55Z",
+          "duration_s": 343.0
+        },
+        {
+          "id": 159446166367,
+          "name": "Service suites (runtime)",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:01:13Z",
+          "completed_at": "2026-12-24T12:05:32Z",
+          "duration_s": 259.0
+        },
+        {
+          "id": 159446221403,
+          "name": "Service suites (misc)",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T11:56:26Z",
+          "completed_at": "2026-12-24T12:07:23Z",
+          "duration_s": 657.0
+        },
+        {
+          "id": 159446226267,
+          "name": "Runtime mirror guard",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T11:51:53Z",
+          "completed_at": "2026-12-24T11:52:20Z",
+          "duration_s": 27.0
+        },
+        {
+          "id": 159451814712,
+          "name": "Service suites",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-24T12:57:34Z",
+          "completed_at": "2026-12-24T12:57:37Z",
+          "duration_s": 3.0
+        }
+      ]
+    },
+    "implementation_commit_attempt_1_observation": {
+      "run_id": 51578692572,
+      "attempt": 1,
+      "head_sha": "a76a88ed53da4ea0b55087e1b2f09c59bd162662",
+      "shard_0_job_id": 159418004019,
+      "shard_0_runner": "GitHub Actions 1000722157",
+      "shard_0_files": 344,
+      "shard_0_batches": 77,
+      "shard_0_passed": 343,
+      "shard_0_failed": 1,
+      "shard_0_wall_s": 930,
+      "shard_0_conclusion": "failure",
+      "shard_0_failure_reason": "scripts/test_dev_acceptance_stage.py TIMEOUT after 600s (per-file --timeout 600 cap)",
+      "shard_0_runner_slowdown_vs_51561843227": "1.54x across 39 common >=10s files (up to 1.97x-2.17x on individual files)",
+      "shard_1_wall_s": 486,
+      "shard_2_wall_s": 531,
+      "service_suites_job_id": 159430247608,
+      "service_suites_conclusion": "failure",
+      "note": "Even on the 1.54x-1.97x slower runner, 3-shard shard 0 finished all 344 files in wall 930s (15m30s) \u2014 9.5 minutes below the 25m step cap (vs 2-shard shard 0 timing out at 1510s on run 51561843227 attempt 1). Service suites failed immediately upon shard 0 failure, proving Acceptance Criterion #3 live on CI. Rerunning failed jobs (attempt 2) verified shard 0 green."
+    },
+    "prior_superseded_run": {
+      "run_id": 51575691204,
+      "head_sha": "65261998231d92b1d12e11bf540d519a7382116a",
+      "note": "Superseded after Test inventory guard failed on missing pyyaml; fixed in a76a88ed53da4ea0b55087e1b2f09c59bd162662 with stdlib-only parsing."
+    },
+    "note": "The final evidence commit adds only docs/deployment/evidence/DEV-FIX-725FEBBC039B7E75/evidence.json with identical workflow, scripts, and test files."
+  },
+  "invariants_preserved": [
+    "Required check names unchanged (Commit trailers, Runtime mirror guard, Smoke acceptance, Service suites, Pantheon canonical review gate)",
+    "All job and step timeout-minutes unchanged (test-sweep job 30m, install 10m, run 25m; --timeout 600)",
+    "No tests deleted, deselected, skipped, or exempted",
+    "scripts/ci_test_inventory.py check still enforces matrix == 0..N-1 matching --of N",
+    "Service suites aggregator still fails if test-sweep or test-inventory-guard fails, cancels, or skips on non-docs-only runs",
+    "Total sweep file count matches pre-change count (981 files)"
+  ],
+  "residual_findings_outside_scope": [
+    {
+      "finding": "Advisory Build-input reader inventory guard (scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory, continue-on-error: true in branch-ci.yml) is already failing on origin/dev with ~48 pre-existing stale entries across acceptance/intraday_hosted.py, deploy/collector/collector_stack/bundle.py, scripts/probe_research_store_content_digests.py, scripts/publish_index_t86_available_time_version.py, services/source_ingestion/*, etc. Reordering HEAVY_SOLO_ORDER in scripts/ci_test_inventory.py also shifted AST line numbers / added test_cockpit_tenant_read_model.py string-literal entries matched by that scanner. docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json was not modified because it is outside this task's artifact contract.",
+      "blocking": false
+    },
+    {
+      "finding": "scripts/test_dev_acceptance_stage.py (454 tests in one file, 457.8s baseline on normal GitHub Actions runners in run 51561843227) has only ~142s headroom under the per-file --timeout 600 cap and timed out at 600.0s on a 1.54x-1.97x slower runner (GitHub Actions 1000722157, run 51578692572 attempt 1 job 159418004019). Splitting scripts/test_dev_acceptance_stage.py or optimizing its tests is outside this task's artifact contract and should be tracked in the problem register.",
+      "blocking": false
+    },
+    {
+      "finding": "Pre-existing services/control-plane/bff/tests batch-isolation fallback warning observed on both run 51561843227 attempt 1 shard 1 (10 files) and run 51578692572 shard 2 (10 files); all 10 files passed individually in both runs. Cross-file state leakage inside services/control-plane/bff/tests is outside this task's artifact contract.",
+      "blocking": false
+    }
+  ],
+  "manifest_sync_required": false
+}

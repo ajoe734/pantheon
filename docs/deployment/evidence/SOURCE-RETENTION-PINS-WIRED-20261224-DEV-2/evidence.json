@@ -1,0 +1,301 @@
+{
+ "task_id": "SOURCE-RETENTION-PINS-WIRED-20261224-DEV-2",
+ "owner": "Claude2",
+ "reviewer": "Antigravity2",
+ "recorded_on": "2026-12-24",
+ "development_for": "SOURCE-RETENTION-PINS-WIRED-20261224",
+ "reconnect": "The original task keeps branch task/SOURCE-RETENTION-PINS-WIRED-20261224 and PR 9222 (head 9e5bae2239c06f0a85833a1254ee9d572c9cfb04), both read only here and unchanged. After this delivery merges into dev, the original task can treat its source changes as delivered and continue with the hosted criterion only.",
+ "proof_level": "functional only (local tests and compose config). No hosted, VM or SSH access; no operator key read.",
+ "ported": [
+  "docker-compose.yml: pin paths, dry_run switches, read only research-orchestrator-data mount",
+  "pin_source.py and retention.py, identical to the diff at 9e5bae2239",
+  "test_pin_source.py, identical to the diff",
+  "test_retention.py: the two dry_run assertions and section 10"
+ ],
+ "not_ported": {
+  "MARKET_SNAPSHOT_STORE and snapshot database measurement": "already delivered by PR 9245",
+  "original section 11 rollback test and the MARKET_SNAPSHOT_STORE assertion": "services/source_ingestion/tests/test_snapshot_dual_compose.py on dev already covers both",
+  "runtime.py": "the original branch did not change it"
+ },
+ "review_of_a276ced3a4": {
+  "review_id": 6490108831,
+  "storage_manifest_8_undeclared_paths": "fixed: 8 entries registered in this delivery; check_storage_manifest.py exit 0",
+  "build_input_reader_guard": "not fixed, outside this artifact contract (build-input-inventory.json). The test fails on this head with many readers, including pin_source.py os.scandir(directory), manifests.glob('date=*.json') and root.rglob('*'); other listed files are untouched by this task. The workflow step is continue-on-error, so it does not fail the job."
+ },
+ "pin_paths": {
+  "included": [
+   {
+    "path": "/data/research-orchestrator/alpha-replication/backtest_runs.json",
+    "why": "gate receipts: dataset_id and source_dataset_refs (gmd ids)"
+   },
+   {
+    "path": "/data/research-orchestrator/alpha-replication/replication_admissions.jsonl",
+    "why": "gate admissions that can name a dataset"
+   },
+   {
+    "path": "/data/research-orchestrator/alpha-replication/alpha_replication_queue.jsonl",
+    "why": "queued gate work that can name a dataset"
+   },
+   {
+    "path": "/data/research-orchestrator/alpha-replication/alpha_revalidation_loop_records.json",
+    "why": "revalidation records that can name a dataset"
+   },
+   {
+    "path": "/data/runtime/paper-performance/paper-account-*.json",
+    "why": "account ledger session dates"
+   },
+   {
+    "path": "/data/runtime/paper-performance/rb-*.json",
+    "why": "per binding paper state: run ids, dataset refs, dates"
+   },
+   {
+    "path": "/data/runtime/paper-performance/member-books/*.json",
+    "why": "member book observations and daily_bars:<day>:<source_id> open refs"
+   },
+   {
+    "path": "/data/runtime/paper-performance/*.member-books.json",
+    "why": "legacy per binding member books"
+   }
+  ],
+  "left_out": [
+   {
+    "path": "*.lock",
+    "why": "lock files; no pattern matches them"
+   },
+   {
+    "path": "/data/runtime/paper-performance/*.lifecycle-outbox.json",
+    "why": "event log (!pattern). Legacy *.lifecycle-outbox.json.member-books.json is still read."
+   },
+   {
+    "path": "/data/research-orchestrator/alpha-replication/research_runs.json",
+    "why": "large run store, 13.5 MB against the 16 MiB per file bound; adding it would block all deletion once it grows past the bound. Its hosted content was not inspected: see residual_findings."
+   },
+   {
+    "path": "everything else in both volumes",
+    "why": "not named, not scanned"
+   }
+  ]
+ },
+ "reference_handling": {
+  "gmd-<end day>-<40 hex>": "pins the newest 800 stored trade days up to and including the end day (MarketPolicy.window_days, asserted by a test); end day not stored or no store: scan refused, nothing deleted",
+  "daily_bars:<day>:<source_id> and daily_bars://<symbol>/<day>": "pins that day",
+  "governed-market:tw-daily, tw_price_daily": "logical id, names no day, pins nothing",
+  "any other daily_bars:, gmd- or governed-market: string": "unresolved: scan refused with the reference in the reason"
+ },
+ "fail_closed": "missing, unreadable, non JSON or over 16 MiB file, or missing directory: PinSourceUnavailable, retention status blocked. A file replaced or removed during a read restarts the scan; after 3 attempts it refuses (test_a_file_replaced_during_the_scan_is_rescanned_or_refused). A configured pattern with no match is allowed; its directory must exist.",
+ "retention_switches": {
+  "SOURCE_INGEST_RETENTION_SWEEP_MODE": "dry_run (fixed in compose)",
+  "SOURCE_INGEST_RECEIPT_RETENTION_DAYS": "0: keeps every ingest receipt, because a resolved pin source would otherwise start dropping receipts older than 30 days"
+ },
+ "daily_run_on_hosted_row_shapes": {
+  "test": "test_the_daily_run_on_hosted_row_shapes_reports_would_delete_counts_per_store",
+  "note": "synthetic store built from the hosted row shapes; these are not hosted counts",
+  "status": "dry_run",
+  "files_read": 7,
+  "would_delete": {
+   "daily_bars": {
+    "rows": 784,
+    "rewrite_partitions": 98,
+    "partitions": 0,
+    "pinned_dates_kept": 408
+   },
+   "snapshot_current": {
+    "rows": 8
+   },
+   "keyed": {
+    "rows": 0,
+    "partitions": 1,
+    "pinned_dates_kept": 1
+   },
+   "lineage": {
+    "rows": 0,
+    "partitions": 0
+   }
+  },
+  "deleted": "0 in every store"
+ },
+ "runtime_budget": {
+  "evidence_scan": {
+   "cadence": "one per retention run (once per trading day), plus one at service start by the ingest schedule journal (existing caller)",
+   "measured": {
+    "files": 84,
+    "bytes": 21005656,
+    "median_seconds_of_5": 0.677,
+    "peak_traced_bytes": 17696182,
+    "stored_days": 900
+   },
+   "assumption": "gate files at the hosted sizes given in the original brief; paper volume assumed (80 files of 256 KiB) because hosted sizes are unknown",
+   "bound": "20000 files, 16 MiB per file"
+  },
+  "snapshot_database": "measured by PR 9245",
+  "other_new_writers": "none"
+ },
+ "manifest_sync_required": false,
+ "manifest_entries_registered": [
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/alpha_replication_queue.jsonl",
+   "owner": "compose:research-orchestrator",
+   "growth_driver": "existing file written by alpha_replication/queue.py; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/alpha_revalidation_loop_records.json",
+   "owner": "compose:alpha-replication-worker",
+   "growth_driver": "existing file written by alpha_replication/revalidation_worker.py; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/backtest_runs.json",
+   "owner": "compose:research-orchestrator",
+   "growth_driver": "existing file written by the research service and the revalidation worker; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/research-orchestrator/alpha-replication/replication_admissions.jsonl",
+   "owner": "compose:research-orchestrator",
+   "growth_driver": "existing file written by alpha_replication/admission.py; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/*.member-books.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler (legacy per binding books); source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/member-books/*.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/paper-account-*.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "kind": "compose_path",
+   "name": "/data/runtime/paper-performance/rb-*.json",
+   "owner": "compose:paper-fleet-reconciler",
+   "growth_driver": "existing file written by paper_runtime.py workers of paper-fleet-reconciler; source-ingest only reads it (read only mount) as pin evidence",
+   "growth_per_day": "0 from this wiring; owner growth unmeasured on hosted (RC3 WP3.3)",
+   "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+   "cleanup": "none added by this wiring",
+   "readers": [
+    "docker-compose.yml",
+    "services/source_ingestion/pin_source.py"
+   ],
+   "bound_status": "unreviewed",
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  }
+ ],
+ "manifest_corrections_to_proposal": {
+  "paper-performance paths": "owner compose:paper-fleet-reconciler (writers are its paper_runtime.py subprocesses; there is no paper-runtime compose service)",
+  "alpha_revalidation_loop_records.json": "owner compose:alpha-replication-worker (written by AlphaRevalidationWorker, run by the replication controller)",
+  "PR 9230": "already merged into dev; its entries are kept, this delivery only appends"
+ },
+ "changed_assertions": "two existing assertions expect status dry_run instead of completed, because acceptance 7 and 9 require status dry_run for a report only run: test_reproduce_nothing_deletes_past_retention_or_expired_warrants_today and test_the_sweeper_runs_at_most_once_per_trading_day_and_not_on_a_weekend. Their other assertions are unchanged; real runs still report completed. No test removed.",
+ "tests": {
+  "passed": [
+   "test_pin_source.py + test_retention.py + test_snapshot_dual_compose.py: 59 passed, 1 skipped (RETENTION_SHAPED=1 heavy shape test)",
+   "scripts/test_check_storage_manifest.py + scripts/test_check_market_data_budget.py: 32 passed",
+   "check_storage_manifest.py and check_market_data_budget.py: exit 0",
+   "compose contracts (current_l12 wiring, paper runtime topology, persona tool mcp, persona cycle owner ports, tw official reconcile, product functional): 47 passed",
+   "source_ingestion, research, training-session, search, external egress, paper fleet wiring, trading_data p0, finmind backfill, market run files cleanup, evolution and openclaw compose tests: all passed",
+   "compose/volume/mount subsets of test_dev_tw_market_refresh, test_deploy_nonprod_vm, test_dev_release_artifacts, test_dev_release_artifact_driver, test_bootstrap_dev_paper_baseline: passed",
+   "docker compose --profile '*' config -q: exit 0"
+  ],
+  "failed": [
+   "services/trade_journey/test_lifecycle_projector_compose.py: 6 passed, 1 failed with 'Postgres DSN is required' (no PostgreSQL on this host)",
+   "build input reader guard (advisory), see review_of_a276ced3a4"
+  ],
+  "not_completed": [
+   "full runs of test_intraday_snapshot_symbol_identity.py and test_dev_tw_market_refresh.py hit the time bound and are not counted"
+  ],
+  "not_run": [
+   "full repository suite; left to CI"
+  ]
+ },
+ "residual_findings": [
+  "Pins are whole dates. One gmd receipt ending 2026-12-16 keeps every stored day up to it (800 day window), so expired warrant rows are planned for deletion only on later days; keyed partitions on those days are kept too. would_delete may be small or 0 on hosted.",
+  "ingest_schedule.jsonl (301 MB) is not trimmed by this task: receipt retention is off while retention is report only.",
+  "research_runs.json is not scanned; a dataset named only there is not protected. Operator should check this before enforce mode.",
+  "An evidence file over 16 MiB blocks all deletion; hosted paper file sizes were not checked."
+ ],
+ "left_on_original_task": [
+  "next day retention-last-run.jsonl: status dry_run, would_delete counts per store, pins.resolved true",
+  "health: latest_market_snapshot_journal.store_mode dual and snapshot_current.mismatch_count 0"
+ ]
+}

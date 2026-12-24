@@ -1764,14 +1764,30 @@ def test_demand_evidence_ref_round_trips_the_compiler_added_datasets():
 def test_mid_score_matches_become_bounded_structured_research_requests():
     matches = [{"match_id": f"psm-{i}", "matched_object_type": "strategy_spec", "matched_object_id": f"reg-{i}",
                 "score": 50, "recommended_action": {"type": "create_research_ticket"},
-                "matched_fields": [{"field": "strategy_family", "persona_value": "x", "strategy_value": "Momentum, reversal"},
+                "metadata": {"declared_strategy_families": ["Momentum", "reversal"]},
+                "matched_fields": [{"field": "strategy_family", "persona_value": "x", "strategy_value": "alpha, beta, gamma"},
                                    {"field": "risk_profile", "strategy_value": "medium"}]} for i in range(12)]
-    matches.append({"match_id": "psm-seed", "recommended_action": {"type": "promote_seed_candidate"}, "matched_fields": []})
+    matches.append({"match_id": "psm-seed", "recommended_action": {"type": "promote_seed_candidate"},
+                    "metadata": {"declared_strategy_families": ["momentum"]}, "matched_fields": []})
     rows = PoolAutonomyCycle._match_requests(matches)
     assert len(rows) == PoolAutonomyCycle.MATCH_REQUEST_LIMIT
     assert rows[0] == {"match_id": "psm-0", "matched_object_type": "strategy_spec", "matched_object_id": "reg-0",
                        "score": 50, "families": ["momentum", "reversal"]}
     assert all(r["match_id"] != "psm-seed" for r in rows)
+
+
+def test_match_requests_empty_when_declared_strategy_families_missing_or_empty():
+    matches = [
+        {"match_id": "psm-missing", "matched_object_type": "strategy_spec", "matched_object_id": "reg-1",
+         "score": 50, "recommended_action": {"type": "create_research_ticket"},
+         "matched_fields": [{"field": "strategy_family", "persona_value": "momentum", "strategy_value": "alpha, momentum"}]},
+        {"match_id": "psm-empty", "matched_object_type": "strategy_spec_seed", "matched_object_id": "seed-1",
+         "score": 50, "recommended_action": {"type": "create_research_ticket"},
+         "metadata": {"declared_strategy_families": []},
+         "matched_fields": [{"field": "strategy_family", "persona_value": "momentum", "strategy_value": "beta, momentum"}]},
+    ]
+    rows = PoolAutonomyCycle._match_requests(matches)
+    assert [r["families"] for r in rows] == [[], []]
 
 
 def test_older_port_without_regime_fit_skips_cleanly():
