@@ -655,3 +655,87 @@ def test_state_contradiction_is_failed(monkeypatch):
     monkeypatch.setattr(v, "delivery_states", lambda *a, **k: {"merged": "yes", "deployed": "yes", "accepted": "no"})
     r = run(good())
     assert r["overall_status"] == "failed" and r["problems"] and not v.is_accepted(r)
+
+
+# --- evidence for another release: pending (77), never accepted, never a live-failure mask ---
+NEW_BE, NEW_FE = "d" * 40, "e" * 40
+
+
+def _program_card_evidence():
+    """Shape of the program card: good() with the exact pair tested earlier and its observation record."""
+    return copy.deepcopy(good())
+
+
+def _newer_fetch(url, **over):
+    doc = dict(_healthy_fetch(url))
+    if url.endswith("deployment.json"):
+        doc.update(frontendSha=NEW_FE, bffCommit=NEW_BE)
+    else:
+        doc.update(source_commit_sha=NEW_BE)
+    return doc
+
+
+def _run_cli(tmp_path, evidence, fetch, raw=_healthy_raw):
+    p = tmp_path / "e.json"
+    p.write_text(json.dumps(evidence))
+    return v.main(["--fe-url", "https://fe", "--bff-url", "https://bff", "--evidence", str(p)],
+                  fetch=fetch, raw=raw, ancestry=ANC)
+
+
+def test_evidence_for_other_release_is_exit_77_pending(tmp_path, capsys):
+    code = _run_cli(tmp_path, _program_card_evidence(), _newer_fetch)
+    out = json.loads(capsys.readouterr().out)
+    assert code == v.SKIP_EXIT and out["overall_status"] == "pending" and out["reason"] == "evidence_for_other_release"
+    assert out["evidence_pair"] == {"frontend_sha": FE, "backend_sha": BE}
+    assert out["observed_pair"] == {"frontend_sha": NEW_FE, "backend_sha": NEW_BE}
+    assert out["delivery_states"]["accepted"] == "no" and not v.is_accepted(out)
+
+
+@pytest.mark.parametrize("side", ["frontend_sha", "backend_sha"])
+def test_one_sided_other_release_is_pending(tmp_path, capsys, side):
+    evidence = _program_card_evidence()
+    evidence["exact_pair"][side] = "f" * 40
+    assert _run_cli(tmp_path, evidence, _healthy_fetch) == v.SKIP_EXIT
+    assert json.loads(capsys.readouterr().out)["reason"] == "evidence_for_other_release"
+
+
+def test_other_release_with_failed_live_assertion_exits_1(tmp_path, capsys):
+    def raw(url):
+        return (200, {"content-security-policy": "default-src *"}, b"") if url == "https://fe/" else _healthy_raw(url)
+    code = _run_cli(tmp_path, _program_card_evidence(), _newer_fetch, raw)
+    out = json.loads(capsys.readouterr().out)
+    assert code == 1 and out["overall_status"] != "pending" and out["delivery_states"]["accepted"] == "no"
+
+
+@pytest.mark.parametrize("change", ["registry", "plugin"])
+def test_same_pair_with_other_registry_or_plugin_still_exits_1(tmp_path, capsys, change):
+    def fetch(url):
+        doc = dict(_healthy_fetch(url))
+        if url.endswith("deployment.json"):
+            if change == "registry":
+                doc["registryRelease"] = "reg-9.9.9"
+            else:
+                doc["pluginArtifacts"] = [{"plugin_id": "p1", "plugin_version": "2.0.0", "artifact_digest": "sha256:" + "1" * 64}]
+        return doc
+    assert _run_cli(tmp_path, _program_card_evidence(), fetch) == 1
+    assert json.loads(capsys.readouterr().out)["overall_status"] == "failed"
+
+
+def test_verify_never_accepts_other_release_pair():
+    report = v.verify(_program_card_evidence(), dict(OBSERVED, frontend_sha=NEW_FE, backend_sha=NEW_BE, bff_version_sha=NEW_BE),
+                      ancestry=ANC)
+    assert report["overall_status"] == "failed" and not v.is_accepted(report)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda e: e.update(schema_version="wrong.v0"),
+    lambda e: e.pop("exact_pair"),
+    lambda e: e["exact_pair"].update(backend_sha="short"),
+    lambda e: e["exact_pair"].pop("frontend_sha"),
+    lambda e: e.update(exact_pair="x"),
+])
+def test_malformed_evidence_is_failure_not_other_release(tmp_path, capsys, mutate):
+    evidence = _program_card_evidence()
+    mutate(evidence)
+    assert _run_cli(tmp_path, evidence, _newer_fetch) == 1
+    assert json.loads(capsys.readouterr().out).get("reason") != "evidence_for_other_release"
