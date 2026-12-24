@@ -349,10 +349,6 @@ def sweep_files(root: Path = REPO_ROOT, sources=WORKFLOW_SOURCES, inventory_rel:
     return [t for t in tracked_test_files(root) if t not in named and t not in inv]
 
 
-def shard_of(path: str, shards: int) -> int:
-    return zlib.crc32(path.encode()) % shards
-
-
 DEFAULT_BATCH_SIZE = 10
 
 # Files that share process-global singletons, composed-app state, or tight
@@ -367,27 +363,45 @@ ISOLATED_STATE_FILES: frozenset[str] = frozenset({
     "services/control-plane/bff/tests/test_persona_main_residue.py",
 })
 
-# Slowest sweep files (>45s on GitHub Actions) scheduled solo at t=0 so they
-# never create multi-file batch stragglers at the end of a shard.
-HEAVY_SOLO_FILES: frozenset[str] = frozenset({
-    "tests/telemetry/test_ingest_load_10x.py",
-    "docs/04/pantheon_full_product_operation_audit_2026-08-29/test_mutations.py",
-    "services/control-plane/bff/test_bff_approvals_decide_contract.py",
+# Slowest sweep files (>45s on GitHub Actions), ordered heaviest-first based on
+# run 51561843227 timings so snake-sharding spreads them evenly across shards
+# and scheduling runs them solo at t=0 without creating multi-file batch stragglers.
+HEAVY_SOLO_ORDER: tuple[str, ...] = (
+    "scripts/test_dev_acceptance_stage.py",
     "scripts/test_dev_tw_market_refresh.py",
+    "services/control-plane/bff/tests/test_cockpit_tenant_read_model.py",
     "scripts/test_dev_tw_market_refresh_workflow.py",
-    "services/control-plane/persona/test_persona_strategy_pool.py",
-    ".orchestrator/rewrite/test_worker_workspace.py",
+    "scripts/test_openclaw_shared_model_pool_contract.py",
+    "scripts/test_finmind_kbar_release_preflight.py",
+    "services/control-plane/bff/test_bff_approvals_decide_contract.py",
+    "tests/telemetry/test_ingest_load_10x.py",
+    "acceptance/test_intraday_hosted_native_records.py",
+    "docs/04/pantheon_full_product_operation_audit_2026-08-29/test_mutations.py",
     "services/control-plane/bff/tests/test_command_adapters_router.py",
+    "services/control-plane/bff/tests/test_persona_lifecycle_forward.py",
     "scripts/test_issue_dev_paper_principals.py",
     "services/control-plane/bff/test_downstream_health_monitor.py",
-    "services/control-plane/bff/tests/test_persona_lifecycle_forward.py",
+    "services/control-plane/persona/test_persona_strategy_pool.py",
+    ".orchestrator/rewrite/test_worker_workspace.py",
     "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
     "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
     "services/control-plane/bff/tests/test_bff_main_composition.py",
     "services/control-plane/bff/tests/test_ports_namespace_consolidation.py",
-})
+)
+_HEAVY_SOLO_RANK: dict[str, int] = {path: idx for idx, path in enumerate(HEAVY_SOLO_ORDER)}
+HEAVY_SOLO_FILES: frozenset[str] = frozenset(HEAVY_SOLO_ORDER)
 
 ISOLATED_FILES: frozenset[str] = ISOLATED_STATE_FILES | HEAVY_SOLO_FILES
+
+
+def shard_of(path: str, shards: int) -> int:
+    if shards <= 0:
+        raise ValueError(f"shards must be positive, got {shards}")
+    rank = _HEAVY_SOLO_RANK.get(path)
+    if rank is not None:
+        row, col = divmod(rank, shards)
+        return col if row % 2 == 0 else (shards - 1 - col)
+    return zlib.crc32(path.encode()) % shards
 
 
 def plan_batches(
@@ -417,8 +431,8 @@ def plan_batches(
         for i in range(0, len(dir_files), batch_size):
             grouped.append(dir_files[i : i + batch_size])
     grouped.sort(key=lambda b: (-len(b), b[0]))
-    # Schedule heavy solo files first, then isolated-state solo files, then largest dir batches.
-    solo.sort(key=lambda b: (0 if b[0] in HEAVY_SOLO_FILES else 1, b[0]))
+    # Schedule heavy solo files first (heaviest first), then isolated-state solo files, then largest dir batches.
+    solo.sort(key=lambda b: (0 if b[0] in _HEAVY_SOLO_RANK else 1, _HEAVY_SOLO_RANK.get(b[0], 0), b[0]))
     return solo + grouped
 
 

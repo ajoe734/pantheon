@@ -22,6 +22,11 @@ from fastapi.testclient import TestClient
 import numpy as np
 import pandas as pd
 
+from services.registry.service import (
+    AdvanceRequest, RegistryEntryOrDraftRequest, _resolve_entry_or_draft_payload,
+)
+from services.registry.split_api import RegistryConflictError, RegistryError, RegistryService
+from services.registry.storage import RegistryStore
 from services.research.regime.features import TAIEX_ENTITY, RegimeConfig
 from services.research.tests.test_persona_demand_routes_auth import (
     ISSUER, AUDIENCE, SECRET, TENANT, _cycle_headers, _headers,
@@ -136,10 +141,7 @@ def test_fit_request_registers_models_through_the_registry_owner(research, monke
 
     def fake_call(**kw):
         seen.append((kw["method"], kw["url"], kw["token_variable"], kw["tenant_id"]))
-        if kw["url"].endswith("/api/registry/entries"):
-            return registry.create_entry(kw["body"], idempotency_key=kw["extra_headers"]["Idempotency-Key"])
-        registry_id = kw["url"].split("/entries/")[1].split("/advance")[0]
-        return registry.advance(registry_id, kw["body"])
+        return _registry_call(module, registry, kw)
 
     monkeypatch.setattr(module, "_retrain_call", fake_call)
     first = client.post(URL, headers=_cycle_headers(), json={})
@@ -154,6 +156,17 @@ def test_fit_request_registers_models_through_the_registry_owner(research, monke
     assert all(call[2] == "RESEARCH_REGISTRY_SERVICE_TOKEN" and call[3] == TENANT for call in seen)
     assert {e["artifact_type"] for e in registry.entries.values()} == {"model_artifact"}
     assert all(e["lineage"]["source_run_ids"] == [first.json()["run_id"]] for e in registry.entries.values())
+
+    # The next due run over unchanged data completes and leaves the registered entries as they were.
+    before = registry.entries
+    monkeypatch.setattr(module, "utc_now", lambda: "2031-01-01T00:00:00Z")
+    second = client.post(URL, headers=_cycle_headers(), json={})
+    assert second.status_code == 202 and second.json()["run_id"] != first.json()["run_id"]
+    rerun = _wait(module, second.json()["run_id"])
+    assert rerun["outcome"] == "regime_fit_completed", rerun.get("outcome_reason")
+    assert registry.entries == before
+    assert [a.get("registration") for a in rerun["regime_fit"]["axes"]] == [
+        a.get("registration") for a in result["axes"]]
 
 
 # ---------------------------------------------------------------------------
@@ -222,26 +235,108 @@ def synthetic_observations(n: int = 1500, seed: int = 0, *, with_breadth=True, w
 
 
 class FakeRegistry:
-    """In-memory registry client recording every call; enforces the draft -> candidate -> approved order."""
+    """Registry client over the real ``RegistryService`` rules (in-memory store), recording every write.
+
+    Create and advance parse the same request models and reach the same service methods as the
+    HTTP routes, so whatever the Registry owner refuses raises ``RegistryError`` here too.
+    """
+
+    ACTOR = {"id": "research-unit", "tenant": TENANT}
 
     def __init__(self):
-        self.entries: dict[str, dict] = {}
+        self.service = RegistryService(RegistryStore())
+        self.registry_ids: list[str] = []
         self.calls: list[tuple] = []
+
+    @property
+    def entries(self) -> dict[str, dict]:
+        return {i: self.service.get(i).entry.to_dict() for i in self.registry_ids}
 
     def create_entry(self, payload, *, idempotency_key):
         self.calls.append(("create", payload["artifact_state"], idempotency_key))
-        registry_id = f"reg-{len(self.entries) + 1}"
-        self.entries[registry_id] = {**payload, "registry_id": registry_id}
-        return {"entry": {"registry_id": registry_id, "artifact_state": payload["artifact_state"]}}
+        request = RegistryEntryOrDraftRequest(**payload)
+        view, replayed = self.service.register_with_idempotency(
+            lambda: _resolve_entry_or_draft_payload(request), command_key=idempotency_key, actor=self.ACTOR,
+            request_fingerprint=request.model_dump(mode="json"))
+        if not replayed:
+            self.registry_ids.append(view.entry.registry_id)
+        return {"entry": view.entry.to_dict()}
+
+    def list_entries(self, strategy_id):
+        entries = [view.entry.to_dict() for view in self.service.list_by_strategy(strategy_id)]
+        return [entry for entry in entries if entry["owner_tenant"] == self.ACTOR["tenant"]]
 
     def advance(self, registry_id, body):
-        entry = self.entries[registry_id]
-        assert body["expected_artifact_state"] == entry["artifact_state"]
-        allowed = {"draft": "candidate", "candidate": "approved"}
-        assert allowed[entry["artifact_state"]] == body["target_state"]
-        entry["artifact_state"] = body["target_state"]
         self.calls.append(("advance", body["target_state"], body.get("approver")))
-        return {"entry": {"registry_id": registry_id, "artifact_state": body["target_state"]}}
+        request = AdvanceRequest(**body)
+        view = self.service.advance_artifact_state(
+            registry_id, request.target_state, approver=request.approver,
+            approval_decision_id=request.approval_decision_id, command_key=request.command_key, actor=self.ACTOR,
+            expected_artifact_state=request.expected_artifact_state, expected_version=request.expected_version,
+            expected_updated_at=request.expected_updated_at)
+        return {"entry": view.entry.to_dict()}
+
+
+def _registry_call(module, registry: FakeRegistry, kw):
+    """``_retrain_call`` stand-in: a Registry refusal surfaces as the owner's HTTP 400 or 409."""
+    try:
+        if kw["method"] == "GET":
+            strategy_id = kw["url"].split("/strategies/")[1].split("/entries")[0]
+            return [{"entry": entry} for entry in registry.list_entries(strategy_id)]
+        if kw["url"].endswith("/api/registry/entries"):
+            return registry.create_entry(kw["body"], idempotency_key=kw["extra_headers"]["Idempotency-Key"])
+        registry_id = kw["url"].split("/entries/")[1].split("/advance")[0]
+        return registry.advance(registry_id, kw["body"])
+    except RegistryError as exc:
+        raise module._OwnerRejection(409 if isinstance(exc, RegistryConflictError) else 400, str(exc)) from exc
+
+
+def test_rerun_over_the_real_registry_http_routes_reuses_entries(research, monkeypatch):
+    """Research's own client and issued principal against the Registry app (in-memory store)."""
+    import io
+    from urllib.error import HTTPError
+    from urllib.parse import urlparse
+
+    import services.registry.service as registry_app
+    from scripts.issue_dev_paper_principals import issue_environment
+    from services.research.regime import features as F
+    from services.research.regime import registration as R
+    from services.research.regime import validation as V
+
+    module, _ = research
+    issued = issue_environment({
+        "PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": TENANT,
+        "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true", "PANTHEON_DEV_BFF_JWT_SECRET": SECRET,
+        "PANTHEON_DEV_BFF_JWT_ISSUER": ISSUER, "PANTHEON_DEV_BFF_JWT_AUDIENCE": AUDIENCE,
+    })
+    monkeypatch.setenv("RESEARCH_REGISTRY_SERVICE_TOKEN", issued["RESEARCH_REGISTRY_SERVICE_TOKEN"])
+    monkeypatch.delenv("RESEARCH_REGISTRY_SERVICE_TOKEN_FILE", raising=False)
+    for key, value in {"AUTH_MODE": "strict", "JWT_SECRET": SECRET, "JWT_ISSUER": ISSUER,
+                       "JWT_AUDIENCE": AUDIENCE, "MFA_REQUIRED": "false"}.items():
+        monkeypatch.setenv("PANTHEON_REGISTRY_" + key, value)
+    owner = FakeRegistry().service
+    monkeypatch.setattr(registry_app, "get_registry_service", lambda: owner)
+    registry = TestClient(registry_app.app)
+
+    def bridge(request, timeout=15):
+        response = registry.request(request.get_method(), urlparse(request.full_url).path,
+                                    content=request.data, headers=dict(request.header_items()))
+        if response.status_code >= 400:
+            raise HTTPError(request.full_url, response.status_code, response.text, {}, io.BytesIO(response.content))
+        return io.BytesIO(response.content)
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", bridge)
+
+    config = small_config(max_switches_per_year=40.0)
+    observations, _, _ = synthetic_observations(1700, seed=7)
+    inputs = F.build_volatility_inputs(observations, decision_time=DECISION_TIME, horizon="short", config=config)
+    model, report = V.fit_and_validate(inputs, config)
+    client = module._RegimeRegistryClient(TENANT)
+    first, again = [R.register_regime_model(client, model, report, input_refs=inputs.input_refs, config=config,
+                                            source_run_id=run_id) for run_id in ("rrun-1", "rrun-2")]
+    assert again == first and first.artifact_state == "candidate"
+    stored = [view.entry for view in owner.list_by_strategy(R.strategy_family_for(model))]
+    assert [(e.registry_id, e.lineage.source_run_ids) for e in stored] == [(first.registry_id, ["rrun-1"])]
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +517,7 @@ def test_route_cadence_windows_approved_candidates_and_canceled(research, monkey
     assert r4.json()["reason"] == "fit_run_already_recorded_today"
 
 
-def test_real_pool_cycle_ports_drive_fastapi_route_to_approved_medium_volatility(research, monkeypatch, tmp_path):
+def test_real_pool_cycle_ports_drive_fastapi_route_to_candidate_pending_approval(research, monkeypatch, tmp_path):
     """Real HttpPoolCyclePorts._urllib -> real FastAPI route -> real normalized store -> FakeRegistry."""
     import io
     import json
@@ -444,10 +539,7 @@ def test_real_pool_cycle_ports_drive_fastapi_route_to_approved_medium_volatility
 
     def fake_call(**kw):
         seen_registry.append((kw["method"], kw["url"], kw["token_variable"], kw["tenant_id"]))
-        if kw["url"].endswith("/api/registry/entries"):
-            return registry.create_entry(kw["body"], idempotency_key=kw["extra_headers"]["Idempotency-Key"])
-        registry_id = kw["url"].split("/entries/")[1].split("/advance")[0]
-        return registry.advance(registry_id, kw["body"])
+        return _registry_call(module, registry, kw)
 
     monkeypatch.setattr(module, "_retrain_call", fake_call)
 
@@ -542,8 +634,16 @@ def test_real_pool_cycle_ports_drive_fastapi_route_to_approved_medium_volatility
     assert fit["data_notes"]["tw_index_daily"]["rows"] == 3650
     by_axis = {(a["axis"], a.get("horizon")): a for a in fit["axes"]}
     med_vol = by_axis[("volatility", "medium")]
-    assert med_vol["registration"]["status"] == "approved", med_vol
-    assert med_vol["registration"]["model_version"] in fit["approved"]
+    assert med_vol["status"] == "validated" and med_vol["validation"]["passed"] is True, med_vol
+    assert med_vol["registration"]["status"] == "candidate"
+    assert med_vol["registration"]["reason"] == "pending_governance_approval"
+    assert fit["approved"] == [] and run["outcome_reason"] == "candidates_only"
+    # Every axis and horizon is written to the run; a passing model does not abort the rest.
+    assert [(a["axis"], a.get("horizon")) for a in fit["axes"]] == [
+        *((axis, h) for axis in ("volatility", "trend", "risk_appetite") for h in ("short", "medium")),
+        ("macro", None)]
+    assert not [c for c in registry.calls if c[1] == "approved"]
+    assert {e["artifact_state"] for e in registry.entries.values()} == {"candidate"}
     assert all(c[2] == "RESEARCH_REGISTRY_SERVICE_TOKEN" and c[3] == TENANT for c in seen_registry)
     assert all(e["metadata"]["scope"] == "paper" for e in registry.entries.values())
 
@@ -553,8 +653,8 @@ def test_real_pool_cycle_ports_drive_fastapi_route_to_approved_medium_volatility
         p_other = {"persona_id": f"persona-{idx}", "tenant_id": TENANT, "name": f"P{idx}", "mandate": "TW"}
         res = cycle.run(p_other, {**observe, "pool": {**observe["pool"], "persona_id": f"persona-{idx}"}}, f"pk-{idx}")
         assert res["act"]["regime_fit"]["status"] == "not_due"
-        assert res["act"]["regime_fit"]["reason"] == "recent_approved_fit"
-        assert res["act"]["regime_fit"]["next_due_date"] == "2027-06-24"
+        assert res["act"]["regime_fit"]["reason"] == "recent_fit_no_approved_models"
+        assert res["act"]["regime_fit"]["next_due_date"] == "2027-01-23"
         assert res["act"]["regime_fit"]["last_run_id"] == run_id
     assert _store_snapshot(module) == before
     assert len(module.store.list_runs()) == 1

@@ -119,7 +119,7 @@ def test_real_stage_tail_has_full_summary_and_no_raw_fields(probe, monkeypatch, 
     report = read(probe, cases)
     assert (report["relevant"], report["not_relevant"]) == (10, 12)
     with monkeypatch.context() as patch:
-        patch.setattr(probe, "run", lambda fetch: report)
+        patch.setattr(probe, "run", lambda fetch, after=None: report)
         patch.setattr(probe, "_request", lambda request: {"access_token": "private-token"})
         for key in probe.REQUIRED:
             patch.setenv(key, "https://private.invalid")
@@ -481,7 +481,7 @@ def test_time_split_boundary_timezone_and_unknown(probe):
     assert (split["at_or_before"]["case_files"], split["after"]["case_files"],
             split["unknown"]["case_files"]) == (1, 1, 4)
     assert split["unknown"]["relevant"] == 4
-    # Meeting reads carry no composed_at today: unknown, never inferred from the meeting.
+    # A meeting read without composed_at stays unknown, never inferred from the meeting.
     meeting = {"status": "ok", "items": GOOD, "truncated": False, "question": case("x")["groups"]["evidence"]["question"]}
     report = _split(probe, [case("p1"), case("p2")], meeting=meeting)
     assert report["diagnostics"]["time_split"]["unknown"]["case_files"] == 3
@@ -491,7 +491,7 @@ def test_time_split_boundary_timezone_and_unknown(probe):
         "diagnostics"]["time_split"]["after"]["case_files"] == 1
 
 
-def test_unset_cut_adds_nothing_and_invalid_cut_returns_one(probe, monkeypatch, capsys):
+def test_run_without_cut_adds_nothing_and_invalid_override_returns_one(probe, monkeypatch, capsys):
     cases = [case("a"), case("b")]
     assert "time_split" not in read(probe, cases)["diagnostics"]
     monkeypatch.setattr(probe, "_request", lambda request: {"access_token": "t"})
@@ -501,6 +501,31 @@ def test_unset_cut_adds_nothing_and_invalid_cut_returns_one(probe, monkeypatch, 
         monkeypatch.setenv("ACCEPTANCE_CASE_FILE_AFTER", bad)
         assert probe.main() == 1
         assert "invalid_ACCEPTANCE_CASE_FILE_AFTER" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("override,cut", [
+    (None, "2026-12-22T04:51:33Z"),
+    ("  ", "2026-12-22T04:51:33Z"),
+    ("2026-12-23T08:00:00+08:00", "2026-12-23T00:00:00Z"),
+])
+def test_main_splits_at_the_proven_deploy_unless_overridden(probe, monkeypatch, capsys, override, cut):
+    rows = [dict(case("at"), composed_at=cut),
+            dict(case("later"), composed_at=cut.replace("Z", ".000001Z"))]
+    responses = {"/bff/auth/dev-login": {"access_token": "t"},
+                 "/bff/meetings?page_size=50": {"items": []},
+                 "/bff/ooda/packets?page_size=100": {"items": [{"packet_id": "p"}]},
+                 "/bff/ooda/packets/p": {"data": {"case_file_view": {"case_files": rows}}}}
+    for key in probe.REQUIRED:
+        monkeypatch.setenv(key, "https://private.invalid")
+    monkeypatch.delenv("ACCEPTANCE_CASE_FILE_AFTER", raising=False)
+    if override is not None:
+        monkeypatch.setenv("ACCEPTANCE_CASE_FILE_AFTER", override)
+    monkeypatch.setattr(probe, "_request",
+                        lambda request: responses[request.full_url.removeprefix("https://private.invalid")])
+    assert probe.main() == 0
+    split = json.loads(capsys.readouterr().out)["diagnostics"]["time_split"]
+    assert split["after_utc"] == cut
+    assert (split["at_or_before"]["case_files"], split["after"]["case_files"]) == (1, 1)
 
 
 def test_time_split_survives_stage_tail_and_exit_stays_cumulative(probe, monkeypatch, capsys):

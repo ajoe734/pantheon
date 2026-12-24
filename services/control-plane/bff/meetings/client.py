@@ -1221,7 +1221,9 @@ def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         for u in (group.get("unavailable") or [])[:5] if isinstance(u, Mapping)
     ]
     shaped: Dict[str, Any] = {"status": status, "query": query, "request_ref": request_ref,
-                              "result_count": len(items), "unavailable": unavailable}
+                              "result_count": len(items), "unavailable": unavailable,
+                              # The case file's own stored time; never filled from meeting times.
+                              "composed_at": case_file.get("composed_at")}
     if question is not None:
         # The question the composer recorded and the public excerpts it found, so a reader can judge relevance
         # without the raw case file; private memory never enters the evidence group.

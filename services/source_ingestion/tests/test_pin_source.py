@@ -168,3 +168,112 @@ def test_runtime_wires_the_pin_source_and_reports_an_unset_path(tmp_path, monkey
     assert {"ingest-pinned", "ingest-unpinned"} <= set(runtime.store._receipts)  # unset: nothing is dropped
     pin = runtime._source_runtime_metrics()["ingest_schedule_journal"]["receipt_pin_source"]
     assert pin["resolved"] is False and "pin_source_not_configured" in pin["reason"]
+
+
+# ---- governed dataset ids (SOURCE-RETENTION-PINS-WIRED-20261224) ---------------------------------------------
+
+GMD = "gmd-2026-12-16-2bf5c0d835c4f9357e61e4479a5c232ecef98797"  # recorded hosted id shape
+
+
+def _stored_days(root: Path, days) -> Path:
+    manifests = root / "daily_bars" / "_manifest"
+    manifests.mkdir(parents=True, exist_ok=True)
+    for day in days:
+        (manifests / f"date={day}.json").write_text("{}")
+    return root
+
+
+def _gate_receipt(tmp_path: Path, ref: str) -> Path:
+    path = tmp_path / "backtest_runs.json"
+    path.write_text(json.dumps({"bt-1": {"dataset_id": ref.removeprefix("daily_bars:"), "source_dataset_refs": [ref]}}))
+    return path
+
+
+def test_a_governed_dataset_reference_pins_the_stored_days_up_to_its_end_day(tmp_path):
+    store = _stored_days(tmp_path / "store", ("2026-12-15", "2026-12-16", "2026-12-17"))
+    pins = PinSource([_gate_receipt(tmp_path, f"daily_bars:{GMD}")], run_files_root=store).read()
+    assert pins.dataset_ids == {GMD}
+    assert pins.trade_dates == {"2026-12-15", "2026-12-16"}  # not 12-17: after the dataset's end day
+
+
+def test_the_pinned_window_is_the_governed_market_window(tmp_path):
+    from services.research.governed_market_dataset import MarketPolicy, settled_market_policy
+    from services.source_ingestion.pin_source import GOVERNED_WINDOW_DAYS
+
+    assert GOVERNED_WINDOW_DAYS == MarketPolicy().window_days == settled_market_policy().window_days
+    start = datetime(2022, 1, 1)
+    days = [(start + timedelta(days=i)).date().isoformat() for i in range(GOVERNED_WINDOW_DAYS + 5)]
+    ref = f"gmd-{days[-1]}-{'a' * 40}"
+    pins = PinSource([_gate_receipt(tmp_path, ref)], run_files_root=_stored_days(tmp_path / "s", days)).read()
+    assert pins.trade_dates == set(days[5:])
+
+
+@pytest.mark.parametrize("ref", [f"daily_bars:{GMD}", "daily_bars:gmd-2026-12-16-short", "daily_bars:latest",
+                                 "gmd-not-an-id", "governed-market:us-daily"])
+def test_an_unresolved_daily_bars_reference_refuses(tmp_path, ref):
+    store = _stored_days(tmp_path / "store", ("2026-12-15",))  # the end day of GMD is not stored
+    source = PinSource([_gate_receipt(tmp_path, ref)], run_files_root=store)
+    with pytest.raises(PinSourceUnavailable, match="unresolved dataset reference"):
+        source.read()
+    assert source.health()["resolved"] is False
+
+
+def test_dated_daily_bars_references_of_member_books_pin_their_day(tmp_path):
+    refs = ["daily_bars:2026-12-09:tw-official:q:TWSE:2330:h",  # governed_official_open_source
+            "daily_bars:2026-11-18:collector:collector-tw-twse-price-history:twse-price-history-2026-11-18-0050:deadbeef1234",
+            "daily_bars://2330.TWSE/2026-11-19"]
+    (tmp_path / "book.json").write_text(json.dumps({"rows": [{"source_ref": r} for r in refs]}))
+    assert PinSource([tmp_path]).read().trade_dates == {"2026-12-09", "2026-11-18", "2026-11-19"}
+
+
+def test_a_governed_reference_without_a_store_refuses_and_a_logical_id_pins_nothing(tmp_path):
+    with pytest.raises(PinSourceUnavailable, match="no market data store root"):
+        PinSource([_gate_receipt(tmp_path, GMD)]).read()
+    assert PinSource([_gate_receipt(tmp_path, "governed-market:tw-daily")]).read().trade_dates == frozenset()
+
+
+def test_paper_ledger_and_member_book_sessions_are_pinned_as_taipei_days(tmp_path):
+    (tmp_path / "paper-account-a.json").write_text(json.dumps({
+        "schema_version": "paper_performance_ledger.v1", "turnover_by_session": {"2026-12-01": 1.0},
+        "last_futures_mark_session_date": "2026-12-02",
+        "performance_window": {"values": [{"as_of": "2026-12-03T05:30:00Z", "portfolio_value": 1.0}]}}))
+    (tmp_path / "book.json").write_text(json.dumps({"schema_version": "member_virtual_books.v1", "books": {
+        "k": {"observations": [{"event_time": "2026-12-03T20:00:00Z", "price": 1.0}]}}}))
+    assert PinSource([tmp_path]).read().trade_dates == {"2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"}
+
+
+def test_patterns_and_exclusions_leave_out_lock_files_and_the_lifecycle_outbox(tmp_path):
+    for name in ("rb-a-0123456789ab.json", "rb-a-0123456789ab.json.lifecycle-outbox.json",
+                 "rb-a-0123456789ab.json.lifecycle-outbox.json.member-books.json", "other.json"):
+        (tmp_path / name).write_text(json.dumps({"ingest_run_id": name}))
+    (tmp_path / "rb-a-0123456789ab.json.lock").write_text("not json")
+    pins = PinSource([f"{tmp_path}/rb-*.json", f"{tmp_path}/*.member-books.json", "!*.lifecycle-outbox.json"]).read()
+    assert pins.run_ids == {"rb-a-0123456789ab.json", "rb-a-0123456789ab.json.lifecycle-outbox.json.member-books.json"}
+    assert PinSource([f"{tmp_path}/paper-account-*.json"]).read().files_read == 0  # no account yet
+    with pytest.raises(PinSourceUnavailable, match="not found"):
+        PinSource([f"{tmp_path}/member-books/*.json"]).read()
+
+
+@pytest.mark.parametrize("replacements", [1, 99])
+def test_a_file_replaced_during_the_scan_is_rescanned_or_refused(tmp_path, monkeypatch, replacements):
+    import services.source_ingestion.pin_source as ps
+
+    path = tmp_path / "paper-account-a.json"
+    path.write_text(json.dumps({"ingest_run_id": "ingest-old"}))
+    real_fstat, done = ps.os.fstat, []
+
+    def fstat_then_replace(fd):
+        st = real_fstat(fd)
+        if len(done) < replacements:
+            done.append(1)
+            tmp = tmp_path / "next.tmp"
+            tmp.write_text(json.dumps({"ingest_run_id": f"ingest-new-{len(done)}"}))
+            tmp.replace(path)  # the atomic rewrite every paper writer uses
+        return st
+
+    monkeypatch.setattr(ps.os, "fstat", fstat_then_replace)
+    if replacements == 1:
+        assert PinSource([path]).read().run_ids == {"ingest-new-1"}  # never the replaced content
+    else:
+        with pytest.raises(PinSourceUnavailable, match="changed while it was read"):
+            PinSource([path]).read()

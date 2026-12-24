@@ -22,14 +22,17 @@ It never sends a Search query, never convenes a meeting and never starts a cycle
 numeric examples and a full-population summary. Only aggregate fingerprints of the sample keys leave the probe.
 This is cumulative history. The fixed offline cohort in test_case_file_research_evidence.py
 is evaluated separately. Neither public projection attests a composer release.
-Optional ACCEPTANCE_CASE_FILE_AFTER (ISO-8601 with a UTC offset or Z) adds only ``diagnostics.time_split``: the
+From the command line the report always carries ``diagnostics.time_split``. The cut is FIXED_AFTER, the completion
+of the first successful dev deploy serving backend 95ad18ff728672812d65380eb25183d4aa7f6809 (nonprod-deploy run
+50966010354; see this task's evidence.json). ACCEPTANCE_CASE_FILE_AFTER (ISO-8601 with a UTC offset or Z) overrides
+it; unset or blank keeps FIXED_AFTER. run() called without a cut adds no split. The split groups the
 case files, their verdicts and ``search_http_5xx`` counts, grouped by the case file's own ``composed_at`` as
 ``after`` (later than the cut), ``at_or_before`` (the cut instant included) and ``unknown`` (missing, not text,
 no offset or unparseable; never counted as ``after``). ``composed_at`` is read back as projected, never inferred
-from meeting time. /bff/ooda/packets projects it; /bff/meetings/{id} ``evidence_search`` does not today, so meeting
-case files land in ``unknown`` until the BFF projects it. The split is diagnostic only: ``passed``, thresholds, the
-verdicts and the exit code stay those of the cumulative population, so an old failure is never filtered out. An
-invalid cut exits 1; unset leaves the output and exit codes unchanged.
+from meeting time. /bff/ooda/packets and /bff/meetings/{id} ``evidence_search`` both project it; a backend serving
+an older BFF omits it from meetings, and those case files land in ``unknown``. The split is diagnostic only:
+``passed``, thresholds, the verdicts and the exit code stay those of the cumulative population, so an old failure is
+never filtered out. An invalid override exits 1.
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
 Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no case file from the new composer
 exists yet).
@@ -48,6 +51,7 @@ import urllib.request
 
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
 QUESTION_VERSION = "evidence_question.v1"
+FIXED_AFTER = "2026-12-22T04:51:33Z"
 NO_CASE_FILE = "no_case_file_from_question_aware_composer"
 MIN_EXCERPTS = 3
 MIN_PAGES = 3
@@ -399,13 +403,10 @@ def _request(request):
 
 
 def main() -> int:
-    after = None
-    raw_after = os.environ.get("ACCEPTANCE_CASE_FILE_AFTER", "").strip()
-    if raw_after:
-        after = _parse_instant(raw_after)
-        if after is None:
-            print("failed: invalid_ACCEPTANCE_CASE_FILE_AFTER")
-            return 1
+    after = _parse_instant(os.environ.get("ACCEPTANCE_CASE_FILE_AFTER", "").strip() or FIXED_AFTER)
+    if after is None:
+        print("failed: invalid_ACCEPTANCE_CASE_FILE_AFTER")
+        return 1
     missing = [name for name in REQUIRED if not os.environ.get(name, "").strip()]
     if missing:
         print("skipped: missing " + ", ".join(missing))
@@ -424,7 +425,7 @@ def main() -> int:
             return _request(urllib.request.Request(
                 base + path, method="GET", headers={"Authorization": "Bearer " + token}))
 
-        report = run(fetch) if after is None else run(fetch, after)
+        report = run(fetch, after)
     except RuntimeError as exc:
         print(f"failed: {exc}")
         return 1
