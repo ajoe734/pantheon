@@ -43,19 +43,20 @@ How to use it:
   candidate of Root
   [51616011842](https://github.com/ajoe734/pantheon/actions/runs/51616011842)
   (backend `4b9c5c933`, frontend `3e7414bb1`). Billing on the dev project
-  `pantheon-dev-20260902` was disabled for the fifth time: the project's
-  billing link had not changed since 2026-12-12 but billing was reported
-  disabled, so Google stopped the VM and the `dev.mvl-cap.tw` zone. The Root's
-  Deploy step lost its SSH session at 16:11:37Z ('closed by remote host',
-  right after the OpenClaw configure step, while it retired inactive
-  dormant-smoke profile containers). Its compensation hit an SSH timeout at
-  16:16:35Z and ended 'rollback incomplete' with exit 75; there was no Admit
-  and no verdict. Billing came back and the VM booted at 17:40:45Z; who
-  restored it was not read. Against the pre-deploy image baseline of that
-  Root, 54 of 59 running services carry new images: the 14 that have a
-  revision label show `4b9c5c933` (13) and `2d2ddc43d` (1), and `/bff/version`
-  is `4b9c5c933`. So this is `deployed, not accepted`, not a mix with the
-  previous release. At 17:51Z all 59 services were up; only
+  `pantheon-dev-20260902` was disabled for the fifth time (the billing account
+  it had been linked to on 2026-12-12 stopped paying), so Google stopped the
+  VM and the `dev.mvl-cap.tw` zone. The Root's Deploy step lost its SSH
+  session at 16:11:37Z ('closed by remote host', right after the OpenClaw
+  configure step, while it retired inactive dormant-smoke profile containers).
+  Its compensation hit an SSH timeout at 16:16:35Z and ended 'rollback
+  incomplete' with exit 75; there was no Admit and no verdict. With the
+  operator's approval another chatbox relinked the project to a different
+  billing account and started the VM at 17:40:37Z (booted 17:40:45Z, same IP);
+  it dispatched no Root and did not touch the lease. Against the pre-deploy
+  image baseline of that Root, 54 of 59 running services carry new images: the
+  14 that have a revision label show `4b9c5c933` (13) and `2d2ddc43d` (1), and
+  `/bff/version` is `4b9c5c933`. So this is `deployed, not accepted`, not a
+  mix with the previous release. At 17:51Z all 59 services were up; only
   `policy-learning-shadow-eval-scheduler` was unhealthy (its known first-hour
   degraded tick), after `paper-fleet-reconciler` and `source-ingest-scheduler`
   recovered from boot order. The scheduled Taiwan refresh 51633919635 (started
