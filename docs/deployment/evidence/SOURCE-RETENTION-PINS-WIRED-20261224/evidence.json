@@ -105,8 +105,8 @@
     },
     "other_new_writers": "none"
   },
-  "manifest_sync_required": false,
-  "manifest_note": ".current.sqlite3 and retention-last-run.jsonl are already registered in docs/operations/storage-manifest.json",
+  "manifest_sync_required": true,
+  "manifest_note": ".current.sqlite3 and retention-last-run.jsonl are already registered. The 8 compose_path keys named by SOURCE_INGEST_PIN_EVIDENCE_PATHS are not: the Storage manifest check in Smoke acceptance fails on them. They are read paths, not new writers. This task does not own docs/operations/storage-manifest.json. The entries must land in the same PR as the compose change, because an entry that matches nothing on dev also fails.",
   "tests": {
     "command": "python -m pytest -q services/source_ingestion/tests/test_retention.py services/source_ingestion/tests/test_pin_source.py",
     "result": "full run of the two files: 56 passed, 1 skipped, 1 failed (the second changed assertion); after that one line update the test was rerun alone and passed. The skip is the hosted shape test (RETENTION_SHAPED=1).",
@@ -124,5 +124,150 @@
     "ingest_schedule.jsonl (301 MB) is not trimmed by this task: receipt retention is off while retention is report only.",
     "research_runs.json is not scanned; a dataset named only there is not protected. Operator should check this before enforce mode.",
     "An evidence file over 16 MiB blocks all deletion; hosted paper file sizes were not checked."
-  ]
+  ],
+  "proposed_manifest_entries": [
+    {
+      "kind": "compose_path",
+      "name": "/data/research-orchestrator/alpha-replication/alpha_replication_queue.jsonl",
+      "owner": "compose:research-orchestrator",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    },
+    {
+      "kind": "compose_path",
+      "name": "/data/research-orchestrator/alpha-replication/alpha_revalidation_loop_records.json",
+      "owner": "compose:research-orchestrator",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    },
+    {
+      "kind": "compose_path",
+      "name": "/data/research-orchestrator/alpha-replication/backtest_runs.json",
+      "owner": "compose:research-orchestrator",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    },
+    {
+      "kind": "compose_path",
+      "name": "/data/research-orchestrator/alpha-replication/replication_admissions.jsonl",
+      "owner": "compose:research-orchestrator",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    },
+    {
+      "kind": "compose_path",
+      "name": "/data/runtime/paper-performance/*.member-books.json",
+      "owner": "compose:paper-runtime",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    },
+    {
+      "kind": "compose_path",
+      "name": "/data/runtime/paper-performance/member-books/*.json",
+      "owner": "compose:paper-runtime",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    },
+    {
+      "kind": "compose_path",
+      "name": "/data/runtime/paper-performance/paper-account-*.json",
+      "owner": "compose:paper-runtime",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    },
+    {
+      "kind": "compose_path",
+      "name": "/data/runtime/paper-performance/rb-*.json",
+      "owner": "compose:paper-runtime",
+      "growth_driver": "existing file written by its owner; source-ingest only reads it (read only mount) as pin evidence",
+      "growth_per_day": "0 from this change; owner growth unmeasured on hosted (RC3 WP3.3)",
+      "cap": "none verified in code; the pin scan refuses a file over 16 MiB",
+      "cleanup": "none added by this change",
+      "readers": [
+        "docker-compose.yml",
+        "services/source_ingestion/pin_source.py"
+      ],
+      "bound_status": "unreviewed",
+      "register_class": "RC3",
+      "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+    }
+  ],
+  "manifest_check": {
+    "failures_without_entries": 8,
+    "failures_with_proposed_entries": 0,
+    "method": "check_storage_manifest.check() on an in-memory copy of the manifest"
+  },
+  "ci_followup_2026_12_24": {
+    "ci_at_a276ced3a4": "Only the Storage manifest check failed Smoke acceptance; later Smoke steps were skipped. The build-input reader guard is continue-on-error (advisory), so its annotation does not fail the job. All other test jobs passed.",
+    "local_after_merging_dev": {
+      "market_data_budget": "scripts/test_check_market_data_budget.py 21 passed; check_market_data_budget.py exit 0",
+      "compose_contracts_smoke_step": "33 passed, 1 failed: the postgres reader readiness test, 'Postgres DSN is required' (no PostgreSQL on this host)",
+      "source_ingestion": "25 related test files completed with exit 0 (1002 passed, 73 skipped, postgres-backed cases among the skips). test_snapshot_current_record_store.py and test_yahoo_taiwan_connectors.py: 42 passed, 1 deselected (the hosted shaped copy test, too slow here).",
+      "not_completed": "the full source ingestion suite (5916 tests) and the batches that hit the time bound are not counted"
+    },
+    "waiting_on": "registration of proposed_manifest_entries in this PR by an authorized manifest step"
+  }
 }
