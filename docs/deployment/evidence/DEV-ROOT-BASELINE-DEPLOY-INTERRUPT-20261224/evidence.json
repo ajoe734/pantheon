@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-ROOT-BASELINE-DEPLOY-INTERRUPT-20261224",
+  "problem_register_class": "RC1 WP1.6",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "scope": [
+    ".github/workflows/nonprod-deploy.yml",
+    "scripts/test_dev_environment_lease_deploy_contract.py",
+    "docs/deployment/evidence/DEV-ROOT-BASELINE-DEPLOY-INTERRUPT-20261224/evidence.json"
+  ],
+  "incident": {
+    "root_run_id": 51616011842,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/51616011842",
+    "read": "gh api jobs?filter=all and gh run download of the admission and prior-artifact artifacts on 2026-12-24; read-only",
+    "deploy_job": "failure, attempt 1",
+    "switch_step": "failure",
+    "deploy_compensation_step": "failure",
+    "admit_job": "skipped, 0 steps",
+    "sealed_candidate_backend_sha": "4b9c5c933bf0005eed5541738bd4a01250a8aee6",
+    "sealed_previous_fe_manifest_backend_sha": "b57469be0fb83822f4844740b8c7d014bd0ba200",
+    "sealed_previous_frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99"
+  },
+  "rule": {
+    "added_case": "Deploy job and switch step each concluded failure or cancelled, the switch step status is completed, and every Admit step across attempts (if any is listed) concluded skipped.",
+    "unchanged_requirements": "Newest non-skipped switch only; one unexpired admission artifact from the deploy attempt; candidate_backend_sha equals the served BFF on Pantheon dev; previous_fe_manifest_backend_sha and previous_frontend_sha equal the current FE manifest.",
+    "still_rejected": "Deploy job failure with a successful switch step, switch step failure with a successful deploy job, timed_out or other conclusions, any Admit step in the interrupted case.",
+    "baseline_source": "<deploymentState>_frontend_pair_manifest+served_bff_after_interrupted_backend_deploy_root_<run id>; backend_switch_run_id also holds the run id."
+  },
+  "reader_audit": {
+    "search": "git grep -nE 'baseline_source|backend_switch_run_id|rollback-baseline[.]json' outside docs; hits in reconciliation-drift, evolution and source_ingestion are unrelated fields of the same name",
+    "baseline_source": "Written into rollback-baseline.json by the rollback_baseline step. No workflow step or script reads it; only the contract tests assert it. No reader parses or enumerates its values, so the new value needs no further handling.",
+    "backend_switch_run_id": "The shell variable feeds the log line, the new baseline_source value and the JSON field. No workflow step or script reads the JSON field; only the contract tests assert it.",
+    "rollback_baseline_json": "The next Root's DRIFT_PY reads schema_version and the three identity SHAs only.",
+    "step_outputs": "sha, manifest_backend_sha and frontend_sha keep their meaning: previous backend is the served BFF, the frontend predecessor check (--predecessor-bff-sha) keeps the manifest backend."
+  },
+  "restore_target": {
+    "conclusion": "A later Root that fails compensates to the images it captured under its own lease, not to an older release.",
+    "chain": [
+      "Capture actual prior artifacts under pinned dev lease passes steps.rollback_baseline.outputs.sha as PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA and the manifest backend separately to scripts/capture_dev_artifact_baseline.py.",
+      "scripts/dev_release_artifact_driver.py capture requires /bff/version to equal that previous backend, archives the running images of the three sealed services (dev_release_artifacts.capture_images) and records the image id of every running or completed Compose service (capture_stack).",
+      "Compensate dev deployment failure reads artifact-baseline.json from the same run id and attempt (scripts/dev_artifact_compensation_evidence.py prepare --provenance runner-local) with scope stack for a v2 baseline, and restores those image ids."
+    ],
+    "fail_closed_condition": "capture_images rejects a sealed service whose OCI revision is neither absent, empty, unknown nor the previous backend SHA. capture_stack also rejects a service with other than one container. Both stop the Root at capture, before any candidate mutation and without compensation.",
+    "not_verified": "No VM access: the revision labels and container counts of the running services were not read. Only the public version fact and the brief's labels (4b9c5c933 or 2d2ddc43d, the latter being the pinned OpenClaw upstream commit) are available."
+  },
+  "residual_findings_outside_scope": [
+    "If the next switching Root also fails and compensates successfully back to 4b9c5c933, the served BFF still differs from the manifest backend b57469be0 while the newest switching Root's candidate is a different SHA. The baseline step then rejects on candidate_backend_sha and later Roots are blocked again. This task keeps that drift failing closed.",
+    "The lookup reads the latest 30 completed workflow_dispatch Roots on dev. On 2026-12-24 Root 51616011842 was the newest of them; after 29 further completed Roots that do not switch, plus the running one, it leaves the window and the step reports no completed backend-switching Root."
+  ],
+  "runtime": "No hosted write, Root dispatch or rerun, lease change, workflow input, schedule, writer or blocking check. manifest_sync_required is not applicable.",
+  "test_changes": "Added cases only; no existing test or assertion changed. _cut_off_fixture uses the job, step and sealed baseline rows of Root 51616011842.",
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py scripts/test_cross_repo_release_controller.py scripts/test_nonprod_deploy_pair_contract_precheck.py scripts/test_agora_compat_manifest.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_compensation_restores_steady_services.py --tb=short",
+      "result": "705 passed",
+      "exit_code": 0
+    },
+    { "command": "git diff --check", "exit_code": 0 }
+  ],
+  "delivery_checks": {
+    "branch_ci": "Verify Branch CI on the PR head and on the merge commit.",
+    "merged": "Requires the approved PR to merge to dev.",
+    "deployed": "Coordinator: the next dev Root from a dev tip containing the merge passes the baseline step with the new baseline_source.",
+    "accepted": "Coordinator: that Root switches the frontend, /deployment.json bffCommit equals /bff/version and its acceptance stage passes."
+  }
+}
