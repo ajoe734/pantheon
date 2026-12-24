@@ -137,9 +137,35 @@ def test_same_stored_search_citation_is_visible_or_redacted_by_reader(open_deman
     withheld, (row,) = probe("viewer")
     assert row["ref_id"] == ref and row["redacted"] and row["required_capability"] == "artifact.read"
     assert "search_excerpt_status" not in str(row) and item["excerpt"] not in str(row)
-    assert not withheld["passed"] and withheld["research_demands_citing_non_test_excerpt"] == 0
-    assert withheld["citation_counts"]["redacted"] == 1
+    assert withheld["passed"] and withheld["research_demands_citing_non_test_excerpt"] == 0
+    assert withheld["citation_counts"]["redacted"] == 1 and withheld["citation_counts"]["visible"] == 0
+    assert withheld["research_demands_with_verified_excerpt_count"] == 1
+    assert withheld["verified_search_excerpt_count"] == 1
     assert source_id not in str(withheld) and demand["demand_id"] not in str(withheld)
+
+
+def test_viewer_redacted_search_citation_with_zero_verified_count_still_fails(open_demand, probe, monkeypatch):
+    demand = open_demand(lambda request_id: _news(request_id, KO))
+    read = owner_reads.read_records
+
+    def unverified(*args):
+        saved, = read(*args)
+        saved.pop("case_file")
+        return [saved]
+
+    monkeypatch.setattr(owner_reads, "read_records", unverified)
+    withheld, (row,) = probe("viewer")
+    assert row["ref_id"] == f"evidence:search_excerpt:{KO}" and row["redacted"] is True
+    assert row["required_capability"] == "artifact.read"
+    assert "search_excerpt_status" not in str(row)
+    assert not withheld["passed"] and not withheld["skipped"]
+    assert withheld["reason"] == "no_verified_search_excerpt"
+    assert withheld["citation_counts"]["redacted"] == 1 and withheld["citation_counts"]["visible"] == 0
+    assert withheld["research_demands_citing_non_test_excerpt"] == 0
+    assert withheld["research_demands_with_verified_excerpt_count"] == 0
+    assert withheld["verified_search_excerpt_count"] == 0
+    assert withheld["verified_search_excerpt_counts_present"] is True
+    assert KO not in str(withheld) and demand["demand_id"] not in str(withheld)
 
 
 def test_saved_excerpt_survives_other_sources_filling_global_cap(open_demand, probe, monkeypatch):
