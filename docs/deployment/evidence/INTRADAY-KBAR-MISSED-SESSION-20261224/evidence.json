@@ -1,0 +1,64 @@
+{
+  "task_id": "INTRADAY-KBAR-MISSED-SESSION-20261224",
+  "scope": "functional evidence only; no VM, SSH or hosted access was used",
+  "design": {
+    "plan": "run_finmind_kbar_1m_session runs intraday_backfill.print_session_plan inside the source-ingest container (live store, zero provider calls) and passes KBAR_SESSION_PLAN to finmind_kbar_1m_run.py",
+    "window": "5 newest governed trading days including the run day; only symbols with no stored, quarantined, provider-empty or non-trading entry are listed",
+    "execution": "newest session first with all active symbols (unchanged), then each missed session newest-first through the same schedule -> run-scheduled -> run_post_close_session path, with only the missing symbols",
+    "preflight_script": "unchanged"
+  },
+  "limits": {
+    "run_timeout": "all sessions share SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS; a late session starts only if the remainder is at least max(60s, longest session so far)",
+    "broker_window": "no late session starts within 25 minutes before 11:30Z or 13:30Z",
+    "provider_cap": "shared 4500 per hour KBar budget in the API process; a quota, credential or disk answer stops the run",
+    "disk_guard": "unchanged; checked by run_backfill before each request and write in every session",
+    "cooldown": "after a failed session the run waits SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS (default 60) plus 2s before the next, because the owner cools the whole connector even for forced runs",
+    "unrun_session": "if the owner does not run a session, no later session is scheduled in that run"
+  },
+  "receipt": {
+    "fields": [
+      "sessions[session_date,result,reason,symbols,requests]",
+      "catch_up"
+    ],
+    "failed_reasons_added": [
+      "kbar_catch_up_session_failed",
+      "kbar_catch_up_plan_unavailable",
+      "provider_credential_error",
+      "disk_budget_exhausted"
+    ]
+  },
+  "runtime_budget": {
+    "hosted_3_symbols": {
+      "extra_provider_requests_per_missed_session": 3,
+      "approx_response_bytes_per_missed_session": 112224,
+      "projected_stored_bytes_per_missed_session": 37560,
+      "max_extra_requests_per_run_4_late_sessions": 12,
+      "max_total_requests_per_run": 15
+    },
+    "symbols_200": {
+      "extra_provider_requests_per_missed_session": 200,
+      "approx_response_bytes_per_missed_session": 7481600,
+      "projected_stored_bytes_per_missed_session": 2504000,
+      "max_extra_requests_per_run_4_late_sessions": 800,
+      "max_total_requests_per_run": 1000
+    },
+    "byte_basis": "response: 271 real-shaped KBar rows as JSON; stored: intraday_store projection 271 x 42 bytes + 10% quarantine allowance",
+    "new_schedule": false,
+    "new_writer": false
+  },
+  "manifest_sync_required": false,
+  "hosted_criterion_for_coordinator": "the first post-close refresh after deploy stores 2026-12-24 for 0050, 2317 and 2330",
+  "verification": {
+    "new_tests": "scripts/test_finmind_kbar_release_preflight.py, section INTRADAY-KBAR-MISSED-SESSION-20261224: real run.py, real runtime app, real store; only the FinMind read, clock and disk probe replaced",
+    "batch_1": "pytest -n 8 test_finmind_kbar_release_preflight.py test_intraday_*.py test_finmind_kbar.py: 1539 passed",
+    "batch_2": "pytest -n 8 test_dev_tw_market_refresh.py test_dev_tw_market_refresh_workflow.py test_deploy_nonprod_vm.py test_intraday_hosted_native_records.py: 829 passed, 2 skipped, 3 failed",
+    "preexisting_failures": "the 3 failures (test_deploy_nonprod_vm.py interrupt_while_entering, interrupt_at_any_profile[0-TERM-143], steady_check_fails_when_source_ingest_was_killed_for_memory) also fail on an unchanged origin/dev export, where that file had 12 failures; the failing set varies between runs",
+    "rerun_after_final_edit": "test_finmind_kbar_release_preflight.py all passed, and the kbar cases of test_dev_tw_market_refresh(_workflow).py passed"
+  },
+  "changed_assertions": [],
+  "known_limits": [
+    "A reconciled late session moves the connector watermark back to that older date until the next reconciled newest session; no consumer of this watermark was found for tw_price_1m and configured.py is outside this task",
+    "If any late session fails, the receipt status is failed even though the newest session is stored",
+    "A session older than the 5-day window is not recovered automatically"
+  ]
+}

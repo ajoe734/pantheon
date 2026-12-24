@@ -19,7 +19,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
+import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -97,6 +99,8 @@ MAX_PENDING_RECHECK_TRADING_DAYS = 10
 DEFAULT_PENDING_RECHECK_MAX_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_PENDING_RECHECK_SYMBOL_DAYS = DEFAULT_UNIVERSE_SIZE  # 200
 MAX_CONSECUTIVE_FETCH_ERRORS = 5
+# Governed sessions (the run day included) a post-close refresh checks for a missed minute day.
+CATCH_UP_TRADING_DAYS = 5
 _HEX_SHA256_CHARS = frozenset("0123456789abcdef")
 _MAX_PENDING_MANIFEST_BYTES = DEFAULT_MAX_VERIFIED_MANIFEST_BYTES
 _MAX_PENDING_SHARD_COMPRESSED_BYTES = DEFAULT_MAX_VERIFIED_SHARD_COMPRESSED_BYTES
@@ -221,6 +225,45 @@ def _governed_gate(day: date) -> bool:
     from services.execution.lean_runtime.instrument_candidates import is_trading_day
 
     return bool(is_trading_day(day))
+
+
+def plan_post_close_sessions(
+    store: IntradayStore,
+    symbols: Sequence[str],
+    session_date: str,
+    *,
+    trading_days: int = CATCH_UP_TRADING_DAYS,
+) -> list[dict[str, Any]]:
+    """Newest-first governed sessions ending at ``session_date`` with the symbols still to fetch.
+
+    Read-only and zero provider calls. A stored, quarantined, provider-empty or non-trading
+    symbol-day is complete and never listed as missing.
+    """
+    end = date.fromisoformat(session_date)
+    days = governed_trading_days(end - timedelta(days=trading_days * 6 + 30), end)[:trading_days]
+    return [
+        {
+            "session_date": day.isoformat(),
+            "missing": [
+                s for s in symbols
+                if not store.is_symbol_day_complete(normalize_kbar_symbol(s), day.isoformat())
+            ],
+        }
+        for day in days
+    ]
+
+
+def print_session_plan() -> None:
+    """Container-side entry for the refresh script: one JSON line from the live intraday store."""
+    try:
+        symbols = [s.strip() for s in os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "").split(",") if s.strip()]
+        plan: dict[str, Any] = {"sessions": plan_post_close_sessions(
+            IntradayStore.from_env(), list(dict.fromkeys(symbols))[:DEFAULT_UNIVERSE_SIZE],
+            os.environ.get("KBAR_SESSION_DATE", "").strip(),
+        )}
+    except Exception as exc:  # noqa: BLE001 - reported in the refresh receipt, never raised
+        plan = {"error": type(exc).__name__}
+    print(json.dumps(plan))
 
 
 @dataclass

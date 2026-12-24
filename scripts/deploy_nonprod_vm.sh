@@ -4904,11 +4904,20 @@ run_finmind_kbar_1m_session() {
     KBAR_1M_JSON='{"status":"failed","reason":"controller_token_unavailable","requests_made":0}'
     return 0
   fi
+  # Missed sessions are read from the live intraday store, which only the API container can see.
+  local session_plan=""
+  if [[ -n "${cid}" && -n "${KBAR_SESSION_DATE:-}" ]]; then
+    session_plan="$(docker exec -e KBAR_SESSION_DATE="${KBAR_SESSION_DATE}" \
+      -e SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" "${cid}" \
+      python3 -c 'from services.source_ingestion.intraday_backfill import print_session_plan; print_session_plan()' 2>/dev/null)" \
+      || session_plan='{"error":"plan_exec_failed"}'
+  fi
   out="$(SOURCE_INGEST_API_URL="${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}" \
     SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
     SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS="${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS:-900}" \
     SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
     KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}" \
+    KBAR_SESSION_PLAN="${session_plan}" \
     _finmind_kbar_1m_guarded_exec run "${managed_dir}"
   )" || true
   if [[ -z "${out}" ]] || ! printf '%s' "${out}" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))); assert isinstance(d, dict); json.dumps(d, ensure_ascii=False, allow_nan=False).encode("utf-8")' >/dev/null 2>&1; then
