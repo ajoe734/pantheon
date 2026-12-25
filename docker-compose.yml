@@ -1208,7 +1208,9 @@ services:
       PERSONA_RESEARCH_BACKTEST_ENABLED: ${PERSONA_RESEARCH_BACKTEST_ENABLED:-false}
       PERSONA_QUANTLIB_PRICING_ENABLED: ${PERSONA_QUANTLIB_PRICING_ENABLED:-false}
       PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED: ${PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED:-false}
-      PANTHEON_OPENCLAW_BASE_PATCH: '{"gateway":{"http":{"endpoints":{"responses":{"enabled":true}}}},"plugins":{"load":{"paths":null},"entries":{"pantheon-persona-tools":null}}}'
+      # mcp.sessionIdleTtlMs: end idle MCP stdio helpers after 1 minute (OpenClaw default: 10). Idle helpers
+      # from finished runs filled the container's memory limit and the kernel killed processes. 0 disables cleanup.
+      PANTHEON_OPENCLAW_BASE_PATCH: '{"mcp":{"sessionIdleTtlMs":60000},"gateway":{"http":{"endpoints":{"responses":{"enabled":true}}}},"plugins":{"load":{"paths":null},"entries":{"pantheon-persona-tools":null}}}'
     depends_on:
       openclaw-data-init:
         condition: service_completed_successfully
