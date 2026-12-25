@@ -1,23 +1,106 @@
 {
-  "task_id": "TRADE-JOURNEY-SUPERSEDED-REASON-20261225-DEV",
-  "origin_task_id": "TRADE-JOURNEY-SUPERSEDED-REASON-20261225",
-  "state": "partial_blocked",
-  "base_sha": "d72a1969b2",
-  "done": [
-    "lifecycle projector keeps reason_code on expired_no_price trade_decision events (test failed with KeyError before the change)",
-    "recorded hosted detail and timeline of tj_f16478e6 copied unchanged into the test fixtures"
-  ],
-  "not_done": "BFF outcome, next_step and timeline, _journey_where filter, release probe and their tests",
-  "finding": {
-    "claim_tested": "no writer other than supersede_pending_decision puts retired_binding_id into a decision expiry",
-    "result": "false",
-    "other_writer": "services/execution/lean_runtime/paper_signal_producer.py PaperSignalProducer._hold_paused writes reason held_past_discovery_window with retired_at, retired_binding_id and replacement_binding_id",
-    "reproduction": "events of test_paper_parked_operator_pause.py::test_paused_successor_closes_before_record_retention_not_silently_at_day_45 run through the pre-change projector and BFF: reason_detail carries retired_binding_id, no reason_code, expired_at 2026-12-30T07:01:00+00:00, retired_at 2026-12-02T10:00:00Z",
-    "proposed_rule": "reason_code present: superseded only when it equals superseded_by_publication. reason_code absent: superseded only when retired_binding_id is present and expired_at is the same instant as retired_at (supersede_pending_decision sets expired_at=retired_at). Same rule in _journey_where and the release probe."
+ "task_id": "TRADE-JOURNEY-SUPERSEDED-REASON-20261225-DEV",
+ "origin_task_id": "TRADE-JOURNEY-SUPERSEDED-REASON-20261225",
+ "owner": "Claude2",
+ "reviewer": "Antigravity2",
+ "recorded_on": "2026-12-25",
+ "state": "verified_no_increment",
+ "rejoin": "The implementation is already on dev through PR #9300. The origin task keeps hosted acceptance and the problem-register entry.",
+ "tested_commit": "c915b62c80 (anchor 6f61ce4694 merged with dev 8ed5d748e0); later dev 5b480b47f6 (#9303) changes only .orchestrator and its own evidence",
+ "increment": "none: this branch differs from origin/dev only by this file. The anchor's projector change equals dev's; its projector test and its two fixture copies (identical bytes, longer names) were dropped as duplicates.",
+ "rule": [
+  "a non-empty reason_code on the projected expire event wins; superseded only when it is superseded_by_publication",
+  "without it: superseded only when reason_detail.retired_binding_id is present and expired_at and retired_at are non-empty identical strings"
+ ],
+ "acceptance_results": [
+  {
+   "acceptance": 1,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met",
+   "increment": "none",
+   "basis": "lifecycle_projector.py copies reason_code only for expired_no_price; test_expired_trade_decision_keeps_producer_reason_code (retired and ordinary, park event unchanged)"
   },
-  "verification": {
-    "command": "pytest -q services/trade_journey/test_lifecycle_projector.py services/control-plane/bff/tests/test_trade_journey_parked_expired.py",
-    "result": "193 passed"
+  {
+   "acceptance": 2,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met under the adopted rule",
+   "increment": "none",
+   "basis": "trade_journeys._is_superseded_expiry and _journey_where. Search of services (*.py, tests excluded) for retired_binding_id: decision expiries get it from intraday_settlement.supersede_pending_decision (expired_at = retired_at) and from paper_signal_producer retired release context and held_past_discovery_window (expired_at = observation clock). The original wording 'no other writer' is false; the time-pair rule excludes the others."
   },
-  "runtime_budget": "no job, writer or table added so far; no reprojection run"
+  {
+   "acceptance": 3,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met",
+   "increment": "none",
+   "basis": "test_real_retirement_chain_old_and_new_projections compares the preserved fields and target_open_before_retirement, including absent target time"
+  },
+  {
+   "acceptance": 4,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met",
+   "increment": "none",
+   "basis": "superseded BUY/SELL/HOLD: next_step null, excluded from every list attention value and the attention endpoint. Ordinary non-hold expiry is returned by the list filter attention=attention; the /attention endpoint omits all terminal journeys, expiries included."
+  },
+  {
+   "acceptance": 5,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met",
+   "increment": "none",
+   "basis": "assert_superseded: list and detail outcome equal; timeline superseded on new and old projections"
+  },
+  {
+   "acceptance": 6,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met",
+   "increment": "none",
+   "basis": "real retirement_producer chain and recorded tj_f16478e6 rows; #9300 only adds tests (no existing test line changed); parked-expired and cockpit/trading pulse files pass"
+  },
+  {
+   "acceptance": 7,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met under the adopted rule",
+   "increment": "none",
+   "basis": "probe scans expired journeys of the last 30 days, at most 5 pages; new and old cases tested. List rows carry no projected reason_code, so the scan uses the time-pair rule or the answered code."
+  },
+  {
+   "acceptance": 8,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "met",
+   "increment": "none",
+   "basis": "see runtime_budget"
+  },
+  {
+   "acceptance": 9,
+   "dev_version": "86f7d100fb (PR #9300)",
+   "result": "#9300 met; this task pending",
+   "increment": "none",
+   "basis": "PR #9300 head 14ef1a7484: all reported checks SUCCESS, Antigravity2 approval; this PR needs its own CI and review"
+  }
+ ],
+ "held_past_discovery_window_check": {
+  "method": "uncommitted script: test_paper_parked_operator_pause.world(), tick at 2026-12-30T07:01Z, events through the real projector and BFF; BUY and SELL set on the recorded events; new rows and rows with reason_code removed",
+  "producer_values": "reason_code held_past_discovery_window, expired_at 2026-12-30T07:01:00+00:00, retired_at 2026-12-02T10:00:00Z, retired_binding_id present",
+  "result": "not superseded in any of the four cases; outcome target_session_not_reconciled_by_expiry; next_step review_market_data_refresh; probe failed=[]; Postgres attention=attention filter keeps both new and old rows (the script added them to SQL_CASES of the existing test)",
+  "timeline": "new rows show held_past_discovery_window; old rows show target_session_not_reconciled_by_expiry"
+ },
+ "test_runs": [
+  {
+   "files": "services/trade_journey/test_lifecycle_projector.py, bff/tests/test_trade_journey_parked_expired.py, bff/tests/test_trade_journey_superseded_expiry.py",
+   "result": "207 passed, exit 0"
+  },
+  {
+   "files": "all 15 bff/tests cockpit and trading pulse files, run in bounded batches",
+   "result": "347 passed, exit 0 for each completed batch",
+   "note": "three earlier larger batches hit their time limit (exit 124) and are not counted; every file in them was rerun to completion"
+  }
+ ],
+ "runtime_budget": {
+  "new_jobs": 0,
+  "new_writers": 0,
+  "new_tables": 0,
+  "reprojection": false,
+  "probe_added_list_pages_max": 5,
+  "manifest_sync_required": false
+ },
+ "not_in_scope": "post-deployment hosted acceptance and docs/operations/problem-register.md"
 }
