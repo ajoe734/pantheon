@@ -253,6 +253,14 @@ def _validate_anchor_pr_bridge(api, live, task, repo_id):
              and bridge.get("review_proof_ref") is None
              and bridge.get("intent_nonce") is None,
              "github_review_bridge is not an unreviewed anchor or WIP PR")
+    _validate_bridge_target(api, live, task, repo_id, bridge)
+    head_sha = bridge.get("head_sha")
+    _require(head_sha is None or (isinstance(head_sha, str) and _HEX40.fullmatch(head_sha)),
+             "invalid anchor PR head SHA")
+
+
+def _validate_bridge_target(api, live, task, repo_id, bridge):
+    """The recorded PR must be this card's own branch in its registered repository."""
     expected_repo = api.repository_slug(live, repo_id)
     _require(expected_repo and bridge.get("repository") == expected_repo
              and bridge.get("base", "dev") == "dev",
@@ -262,11 +270,34 @@ def _validate_anchor_pr_bridge(api, live, task, repo_id):
     _require(isinstance(head_branch, str)
              and re.fullmatch(re.escape(prefix + task["id"]) + r"(?:-v[0-9]+)?", head_branch),
              "anchor PR bridge head branch mismatch")
-    head_sha = bridge.get("head_sha")
-    _require(head_sha is None or (isinstance(head_sha, str) and _HEX40.fullmatch(head_sha)),
-             "invalid anchor PR head SHA")
     pr_num = bridge.get("pr") if bridge.get("pr") is not None else bridge.get("pr_number")
     _require(type(pr_num) is int and pr_num > 0, "invalid anchor PR number")
+
+
+def _validate_return_bridge(api, live, task, repo_id):
+    """The reopen record must be the one written by this card's formal return."""
+    bridge = task[api.GITHUB_REVIEW_BRIDGE_KEY]
+    record = task[api.REVIEW_REQUEUE_INTENT_KEY]
+    _validate_bridge_target(api, live, task, repo_id, bridge)
+    reviews = api._github_review_bridge_module()
+    # The target check tolerates a missing base and a legacy PR field. A return proof may not.
+    _require(bridge.get("base") == "dev"
+             and all(type(bridge.get(key)) is int and bridge[key] > 0 for key in ("pr", "github_review_id")),
+             "returned review bridge lacks its base, PR or review id")
+    actor = bridge.get("actor")
+    _require(isinstance(actor, str) and actor.strip() and actor == record.get("reopened_by")
+             and actor != task["owner"], "returned review bridge lacks an independent reviewer")
+    head_sha, nonce = bridge.get("head_sha"), bridge.get("intent_nonce")
+    _require(bridge.get("decision") == reviews.REOPEN
+             and isinstance(head_sha, str) and _HEX40.fullmatch(head_sha)
+             and bridge.get("review_proof_ref") == "refs/tags/"
+             + reviews.review_proof_tag_name(decision=reviews.REOPEN, head_sha=head_sha)
+             and isinstance(nonce, str) and nonce,
+             "returned review bridge does not prove the reviewed head")
+    recorded = api._parse_utc_timestamp(bridge.get("recorded_at"))
+    reopened = api._parse_utc_timestamp(record.get("reopened_at"))
+    _require(recorded and reopened and recorded <= reopened,
+             "returned review bridge belongs to another review decision")
 
 
 def _editable(api, live, task, *, resolve_scope=False):
@@ -282,14 +313,21 @@ def _editable(api, live, task, *, resolve_scope=False):
              "reserved owner or work class")
     # Return admission below also needs the owner blocker and revision audit.
     allowed_reserved = {api.REVIEW_REQUEUE_INTENT_KEY}
-    if resolve_scope and task.get(api.GITHUB_REVIEW_BRIDGE_KEY):
-        _validate_anchor_pr_bridge(api, live, task, repo_id)
+    bridge = task.get(api.GITHUB_REVIEW_BRIDGE_KEY)
+    returned_review = False
+    if resolve_scope and bridge:
+        returned_review = (api.REVIEW_REQUEUE_INTENT_KEY in task and isinstance(bridge, dict)
+                           and bridge.get("mode") == "pull_request_review")
+        validate = _validate_return_bridge if returned_review else _validate_anchor_pr_bridge
+        validate(api, live, task, repo_id)
         allowed_reserved.add(api.GITHUB_REVIEW_BRIDGE_KEY)
     for key in _RESERVED - allowed_reserved:
         _require(not task.get(key), f"reserved authority or delivery binding: {key}")
     if "dev_bridge" in task:
         _verify_bridge(api, task, live=live, repo_id=repo_id)
     api._dependency_contract_validate_worker_recovery(task["id"], task)
+    # The caller must still prove that a returned review bridge gains no files.
+    return returned_review
 
 
 def _strings(value, label):
@@ -1046,7 +1084,7 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
              and not api.has_terminal_fact(state, task_id), "unknown, duplicate or terminal task")
     task = tasks[task_id]
     _require(api.task_mutation_cas_digest(task) == expected_sha256, "stale plan")
-    _editable(api, live, task, resolve_scope=resolve_scope)
+    returned_review = _editable(api, live, task, resolve_scope=resolve_scope)
     returned = api.REVIEW_REQUEUE_INTENT_KEY in task
     if returned:
         _validate_return_blockers(api, state, task)
@@ -1068,6 +1106,9 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         added = [p for p in candidate["artifacts"] if p not in task["artifacts"]]
         delivered = _delivered_scope(api, live, state, task, added)
         candidate["artifacts"] = [p for p in candidate["artifacts"] if p not in delivered]
+    if returned_review:
+        _require(delivered and set(candidate["artifacts"]) == set(task["artifacts"]),
+                 "returned review bridge only settles delivered files")
     if "depends_on" in changes:
         _dependencies(api, live, state, task, candidate, changes["depends_on"])
     if "brief" in changes:
