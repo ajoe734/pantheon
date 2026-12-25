@@ -1131,7 +1131,11 @@ def test_no_intents_is_not_zero_percent_and_real_zero_pnl_is_preserved():
 
 
 @pytest.mark.parametrize("change", [{"binding_id": "old"}, {"tenant_id": "other"}, {"deployment_stage": "live"}, {"collected_at": "2027-01-01T00:00:00Z"}])
-def test_operator_rejects_mismatched_telemetry(change):
+def test_operator_rejects_mismatched_telemetry(change, monkeypatch):
+    # The owner answers at the snapshot, so the 2027 record stays in the future after 2027.
+    from services.control_plane.bff.management_read_models import service as management_service
+
+    monkeypatch.setattr(management_service, "_owner_received_at", lambda: SNAP)
     store = _OperatorStore()
     store.records[0].update(change)
     rows = {r["persona_id"]: r for r in _operator_pulse(store)["data"]["runtime_rows"]}
@@ -1784,3 +1788,69 @@ if __name__ == "__main__":
                           for surface in ("get_trading_pulse", "get_trading_pulse_rankings")}, ensure_ascii=False))
     finally:
         selected_tenant.reset(token)
+
+
+# --- BFF-TELEMETRY-JOIN-READ-TIME-20261225 ----------------------------------
+# A heartbeat written while the request runs is newer than snapshot_at and older
+# than the telemetry response that carries it.
+
+
+def _receive_owner_responses_at(monkeypatch, moment):
+    from services.control_plane.bff.management_read_models import service as management_service
+
+    monkeypatch.setattr(management_service, "_owner_received_at", lambda: moment)
+
+
+@pytest.mark.parametrize("received,kept", [
+    ("2026-11-22T12:00:00.900000Z", True),  # same second, whole-second clocks would drop it
+    ("2026-11-22T12:00:02Z", True),
+    ("2026-11-22T12:00:00.500000Z", False),  # written after its own response
+])
+def test_pulse_joins_a_record_written_during_the_request(monkeypatch, received, kept):
+    written = "2026-11-22T12:00:00.700000Z"
+    store = _OperatorStore()
+    store.records[0].update(collected_at=written, last_event_at=written, pnl_at=written, drawdown_at=written)
+    _receive_owner_responses_at(monkeypatch, received)
+    data = _operator_pulse(store)["data"]
+    row = {r["persona_id"]: r for r in data["runtime_rows"]}["p1"]
+    if not kept:
+        assert row["telemetry_summary"] is None and row["total_trades"] is None
+        return
+    assert row["telemetry_summary"]["collected_at"] == written
+    assert row["telemetry_summary"]["metrics"]["pnl"] == -168.085 and row["total_trades"] == 1
+    context = row["performance_context"]
+    assert "pnl" not in context["metric_reasons"] and context["source_status"] == "available"
+    # the response still describes the moment the request started
+    assert context["snapshot_at"] == SNAP
+
+
+def test_pulse_and_strategy_keep_ledger_values_written_during_the_request(monkeypatch):
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+    from services.control_plane.bff.management_read_models.service import read_strategy_runtime_truth_inputs
+    from services.control_plane.bff.tests.test_trading_performance_ledger_book import _replay_flat_book
+
+    raw = _replay_flat_book(revalued=True, reverse=False)
+    newest = raw["quarter_equity_observations"][-1]["as_of"]
+    raw["collected_at"] = raw["last_event_at"] = newest
+    started = "2026-12-12T02:02:59Z"
+    assert started < newest
+    store = _OperatorStore()
+    store.people = [dict(store.people[0], tenant_id=raw["tenant_id"])]
+    store.bindings = [dict(
+        store.bindings[0], tenant_id=raw["tenant_id"], strategy_id="s1",
+        id=raw["binding_id"], binding_id=raw["binding_id"],
+        runtime_id=raw["runtime_id"], capital_pool_id=raw["capital_pool_id"],
+    )]
+    store.records = [raw]
+    _receive_owner_responses_at(monkeypatch, "2026-12-12T02:03:30Z")
+    token = selected_tenant.set(raw["tenant_id"])
+    try:
+        pulse = ManagementService(read_store=store).get_trading_pulse(snapshot_at=started)["data"]
+        strategy = read_strategy_runtime_truth(
+            store, started, prefetched_inputs=read_strategy_runtime_truth_inputs(store))["by_strategy"]["s1"]
+    finally:
+        selected_tenant.reset(token)
+    row, = pulse["runtime_rows"]
+    assert row["telemetry_summary"]["metrics"]["pnl"] == strategy["pnl"] == 195
+    assert row["performance_context"]["valuation_status"] == "current"
+    assert strategy["metricsAsOf"] == "2026-12-12T02:03:00Z" and strategy["metricsReason"] is None
