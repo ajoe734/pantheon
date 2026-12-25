@@ -102,6 +102,14 @@
     {
       "command": "python scripts/check_storage_manifest.py",
       "result": "passed, 4 waivers"
+    },
+    {
+      "command": "after merging origin/dev (9721fff70d): python -m pytest -q scripts/test_backfill_keyed_aux_datasets.py services/source_ingestion/tests/{test_datasets_keyed_write,test_market_data_storage,test_daily_bars_store}.py",
+      "result": "149 passed, 1 skipped"
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/{test_finmind_broker_whole_market,test_collector_bundle_connector}.py scripts/{test_rebuild_keyed_broker_top,test_cleanup_market_run_files}.py",
+      "result": "280 passed, 1 skipped (before the origin/dev merge)"
     }
   ],
   "resume_point": "After merge, resume MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225: add proposed_manifest_entry to docs/operations/storage-manifest.json once the TW market refresh card releases it, run the measurement, then the operator-approved hosted backfill and readback."
