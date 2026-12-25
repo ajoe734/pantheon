@@ -57,5 +57,22 @@
  ],
  "hosted_acceptance": "pending (coordinator reads after deploy)",
  "development_for": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
- "handback": "The original card TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 keeps delivery and hosted acceptance. The content of its local commit c0ae7de160 is carried in full on the replacement branch task/<this task>-v2, recommitted under this task id because the handoff rejects commits with the original Task-ID; its evidence file moved to this path. The original branch was not modified."
+ "handback": "The original card TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 keeps delivery and hosted acceptance. The content of its local commit c0ae7de160 is carried in full on the replacement branch task/<this task>-v2, recommitted under this task id because the handoff rejects commits with the original Task-ID; its evidence file moved to this path. The original branch was not modified.",
+ "rework_after_review": {
+  "source_pr": 9311,
+  "previous_head": "3ceeea5b9449eab5fe759e0439e901b88a2ebd1d",
+  "first_gate_failure": "Pantheon canonical review gate (run 51774693304, status 2026-12-25T11:20:57Z): no review-proof tag pantheon-review/approve/<previous_head>; the other PR checks succeeded",
+  "merged_origin_dev": "fe24252998",
+  "changes": [
+   "stale 'recreates source-ingest' comments corrected (deploy_nonprod_vm.sh, dev-tw-market-refresh.yml)",
+   "test_interrupt_at_any_profile_leaves_one_restore_for_the_steady_check resets SIGHUP to SIG_DFL like _interrupt_harness; no assertion changed"
+  ],
+  "verification": [
+   "release preflight, refresh, refresh workflow, broker backfill workflow, storage manifest tests with -n 6: 588 passed",
+   "scripts/check_storage_manifest.py: exit 0",
+   "test_deploy_nonprod_vm.py serially in three batches: 364 passed, 2 skipped (live postgres only)",
+   "interrupt_at_any_profile with SIGHUP ignored by the parent: 8 passed"
+  ],
+  "parallel_runs": "test_deploy_nonprod_vm.py with -n 6 failed 10 then 8 cases (the set differs between runs); all pass serially"
+ }
 }

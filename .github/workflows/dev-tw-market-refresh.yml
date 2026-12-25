@@ -185,9 +185,9 @@ jobs:
             --initial-visibility-poll-seconds 1 >/dev/null
 
       - name: Plan the one bounded runtime of this run
-        # One refresh run recreates source-ingest once into the bounded runtime (egress = the union of
-        # the hosts of every profile this schedule runs; the FinMind token only when a FinMind profile
-        # runs) and once back to the steady posture (the steady check step). Local only: no SSH.
+        # One refresh run puts the serving source-ingest into the bounded runtime once (egress = the union
+        # of the hosts of every profile this schedule runs; the FinMind token only when a FinMind profile
+        # runs) and returns it to the steady posture once (the steady check step). Local only: no SSH.
         id: plan
         if: ${{ steps.lease.outcome == 'success' }}
         env:
