@@ -391,7 +391,8 @@ def _check_new_file_execute_plans(path, *, scope_request):
     _require(parts[0] in {"src", "e2e", "docs"}, "outside frontend engineering sources")
 
 
-def _artifacts(api, live, task, value, *, scope_request=False):
+def _artifacts(api, live, state, task, value, *, scope_request=False):
+    """Check every requested path. Return them with those a merged child already delivered."""
     paths = _strings(value, "artifacts")
     repos = _registered_dev_repos(api, live)
     repo_id = _strict_task_repo_id(api, live, task)
@@ -419,6 +420,10 @@ def _artifacts(api, live, task, value, *, scope_request=False):
         roots = {fe_root}
     else:
         roots = {r for r in (api.STATUS_ROOT, api.ROOT, api.repository_local_path(live, "pantheon")) if r is not None}
+    # A delivered file is settled, never granted, so only the rules on which new
+    # files a plan may grant do not apply to it.
+    delivered = (_delivered_scope(api, live, state, task, [p for p in paths if p not in previous])
+                 if scope_request else {})
     bridge = task.get("dev_bridge", {})
     for raw in paths:
         path = api.repository_relative_artifact_path(live, raw, repo_id)
@@ -438,7 +443,9 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  and api.repository_relative_artifact_path(live, rel_raw, repo_id) == path,
                  "use a literal path without a repository alias")
         rel_posix = path.as_posix()
-        if is_fe:
+        if raw in delivered:
+            pass
+        elif is_fe:
             _check_new_file_execute_plans(path, scope_request=scope_request)
         elif not (scope_request and rel_posix == "docs/operations/storage-manifest.json"):
             _check_new_file(path, scope_request=scope_request)
@@ -454,7 +461,7 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  "protected path")
         if rel_posix.startswith("docs/deployment/evidence/"):
             _require(rel_posix.startswith(f"docs/deployment/evidence/{task['id']}/"), "foreign evidence")
-    return paths
+    return paths, delivered
 
 
 def _dependencies(api, live, state, task, candidate, value):
@@ -1097,15 +1104,13 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
 
     prospective = deepcopy(state)
     candidate = api.get_task(prospective, task_id)
-    if "artifacts" in changes:
-        candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"], scope_request=resolve_scope)
     delivered = {}
-    if resolve_scope and "artifacts" in changes:
-        # Path rules above cover every requested file. Files a merged child
-        # delivered stop here, so they reach neither the card nor writer checks.
-        added = [p for p in candidate["artifacts"] if p not in task["artifacts"]]
-        delivered = _delivered_scope(api, live, state, task, added)
-        candidate["artifacts"] = [p for p in candidate["artifacts"] if p not in delivered]
+    if "artifacts" in changes:
+        paths, delivered = _artifacts(api, live, state, task, changes["artifacts"],
+                                      scope_request=resolve_scope)
+        # Files a merged child delivered stop here, so they reach neither the
+        # card nor writer checks.
+        candidate["artifacts"] = [p for p in paths if p not in delivered]
     if returned_review:
         _require(delivered and set(candidate["artifacts"]) == set(task["artifacts"]),
                  "returned review bridge only settles delivered files")
@@ -1156,7 +1161,8 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         "expected_sha256": expected_sha256, "result_sha256": api.task_mutation_cas_digest(candidate),
     }
     if delivered:
-        event["scope_deliveries"] = [{"path": p, **delivered[p]} for p in added if p in delivered]
+        event["scope_deliveries"] = [{"path": p, **delivered[p]}
+                                     for p in changes["artifacts"] if p in delivered]
     _require(len(json.dumps(event, ensure_ascii=False).encode()) <= 1_048_576, "plan audit exceeds 1 MiB")
     return task, candidate, event, prospective.get("blockers")
 
