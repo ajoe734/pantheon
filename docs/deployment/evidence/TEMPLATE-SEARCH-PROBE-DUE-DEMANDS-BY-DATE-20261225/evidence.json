@@ -1,0 +1,121 @@
+{
+  "task_id": "TEMPLATE-SEARCH-PROBE-DUE-DEMANDS-BY-DATE-20261225",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "initial_base_sha": "fd08058814f64aa6b9bd627417d98de0840f1ab0",
+  "base_sha": "510dbc36e99009dae705943078ee0a530941eaec",
+  "code_commit_sha": "efe5d12593ba966fb78938a9b10b650301304ada",
+  "code_head_sha": "0725724de0c96d8470454b369b6762df90014e68",
+  "merge_note": "Merged origin/dev 510dbc36e99009dae705943078ee0a530941eaec cleanly into code commit efe5d12593ba966fb78938a9b10b650301304ada (zero overlap with scripts/probe_template_search_same_day_reuse.py or services/research/). Re-ran focused test suite in research-venv on 0725724de0c96d8470454b369b6762df90014e68.",
+  "change": {
+    "summary": "scripts/probe_template_search_same_day_reuse.py now determines which demands were due on UTC day D strictly from each demand's created_at, satisfied_at, and expires_at plus day-D template_search runs (run_at or created_at). The current demand status field is never read.",
+    "due_rule": "A demand is due on UTC day D when (a) created_at < D 00:00Z and its close instant (satisfied_at when set, otherwise expires_at) >= D+1 00:00Z; or (b) it has at least one template_search run dated D (existing run_at / created_at dating). A due demand without a completed search on D produces no_completed_search.",
+    "accepted_leniency_in_docstring_and_report": "A demand created on D is first due on D+1, and a demand that closes on D without a run on D is not due on D. Reason: searches run once per day around 10:00Z, demands are opened inside the cycle, and expiry instants fall inside the cycle window.",
+    "undated_demands": "A demand missing created_at, or missing both satisfied_at and expires_at, or carrying an unparseable timestamp in created_at or the selected close instant (satisfied_at when set, otherwise expires_at), emits an undated_demand error naming the demand with no fallback to status.",
+    "report_additions": [
+      "due_demands: sorted list of demand IDs due on UTC day D",
+      "not_due: mapping of demand ID -> reason (created_on_or_after_day or closed_before_day_end_without_run)",
+      "due_rule_leniency: accepted leniency rationale string",
+      "demands[did].due: true for each due demand"
+    ],
+    "unchanged_contracts": "Every other existing report field (day, demands, families, errors, evaluated/reused/refused/runs), error kind, exit code rule (exit 1 on any error), input files (research_runs.json and research_demands.json), and read-only contract remain unchanged."
+  },
+  "changed_fixtures": [
+    {
+      "test": "test_december_14_audit_fails_for_one_completion_and_four_real_memory_refusals",
+      "change": "Added created_at='2026-12-13T10:00:00Z' and expires_at='2027-01-12T10:00:00Z' to each demand row so they remain due on 2026-12-14.",
+      "assertions_weakened": false
+    },
+    {
+      "test": "test_failed_search_is_not_masked_by_a_later_completion",
+      "change": "Added created_at='2026-12-13T10:00:00Z' and expires_at='2027-01-12T10:00:00Z' to both 'd' and 'missing' demand rows so they remain due on 2026-12-14.",
+      "assertions_weakened": false
+    },
+    {
+      "test": "test_readers_and_utc_probe",
+      "change": "Unchanged; demands are opened via ResearchDemandStore.open() which already sets created_at and expires_at, and both have completed runs on the audited day.",
+      "assertions_weakened": false
+    }
+  ],
+  "new_tests": [
+    "test_demand_created_after_day_is_not_due",
+    "test_closed_demands_that_were_open_during_day_are_still_due",
+    "test_demand_expiring_on_day_is_due_iff_it_has_a_run_on_day",
+    "test_demand_created_on_day_before_cycle_is_due_next_day",
+    "test_undated_demand_reports_error_without_status_fallback"
+  ],
+  "runtime_budget": {
+    "new_writer": false,
+    "new_store_file_table_queue_cache_image_or_schedule": false,
+    "manifest_sync_required": false,
+    "files_opened": [
+      "/data/research-orchestrator/research_runs.json (read-only)",
+      "/data/research-orchestrator/research_demands.json (read-only)"
+    ],
+    "note": "Read-only probe only. No persistent writes, no service calls, no credentials, no scheduled jobs."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/research/tests/test_template_search_same_day_reuse.py",
+      "environment": "checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON (Python 3.12.3)",
+      "head_sha": "efe5d12593ba966fb78938a9b10b650301304ada",
+      "exit_code": 0,
+      "summary": "33 passed, 341 warnings in 13.51s"
+    },
+    {
+      "command": "$RESEARCH_VENV/bin/python -m pip check",
+      "environment": "fresh temporary research-venv under $TMPDIR installed identically to .github/workflows/branch-ci.yml research-suite job (requirements.txt + services/research/quantlib/requirements.txt + services/research/mlflow/requirements.txt, then services/research/vectorbt/requirements.txt, then statsmodels==0.15.0 ruptures==1.1.10 pytest-xdist==3.6.1)",
+      "head_sha": "efe5d12593ba966fb78938a9b10b650301304ada",
+      "exit_code": 0,
+      "summary": "No broken requirements found."
+    },
+    {
+      "command": "$RESEARCH_VENV/bin/python -m pytest -q services/research/tests/test_template_search_same_day_reuse.py",
+      "environment": "fresh temporary branch-ci.yml research-venv",
+      "head_sha": "efe5d12593ba966fb78938a9b10b650301304ada",
+      "exit_code": 0,
+      "summary": "33 passed, 341 warnings in 16.23s"
+    },
+    {
+      "command": "$RESEARCH_VENV/bin/python -m pytest -q -n 4 --dist=loadfile services/research",
+      "environment": "fresh temporary branch-ci.yml research-venv",
+      "head_sha": "efe5d12593ba966fb78938a9b10b650301304ada",
+      "exit_code": 0,
+      "summary": "1940 passed, 117 skipped, 7230 warnings, 10 subtests passed in 1470.59s (0:24:30)"
+    },
+    {
+      "command": "$RESEARCH_VENV/bin/python -m pytest -q services/research/tests/test_template_search_same_day_reuse.py",
+      "environment": "fresh temporary branch-ci.yml research-venv (after merging origin/dev 510dbc36e99009dae705943078ee0a530941eaec)",
+      "head_sha": "0725724de0c96d8470454b369b6762df90014e68",
+      "exit_code": 0,
+      "summary": "33 passed, 341 warnings in 12.43s"
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto",
+      "head_sha": "0725724de0c96d8470454b369b6762df90014e68",
+      "exit_code": 0,
+      "summary": "delivery_class=product (no trailer violations)"
+    },
+    {
+      "command": "Inline Python boundary & AST check on audit() (midnight boundaries, TZ offsets, omitted status, malformed satisfied_at, open() call inventory)",
+      "head_sha": "efe5d12593ba966fb78938a9b10b650301304ada",
+      "exit_code": 0,
+      "summary": "ALL BOUNDARY CHECKS PASSED; only two open() calls exist (research_runs.json and research_demands.json)"
+    }
+  ],
+  "files_changed": [
+    "scripts/probe_template_search_same_day_reuse.py",
+    "services/research/tests/test_template_search_same_day_reuse.py",
+    "docs/deployment/evidence/TEMPLATE-SEARCH-PROBE-DUE-DEMANDS-BY-DATE-20261225/evidence.json"
+  ],
+  "residual_findings": [],
+  "hosted_acceptance": {
+    "performed_by": "coordinator (read-only, after deploy, from dev compose directory with deployed probe)",
+    "not_run_in_worker": "Worker did not read or write hosted dev.",
+    "checks": [
+      "2026-12-23: exits 0 and lists rd-49da96dd116b34d280f6 as not_due",
+      "2026-12-24: exits 1 for the three memory refusals and lists rd-796e24e24bf2055d3c42 as due",
+      "2026-12-22: exits 0 and lists rd-975bb89106f1c696a680 as due (run rrun-20261222-104, completed; expired 13:39:48Z that day)"
+    ]
+  }
+}
