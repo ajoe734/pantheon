@@ -2,7 +2,7 @@
  "task_id": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-7",
  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
  "kind": "source and local tests only; no deploy, no host write, no new identity, not hosted evidence",
- "base": "origin/dev 25f4d49a47, then origin/dev 80c105d6a merged (unrelated collector change)",
+ "base": "origin/dev 25f4d49a47, then origin/dev f80c105d6a merged (unrelated collector change)",
  "delivered": {
   "evaluations.json": "list of {tenant_id, request_id, response}; only for HTTP 200 with response.sets; the day's first two, in call order",
   "roster.json": "{\"jobs\": {persona_id: job_id}} from the registrar pass report, per tenant",
