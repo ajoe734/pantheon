@@ -920,7 +920,7 @@ class TestMainRoutes(unittest.TestCase):
             ),
         )
         self.assertEqual(ingested.status_code, 202)
-        base ="/api/telemetry/runtime-summaries/lean-worker-1"
+        base = "/api/telemetry/runtime-summaries/lean-worker-1"
         default = self.client.get(base)
         self.assertEqual(default.status_code, 200)
         self.assertNotIn("pool_equity_history", default.get_json())

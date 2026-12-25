@@ -14,17 +14,56 @@
     "HEARTBEAT": "F::TestMainRoutes::test_paper_heartbeat_updates_runtime_summary_route"
   },
   "results": [
-    {"command": "python -m pytest -p no:cacheprovider -q INCLUDE", "before": "1 failed (404 != 200 at the first assertion), exit 1", "after": "1 passed, exit 0"},
-    {"command": "python -m pytest -p no:cacheprovider -v INCLUDE HEARTBEAT", "before": "INCLUDE failed, HEARTBEAT passed, exit 1", "after": "INCLUDE passed then HEARTBEAT passed, exit 0"},
-    {"command": "python -m pytest -p no:cacheprovider -q F::TestMainRoutes", "before": "37 passed, 15 subtests passed, exit 0", "after": "37 passed, 15 subtests passed, exit 0"},
-    {"command": "python -m pytest -p no:cacheprovider -q F", "before": "57 passed, 15 subtests passed, exit 0", "after": "57 passed, 15 subtests passed, exit 0"},
-    {"command": "python -m pytest -p no:cacheprovider -q HEARTBEAT INCLUDE", "before": "not run", "after": "2 passed"},
-    {"command": "each of the 57 collected node ids of F in its own pytest process", "before": "not run", "after": "57 runs, 0 non-zero exits"}
+    {
+      "command": "python -m pytest -p no:cacheprovider -q INCLUDE",
+      "before": "1 failed (404 != 200 at the first assertion), exit 1",
+      "after": "1 passed, exit 0"
+    },
+    {
+      "command": "python -m pytest -p no:cacheprovider -v INCLUDE HEARTBEAT",
+      "before": "INCLUDE failed, HEARTBEAT passed, exit 1",
+      "after": "INCLUDE passed then HEARTBEAT passed, exit 0"
+    },
+    {
+      "command": "python -m pytest -p no:cacheprovider -q F::TestMainRoutes",
+      "before": "37 passed, 15 subtests passed, exit 0",
+      "after": "37 passed, 15 subtests passed, exit 0"
+    },
+    {
+      "command": "python -m pytest -p no:cacheprovider -q F",
+      "before": "57 passed, 15 subtests passed, exit 0",
+      "after": "57 passed, 15 subtests passed, exit 0"
+    },
+    {
+      "command": "python -m pytest -p no:cacheprovider -q HEARTBEAT INCLUDE",
+      "before": "not run",
+      "after": "2 passed"
+    },
+    {
+      "command": "each of the 57 collected node ids of F in its own pytest process",
+      "before": "not run",
+      "after": "57 runs, 0 non-zero exits"
+    }
   ],
   "assertion_changes": "none removed or weakened; one assertion added (ingest returns 202)",
-  "runtime_budget": {"jobs_added": 0, "writers_added": 0, "tables_added": 0, "manifest_sync_required": false},
+  "runtime_budget": {
+    "jobs_added": 0,
+    "writers_added": 0,
+    "tables_added": 0,
+    "manifest_sync_required": false
+  },
   "residual_findings": {
     "other_tests_reading_a_summary_or_account_they_did_not_create": [],
     "method": "Each of the 57 node ids passes alone, and the summary and paper-account reads in TestMainRoutes were inspected: each uses data the test ingests, projects or mocks itself. Lineage reads use the corpus or binding stub installed by setUpClass, not data from another test."
+  },
+  "ci_return": {
+    "pr": 9279,
+    "head": "f8d82631e2431b4fb1da7f4cb23cc6cb0b8c589d",
+    "failed_job": "Service suites (postgres), job 159841150486",
+    "cause": "docker pull public.ecr.aws/docker/library/postgres:16-alpine returned 'toomanyrequests: Data limit exceeded' three times at service container start; pytest was then not installed, so no suite ran",
+    "test_or_code_fix": "none; a registry limit on the runner, not a result of this change. A new head reruns CI",
+    "reverified_on_merged_dev": "fd08058814f64aa6b9bd627417d98de0840f1ab0",
+    "reverified": "INCLUDE 1 passed; both pair orders 2 passed; F::TestMainRoutes 37 passed, 15 subtests; F 57 passed, 15 subtests; all exit 0",
+    "also_changed": "one missing space restored in the test's 'base =' line; no assertion changed"
   }
 }
