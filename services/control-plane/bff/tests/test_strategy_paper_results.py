@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from services.control_plane.bff.auth import policy as auth_policy
 from services.control_plane.bff.core import owner_reads
+from services.control_plane.bff.management_read_models import service as management_service
 from services.control_plane.bff.core.owner_reads import (
     OwnerReadContextMiddleware,
     PaperAccountHistoryRefused,
@@ -915,3 +917,78 @@ def test_single_read_with_another_account_pool_marks_equity_unavailable(monkeypa
     body = _get(client, RT_0050).json()
     assert body["data"]["equity"] is None
     assert body["meta"]["surfaces"]["paper_equity_series"]["reason"] == "pool_equity_history_binding_mismatch"
+
+
+# -- BFF-TELEMETRY-JOIN-READ-TIME-20261225: a heartbeat during the request ------
+
+HEARTBEAT = "2026-12-15T08:25:01.200000Z"  # after the request snapshot SNAP
+
+
+def _clocked(monkeypatch, *, heartbeat_before, received="2026-12-15T08:25:01.500000Z"):
+    """Controlled clock: the request starts at SNAP, the heartbeat lands before one owner read.
+
+    ``heartbeat_before`` is "summary" (both reads carry it) or "equity" (only the
+    equity read does); ``received`` is when each owner response arrives.
+    """
+    accounts = {RT_0050: copy.deepcopy(ACCOUNTS[RT_0050])}
+    store = _Store(accounts)
+    summaries, equity = store.list_telemetry_summaries, _EquityRead(accounts)
+    beaten = {"done": False}
+
+    def beat():
+        accounts[RT_0050]["summary"]["collected_at"] = HEARTBEAT
+        beaten["done"] = True
+
+    def read_summaries():
+        if heartbeat_before == "summary":
+            beat()
+            return summaries()
+        out = summaries()  # served before the heartbeat
+        beat()
+        return out
+
+    def read_equity(runtime_id):
+        deadline = time.monotonic() + 5
+        while not beaten["done"] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        return equity(runtime_id)
+
+    store.list_telemetry_summaries = read_summaries
+    monkeypatch.setattr(management_service, "_owner_received_at", lambda: received)
+    return _client(store, _History(accounts), monkeypatch, equity_read=read_equity)
+
+
+@pytest.mark.parametrize("heartbeat_before", ["summary", "equity"])
+def test_a_heartbeat_during_the_request_keeps_the_equity_section(monkeypatch, env, heartbeat_before) -> None:
+    quiet = _get(env[0], RT_0050).json()
+    body = _get(_clocked(monkeypatch, heartbeat_before=heartbeat_before), RT_0050).json()
+    assert body["data"]["status"] == "ok"
+    assert "paper_equity_series" not in body["meta"]["surfaces"]
+    assert body["data"]["equity"] == quiet["data"]["equity"] and body["data"]["equity"]["series"]
+    assert body["data"]["account"] == quiet["data"]["account"]
+    assert body["meta"].get("snapshot_at") == quiet["meta"].get("snapshot_at")
+
+
+@pytest.mark.parametrize("heartbeat_before,surface,reason", [
+    ("summary", "paper_runtime_summary", "runtime_summary_not_current"),
+    ("equity", "paper_equity_series", "pool_equity_history_binding_mismatch"),
+])
+def test_a_record_later_than_its_own_owner_response_is_refused(monkeypatch, heartbeat_before, surface, reason) -> None:
+    client = _clocked(monkeypatch, heartbeat_before=heartbeat_before, received="2026-12-15T08:25:01.100000Z")
+    body = _get(client, RT_0050).json()
+    assert body["meta"]["surfaces"][surface]["reason"] == reason
+    assert body["data"]["equity"] is None
+
+
+def test_strategy_list_and_detail_keep_metrics_written_during_the_request(monkeypatch, env) -> None:
+    def read(client):
+        listed = client.get("/bff/strategies", headers=HEADERS).json()["data"]
+        detail = client.get(f"/bff/strategies/{_sid(RT_0050)}", headers=HEADERS).json()["data"]
+        return next(r for r in listed if r["id"] == _sid(RT_0050)), detail
+
+    quiet = read(env[0])
+    busy = read(_clocked(monkeypatch, heartbeat_before="summary"))
+    keys = ("runtimeStatus", "pnl", "drawdown", "totalTrades", "metricsAsOf", "metricsResolution", "metricsReason")
+    for before, during in zip(quiet, busy):
+        assert {k: during.get(k) for k in keys} == {k: before.get(k) for k in keys}
+    assert quiet[0]["totalTrades"] == 8
