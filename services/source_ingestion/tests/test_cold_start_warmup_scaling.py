@@ -2,13 +2,15 @@
 
 SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-2 (mother: SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225).
 The tests pin what ``warm_latest_record`` and ``warm_instrument_authority`` read back and how /readyz and the
-snapshot query behave, so a later change to ``runtime.py`` can be compared against them.  They assert no duration,
-memory or work count.
+snapshot query behave, so a later change to ``runtime.py`` can be compared against them.  The DEV-3 ``test_pg_*`` tests also pin that the
+PostgreSQL path holds no history.  No test asserts a duration or a memory size.
 
 The same file measures the two stages through ``SourceIngestionRuntime``'s own warm-up, on synthetic data, one
 fresh process per sample (local numbers only, never a hosted measurement)::
 
     python -m services.source_ingestion.tests.test_cold_start_warmup_scaling --measure OUT.json
+
+Set SOURCE_INGEST_TEST_POSTGRES_DSN (a throwaway server) to measure the PostgreSQL path too.
 """
 from __future__ import annotations
 
@@ -45,6 +47,7 @@ UNRECEIPTED = "synthetic-no-receipt"
 _PG_DSN = "postgresql://fake@example/db"
 # Read at import: ``_clean_env`` removes every SOURCE_INGEST_* variable before each test.
 _REAL_PG_ENV = os.getenv("SOURCE_INGEST_TEST_POSTGRES_DSN")
+_MEASURE_TABLE_ENV = "WARM_MEASURE_PG_TABLE"
 
 
 # --- synthetic data ----------------------------------------------------------------------------------------------
@@ -559,14 +562,40 @@ def _sample(data_dir: Path, mode: str) -> dict:
 
             return observed()
 
-    if os.getenv("SOURCE_INGEST_EVIDENCE_BACKEND") == "postgres":
-        rows = (data_dir / "pg_rows.jsonl").read_text(encoding="utf-8").splitlines()
-        sys.modules["psycopg"] = _fake_psycopg(rows)
+    table = os.getenv(_MEASURE_TABLE_ENV)
+    if table:
+        repo = _pg_repo((_REAL_PG_ENV, table))
+        rt.build_source_evidence_repository = lambda _path: repo
     rt.StartupClock = Probe
     runtime = rt.SourceIngestionRuntime(data_dir=data_dir)
     if not runtime.controller_readback_ready:
         raise RuntimeError(f"warm-up failed: {runtime.controller_readback_warm_error}")
+    if table and mode == "time":
+        runtime.snapshot_universe.stop_background_sweeps()
+
+        def read_seconds() -> float:
+            started = time.perf_counter()
+            runtime._latest_source_record_by_connector()
+            return time.perf_counter() - started
+
+        results["warm_latest_record"]["steady_read_seconds"] = read_seconds()
+        _store(repo, _record("synthetic-write", "synthetic-c0", run_id="run-0", available="2026-08-29T05:30:00Z"))
+        results["warm_latest_record"]["read_after_write_seconds"] = read_seconds()
     return results
+
+
+def _fill_pg_table(table: str, records: list[dict]) -> None:
+    import psycopg
+
+    repo = _pg_repo((_REAL_PG_ENV, table))
+    _store(repo, records[0])  # creates the schema
+    with psycopg.connect(_REAL_PG_ENV) as conn:
+        conn.cursor().executemany(
+            f"INSERT INTO {repo.table} (record_id, record_type, payload) VALUES (%s, 'source_record', %s::jsonb) "
+            "ON CONFLICT DO NOTHING",
+            [(record["source_id"], json.dumps(record)) for record in records[1:]],
+        )
+        conn.execute(f"ANALYZE {repo.table}")
 
 
 def _child(data_dir: Path, mode: str, env: dict[str, str]) -> dict:
@@ -594,6 +623,8 @@ def _measure_point(data_dir: Path, stage: str, env: dict[str, str], *, keep_summ
         "rss_delta_mb_median": round(statistics.median(s["rss_delta_mb"] for s in timed), 1),
         "traced_retained_mb": round(memory["traced_retained_mb"], 2),
         "traced_peak_mb": round(memory["traced_peak_mb"], 2),
+        **{f"{key}_median": round(statistics.median(s[key] for s in timed), 4)
+           for key in ("steady_read_seconds", "read_after_write_seconds") if key in timed[0]},
         "stage_facts": timed[0]["facts"],
         "top_calls": profiled["top_calls"],
     }
@@ -613,16 +644,17 @@ def measure(record_counts: list[int], run_file_shapes: list[tuple[int, int, int,
         for count in record_counts:
             records = [_record(f"synthetic-{n:07d}", f"synthetic-c{n % 7}", run_id=f"run-{n % 50}",
                                available=f"2026-08-{1 + n % 28:02d}T05:30:00Z") for n in range(count)]
-            for backend in ("jsonl", "postgres_fake"):
+            for backend in ("jsonl", "postgres") if _REAL_PG_ENV else ("jsonl",):
                 data_dir = Path(tmp) / f"records-{backend}-{count}"
                 data_dir.mkdir()
                 env: dict[str, str] = {}
                 if backend == "jsonl":
                     _write_evidence(data_dir, records)
                 else:
-                    env = _pg_env()
-                    (data_dir / "pg_rows.jsonl").write_text(
-                        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+                    schema = f"warm_measure_{uuid.uuid4().hex[:12]}"
+                    env = {_MEASURE_TABLE_ENV: f"{schema}.source_evidence",
+                           "SOURCE_INGEST_TEST_POSTGRES_DSN": _REAL_PG_ENV}
+                    _fill_pg_table(env[_MEASURE_TABLE_ENV], records)
                 point = _measure_point(data_dir, "warm_latest_record", env, keep_summary=False, repeats=repeats)
                 result["warm_latest_record"].append({"backend": backend, "source_records": count, **point})
         for dates, files, rows, tickers in run_file_shapes:

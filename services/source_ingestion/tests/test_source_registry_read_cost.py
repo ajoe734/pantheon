@@ -8,9 +8,10 @@ Verifies without wall-clock threshold assertions (per CI non-flakiness policy):
    - BFF research.service.get_source_connectors
    - source_ingestion.controller_worker.read_actual_state_with_fetch_bindings
    - smoke_source_search_bounded & run_dev_paired_readonly_qa
-2. Elimination of full-table PostgresSourceEvidenceRepository.list_source_records()
-   scans on GET /api/source-ingest/registry (0 full-table payload scans on steady
-   reads; incremental append_id > last_append_id delta fetch when new rows arrive).
+2. No full-table PostgresSourceEvidenceRepository payload load on
+   GET /api/source-ingest/registry: an unchanged table is not scanned again (one
+   revision aggregate per read); an external write causes exactly one rank-column
+   scan, and only the winning records are read in full, by key.
 3. Elimination of repeated schedule journal receipt sorting and run timestamp
    parsing when ingest_schedule.jsonl is unchanged across registry reads.
 4. Immediate freshness update when a new tw-twse-tpex-official-market SourceRecord
@@ -110,13 +111,16 @@ class _FakePostgresCursor:
 
 
 class _FakePostgresEvidenceHarness:
-    """In-memory SQL harness emulating PostgresSourceEvidenceRepository append_id table."""
+    """In-memory SQL harness for the revision, keyset scan page and by-key reads of the evidence table.
+
+    Any other statement fails, so a full-table payload load cannot pass unnoticed.
+    """
 
     def __init__(self) -> None:
         self.rows: list[tuple[int, str, str, str]] = []  # (append_id, record_id, record_type, payload_json)
-        self.full_table_payload_scans = 0
-        self.delta_payload_queries = 0
-        self.meta_count_queries = 0
+        self.revision_queries = 0
+        self.scans = 0
+        self.keyed_reads: list[int] = []  # number of records asked for, per by-key payload read
 
     def append_record(self, record: SourceRecord) -> int:
         append_id = len(self.rows) + 1
@@ -130,35 +134,27 @@ class _FakePostgresEvidenceHarness:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakePostgresCursor:
         normalized = " ".join(sql.split())
-        if "SELECT COALESCE(MAX(append_id), 0), COUNT(*)" in normalized:
-            self.meta_count_queries += 1
-            src_rows = [r for r in self.rows if r[2] == "source_record"]
-            max_id = max((r[0] for r in src_rows), default=0)
-            return _FakePostgresCursor([(max_id, len(src_rows))])
-        if "WHERE record_type = %s AND append_id > %s" in normalized:
-            self.delta_payload_queries += 1
-            r_type, after_id = params[0], int(params[1])
-            matched = [(r[0], r[3]) for r in self.rows if r[2] == r_type and r[0] > after_id]
-            return _FakePostgresCursor(matched)
-        if "SELECT append_id, payload FROM" in normalized and "WHERE record_type = %s" in normalized:
-            self.full_table_payload_scans += 1
-            r_type = params[0]
-            matched = [(r[0], r[3]) for r in self.rows if r[2] == r_type]
-            return _FakePostgresCursor(matched)
-        if "SELECT payload FROM" in normalized and "WHERE record_type = %s" in normalized:
-            self.full_table_payload_scans += 1
-            r_type = params[0]
-            matched = [(r[3],) for r in self.rows if r[2] == r_type]
-            return _FakePostgresCursor(matched)
-        if "INSERT INTO" in normalized:
-            record_id, record_type, payload_json = str(params[0]), str(params[1]), str(params[2])
-            append_id = len(self.rows) + 1
-            self.rows = [
-                r for r in self.rows if not (r[2] == record_type and r[1] == record_id)
+        rows = [r for r in self.rows if r[2] == "source_record"]
+        if "SUM(xmin::text::bigint)" in normalized:
+            self.revision_queries += 1
+            # append_id stands in for xmin: every write through this harness takes a new one.
+            total = sum(r[0] for r in rows)
+            return _FakePostgresCursor([(len(rows), total, total)])
+        if normalized.startswith("SELECT DISTINCT ON"):
+            after, limit = params
+            if not after:
+                self.scans += 1
+            latest = {json.loads(r[3])["source_id"]: (r[1], json.loads(r[3])) for r in sorted(rows)}
+            page = [
+                (record_id, source_id, payload["connector_id"], payload["created_at"], payload["metadata"])
+                for source_id, (record_id, payload) in sorted(latest.items())
+                if source_id > after
             ]
-            self.rows.append((append_id, record_id, record_type, payload_json))
-            return _FakePostgresCursor([])
-        return _FakePostgresCursor([])
+            return _FakePostgresCursor(page[:limit])
+        if "record_id = ANY(%s)" in normalized:
+            self.keyed_reads.append(len(params[0]))
+            return _FakePostgresCursor([(r[1], r[3]) for r in rows if r[1] in params[0]])
+        raise AssertionError(f"unexpected evidence statement: {normalized}")
 
 
 def _make_source_record(
@@ -348,12 +344,12 @@ def test_registry_reads_eliminate_full_table_postgres_evidence_scans_and_resorts
     app.include_router(create_catalog_controller_router(runtime))
     client = TestClient(app)
 
-    # First read attaches to already-loaded PostgresSourceEvidenceRepository with 0 full-table payload scans
+    # First read scans the rank columns once and reads only the two connectors' winners in full
     resp1 = client.get("/api/source-ingest/registry")
     assert resp1.status_code == 200
-    assert harness.full_table_payload_scans == 0
-    assert harness.delta_payload_queries == 0
-    assert harness.meta_count_queries == 1
+    assert harness.scans == 1
+    assert harness.keyed_reads == [2]
+    assert harness.revision_queries == 1
 
     # Count schedule receipt sorts on subsequent steady registry reads
     sort_calls = 0
@@ -370,9 +366,10 @@ def test_registry_reads_eliminate_full_table_postgres_evidence_scans_and_resorts
         resp_n = client.get("/api/source-ingest/registry")
         assert resp_n.status_code == 200
 
-    # 0 full-table payload scans and 0 receipt re-sorts across all 4 steady registry reads
-    assert harness.full_table_payload_scans == 0
-    assert harness.delta_payload_queries == 0
+    # Unchanged table: no rescan, no payload read and no receipt re-sort across all 4 steady registry reads
+    assert harness.scans == 1
+    assert harness.keyed_reads == [2]
+    assert harness.revision_queries == 5
     assert sort_calls == 0
 
     # Now simulate an external worker appending a newer tw-twse-tpex-official-market record in Postgres
@@ -386,10 +383,11 @@ def test_registry_reads_eliminate_full_table_postgres_evidence_scans_and_resorts
 
     resp_after_append = client.get("/api/source-ingest/registry")
     assert resp_after_append.status_code == 200
-    # Fetched via delta query (append_id > last_append_id), still 0 full-table scans!
-    assert harness.full_table_payload_scans == 0
-    assert harness.delta_payload_queries == 1
+    # The external write is seen through the revision and costs exactly one rescan
+    assert harness.scans == 2
+    assert harness.keyed_reads == [2, 2]
     latest_tw = runtime._latest_source_record_by_connector(
         connector_ids=("tw-twse-tpex-official-market",)
     )["tw-twse-tpex-official-market"]
     assert latest_tw.source_id == "tw-official:2330:2026-11-20"
+    assert harness.scans == 2
