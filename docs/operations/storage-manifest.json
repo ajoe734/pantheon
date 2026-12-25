@@ -8957,6 +8957,29 @@
    "readers": [
     "source-ingest"
    ]
+  },
+  {
+   "name": "regime acceptance originals (/data/bff/regime_originals/<tenant>/<Taipei day>/{evaluations,roster,runs}.json)",
+   "kind": "container_private_files",
+   "owner": "persona",
+   "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-7",
+   "register_class": "RC2",
+   "bound_status": "bounded",
+   "writer": "RegimeOriginals in persona_cycle_controller.py, on the bff-data volume next to the OODA packet store; replaced whole (atomic), only when the content changes",
+   "cadence": "no new job. evaluations.json: at most 2 writes per tenant and day (the day's first two successful evaluate calls). roster.json: when the registrar's jobs change, normally once per tenant and day. runs.json: when a read job listing differs, normally once per new cron run and job",
+   "count_at_hosted_scale": "1 tenant, 3 personas and jobs: 3 files per day, 2 receipts, 3 roster rows, up to 100 run entries per job; at most 42 files in the 14-day window",
+   "size": "local one-persona, one-strategy, two-run sample: evaluations 924 B, runs 241 B, roster 41 B (not hosted). Estimate at hosted scale: receipts grow with the response's per-strategy skipped list (about 90 B per strategy, 90 KB for 2 x 500), runs up to about 1 KB per entry (300 KB for 3 x 100)",
+   "growth_driver": "one directory per tenant and Taipei day with a cron run",
+   "growth_per_day": "estimate at most about 400 KB per tenant, about 6 MB over 14 days; not measured on hosted",
+   "cap": "ORIGINALS_RECEIPTS_PER_DAY = 2; ORIGINALS_MAX_FILE_BYTES = 4 MiB (a larger file is not kept); ORIGINALS_MAX_TOTAL_BYTES = 64 MiB for the whole directory, plus one file while it is being written",
+   "cleanup": "every write removes day directories older than ORIGINALS_RETENTION_DAYS = 14, then the oldest days until the total cap holds; a stopped controller writes and removes nothing",
+   "bound_proof": {
+    "file": "services/persona/persona_cycle_controller.py",
+    "contains": "if day.name >= oldest_kept and total <= ORIGINALS_MAX_TOTAL_BYTES:"
+   },
+   "readers": [
+    "acceptance/regime_capture.py --originals, after a read-only copy out of the persona container"
+   ]
   }
  ]
 }
