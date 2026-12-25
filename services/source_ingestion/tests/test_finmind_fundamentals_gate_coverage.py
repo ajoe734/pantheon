@@ -1754,3 +1754,95 @@ def test_gate_store_fingerprint_uses_readonly_daily_bars_reader_and_invalidates_
         max(st_m1_updated.st_mtime_ns, st_m2.st_mtime_ns),
         st_m1_updated.st_size + st_m2.st_size,
     )
+
+
+def test_schedule_endpoint_reports_phase_timing_and_logs_cache_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+    required_keys = {
+        "total_ms",
+        "watermarks_ms",
+        "fanout_ms",
+        "gate_ranking_ms",
+        "gate_ranking_fingerprint_ms",
+        "ranking_cache_state",
+        "ranking_cache_hit",
+        "ranking_status",
+        "ranking_reason",
+        "plan_ms",
+        "fanout_rules_ms",
+        "lock_wait_ms",
+        "authoritative_reconcile_lock_wait_ms",
+        "source_execution_lock_wait_ms",
+        "enqueue_ms",
+    }
+
+    try:
+        with caplog.at_level(logging.INFO, logger="services.source_ingestion.routers.catalog_controller"):
+            r1 = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+                headers=headers,
+            )
+            r2 = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=_deploy_schedule_payload(QUARTERLY, "tw_financial_statement", ACTIVE_INPUT, RUN_DATE),
+                headers=headers,
+            )
+            val_payload = _deploy_schedule_payload("tw-finmind-valuation", "tw_valuation_bwibbu", ACTIVE_INPUT, RUN_DATE)
+            r3 = client.post(
+                "/api/source-ingest/active-universe/schedule",
+                json=val_payload,
+                headers=headers,
+            )
+    finally:
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    assert r1.status_code == 200, r1.text
+    assert r2.status_code == 200, r2.text
+    assert r3.status_code == 200, r3.text
+
+    t1 = r1.json()["phase_timing"]
+    t2 = r2.json()["phase_timing"]
+    t3 = r3.json()["phase_timing"]
+    for t in (t1, t2, t3):
+        assert required_keys.issubset(t.keys())
+        for ms_key in (
+            "total_ms",
+            "watermarks_ms",
+            "fanout_ms",
+            "gate_ranking_ms",
+            "plan_ms",
+            "lock_wait_ms",
+            "authoritative_reconcile_lock_wait_ms",
+            "source_execution_lock_wait_ms",
+            "enqueue_ms",
+        ):
+            assert isinstance(t[ms_key], float)
+            assert t[ms_key] >= 0.0
+        assert len(t["fanout_rules_ms"]) == 1
+
+    assert t1["ranking_cache_state"] == "miss"
+    assert t1["ranking_cache_hit"] is False
+    assert isinstance(t1["gate_ranking_fingerprint_ms"], float)
+    assert t2["ranking_cache_state"] == "hit"
+    assert t2["ranking_cache_hit"] is True
+    assert isinstance(t2["gate_ranking_fingerprint_ms"], float)
+    assert t3["ranking_cache_state"] == "not_applicable"
+    assert t3["ranking_cache_hit"] is None
+    assert t3["gate_ranking_fingerprint_ms"] is None
+
+    timing_logs = [rec.message for rec in caplog.records if "active_universe_schedule outcome=ok" in rec.message]
+    assert len(timing_logs) == 3
+    assert "ranking_cache_state=miss" in timing_logs[0]
+    assert "ranking_cache_state=hit" in timing_logs[1]
+    assert "ranking_cache_state=not_applicable" in timing_logs[2]

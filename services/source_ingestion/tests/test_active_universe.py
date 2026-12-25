@@ -677,3 +677,26 @@ def test_active_universe_plan_expands_only_finmind_fundamentals_and_preserves_ot
     assert "2330.TWSE" not in parsed_inc["incomplete"]
     assert set(parsed_inc["incomplete"].keys()) == {"2454.TWSE", "1101.TWSE"}
     assert parsed_inc["incomplete"]["2454.TWSE"]["deferred_until"] == "2027-01-21"
+
+
+def test_build_active_universe_job_fanout_reports_phase_timing() -> None:
+    fanout = build_active_universe_job_fanout(
+        [
+            {"symbol": "2330.TW", "tier": "core_universe"},
+            {"symbol": "2317.TWSE", "tier": "candidate_universe"},
+        ],
+        run_date="2026-12-23",
+    )
+    timing = fanout["phase_timing"]
+    for key in ("total_ms", "plan_ms", "gate_ranking_ms"):
+        assert isinstance(timing[key], float)
+        assert timing[key] >= 0.0
+    assert timing["ranking_cache_state"] == "not_applicable"
+    assert timing["ranking_cache_hit"] is None
+    assert timing["gate_ranking_fingerprint_ms"] is None
+    rules_ms = timing["fanout_rules_ms"]
+    assert len(rules_ms) == len(fanout["plan"]["rules"])
+    for row in rules_ms:
+        assert set(row) == {"connector_id", "dataset", "elapsed_ms", "job_count"}
+        assert isinstance(row["elapsed_ms"], float)
+        assert row["elapsed_ms"] >= 0.0

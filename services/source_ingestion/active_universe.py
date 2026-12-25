@@ -536,15 +536,44 @@ def resolve_finmind_gate_filer_universe(
     """
     global _GATE_UNIVERSE_ACTIVE_FLIGHT
 
+    started = time.monotonic()
+    fingerprint_ms = 0.0
+    wait_ms = 0.0
+
+    def _finish(
+        payload: dict[str, Any],
+        *,
+        cache_state: str,
+        cache_hit: bool | None = None,
+    ) -> dict[str, Any]:
+        out = dict(payload)
+        out["cache_state"] = cache_state
+        if cache_hit is not None:
+            out["cache_hit"] = bool(cache_hit)
+        out["timing_ms"] = {
+            "total_ms": round((time.monotonic() - started) * 1000.0, 3),
+            "fingerprint_ms": round(fingerprint_ms, 3),
+            "wait_ms": round(wait_ms, 3),
+        }
+        return out
+
     active_list = _unique_symbols(active_symbols)
     if market_data_storage_root in (None, ""):
-        return _fallback_gate_universe_result("market_data_storage_root_missing", active_list, top_n)
+        return _finish(
+            _fallback_gate_universe_result("market_data_storage_root_missing", active_list, top_n),
+            cache_state="skipped",
+            cache_hit=False,
+        )
     root_path = Path(market_data_storage_root)
     if not root_path.exists() or not root_path.is_dir():
-        return _fallback_gate_universe_result(
-            f"market_data_storage_root_missing:{root_path}",
-            active_list,
-            top_n,
+        return _finish(
+            _fallback_gate_universe_result(
+                f"market_data_storage_root_missing:{root_path}",
+                active_list,
+                top_n,
+            ),
+            cache_state="skipped",
+            cache_hit=False,
         )
     try:
         from services.research.governed_market_dataset import (
@@ -556,10 +585,14 @@ def resolve_finmind_gate_filer_universe(
         )
         from services.research.template_demand_search import _fundamental_universe
     except ImportError as exc:
-        return _fallback_gate_universe_result(
-            f"gate_universe_helpers_unavailable:{type(exc).__name__}",
-            active_list,
-            top_n,
+        return _finish(
+            _fallback_gate_universe_result(
+                f"gate_universe_helpers_unavailable:{type(exc).__name__}",
+                active_list,
+                top_n,
+            ),
+            cache_state="error",
+            cache_hit=False,
         )
 
     budget = (
@@ -572,7 +605,9 @@ def resolve_finmind_gate_filer_universe(
         root_key = str(root_path.resolve())
     except OSError:
         root_key = str(root_path)
+    fp_started = time.monotonic()
     fingerprint = _finmind_gate_store_fingerprint(root_path)
+    fingerprint_ms = (time.monotonic() - fp_started) * 1000.0
     # Include helper identities so monkeypatched stubs in tests never reuse real cached entries.
     cache_key = (
         root_key,
@@ -589,24 +624,38 @@ def resolve_finmind_gate_filer_universe(
     deadline = time.monotonic() + max(0.0, budget)
 
     def _timeout_fallback() -> dict[str, Any]:
-        return _fallback_gate_universe_result(
-            "gate_universe_timeout",
-            active_list,
-            top_n,
-            extra={"ranking_timeout_seconds": float(budget), "cache_hit": False},
+        return _finish(
+            _fallback_gate_universe_result(
+                "gate_universe_timeout",
+                active_list,
+                top_n,
+                extra={"ranking_timeout_seconds": float(budget), "cache_hit": False},
+            ),
+            cache_state="timeout",
+            cache_hit=False,
         )
 
-    def _serve_from_cache(cached: _CachedGateUniverse, *, cache_hit: bool) -> dict[str, Any]:
+    def _serve_from_cache(
+        cached: _CachedGateUniverse,
+        *,
+        cache_hit: bool,
+        base_cache_state: str,
+    ) -> dict[str, Any]:
+        nonlocal wait_ms
         unclassified = [
             s
             for s in active_list
             if (canon := canonical_tw_fundamental_symbol(s)) and canon not in cached.classified_canon
         ]
         if not unclassified:
-            return _build_gate_universe_result(cached, active_list, top_n, cache_hit=cache_hit)
+            return _finish(
+                _build_gate_universe_result(cached, active_list, top_n, cache_hit=cache_hit),
+                cache_state=base_cache_state,
+            )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return _timeout_fallback()
+        delta_wait_started = time.monotonic()
         try:
             finished, universe, error = _run_bounded_daemon(
                 lambda: _fundamental_universe(unclassified, root_path),
@@ -614,15 +663,29 @@ def resolve_finmind_gate_filer_universe(
                 name="finmind-gate-universe-delta",
             )
         except (OSError, RuntimeError) as exc:
-            return _fallback_gate_universe_result(f"market_boundary_unavailable:{exc}", active_list, top_n)
+            wait_ms += (time.monotonic() - delta_wait_started) * 1000.0
+            return _finish(
+                _fallback_gate_universe_result(f"market_boundary_unavailable:{exc}", active_list, top_n),
+                cache_state="error",
+                cache_hit=cache_hit,
+            )
+        wait_ms += (time.monotonic() - delta_wait_started) * 1000.0
         if not finished:
             return _timeout_fallback()
         if error is not None:
             if isinstance(error, (GovernedMarketDatasetError, OSError, ValueError, TypeError)):
-                return _fallback_gate_universe_result(f"market_boundary_unavailable:{error}", active_list, top_n)
+                return _finish(
+                    _fallback_gate_universe_result(f"market_boundary_unavailable:{error}", active_list, top_n),
+                    cache_state="error",
+                    cache_hit=cache_hit,
+                )
             raise error
         if not isinstance(universe, Mapping) or not universe.get("listing_date"):
-            return _fallback_gate_universe_result("security_listing_unavailable", active_list, top_n)
+            return _finish(
+                _fallback_gate_universe_result("security_listing_unavailable", active_list, top_n),
+                cache_state="error",
+                cache_hit=cache_hit,
+            )
         new_filers, new_classified = _universe_classification_sets(universe)
         updated = _CachedGateUniverse(
             selected=cached.selected,
@@ -632,7 +695,10 @@ def resolve_finmind_gate_filer_universe(
             window_end=cached.window_end,
         )
         _store_gate_universe_cache(cache_key, updated)
-        return _build_gate_universe_result(updated, active_list, top_n, cache_hit=cache_hit)
+        return _finish(
+            _build_gate_universe_result(updated, active_list, top_n, cache_hit=cache_hit),
+            cache_state="hit_delta" if base_cache_state == "hit" else base_cache_state,
+        )
 
     while True:
         with _GATE_UNIVERSE_LOCK:
@@ -640,7 +706,7 @@ def resolve_finmind_gate_filer_universe(
             if cached is not None:
                 _GATE_UNIVERSE_CACHE.move_to_end(cache_key)
         if cached is not None:
-            return _serve_from_cache(cached, cache_hit=True)
+            return _serve_from_cache(cached, cache_hit=True, base_cache_state="hit")
 
         remaining = deadline - time.monotonic()
         if budget <= 0 or remaining <= 0:
@@ -648,7 +714,7 @@ def resolve_finmind_gate_filer_universe(
 
         flight: _InFlightGateRanking | None = None
         wait_other: _InFlightGateRanking | None = None
-        started = False
+        started_flight = False
         thread_to_start: threading.Thread | None = None
         with _GATE_UNIVERSE_LOCK:
             cached = _GATE_UNIVERSE_CACHE.get(cache_key)
@@ -662,7 +728,7 @@ def resolve_finmind_gate_filer_universe(
             else:
                 flight = _InFlightGateRanking(key=cache_key, done=threading.Event())
                 _GATE_UNIVERSE_ACTIVE_FLIGHT = flight
-                started = True
+                started_flight = True
                 active_snapshot = list(active_list)
 
                 def _run_flight(
@@ -716,9 +782,11 @@ def resolve_finmind_gate_filer_universe(
                     daemon=True,
                 )
         if cached is not None:
-            return _serve_from_cache(cached, cache_hit=True)
+            return _serve_from_cache(cached, cache_hit=True, base_cache_state="hit")
         if wait_other is not None:
+            wait_started = time.monotonic()
             wait_other.done.wait(timeout=max(0.0, deadline - time.monotonic()))
+            wait_ms += (time.monotonic() - wait_started) * 1000.0
             continue
         assert flight is not None
         if thread_to_start is not None:
@@ -735,19 +803,33 @@ def resolve_finmind_gate_filer_universe(
                         top_n,
                     )
                     flight.done.set()
-                    return {**flight.result, "target_symbols": list(active_list)}
+                    return _finish(
+                        {**flight.result, "target_symbols": list(active_list)},
+                        cache_state="error",
+                        cache_hit=False,
+                    )
                 flight.error = exc
                 flight.done.set()
                 raise
+        wait_started = time.monotonic()
         finished = flight.done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        wait_ms += (time.monotonic() - wait_started) * 1000.0
         if not finished:
             return _timeout_fallback()
         if flight.error is not None:
             raise flight.error
         if flight.cached is not None:
-            return _serve_from_cache(flight.cached, cache_hit=not started)
+            return _serve_from_cache(
+                flight.cached,
+                cache_hit=not started_flight,
+                base_cache_state="miss" if started_flight else "coalesced",
+            )
         assert flight.result is not None
-        return {**flight.result, "target_symbols": list(active_list)}
+        return _finish(
+            {**flight.result, "target_symbols": list(active_list)},
+            cache_state="error",
+            cache_hit=False,
+        )
 
 
 def _plan_finmind_gate_rotation(
@@ -1712,9 +1794,11 @@ def build_active_universe_job_fanout(
 ) -> dict[str, Any]:
     if default_max_symbols_per_job < 1:
         raise ValueError("default_max_symbols_per_job must be >= 1")
+    fanout_started = time.monotonic()
     normalized_members = tuple(_member(member) for member in members)
     normalized_rules = tuple(_rule(rule) for rule in rules)
     resolved_gate: dict[str, Any] | None = None
+    gate_ranking_ms = 0.0
     if (
         market_data_storage_root is not None
         and any(
@@ -1729,11 +1813,14 @@ def build_active_universe_job_fanout(
             for member in normalized_members
             if member.market == rule.market and member.tier in set(rule.eligible_tiers)
         )
+        ranking_started = time.monotonic()
         resolved_gate = resolve_finmind_gate_filer_universe(
             market_data_storage_root,
             active_symbols=gate_active_symbols,
             run_date=run_date,
         )
+        gate_ranking_ms = (time.monotonic() - ranking_started) * 1000.0
+    plan_started = time.monotonic()
     plan = build_active_universe_update_plan(
         normalized_members,
         rules=normalized_rules,
@@ -1745,10 +1832,13 @@ def build_active_universe_job_fanout(
         run_date=run_date,
         _resolved_gate_universe=resolved_gate,
     )
+    plan_ms = (time.monotonic() - plan_started) * 1000.0
 
     jobs: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    fanout_rules_ms: list[dict[str, Any]] = []
     for rule in sorted(normalized_rules, key=lambda item: (item.priority, item.connector_id, item.dataset)):
+        rule_started = time.monotonic()
         eligible = [
             member
             for member in normalized_members
@@ -1874,6 +1964,42 @@ def build_active_universe_job_fanout(
                 if gate_plan["rotation"] is not None:
                     job_entry["gate_coverage_rotation"] = dict(gate_plan["rotation"])
             jobs.append(job_entry)
+        fanout_rules_ms.append(
+            {
+                "connector_id": rule.connector_id,
+                "dataset": rule.dataset,
+                "elapsed_ms": round((time.monotonic() - rule_started) * 1000.0, 3),
+                "job_count": len(batches),
+            }
+        )
+
+    phase_timing: dict[str, Any] = {
+        "total_ms": round((time.monotonic() - fanout_started) * 1000.0, 3),
+        "gate_ranking_ms": round(gate_ranking_ms, 3),
+        "gate_ranking_fingerprint_ms": (
+            (resolved_gate.get("timing_ms") or {}).get("fingerprint_ms")
+            if resolved_gate is not None
+            else None
+        ),
+        "ranking_cache_state": (
+            str(resolved_gate.get("cache_state") or "unknown")
+            if resolved_gate is not None
+            else "not_applicable"
+        ),
+        "ranking_cache_hit": (
+            bool(resolved_gate.get("cache_hit", False))
+            if resolved_gate is not None
+            else None
+        ),
+        "ranking_status": (
+            resolved_gate.get("status") if resolved_gate is not None else None
+        ),
+        "ranking_reason": (
+            resolved_gate.get("reason") if resolved_gate is not None else None
+        ),
+        "plan_ms": round(plan_ms, 3),
+        "fanout_rules_ms": fanout_rules_ms,
+    }
 
     return {
         "schema_version": "active_universe_ingest_fanout.v1",
@@ -1881,6 +2007,7 @@ def build_active_universe_job_fanout(
         "plan": plan,
         "jobs": jobs,
         "skipped": skipped,
+        "phase_timing": phase_timing,
         "summary": {
             "job_count": len(jobs),
             "skipped_count": len(skipped),

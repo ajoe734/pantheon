@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Header, HTTPException
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_FINANCIAL_CATALOG_FN = financial_data_source_catalog_payload
 _CACHED_FINANCIAL_CATALOG: dict[str, Any] | None = None
+logger = logging.getLogger(__name__)
 
 
 def _get_financial_catalog() -> dict[str, Any]:
@@ -213,65 +216,165 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
         request: ActiveUniverseScheduleRequest,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        total_started = time.monotonic()
+        watermarks_ms = 0.0
+        fanout_ms = 0.0
+        reconcile_lock_wait_ms = 0.0
+        source_execution_lock_wait_ms = 0.0
+        lock_wait_ms = 0.0
+        enqueue_ms = 0.0
+        fanout_timing: dict[str, Any] = {}
+        requested_connectors = sorted({rule.connector_id for rule in request.rules}) if request.rules else []
+
+        def _build_phase_timing() -> dict[str, Any]:
+            return {
+                "total_ms": round((time.monotonic() - total_started) * 1000.0, 3),
+                "watermarks_ms": round(watermarks_ms, 3),
+                "fanout_ms": round(fanout_ms, 3),
+                "gate_ranking_ms": fanout_timing.get("gate_ranking_ms", 0.0),
+                "gate_ranking_fingerprint_ms": fanout_timing.get("gate_ranking_fingerprint_ms"),
+                "ranking_cache_state": fanout_timing.get("ranking_cache_state", "unknown"),
+                "ranking_cache_hit": fanout_timing.get("ranking_cache_hit"),
+                "ranking_status": fanout_timing.get("ranking_status"),
+                "ranking_reason": fanout_timing.get("ranking_reason"),
+                "plan_ms": fanout_timing.get("plan_ms", 0.0),
+                "fanout_rules_ms": fanout_timing.get("fanout_rules_ms", []),
+                "lock_wait_ms": round(lock_wait_ms, 3),
+                "authoritative_reconcile_lock_wait_ms": round(reconcile_lock_wait_ms, 3),
+                "source_execution_lock_wait_ms": round(source_execution_lock_wait_ms, 3),
+                "enqueue_ms": round(enqueue_ms, 3),
+            }
+
+        def _log_phase_timing(
+            outcome: str,
+            phase_timing: Mapping[str, Any],
+            *,
+            job_count: int = 0,
+            enqueued_count: int = 0,
+        ) -> None:
+            logger.info(
+                "active_universe_schedule outcome=%s run_date=%s enqueue=%s connectors=%s "
+                "rule_count=%d job_count=%d enqueued_count=%d total_ms=%.3f watermarks_ms=%.3f "
+                "fanout_ms=%.3f gate_ranking_ms=%.3f ranking_cache_state=%s ranking_status=%s "
+                "plan_ms=%.3f reconcile_lock_wait_ms=%.3f source_execution_lock_wait_ms=%.3f "
+                "lock_wait_ms=%.3f enqueue_ms=%.3f",
+                outcome,
+                request.run_date,
+                request.enqueue,
+                ",".join(requested_connectors) if requested_connectors else "default",
+                len(request.rules) if request.rules else len(DEFAULT_SOURCE_UPDATE_RULES),
+                job_count,
+                enqueued_count,
+                float(phase_timing["total_ms"]),
+                float(phase_timing["watermarks_ms"]),
+                float(phase_timing["fanout_ms"]),
+                float(phase_timing["gate_ranking_ms"]),
+                phase_timing["ranking_cache_state"],
+                phase_timing["ranking_status"],
+                float(phase_timing["plan_ms"]),
+                float(phase_timing["authoritative_reconcile_lock_wait_ms"]),
+                float(phase_timing["source_execution_lock_wait_ms"]),
+                float(phase_timing["lock_wait_ms"]),
+                float(phase_timing["enqueue_ms"]),
+            )
+
         try:
             rules = [rule.to_domain() for rule in request.rules] if request.rules else DEFAULT_SOURCE_UPDATE_RULES
+            wm_started = time.monotonic()
+            connector_watermarks = _finmind_gate_watermarks()
+            watermarks_ms = (time.monotonic() - wm_started) * 1000.0
+            fanout_started = time.monotonic()
             fanout = build_active_universe_job_fanout(
                 [member.to_domain() for member in request.members],
                 rules=rules,
                 run_date=request.run_date,
                 default_max_symbols_per_job=request.default_max_symbols_per_job,
                 market_data_storage_root=getattr(runtime, "MARKET_DATA_STORAGE_ROOT", None),
-                connector_watermarks=_finmind_gate_watermarks(),
+                connector_watermarks=connector_watermarks,
             )
+            fanout_ms = (time.monotonic() - fanout_started) * 1000.0
+            fanout_timing = dict(fanout.get("phase_timing") or {})
         except ValueError as exc:
+            _log_phase_timing("error", _build_phase_timing())
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            _log_phase_timing("error", _build_phase_timing())
+            raise
 
         enqueued: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = list(fanout["skipped"])
         if request.enqueue:
-            with runtime.authoritative_reconcile_lock, runtime.source_execution_lock:
-                managed_job_ids = {
-                    str(job["connector_id"])
-                    for job in fanout["jobs"]
-                    if (
-                        (config := runtime.connector_store.get_config(str(job["connector_id"]))) is not None
-                        and runtime._is_controller_owned(config.connector)
-                    )
-                }
-                if managed_job_ids:
-                    runtime._require_controller_authorization(
-                        authorization,
-                        operation="controller-owned active-universe scheduling",
-                    )
-                now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-                for job in fanout["jobs"]:
-                    connector_id = str(job["connector_id"])
-                    config = runtime.connector_store.get_config(connector_id)
-                    if config is None:
-                        skipped.append({**job, "reason": "connector-config-missing"})
-                        continue
-                    if config.connector.status == ConnectorStatus.DISABLED:
-                        skipped.append({**job, "reason": "connector-disabled"})
-                        continue
-                    frontier_max_attempts = (
-                        1
-                        if is_intraday_minute_store_job(connector_id, job)
-                        else runtime.FRONTIER_MAX_ATTEMPTS
-                    )
-                    frontier = runtime.store.enqueue_frontier(
-                        connector_id=connector_id,
-                        trace_id=request.trace_id or f"active-universe-{connector_id}-{request.run_date}",
-                        trigger_type="active_universe_scheduled",
-                        max_attempts=frontier_max_attempts,
-                        available_at=now_iso,
-                        job_parameters=job,
-                    )
-                    enqueued.append(frontier.to_dict())
+            try:
+                reconcile_wait_started = time.monotonic()
+                with runtime.authoritative_reconcile_lock:
+                    reconcile_lock_wait_ms = (time.monotonic() - reconcile_wait_started) * 1000.0
+                    exec_wait_started = time.monotonic()
+                    with runtime.source_execution_lock:
+                        source_execution_lock_wait_ms = (time.monotonic() - exec_wait_started) * 1000.0
+                        lock_wait_ms = reconcile_lock_wait_ms + source_execution_lock_wait_ms
+                        enqueue_started = time.monotonic()
+                        try:
+                            managed_job_ids = {
+                                str(job["connector_id"])
+                                for job in fanout["jobs"]
+                                if (
+                                    (config := runtime.connector_store.get_config(str(job["connector_id"]))) is not None
+                                    and runtime._is_controller_owned(config.connector)
+                                )
+                            }
+                            if managed_job_ids:
+                                runtime._require_controller_authorization(
+                                    authorization,
+                                    operation="controller-owned active-universe scheduling",
+                                )
+                            now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                            for job in fanout["jobs"]:
+                                connector_id = str(job["connector_id"])
+                                config = runtime.connector_store.get_config(connector_id)
+                                if config is None:
+                                    skipped.append({**job, "reason": "connector-config-missing"})
+                                    continue
+                                if config.connector.status == ConnectorStatus.DISABLED:
+                                    skipped.append({**job, "reason": "connector-disabled"})
+                                    continue
+                                frontier_max_attempts = (
+                                    1
+                                    if is_intraday_minute_store_job(connector_id, job)
+                                    else runtime.FRONTIER_MAX_ATTEMPTS
+                                )
+                                frontier = runtime.store.enqueue_frontier(
+                                    connector_id=connector_id,
+                                    trace_id=request.trace_id or f"active-universe-{connector_id}-{request.run_date}",
+                                    trigger_type="active_universe_scheduled",
+                                    max_attempts=frontier_max_attempts,
+                                    available_at=now_iso,
+                                    job_parameters=job,
+                                )
+                                enqueued.append(frontier.to_dict())
+                        finally:
+                            enqueue_ms = (time.monotonic() - enqueue_started) * 1000.0
+            except Exception:
+                _log_phase_timing(
+                    "error",
+                    _build_phase_timing(),
+                    job_count=len(fanout["jobs"]),
+                    enqueued_count=len(enqueued),
+                )
+                raise
+
+        phase_timing = _build_phase_timing()
+        _log_phase_timing(
+            "ok",
+            phase_timing,
+            job_count=len(fanout["jobs"]),
+            enqueued_count=len(enqueued),
+        )
 
         return {
             **fanout,
             "enqueued": enqueued,
             "skipped": skipped,
+            "phase_timing": phase_timing,
             "summary": {
                 **fanout["summary"],
                 "enqueued_count": len(enqueued),
