@@ -7092,17 +7092,21 @@ def reviewer_authored_head_message(
     if source is None:
         return ""
     reviewer = canonical_agent_name(reviewer)
+    family = agent_family(reviewer)
+    if family is None:
+        return ""
     commits = [
         sha for sha, agent, _ in _task_commit_agents(
             str(task["id"]), binding, repository_root=source
         )
-        if canonical_agent_name(agent) == reviewer
+        if agent_family(canonical_agent_name(agent)) == family
     ]
     if not commits:
         return ""
     return (
-        f"{REVIEWER_AUTHORED_HEAD}: {reviewer} authored {', '.join(commits)} "
-        f"on head {binding['head_sha']}. Human/Ops must assign another reviewer."
+        f"{REVIEWER_AUTHORED_HEAD}: {reviewer} is in the {family} model family, "
+        f"which authored {', '.join(commits)} on head {binding['head_sha']}. "
+        "Human/Ops must assign a reviewer from another model family."
     )
 
 
@@ -7172,6 +7176,11 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"{task_id} review admission returned no evidence manifest identity")
     reject_stale_reviewer_trailer_at_handoff(task, binding)
     reject_owner_trailer_mismatch_at_handoff(task, binding)
+    conflict = reviewer_authored_head_message(
+        {**task, "status": "review", DELIVERY_BINDING_KEY: binding}, to_agent
+    )
+    if conflict:
+        raise SystemExit(f"Cannot hand off {task_id}: {conflict}")
     timestamp = iso_now()
     apply_task_lifecycle_transition(task, "handoff")
     task.pop(REVIEW_REQUEUE_INTENT_KEY, None)
