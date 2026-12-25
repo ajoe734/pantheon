@@ -1,0 +1,47 @@
+{
+  "task_id": "DEV-FIX-BEA85A93C66C9691",
+  "shared_problem": "returned-review-delivered-scope",
+  "original_task": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225",
+  "base_sha": "c8e8df276bfeb50d4e7e082bb1afd9c808d274f3",
+  "manifest_sync_required": false,
+  "reproduction": {
+    "test": "test_delivered_return_resumes_without_new_scope, run against the unchanged dev_plan.py",
+    "first_rejection": "_prepare -> _editable -> _validate_anchor_pr_bridge: github_review_bridge is not an unreviewed anchor or WIP PR"
+  },
+  "change": [
+    "_editable accepts a pull_request_review bridge only with review_requeue_intent, when it is a reopen of this card's own branch and repository, its proof ref names the recorded head, and its actor and time match the recorded return",
+    "_prepare then requires every requested file to be verified child delivery and the card's artifact set to stay unchanged",
+    "the anchor PR checks are unchanged; the repository, base, branch and PR number checks are shared by both paths"
+  ],
+  "tests": {
+    "file": ".orchestrator/rewrite/test_dev_plan.py",
+    "baseline_before_change": "679 passed, 36 skipped",
+    "full_after_change": "700 passed, 37 skipped, exit 0 (DEV_PLAN_BOARD_DIR unset)",
+    "with_copy_of_installed_board_adapter": "-k delivered_return: 22 passed",
+    "existing_tests_changed": false
+  },
+  "missing_original_scope_request": {
+    "found_in": "external board adapter, development-supervisor/active/plan.py line 329 (outside this repository and this card's artifacts)",
+    "plan_py_sha256": "acf63b13e14b2f7b9f1351c13ba5c40572132977b7a0e0873ebd79567e7f9a72",
+    "board_py_sha256": "72fce0318252d84b812526887b316d9cf277e5457a422320600297cb2034592d",
+    "observed": "board include plus resume plus cleared on the returned card is refused before apply_dev_plan runs (test_external_board_delivered_return, isolated copy of the adapter)",
+    "second_refusal_from_source_reading_not_run_to_completion": "board.py apply_contract sends any card with github_review_bridge to extend_returned_scope, which requires added files and treats review_requeue_intent as reserved; it never calls the native editor for this card"
+  },
+  "residual": {
+    "acceptance_2": "Met at the native apply_dev_plan(resolve_scope=True) entry only. NOT met through the installed board include/resume/cleared command.",
+    "needed": "A board adapter change (plan.py check_dev_resume and board.py apply_contract) so a returned card whose requested files were all delivered reaches apply_dev_plan with resolve_scope"
+  },
+  "resume_original_task": [
+    "Merge this card and promote the command runtime",
+    "Fix the board adapter as described in residual; until then the include plus resume command is refused",
+    "Check write ordering: TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 is in_progress on scripts/test_deploy_nonprod_vm.py, which the original card also lists; the native writer check can refuse while it is open",
+    "include scripts/test_dev_environment_lease_deploy_contract.py, resume, cleared 1-e786eb49a5b6; then sync dev on PR #9280, rerun the deploy contract and size bound tests, and return to Antigravity2"
+  ],
+  "original_task_child_delivery_observed": {
+    "task": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225-DEV",
+    "pr": 9292,
+    "merge_commit_sha": "666e1be0daeb95918173db26a082b25cfbca544b",
+    "receipt_observed_at": "2026-12-25T06:11:06Z",
+    "request_created_at": "2026-12-25T03:52:39Z"
+  }
+}
