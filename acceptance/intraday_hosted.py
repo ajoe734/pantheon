@@ -73,7 +73,7 @@ from services.source_ingestion.intraday_reconcile import (
     REJUDGE_RESOLUTION,
     _COLLECTOR_HOST_MARKET,
     _COLLECTOR_SOURCE_MARKET,
-    OfficialRow, PRICE_FIELDS, RECONCILED_DIR, _fmt, _normalize_market, _recovery_timestamp,
+    OfficialRow, PRICE_FIELDS, RECONCILED_DIR, SHARES_PER_LOT, _fmt, _normalize_market, _recovery_timestamp,
     aggregate_minutes, evaluate_aggregate, is_close_capture_bundle_run_id, is_rejudgement_eligible,
     load_config, read_reconciled_rows, RECORD_SCHEMA)
 from services.source_ingestion.intraday_snapshot_projection import MINUTE_CONNECTOR_ID, MINUTE_SOURCE_ID
@@ -1248,7 +1248,8 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
                  "readmit_quarantine_binding_mismatch")
             if vb["status"] == "ok":
                 comp_vol = check_volume_basis(detail, checked_at, f"{q_label}:detail",
-                                              require_native_ref=True, out_components=q_comp_by_sha,
+                                              require_native_ref=True, quarantine_detail=True,
+                                              out_components=q_comp_by_sha,
                                               parser=recovery_ts, code=code, day=day,
                                               out_source_refs=out_official_refs)
                 basis_eval = {"status": "ok", "volume": comp_vol, "basis": vb["basis"]}
@@ -1471,6 +1472,14 @@ def check_quarantine_originals(store, code, day, qrec, entry, q_at, q_label, now
     return q_comp_by_sha, orig_fetched_floor
 
 
+def rejudged_basis(vb):
+    """The basis a one-time re-judgement used: the close capture, or components when it held odd lots."""
+    if (isinstance(vb, dict) and vb.get("basis") == BASIS_OFFICIAL_MINUS_COMPONENTS
+            and vb.get("closing_report_ref") is not None):
+        return BASIS_OFFICIAL_MINUS_COMPONENTS
+    return BASIS_CLOSING_REPORT
+
+
 def check_rejudged_origin(store, code, day, rec, fetched, reconciled, now, *, out_official_refs=None):
     """Verify full recovery chain for a 2026-12-22 closing-report basis re-judged symbol-day."""
     label = f"reconciliation record {day}/{code}.json"
@@ -1512,10 +1521,11 @@ def check_rejudged_origin(store, code, day, rec, fetched, reconciled, now, *, ou
     need(res_entry.get("quarantine_reason") == qrec.get("reason"), "readmit_quarantine_binding_mismatch")
     need(res_entry.get("resolved_at") == rec["quarantine_resolved_at"], "readmit_quarantine_binding_mismatch")
     need(res_entry.get("shard_sha256") == rec.get("shard_sha256"), "readmit_quarantine_binding_mismatch")
+    used_basis = rejudged_basis((rec.get("source_refs") or {}).get("volume_basis"))
     need(
         res_entry.get("basis_change") == {
             "from_basis": expected_old_basis,
-            "to_basis": BASIS_CLOSING_REPORT,
+            "to_basis": used_basis,
             "decision_date": OPERATOR_BASIS_DECISION_DATE,
         },
         "readmit_quarantine_binding_mismatch",
@@ -1530,7 +1540,7 @@ def check_rejudged_origin(store, code, day, rec, fetched, reconciled, now, *, ou
     rec_off_sid = refs["official"].get("source_id")
     rec_off_avail = recovery_ts(rec["official_available_at"])
     readmitted_sha, _ = readmitted_shape_and_sha(rec, day, code)
-    need((refs.get("volume_basis") or {}).get("basis") == BASIS_CLOSING_REPORT, "volume_basis_invalid")
+    need((refs.get("volume_basis") or {}).get("basis") == used_basis, "volume_basis_invalid")
     if refs.get("quarantine_reason") is not None:
         need(refs.get("quarantine_reason") == qrec["reason"], "readmit_quarantine_binding_mismatch")
     want_res_ref = {
@@ -1934,7 +1944,27 @@ def check_unavailable_volume_basis(vb, off_row, cfg, checked_at, now=None, *, co
     return comp_by_sha
 
 
-def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
+def _check_closing_evidence(basis, label, reconciled, *, parser, code, day):
+    """Verify the close-capture evidence of a volume basis; return its volume and source claim."""
+    need(basis.get("closing_report_provisional") is True and basis.get("closing_report_official") is False,
+         "volume_basis_invalid")
+    cr_vol = dec(basis.get("closing_report_volume"), "volume_basis_invalid")
+    need(cr_vol >= 0, "volume_basis_invalid")
+    if basis.get("closing_report_captured_at") in (None, ""):
+        raise Unproven("invalid_or_missing_time", [f"{label}:source_refs.volume_basis.closing_report_captured_at"])
+    cr_cap = parser(basis["closing_report_captured_at"])
+    need(cr_cap.astimezone(TAIPEI_TZ).date().isoformat() == day, "closing_report_not_same_day")
+    if basis.get("closing_report_available_at") in (None, ""):
+        raise Unproven("invalid_or_missing_time", [f"{label}:source_refs.volume_basis.closing_report_available_at"])
+    cr_avail = parser(basis["closing_report_available_at"])
+    need(cr_cap <= cr_avail, "volume_basis_invalid")
+    need(cr_avail <= reconciled, "component_after_reconciled")
+    line_sha, sid, cr_market, cr_run_id = _check_closing_report_ref(basis, label, day=day)
+    need(basis.get("closing_report_market") == cr_market, "component_market_unbound_or_mismatch")
+    return cr_vol, (line_sha, ("closing_report", code, day, cr_market, cr_avail, cr_cap, sid, cr_run_id))
+
+
+def check_volume_basis(rec, reconciled, label, *, require_native_ref=False, quarantine_detail=False,
                        peer_components=None, out_components=None, parser=ts,
                        code=None, day=None, out_source_refs=None):
     """Mirror intraday_reconcile.volume_basis: every configured category once, a bound market and unit,
@@ -1950,25 +1980,13 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
         comps = basis.get("components")
         need(isinstance(comps, list) and not comps and basis.get("component_available_at") in (None, ""),
              "volume_basis_invalid")
-        need(basis.get("closing_report_provisional") is True and basis.get("closing_report_official") is False,
-             "volume_basis_invalid")
         need(dec(basis.get("official_total_volume"), "volume_basis_invalid") == total, "volume_basis_invalid")
-        cr_vol = dec(basis.get("closing_report_volume"), "volume_basis_invalid")
-        need(cr_vol >= 0 and dec(basis.get("comparable_volume"), "volume_basis_invalid") == cr_vol,
-             "volume_basis_invalid")
-        if basis.get("closing_report_captured_at") in (None, ""):
-            raise Unproven("invalid_or_missing_time", [f"{label}:source_refs.volume_basis.closing_report_captured_at"])
-        cr_cap = parser(basis["closing_report_captured_at"])
-        need(cr_cap.astimezone(TAIPEI_TZ).date().isoformat() == day, "closing_report_not_same_day")
-        if basis.get("closing_report_available_at") in (None, ""):
-            raise Unproven("invalid_or_missing_time", [f"{label}:source_refs.volume_basis.closing_report_available_at"])
-        cr_avail = parser(basis["closing_report_available_at"])
-        need(cr_cap <= cr_avail, "volume_basis_invalid")
-        need(cr_avail <= reconciled, "component_after_reconciled")
-        line_sha, sid, cr_market, cr_run_id = _check_closing_report_ref(basis, label, day=day)
-        need(basis.get("closing_report_market") == cr_market, "component_market_unbound_or_mismatch")
+        cr_vol, cr_claim = _check_closing_evidence(basis, label, reconciled, parser=parser, code=code, day=day)
+        need(dec(basis.get("comparable_volume"), "volume_basis_invalid") == cr_vol, "volume_basis_invalid")
+        # A quarantine detail may record the earlier mixed-basis failure; a pass never may.
+        need(quarantine_detail or cr_vol % SHARES_PER_LOT == 0, "closing_report_volume_not_board_lots")
         if out_source_refs is not None:
-            out_source_refs.append((line_sha, ("closing_report", code, day, cr_market, cr_avail, cr_cap, sid, cr_run_id)))
+            out_source_refs.append(cr_claim)
         return cr_vol
     if basis.get("component_available_at") not in (None, ""):
         need(parser(basis["component_available_at"]) <= reconciled, "component_after_reconciled")  # intraday_reconcile max()
@@ -1978,6 +1996,13 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
     need(isinstance(comps, list), "volume_basis_invalid")
     need(basis.get("official_total_volume") in (None, "") or dec(basis["official_total_volume"], "volume_basis_invalid") == total,
          "volume_basis_invalid")
+    # Component basis chosen because the close capture was not a whole number of board lots.
+    odd_lot_close = any(str(k).startswith("closing_report_") for k in basis)
+    cr_claim = None
+    if odd_lot_close:
+        need(comps and basis.get("basis") == BASIS_OFFICIAL_MINUS_COMPONENTS, "volume_basis_invalid")
+        cr_vol, cr_claim = _check_closing_evidence(basis, label, reconciled, parser=parser, code=code, day=day)
+        need(cr_vol % SHARES_PER_LOT != 0, "volume_basis_invalid")
     if not comps:  # legal shape: no component evidence -> the official total itself
         need(basis.get("basis") == "official_total" and basis.get("component_available_at") in (None, ""),
              "volume_basis_invalid")
@@ -1998,10 +2023,12 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
     need(len(categories) == len(set(categories)) and set(categories) == wanted, "volume_component_category_invalid")
     markets = {c.get("market") for c in comps}
     need(len(markets) == 1 and next(iter(markets)) in ("TWSE", "TPEX"), "component_market_unbound_or_mismatch")
+    need(not odd_lot_close or markets == {basis["closing_report_market"]}, "component_market_unbound_or_mismatch")
     amount = Decimal(0)
     comp_entries = []
     for idx, c in enumerate(comps):
-        line_sha, sid = _check_component_ref(c, idx, label, require_native_ref=require_native_ref)
+        line_sha, sid = _check_component_ref(c, idx, label,
+                                             require_native_ref=require_native_ref or odd_lot_close)
         need(c.get("unit") in ("shares", "lots"), "component_unit_or_amount_unsupported")
         shares = dec(c.get("shares"), "component_unit_or_amount_unsupported")
         need(shares >= 0, "component_negative")
@@ -2034,6 +2061,8 @@ def check_volume_basis(rec, reconciled, label, *, require_native_ref=False,
                 out_source_refs.append((line_sha, ("volume_component", code, day, *sig)))
             else:
                 out_source_refs.append((line_sha, ("volume_component_legacy", code, day, sid)))
+        if cr_claim is not None:
+            out_source_refs.append(cr_claim)
     return comparable
 
 
@@ -2324,10 +2353,11 @@ def check_sessions(store_root, now=None):
                      "readmit_quarantine_binding_mismatch")
                 need(res_obj.get("quarantine_reason") == rec.get("reason"), "readmit_quarantine_binding_mismatch")
                 need(res_obj.get("quarantine_sha256") == _sha256(path.read_bytes()), "readmit_quarantine_binding_mismatch")
+                rf_vb = (sidecar_rec.get("source_refs") or {}).get("volume_basis")
                 need(
                     res_obj.get("basis_change") == {
                         "from_basis": expected_old_basis,
-                        "to_basis": BASIS_CLOSING_REPORT,
+                        "to_basis": rejudged_basis(rf_vb),
                         "decision_date": OPERATOR_BASIS_DECISION_DATE,
                     },
                     "readmit_quarantine_binding_mismatch",
@@ -2336,7 +2366,9 @@ def check_sessions(store_root, now=None):
                      "readmit_quarantine_binding_mismatch")
                 checked_at = recovery_ts(text(res_obj.get("checked_at"), "invalid_or_missing_time"))
                 need(q_at <= checked_at and (now is None or checked_at <= now), "readmit_time_order")
-                rf_vb = (sidecar_rec.get("source_refs") or {}).get("volume_basis")
+                if rejudged_basis(rf_vb) == BASIS_OFFICIAL_MINUS_COMPONENTS:
+                    check_volume_basis(sidecar_rec, checked_at, f"reconciliation record {day}/{code}.json",
+                                       parser=recovery_ts, code=code, day=day)
                 if isinstance(rf_vb, dict) and rf_vb.get("basis") == BASIS_CLOSING_REPORT and rf_vb.get("status") == "ok":
                     rf_lbl = f"reconciliation record {day}/{code}.json"
                     _check_closing_report_ref(rf_vb, rf_lbl, day=day, err_code="volume_basis_invalid")
@@ -2395,7 +2427,8 @@ def check_sessions(store_root, now=None):
                                 else:
                                     c_sig = ("volume_component_legacy", code, day, c_sid)
                                 q_claims.append((c_sha, c_sig))
-                        elif isinstance(q_vb, dict) and q_vb.get("basis") == BASIS_CLOSING_REPORT and q_vb.get("status") == "ok":
+                        if (isinstance(q_vb, dict) and q_vb.get("status") == "ok"
+                                and (q_vb.get("basis") == BASIS_CLOSING_REPORT or "closing_report_ref" in q_vb)):
                             cr_sha, cr_sid, cr_mkt, cr_run_id = _check_closing_report_ref(q_vb, q_lbl, day=day, err_code="volume_basis_invalid")
                             cr_cap = recovery_ts(text(q_vb.get("closing_report_captured_at"), "volume_basis_invalid"))
                             cr_avail = recovery_ts(text(q_vb.get("closing_report_available_at"), "volume_basis_invalid"))

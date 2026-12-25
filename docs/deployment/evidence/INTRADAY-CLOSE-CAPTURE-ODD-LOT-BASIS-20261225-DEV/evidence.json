@@ -1,0 +1,60 @@
+{
+  "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV",
+  "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "scope": "offline reconciliation and acceptance code only; no fetch, writer, config, deploy or hosted write",
+  "manifest_sync_required": false,
+  "rule": "A close-capture volume that is not a multiple of 1000 shares is judged on official_total_minus_non_regular_categories; incomplete components stay pending_official.",
+  "test_inputs": {
+    "official_total_close_capture_and_minute_sum": "task brief values for 2026-12-22 2330 and 0050",
+    "components_in_test_intraday_volume_basis": {
+      "kind": "official TWSE report values, copied from the parent evidence at anchor 82e441da69; not re-fetched by this task",
+      "order": [
+        "intraday_odd",
+        "afterhours_odd",
+        "afterhours_fixed",
+        "block"
+      ],
+      "2330": [
+        1112251,
+        21193,
+        27000,
+        624000
+      ],
+      "0050": [
+        5535737,
+        70553,
+        194000,
+        0
+      ]
+    },
+    "synthetic": "prices, minute bars, source references, and every figure in acceptance/test_intraday_hosted.py"
+  },
+  "verification": {
+    "reproduction_before_fix": "pytest test_intraday_volume_basis.py -k 'odd_lot or whole_lot': 8 failed (2330 and 0050 volume_outside_tolerance), 1 passed (whole-lot control)",
+    "after_fix": [
+      "pytest -n 8 services/source_ingestion/tests/test_intraday_*.py acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py: 1713 passed",
+      "pytest -n 10 acceptance/test_intraday_hosted_native_records.py: 102 passed",
+      "pytest -n 4 services/research/tests/test_intraday_bars.py services/execution/lean_runtime/test_intraday_paper_grading.py scripts/test_finmind_kbar_release_preflight.py: 248 passed"
+    ],
+    "hosted": "not run"
+  },
+  "behaviour_after_deploy": [
+    "Non-whole-lot symbol-days stay pending_official until a component producer exists.",
+    "A stored pass that compared a non-whole-lot close capture is now rejected by hosted acceptance; reconciling that day again withdraws it to pending until components exist.",
+    "The scheduled pending re-check only covers its bounded window of prior days; older pending days need an explicit reconcile run once components exist.",
+    "Pending re-judgement candidates count against the per-run symbol-day cap."
+  ],
+  "limits": [
+    "A close capture that is a whole number of lots but includes after-hours fixed-price volume keeps the closing-report basis.",
+    "TPEx component sources not investigated."
+  ],
+  "remaining_on_parent": [
+    "allow the four TWSE reports in the fetch policy and add the collector capture and spider test",
+    "operator-approved collector install",
+    "after deploy, re-fetch minute bars for days already quarantined under the closing-report basis",
+    "hosted read-back of 2026-12-22 to 2026-12-24 for 2330, 0050 and 2317"
+  ],
+  "resume_at": "parent task INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225 (blocked, waiting_for Human/Ops)"
+}
