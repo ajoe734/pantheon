@@ -8,7 +8,7 @@
     "head": "d7b4e4164f",
     "resume_point": "The origin card keeps its delivery and external acceptance. Still left to it: the combined headroom test for both bounds (scripts/test_deploy_nonprod_vm.py) and the CI wiring (.github/workflows/branch-ci.yml). PR #9280 and its branch were not modified."
   },
-  "base_dev_sha": "5b480b47f671e5564801f9a756b6766972884f7a",
+  "base_dev_sha": "d2f8c93e0bb93b86411533e0c00f5e2722e73972",
   "delivered": [
     "build_restore_remote_script no longer bounds the total deploy script length; it streams three named functions, each capped at 24576 bytes, and fails closed naming the function when one is missing, unterminated or oversized.",
     "dev_remote_guarded_exec writes one numbers-only [artifact-transport] size line to stderr before reading the script. MAX_SCRIPT_BYTES and the bytes sent to the VM are unchanged."
@@ -31,6 +31,12 @@
       "run_dev_artifact_driver": 9345
     },
     "not_completed": "scripts/test_deploy_nonprod_vm.py (not in this card's test list, references none of the changed code) hit the 500s bound, exit 124; not counted as passed."
+  },
+  "resubmission": {
+    "reason": "Auto-integrator returned PR #9309 as ci-red on the Pantheon canonical review gate. On head a75322e8f7 that status failed at 11:14:08Z for a missing review-proof tag, before approval at 11:24:25Z, and succeeded at 11:36:16Z on the same head. No code change was made for it.",
+    "change": "Merged origin/dev (docs/operations/problem-register.md only); the four code and test files are unchanged from a75322e8f7.",
+    "tests": "umask 022 clean clone of merge head 0fc8b17156, same four files: 596 passed, exit 0.",
+    "earlier_results": "restore_script_parity, function_bytes_on_base, task_worktree_run and not_completed were recorded on base 5b480b47f6 and not rerun."
   },
   "hosted_operations": "none"
 }
