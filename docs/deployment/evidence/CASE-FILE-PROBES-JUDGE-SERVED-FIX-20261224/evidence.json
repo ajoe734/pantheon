@@ -1,0 +1,85 @@
+{
+  "task_id": "CASE-FILE-PROBES-JUDGE-SERVED-FIX-20261224",
+  "evidence_type": "functional",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "register_class": "case-file research evidence (rows for SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 and SEARCH-LEXICAL-LEG-EARLY-STOP-20261222) in docs/operations/problem-register.md",
+  "summary": "Fixed case-file-research-evidence to judge case files with composed_at after the fixed cut 2026-12-23T01:52:36Z (plus missing/unparseable composed_at) while retaining full verdict and reason history in diagnostics.time_split. Added verified_search_excerpts_by_demand (capped at 100 newest demands, no title/excerpt/ref id) and verified_search_excerpts_truncated to sources.research_demands in cited_evidence without altering redacted rows, search_excerpt_status visibility, or capabilities. Updated case-file-research-demand-evidence to accept verified count > 0 in its own report fields while keeping visible/redacted counts separate and failing with distinct reasons for count 0 or missing/malformed counts.",
+  "behaviour_notes": [
+    "case-file-research-evidence FIXED_AFTER is 2026-12-23T01:52:36Z (end of the switch job of nonprod deploy run 51214753490 that first served ec25fed0e6 as backend 9294fe98b1).",
+    "Case files with composed_at at or before the cut are excluded from pass/fail judgment and preserved in diagnostics.time_split (case_files, verdicts, search_http_5xx, reasons) inside the 2000-character tail.",
+    "Case files with missing or unparseable composed_at are always judged (never dropped); zero judged case files skips with exit 77 and reason no_case_file_after_cut (or no_case_file_from_question_aware_composer when none exist), never a pass.",
+    "services/control-plane/bff/management_read_models/cited_evidence.py emits verified_search_excerpts_by_demand ({demand_id: int}, max 100 newest) and verified_search_excerpts_truncated (bool) on sources.research_demands and meta.surfaces.cited_evidence_sources.research_demands even when rows are redacted.",
+    "Redacted rows are unchanged (no label, no search_excerpt_status, same required_capability). Neither verified_search_excerpts_by_demand nor its flag contains 'search_excerpt_status', titles, excerpts, or reference ids.",
+    "case-file-research-demand-evidence keeps citation_counts.visible, citation_counts.redacted, cited, and research_demands_citing_non_test_excerpt strictly for visible rows; count-based verification uses research_demands_with_verified_excerpt_count and verified_search_excerpt_count.",
+    "A post-cutoff demand with only redacted rows and count 0 fails (no_verified_search_excerpt); missing or malformed count fields from an older backend fail (missing_verified_search_excerpt_counts); a truncated count list omitting a post-cutoff demand fails incomplete (verified_search_excerpt_counts_truncated)."
+  ],
+  "changed_existing_assertions": [
+    {
+      "file": "services/control-plane/bff/tests/test_case_file_views.py",
+      "test": "test_probe_time_split_reads_the_case_file_time_from_the_real_meeting_shape",
+      "before": "Cut around 2026-12-22T04:51:33Z; asserted report['passed'] and report['relevant'] == 1 for all buckets including at_or_before.",
+      "after": "Cut around 2026-12-23T01:52:36Z plus unreadable composed_at ('not-a-timestamp'); asserts skipped/not-passed with NO_CASE_FILE_AFTER_CUT for at_or_before, and passed/not-skipped/relevant==1 for after and unknown.",
+      "rationale": "Acceptance 1-3 moved FIXED_AFTER to 2026-12-23T01:52:36Z, stopped judging at_or_before case files, required missing/unreadable composed_at to stay judged, and required zero judged case files to skip rather than pass."
+    },
+    {
+      "file": "services/research/tests/test_research_demand_case_citations.py",
+      "test": "test_same_stored_search_citation_is_visible_or_redacted_by_reader",
+      "before": "assert not withheld['passed'] for the viewer reader.",
+      "after": "assert withheld['passed'] for the viewer reader while retaining redacted==True, required_capability=='artifact.read', no search_excerpt_status, citation_counts.redacted==1, research_demands_citing_non_test_excerpt==0, plus new assertions citation_counts.visible==0, research_demands_with_verified_excerpt_count==1, verified_search_excerpt_count==1. Added test_viewer_redacted_search_citation_with_zero_verified_count_still_fails.",
+      "rationale": "Acceptance 5-7 require the viewer probe to pass via the independent verified count field on sources.research_demands while keeping redaction and visible/non_test_excerpt counters unchanged and still failing when verified count is 0."
+    },
+    {
+      "file": "acceptance/test_case_file_research_evidence.py",
+      "test": "test_demand_two_non_search_pairs_have_distinct_causes",
+      "before": "For outcome=='hits', asserted viewer report failed with reason no_verified_search_excerpt.",
+      "after": "For outcome=='hits' only, asserts viewer report passes with redacted==1, visible==0, research_demands_citing_non_test_excerpt==0, research_demands_with_verified_excerpt_count==1, verified_search_excerpt_count==1, and demand_id absent; all 14 negative outcomes still fail.",
+      "rationale": "Same as above: real BFF reader now emits verified_search_excerpts_by_demand for outcome=='hits', so the viewer probe passes without disclosing redacted rows."
+    },
+    {
+      "file": "acceptance/test_case_file_research_evidence.py",
+      "test": "test_time_split_groups_old_failure_new_pass_and_keeps_cumulative_verdict",
+      "before": "For cases[:2] (pre-cut 5xx + post-cut relevant), asserted not report['passed'] and report['not_relevant'] == 1.",
+      "after": "Asserts report['passed'] and report['not_relevant'] == 0 and report['relevant'] == 1, while diagnostics.time_split.at_or_before retains not_relevant==1, search_http_5xx==1, and reasons=={'search_http_5xx': 1}.",
+      "rationale": "Acceptance 1 and 4 judge only post-cut/unknown case files while preserving pre-cut verdict and reason counts in diagnostics.time_split."
+    },
+    {
+      "file": "acceptance/test_case_file_research_evidence.py",
+      "test": "test_main_splits_at_the_proven_deploy_unless_overridden",
+      "before": "Default cut expected 2026-12-22T04:51:33Z for None and blank overrides.",
+      "after": "Default cut expected 2026-12-23T01:52:36Z for None and blank overrides.",
+      "rationale": "Acceptance 1 updates FIXED_AFTER to 2026-12-23T01:52:36Z."
+    }
+  ],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_writers": 0,
+    "new_calls": 0,
+    "response_size_bound": "At most 100 {demand_id: int} entries plus 1 boolean in sources.research_demands (<= ~4 KB per cited-evidence response); nothing persisted."
+  },
+  "manifest_sync_required": false,
+  "test_data": "Hosted shapes from brief: (1) 25 pre-cut case files (6 relevant, 15 search_http_5xx <= 2026-12-22T04:51Z, 4 search_timeout 2026-12-22T10:02Z..10:09Z) + 8 post-cut relevant (6 daily cycles + 2 meetings); (2) demand rd-49da96dd116b34d280f6 created 2026-12-24T10:10:32Z with 8 redacted search_excerpt rows and 11 non-search rows, plus valid case_file digest verified through real compose_cited_evidence.",
+  "verification": [
+    {
+      "command": "$PANTHEON_PY -m pytest -q acceptance/test_case_file_research_evidence.py services/control-plane/bff/tests/test_cited_evidence_list.py services/control-plane/bff/tests/test_case_file_views.py services/research/tests/test_research_demand_case_citations.py",
+      "result": "173 passed, 231 warnings in 60.95s (exit 0)"
+    },
+    {
+      "command": "$PANTHEON_PY -m pytest -q scripts/test_dev_acceptance_stage.py -k \"case_file or rd_case_file or state_probe or replay_root_44247825979\"",
+      "result": "27 passed, 432 deselected in 21.28s (exit 0)"
+    },
+    {
+      "command": "$PANTHEON_PY -m pytest -q services/knowledge/test_case_file.py -k \"probe or relevance or timeout\"",
+      "result": "23 passed, 28 deselected, 38 subtests passed in 8.03s (exit 0)"
+    },
+    {
+      "command": "$PANTHEON_PY -m pytest -q services/knowledge/test_case_file_integration.py -k \"probe\"",
+      "result": "1 passed, 7 deselected in 4.54s (exit 0)"
+    }
+  ],
+  "hosted": {
+    "status": "not_verified",
+    "criterion": "After deploy, Dev State Probes run confirms case-file-research-evidence and case-file-research-demand-evidence pass against hosted dev with the served backend.",
+    "verified_by": "later operator acceptance task"
+  }
+}

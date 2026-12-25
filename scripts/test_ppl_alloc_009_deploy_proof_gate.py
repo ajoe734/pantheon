@@ -76,6 +76,26 @@ def test_workflow_pins_proof_flag_false_and_keeps_posture_evidence() -> None:
         assert marker in dev
 
 
+def _compose_env_seen_through_helper(script: str, proof_flag: str) -> str:
+    """Run the real helper and return the flag a child process of its command sees."""
+    body = script.split("\nwith_dev_bff_runtime_env() {\n", 1)[1].split("\n}\n", 1)[0]
+    harness = (
+        "memory_llm_bridge_env() { :; }\n"
+        "with_dev_bff_runtime_env() {\n" + body + "\n}\n"
+        "compose() { bash -c 'printf %s \"$PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED\"'; }\n"
+        f"with_dev_bff_runtime_env {TARGET_SHA} {proof_flag} compose\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", harness],
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return result.stdout
+
+
 def test_deploy_script_defaults_false_and_passes_exact_compose_env() -> None:
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
@@ -83,10 +103,27 @@ def test_deploy_script_defaults_false_and_passes_exact_compose_env() -> None:
         'DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED="${'
         'DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED:-false}"'
     ) in script
-    assert script.count(
-        'PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED="'
-        '${PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED}"'
-    ) >= 3
+    # Compose sees the flag at three places: the root config render passes it
+    # directly, and both rollouts pass it through with_dev_bff_runtime_env.
+    flag = '"${PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED}"'
+    assert (
+        f"    PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED={flag} \\\n"
+    ) in script
+    calls = [
+        line.strip().removesuffix(" \\")
+        for line in script.splitlines()
+        if line.strip().startswith("with_dev_bff_runtime_env ")
+    ]
+    assert sorted(calls) == sorted(
+        [
+            f'with_dev_bff_runtime_env "${{PANTHEON_DEPLOY_SHA}}" {flag}',
+            f'with_dev_bff_runtime_env "${{PANTHEON_DEPLOY_SHA}}" {flag}',
+            # Sealed artifact restore never turns the proof producer on.
+            'with_dev_bff_runtime_env "${runtime_sha}" false',
+        ]
+    )
+    for proof_flag in ("true", "false"):
+        assert _compose_env_seen_through_helper(script, proof_flag) == proof_flag
     assert script.count("assert_ppl_alloc_009_dev_proof_gate") >= 3
 
     result = _run_deploy(
@@ -126,15 +163,20 @@ def test_deploy_script_allows_only_clean_strict_dev_root_when_enabled() -> None:
             enabled="true",
             allow_dirty=True,
         ),
-        _run_deploy(
-            environment="staging-live",
-            component="all",
-            enabled="true",
-        ),
     ]
     for result in rejected:
         assert result.returncode != 0
         assert "requires a clean dev/root deploy" in result.stderr
+
+    # Staging is retired: the target is refused before the proof gate runs.
+    staging = _run_deploy(
+        environment="staging-live",
+        component="all",
+        enabled="true",
+    )
+    assert staging.returncode != 0
+    assert "--environment must be dev" in staging.stderr
+    assert "dev_ppl_alloc_009_dev_proof_enabled" not in staging.stdout
 
 
 def _run_evidence(

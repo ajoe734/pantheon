@@ -14,6 +14,11 @@ login exchange. The cut-off is FIXED_AFTER (the operator decision instant; resea
 0 Search rows before it, so an earlier instant cannot produce a false pass); a valid ACCEPTANCE_RD_CASE_FILE_AFTER
 (ISO-8601) overrides it and an invalid one fails (exit 1). The report states the instant and its source.
 Output lists counts and verified visible reference ids only, never excerpt text, tokens or environment values.
+For a caller whose rows are redacted (such as the read-only viewer), the probe also reads the
+``research_demands`` source block's ``verified_search_excerpts_by_demand`` count without merging it into
+``citation_counts.visible`` or disclosing redacted demand or reference ids. A post-cutoff demand with only
+redacted rows and count 0 fails (``no_verified_search_excerpt``), and a missing or malformed count field from
+an older backend fails with its own reason (``missing_verified_search_excerpt_counts``).
 For a complete negative with only non-Search citations, one additional viewer GET of
 /bff/personas/{id} can explain a sampled open demand. It cannot establish visibility or change the verdict.
 Each post-cutoff demand/reference pair counts once. Redacted counts refer to Search-shaped rows only.
@@ -85,6 +90,18 @@ def _classification(row, by):
     return "visible" if by.get("search_excerpt_status") == "verified" else "unresolved"
 
 
+def _valid_verified_counts(demands):
+    """Validate sources.research_demands verified excerpt counts; return (None, None) when missing/malformed."""
+    raw = demands.get("verified_search_excerpts_by_demand")
+    truncated = demands.get("verified_search_excerpts_truncated")
+    if not isinstance(raw, dict) or type(truncated) is not bool:
+        return None, None
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip() or type(value) is not int or value < 0:
+            return None, None
+    return dict(raw), truncated
+
+
 def _pages(fetch):
     token = None
     received = 0
@@ -115,7 +132,8 @@ def _pages(fetch):
             raise RuntimeError("inconsistent_cited_pagination")
         complete = (summary.get("complete") is True and not summary.get("incomplete")
                     and demands.get("truncated") is False and summary.get("references_truncated") is False)
-        yield data["items"], summary, complete
+        verified_counts, verified_truncated = _valid_verified_counts(demands)
+        yield data["items"], summary, complete, verified_counts, verified_truncated
         if not token:
             return
     raise RuntimeError("pagination_exceeded")
@@ -191,9 +209,22 @@ def run(fetch, after, source="constant"):
     sample = None
     truncated = False
     complete = True
-    for rows, summary, page_complete in _pages(fetch):
+    verified_counts_present = True
+    verified_map = None
+    verified_counts_truncated = False
+    for rows, summary, page_complete, page_verified, page_verified_truncated in _pages(fetch):
         complete &= page_complete
         truncated |= bool(summary.get("references_truncated"))
+        if page_verified is None:
+            verified_counts_present = False
+        else:
+            verified_counts_truncated |= page_verified_truncated
+            if verified_map is None:
+                verified_map = dict(page_verified)
+            elif page_verified != verified_map:
+                complete = False
+                for key, value in page_verified.items():
+                    verified_map[key] = max(verified_map.get(key, 0), value)
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("cited_by"), list):
                 complete = False
@@ -240,27 +271,52 @@ def run(fetch, after, source="constant"):
                             and isinstance(row.get("cited_as"), list)
                             and isinstance(persona, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", persona)):
                         sample = (persona, demand, when, row["cited_as"])
+    if verified_counts_present and verified_map is not None:
+        verified_by_count = {d: verified_map[d] for d in demands_after if verified_map.get(d, 0) > 0}
+        missing_truncated = verified_counts_truncated and any(d not in verified_map for d in demands_after)
+        if missing_truncated:
+            complete = False
+    else:
+        verified_by_count = {}
+        missing_truncated = False
+    passed = bool(cited or verified_by_count)
     report = {"after": after.isoformat(), "after_source": source,
               "citation_counts": counts, "references_truncated": truncated, "counts_complete": complete,
               "research_demands_citing_after_release": len(demands_after) if complete else None,
               "research_demands_citing_non_test_excerpt": len(cited) if complete else None,
+              "research_demands_with_verified_excerpt_count": (
+                  len(verified_by_count) if (complete and verified_counts_present) else None),
+              "verified_search_excerpt_count": (
+                  sum(verified_by_count.values()) if (complete and verified_counts_present) else None),
+              "verified_search_excerpt_counts_present": verified_counts_present,
+              "verified_search_excerpt_counts_truncated": (
+                  verified_counts_truncated if verified_counts_present else None),
               "cited": [{"demand_id": d, "excerpt_ref_ids": sorted(ids)[:5], "excerpt_count": len(ids)}
                         for d, ids in sorted(cited.items())[:20]]}
-    report["passed"] = bool(cited)
+    report["passed"] = passed
     report["skipped"] = complete and not demands_after
     if not complete:
         report["observed_demands_citing_after_release"] = len(demands_after)
         report["observed_demands_citing_non_test_excerpt"] = len(cited)
-        if not cited:
-            report["reason"] = "incomplete_research_demand_citations"
+        if verified_counts_present:
+            report["observed_demands_with_verified_excerpt_count"] = len(verified_by_count)
+            report["observed_verified_search_excerpt_count"] = sum(verified_by_count.values())
+        if not passed:
+            report["reason"] = (
+                "verified_search_excerpt_counts_truncated"
+                if missing_truncated else "incomplete_research_demand_citations"
+            )
     elif report["skipped"]:
         report["reason"] = NO_DEMAND
-    elif not cited:
-        report["reason"] = "no_verified_search_excerpt"
-        if counts["non_search"] == sum(counts.values()):
+    elif not passed:
+        if counts["redacted"] > 0 and not verified_counts_present:
+            report["reason"] = "missing_verified_search_excerpt_counts"
+        elif counts["non_search"] == sum(counts.values()):
             report["reason"] = "only_non_search_citations"
             report["non_search_kinds"] = non_search_kinds
             report["sample_snapshot_reason"] = _snapshot_reason(fetch, *sample) if sample else "snapshot_unavailable"
+        else:
+            report["reason"] = "no_verified_search_excerpt"
     return report
 
 

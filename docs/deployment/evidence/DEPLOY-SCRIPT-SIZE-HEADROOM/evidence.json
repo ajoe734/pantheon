@@ -1,0 +1,308 @@
+{
+  "task_id": "DEV-FIX-BA6D1CD73F9489AB",
+  "shared_problem": "deploy-script-size-headroom",
+  "origin_task": "INTRADAY-KBAR-MISSED-SESSION-20261224",
+  "resume_location": "Origin task keeps its own delivery and hosted acceptance; it resumes on a dev head containing this branch. This task does not touch it.",
+  "base_commit": "4893b2d619",
+  "size_bytes": {
+    "before": 524242,
+    "after": 512317,
+    "acceptance_max": 516096,
+    "transport_limit_unchanged": 524288
+  },
+  "changes": {
+    "condensed_comment_blocks": [
+      {
+        "original_lines": "19-25",
+        "original_bytes": 497,
+        "precedes": "DEV_BFF_AUTH_STUB=\"${DEV_BFF_AUTH_STUB:-false}\""
+      },
+      {
+        "original_lines": "45-49",
+        "original_bytes": 361,
+        "precedes": "DEV_BFF_JWT_SECRET=\"${DEV_BFF_JWT_SECRET:-}\""
+      },
+      {
+        "original_lines": "1533-1538",
+        "original_bytes": 424,
+        "precedes": "REQUIRED_LOOP_WORKERS=("
+      },
+      {
+        "original_lines": "1628-1640",
+        "original_bytes": 904,
+        "precedes": "python3 scripts/wait_for_bff_lifecycle_readiness.py \\"
+      },
+      {
+        "original_lines": "2293-2297",
+        "original_bytes": 372,
+        "precedes": "observed_at_raw = snapshot.get(\"observed_at\")"
+      },
+      {
+        "original_lines": "2703-2707",
+        "original_bytes": 385,
+        "precedes": "fetch_finmind_source_records() {"
+      },
+      {
+        "original_lines": "2789-2794",
+        "original_bytes": 514,
+        "precedes": "run_finmind_broker_whole_market() {"
+      },
+      {
+        "original_lines": "3419-3423",
+        "original_bytes": 501,
+        "precedes": "pending_official, pending_session_symbols, prior_session_pending = _collect_pend"
+      },
+      {
+        "original_lines": "3461-3467",
+        "original_bytes": 612,
+        "precedes": "wait_for_source_ingest_restore_readiness() {"
+      },
+      {
+        "original_lines": "3492-3501",
+        "original_bytes": 948,
+        "precedes": "source_ingest_readyz_failure_summary() {"
+      },
+      {
+        "original_lines": "3641-3644",
+        "original_bytes": 349,
+        "precedes": "if os.environ.get(\"PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN\") == \"true\" or os.envi"
+      },
+      {
+        "original_lines": "3671-3675",
+        "original_bytes": 408,
+        "precedes": "if expected_img:"
+      },
+      {
+        "original_lines": "4301-4306",
+        "original_bytes": 511,
+        "precedes": "rows_per_symbol = 1 if is_fund else int(adapter.max_rank) * 2"
+      },
+      {
+        "original_lines": "4320-4323",
+        "original_bytes": 371,
+        "precedes": "typed_fetch_keys = (\"mode\", \"adapter\", \"adapter_config\", \"next_watermark\")"
+      },
+      {
+        "original_lines": "4339-4343",
+        "original_bytes": 455,
+        "precedes": ""
+      },
+      {
+        "original_lines": "4419-4423",
+        "original_bytes": 465,
+        "precedes": "reconcile_resp = request_json("
+      },
+      {
+        "original_lines": "4969-4975",
+        "original_bytes": 675,
+        "precedes": "run_finmind_broker_backfill() {"
+      },
+      {
+        "original_lines": "5350-5353",
+        "original_bytes": 358,
+        "precedes": "steady_check_find_refresh_orphans() {"
+      },
+      {
+        "original_lines": "5428-5436",
+        "original_bytes": 810,
+        "precedes": "bounded_runtime_state_dir() {"
+      },
+      {
+        "original_lines": "5537-5547",
+        "original_bytes": 1177,
+        "precedes": "bounded_runtime_retire_if_not_in_place() {"
+      },
+      {
+        "original_lines": "5589-5595",
+        "original_bytes": 740,
+        "precedes": "bounded_runtime_restore_from_state() {"
+      },
+      {
+        "original_lines": "6359-6362",
+        "original_bytes": 366,
+        "precedes": "local bounded_max_ticks=1 bounded_concurrency=1"
+      },
+      {
+        "original_lines": "6572-6576",
+        "original_bytes": 388,
+        "precedes": "terminal_markers = (\"auth.mode=\", \"auth.stub=\", \"auth.sessionKind=\")"
+      },
+      {
+        "original_lines": "6585-6589",
+        "original_bytes": 359,
+        "precedes": "if provider_ready is not True:"
+      },
+      {
+        "original_lines": "6683-6687",
+        "original_bytes": 378,
+        "precedes": "planning_session_path=\"$({"
+      },
+      {
+        "original_lines": "6700-6705",
+        "original_bytes": 465,
+        "precedes": "if ! git ls-files --error-unmatch -- \"$path\" >/dev/null 2>&1; then"
+      },
+      {
+        "original_lines": "6714-6719",
+        "original_bytes": 456,
+        "precedes": "if git check-ignore -q -- \"$path\"; then"
+      },
+      {
+        "original_lines": "7570-7578",
+        "original_bytes": 644,
+        "precedes": "release_labelled_services() {"
+      },
+      {
+        "original_lines": "7710-7715",
+        "original_bytes": 413,
+        "precedes": "if [[ \"$compose_image_id\" =~ ^[0-9a-f]{64}$ ]]; then"
+      },
+      {
+        "original_lines": "8410-8419",
+        "original_bytes": 745,
+        "precedes": "dev_docker_builder_cache_bytes() {"
+      },
+      {
+        "original_lines": "8434-8439",
+        "original_bytes": 449,
+        "precedes": "local usage=\"\" rc=0"
+      },
+      {
+        "original_lines": "8503-8508",
+        "original_bytes": 456,
+        "precedes": "cap_dev_docker_builder_cache_after_build() {"
+      },
+      {
+        "original_lines": "9036-9043",
+        "original_bytes": 618,
+        "precedes": "local artifact_scope=\"${PANTHEON_DEV_ARTIFACT_SCOPE:-auto}\""
+      },
+      {
+        "original_lines": "9258-9263",
+        "original_bytes": 466,
+        "precedes": "expected_steady_services() {"
+      },
+      {
+        "original_lines": "9332-9337",
+        "original_bytes": 453,
+        "precedes": "recreate_steady_service_on_baseline_image() {"
+      },
+      {
+        "original_lines": "9386-9390",
+        "original_bytes": 399,
+        "precedes": "dev_compose_image_refs_file() {"
+      },
+      {
+        "original_lines": "9880-9885",
+        "original_bytes": 411,
+        "precedes": "export GIT_SHA=\"${PANTHEON_DEPLOY_SHA}\""
+      },
+      {
+        "original_lines": "9896-9903",
+        "original_bytes": 671,
+        "precedes": "PANTHEON_DEV_COMPOSE_PROFILES=\"${PANTHEON_DEV_COMPOSE_PROFILES:-root}\""
+      },
+      {
+        "original_lines": "9965-9971",
+        "original_bytes": 526,
+        "precedes": "run_dev_candidate_compose up -d --force-recreate --no-deps loop-run-projector-sc"
+      },
+      {
+        "original_lines": "9991-9995",
+        "original_bytes": 393,
+        "precedes": "wait_for_exact_bff_lifecycle_readiness \\"
+      }
+    ],
+    "code_edits": [
+      {
+        "edit": "configure_management_ai_dev_kernel_env: ': \"${VAR:=}\"' for DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN, DEV_OPENCLAW_ANTHROPIC_API_KEY_2, DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2 so the function runs when extracted alone",
+        "behaviour_unchanged": "all three are already assigned at top level with '${VAR:-}' before the function is defined and called, so ':=' with an empty default assigns the same value or nothing"
+      },
+      {
+        "edit": "with_dev_bff_runtime_env: 'while IFS= read -r bridge_line; do' split onto two lines (no-compressed-line contract)",
+        "behaviour_unchanged": "in bash a newline and ';' are equivalent separators before 'do'"
+      }
+    ],
+    "moved_blocks": [],
+    "condensed_comment_blocks_note": "original_lines/original_bytes refer to the pre-change script at db1f62acbe. e59096261f restored the task ids (and run 45985422058) that condensing had dropped, adding 473 bytes."
+  },
+  "limits_changed": false,
+  "regression_test": "scripts/test_deploy_nonprod_vm.py::test_deploy_script_keeps_size_headroom",
+  "verification": {
+    "bash_n": "pass",
+    "environment": "env -i, venv with requirements.txt + pytest + pytest-xdist, git-archive copies under umask 022; 'before' = origin/dev 4893b2d619, 'after' = e59096261f",
+    "eight_pre_existing": "run before and after: same 8 fail; junit failure messages identical apart from Python object addresses",
+    "referencing_tests_excluding_vm_artifact_restore_dev_bridge": "-n 6: 1976 passed, 18 failed, 53 skipped. The 18 = the 8 listed below + 10 in additional_failures_also_on_origin_dev",
+    "additional_failures_also_on_origin_dev": {
+      "run": "the two files serially, before and after: 10 failed, 337 passed on both, same test names",
+      "tests": [
+        "scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files",
+        "scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_launcher_matches_pinned_and_working_bytes",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_mixed_payload_compatibility_before_acquisition",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_3_collector_timeout_preserves_bootstrap_and_enables_compensation",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_3_collector_error_exit_preserves_bootstrap_and_enables_compensation",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_3_collector_corrupted_json_preserves_bootstrap_and_enables_compensation",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_6_artifact_upload_download_failure_and_acceptance_pipeline",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_6_lease_audit_atomicity_controlled_barrier_forced_interleaving_regression",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_8_composed_baseline_failure_capture_quarantine_compensation_success",
+        "scripts/test_dev_paper_diagnostics_failure_path.py::test_d3_8_composed_baseline_failure_capture_quarantine_compensation_failure"
+      ],
+      "note": "These appear in the umask 022 archive copies; cause not investigated."
+    },
+    "test_deploy_nonprod_vm.py": "-n 6: 339 passed, 11 failed, 6 skipped; the 11 pass 11/11 serially",
+    "artifact_restore_dev_bridge_dev_plan": "734 passed, 36 skipped (PYTHONPATH=.orchestrator)",
+    "load_sensitive": "test_named_component_dump_is_deduplicated_capped_and_cleared_after_success timed out once in a four-file 'after' run; alone it passed 3/3 before and 3/3 after"
+  },
+  "remaining_failures_pre_existing_on_origin_dev": [
+    {
+      "path": "scripts/test_deploy_nonprod_bootstrap_contract.py",
+      "tests": [
+        "test_bounded_source_rpc_budget_is_exported_and_capped[1800-120]",
+        "test_bounded_source_rpc_budget_is_exported_and_capped[3600-120]",
+        "test_workflow_coordinate_release_passes_predecessor_pair_shas"
+      ],
+      "reason": "two expect a 120s controller timeout cap while the script (and test_deploy_nonprod_vm.py) use 300s; one expects predecessor SHA wiring absent from nonprod-deploy.yml",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
+    },
+    {
+      "path": "scripts/test_evolution_daily_sweep_deploy_contract.py",
+      "tests": [
+        "test_dev_root_deploy_proves_evolution_scheduler_tick"
+      ],
+      "reason": "expects a literal compose up command no longer present in the root case",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
+    },
+    {
+      "path": "scripts/test_ppl_alloc_009_deploy_proof_gate.py",
+      "tests": [
+        "test_deploy_script_defaults_false_and_passes_exact_compose_env",
+        "test_deploy_script_allows_only_clean_strict_dev_root_when_enabled"
+      ],
+      "reason": "expects three repeated env assignments and an old rejection message for staging-live",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
+    },
+    {
+      "path": "scripts/test_source_ingest_deploy_diagnostics_contract.py",
+      "tests": [
+        "test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale",
+        "test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session"
+      ],
+      "reason": "preflight harness does not provide TW_REFRESH_SHARED_HELPERS_PY",
+      "before": "FAILED",
+      "after": "FAILED",
+      "same_error_message": true
+    }
+  ],
+  "verified_script_commit": "e59096261f",
+  "acceptance_6": {
+    "replaced_by": "COORDINATOR DECISION 2026-12-24T23:05Z: no new failure relative to unmodified origin/dev, no assertion removed or relaxed",
+    "met": true,
+    "assertions": "test diff only adds test_deploy_script_keeps_size_headroom and its constant"
+  }
+}

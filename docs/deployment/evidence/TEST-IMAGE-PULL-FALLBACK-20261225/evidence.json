@@ -1,0 +1,47 @@
+{
+  "task_id": "TEST-IMAGE-PULL-FALLBACK-20261225",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "scope": "functional evidence only; test support code and tests; no workflow, hosted deploy path or deploy/dev-host change",
+  "trigger": {
+    "run": "Branch CI Gate 51695000532 (dev push, 071149a9f0), Test sweep shard 0, 00:46Z 2026-12-25",
+    "error": "docker run of public.ecr.aws/docker/library/redis:7-alpine: exit 125, Error response from daemon: toomanyrequests: Data limit exceeded"
+  },
+  "image_digests_pulled_2026-12-25": {
+    "public.ecr.aws/docker/library/redis:7-alpine": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+    "mirror.gcr.io/library/redis:7-alpine": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe"
+  },
+  "behaviour": {
+    "helper": "scripts/disposable_container.py available_image(library_image(name))",
+    "order": "local copy of either reference; else pull public.ecr.aws, one retry after 3 s on rate limit, then mirror.gcr.io with the same one retry",
+    "mirror_retry": "The mirror keeps the single retry the previous PostgreSQL loop gave it, so its existing sleep assertion [3.0, 3.0] still holds.",
+    "added_worst_case_wait_seconds": 6,
+    "pull_timeout_seconds": "240 per pull attempt (bounds a hung registry; not included in the 6 s of added waiting)",
+    "other_errors": "RuntimeError naming the image, exit code and registry message; never a skip",
+    "existing_callers": "label_args, postgres_container and the command line are unchanged"
+  },
+  "changed_existing_assertions": {
+    "services/trade_journey/test_signal_pg_fixture_image.py": [
+      "Retry/fallback test: the ECR, ECR, mirror sequence is now asserted on docker pull commands (pull is separate from run); added that exactly one docker run uses the mirror reference.",
+      "Fail-fast test: len(calls) == 2 (info, run) became the exact sequence info, image inspect x2, pull.",
+      "Exhaustion test: len(calls) == 5 (info, run x4) became the exact sequence info, image inspect x2, pull x4.",
+      "Container lifecycle and readiness-timeout tests: available_image is stubbed; their assertions are unchanged."
+    ]
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs scripts/test_disposable_container.py services/trade_journey/test_signal_pg_fixture_image.py services/trade_journey/test_hosted_lifecycle_probe.py",
+      "result": "198 passed, 1 skipped (opt-in PROBE_TEST_POSTGRES_DSN test), real Docker 29.7.2"
+    },
+    {
+      "command": "Same interpreter, real reaper test and signal_snapshot tests, with a PATH docker wrapper that reports images absent and answers every public.ecr.aws pull with 'toomanyrequests: Data limit exceeded'",
+      "result": "9 passed; redis and postgres each: public pull, public retry, mirror pull from the real daemon"
+    }
+  ],
+  "not_verified": [
+    "A real registry rate limit cannot be provoked on demand; the refusal was injected.",
+    "No hosted verification; left to the operator acceptance task."
+  ],
+  "notes": "docs/operations/problem-register.md at 071149a9f0 has no entry mentioning this registry failure; the file is outside the task artifacts and was not edited.",
+  "manifest_sync_required": false
+}

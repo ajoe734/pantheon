@@ -8,6 +8,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
 from urllib.parse import parse_qs, quote, urlparse
@@ -1186,6 +1187,105 @@ def _bounded_published_at(conventional: str, fetched_iso: str) -> str:
     return conventional if published <= fetched else fetched_iso
 
 
+VOLUME_COMPONENT_DATASET = "tw_price_daily_volume_components"
+# The four official TWSE reports of volume that the day total includes and regular-session minute bars
+# do not. Per category: (report, url, exact published fields, volume column, unit of that column).
+TWSE_VOLUME_COMPONENT_REPORTS: Mapping[str, tuple[str, str, tuple[str, ...], str, str]] = {
+    "intraday_odd": (
+        "TWTC7U",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date={yyyymmdd}&response=json",
+        ("證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "當日第一次成交價", "當日最後一次成交價",
+         "當日最高價", "當日最低價", "最後揭示買價", "最後揭示買量", "最後揭示賣價", "最後揭示賣量"),
+        "成交股數", "shares",
+    ),
+    "afterhours_odd": (
+        "TWT53U",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date={yyyymmdd}&response=json",
+        ("證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "成交價", "最後揭示買價", "最後揭示買量",
+         "最後揭示賣價", "最後揭示賣量"),
+        "成交股數", "shares",
+    ),
+    "afterhours_fixed": (
+        "BFT41U",
+        # ALLBUT0999 leaves out warrants (about 14,600 of 16,000 rows).
+        "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date={yyyymmdd}&selectType=ALLBUT0999&response=json",
+        ("證券代號", "證券名稱", "成交數量", "成交筆數", "成交金額", "成交價", "最後揭示買量", "最後揭示賣量"),
+        "成交數量", "lots",
+    ),
+    "block": (
+        "BFIAUU",
+        # selectType=S: single-security block trades, one row per trade; no row means no such trade.
+        "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date={yyyymmdd}&selectType=S&response=json",
+        ("證券代號", "證券名稱", "交易別", "成交價", "成交股數", "成交金額"),
+        "成交股數", "shares",
+    ),
+}
+
+
+class TwseVolumeComponentParseError(ValueError):
+    pass
+
+
+def _component_amount(raw: Any, label: str) -> Decimal:
+    text = str(raw).strip().replace(",", "")
+    if not re.fullmatch(r"\d+(\.\d+)?", text):
+        raise TwseVolumeComponentParseError(f"{label}: invalid number {raw!r}")
+    return Decimal(text)
+
+
+def parse_twse_volume_component_report(category: str, payload: Any, trade_date: str) -> dict[str, Any]:
+    """Offline parse of one official report into ``{symbol: {"volume", "unit", "rows"}}``.
+
+    The whole report is refused unless it is the requested date, has the published fields and its
+    total row equals the sum of its rows (a truncated report would otherwise read as "no volume").
+    BFT41U states trading units, so each traded row must satisfy amount == units * 1000 * price;
+    a row that does not (another trading unit) is marked ``unknown`` and never converted.
+    """
+    report, _url, fields, volume_field, unit = TWSE_VOLUME_COMPONENT_REPORTS[category]
+    day = _normalize_iso_date(trade_date)
+    if not isinstance(payload, Mapping) or str(payload.get("stat") or "").upper() != "OK":
+        raise TwseVolumeComponentParseError(f"{report}: expected stat=OK")
+    if str(payload.get("date") or "") != day.replace("-", ""):
+        raise TwseVolumeComponentParseError(f"{report}: response date does not match request")
+    if list(payload.get("fields") or ()) != list(fields):
+        raise TwseVolumeComponentParseError(f"{report}: changed fields {payload.get('fields')!r}")
+    data = payload.get("data")
+    if not isinstance(data, list) or not data or not all(
+            isinstance(row, list) and len(row) == len(fields) for row in data):
+        raise TwseVolumeComponentParseError(f"{report}: missing or malformed data rows")
+    body, total_row = data[:-1], data[-1]
+    if "".join(str(cell).strip() for cell in total_row[:2]) not in {"合計", "總計"}:
+        raise TwseVolumeComponentParseError(f"{report}: missing total row")
+    column = fields.index(volume_field)
+    out: dict[str, Any] = {}
+    total = Decimal(0)
+    for row in body:
+        symbol = str(row[0]).strip().upper()
+        if not re.fullmatch(r"[0-9A-Z]{4,6}", symbol):
+            raise TwseVolumeComponentParseError(f"{report}: invalid symbol {row[0]!r}")
+        volume = _component_amount(row[column], f"{report} {symbol}")
+        if volume != int(volume):
+            raise TwseVolumeComponentParseError(f"{report} {symbol}: fractional volume {row[column]!r}")
+        total += volume
+        row_unit = unit
+        if unit == "lots" and volume:
+            price = _component_amount(row[fields.index("成交價")], f"{report} {symbol}")
+            amount = _component_amount(row[fields.index("成交金額")], f"{report} {symbol}")
+            if volume * 1000 * price != amount:
+                row_unit = "unknown"
+        held = out.get(symbol)
+        if held is None:
+            out[symbol] = {"volume": int(volume), "unit": row_unit, "rows": [list(row)]}
+        elif category == "block":
+            held["volume"] += int(volume)
+            held["rows"].append(list(row))
+        else:
+            raise TwseVolumeComponentParseError(f"{report}: duplicate symbol {symbol}")
+    if total != _component_amount(total_row[column], f"{report} total"):
+        raise TwseVolumeComponentParseError(f"{report}: total row does not equal the sum of its rows")
+    return out
+
+
 class TwseDailyPriceHistorySpider:
     skipped_not_listed_count = 0
 
@@ -1465,6 +1565,74 @@ class TwseDailyPriceHistorySpider:
         if status_only:
             return _status_capture(items, response, payload, venue="TWSE",
                                    trade_date=dates[0], fetched_iso=fetched_iso)
+        return items
+
+    def collect_volume_components(
+        self,
+        *,
+        dates: Sequence[str],
+        symbols_filter: Sequence[str] | None = None,
+        fetched_at: datetime | str | None = None,
+    ) -> list[CollectedItem]:
+        """One item per (date, symbol, category) from the four official reports.
+
+        Not called by ``collect()``: the fetch policy does not yet allow these paths, so a request is
+        refused until the policy is changed. A symbol absent from an odd-lot or fixed-price report
+        gets no item for that category (never assumed zero); absent from the complete block report
+        means zero. Any bad report raises and nothing is returned.
+        """
+        fetched_iso = fetched_at if isinstance(fetched_at, str) else utc_iso(fetched_at)
+        allowed = None if symbols_filter is None else {str(s).strip().upper() for s in symbols_filter}
+        items: list[CollectedItem] = []
+        for requested in dates:
+            day = _normalize_iso_date(requested)
+            reports: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+            for category, (report, template, fields, _column, _unit) in TWSE_VOLUME_COMPONENT_REPORTS.items():
+                url = template.format(yyyymmdd=day.replace("-", ""))
+                response = self.fetcher.fetch(url)
+                if response.http_status != 200 or len(response.body) > 8 * 1024 * 1024:
+                    raise TwseVolumeComponentParseError(f"{report}: not a bounded HTTP 200 response")
+                payload = json.loads(response.text)
+                parsed = parse_twse_volume_component_report(category, payload, day)
+                reports[category] = (parsed, {
+                    "report": report, "api_endpoint": url, "fields": list(fields),
+                    "response_sha256": hashlib.sha256(response.body).hexdigest(),
+                    "report_total_row": payload["data"][-1],
+                })
+            symbols = sorted(set().union(*(parsed for parsed, _ in reports.values())))
+            for symbol in symbols:
+                if allowed is not None and symbol not in allowed:
+                    continue
+                for category, (parsed, proof) in reports.items():
+                    row = parsed.get(symbol)
+                    if row is None and category != "block":
+                        continue
+                    row = row or {"volume": 0, "unit": "shares", "rows": []}
+                    record = {
+                        "dataset": VOLUME_COMPONENT_DATASET, "exchange": "TWSE", "market": "TWSE",
+                        "symbol": symbol, "trade_date": day, "date": day, "category": category,
+                        "volume": row["volume"], "unit": row["unit"],
+                        "upstream_endpoint": proof["report"], "api_endpoint": proof["api_endpoint"],
+                        "response_sha256": proof["response_sha256"],
+                    }
+                    items.append(CollectedItem(
+                        item_id=f"twse-volume-component-{day}-{symbol}-{category}",
+                        url=proof["api_endpoint"],
+                        fetched_at=fetched_iso,
+                        published_at=_price_published_at(day, fetched_iso),
+                        text=f"TWSE {proof['report']} {symbol} ({day}): {category}={row['volume']} {row['unit']}",
+                        lang="zh-TW",
+                        hashed_author=None,
+                        metrics={},
+                        raw_bytes=json.dumps(
+                            {**record, "fields": proof["fields"], "source_rows": row["rows"],
+                             "report_total_row": proof["report_total_row"]},
+                            sort_keys=True, ensure_ascii=False,
+                        ).encode("utf-8"),
+                        raw_extension="json",
+                        http_status=200,
+                        extra_fields={**record, "symbols": [symbol], "title": f"TWSE {proof['report']} {symbol} {day}"},
+                    ))
         return items
 
 
