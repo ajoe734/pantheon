@@ -4300,3 +4300,34 @@ def test_at_target_no_trade_postgres_bff_roundtrip_and_idempotent_replay(
     finally:
         with psycopg.connect(relational_postgres_dsn) as conn, conn.cursor() as cur:
             cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+@pytest.mark.parametrize("retired", [True, False])
+def test_expired_trade_decision_keeps_producer_reason_code(retired):
+    from services.execution.lean_runtime.test_paper_signal_producer import (
+        recorded_decision_producer,
+        retirement_producer,
+    )
+
+    if retired:
+        producer, _, emitter, _, binding = retirement_producer()
+        producer.tick([binding], "2026-11-27T05:00:00Z")
+        expected = "superseded_by_publication"
+    else:
+        producer, _, emitter, _, binding = recorded_decision_producer("expired_2330_D20261125")
+        producer.settle_pending_intraday(binding, "2026-11-27T10:00:00+08:00")
+        expected = "target_session_not_reconciled_by_expiry"
+    park, expire = emitter.events
+    # A reason_code on any other decision event must not start being projected.
+    park = {**park, "metadata": {**park["metadata"], "reason_code": "not_projected"}}
+    parked_row, expired_row = [
+        row
+        for offset, event in enumerate((park, expire), 1)
+        for row in RelationalLifecycleProjector._journey_events({
+            "identity": RelationalLifecycleProjector._identity(event), "event": event,
+            "ingested_seq": offset, "sequence_no": event["sequence_no"],
+            "source_mode": "live", "accepted_live": True,
+        })
+    ]
+    assert "reason_code" not in parked_row
+    assert expired_row["reason_code"] == expected
