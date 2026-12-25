@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
+import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +17,8 @@ from typing import Any
 
 import pytest
 
+from services.source_ingestion.connectors.base import SourceEvidenceError
+from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter, LocalDirectoryBundleTransport
 from services.source_ingestion.connectors.finmind_taiwan import KBarHourlyBudget
 from services.source_ingestion.daily_bars_store import DailyBarsStore
 from services.source_ingestion.intraday_backfill import run_post_close_session
@@ -39,6 +44,7 @@ from services.source_ingestion.intraday_reconcile import (
     rejudge_quarantined_days,
     rejudge_quarantined_symbol_day,
 )
+from services.source_ingestion.market_data_storage import MarketDataStorageWriter
 from services.source_ingestion.intraday_snapshot_projection import project_reconciled_minute_snapshots
 from services.source_ingestion.intraday_store import IntradayStore, STATUS_ACCEPTED, STATUS_QUARANTINED
 from services.source_ingestion.requirement_state import LatestMarketSnapshotStore, MINUTE_SNAPSHOT_DATASET
@@ -1326,3 +1332,131 @@ def test_one_time_rejudgement_of_odd_lot_day_uses_component_basis(tmp_path, minu
     assert record["source_refs"]["volume_basis"]["basis"] == "official_total_minus_non_regular_categories"
     assert record["quarantine_resolution"]["basis_change"]["to_basis"] == "official_total_minus_non_regular_categories"
     assert bool(read_reconciled_rows(store, "2330", DEC22)) == (outcome == "pass")
+
+
+# ---------------------------------------------------------------- collector reports -> connector -> reconcile
+# (INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-2)
+_COLLECTOR_DIR = Path(__file__).resolve().parents[3] / "deploy" / "collector"
+_FIXED_SOURCE = "collector-tw-twse-price-history"
+
+
+def _collector_modules():
+    if str(_COLLECTOR_DIR) not in sys.path:
+        sys.path.insert(0, str(_COLLECTOR_DIR))
+    return (importlib.import_module("collector_stack.bundle"),
+            importlib.import_module("collector_stack.config"),
+            importlib.import_module("deploy.collector.tests.test_intraday_volume_components"))
+
+
+def _publish_components(host: Path, items, *, run_id: str = "volume-components-20261222T100000Z") -> None:
+    bundle, config, _ = _collector_modules()
+    policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(_FIXED_SOURCE)
+    bundle.BundleWriter(host, policies={_FIXED_SOURCE: policy}).write_bundle(
+        policy=policy, run_id=run_id, items=items,
+        started_at="2026-12-22T10:00:00Z", finished_at="2026-12-22T10:01:00Z")
+
+
+def _adapter(host: Path, root: Path) -> CollectorBundleAdapter:
+    return CollectorBundleAdapter(
+        connector_id=_FIXED_SOURCE, source_id=_FIXED_SOURCE, source_type="market", dataset="tw_price_daily",
+        raw_root=str(root), transport=LocalDirectoryBundleTransport(host), attribution_required=True,
+        read_budget_seconds=None)
+
+
+def _ingest(adapter: CollectorBundleAdapter, root: Path, *, cursor: str | None = None, run: str = "components-1"):
+    result = adapter.pull(cursor=cursor)
+    if result.records:
+        MarketDataStorageWriter(root).write_run(
+            result=SimpleNamespace(records=result.records, run=SimpleNamespace(ingest_run_id=run)),
+            connector=adapter.connector())
+    return result
+
+
+@pytest.mark.parametrize("symbol", sorted(ODD_LOT_CASES))
+def test_collected_reports_pass_the_existing_reconciliation_entry(tmp_path, symbol):
+    root, host = tmp_path / "root", tmp_path / "host"
+    store = _odd_lot_case(root, symbol)
+    assert _judge(root, store, symbol).outcome == "pending_official"
+
+    reports = _collector_modules()[2]
+    _publish_components(host, reports.collect())
+    result = _ingest(_adapter(host, root), root)
+
+    assert result.complete and len(result.records) == 8
+    assert result.priority_key is None  # not a price session for the newest-close path
+    for record in result.records:
+        assert record.metadata["dataset"] == "tw_price_daily_volume_components"
+        assert "collector_close" not in record.metadata
+        assert record.metadata["available_time"] == "2026-12-22T10:00:00Z"
+    res = _judge(root, store, symbol)
+    assert res.outcome == "pass", res.violations
+    basis = res.source_refs["volume_basis"]
+    assert basis["comparable_volume"] == str(ODD_LOT_CASES[symbol]["minute"])
+    assert [c["category"] for c in basis["components"]] == list(COMPONENT_CATEGORIES)
+    assert [int(c["shares"]) for c in basis["components"]] == list(ODD_LOT_CASES[symbol]["components"])
+    stored = [json.loads(line)["metadata"]["normalized_row"] for path in
+              (root / "normalized" / "tw_price_daily_volume_components").rglob("*.jsonl")
+              for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(stored) == 8
+    assert all(len(r["response_sha256"]) == 64 and len(r["item_content_sha256"]) == 64 and r["api_endpoint"]
+               for r in stored)
+
+
+@pytest.mark.parametrize("missing", COMPONENT_CATEGORIES)
+def test_collected_reports_missing_any_component_never_pass(tmp_path, missing):
+    root, host = tmp_path / "root", tmp_path / "host"
+    store = _odd_lot_case(root, "2330")
+    items = [i for i in _collector_modules()[2].collect() if i.extra_fields["category"] != missing]
+    _publish_components(host, items)
+    _ingest(_adapter(host, root), root)
+
+    res = _judge(root, store, "2330")
+    assert (res.outcome, res.reason) == ("pending_official", f"component_category_missing:{missing}")
+
+
+def test_collected_reports_do_not_hide_a_five_percent_minute_gap(tmp_path):
+    root, host = tmp_path / "root", tmp_path / "host"
+    short = int(ODD_LOT_CASES["2330"]["minute"] * 0.95) // 1000 * 1000
+    store = _odd_lot_case(root, "2330", minute=short)
+    _publish_components(host, _collector_modules()[2].collect())
+    _ingest(_adapter(host, root), root)
+
+    res = _judge(root, store, "2330")
+    assert res.outcome == "fail"
+    assert [v["reason"] for v in res.violations] == ["volume_outside_tolerance"]
+
+
+def test_republished_identical_components_are_not_stored_twice(tmp_path):
+    root, host = tmp_path / "root", tmp_path / "host"
+    store = _odd_lot_case(root, "2330")
+    _publish_components(host, _collector_modules()[2].collect())
+    adapter = _adapter(host, root)
+    first = _ingest(adapter, root)
+    assert len(first.records) == 8
+    _publish_components(host, _collector_modules()[2].collect(), run_id="volume-components-20261222T110000Z")
+    assert not _ingest(adapter, root, cursor=first.next_cursor, run="components-2").records
+    assert _judge(root, store, "2330").outcome == "pass"
+
+
+@pytest.mark.parametrize("field, value", [
+    ("volume", -1), ("category", "tender"), ("unit", "lots"), ("response_sha256", "x"),
+    ("api_endpoint", "https://example.test/TWTC7U?date=20261222"), ("trade_date", "2026-12-21"),
+])
+def test_connector_rejects_unproven_component_rows(tmp_path, field, value):
+    host, root = tmp_path / "host", tmp_path / "root"
+    items = _collector_modules()[2].collect()
+    first = items[0]
+    assert first.extra_fields["category"] == "intraday_odd"
+    items[0] = replace(first, extra_fields={**first.extra_fields, field: value})
+    _publish_components(host, items)
+    with pytest.raises(SourceEvidenceError):
+        _adapter(host, root).pull()
+
+
+def test_republished_components_that_were_never_stored_are_delivered(tmp_path):
+    root, host = tmp_path / "root", tmp_path / "host"
+    _publish_components(host, _collector_modules()[2].collect())
+    adapter = _adapter(host, root)
+    first = adapter.pull()  # read and raw-cached, but the normalized write never happened
+    _publish_components(host, _collector_modules()[2].collect(), run_id="volume-components-20261222T110000Z")
+    assert len(adapter.pull(cursor=first.next_cursor).records) == 8

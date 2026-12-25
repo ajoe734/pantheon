@@ -1,0 +1,96 @@
+{
+  "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV",
+  "mother_task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
+  "base_sha": "9721fff70d",
+  "measured_on": "2026-12-25",
+  "hosted_measurement": false,
+  "fixture": {
+    "journal_bytes": 298715143,
+    "runs": 33875,
+    "receipts": 33845,
+    "note": "Synthetic rows (2000 watermarks and 2000 frontier rows are an assumption). 298.7 MB, about 2% under the 305 MB target. No receipt row is over 16 KiB.",
+    "journal_sha256": "dabaaffd1abe15116b0a5ab116227ce14330c8564ada92385969996881aab9fe"
+  },
+  "host": "shared worker VM, 12 CPUs, Python 3.12.3, 1-minute load average 5 to 19 during the runs, so wall times are noisy",
+  "commands": [
+    "python3 -m services.source_ingestion.tests.test_schedule_store_load_bound generate <journal>",
+    "python3 -m services.source_ingestion.tests.test_schedule_store_load_bound measure <journal> scan --ref 9721fff70d",
+    "python3 -m services.source_ingestion.tests.test_schedule_store_load_bound measure <journal> replay   # run before the scheduler change, so the worktree was the base code",
+    "python3 -m services.source_ingestion.tests.test_schedule_store_load_bound measure <journal> load --ref 9721fff70d",
+    "python3 -m services.source_ingestion.tests.test_schedule_store_load_bound measure <journal> load",
+    "python3 -c 'from pathlib import Path; from services.source_ingestion.scheduler import scan_oversize_receipts as s; s(Path(\"<journal>\"))'   # timed with time.perf_counter"
+  ],
+  "before": {
+    "scan_journal_seconds": [
+      2.119,
+      1.807,
+      3.425,
+      1.832,
+      1.842
+    ],
+    "scan_peak_rss_kib": [
+      63952,
+      63668,
+      63392
+    ],
+    "replay_seconds": [
+      14.441,
+      11.226,
+      12.914
+    ],
+    "replay_peak_rss_kib": [
+      926120,
+      925984,
+      924944
+    ],
+    "load_seconds": [
+      22.271,
+      15.025,
+      12.717,
+      18.692,
+      14.832
+    ],
+    "load_seconds_median": 15.025,
+    "load_peak_rss_kib": [
+      925172,
+      925696,
+      926300,
+      925064,
+      925808
+    ]
+  },
+  "after": {
+    "startup_scan_seconds": [
+      0.47,
+      0.47,
+      0.594,
+      0.417,
+      0.485
+    ],
+    "startup_scan_seconds_median": 0.47,
+    "load_seconds": [
+      13.627,
+      12.252,
+      15.487,
+      11.981,
+      11.283
+    ],
+    "load_seconds_median": 12.252,
+    "load_peak_rss_kib": [
+      925676,
+      925296,
+      925456,
+      925468,
+      925504
+    ]
+  },
+  "identity": {
+    "projection_sha256_before_and_after": "786c2dbb536f7d0bb0511998e4aab184583a6abd9b12fad83a80948e2c513cb3",
+    "covers": "runs, watermarks, frontier and receipts in store order",
+    "journal_unchanged_in_every_run": true
+  },
+  "reading": {
+    "expected_saving_seconds": 1.37,
+    "note": "The saving attributable to the change is the scan difference, about 1.4 s of a 12 to 15 s load (about 10%). The difference between load medians (2.8 s) is larger than that and includes host noise; one of the five back-to-back pairs was slower after the change. Peak memory is unchanged: replay dominates it."
+  }
+}

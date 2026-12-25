@@ -1,0 +1,96 @@
+{
+  "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-2",
+  "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "scope": "offline collector parsing and connector conversion; no fetch-policy, runner, install, deploy or hosted write",
+  "delivered": {
+    "spider": "TwseDailyPriceHistorySpider.collect_volume_components: TWTC7U, TWT53U, BFT41U (selectType=ALLBUT0999), BFIAUU (selectType=S); one item per date, symbol and category with report URL, response sha256, source rows and total row. Not called by collect() or the runner.",
+    "connector": "collector-tw-twse-price-history rows of dataset tw_price_daily_volume_components are validated and stored under normalized/tw_price_daily_volume_components, the path intraday_reconcile (PR #9291) reads. Bundles with run_id prefix volume-components- are excluded from the newest-close paths; identical re-published bundles are skipped only when every row is proven stored."
+  },
+  "fail_closed_rules": [
+    "stat, date, field names and total row (equal to the sum of rows) must hold for all four reports, else nothing is emitted",
+    "a symbol absent from TWTC7U, TWT53U or BFT41U gets no item for that category; absent from the complete BFIAUU report means block volume 0",
+    "BFT41U is in trading units: a traded row must satisfy amount == units * 1000 * price, else unit=unknown and reconciliation does not convert it",
+    "the current fetch policy refuses all four paths"
+  ],
+  "report_reads_by_owner": {
+    "date": "2026-12-25",
+    "note": "public read-only GETs for field formats and size measurement; full responses are not committed. The four selectType values used by the parent evidence returned the same sha256.",
+    "sha256": {
+      "TWTC7U_20261222": "383626d68fa71d91a39bf6295f1ff09ff3eaa7ef9224aa06f456462b997825ab",
+      "TWT53U_20261222": "cd5cfdf296065cd2ce707968b7c29b5563d1c1dce4ab282f5e0be133747bf861",
+      "BFT41U_20261222_ALL": "7e9a3c72539dc14887e80fcf146a5a21670e911dbdd557759d3e7babd35bf33c",
+      "BFIAUU_20261222_S": "c0efb914c77d200ffe79bd6d9b6a801caf2ff53eacd9cb536db08cbd99338a39"
+    }
+  },
+  "offline_measurement_2026_12_22": {
+    "method": "full reports -> spider -> BundleWriter -> CollectorBundleAdapter.pull -> MarketDataStorageWriter, in a temporary directory; BFT41U with selectType=ALLBUT0999",
+    "report_response_bytes": 331738,
+    "symbols": 1399,
+    "rows": 5561,
+    "rows_by_category": {"intraday_odd": 1392, "afterhours_odd": 1392, "afterhours_fixed": 1378, "block": 1399},
+    "rows_with_unknown_unit": 0,
+    "collector_host_bundle_bytes": 11570219,
+    "items_jsonl_bytes": 4737927,
+    "manifest_json_bytes": 2325506,
+    "pantheon_bytes": {"normalized": 19187993, "raw_jsonl": 19679137, "raw_bundle_cache": 6575610, "total": 45442740},
+    "adapter_pulls_at_max_records_500": 12,
+    "component_values_match_parent_evidence": {"2330": [1112251, 21193, 27000, 624000], "0050": [5535737, 70553, 194000, 0]}
+  },
+  "runtime_budget": {
+    "cadence": "proposed: once per trading day after 18:00 Asia/Taipei; 4 requests, at least 5 s apart. Not scheduled by this task.",
+    "size_per_fetch": "331,738 response bytes; 5,561 rows",
+    "growth_per_day": "collector host about 11.6 MB (uncompressed bundle); Pantheon about 45.4 MB, about 11.1 GB per 244 trading days",
+    "cap": "rows: at most 4 per listed symbol; each report response is refused above 8 MiB. Collector host: age-bounded. Pantheon: no byte cap and no retention exists for this dataset.",
+    "cleanup": "collector host: existing prune for this archive source (pack after 30 days, delete packed bundles after 730 days; unpacked bundles stay). Pantheon normalized/, raw/ JSONL and raw bundle cache: none."
+  },
+  "manifest_sync_required": true,
+  "proposed_manifest_entries": [
+    {
+      "owner": "source-ingest",
+      "kind": "append-only run files",
+      "pattern": "normalized|raw/**/tw_price_daily_volume_components/date=*/*.jsonl",
+      "bound_status": "unbounded",
+      "bound_proof": "none: no retention or cap in code"
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "verified raw bundle cache",
+      "pattern": "raw/collector-tw-twse-price-history/tw_price_daily/date=*/bundle-volume-components-*/",
+      "bound_status": "unbounded",
+      "bound_proof": "none"
+    },
+    {
+      "owner": "collector host",
+      "kind": "bundles",
+      "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/",
+      "bound_status": "age-bounded once packed",
+      "bound_proof": "deploy/collector/collector_stack/bundle.py prune_bundles, archive_retention_days=730"
+    }
+  ],
+  "verification": {
+    "passed": [
+      "pytest test_intraday_volume_basis.py test_intraday_volume_components.py : 76 passed",
+      "pytest -n 8 deploy/collector/tests: 605 passed, 8 skipped",
+      "pytest -n 8 services/source_ingestion/tests/test_intraday_*.py: 1325 passed",
+      "pytest -n 8 services/source_ingestion/tests/test_collector_*.py test_tw_*.py test_market_data_storage.py test_candidate_pool_market_feed.py test_feature_catalogue.py test_scheduled_connector.py test_hypothesis_extraction.py: 1146 passed, 5 skipped"
+    ],
+    "not_counted": "one combined run of the above was killed at the time limit and rerun in the three batches",
+    "test_data": "report rows for 2330 and 0050 are real; excerpt total rows, prices in bars and official lines are synthetic",
+    "hosted": "not run"
+  },
+  "remaining_on_parent": [
+    "decide retention for the Pantheon copies before enabling collection; passing symbols_filter limited to intraday symbols would cut volume",
+    "add the four paths to the fetch policy and wire a run with run_id prefix volume-components-",
+    "check the collector host status entry, which a components bundle shares with the price source",
+    "confirm the scheduled pulls drain 5,561 rows (12 pulls at the default cap)",
+    "a re-collection whose figures differ from stored ones leaves two rows per category and the symbol-day stays pending_official",
+    "operator-approved collector install; after deploy re-fetch quarantined 12/22 days and do the hosted read-back"
+  ],
+  "limits": [
+    "TPEx component sources not covered",
+    "stock-basket block trades are not parsed (parent evidence: unexplained 15,000 shares for 2317 on 2026-12-23)"
+  ],
+  "resume_at": "parent task INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225"
+}

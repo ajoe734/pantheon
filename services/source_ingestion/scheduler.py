@@ -706,6 +706,27 @@ def scan_journal(
     return scan
 
 
+def scan_oversize_receipts(path: Path) -> JournalScan:
+    """``scan_journal`` for the case where nothing can expire: only over-budget receipt rows matter.
+
+    A row within the line budget needs no rewrite whatever its type, so no such row is parsed
+    (replay parses it anyway). Only ``oversize_receipt_lines`` is filled in.
+    """
+    scan = JournalScan()
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return scan
+    with handle:
+        while line := handle.readline():
+            if len(line) <= RECEIPT_LINE_BUDGET_BYTES or not line.endswith(b"\n"):
+                continue
+            ident = _line_identity(line)
+            if ident is not None and ident[0] == "ingest_receipt":
+                scan.oversize_receipt_lines += 1
+    return scan
+
+
 def rewrite_journal_line(line: bytes, drop_ids: frozenset[str]) -> bytes | None:
     """The row to write for ``line``: None drops it, receipts are compacted, others are kept as is."""
     if b'"record_type":"ingest_receipt"' not in line[-400:] or not line.endswith(b"\n"):
@@ -965,6 +986,7 @@ class JsonlIngestScheduleStore:
 
         One streaming scan decides what changes (receipt rows over the line budget, receipt rows
         past ``retention_days`` that no run, watermark, frontier item or lineage pin references).
+        With nothing to expire the scan looks only at over-budget rows (``scan_oversize_receipts``).
         Nothing to change: the journal is not touched. Otherwise the journal streams to a sibling
         temp file, fsyncs, then atomically replaces the journal. Every state on disk (old file,
         temp file, new file) is a readable journal; a leftover temp from a crash is discarded.
@@ -998,7 +1020,10 @@ class JsonlIngestScheduleStore:
                 self._pin_state = {"resolved": False, "reason": reason, "retention_dropped_nothing": True}
                 stats["pin_source"] = self._pin_state
                 logger.warning("ingest receipt retention drops nothing this run: pin references unresolved (%s)", reason)
-        scan = scan_journal(self.path, retention_days=retention_days, now=now, extra_pinned_run_ids=pins)
+        if retention_days > 0:
+            scan = scan_journal(self.path, retention_days=retention_days, now=now, extra_pinned_run_ids=pins)
+        else:
+            scan = scan_oversize_receipts(self.path)
         stats["bytes_before"] = size
         if not scan.needs_rewrite:
             return stats

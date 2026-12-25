@@ -1,0 +1,33 @@
+{
+  "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV",
+  "mother_task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base": "origin/dev 9721fff70d",
+  "change": "services/source_ingestion/scheduler.py: when nothing can expire (retention_days 0, or pins unresolved) startup and the daily sweep use scan_oversize_receipts, which looks only at rows over the 16 KiB budget, instead of scan_journal, which parses every run, watermark and frontier row that replay parses again. retention_days > 0 is unchanged.",
+  "measurements": "docs/deployment/evidence/SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225/schedule-store-load.json",
+  "result": {
+    "startup_scan_seconds_median": {
+      "before": 1.842,
+      "after": 0.47
+    },
+    "load_seconds_median": {
+      "before": 15.025,
+      "after": 12.252
+    },
+    "load_peak_rss": "unchanged, about 904 MiB"
+  },
+  "verification": {
+    "new_tests": "7 passed (tests/test_schedule_store_load_bound.py); the base scheduler makes 340 JSON parses on the 130-row fixture, the change makes 130",
+    "existing_tests": "run per file with pytest -n 4 or -n 6: every services/source_ingestion/tests file referencing JsonlIngestScheduleStore or scan_journal, plus tests/test_retention.py, services/source_ingestion/test_service.py and scripts/test_migrate_ingest_receipts.py: all passed (skips: 3 in test_retention, 1 in test_taiwan_official_connectors, 1 in test_scheduled_connector, 2 in test_service). The full source_ingestion directory is left to CI."
+  },
+  "not_done_and_limits": [
+    "Not a hosted measurement; mother acceptance 1 is not satisfied by this.",
+    "Replay is still the main cost (JSON decode and object construction) and peak memory is unchanged.",
+    "Cyclic GC took 2.1 to 2.8 s in two instrumented replays; disabling it during replay was not clearly faster on this noisy host and changes process-wide state, so it was not done.",
+    "runtime.py warm_instrument_authority and warm_latest_record are untouched and stay with the mother task."
+  ],
+  "return_to": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225: resumes the runtime.py warm stages and the hosted measurement",
+  "manifest_sync_required": false,
+  "hosted_behavior_claimed": false
+}
