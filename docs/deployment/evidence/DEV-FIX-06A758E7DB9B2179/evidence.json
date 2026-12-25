@@ -1,0 +1,51 @@
+{
+  "task_id": "DEV-FIX-06A758E7DB9B2179",
+  "shared_problem": "gate-only-red-source-return",
+  "origin_task": "TRADE-JOURNEY-SUPERSEDED-REASON-20261225-DEV",
+  "resume_point": "The origin card keeps its own delivery and external acceptance. After this change is merged and the integrator runtime is promoted, its next integration pass applies the new wait rule. Nothing on that card or its candidate was modified.",
+  "reproduction": {
+    "kind": "offline unit tests (FakeRunner), run before the fix",
+    "setup": "Only the Pantheon canonical review gate is FAILURE; task review_approved on the exact head.",
+    "actual_branch": "In integrate_candidate the not-green gate block had no return for these inputs, so control fell to `if checks.state == \"red\"` and published a ci-red unblock request.",
+    "cases_returning_blocked_before_fix": [
+      "approve, operator-accept and reopen proof tag lookups, each with api_error (HTTP 502) and malformed payload",
+      "reopen lookup api_error beside a valid approve proof",
+      "operator-accepted head with no proof tags, so _exact_head_independent_reviewer_approval returned None",
+      "first pass of the lookup-recovery sequence"
+    ]
+  },
+  "behaviour_after_fix": {
+    "rule": "For a gated candidate whose gate is not green and whose other checks did not fail, only a valid reopen proof takes the return path. Every other unresolved case is `waiting` with the reason and no unblock request.",
+    "covers": "api_error, malformed, mismatched, and all proofs absent without an independent reviewer approval",
+    "unchanged": [
+      "valid reopen proof returns the source",
+      "a failing substantive check returns the source",
+      "merge_then_review (ungated) candidates",
+      "merge eligibility and gate decision"
+    ],
+    "consequence": "A head accepted by Human/Ops whose operator-accept proof tag is never published stays `waiting`; no repair task is opened for it."
+  },
+  "existing_tests_changed": {
+    "reason": "They asserted the gate-only return that this task removes.",
+    "tests": [
+      "test_valid_true_mode_canonical_gate_failure_blocks: now expects waiting",
+      "test_canonical_review_gate_red_with_malformed_reopen_tag_opens_ci_red: renamed to _waits",
+      "test_canonical_review_gate_red_with_reopen_api_error_opens_ci_red: renamed to _waits",
+      "test_canonical_review_gate_red_without_proof_tag_refuses_...: operator-accepted subcase now expects waiting"
+    ]
+  },
+  "verification": [
+    {"command": "python3 -m unittest scripts.git.test_auto_integrator", "result": "196 tests OK"},
+    {"command": "python3 -m unittest scripts.git.test_task_review_merge_gate scripts.test_run_auto_integrator", "result": "139 tests OK"}
+  ],
+  "pr_9309_read_only_observation": {
+    "head_sha": "a75322e8f78a5f28b002f9c8d1165daa41ce3c66",
+    "gate_statuses": [
+      {"at": "2026-12-25T11:14:08Z", "state": "failure", "description": "no review-proof tag"},
+      {"at": "2026-12-25T11:36:16Z", "state": "success", "description": "review-proof tag present"}
+    ],
+    "unknown": "Which integrator pass and proof lookup result, if any, returned that candidate to its owner."
+  },
+  "post_merge_follow_up": "Not done here: after merge and runtime promotion, check the integration results of DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225-DEV-2 and this task.",
+  "manifest_sync_required": false
+}
