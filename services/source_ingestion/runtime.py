@@ -502,8 +502,9 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
 
 
 # Process-lifetime count of run files (and bytes) decoded by the authority scan. The streaming
-# content checks of normalized files without a dataset manifest do not decode JSON.
-_INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0}
+# content checks of normalized files without a dataset manifest do not decode JSON.  ``hashed_*`` count the run files
+# read only to check their content against the summary.
+_INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0, "hashed_files": 0, "hashed_bytes": 0}
 _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v3"
 _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA_V2 = "source_ingest_instrument_authority_summary.v2"
 _INSTRUMENT_AUTHORITY_SUMMARY_PATHS: dict[str, Path] = {}
@@ -751,6 +752,7 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
         "summary_hit_dates": summary_hits,
         "files_read": _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] - scanned_before["files"],
         "bytes_read": _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] - scanned_before["bytes"],
+        **{key: _INSTRUMENT_AUTHORITY_SCAN_COUNTER[key] - scanned_before[key] for key in ("hashed_files", "hashed_bytes")},
         "summary": summary.status if summary is not None else "not_registered",
         "summary_write_error": summary.write_error if summary is not None else None,
     }
@@ -796,6 +798,8 @@ def _scan_dirs_with_summary(
                     else:
                         settled = _run_file_is_settled(signature)
                         records.append(_run_file_record(p, signature, file_sha256(p), settled))
+                        _INSTRUMENT_AUTHORITY_SCAN_COUNTER["hashed_files"] += 1
+                        _INSTRUMENT_AUTHORITY_SCAN_COUNTER["hashed_bytes"] += size
             except OSError:
                 pass
             if len(records) == len(dir_files):

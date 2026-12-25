@@ -285,6 +285,8 @@ def test_restart_with_a_complete_summary_reads_no_run_file(run_file_store, dates
     assert decoded == 2 * dates
 
     assert restart() == (expected, [], 0)
+    stats = rt._INSTRUMENT_AUTHORITY_LAST_STATS[str(build(0))]
+    assert (stats["hashed_files"], stats["hashed_bytes"], stats["bytes_read"]) == (0, 0, 0)
 
 
 @pytest.mark.parametrize("restarted", [True, False])
@@ -726,6 +728,8 @@ def _measure_point(data_dir: Path, stage: str, env: dict[str, str], *, keep_summ
 
     if keep_summary:
         _child(data_dir, "time", env)  # writes the summary the measured starts reuse
+        time.sleep(getattr(rt, "_INSTRUMENT_AUTHORITY_RACY_NS", 0) / 1e9)
+        _child(data_dir, "time", env)  # records the identities of files that were too new the first time
     timed = [run("time") for _ in range(repeats)]
     memory, profiled = run("memory"), run("profile")
     return {
