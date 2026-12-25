@@ -10,12 +10,14 @@ import json
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from services.source_ingestion.connectors import collector_bundle
 from services.source_ingestion.connectors.base import SourceEvidenceError
 from services.source_ingestion.connectors.collector_bundle import deferred_collector_acknowledgement
+from services.source_ingestion.market_data_storage import MarketDataStorageWriter
 from services.source_ingestion.tests.test_intraday_volume_basis import (
     COMPONENT_CATEGORIES,
     ODD_LOT_CASES,
@@ -193,7 +195,10 @@ def test_capped_pulls_deliver_every_listed_row_once_even_if_the_list_shrinks(tmp
         with deferred_collector_acknowledgement():
             result = adapter.pull(cursor=cursor, max_records=3)
         if result.records:
-            _ingest_records(adapter, root, result, f"components-{attempt}")
+            MarketDataStorageWriter(root).write_run(
+                result=SimpleNamespace(records=result.records,
+                                       run=SimpleNamespace(ingest_run_id=f"components-{attempt}")),
+                connector=adapter.connector())
         result.delivery.acknowledge()
         sizes.append(len(result.records))
         cursor = result.next_cursor
@@ -206,16 +211,6 @@ def test_capped_pulls_deliver_every_listed_row_once_even_if_the_list_shrinks(tmp
     stored = _stored(root)
     assert len(stored) == len(set(stored))
     assert set(_expected("0050", "2317", "2330")) <= set(stored)
-
-
-def _ingest_records(adapter, root, result, run):
-    from types import SimpleNamespace
-
-    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
-
-    MarketDataStorageWriter(root).write_run(
-        result=SimpleNamespace(records=result.records, run=SimpleNamespace(ingest_run_id=run)),
-        connector=adapter.connector())
 
 
 def test_list_is_capped_like_the_minute_capture(tmp_path, monkeypatch):
