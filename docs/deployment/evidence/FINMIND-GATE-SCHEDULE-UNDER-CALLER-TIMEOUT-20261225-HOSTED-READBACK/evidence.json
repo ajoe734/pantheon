@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "task_id": "FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225-DEV",
+  "original_task_id": "FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225",
+  "collected_by": "Claude",
+  "independent_reviewer": "Antigravity2",
+  "collected_at": "2026-12-25T14:15:29Z",
+  "window": {
+    "from": "2026-12-25T07:01:00Z",
+    "to": "2026-12-25T14:15:29Z",
+    "filter": "run created_at inside the window"
+  },
+  "method": "Read-only GitHub queries (run, job, log, artifact reads). Nothing was triggered or rerun, no host connection, no raw logs or credentials stored.",
+  "summary": "Four dev-tw-market-refresh runs in the window. None executed the three FinMind fundamentals profiles, so neither acceptance 3 nor 5 of the original task is proven on hosted. A schedule timeout was neither reproduced nor ruled out.",
+  "fix_commit": "9721fff70d9df07ea7d6091510b38d584038a08c",
+  "refresh_runs": [
+    {
+      "run_id": 51749042662,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/51749042662",
+      "run_attempt": 1,
+      "job_id": 159977439345,
+      "event": "workflow_dispatch",
+      "workflow_head_sha": "c8e8df276bfeb50d4e7e082bb1afd9c808d274f3",
+      "created_at": "2026-12-25T07:40:01Z",
+      "job_started_at": "2026-12-25T07:40:59Z",
+      "updated_at": "2026-12-25T08:11:03Z",
+      "conclusion": "failure",
+      "refresh_slot": "manual dispatch (no slot)",
+      "why_not_refreshed": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51746740630; all refresh steps skipped",
+      "artifacts": [],
+      "deployed_source_ingest_at_run_time": "unknown: deploy run 51746740630 was replacing the stack while this run waited (its payload 666e1be0 does not contain the fix)",
+      "contains_fix_commit": "unknown",
+      "fundamentals_profiles": {
+        "tw-finmind-monthly-revenue": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51746740630; all refresh steps skipped"
+        },
+        "tw-finmind-quarterly-statements": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51746740630; all refresh steps skipped"
+        },
+        "tw-finmind-valuation": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51746740630; all refresh steps skipped"
+        }
+      },
+      "gate_coverage": null,
+      "rotation_cursor": null,
+      "failed_to_prepare_bounded_source_refresh_dataset_seen": false
+    },
+    {
+      "run_id": 51773161089,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/51773161089",
+      "run_attempt": 1,
+      "job_id": 160055187261,
+      "event": "workflow_dispatch",
+      "workflow_head_sha": "5b480b47f671e5564801f9a756b6766972884f7a",
+      "created_at": "2026-12-25T10:50:01Z",
+      "job_started_at": "2026-12-25T10:55:02Z",
+      "updated_at": "2026-12-25T11:25:15Z",
+      "conclusion": "failure",
+      "refresh_slot": "manual dispatch (no slot)",
+      "why_not_refreshed": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51768161378; all refresh steps skipped",
+      "artifacts": [],
+      "deployed_source_ingest_at_run_time": "unknown: deploy run 51768161378 recreated source-ingest (10:53-10:55Z) while this run waited",
+      "contains_fix_commit": "unknown",
+      "fundamentals_profiles": {
+        "tw-finmind-monthly-revenue": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51768161378; all refresh steps skipped"
+        },
+        "tw-finmind-quarterly-statements": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51768161378; all refresh steps skipped"
+        },
+        "tw-finmind-valuation": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "lease_not_acquired: exit 75 after waiting 1800s for deploy run 51768161378; all refresh steps skipped"
+        }
+      },
+      "gate_coverage": null,
+      "rotation_cursor": null,
+      "failed_to_prepare_bounded_source_refresh_dataset_seen": false
+    },
+    {
+      "run_id": 51778071898,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/51778071898",
+      "run_attempt": 1,
+      "job_id": 160070864695,
+      "event": "workflow_dispatch",
+      "workflow_head_sha": "5b480b47f671e5564801f9a756b6766972884f7a",
+      "created_at": "2026-12-25T11:30:01Z",
+      "job_started_at": "2026-12-25T11:52:22Z",
+      "updated_at": "2026-12-25T11:53:01Z",
+      "conclusion": "success",
+      "refresh_slot": "broker_window",
+      "why_not_refreshed": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped",
+      "artifacts": [],
+      "deployed_source_ingest_at_run_time": "stack deployed by run 51768161378 from payload 0933f8b00e2c83678a467bf6c3373f4a747ea3f4",
+      "contains_fix_commit": true,
+      "fundamentals_profiles": {
+        "tw-finmind-monthly-revenue": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped"
+        },
+        "tw-finmind-quarterly-statements": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped"
+        },
+        "tw-finmind-valuation": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped"
+        }
+      },
+      "gate_coverage": null,
+      "rotation_cursor": null,
+      "failed_to_prepare_bounded_source_refresh_dataset_seen": false,
+      "note": "conclusion success does not mean any fundamentals refresh ran"
+    },
+    {
+      "run_id": 51792598469,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/51792598469",
+      "run_attempt": 1,
+      "job_id": 160117262720,
+      "event": "workflow_dispatch",
+      "workflow_head_sha": "214070b3baeadb434dd6f2ac09e01fa26b97b0b1",
+      "created_at": "2026-12-25T13:30:06Z",
+      "job_started_at": "2026-12-25T13:59:39Z",
+      "updated_at": "2026-12-25T14:00:21Z",
+      "conclusion": "success",
+      "refresh_slot": "broker_window",
+      "why_not_refreshed": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped",
+      "artifacts": [],
+      "deployed_source_ingest_at_run_time": "stack deployed by run 51768161378 from payload 0933f8b00e2c83678a467bf6c3373f4a747ea3f4; later deploy run 51788700436 failed at prior-artifact capture, before its deploy step",
+      "contains_fix_commit": true,
+      "fundamentals_profiles": {
+        "tw-finmind-monthly-revenue": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped"
+        },
+        "tw-finmind-quarterly-statements": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped"
+        },
+        "tw-finmind-valuation": {
+          "executed": false,
+          "schedule_timeout": "not_observable",
+          "passed": false,
+          "reason": "broker_window slot: fundamentals excluded by the workflow; broker pre-lease coverage check passed so lease and runtime were skipped"
+        }
+      },
+      "gate_coverage": null,
+      "rotation_cursor": null,
+      "failed_to_prepare_bounded_source_refresh_dataset_seen": false,
+      "note": "conclusion success does not mean any fundamentals refresh ran"
+    }
+  ],
+  "runs_outside_window": [
+    {
+      "run_id": 51741205747,
+      "created_at": "2026-12-25T06:40:01Z",
+      "updated_at": "2026-12-25T07:06:36Z",
+      "reason": "created before 07:01Z; not assessed"
+    }
+  ],
+  "cron_slots": {
+    "observed": "No schedule-event run created on 2026-12-25 was listed at collection time.",
+    "slots_that_would_run_fundamentals": [
+      "30 10 * * 1-5",
+      "30 12 * * 1-5"
+    ],
+    "cause": "unknown. On 2026-12-24 schedule-event runs were created between 14:45Z and 19:05Z, so a late run may still appear after this snapshot and must be read separately."
+  },
+  "deployment_records": {
+    "version_basis": "Deploy job TARGET_REF and the deployment posture backendSourceCommitSha (a BFF container readback), not the workflow head_sha, which differs from the payload. Source-ingest version is inferred from the same stack deploy; no source-ingest container readback exists in these records (the candidate receipt seals only operator-bff, agora-interaction-worker and loop-run-projector-scheduler).",
+    "runs": [
+      {
+        "run_id": 51731955435,
+        "payload_sha": "d72a1969b25d11306e80b85fe08bdf520cb54dc0",
+        "deploy_job_finished_at": "2026-12-25T06:21:00Z",
+        "conclusion": "success",
+        "contains_fix_commit": false
+      },
+      {
+        "run_id": 51746740630,
+        "payload_sha": "666e1be0daeb95918173db26a082b25cfbca544b",
+        "deploy_job_started_at": "2026-12-25T07:29:36Z",
+        "deploy_job_finished_at": "2026-12-25T08:29:28Z",
+        "conclusion": "success",
+        "acceptance_verdict": "failed",
+        "contains_fix_commit": false,
+        "note": "workflow head_sha is the fix commit itself, but the deployed payload is not"
+      },
+      {
+        "run_id": 51768161378,
+        "payload_sha": "0933f8b00e2c83678a467bf6c3373f4a747ea3f4",
+        "source_ingest_recreated_at": "2026-12-25T10:53:32Z",
+        "deploy_job_finished_at": "2026-12-25T11:16:44Z",
+        "conclusion": "success",
+        "acceptance_verdict": "passed",
+        "release_outcome": "accepted",
+        "contains_fix_commit": true
+      },
+      {
+        "run_id": 51788700436,
+        "workflow_head_sha": "fe24252998422a3f645263af9b26f3fa8718f5ff",
+        "deploy_job_finished_at": "2026-12-25T13:34:26Z",
+        "conclusion": "failure",
+        "failure": "lease verification GitHub API transport failure (exit 75) during prior-artifact capture; deploy step not reached"
+      }
+    ],
+    "ancestry_check": "git merge-base --is-ancestor <fix_commit> <payload_sha>"
+  },
+  "original_acceptance": {
+    "3": {
+      "text": "At hosted scale the schedule call answers within 20 seconds while a refresh is running and the caller timeout is unchanged",
+      "status": "not_proven",
+      "proven": [
+        "A payload containing the fix (0933f8b0) was deployed, deploy job finished 2026-12-25T11:16:44Z."
+      ],
+      "not_proven": [
+        "No schedule call by the three fundamentals profiles was observed, so no hosted response time exists.",
+        "Behaviour while a refresh is running was not exercised.",
+        "Hosted phase times from scripts/measure_active_universe_schedule.py and memory headroom are outside this task and were not measured.",
+        "Caller timeout being unchanged was not checked by this task."
+      ]
+    },
+    "5": {
+      "text": "After deploy one Taiwan refresh runs the three fundamentals profiles without a schedule timeout and the coordinator reads gate_coverage and the rotation cursor on hosted",
+      "status": "not_proven",
+      "proven": [
+        "The deploy precondition is met from 2026-12-25T11:16:44Z (inferred source-ingest version)."
+      ],
+      "not_proven": [
+        "No Taiwan refresh ran the three fundamentals profiles.",
+        "Absence of a schedule timeout: not observable without execution.",
+        "gate_coverage actual value: missing.",
+        "Rotation cursor actual value: missing."
+      ]
+    }
+  },
+  "missing_items": {
+    "gate_coverage": {
+      "value": null,
+      "existing_read_interface": "POST /api/source-ingest/active-universe/plan (connector_updates[].gate_coverage). It recomputes from the supplied members and the current cursor at read time; it is not a record of a past run's value."
+    },
+    "rotation_cursor": {
+      "value": null,
+      "existing_read_interface": "GET /api/source-ingest/watermarks/{connector_id} for each of the three fundamentals connectors (services/source_ingestion/routers/ingest_operations.py)."
+    }
+  },
+  "resume": {
+    "original_task": "FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225 (hosted track, waiting_for Human/Ops)",
+    "next": "Coordinator: read a refresh run that executes the three fundamentals profiles on a payload containing the fix (a non-broker, non-07:00/08:00Z slot), then read gate_coverage and the rotation cursor. Hosted measurement and memory headroom remain with the original task. This task records no hosted milestone."
+  },
+  "manifest_sync_required": false
+}
