@@ -37,6 +37,12 @@ TEST_PERSONAS = "/bff/management/persona-fleet?data_scope=test&page_size=200"
 PAPER_RESULTS = "/bff/strategies/{strategy_id}/paper-results"
 MAX_PAGES = 30
 DEAD_LETTER = {"dead_letter", "execution_failed"}
+PAPER_SECTION_SURFACES = {
+    "account": ("paper_ledger_facts", "paper_runtime_summary"),
+    "fills": ("paper_account_history",),
+    "costs": ("paper_account_history",),
+    "equity": ("paper_equity_series", "paper_runtime_summary"),
+}
 
 
 def _rows(body):
@@ -66,6 +72,25 @@ def _strategy_rows_and_meta(fetch):
     return rows, first_meta or {}
 
 
+def _section_surface_detail(surfaces, section):
+    if not isinstance(surfaces, dict):
+        return "reason_not_reported"
+    fallback_status = ""
+    for idx, name in enumerate(PAPER_SECTION_SURFACES.get(section, ())):
+        surface = surfaces.get(name)
+        if not isinstance(surface, dict):
+            continue
+        status = str(surface.get("status") or "").strip()
+        if idx > 0 and status == "ok":
+            continue
+        reason = str(surface.get("reason") or "").strip()
+        if reason:
+            return f"{status}:{reason}" if status else reason
+        if not fallback_status and status:
+            fallback_status = status
+    return f"{fallback_status}:reason_not_reported" if fallback_status else "reason_not_reported"
+
+
 def _paper_results_failures(fetch, rows):
     """One lazy read per running strategy; an unavailable section is a failure, never an empty success."""
     failures = []
@@ -85,12 +110,14 @@ def _paper_results_failures(fetch, rows):
             # A running strategy with no admitted binding is a discrepancy, never a skip.
             failures.append(f"paper_results_{data.get('reason') or 'empty'}:{sid}:totalTrades={row.get('totalTrades')}")
             continue
-        eq_surface = ((body.get("meta") or {}).get("surfaces") or {}).get("paper_equity_series")
+        surfaces = _meta(body).get("surfaces")
+        eq_surface = surfaces.get("paper_equity_series") if isinstance(surfaces, dict) else None
         if isinstance(eq_surface, dict) and eq_surface.get("status") != "ok" and data.get("equity") is not None:
             failures.append(f"paper_results_equity_surface_unavailable:{sid}:{eq_surface.get('reason')}")
         for section in ("account", "fills", "costs", "equity"):
             if data.get(section) is None:
-                failures.append(f"paper_results_section_unavailable:{sid}:{section}")
+                detail = _section_surface_detail(surfaces, section)
+                failures.append(f"paper_results_section_unavailable:{sid}:{section}:{detail}")
         costs = data.get("costs") if isinstance(data.get("costs"), dict) else None
         if costs is not None and costs.get("matches_ledger") is not True:
             failures.append(f"paper_results_ledger_mismatch:{sid}")
