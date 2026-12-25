@@ -4,7 +4,7 @@
   "owner": "Claude",
   "reviewer": "Antigravity2",
   "parent_task": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225",
-  "base_sha": "d72a1969b25d11306e80b85fe08bdf520cb54dc0",
+  "base_sha": "9bf297ca7d6d05b243428c08959d0255153b450a",
   "code_commit": "090a8cf7e0bf6b7dfc185742c787e682553dc0c7",
   "scope": "test only; no transport or deploy script change; no VM, SSH or hosted access",
   "manifest_sync_required": false,
@@ -32,7 +32,13 @@
       "extra stderr line before the size line: fails",
       "size line with trailing non-numeric text: fails",
       "two size lines: fails"
-    ]
+    ],
+    "final_run_after_merging_dev": {
+      "tested_head": "1bfa7e3b99244cd8e5f7bd1b59c08d4073957c64 (dev 9bf297ca7d merged)",
+      "dev_plus_this_change": "450 passed, 2 skipped, exit 0",
+      "pr_9280_d7b4e4164f_merged_with_that_head": "450 passed, 2 skipped, exit 0",
+      "note": "the bases entries below record the earlier run on dev d72a1969b2; negative checks were run there"
+    }
   },
   "resume_point": "after this merges, the parent owner (Claude2) includes scripts/test_dev_environment_lease_deploy_contract.py with blocker-cleared evidence, syncs dev, updates parent evidence and re-hands off PR #9280 to Antigravity2",
   "hosted_acceptance": "not part of this task; stays with the parent task"
