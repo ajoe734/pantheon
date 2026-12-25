@@ -234,6 +234,117 @@ def test_warm_instrument_authority_readback_cold_restart_and_changed_file(tmp_pa
     assert _authority(rt.SourceIngestionRuntime(data_dir=tmp_path)) == {**expected, "1000": ("1000.TPEX", "1000.TWSE")}
 
 
+# --- unchanged run files are not read again (SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-4) -------------
+
+
+@pytest.fixture
+def run_file_store(tmp_path, monkeypatch):
+    """A run-file store with a persisted summary, and a restart that reports which run files were hashed or decoded."""
+    from services.source_ingestion import daily_bars_store as bars
+
+    _forget_process_caches(monkeypatch)
+    # Freshly written test files would otherwise still count as possibly being written to.
+    monkeypatch.setattr(rt, "_INSTRUMENT_AUTHORITY_RACY_NS", 20_000_000, raising=False)
+    root = tmp_path / "market_data_store"
+    summary = tmp_path / "instrument_authority_summary.json"
+    hashed: list[str] = []
+    real_hash = bars.file_sha256
+
+    def counting_hash(path):
+        hashed.append(Path(path).name)
+        return real_hash(path)
+
+    monkeypatch.setattr(bars, "file_sha256", counting_hash)
+
+    def build(dates: int) -> Path:
+        _write_run_files(tmp_path, dates=dates, files_per_date=2, rows=4, tickers=4)
+        time.sleep(0.05)
+        return root
+
+    def restart() -> tuple[dict, list[str], int]:
+        _forget_process_caches(monkeypatch)
+        rt.register_instrument_authority_summary(root, summary)
+        hashed.clear()
+        before = rt._INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"]
+        result = rt._cached_stored_instrument_authority(root)
+        return result, list(hashed), rt._INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] - before
+
+    yield build, restart, summary
+    rt.register_instrument_authority_summary(root, None)
+
+
+def _first_run_file(root: Path) -> Path:
+    return root / "normalized" / "tw_price_daily" / "date=2025-01-01" / "ingest-0000-0.jsonl"
+
+
+@pytest.mark.parametrize("dates", [3, 12])
+def test_restart_with_a_complete_summary_reads_no_run_file(run_file_store, dates):
+    build, restart, _ = run_file_store
+    build(dates)
+    expected, _, decoded = restart()
+    assert decoded == 2 * dates
+
+    assert restart() == (expected, [], 0)
+
+
+@pytest.mark.parametrize("restarted", [True, False])
+def test_same_size_rewrite_with_restored_mtime_is_rescanned(run_file_store, restarted):
+    build, restart, _ = run_file_store
+    root = build(2)
+    expected, _, _ = restart()
+    changed = _first_run_file(root)
+    stat = changed.stat()
+    content = changed.read_bytes()
+    changed.write_bytes(content.replace(b"1000.TWSE", b"9999.TWSE"))
+    os.utime(changed, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    after = changed.stat()
+    assert (after.st_size, after.st_mtime_ns, after.st_ino) == (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+
+    result = restart()[0] if restarted else rt._cached_stored_instrument_authority(root)
+
+    assert result == {**expected, "9999": ("9999.TWSE",)}
+
+
+def test_a_new_file_identity_with_the_same_content_is_hashed_once_and_not_decoded(run_file_store):
+    build, restart, _ = run_file_store
+    root = build(3)
+    expected, _, _ = restart()
+    touched = _first_run_file(root)
+    os.utime(touched, ns=(1_000_000_000, 1_000_000_000))
+    time.sleep(0.05)
+
+    assert restart() == (expected, [touched.name], 0)
+    assert restart() == (expected, [], 0)
+
+
+def test_a_just_written_file_is_not_trusted_by_identity(run_file_store, monkeypatch):
+    """A write in the same timestamp tick would leave the identity unchanged, so it is not recorded yet."""
+    build, restart, _ = run_file_store
+    build(1)
+    monkeypatch.setattr(rt, "_INSTRUMENT_AUTHORITY_RACY_NS", 3600 * 10**9, raising=False)
+    expected, _, _ = restart()
+
+    result, hashed, decoded = restart()
+
+    assert (result, len(hashed), decoded) == (expected, 2, 0)
+
+
+def test_a_v2_summary_is_upgraded_by_hashing_once_without_decoding(run_file_store):
+    build, restart, summary = run_file_store
+    build(3)
+    expected, _, _ = restart()
+    document = json.loads(summary.read_text(encoding="utf-8"))
+    document["schema_version"] = "source_ingest_instrument_authority_summary.v2"
+    for entry in document["dates"].values():
+        entry["files"] = [f[:3] for f in entry["files"]]
+    summary.write_text(json.dumps(document), encoding="utf-8")
+
+    result, hashed, decoded = restart()
+
+    assert (result, len(hashed), decoded) == (expected, 6, 0)
+    assert restart() == (expected, [], 0)
+
+
 def test_readyz_is_503_until_the_controller_warm_up_succeeds(tmp_path):
     runtime = rt.SourceIngestionRuntime(data_dir=tmp_path)
     client = _client(runtime)

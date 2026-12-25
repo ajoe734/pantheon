@@ -418,13 +418,26 @@ class _StatCachedConnectorScheduleStore(JsonlConnectorScheduleStore):
 _INSTRUMENT_AUTHORITY_LOCK = threading.RLock()
 _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX = 16384
 _RunPairs = tuple[tuple[str, str], ...]
-_INSTRUMENT_AUTHORITY_FILE_CACHE: dict[tuple[str, int, int, int], tuple[_RunPairs, str]] = {}
+_INSTRUMENT_AUTHORITY_FILE_CACHE: dict[tuple[str, int, int, int, int], tuple[_RunPairs, str]] = {}
 _INSTRUMENT_AUTHORITY_ROOT_CACHE: dict[tuple[str, bool], tuple[Any, dict[str, tuple[str, ...]]]] = {}
-_RunSignature = tuple[str, int, str]  # relative name, byte count, SHA-256
-# Keep stat hints process-local. Only content signatures reach the persisted summary.
-_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE: dict[
-    tuple[str, str], tuple[tuple[tuple[str, int, int, int], ...], tuple[_RunSignature, ...]]
-] = {}
+# relative name, byte count, SHA-256, then mtime_ns, ctime_ns, inode when the identity is trusted
+_RunSignature = tuple[Any, ...]
+# Unused since the summary records file identities itself; the name stays because
+# tests/test_cold_start_stage_bounds.py clears it.
+_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE: dict[Any, Any] = {}
+# A file changed this recently may be changed again within the same filesystem timestamp tick, leaving its identity
+# as it was.  Its identity is not trusted yet: the content is read again until the last change is this old.
+_INSTRUMENT_AUTHORITY_RACY_NS = 2_000_000_000
+
+
+def _run_file_signature(path: Path) -> tuple[str, int, int, int, int]:
+    """``(path, inode, mtime_ns, size, ctime_ns)``.  ctime cannot be set back, unlike mtime."""
+    st = path.stat()
+    return (str(path), st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+
+
+def _run_file_is_settled(signature: tuple[str, int, int, int, int]) -> bool:
+    return time.time_ns() - signature[4] >= _INSTRUMENT_AUTHORITY_RACY_NS
 
 
 def _scan_run_file_symbols(path: Path) -> tuple[tuple[str, str], ...]:
@@ -450,17 +463,17 @@ class _DigestReader(io.RawIOBase):
 def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
     """Return symbols and the digest from the same read. Partial reads have no digest."""
     try:
-        st = path.stat()
+        cache_key = _run_file_signature(path)
     except OSError:
         return (), None
-    cache_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+    settled = _run_file_is_settled(cache_key)
     with _INSTRUMENT_AUTHORITY_LOCK:
         cached = _INSTRUMENT_AUTHORITY_FILE_CACHE.get(cache_key)
         if cached is not None:
             return cached
     pairs: set[tuple[str, str]] = set()
     _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] += 1
-    _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] += st.st_size
+    _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] += cache_key[3]
     try:
         with ExitStack() as stack:
             raw = stack.enter_context(path.open("rb"))
@@ -479,6 +492,8 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
     except (OSError, ValueError, EOFError):
         return (), None
     result = tuple(sorted(pairs)), reader.digest.hexdigest()
+    if not settled:
+        return result
     with _INSTRUMENT_AUTHORITY_LOCK:
         if len(_INSTRUMENT_AUTHORITY_FILE_CACHE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
             _INSTRUMENT_AUTHORITY_FILE_CACHE.clear()
@@ -489,7 +504,8 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
 # Process-lifetime count of run files (and bytes) decoded by the authority scan. The streaming
 # content checks of normalized files without a dataset manifest do not decode JSON.
 _INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0}
-_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v2"
+_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v3"
+_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA_V2 = "source_ingest_instrument_authority_summary.v2"
 _INSTRUMENT_AUTHORITY_SUMMARY_PATHS: dict[str, Path] = {}
 _INSTRUMENT_AUTHORITY_SUMMARIES: dict[str, "_InstrumentAuthoritySummary"] = {}
 _INSTRUMENT_AUTHORITY_LAST_STATS: dict[str, dict[str, Any]] = {}
@@ -524,14 +540,16 @@ def _is_nonneg_int(value: Any) -> bool:
 class _InstrumentAuthoritySummary:
     """Bounded persisted summary of the run-file instrument authority scan (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
 
-    One entry per ``normalized/<dataset>/date=*`` directory the scan had to read: the directory's run-file
-    signatures ``(name, size, SHA-256)`` and the canonical symbols found in it, as indices into one shared
-    symbol table.  A cold start reuses an entry only when the directory's files are exactly the recorded ones, so
-    only changed directories require JSON decoding after the streaming hash pass; the result is the same union a
-    full read gives.  Missing, unreadable, corrupt or foreign summaries fall back to the full read and log why.
+    One entry per ``normalized/<dataset>/date=*`` directory the scan had to read: one record per run file
+    ``(name, size, SHA-256[, mtime_ns, ctime_ns, inode])`` and the canonical symbols found in the directory, as
+    indices into one shared symbol table.  A file whose size, mtime, ctime and inode are the recorded ones keeps its
+    recorded hash without being read; any other file is hashed again.  A cold start reuses an entry only when the
+    directory's names, sizes and hashes are exactly the recorded ones, so only changed directories require JSON
+    decoding; the result is the same union a full read gives.  The last three fields are absent for a file that was
+    still recently changed when recorded (and in v2 summaries), which is then hashed again.  Missing, unreadable, corrupt or foreign summaries fall back to the full read and log why.
     Cadence: rewritten atomically (temp file + rename) after a scan that read at least one directory or saw one
-    disappear.  Cap: one entry per date directory present in the store; directories that are gone are dropped on
-    the next write.  Size: about 5 bytes per (date, symbol) plus about 100 bytes per run file.
+    disappear, or recorded a new file identity.  Cap: one entry per date directory present in the store; directories that are gone are dropped on
+    the next write.  Size: about 5 bytes per (date, symbol) plus about 160 bytes per run file.
     """
 
     def __init__(self, root: str, path: Path) -> None:
@@ -556,7 +574,9 @@ class _InstrumentAuthoritySummary:
             return summary
         try:
             doc = json.loads(raw)
-            if not isinstance(doc, dict) or doc.get("schema_version") != _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA:
+            # v2 records carry no file identity; they are hashed once and rewritten as v3 without decoding.
+            accepted = (_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA, _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA_V2)
+            if not isinstance(doc, dict) or doc.get("schema_version") not in accepted:
                 raise ValueError("schema_version")
             if doc.get("root", root) != root:
                 raise ValueError("root")
@@ -573,10 +593,11 @@ class _InstrumentAuthoritySummary:
                 raw_files, raw_indices = entry["files"], entry["symbols"]
                 if not isinstance(raw_files, list) or not all(
                     isinstance(f, list)
-                    and len(f) == 3
+                    and len(f) in (3, 6)
                     and isinstance(f[0], str)
                     and _is_nonneg_int(f[1])
                     and isinstance(f[2], str) and re.fullmatch("[a-f0-9]{64}", f[2])
+                    and all(_is_nonneg_int(value) for value in f[3:])
                     for f in raw_files
                 ):
                     raise ValueError("files")
@@ -586,7 +607,7 @@ class _InstrumentAuthoritySummary:
                     _is_nonneg_int(i) and i < len(symbols) for i in raw_indices
                 ):
                     raise ValueError("symbols")
-                files = tuple((f[0], f[1], f[2]) for f in raw_files)
+                files = tuple(tuple(f) for f in raw_files)
                 dates[name] = (files, frozenset(symbols[i] for i in raw_indices))
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
@@ -608,9 +629,14 @@ class _InstrumentAuthoritySummary:
             }
         )
 
+    def recorded_files(self, name: str) -> dict[str, tuple[Any, ...]]:
+        entry = self.dates.get(name)
+        return {f[0]: f for f in entry[0]} if entry is not None else {}
+
     def lookup(self, name: str, files: tuple[_RunSignature, ...]) -> frozenset[str] | None:
+        """The symbols of ``name`` when its names, sizes and hashes are the recorded ones."""
         hit = self.dates.get(name)
-        if hit is not None and hit[0] == files:
+        if hit is not None and tuple(f[:3] for f in hit[0]) == tuple(f[:3] for f in files):
             return hit[1]
         return None
 
@@ -696,10 +722,10 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
         dir_files = []
         for path in sorted(directory.glob("*.jsonl*")):
             try:
-                st = path.stat()
+                signature = _run_file_signature(path)
             except OSError:
                 continue
-            dir_files.append((path, (str(path), st.st_ino, st.st_mtime_ns, st.st_size)))
+            dir_files.append((path, signature))
         if dir_files:
             scan_dirs.append((directory.name, dir_files))
 
@@ -735,50 +761,61 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
     return res_run
 
 
+def _run_file_record(
+    path: Path, signature: tuple[str, int, int, int, int], digest: str, settled: bool
+) -> tuple[Any, ...]:
+    """The summary record of ``path``.  Identity is kept only if the file did not change around the read."""
+    _, inode, mtime_ns, size, ctime_ns = signature
+    try:
+        trusted = settled and _run_file_signature(path) == signature
+    except OSError:
+        trusted = False
+    return (path.name, size, digest, mtime_ns, ctime_ns, inode) if trusted else (path.name, size, digest)
+
+
 def _scan_dirs_with_summary(
-    scan_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int]]]]],
+    scan_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int, int]]]]],
     summary: "_InstrumentAuthoritySummary | None",
     found_run: dict[str, set[str]],
 ) -> int:
-    """Verify a saved date by hash. A new date is hashed during the symbol scan."""
+    """Read only run files whose identity is not the recorded one.  A new date is hashed during the symbol scan."""
     from .daily_bars_store import file_sha256
 
     summary_hits = 0
     for name, dir_files in scan_dirs:
-        hints = tuple(sig for _, sig in dir_files)
         canonicals = None
-        persisted_files = None
         if summary is not None and name in summary.dates:
-            with _INSTRUMENT_AUTHORITY_LOCK:
-                previous = _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.get((summary.root, name))
-            if previous and previous[0] == hints:
-                persisted_files = previous[1]
-            else:
-                try:
-                    persisted_files = tuple((p.name, sig[3], file_sha256(p)) for p, sig in dir_files)
-                except OSError:
-                    pass
-            if persisted_files:
-                canonicals = summary.lookup(name, persisted_files)
+            recorded = summary.recorded_files(name)
+            records = []
+            try:
+                for p, signature in dir_files:
+                    _, inode, mtime_ns, size, ctime_ns = signature
+                    known = recorded.get(p.name)
+                    if known and known[1] == size and known[3:] == (mtime_ns, ctime_ns, inode):
+                        records.append(known)
+                    else:
+                        settled = _run_file_is_settled(signature)
+                        records.append(_run_file_record(p, signature, file_sha256(p), settled))
+            except OSError:
+                pass
+            if len(records) == len(dir_files):
+                canonicals = summary.lookup(name, tuple(records))
+                if canonicals is not None:
+                    summary.put(name, tuple(records), canonicals)  # keeps newly confirmed identities
         if canonicals is not None:
             summary_hits += 1
         else:
             found: set[str] = set()
-            signatures = []
-            for p, sig in dir_files:
+            records = []
+            for p, signature in dir_files:
+                settled = _run_file_is_settled(signature)
                 pairs, digest = _scan_run_file_symbols_checked(p)
                 if digest is not None:
-                    signatures.append((p.name, sig[3], digest))
+                    records.append(_run_file_record(p, signature, digest, settled))
                 found.update(canonical for _, canonical in pairs)
             canonicals = frozenset(found)
-            persisted_files = tuple(signatures) if len(signatures) == len(dir_files) else None
-            if summary and persisted_files:
-                summary.put(name, persisted_files, canonicals)
-        if summary and persisted_files:
-            with _INSTRUMENT_AUTHORITY_LOCK:
-                if len(_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
-                    _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.clear()
-                _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE[(summary.root, name)] = (hints, persisted_files)
+            if summary and records and len(records) == len(dir_files):
+                summary.put(name, tuple(records), canonicals)
         for canonical in canonicals:
             found_run.setdefault(canonical.rsplit(".", 1)[0], set()).add(canonical)
     return summary_hits
