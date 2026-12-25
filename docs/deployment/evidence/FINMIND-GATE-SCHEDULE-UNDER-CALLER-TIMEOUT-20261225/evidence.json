@@ -6,7 +6,7 @@
   "review_independence": "Antigravity2 (Antigravity family) -> Claude (Claude family)",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "354154a9963df6bb692d4c46d3564aa0c6db52a2",
+  "base_commit": "2d461250ecdfa4accf5dc8d277ba98c1303a86b5",
   "anchor_commit": "2427717efb982b481bd0e19721bd08d14e2bf66d",
   "hosted_writes": false,
   "caller_timeout_unchanged": true,
@@ -63,7 +63,16 @@
       "authoritative_reconcile_lock_wait_ms",
       "source_execution_lock_wait_ms",
       "enqueue_ms"
-    ]
+    ],
+    "phase_timing_log_event": {
+      "event": "active_universe_schedule",
+      "stream": "stderr",
+      "format": "json_line",
+      "flush": true,
+      "outcomes": ["ok", "lock_timeout", "error"],
+      "includes_fanout_rules_ms": true,
+      "reason": "Emits directly to sys.stderr (matching StartupClock._write) so container logs capture every schedule request at default uvicorn LOGGING_CONFIG, where root handlers are [] and logger effective level is WARNING (logger.info is suppressed)."
+    }
   },
   "stage_2_fix_summary": {
     "handler_budget_seconds": 20.0,
@@ -216,7 +225,7 @@
     "deterministic_lock_behaviors": {
       "source_execution_lock_held": "All 3 fundamentals profiles (tw-finmind-monthly-revenue, tw-finmind-quarterly-statements, tw-finmind-valuation) plus duplicate monthly enqueue return HTTP 200 enqueue_status=enqueued with source_execution_lock_wait_ms=0.0, zero acquire calls on source_execution_lock, deduped frontier_id, and 3 queued items claimable once the lock releases.",
       "authoritative_reconcile_lock_held_over_2s_within_budget": "A 2.2 s hold on authoritative_reconcile_lock under the default 20 s handler budget waits and returns HTTP 200 enqueue_status=enqueued with lock_timed_out=false, authoritative_reconcile_lock_wait_ms>=2000.0, and lock_timeout_seconds>2.0.",
-      "authoritative_reconcile_lock_held_past_budget": "A hold exceeding the remaining handler budget (0.25 s in test) returns HTTP 503 enqueue_status=lock_timeout with detail.lock=authoritative_reconcile_lock, enqueued=[], zero frontier writes, and warning log outcome=lock_timeout."
+      "authoritative_reconcile_lock_held_past_budget": "A hold exceeding the remaining handler budget (0.25 s in test) returns HTTP 503 enqueue_status=lock_timeout with detail.lock=authoritative_reconcile_lock, enqueued=[], zero frontier writes, and stderr JSON event outcome=lock_timeout with fanout_rules_ms."
     }
   },
   "pending_coordinator_hosted_acceptance": [
@@ -225,7 +234,8 @@
   ],
   "verification": {
     "status": "passed",
-    "focused_suites": "83 passed (81 passed in 266.87s initial batch of scripts/test_measure_active_universe_schedule.py, services/source_ingestion/tests/test_active_universe.py, services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py, services/source_ingestion/tests/test_finmind_fundamentals_freshness.py, services/source_ingestion/tests/test_market_data_foundation.py; then 2 fixed new lock tests passed in 26.98s after registering tw-finmind-valuation in the exec-lock test and starting the 2.2s reconcile-lock hold timer on acquire() entry)",
+    "stderr_json_log_retest": "56 passed, 3 warnings in 388.00s (services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py services/source_ingestion/tests/test_active_universe.py scripts/test_measure_active_universe_schedule.py, including default uvicorn LOGGING_CONFIG subprocess test asserting root handlers == [], INFO disabled, and 2 active_universe_schedule JSON stderr events with fanout_rules_ms)",
+    "prior_focused_suites": "83 passed (81 passed in 266.87s initial batch of scripts/test_measure_active_universe_schedule.py, services/source_ingestion/tests/test_active_universe.py, services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py, services/source_ingestion/tests/test_finmind_fundamentals_freshness.py, services/source_ingestion/tests/test_market_data_foundation.py; then 2 fixed new lock tests passed in 26.98s after registering tw-finmind-valuation in the exec-lock test and starting the 2.2s reconcile-lock hold timer on acquire() entry)",
     "scheduled_connector_and_controller_worker": "111 passed, 1 skipped, 238 deselected in 262.36s (services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_controller_worker.py -k \"schedule or lock\")",
     "deploy_and_tw_refresh_schedule_tests": "30 passed, 651 deselected in 63.13s (scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -k \"schedule\")",
     "static_guards": "py_compile ok; test wall-clock check: ok; test inventory ok; git diff --check origin/dev clean"

@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-import logging
+import json
+import sys
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -44,12 +45,20 @@ if TYPE_CHECKING:
 
 _DEFAULT_FINANCIAL_CATALOG_FN = financial_data_source_catalog_payload
 _CACHED_FINANCIAL_CATALOG: dict[str, Any] | None = None
-logger = logging.getLogger(__name__)
+ACTIVE_UNIVERSE_SCHEDULE_EVENT: str = "active_universe_schedule"
 # Total handler budget stays 10 s under the 30 s caller timeout.
 # Reserve at least 2 s from ranking so lock+enqueue always keeps headroom, while lock
 # acquisition itself waits up to the full remaining handler budget (never capped at 2 s).
 ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS: float = 20.0
 ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS: float = 2.0
+
+
+def _emit_schedule_phase_timing_event(payload: Mapping[str, Any]) -> None:
+    """Write one JSON line to stderr so container logs capture it at default uvicorn config."""
+    try:
+        print(json.dumps(dict(payload), sort_keys=True, default=str), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def _get_financial_catalog() -> dict[str, Any]:
@@ -287,33 +296,18 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
             job_count: int = 0,
             enqueued_count: int = 0,
         ) -> None:
-            log_fn = logger.warning if outcome == "lock_timeout" else logger.info
-            log_fn(
-                "active_universe_schedule outcome=%s run_date=%s enqueue=%s connectors=%s "
-                "rule_count=%d job_count=%d enqueued_count=%d total_ms=%.3f watermarks_ms=%.3f "
-                "fanout_ms=%.3f gate_ranking_ms=%.3f ranking_cache_state=%s ranking_status=%s "
-                "plan_ms=%.3f reconcile_lock_wait_ms=%.3f source_execution_lock_wait_ms=%.3f "
-                "lock_wait_ms=%.3f lock_timed_out=%s timed_out_lock=%s enqueue_ms=%.3f",
-                outcome,
-                request.run_date,
-                request.enqueue,
-                ",".join(requested_connectors) if requested_connectors else "default",
-                len(rules),
-                job_count,
-                enqueued_count,
-                float(phase_timing["total_ms"]),
-                float(phase_timing["watermarks_ms"]),
-                float(phase_timing["fanout_ms"]),
-                float(phase_timing["gate_ranking_ms"]),
-                phase_timing["ranking_cache_state"],
-                phase_timing["ranking_status"],
-                float(phase_timing["plan_ms"]),
-                float(phase_timing["authoritative_reconcile_lock_wait_ms"]),
-                float(phase_timing["source_execution_lock_wait_ms"]),
-                float(phase_timing["lock_wait_ms"]),
-                phase_timing["lock_timed_out"],
-                phase_timing["timed_out_lock"],
-                float(phase_timing["enqueue_ms"]),
+            _emit_schedule_phase_timing_event(
+                {
+                    "event": ACTIVE_UNIVERSE_SCHEDULE_EVENT,
+                    "outcome": outcome,
+                    "run_date": request.run_date,
+                    "enqueue": request.enqueue,
+                    "connectors": list(requested_connectors),
+                    "rule_count": len(rules),
+                    "job_count": job_count,
+                    "enqueued_count": enqueued_count,
+                    **dict(phase_timing),
+                }
             )
 
         def _lock_timeout_response(lock_name: str, wait_budget: float) -> JSONResponse:
