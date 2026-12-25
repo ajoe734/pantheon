@@ -6,6 +6,7 @@ import time
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from datetime import datetime, timezone, timedelta
@@ -18,12 +19,56 @@ COMPOSE_PATH = ROOT / "docker-compose.yml"
 DEPLOY_SCRIPT = ROOT / "scripts" / "deploy_nonprod_vm.sh"
 
 MIN_POSTGRES_SHM_BYTES = 256 * 1024 * 1024  # 256MB floor
-# 8 KiB below the 512 KiB transport/read limits that reject a larger script.
-MAX_DEPLOY_SCRIPT_BYTES = 504 * 1024
+MIN_SIZE_HEADROOM_BYTES = 8 * 1024
+# Room for the exported command prefix, whose values are only known at run time.
+# The transport's "remote script bytes=" log line shows the real total. Built
+# locally with 512 B per credential-like value and 96 B per other value, the
+# root/bff prefix is about 35 KB.
+TRANSPORT_PREFIX_ALLOWANCE_BYTES = 48 * 1024
 
 
-def test_deploy_script_keeps_size_headroom() -> None:
-    assert DEPLOY_SCRIPT.stat().st_size <= MAX_DEPLOY_SCRIPT_BYTES
+def _materialized_remote_script_bytes(tmp_path: Path, export_prefix: str) -> int:
+    """Run ssh_bash's own writer on its own REMOTE heredoc body."""
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    writer = source.split(
+        'PANTHEON_DEV_TRANSPORT_EXPORT_PREFIX="${command_prefix% bash -s}" python3 -c \'\n', 1
+    )[1].split('\n\' "${remote_script}"', 1)[0]
+    body = source.split("\n  run_remote_payload <<'REMOTE'\n", 1)[1].split("\nREMOTE\n", 1)[0] + "\n"
+    target = tmp_path / "remote.sh"
+    subprocess.run(
+        [sys.executable, "-c", writer, str(target)], input=body.encode("utf-8"), check=True,
+        env={**os.environ, "PANTHEON_DEV_TRANSPORT_EXPORT_PREFIX": export_prefix}, timeout=20,
+    )
+    return target.stat().st_size
+
+
+def test_deploy_script_keeps_size_headroom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Both size bounds the deploy script is under; neither is its total length."""
+    from scripts import dev_remote_guarded_exec as sender
+    from scripts import dev_remote_watchdog as watchdog
+    from scripts import fetch_dev_artifact_evidence as restore
+
+    assert sender.MAX_SCRIPT_BYTES == watchdog.MAX_SCRIPT_BYTES, "transport limits differ"
+    caps = dict(restore.RESTORE_FUNCTION_CAPS)
+    # Measure without the cap so an oversized function is still reported by size.
+    monkeypatch.setattr(restore, "RESTORE_FUNCTION_CAPS", dict.fromkeys(caps, 1 << 30))
+    bounds = {
+        f"restore {name}": (len(restore._extract_shell_function(DEPLOY_SCRIPT, name).encode("utf-8")), cap)
+        for name, cap in caps.items()
+    }
+    fixed = _materialized_remote_script_bytes(tmp_path, "")
+    bounds[f"transport fixed={fixed} + prefix allowance={TRANSPORT_PREFIX_ALLOWANCE_BYTES}"] = (
+        fixed + TRANSPORT_PREFIX_ALLOWANCE_BYTES, sender.MAX_SCRIPT_BYTES)
+    report = "\n".join(
+        f"[size-headroom] {label}: bytes={size} limit={limit} left={limit - size}"
+        for label, (size, limit) in bounds.items()
+    )
+    with capsys.disabled():
+        print("\n" + report)
+    assert all(limit - size >= MIN_SIZE_HEADROOM_BYTES for size, limit in bounds.values()), (
+        f"each bound needs {MIN_SIZE_HEADROOM_BYTES} bytes of headroom\n{report}")
 
 
 @pytest.mark.parametrize("failure,monitoring_bytes", [
