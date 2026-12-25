@@ -909,7 +909,18 @@ class TestMainRoutes(unittest.TestCase):
         self.assertGreaterEqual(list_resp.get_json()["count"], 1)
 
     def test_runtime_summary_include_pool_equity_history_and_unknown_include(self):
-        base = "/api/telemetry/runtime-summaries/lean-worker-1"
+        # create the summary read below, so the test does not depend on another test's ingest
+        ingested = self.client.post(
+            "/api/telemetry/ingest",
+            json=_make_event(
+                binding_id=_KNOWN_BINDING_ID,
+                event_id="route-pool-equity-include-heartbeat-001",
+                event_type="heartbeat",
+                metrics={"heartbeat": 1},
+            ),
+        )
+        self.assertEqual(ingested.status_code, 202)
+        base ="/api/telemetry/runtime-summaries/lean-worker-1"
         default = self.client.get(base)
         self.assertEqual(default.status_code, 200)
         self.assertNotIn("pool_equity_history", default.get_json())
