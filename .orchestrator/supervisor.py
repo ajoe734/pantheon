@@ -12282,7 +12282,8 @@ def reconcile_unavailable_approved_closeouts(
                     raise ValueError("no available owner outside the reviewer's model family")
                 successor = pair[0]
             rewrite_dev_closeout.verify_unavailable_closeout(
-                api, config, task, root, runtime=state, successor=successor
+                api, config, task, root, runtime=state,
+                **({"successor": successor} if successor else {}),
             )
             digest = api.task_mutation_cas_digest(task)
             with canonical_task_state_lock_file(

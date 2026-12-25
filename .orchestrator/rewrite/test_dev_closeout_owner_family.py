@@ -5,12 +5,17 @@ Modelled on TEMPLATE-SEARCH-RUN-BUDGET-20261224, on an isolated board only.
 from __future__ import annotations
 
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 import subprocess
+import sys
 
 import pytest
 
-from rewrite.test_dev_plan import FROZEN, api, approved, sandbox, saved_board, store, transaction
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+# The root conftest restores `scripts` modules per test module, so this module
+# must own the `ai_status` that the supervisor and the borrowed fixtures share.
+import ai_status as api
 from rewrite import dev_closeout as closeout
 
 # Configured in fallback order: the reviewer and a same-family lane come first.
@@ -18,7 +23,27 @@ LANES = {"antigravity": "Antigravity", "antigravity2": "Antigravity2",
          "antigravity3": "Antigravity3", "claude": "Claude", "claude2": "Claude2"}
 
 
+@pytest.fixture(autouse=True)
+def plan_fixtures(monkeypatch):
+    # Loaded at run time: importing that suite at collection would leave it
+    # holding this module's `ai_status` instead of its own.
+    from rewrite import test_dev_plan
+
+    monkeypatch.setattr(test_dev_plan, "api", api)
+    globals().update({name: getattr(test_dev_plan, name) for name in (
+        "FROZEN", "approved", "saved_board", "store", "transaction")})
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    from rewrite import test_dev_plan
+
+    yield from test_dev_plan.sandbox.__wrapped__(tmp_path, monkeypatch)
+
+
 def stalled_card(sandbox, monkeypatch, tmp_path, *, case=""):
+    # `scripts/` has its own test_supervisor.py.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     import supervisor
     from test_supervisor import config_fixture, healthy_delivery_health
 
