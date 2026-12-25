@@ -11,6 +11,8 @@ By hand (the remaining arguments go to ``docker run`` unchanged)::
     python3 scripts/disposable_container.py <purpose> <hours> -d -e POSTGRES_PASSWORD=x postgres:16-alpine
 
 Tests use ``label_args(purpose)``, or ``postgres_container(name_prefix, connect)``.
+``available_image(library_image("redis:7-alpine"))`` pulls a test image with a
+mirror fallback for registry rate limits.
 """
 from __future__ import annotations
 
@@ -22,12 +24,15 @@ import subprocess
 import sys
 import time
 import uuid
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Sequence
 
 PURPOSE_LABEL = "pantheon.disposable.purpose"
 EXPIRES_LABEL = "pantheon.disposable.expires-at"
 TEST_HOURS = 6
 MAX_HOURS = 72
+# One retry per registry, so at most 3 s of waiting per registry (6 s for two).
+PULL_RETRY_DELAYS = (3.0,)
+PULL_TIMEOUT_SECONDS = 240
 
 
 def label_args(purpose: str, hours: float = TEST_HOURS) -> list[str]:
@@ -38,6 +43,44 @@ def label_args(purpose: str, hours: float = TEST_HOURS) -> list[str]:
         raise ValueError(f"hours must be above 0 and at most {MAX_HOURS}, got {hours}")
     expires_at = int(time.time() + hours * 3600)
     return ["--label", f"{PURPOSE_LABEL}={purpose}", "--label", f"{EXPIRES_LABEL}={expires_at}"]
+
+
+def library_image(name: str) -> tuple[str, str]:
+    """References for a Docker official image: public ECR first, then Google's mirror."""
+    return (f"public.ecr.aws/docker/library/{name}", f"mirror.gcr.io/library/{name}")
+
+
+def is_registry_rate_limit(detail: str) -> bool:
+    lower = detail.lower()
+    return any(token in lower for token in ("toomanyrequests", "rate exceeded", "too many requests"))
+
+
+def available_image(images: Sequence[str]) -> str:
+    """Return the first of ``images`` (the same image on several registries) available locally.
+
+    A local copy is used as is. Otherwise each reference is pulled in order, with
+    one delayed retry, moving on only when the registry refuses for rate limiting.
+    Any other error, or a refusal by every registry, raises ``RuntimeError``.
+    """
+    for image in images:
+        if subprocess.run(["docker", "image", "inspect", image], capture_output=True, check=False).returncode == 0:
+            return image
+    failures: list[str] = []
+    for image in images:
+        for delay in (*PULL_RETRY_DELAYS, None):
+            pulled = subprocess.run(
+                ["docker", "pull", image],
+                capture_output=True, text=True, check=False, timeout=PULL_TIMEOUT_SECONDS,
+            )
+            if pulled.returncode == 0:
+                return image
+            detail = (pulled.stderr or pulled.stdout or "").strip() or "no stderr captured"
+            failures.append(f"{image} (exit {pulled.returncode}): {detail}")
+            if not is_registry_rate_limit(detail):
+                raise RuntimeError(f"Failed to pull test image {failures[-1]}")
+            if delay is not None:
+                time.sleep(delay)
+    raise RuntimeError(f"Failed to pull test image after rate-limit retries: {'; '.join(failures)}")
 
 
 class PostgresUnavailable(Exception):

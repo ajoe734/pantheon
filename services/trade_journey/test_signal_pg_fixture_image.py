@@ -101,6 +101,7 @@ def test_signal_pg_dsn_disposable_container_uses_ecr_public_labels_readiness_and
 ) -> None:
     _unset_dsn_env(monkeypatch)
     monkeypatch.setattr(probe_tests.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(probe_tests, "available_image", lambda images: images[0])
     monkeypatch.setattr(probe_tests.time, "sleep", lambda _seconds: None)
 
     calls: list[list[str]] = []
@@ -167,6 +168,7 @@ def test_signal_pg_dsn_cleans_up_container_on_readiness_timeout(
 ) -> None:
     _unset_dsn_env(monkeypatch)
     monkeypatch.setattr(probe_tests.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(probe_tests, "available_image", lambda images: images[0])
     now = 0.0
 
     def fake_sleep(_seconds: float) -> None:
@@ -206,15 +208,17 @@ def test_signal_pg_dsn_retries_on_rate_limit_and_falls_back_to_verified_mirror(
     monkeypatch.setattr(probe_tests.time, "sleep", lambda seconds: sleeps.append(seconds))
 
     calls: list[list[str]] = []
-    start_attempts = 0
+    pull_attempts = 0
 
     def fake_run(cmd, **kwargs):
-        nonlocal start_attempts
+        nonlocal pull_attempts
         calls.append(list(cmd))
-        if cmd[:2] == ["docker", "info"] or cmd[:2] == ["docker", "rm"]:
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "No such image")
+        if cmd[:2] != ["docker", "pull"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        start_attempts += 1
-        if start_attempts <= 2:
+        pull_attempts += 1
+        if pull_attempts <= 2:
             return subprocess.CompletedProcess(
                 cmd,
                 125,
@@ -241,8 +245,10 @@ def test_signal_pg_dsn_retries_on_rate_limit_and_falls_back_to_verified_mirror(
     with pytest.raises(StopIteration):
         next(gen)
 
-    start_cmds = [c for c in calls if len(c) > 2 and c[0] == "docker" and c[1] == "run"]
-    assert [c[-1] for c in start_cmds] == [
+    pull_cmds = [c for c in calls if c[:2] == ["docker", "pull"]]
+    start_cmds = [c for c in calls if c[:2] == ["docker", "run"]]
+    assert [c[-1] for c in start_cmds] == ["mirror.gcr.io/library/postgres:16-alpine"]
+    assert [c[-1] for c in pull_cmds] == [
         "public.ecr.aws/docker/library/postgres:16-alpine",
         "public.ecr.aws/docker/library/postgres:16-alpine",
         "mirror.gcr.io/library/postgres:16-alpine",
@@ -284,7 +290,7 @@ def test_signal_pg_dsn_fails_fast_on_non_rate_limit_start_error(
     assert probe_tests.SIGNAL_PG_FIXTURE_IMAGE in msg
     assert "invalid reference format" in msg
     assert sleeps == []
-    assert len(calls) == 2
+    assert [c[1] for c in calls] == ["info", "image", "image", "pull"]
 
 
 def test_signal_pg_dsn_surfaces_all_errors_when_rate_limit_retries_exhaust(
@@ -319,7 +325,7 @@ def test_signal_pg_dsn_surfaces_all_errors_when_rate_limit_retries_exhaust(
     assert "mirror.gcr.io/library/postgres:16-alpine" in msg
     assert "toomanyrequests" in msg
     assert sleeps == [3.0, 3.0]
-    assert len(calls) == 5
+    assert [c[1] for c in calls] == ["info", "image", "image", "pull", "pull", "pull", "pull"]
 
 
 def test_retirement_and_query_plan_suites_share_canonical_signal_pg_dsn() -> None:
