@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225-DEV",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "parent_task": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225",
+  "base_sha": "d72a1969b25d11306e80b85fe08bdf520cb54dc0",
+  "code_commit": "090a8cf7e0bf6b7dfc185742c787e682553dc0c7",
+  "scope": "test only; no transport or deploy script change; no VM, SSH or hosted access",
+  "manifest_sync_required": false,
+  "changed_assertions": [
+    "test_dev_deploy_guarded_ssh_terminates_transport_on_deadline: a first stderr line that fully matches '[artifact-transport] remote script bytes=N limit=N left=N' (digits only) is removed before json.loads; zero or one such line is accepted; all later assertions are unchanged"
+  ],
+  "verification": {
+    "command": "python -m pytest -q --tb=short -p no:cacheprovider scripts/test_deploy_nonprod_bootstrap_contract.py scripts/test_ppl_alloc_009_deploy_proof_gate.py scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_evolution_daily_sweep_deploy_contract.py scripts/test_dev_environment_lease_deploy_contract.py",
+    "file_selection": "the five files of the parent owner's blocker check (449 passed, 2 skipped, 1 failure there)",
+    "environment": "scratch clones with group write removed from scripts/ (the transport rejects group-writable files); temporary venv",
+    "bases": {
+      "dev_plus_this_change": {
+        "tree": "d72a1969b2 + 090a8cf7e0",
+        "full_run": "449 passed, 2 skipped, 1 failed",
+        "rerun": "the 1 failure was ModuleNotFoundError fastapi in the temporary venv; after installing dependencies that test alone passed (1 passed)"
+      },
+      "pr_9280_merged_with_dev_plus_this_change": {
+        "tree": "d7b4e4164f merged with d72a1969b2, then 090a8cf7e0; local only, not pushed",
+        "full_run": "449 passed, 2 skipped, 1 failed",
+        "rerun": "same fastapi failure; after installing dependencies that test alone passed (1 passed)"
+      }
+    },
+    "negative_checks_on_pr_9280_merge": [
+      "test file from d72a1969b2 (without this change): fails with JSONDecodeError",
+      "extra stderr line before the size line: fails",
+      "size line with trailing non-numeric text: fails",
+      "two size lines: fails"
+    ]
+  },
+  "resume_point": "after this merges, the parent owner (Claude2) includes scripts/test_dev_environment_lease_deploy_contract.py with blocker-cleared evidence, syncs dev, updates parent evidence and re-hands off PR #9280 to Antigravity2",
+  "hosted_acceptance": "not part of this task; stays with the parent task"
+}
