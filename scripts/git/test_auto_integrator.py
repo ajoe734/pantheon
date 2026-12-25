@@ -3646,7 +3646,7 @@ class CheckClassifierTests(unittest.TestCase):
             },
         }
         # FakeRunner with no operator-accept proof tag on an operator-accepted task
-        # cannot self-heal a reviewer approve proof and falls through to red checks.
+        # cannot self-heal a reviewer approve proof; it waits without merging.
         result = auto_integrator.integrate_candidate(
             candidate,
             auto_integrator.Settings(),
@@ -3655,8 +3655,9 @@ class CheckClassifierTests(unittest.TestCase):
             gate=operator_accepted_gate(),
             config=valid_true_config,
         )
-        self.assertEqual(result.action, "blocked")
-        self.assertIn("failing checks: Pantheon canonical review gate", result.detail)
+        self.assertEqual(result.action, "waiting")
+        self.assertIsNone(result.unblock_task_id)
+        self.assertIn("no independent reviewer approval", result.detail)
 
     def test_exact_head_drift_blocks_integration(self) -> None:
         candidate = auto_integrator.TaskCandidate(
@@ -6933,11 +6934,15 @@ class IntegrationReceiptWiringTests(unittest.TestCase):
                     gate=gate,
                     config=self.REQUIRED_TRUE_REVIEW_POLICY,
                 )
-                self.assertEqual(result.action, "blocked")
                 self.assertEqual(runner.reviews, [])
                 self.assertNotIn(approve_ref, runner.tag_payloads)
                 self.assertEqual(len(runner.dispatches), 0)
-                self.assertIsNotNone(result.unblock_task_id)
+                if subcase == "operator_accepted_without_reviewer_approval":
+                    self.assertEqual(result.action, "waiting")
+                    self.assertIsNone(result.unblock_task_id)
+                else:
+                    self.assertEqual(result.action, "blocked")
+                    self.assertIsNotNone(result.unblock_task_id)
 
         # Refusal 2: Reopen tag exists for the exact head (even when TaskStore holds approved_gate)
         with self.subTest(refusal="reopen_tag_exists"), tempfile.TemporaryDirectory() as tmp_dir:
@@ -7191,7 +7196,7 @@ class IntegrationReceiptWiringTests(unittest.TestCase):
         self.assertIn("API down", result.detail)
         self.assertNotIn("re-dispatched workflow", result.detail)
 
-    def test_canonical_review_gate_red_with_malformed_reopen_tag_opens_ci_red(self) -> None:
+    def test_canonical_review_gate_red_with_malformed_reopen_tag_waits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             status_root = Path(tmp_dir)
             candidate = auto_integrator.TaskCandidate(
@@ -7226,11 +7231,11 @@ class IntegrationReceiptWiringTests(unittest.TestCase):
                 config=self.REQUIRED_TRUE_REVIEW_POLICY,
             )
 
-            self.assertEqual(result.action, "blocked")
+            self.assertEqual(result.action, "waiting")
             self.assertEqual(len(runner.dispatches), 0)
-            self.assertIsNotNone(result.unblock_task_id)
+            self.assertIsNone(result.unblock_task_id)
 
-    def test_canonical_review_gate_red_with_reopen_api_error_opens_ci_red(self) -> None:
+    def test_canonical_review_gate_red_with_reopen_api_error_waits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             status_root = Path(tmp_dir)
             candidate = auto_integrator.TaskCandidate(
@@ -7271,9 +7276,151 @@ class IntegrationReceiptWiringTests(unittest.TestCase):
                 config=self.REQUIRED_TRUE_REVIEW_POLICY,
             )
 
-            self.assertEqual(result.action, "blocked")
+            self.assertEqual(result.action, "waiting")
             self.assertEqual(len(runner.dispatches), 0)
-            self.assertIsNotNone(result.unblock_task_id)
+            self.assertIsNone(result.unblock_task_id)
+
+
+class GateOnlyRedSourceReturnTests(unittest.TestCase):
+    """A red canonical gate alone is no reason to hand a candidate back."""
+
+    CONFIG = {
+        "review_gate": {"github_review_bridge_required": True},
+        "branch_workflow": {
+            "task_pr": {
+                "required_status_checks": [
+                    "Commit trailers",
+                    "Runtime mirror guard",
+                    "Smoke acceptance",
+                    "Pantheon canonical review gate",
+                ]
+            }
+        },
+    }
+
+    @staticmethod
+    def _ref(kind: str) -> str:
+        bridge = auto_integrator.github_review_bridge
+        if kind == "operator":
+            name = bridge.operator_acceptance_proof_tag_name(head_sha=APPROVED_HEAD)
+        else:
+            name = bridge.review_proof_tag_name(decision=kind, head_sha=APPROVED_HEAD)
+        return f"refs/tags/{name}"
+
+    @staticmethod
+    def _runner() -> FakeRunner:
+        pr = green_pr(number=44)
+        pr["statusCheckRollup"][-1] = {
+            "name": "Pantheon canonical review gate",
+            "state": "FAILURE",
+        }
+        return FakeRunner(pr=pr)
+
+    @staticmethod
+    def _fail_lookup(runner: FakeRunner, ref: str) -> None:
+        endpoint = "git/refs/tags/" + auto_integrator.quote(ref[len("refs/tags/"):], safe="")
+        original_run = runner.run
+
+        def run(args, **kwargs):
+            if any(str(arg).endswith(endpoint) for arg in args):
+                raise auto_integrator.CommandFailure(args, 1, "HTTP 502 Bad Gateway")
+            return original_run(args, **kwargs)
+
+        runner.run = run
+
+    def _integrate(self, runner, status_root, *, gate=None):
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch="task/ABC-001",
+            raw_task={"generation": 7, "delivery_binding": {"pr": 44, "head_sha": APPROVED_HEAD}},
+        )
+        return auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(
+                status_identity_sha256="d" * 64,
+                command_runtime_sha="b" * 40,
+            ),
+            runner,
+            status_root=status_root,
+            execute=True,
+            gate=gate or approved_gate(),
+            config=self.CONFIG,
+        )
+
+    def _assert_held(self, runner, status_root, result) -> None:
+        self.assertEqual(result.action, "waiting", result.detail)
+        self.assertIsNone(result.unblock_task_id)
+        self.assertEqual(list((status_root / auto_integrator.UNBLOCK_REQUEST_INBOX).glob("*.json")), [])
+        self.assertFalse(any(command[:3] == ["gh", "pr", "merge"] for command in runner.commands))
+        self.assertFalse(
+            any("/merge" in arg for command in runner.commands for arg in command)
+        )
+
+    def test_uncertain_proof_tag_lookup_waits_with_reason(self) -> None:
+        for kind in ("approve", "operator-accept", "reopen"):
+            tag_kind = "operator" if kind == "operator-accept" else kind
+            ref = self._ref(tag_kind)
+            for failure, reason in (("api_error", "HTTP 502"), ("malformed", "ref mismatch")):
+                with self.subTest(ref=kind, failure=failure), tempfile.TemporaryDirectory() as tmp:
+                    runner = self._runner()
+                    if failure == "api_error":
+                        self._fail_lookup(runner, ref)
+                    else:
+                        runner.tag_payloads[ref] = {}
+                    result = self._integrate(runner, Path(tmp))
+                    self._assert_held(runner, Path(tmp), result)
+                    self.assertIn(failure, result.detail)
+                    self.assertIn(reason, result.detail)
+                    self.assertEqual(runner.reviews, [])
+                    self.assertEqual(runner.dispatches, [])
+
+    def test_uncertain_reopen_lookup_beside_valid_approve_proof_waits(self) -> None:
+        runner = self._runner()
+        approve = self._ref("approve")
+        runner.tag_payloads[approve] = {"ref": approve, "object": {"sha": APPROVED_HEAD, "type": "commit"}}
+        self._fail_lookup(runner, self._ref("reopen"))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._integrate(runner, Path(tmp))
+            self._assert_held(runner, Path(tmp), result)
+        self.assertEqual(runner.dispatches, [])
+
+    def test_accepted_head_without_reviewer_approval_waits(self) -> None:
+        runner = self._runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._integrate(runner, Path(tmp), gate=operator_accepted_gate())
+            self._assert_held(runner, Path(tmp), result)
+        self.assertIn("no independent reviewer approval", result.detail)
+        self.assertEqual(runner.reviews, [])
+        self.assertEqual(runner.dispatches, [])
+
+    def test_valid_reopen_proof_returns_source_despite_other_lookup_error(self) -> None:
+        runner = self._runner()
+        reopen = self._ref("reopen")
+        runner.tag_payloads[reopen] = {"ref": reopen, "object": {"sha": APPROVED_HEAD, "type": "commit"}}
+        self._fail_lookup(runner, self._ref("approve"))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._integrate(runner, Path(tmp))
+        self.assertEqual(result.action, "blocked")
+        self.assertIsNotNone(result.unblock_task_id)
+
+    def test_recovered_lookup_resumes_on_the_same_head(self) -> None:
+        runner = self._runner()
+        healthy_run = runner.run
+        self._fail_lookup(runner, self._ref("approve"))
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self._integrate(runner, Path(tmp))
+            self._assert_held(runner, Path(tmp), first)
+            runner.run = healthy_run
+            second = self._integrate(runner, Path(tmp))
+            self._assert_held(runner, Path(tmp), second)
+        self.assertIn("published approve proof", second.detail)
+        self.assertEqual(
+            [dispatch["inputs"]["head_sha"] for dispatch in runner.dispatches],
+            [APPROVED_HEAD],
+        )
 
 
 class MakeIntegratorTagLookupTests(unittest.TestCase):
