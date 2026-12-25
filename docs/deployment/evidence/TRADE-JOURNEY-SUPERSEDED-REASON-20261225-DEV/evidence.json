@@ -7,6 +7,7 @@
  "state": "verified_no_increment",
  "rejoin": "The implementation is already on dev through PR #9300. The origin task keeps hosted acceptance and the problem-register entry.",
  "tested_commit": "c915b62c80 (anchor 6f61ce4694 merged with dev 8ed5d748e0); later dev 5b480b47f6 (#9303) changes only .orchestrator and its own evidence",
+ "resubmission": "The first run at head ffce6ff5c8 failed Service suites (postgres) before any test ran: Docker image pull returned 'toomanyrequests: Data limit exceeded' (job 160060466105). No source change. Dev d2f8c93e0b (problem register only) was merged and the three focused files rerun on it: 207 passed, exit 0.",
  "increment": "none: this branch differs from origin/dev only by this file. The anchor's projector change equals dev's; its projector test and its two fixture copies (identical bytes, longer names) were dropped as duplicates.",
  "rule": [
   "a non-empty reason_code on the projected expire event wins; superseded only when it is superseded_by_publication",
@@ -18,7 +19,7 @@
    "dev_version": "86f7d100fb (PR #9300)",
    "result": "met",
    "increment": "none",
-   "basis": "lifecycle_projector.py copies reason_code only for expired_no_price; test_expired_trade_decision_keeps_producer_reason_code (retired and ordinary, park event unchanged)"
+   "basis": "lifecycle_projector.py copies reason_code only for expired_no_price; test_projector_keeps_producer_reason_code_of_expired_decision (retired and ordinary, park event unchanged)"
   },
   {
    "acceptance": 2,
