@@ -2952,14 +2952,17 @@ def test_settlement_keeps_request_and_hold_checks(sandbox, monkeypatch, case):
 def return_bridge(**changes):
     """The record a native reviewer reopen keeps on the card."""
     head = "d" * 40
-    return dict(mode="pull_request_review", decision="reopen", actor="Antigravity",
+    bridge = dict(mode="pull_request_review", decision="reopen", actor="Antigravity",
                 repository="ajoe734/pantheon", base="dev", head_branch="task/consumer", head_sha=head,
                 pr=9280, github_review_id=6503344216, intent_nonce="effa724b",
                 review_proof_ref=f"refs/tags/pantheon-review/reopen/{head}",
                 recorded_at="2026-12-17T07:57:58Z") | changes
+    # An ellipsis leaves the field out of the record altogether.
+    return {key: value for key, value in bridge.items() if value is not ...}
 
 
-def returned_delivery(sandbox, monkeypatch, *, additions=(AGENT_SYNC,), bridge=None, child=None, fields=None):
+def returned_delivery(sandbox, monkeypatch, *, additions=(AGENT_SYNC,), bridge=None, child=None, fields=None,
+                      record=None):
     """A consumed formal return, a later native request, then the child's merge."""
     original = ["integrations/openclaw/broker_reader.py"]
     _, _, changes = engineering_request(monkeypatch, original, list(additions))
@@ -2978,6 +2981,7 @@ def returned_delivery(sandbox, monkeypatch, *, additions=(AGENT_SYNC,), bridge=N
         api.sync_all(state, refresh_views=False)
     state = store.load_snapshot(journal)["state"]
     state["tasks"][0].update(fields or {})
+    state["tasks"][0]["review_requeue_intent"].update(record or {})
     state["tasks"].append(merged_child() if child is None else child)
     store.append_state_commit(journal, state, source="isolated-test")
     api.STATUS_FILE.write_text(json.dumps(state))
@@ -3048,10 +3052,44 @@ def test_delivered_return_never_grants_new_files(sandbox, monkeypatch, additions
 @pytest.mark.parametrize("bridge", [
     dict(mode="anchor"), dict(decision="approve"), dict(repository="ajoe734/execute-plans"),
     dict(base="master"), dict(head_branch="task/other"), dict(head_sha="e" * 40), dict(head_sha=None),
-    dict(pr=0), dict(actor="Claude"), dict(intent_nonce=""), dict(recorded_at="2026-12-17T07:58:01Z"),
+    dict(pr=0), dict(pr=True), dict(actor="Claude"), dict(intent_nonce=""), dict(recorded_at="2026-12-17T07:58:01Z"),
 ])
 def test_delivered_return_requires_the_matching_reopen_record(sandbox, monkeypatch, bridge):
     journal, _, changes = returned_delivery(sandbox, monkeypatch, bridge=bridge)
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("bridge, reopened_by", [
+    (dict(base=...), "Antigravity"),
+    (dict(pr=..., pr_number=9280), "Antigravity"),
+    (dict(github_review_id=...), "Antigravity"),
+    (dict(github_review_id=None), "Antigravity"),
+    (dict(github_review_id=0), "Antigravity"),
+    (dict(github_review_id="6503344216"), "Antigravity"),
+    (dict(actor=""), ""),
+    (dict(actor=None), None),
+    (dict(actor="Codex"), "Codex"),
+], ids=["no-base", "legacy-pr", "no-review-id", "null-review-id", "zero-review-id",
+        "text-review-id", "empty-actor", "null-actor", "owner-actor"])
+def test_delivered_return_rejects_an_incomplete_reopen_record(sandbox, monkeypatch, bridge, reopened_by):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, bridge=bridge,
+                                            record={"reopened_by": reopened_by})
+    with transaction() as (state, events):
+        with pytest.raises(ValueError, match="returned review bridge"):
+            revise(state, changes, resolve_scope=True)
+        assert events == []
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_delivered_return_does_not_bypass_the_control_script_fence(sandbox, monkeypatch):
+    control = "scripts/test_dev_environment_lease_deploy_contract.py"
+    child = merged_child()
+    child["artifacts"] = [control, child["review_file"]]
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=(control,), child=child)
+    with transaction() as (state, events):
+        with pytest.raises(ValueError, match="cannot expand operational scripts or dispatch controls"):
+            revise(state, changes, resolve_scope=True)
+        assert events == []
     refused(journal, changes, resolve_scope=True)
 
 

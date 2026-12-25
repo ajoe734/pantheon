@@ -280,6 +280,13 @@ def _validate_return_bridge(api, live, task, repo_id):
     record = task[api.REVIEW_REQUEUE_INTENT_KEY]
     _validate_bridge_target(api, live, task, repo_id, bridge)
     reviews = api._github_review_bridge_module()
+    # The target check tolerates a missing base and a legacy PR field. A return proof may not.
+    _require(bridge.get("base") == "dev"
+             and all(type(bridge.get(key)) is int and bridge[key] > 0 for key in ("pr", "github_review_id")),
+             "returned review bridge lacks its base, PR or review id")
+    actor = bridge.get("actor")
+    _require(isinstance(actor, str) and actor.strip() and actor == record.get("reopened_by")
+             and actor != task["owner"], "returned review bridge lacks an independent reviewer")
     head_sha, nonce = bridge.get("head_sha"), bridge.get("intent_nonce")
     _require(bridge.get("decision") == reviews.REOPEN
              and isinstance(head_sha, str) and _HEX40.fullmatch(head_sha)
@@ -289,8 +296,7 @@ def _validate_return_bridge(api, live, task, repo_id):
              "returned review bridge does not prove the reviewed head")
     recorded = api._parse_utc_timestamp(bridge.get("recorded_at"))
     reopened = api._parse_utc_timestamp(record.get("reopened_at"))
-    _require(bridge.get("actor") == record.get("reopened_by")
-             and recorded and reopened and recorded <= reopened,
+    _require(recorded and reopened and recorded <= reopened,
              "returned review bridge belongs to another review decision")
 
 
