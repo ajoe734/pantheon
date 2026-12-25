@@ -10994,6 +10994,7 @@ def _persist_task_reassignment_locked(
     expected_generation: int | None = None,
     worker_recovery_receipt: Mapping[str, Any] | None = None,
     expected_rejection: Mapping[str, Any] | None = None,
+    landed_owner_replacement: bool = False,
 ) -> bool:
     status = load_status(config)
     if status.get("status_activity_outbox") not in (None, {}, []):
@@ -11039,9 +11040,21 @@ def _persist_task_reassignment_locked(
         # The typed lost-lease receipt uniquely owns assignment mutation while
         # its fence is pending or its reassignment awaits materialization.
         return False
+    guarded: Mapping[str, Any] = task
+    if landed_owner_replacement:
+        # The delivery has landed: only its owner moves. Reviewer, binding and
+        # approval audit stay, and identity-pinned acceptance still applies.
+        if (
+            new_reviewer != old_reviewer
+            or old_status != "review_approved"
+            or lifecycle_action is not None
+            or not isinstance(task.get("integration_receipt"), dict)
+        ):
+            return False
+        guarded = {**task, "status": "in_progress"}
     try:
         validate_reassignment_against_acceptance(
-            task,
+            guarded,
             new_owner=new_owner,
             new_reviewer=new_reviewer,
         )
@@ -11749,11 +11762,17 @@ def unavailable_assignment_fallback_refresh_targets(
     for task in status.get("tasks", []) or []:
         if not isinstance(task, dict):
             continue
-        if has_bound_pr_approval(task) or is_non_default_repository_finalization_pending(config, task):
+        if is_non_default_repository_finalization_pending(config, task):
             continue
         task_status = str(task.get("status") or "").strip().lower()
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
         reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
+        if has_bound_pr_approval(task):
+            successors = _landed_closeout_successor_candidates(config, task)
+            if successors and assignment_terminal_unavailability(config, state, owner):
+                for candidate in successors:
+                    demand_refresh(candidate)
+            continue
         role = ""
         unavailable_actor = ""
         mapping: dict[str, Any] | None = {}
@@ -12161,6 +12180,39 @@ def _pending_source_rejection(status: Mapping[str, Any], task: Mapping[str, Any]
     return not task_has_explicit_recovery_hold({**status, "handoffs": others}, task)
 
 
+def _landed_closeout_successor_candidates(
+    config: dict[str, Any], task: Mapping[str, Any],
+) -> list[str] | None:
+    """Owner fallbacks for a landed card whose owner alone blocks its closeout.
+
+    None unless the recorded owner shares the reviewer's model family, which
+    the closeout's independence check refuses; only another family qualifies.
+    """
+
+    settings = worker_reassignment_settings(config)
+    owner = canonical_agent_name(config, str(task.get("owner") or ""))
+    reviewer = canonical_agent_name(config, str(task.get("reviewer") or ""))
+    family = agent_family(reviewer)
+    if (
+        not settings.get("enabled", True)
+        or str(task.get("status") or "") != "review_approved"
+        or family is None
+        or agent_family(owner) != family
+        or not rewrite_dev_closeout.awaits_unavailable_owner(task)
+    ):
+        return None
+    return [
+        name
+        for name in reassignment_candidate_order(
+            config,
+            settings.get("owner_fallbacks", {}) or {},
+            roots=[owner],
+            exclude={owner, reviewer},
+        )
+        if agent_family(name) not in (None, family)
+    ]
+
+
 # In-process only: a restart may probe a refused card once more.
 _APPROVED_CLOSEOUT_REFUSALS: dict[tuple[str, str], float] = {}
 APPROVED_CLOSEOUT_PROBE_SECONDS = 600
@@ -12178,6 +12230,10 @@ def reconcile_unavailable_approved_closeouts(
 
     A wait this pass wrote is also released once hosted proof is recorded,
     whether or not the owner has recovered: no other route takes such a card.
+
+    An owner of the reviewer's model family can never close the card here, so
+    it is replaced through the assignment transaction instead. Reviewer and
+    approval stay, and the new owner finalizes through ordinary dispatch.
     """
 
     if not (config.get("paths") or {}).get("status_file"):
@@ -12210,7 +12266,24 @@ def reconcile_unavailable_approved_closeouts(
             root = worker_worktree_source_root(
                 config, repository_id=validate_task_repository_scope(config, task)
             )
-            rewrite_dev_closeout.verify_unavailable_closeout(api, config, task, root, runtime=state)
+            successor = None
+            candidates = _landed_closeout_successor_candidates(config, task)
+            if candidates is not None:
+                pair = plan_task_assignment_pair(
+                    config,
+                    task,
+                    state=state,
+                    owner_candidates=candidates,
+                    preferred_reviewers=[str(task["reviewer"])],
+                    allowed_reviewers=[str(task["reviewer"])],
+                    require_reviewer_ready=False,
+                )
+                if pair is None:
+                    raise ValueError("no available owner outside the reviewer's model family")
+                successor = pair[0]
+            rewrite_dev_closeout.verify_unavailable_closeout(
+                api, config, task, root, runtime=state, successor=successor
+            )
             digest = api.task_mutation_cas_digest(task)
             with canonical_task_state_lock_file(
                 config_path(config, "status_file"), shared=False, nonblocking=False
@@ -12223,23 +12296,46 @@ def reconcile_unavailable_approved_closeouts(
                     or api.task_mutation_cas_digest(current) != digest
                 ):
                     continue
-                message = rewrite_dev_closeout.enter_acceptance(
-                    api, config, fresh, current, reason, runtime=state
-                )
-                timestamp = utc_now()
-                event = {
-                    "event_id": "unavailable-owner-closeout-"
-                    + hashlib.sha256(f"{task_id}\0{timestamp}".encode()).hexdigest(),
-                    "ts": timestamp,
-                    "agent": "Orchestrator",
-                    "type": "approved_closeout_owner_unavailable",
-                    "task_id": task_id,
-                    "message": message,
-                }
-                fresh["status_activity_outbox"] = _compose_status_activity_outbox(
-                    None, event
-                )
-                write_status(config, fresh, source="supervisor-unavailable-owner-closeout")
+                if successor:
+                    rewrite_dev_closeout.require_replaceable_owner(api, fresh, current)
+                    message = (
+                        f"Owner reassigned from {owner} to {successor} for closeout after "
+                        f"durable {reason}; {owner} shares the reviewer's model family."
+                    )
+                    if not _persist_task_reassignment_locked(
+                        config,
+                        task_id=task_id,
+                        new_owner=successor,
+                        new_reviewer=str(current["reviewer"]),
+                        message=f"{str(current.get('next') or '').strip()} {message}".strip(),
+                        handoff_from=str(current["reviewer"]),
+                        handoff_to=successor,
+                        resolve_open_handoffs=True,
+                        expected_owner=str(current["owner"]),
+                        expected_reviewer=str(current["reviewer"]),
+                        expected_status="review_approved",
+                        expected_generation=task_generation(current),
+                        landed_owner_replacement=True,
+                    ):
+                        raise ValueError("owner replacement refused")
+                else:
+                    message = rewrite_dev_closeout.enter_acceptance(
+                        api, config, fresh, current, reason, runtime=state
+                    )
+                    timestamp = utc_now()
+                    event = {
+                        "event_id": "unavailable-owner-closeout-"
+                        + hashlib.sha256(f"{task_id}\0{timestamp}".encode()).hexdigest(),
+                        "ts": timestamp,
+                        "agent": "Orchestrator",
+                        "type": "approved_closeout_owner_unavailable",
+                        "task_id": task_id,
+                        "message": message,
+                    }
+                    fresh["status_activity_outbox"] = _compose_status_activity_outbox(
+                        None, event
+                    )
+                    write_status(config, fresh, source="supervisor-unavailable-owner-closeout")
         except (ImportError, OSError, KeyError, TypeError, AttributeError, ValueError,
                 RuntimeError, SystemExit, subprocess.SubprocessError) as exc:
             _APPROVED_CLOSEOUT_REFUSALS[probe_key] = time.monotonic()
