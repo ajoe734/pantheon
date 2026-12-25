@@ -263,5 +263,11 @@
     "A session reused after more than about 1-2 min idle starts its helpers again; that startup cost was not measured.",
     "Eight ocrb-* volumes dated 2026-11-17/18 remain on this dev host; they predate this task and were left untouched."
   ],
-  "hosted_acceptance": "Coordinator-owned after deployment; hosted was not read or written."
+  "hosted_acceptance": "Coordinator-owned after deployment; hosted was not read or written.",
+  "dev_merge": {
+    "merged_dev_sha": "c32aaee418080d6884ed39d8afca68ff0b8a0bef",
+    "merge_commit": "f8a8763ef7f5cbebede1ceef3ba1fcffdf8bf39c",
+    "overlap": "dev added SOURCE_INGEST_RUNTIME_POSTURE_DIR to another docker-compose.yml service; the gateway service and the test file are unchanged by dev.",
+    "rerun": "python3 scripts/test_openclaw_gateway_plugin_rollback_contract.py: 11 ran, 6 static passed, 5 Docker skipped. The Docker tier and measurement were run before the merge and not repeated."
+  }
 }
