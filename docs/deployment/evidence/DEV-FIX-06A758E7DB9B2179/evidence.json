@@ -35,17 +35,42 @@
     ]
   },
   "verification": [
-    {"command": "python3 -m unittest scripts.git.test_auto_integrator", "result": "196 tests OK"},
-    {"command": "python3 -m unittest scripts.git.test_task_review_merge_gate scripts.test_run_auto_integrator", "result": "139 tests OK"}
+    {
+      "command": "python3 -m unittest scripts.git.test_auto_integrator",
+      "result": "196 tests OK"
+    },
+    {
+      "command": "python3 -m unittest scripts.git.test_task_review_merge_gate scripts.test_run_auto_integrator",
+      "result": "139 tests OK"
+    }
   ],
   "pr_9309_read_only_observation": {
     "head_sha": "a75322e8f78a5f28b002f9c8d1165daa41ce3c66",
     "gate_statuses": [
-      {"at": "2026-12-25T11:14:08Z", "state": "failure", "description": "no review-proof tag"},
-      {"at": "2026-12-25T11:36:16Z", "state": "success", "description": "review-proof tag present"}
+      {
+        "at": "2026-12-25T11:14:08Z",
+        "state": "failure",
+        "description": "no review-proof tag"
+      },
+      {
+        "at": "2026-12-25T11:36:16Z",
+        "state": "success",
+        "description": "review-proof tag present"
+      }
     ],
     "unknown": "Which integrator pass and proof lookup result, if any, returned that candidate to its owner."
   },
   "post_merge_follow_up": "Not done here: after merge and runtime promotion, check the integration results of DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225-DEV-2 and this task.",
-  "manifest_sync_required": false
+  "manifest_sync_required": false,
+  "live_return_of_this_task": {
+    "pr": 9313,
+    "head_sha": "b33dc3715703ef94b05fd9c95e93a5c918e93d14",
+    "observed": [
+      "approve proof tag exists for the head; the gate run dispatched at 2026-12-25T12:29:29Z was still queued",
+      "integrator log: two passes waiting on queued run 51785216534 (6m, 11m), then blocked with only the canonical review gate failing",
+      "2026-12-25T12:48:14Z: returned to owner as ci-red by the runtime that does not yet carry this change"
+    ],
+    "inference": "Reading the pre-fix code, that sequence on an unchanged head fits an uncertain proof tag lookup on the third pass. The lookup result itself was not logged, so this is not confirmed.",
+    "action": "Merged origin/dev for a new head and resubmitted for exact-head review. No change to the fix or its tests."
+  }
 }
