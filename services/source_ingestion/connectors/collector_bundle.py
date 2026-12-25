@@ -48,6 +48,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from services.external_egress import GuardedKeepAliveClient, open_external_url
 
+from ..active_universe import INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION
 from ..daily_bars_store import COLLECTOR_CAPTURE_TIME_FIELD, PRICE_HISTORY_SOURCE_IDS, valid_price_publication_time
 from ..external_sources import validate_external_source_record
 from .base import (
@@ -455,6 +456,8 @@ _VOLUME_COMPONENT_REPORTS = {  # category: (report, path, unit, selectType)
     "afterhours_fixed": ("BFT41U", "/rwd/zh/afterTrading/BFT41U", "lots", "ALLBUT0999"),
     "block": ("BFIAUU", "/rwd/zh/block/BFIAUU", "shares", "S"),
 }
+# The list the 1-minute capture runs on (scripts/finmind_kbar_1m_run.py); only its symbols are stored.
+VOLUME_COMPONENT_SYMBOLS_ENV = "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"
 CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
 CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
 CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
@@ -536,6 +539,12 @@ def read_market_closures(state_dir: str | Path) -> list[dict[str, Any]]:
 def _held_codes(symbols: Sequence[str]) -> tuple[str, ...]:
     """Bare instrument codes (``2330.TWSE`` -> ``2330``) of the active paper symbols, sorted."""
     return tuple(sorted({str(s).strip().split(".", 1)[0].upper() for s in symbols if str(s).strip()}))
+
+
+def _intraday_symbol_codes() -> tuple[str, ...]:
+    """Bare codes of the 1-minute capture list, capped like the capture itself; empty = unavailable."""
+    symbols = dict.fromkeys(s.strip() for s in os.environ.get(VOLUME_COMPONENT_SYMBOLS_ENV, "").split(",") if s.strip())
+    return _held_codes(list(symbols)[:INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION])
 
 
 def _bundle_trade_date(entry: Mapping[str, Any], items: Sequence[Mapping[str, Any]] = ()) -> str:
@@ -1656,6 +1665,10 @@ class CollectorBundleAdapter:
             if base_cursor is None or key > base_cursor or (partial_cursor and key == base_cursor):
                 pending.append((finished, key, entry))
         pending.sort(key=lambda t: t[1])
+        # A component bundle's view holds only rows not stored yet, so it always resumes at its start.
+        if partial_skip and any(key == base_cursor and str(e.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)
+                                for key, e in source_entries):
+            partial_skip = 0
 
         # Bound per-pull verification work to what the output cap can return: verify bundles
         # lazily and only fetch raw files for the rows that can fit under the cap. Later
@@ -1801,12 +1814,27 @@ class CollectorBundleAdapter:
                         acknowledged_only_keys.add(key)
                         window_stops[key] = 0
                         continue
+                if self.source_type == "market" and str(entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX):
+                    metadata_bundle = self._components_to_store(
+                        metadata_bundle or self._verified_metadata(transport, entry))
+                    if metadata_bundle.status == "paused":
+                        # No symbol list: the bundle stays pending and the pull reports why.
+                        verified.append(metadata_bundle)
+                        window_stops[key] = 0
+                        unverified_pending = True
+                        break
+                    if metadata_bundle.status == "complete" and not metadata_bundle.items:
+                        # Nothing left to store: consumed without rows, a verified no-new-data bundle.
+                        verified.append(metadata_bundle)
+                        acknowledged_only_keys.add(key)
+                        window_stops[key] = 0
+                        continue
                 if (
                     self.source_type == "market"
                     and skip == 0
                     and (
                         self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS
-                        or str(entry.get("run_id") or "").startswith(("status-recollect-", VOLUME_COMPONENT_RUN_PREFIX))
+                        or str(entry.get("run_id") or "").startswith("status-recollect-")
                     )
                 ):
                     metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
@@ -1988,6 +2016,8 @@ class CollectorBundleAdapter:
             # persistence owner must also have committed this exact boundary.
             boundary = self._verify_ordered_bundle(transport, expected_source_id=self.source_id,
                                      entry=latest_entry, item_window=(0, 0))
+            if str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
+                boundary = self._components_to_store(boundary)
         observed = observed_from_collector_status(
             self.read_status(), source_id=self.source_id, cursor=next_cursor,
             cadence_seconds=self._health_cadence_seconds(), verified_bundle=boundary,
@@ -2622,6 +2652,9 @@ class CollectorBundleAdapter:
                 market_row = self._status_capture_row(row, manifest_item)
                 metadata["dataset"] = "tw_market_status_capture"
             if row.get("dataset") == VOLUME_COMPONENT_DATASET:
+                if not bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
+                    # Only these runs are limited to the symbol list, so no other run may carry components.
+                    raise SourceEvidenceError(f"collector item {item_id} is a volume component outside its run")
                 market_row = self._volume_component_row(item_id, row, manifest_item)
                 metadata["dataset"] = VOLUME_COMPONENT_DATASET
                 metadata["body"] = json.dumps(market_row, sort_keys=True)
@@ -3524,9 +3557,6 @@ class CollectorBundleAdapter:
         )
 
         root = self._raw_root()
-        if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
-            # Reconciliation refuses a category stored twice, so skip only rows proven stored.
-            return self._volume_components_persisted(root, bundle)
         if self.dataset == TW_TRADING_SUSPENSION_DATASET:
             store = KeyedDatasetStore(root, KEYED_DATASETS[TW_TRADING_SUSPENSION_DATASET])
             needed_coverage: dict[str, set[tuple[str, str, str, str]]] = {}
@@ -3592,20 +3622,36 @@ class CollectorBundleAdapter:
             return True
         return False
 
-    @staticmethod
-    def _volume_components_persisted(root: Path, bundle: VerifiedBundle) -> bool:
-        wanted: dict[str, set[str]] = {}
-        for row in bundle.items:
-            sha = str(bundle.manifest_items[str(row["id"]).strip()]["content_sha256"]).lower()
-            wanted.setdefault(str(row.get("trade_date") or ""), set()).add(sha)
-        for day, shas in wanted.items():
-            for path in (root / "normalized" / VOLUME_COMPONENT_DATASET / f"date={day}").glob("*.jsonl*"):
+    def _components_to_store(self, bundle: VerifiedBundle) -> VerifiedBundle:
+        """``bundle`` limited to volume components of listed symbols that are not stored yet.
+
+        Reconciliation refuses a category stored twice, so a stored row is never delivered again,
+        also when the symbol list grew since. Without a symbol list the bundle is paused.
+        """
+        codes = frozenset(_intraday_symbol_codes())
+        if not codes:
+            return replace(bundle, items=(), manifest={
+                **bundle.manifest, "status": "paused",
+                "paused_reason": f"intraday_symbol_list_unavailable:{VOLUME_COMPONENT_SYMBOLS_ENV}"})
+
+        def sha(row: Mapping[str, Any]) -> str:
+            return str(bundle.manifest_items[str(row["id"]).strip()]["content_sha256"]).lower()
+
+        def listed(row: Mapping[str, Any]) -> bool:
+            # Other rows, and rows without a usable symbol, go on to validation.
+            symbol = row.get("symbol")
+            return row.get("dataset") != VOLUME_COMPONENT_DATASET or not isinstance(symbol, str) or symbol in codes
+
+        rows = [row for row in bundle.items if listed(row)]
+        stored: set[str] = set()
+        for day in {str(row.get("trade_date") or "") for row in rows}:
+            for path in (self._raw_root() / "normalized" / VOLUME_COMPONENT_DATASET / f"date={day}").glob("*.jsonl*"):
                 opener = gzip.open if path.suffix == ".gz" else open
                 with opener(path, "rt", encoding="utf-8") as handle:
                     for line in handle:
                         row = (json.loads(line).get("metadata") or {}).get("normalized_row") or {}
-                        shas.discard(row.get("item_content_sha256"))
-        return bool(wanted) and not any(wanted.values())
+                        stored.add(row.get("item_content_sha256"))
+        return replace(bundle, items=tuple(row for row in rows if sha(row) not in stored))
 
     def _find_persisted_identical_bundle(
         self,
@@ -3724,6 +3770,17 @@ class CollectorBundleAdapter:
         against that earlier bundle's local raw file. No network raw reads are made.
         """
         root = self._raw_bundle_path(bundle)
+        if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
+            # No listed row left to store is proven by the store itself. Otherwise (the symbol list
+            # grew after consumption) the earlier receipt for this exact bundle still stands.
+            if bundle.status == "complete" and not bundle.items:
+                return True
+            if not persisted_only:
+                return root.is_dir()
+            try:
+                return json.loads((root / "persisted_boundary.json").read_text()) == self._boundary_ack(bundle)
+            except (OSError, ValueError):
+                return False
         if not root.is_dir() and self._is_survivorship_aux_bundle(bundle):
             return self._find_persisted_identical_bundle(bundle, persisted_only=persisted_only) is not None
         try:
@@ -3783,8 +3840,13 @@ class CollectorBundleAdapter:
                 os.replace(tmp, dest)
             manifest_path = target / "manifest.json"
             if not manifest_path.exists():
+                manifest = bundle.manifest
+                if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
+                    # The cached manifest lists only the kept rows; bundle_sha256 stays the producer's.
+                    manifest = {**manifest, "items": [bundle.manifest_items[str(row["id"]).strip()]
+                                                      for row in bundle.items]}
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(bundle.manifest, sort_keys=True), encoding="utf-8")
+                tmp.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
                 os.replace(tmp, manifest_path)
         # Verification/raw caching is not accepted-ingest authority. In
         # particular, do not publish corporate actions here or from the delivery

@@ -1340,6 +1340,12 @@ _COLLECTOR_DIR = Path(__file__).resolve().parents[3] / "deploy" / "collector"
 _FIXED_SOURCE = "collector-tw-twse-price-history"
 
 
+@pytest.fixture(autouse=True)
+def _minute_symbol_list(monkeypatch):
+    # Only symbols on the 1-minute capture list are stored.
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,0050.TWSE")
+
+
 def _collector_modules():
     if str(_COLLECTOR_DIR) not in sys.path:
         sys.path.insert(0, str(_COLLECTOR_DIR))
