@@ -1,0 +1,22 @@
+{
+  "task_id": "DEV-FIX-F6631BC7D316FEE8",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "shared_problem": "scope-request-already-held-files",
+  "origin_task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "base": "origin/dev ff90e93336",
+  "change": "_scope_request compares normalized repository-relative paths for both repositories and subtracts files the card already owns from the worker request. The two earlier comparisons are replaced; no flag or fallback.",
+  "not_changed": "Path admission, protected paths, child delivery proof, returned review handling, command runtimes, board and services. A plan that re-adds a held file under another spelling is still refused as a duplicate.",
+  "verification": [
+    {"command": "pytest .orchestrator/rewrite/test_dev_plan.py -k held (before the fix)", "result": "4 failed with 'scope differs from worker request', 34 passed"},
+    {"command": "PYTHONPATH=.orchestrator pytest .orchestrator/rewrite/test_dev_plan.py (after the fix)", "result": "741 passed, 37 skipped (adapter and legacy-board cases, environment not set)"},
+    {"command": "same suite with DEV_PLAN_BOARD_DIR set to installed adapter 1ae22de7558e", "result": "5 adapter cases (signed_source x3, refuses_unsafe_resume scope, anchor_pr_scope_request) fail; the same 5 fail on a clean origin/dev export"}
+  ],
+  "open_follow_up": {
+    "summary": "The installed Supervisor adapter still refuses the origin card's resume after this fix.",
+    "where": "development-supervisor/1ae22de7558e/board.py apply_contract (line 307): requires the editor result to equal the proposed artifacts, but the editor leaves child-delivered files off the card.",
+    "observed": "Sandbox board.commit with the origin card's data shape: ValueError 'incomplete plan revision' after the native editor accepted the request. A delivered-only request without any held file gets the same refusal on a clean origin/dev export, so it predates this change.",
+    "not_done": "The adapter is outside this repository and this task's artifacts."
+  },
+  "resume_point": "After merge and runtime promotion the Supervisor resubmits the resume for MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225; through the adapter this also needs the follow-up above."
+}
