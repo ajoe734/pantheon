@@ -465,8 +465,21 @@ def awaits_unavailable_owner(task):
     return _superseded_wait(task) or holds_proven_wait(task)
 
 
-def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
-    """Slow git and GitHub proof of the landed, independently approved head. No writes."""
+def require_replaceable_owner(api, state, task):
+    """Under the task lock: no open hold or handoff may be swept away by a new owner."""
+    key = task["id"]
+    _require(not api.has_terminal_fact(state, key), "closeout changed")
+    _require(not any(b["task_id"] == key and b["status"] != "resolved"
+                     for b in state.get("blockers", []))
+             and _finalize_only_handoffs(state, task), "outstanding handoff or blocker")
+
+
+def verify_unavailable_closeout(api, live, task, root, *, runtime=None, successor=None):
+    """Slow git and GitHub proof of the landed, independently approved head. No writes.
+
+    ``successor`` is the owner about to replace one of the reviewer's model
+    family. Only the family comparison sees it; every author is still checked.
+    """
     _require(awaits_unavailable_owner(task)
              and (_superseded_wait(task) or holds_proven_wait(task)
                   or not task.get("waiting_for")),
@@ -476,7 +489,8 @@ def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
     _validate_landed_source(api, live, task, owner_unavailable=True)
     _require(task.get("github_review_bridge", {}).get("decision") == "approve",
              "independent approval tag required")
-    _verify_git(api, task, task["integration_receipt"], root)
+    _verify_git(api, {**task, "owner": successor} if successor else task,
+                task["integration_receipt"], root)
     _approval_history(api, task, config_path(live, "activity_log"))
 
 
