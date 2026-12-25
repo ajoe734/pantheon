@@ -32,7 +32,7 @@
  ],
  "resume_point": {
   "card": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
-  "tracked_by": "original card acceptance items 1 and 7",
+  "tracked_by": "original card acceptance items 1 and 5 (this task's brief says 1 and 7; the original card has 6 items and the hosted readback is item 5)",
   "steps": [
    "Run measurement_command_for_coordinator from the DEV-2 evidence (read-only, on the host); replace the estimates in the two scoped_budgets with the measured values.",
    "After deployment, run scripts/backfill_keyed_aux_datasets.py without --apply (dry run).",
