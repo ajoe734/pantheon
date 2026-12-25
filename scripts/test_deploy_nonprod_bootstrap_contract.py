@@ -118,7 +118,7 @@ def test_projection_bootstrap_renders_profiled_postgres_without_other_credential
     assert services["postgres"]["environment"]["POSTGRES_PASSWORD"] == "isolated-render-test"
 
 
-@pytest.mark.parametrize("outer,expected", [(30, "30"), (90, "90"), (120, "120"), (1800, "120"), (3600, "120")])
+@pytest.mark.parametrize("outer,expected", [(30, "30"), (90, "90"), (120, "120"), (240, "240"), (300, "300"), (301, "300"), (1800, "300"), (3600, "300")])
 def test_bounded_source_rpc_budget_is_exported_and_capped(outer, expected):
     result = _source_profile_budget(outer=outer)
     assert result.returncode == 0, result.stderr
@@ -206,7 +206,16 @@ def test_workflow_coordinate_release_passes_predecessor_pair_shas() -> None:
     workflow = _workflow_text()
     coordinate_job = _extract_job(workflow, "coordinate-dev-release")
 
-    assert "PREVIOUS_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_backend_sha }}" in coordinate_job
+    # The predecessor pair is the one the FE manifest was built against, which
+    # can differ from the served BFF that rollback restores (previous_backend_sha).
+    assert (
+        "previous_fe_manifest_backend_sha: ${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+        in _extract_job(workflow, "deploy-dev")
+    )
+    assert (
+        "PREVIOUS_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}"
+        in coordinate_job
+    )
     assert "PREVIOUS_FRONTEND_SHA: ${{ needs.deploy-dev.outputs.previous_frontend_sha }}" in coordinate_job
     assert '--predecessor-fe-sha "${PREVIOUS_FRONTEND_SHA}"' in coordinate_job
     assert '--predecessor-bff-sha "${PREVIOUS_BACKEND_SHA}"' in coordinate_job

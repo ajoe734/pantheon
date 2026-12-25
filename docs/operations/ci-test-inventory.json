@@ -180,32 +180,11 @@
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
   },
   {
-   "path": "scripts/test_deploy_nonprod_bootstrap_contract.py",
-   "owner": "domain:delivery-scripts",
-   "reason": "failed when run once on the development host: 2 failed, 99 passed, 2 skipped in 26.18s",
-   "failing_tests": [
-    "scripts/test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[1800-120]",
-    "scripts/test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[3600-120]"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
    "path": "scripts/test_deploy_nonprod_env_parity.py",
    "owner": "domain:delivery-scripts",
    "reason": "failed when run once on the development host: 1 failed, 13 passed in 2.54s",
    "failing_tests": [
     "scripts/test_deploy_nonprod_env_parity.py::test_deploy_script_syntax_and_shared_function_contract"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
-   "path": "scripts/test_evolution_daily_sweep_deploy_contract.py",
-   "owner": "domain:delivery-scripts",
-   "reason": "failed when run once on the development host: 1 failed in 0.27s",
-   "failing_tests": [
-    "scripts/test_evolution_daily_sweep_deploy_contract.py::test_dev_root_deploy_proves_evolution_scheduler_tick"
    ],
    "measured": "2026-11-19",
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
@@ -226,17 +205,6 @@
    "reason": "failed when run once on the development host: 1 failed, 9 passed, 36 subtests passed in 0.80s",
    "failing_tests": [
     "scripts/test_ops_l12_python_packaging_provision_evidence.py::TestEvidenceChecksumAnchor::test_recorded_source_digests_match_the_committed_files"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
-   "path": "scripts/test_ppl_alloc_009_deploy_proof_gate.py",
-   "owner": "domain:delivery-scripts",
-   "reason": "failed when run once on the development host: 2 failed, 5 passed in 0.94s",
-   "failing_tests": [
-    "scripts/test_ppl_alloc_009_deploy_proof_gate.py::test_deploy_script_defaults_false_and_passes_exact_compose_env",
-    "scripts/test_ppl_alloc_009_deploy_proof_gate.py::test_deploy_script_allows_only_clean_strict_dev_root_when_enabled"
    ],
    "measured": "2026-11-19",
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
@@ -323,19 +291,6 @@
    "reason": "failed when run once on the development host: 1 failed in 0.32s",
    "failing_tests": [
     "scripts/test_smoke_operator_fallback_drills.py::OperatorFallbackDrillSmokeTest::test_bff_down_fallback_drill_exercises_non_bff_surfaces"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
-   "path": "scripts/test_source_ingest_deploy_diagnostics_contract.py",
-   "owner": "domain:delivery-scripts",
-   "reason": "failed when run once on the development host: 4 failed, 32 passed in 26.73s",
-   "failing_tests": [
-    "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_search_worker_failure_retained_before_compensation_without_payloads[stdout]",
-    "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_search_worker_failure_retained_before_compensation_without_payloads[stderr]",
-    "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale",
-    "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session"
    ],
    "measured": "2026-11-19",
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
