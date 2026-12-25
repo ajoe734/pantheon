@@ -1,0 +1,90 @@
+{
+  "task_id": "DEPLOY-SCRIPT-STALE-TESTS-IN-CI-20261224",
+  "evidence_level": "functional (local test runs); no VM or SSH access; hosted verification belongs to operator acceptance",
+  "base_sha": "071149a9f0",
+  "script_or_workflow_defects_found": [],
+  "failing_tests": [
+    {
+      "test": "scripts/test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[1800-120]",
+      "verdict": "test_stale",
+      "code_reference": "scripts/deploy_nonprod_vm.sh validate_source_refresh_profile (SOURCE_INGEST_CONTROLLER_TIMEOUT_SECONDS)",
+      "behaviour_changed_by": "7f2fa98231",
+      "what_changed": "Cap raised from 120s to 300s. scripts/test_deploy_nonprod_vm.py::test_validate_source_refresh_profile_caps_controller_timeout_at_300s already asserts 300.",
+      "new_assertion": "1800 and 3600 expect 300; added 240, 300 and 301 so both sides of the cap are checked."
+    },
+    {
+      "test": "scripts/test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[3600-120]",
+      "verdict": "test_stale",
+      "code_reference": "scripts/deploy_nonprod_vm.sh validate_source_refresh_profile (SOURCE_INGEST_CONTROLLER_TIMEOUT_SECONDS)",
+      "behaviour_changed_by": "7f2fa98231",
+      "what_changed": "Cap raised from 120s to 300s. scripts/test_deploy_nonprod_vm.py::test_validate_source_refresh_profile_caps_controller_timeout_at_300s already asserts 300.",
+      "new_assertion": "1800 and 3600 expect 300; added 240, 300 and 301 so both sides of the cap are checked."
+    },
+    {
+      "test": "scripts/test_deploy_nonprod_bootstrap_contract.py::test_workflow_coordinate_release_passes_predecessor_pair_shas",
+      "verdict": "test_stale",
+      "code_reference": ".github/workflows/nonprod-deploy.yml coordinate-dev-release PREVIOUS_BACKEND_SHA",
+      "behaviour_changed_by": "68f0bcba53 (#8703)",
+      "what_changed": "Predecessor BFF is the FE manifest backend SHA, split from the served BFF that rollback restores.",
+      "new_assertion": "Exact previous_fe_manifest_backend_sha wiring, plus the deploy-dev output it comes from."
+    },
+    {
+      "test": "scripts/test_evolution_daily_sweep_deploy_contract.py::test_dev_root_deploy_proves_evolution_scheduler_tick",
+      "verdict": "test_stale",
+      "code_reference": "scripts/deploy_nonprod_vm.sh root) case; run_dev_candidate_compose; run_dev_advisory_check",
+      "behaviour_changed_by": "cf24df3552, then ac31de5ef9",
+      "what_changed": "cf24df3552 moved the root rollout to run_dev_candidate_compose up -d; ac31de5ef9 deliberately made the tick check advisory.",
+      "new_assertion": "The docker_compose_up rollout precedes the advisory evolution_daily_sweep invocation, and the candidate wrapper runs docker compose -p pantheon."
+    },
+    {
+      "test": "scripts/test_ppl_alloc_009_deploy_proof_gate.py::test_deploy_script_defaults_false_and_passes_exact_compose_env",
+      "verdict": "test_stale",
+      "code_reference": "scripts/deploy_nonprod_vm.sh with_dev_bff_runtime_env and root)/bff) rollouts",
+      "behaviour_changed_by": "cf24df3552, then a4dcf76ce3",
+      "what_changed": "Three repeated env assignments were folded into with_dev_bff_runtime_env (literal occurrences 3 to 2 to 1).",
+      "new_assertion": "Root config render assignment, the exact argument of all three helper calls, and a run of the real helper showing true and false reach the child process."
+    },
+    {
+      "test": "scripts/test_ppl_alloc_009_deploy_proof_gate.py::test_deploy_script_allows_only_clean_strict_dev_root_when_enabled",
+      "verdict": "test_stale",
+      "code_reference": "scripts/deploy_nonprod_vm.sh environment case '*) --environment must be dev'",
+      "behaviour_changed_by": "cda18f6881, then 504915569c",
+      "what_changed": "cda18f6881 added staging-live target checks ahead of the proof gate; 504915569c retired staging-live.",
+      "new_assertion": "staging-live is refused with '--environment must be dev' and prints no proof posture; the three dev rejections keep the proof gate message."
+    },
+    {
+      "test": "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale",
+      "verdict": "test_stale",
+      "code_reference": "scripts/deploy_nonprod_vm.sh check_taiwan_refresh_preflight; services/source_ingestion/chip_publication_schedule.py",
+      "behaviour_changed_by": "3bb68893de, then 261ea4a336 (#7599)",
+      "what_changed": "3bb68893de passes the shared helpers in TW_REFRESH_SHARED_HELPERS_PY. The KeyError hid a second change: 261ea4a336 publishes TAIFEX SSF session T at 06:50 Taipei on T+1, so an 11-05 readback is current at 16:00 on 11-06. scripts/test_deploy_nonprod_vm.py::test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh was updated for it then.",
+      "new_assertion": "Harness runs the script's own emitter and asserts the wiring. Stale case uses 11-04; added 06:49/06:50 boundary, 11-05 already_fresh and session_date checks."
+    },
+    {
+      "test": "scripts/test_source_ingest_deploy_diagnostics_contract.py::test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session",
+      "verdict": "test_stale",
+      "code_reference": "scripts/deploy_nonprod_vm.sh check_taiwan_refresh_preflight",
+      "behaviour_changed_by": "3bb68893de",
+      "what_changed": "Harness did not provide TW_REFRESH_SHARED_HELPERS_PY.",
+      "new_assertion": "Assertions unchanged; harness only."
+    }
+  ],
+  "note_on_task_brief": "Cause 5 (KeyError) is correct but not the only cause for the first taifex test; see its row.",
+  "results": {
+    "before": {
+      "scripts/test_deploy_nonprod_bootstrap_contract.py": "3 failed, 62 passed, 2 skipped in 20.80s",
+      "scripts/test_evolution_daily_sweep_deploy_contract.py": "1 failed",
+      "scripts/test_ppl_alloc_009_deploy_proof_gate.py": "2 failed, 5 passed",
+      "scripts/test_source_ingest_deploy_diagnostics_contract.py": "2 failed, 54 passed in 122.96s"
+    },
+    "after": {
+      "scripts/test_deploy_nonprod_bootstrap_contract.py": "68 passed, 2 skipped",
+      "scripts/test_evolution_daily_sweep_deploy_contract.py": "1 passed",
+      "scripts/test_ppl_alloc_009_deploy_proof_gate.py": "7 passed",
+      "scripts/test_source_ingest_deploy_diagnostics_contract.py": "56 passed"
+    }
+  },
+  "tests_deleted_or_skipped": "none; the 2 skips in the bootstrap file predate this change",
+  "inventory_change": "removed the four entries only; its old failing_tests for the diagnostics file also listed two search_worker tests that already passed",
+  "manifest_sync_required": false
+}

@@ -971,6 +971,20 @@ def _run_embedded_preflight(
     body = script.split("<<'PREFLIGHT_PY'\n", 1)[1].split("\nPREFLIGHT_PY", 1)[0]
     requested_paths: list[str] = []
 
+    # The preflight exec()s the helpers its caller passes in; produce them with
+    # the script's own emitter, exactly as check_taiwan_refresh_preflight does.
+    assert (
+        'TW_REFRESH_SHARED_HELPERS_PY="$(emit_taiwan_refresh_shared_helpers)" \\\n'
+        """    python3 - "${force}" <<'PREFLIGHT_PY'\n"""
+    ) in script
+    emitter = script.split("\nemit_taiwan_refresh_shared_helpers() {\n", 1)[1].split("\n}\n", 1)[0]
+    shared_helpers = subprocess.run(
+        ["bash", "-c", "emit() {\n" + emitter + "\n}\nemit"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             requested_paths.append(self.path)
@@ -1004,6 +1018,7 @@ def _run_embedded_preflight(
         "PANTHEON_REFRESH_PREFLIGHT_NOW": now_utc,
         "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": connector_id,
         "SOURCE_INGEST_BOUNDED_DATASET": dataset,
+        "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
     }
     try:
         proc = subprocess.run(
@@ -1043,6 +1058,8 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
     assert res_missing["reason"] == "dataset_missing"
     assert res_missing["connector_id"] == "tw-taifex-futures-options-chip"
     assert res_missing["dataset"] == "taifex_ssf_contracts"
+    # TAIFEX publishes session T at 06:50 Taipei on T+1, so at 16:00 on 11-06 the latest one is 11-05.
+    assert res_missing["session_date"] == "2026-11-05"
     assert any("/api/source-ingest/controller/readback" in p for p in paths_missing)
 
     # 2. Fresh TWSE snapshot + TAIFEX readback has taifex_futures_chip instead of taifex_ssf_contracts -> proceed
@@ -1064,24 +1081,47 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
     assert res_wrong_ds["status"] == "proceed"
     assert res_wrong_ds["reason"] == "dataset_missing"
 
-    # 3. Fresh TWSE snapshot + stale TAIFEX SSF readback from previous session -> proceed
-    stale_ssf_connector = {
-        "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {"last_success_at": "2026-11-05T07:30:00Z"},
-        "latest_source_record": {
-            "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
-            "status": "normalized",
-            "metadata": {"date": "2026-11-05", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-            "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-        },
-    }
+    # 3. Fresh TWSE snapshot + TAIFEX SSF readback older than the latest published session -> proceed
+    def ssf_connector(session: str) -> dict:
+        return {
+            "connector_id": "tw-taifex-futures-options-chip",
+            "freshness": {"last_success_at": f"{session}T07:30:00Z"},
+            "latest_source_record": {
+                "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
+                "status": "normalized",
+                "metadata": {"date": session, "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+                "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            },
+        }
+
     res_stale, _ = _run_embedded_preflight(
         now_utc="2026-11-06T08:00:00Z",
         twse_snapshot=fresh_twse_snapshot,
-        taifex_readback_connector=stale_ssf_connector,
+        taifex_readback_connector=ssf_connector("2026-11-04"),
     )
     assert res_stale["status"] == "proceed"
     assert res_stale["reason"] == "closed_session_missing"
+    assert res_stale["session_date"] == "2026-11-05"
+
+    # The same 11-04 readback is current until 11-05 is published at 06:50 Taipei on 11-06.
+    for now_utc, expected in (
+        ("2026-11-05T22:49:00Z", ("noop", "already_fresh", "2026-11-04")),
+        ("2026-11-05T22:50:00Z", ("proceed", "closed_session_missing", "2026-11-05")),
+    ):
+        res_boundary, _ = _run_embedded_preflight(
+            now_utc=now_utc,
+            twse_snapshot=fresh_twse_snapshot,
+            taifex_readback_connector=ssf_connector("2026-11-04"),
+        )
+        assert (res_boundary["status"], res_boundary["reason"], res_boundary["session_date"]) == expected
+
+    # The latest published session already stored is fresh even though 11-06 has closed.
+    res_published, _ = _run_embedded_preflight(
+        now_utc="2026-11-06T08:00:00Z",
+        twse_snapshot=fresh_twse_snapshot,
+        taifex_readback_connector=ssf_connector("2026-11-05"),
+    )
+    assert (res_published["status"], res_published["reason"]) == ("noop", "already_fresh")
 
     # 4. Fresh TAIFEX SSF readback for closed session -> noop/already_fresh
     fresh_ssf_connector = {
