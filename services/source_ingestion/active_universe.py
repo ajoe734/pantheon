@@ -1644,20 +1644,41 @@ def active_universe_policy_payload(
     }
 
 
+def filter_source_update_rules(
+    rules: Sequence[SourceUpdateRule | Mapping[str, Any]],
+    *,
+    connector_ids: Sequence[str] | None = None,
+) -> tuple[SourceUpdateRule, ...]:
+    """Normalize rules and optionally keep only those matching ``connector_ids``."""
+    normalized_rules = tuple(_rule(rule) for rule in rules)
+    if connector_ids is None:
+        return normalized_rules
+    wanted: set[str] = set()
+    for raw in connector_ids:
+        for part in str(raw or "").split(","):
+            cid = part.strip()
+            if cid:
+                wanted.add(cid)
+    return tuple(rule for rule in normalized_rules if rule.connector_id in wanted)
+
+
 def build_active_universe_update_plan(
     members: Sequence[ActiveUniverseMember | Mapping[str, Any]],
     *,
     rules: Sequence[SourceUpdateRule | Mapping[str, Any]] = DEFAULT_SOURCE_UPDATE_RULES,
+    connector_ids: Sequence[str] | None = None,
     personas: Sequence[Mapping[str, Any] | str] | None = None,
     runtime_bindings: Sequence[Mapping[str, Any]] | None = None,
     active_paper_symbols: Sequence[str] | None = None,
     market_data_storage_root: str | Path | None = None,
     connector_watermarks: Mapping[str, str | None] | None = None,
     run_date: str | None = None,
+    ranking_timeout_seconds: float | None = None,
     _resolved_gate_universe: Mapping[str, Any] | None = None,
+    _precomputed_gate_plans: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     normalized_members = tuple(_member(member) for member in members)
-    normalized_rules = tuple(_rule(rule) for rule in rules)
+    normalized_rules = filter_source_update_rules(rules, connector_ids=connector_ids)
     members_by_tier: dict[str, list[str]] = {tier.value: [] for tier in UniverseTier}
     for member in normalized_members:
         members_by_tier[member.tier.value].append(member.symbol)
@@ -1685,6 +1706,7 @@ def build_active_universe_update_plan(
             market_data_storage_root,
             active_symbols=gate_active_symbols,
             run_date=effective_run_date,
+            timeout_seconds=ranking_timeout_seconds,
         )
 
     connector_updates: list[dict[str, Any]] = []
@@ -1702,7 +1724,7 @@ def build_active_universe_update_plan(
             and resolved_gate is not None
             and FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
         )
-        gate_plan: dict[str, Any] | None = None
+        gate_plan: Mapping[str, Any] | None = None
         if symbol_scope in {"global_no_symbol_filter", "market_context_no_symbol_filter"}:
             symbols = []
         elif symbol_scope == "active_tw_paper_persona_underlyings":
@@ -1714,14 +1736,18 @@ def build_active_universe_update_plan(
                 rule_metadata=rule.metadata,
             )
         if is_gate_fundamental and resolved_gate is not None:
-            wm = (connector_watermarks or {}).get(rule.connector_id)
-            gate_plan = _plan_finmind_gate_rotation(
-                rule=rule,
-                active_symbols=symbols,
-                resolved=resolved_gate,
-                watermark=wm,
-                run_date=effective_run_date,
-            )
+            rule_key = (rule.connector_id, rule.dataset)
+            if _precomputed_gate_plans is not None and rule_key in _precomputed_gate_plans:
+                gate_plan = _precomputed_gate_plans[rule_key]
+            else:
+                wm = (connector_watermarks or {}).get(rule.connector_id)
+                gate_plan = _plan_finmind_gate_rotation(
+                    rule=rule,
+                    active_symbols=symbols,
+                    resolved=resolved_gate,
+                    watermark=wm,
+                    run_date=effective_run_date,
+                )
             symbols = list(gate_plan["job_symbols"])
         elif rule.max_symbols_per_run is not None:
             symbols = symbols[: int(rule.max_symbols_per_run)]
@@ -1784,6 +1810,7 @@ def build_active_universe_job_fanout(
     members: Sequence[ActiveUniverseMember | Mapping[str, Any]],
     *,
     rules: Sequence[SourceUpdateRule | Mapping[str, Any]] = DEFAULT_SOURCE_UPDATE_RULES,
+    connector_ids: Sequence[str] | None = None,
     run_date: str,
     default_max_symbols_per_job: int = 50,
     personas: Sequence[Mapping[str, Any] | str] | None = None,
@@ -1791,12 +1818,13 @@ def build_active_universe_job_fanout(
     active_paper_symbols: Sequence[str] | None = None,
     market_data_storage_root: str | Path | None = None,
     connector_watermarks: Mapping[str, str | None] | None = None,
+    ranking_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     if default_max_symbols_per_job < 1:
         raise ValueError("default_max_symbols_per_job must be >= 1")
     fanout_started = time.monotonic()
     normalized_members = tuple(_member(member) for member in members)
-    normalized_rules = tuple(_rule(rule) for rule in rules)
+    normalized_rules = filter_source_update_rules(rules, connector_ids=connector_ids)
     resolved_gate: dict[str, Any] | None = None
     gate_ranking_ms = 0.0
     if (
@@ -1818,8 +1846,31 @@ def build_active_universe_job_fanout(
             market_data_storage_root,
             active_symbols=gate_active_symbols,
             run_date=run_date,
+            timeout_seconds=ranking_timeout_seconds,
         )
         gate_ranking_ms = (time.monotonic() - ranking_started) * 1000.0
+
+    sorted_rules = sorted(normalized_rules, key=lambda item: (item.priority, item.connector_id, item.dataset))
+    precomputed_gate_plans: dict[tuple[str, str], dict[str, Any]] = {}
+    if market_data_storage_root is not None and resolved_gate is not None:
+        for rule in sorted_rules:
+            if FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) != rule.dataset:
+                continue
+            eligible = [
+                member
+                for member in normalized_members
+                if member.market == rule.market and member.tier in set(rule.eligible_tiers)
+            ]
+            symbols = _unique_symbols(member.symbol for member in eligible)
+            wm = (connector_watermarks or {}).get(rule.connector_id)
+            precomputed_gate_plans[(rule.connector_id, rule.dataset)] = _plan_finmind_gate_rotation(
+                rule=rule,
+                active_symbols=symbols,
+                resolved=resolved_gate,
+                watermark=wm,
+                run_date=run_date,
+            )
+
     plan_started = time.monotonic()
     plan = build_active_universe_update_plan(
         normalized_members,
@@ -1831,13 +1882,14 @@ def build_active_universe_job_fanout(
         connector_watermarks=connector_watermarks,
         run_date=run_date,
         _resolved_gate_universe=resolved_gate,
+        _precomputed_gate_plans=precomputed_gate_plans,
     )
     plan_ms = (time.monotonic() - plan_started) * 1000.0
 
     jobs: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     fanout_rules_ms: list[dict[str, Any]] = []
-    for rule in sorted(normalized_rules, key=lambda item: (item.priority, item.connector_id, item.dataset)):
+    for rule in sorted_rules:
         rule_started = time.monotonic()
         eligible = [
             member
@@ -1865,14 +1917,7 @@ def build_active_universe_job_fanout(
             and FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(rule.connector_id) == rule.dataset
             and symbols
         ):
-            wm = (connector_watermarks or {}).get(rule.connector_id)
-            gate_plan = _plan_finmind_gate_rotation(
-                rule=rule,
-                active_symbols=symbols,
-                resolved=resolved_gate,
-                watermark=wm,
-                run_date=run_date,
-            )
+            gate_plan = precomputed_gate_plans[(rule.connector_id, rule.dataset)]
             if gate_plan["active_exceeds_cap"]:
                 batch_size = int(rule.max_symbols_per_run or default_max_symbols_per_job)
                 batches = [symbols[index : index + batch_size] for index in range(0, len(symbols), batch_size)]
