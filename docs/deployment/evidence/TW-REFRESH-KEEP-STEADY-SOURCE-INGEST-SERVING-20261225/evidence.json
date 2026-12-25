@@ -1,0 +1,64 @@
+{
+ "task_id": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+ "design_written_before_code": true,
+ "why_recreated_today": [
+  "manage_source_ingest_refresh_runtime runs 'docker compose up' with another environment: PANTHEON_EXTERNAL_EGRESS(_ALLOWED_HOSTS), FINMIND_API_TOKEN and SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS come from the container environment, which only a recreate can change; SOURCE_INGEST_MAX_RECORDS is also cached once in SourceIngestRuntime.__init__ (MAX_RECORDS_PER_JOB); startup also imports credential presence for the FinMind token.",
+  "The steady controller and projector are stopped so one controller owns the window (unchanged by this task)."
+ ],
+ "chosen_design": {
+  "summary": "The steady source-ingest process accepts the bounded posture at runtime. The deploy script writes a posture file into the container's private /tmp through 'docker exec -i' (token on stdin, never in argv); a watcher thread in runtime.py applies it to the process environment and MAX_RECORDS_PER_JOB, reruns the configured-connector import and acknowledges. Removing the file reverts the exact original values. The container is never recreated or stopped.",
+  "guarantees": [
+   "one controller owns the window: unchanged stop/start of scheduler and projector and lease wait",
+   "egress is exactly the run hosts while applied; the steady allowlist is restored on removal",
+   "FinMind token is in the posture only for FinMind profiles",
+   "no new HTTP surface: writing needs docker access, which can already recreate the container",
+   "an expiry (6 h) reverts a posture left by a dead run; a recreate drops it",
+   "an image without the watcher is refused before anything is written (fail closed, no recreate)",
+   "restore recreates only when the container is not running, unhealthy, or its Config.Env differs from the steady posture"
+  ],
+  "rejected_alternative": {
+   "name": "second one-shot source-ingest API container on the shared volume",
+   "reason": "static audit: SnapshotUniverse membership is loaded once and rewritten whole (either process can withdraw the other's symbols); startup receipt recovery can mark the other process's live run failed; DLQ, health, usage, proposals are load-once and would go stale in the steady reader."
+  }
+ },
+ "implementation": {
+  "files": [
+   "scripts/deploy_nonprod_vm.sh",
+   "services/source_ingestion/runtime.py",
+   "docker-compose.yml"
+  ],
+  "writer_budget": {
+   "manifest_entry_registered": "docs/operations/storage-manifest.json runtime_budgets",
+   "files": 2,
+   "max_bytes_each": 4096,
+   "growth_per_day": 0,
+   "cadence": "per bounded refresh window",
+   "cleanup": "restore, 6 h expiry, container recreate"
+  },
+  "outcome_fields": "bounded_runtime.enter_recreates=0, restore_recreates=0 on the normal path (1 only when restore had to recreate); enter_count added"
+ },
+ "offline_verification": {
+  "after_merge_of_origin_dev": true,
+  "passed": [
+   "test_dev_tw_market_refresh.py, test_dev_tw_market_refresh_workflow.py, test_dev_finmind_broker_backfill_workflow.py: 386",
+   "test_deploy_nonprod_vm.py with -n 6: 355 passed, 9 failed; the 18 tests matching those names pass when run serially",
+   "storage manifest check and its unit tests"
+  ],
+  "failing_out_of_scope": {
+   "scripts/test_finmind_kbar_release_preflight.py": "29 failures caused by this change: they expect source-ingest compose up on enter and restore. Passes on origin/dev."
+  },
+  "failing_on_origin_dev_too": [
+   "test_deploy_nonprod_artifact_restore.py",
+   "test_dev_acceptance_stage.py (1)",
+   "test_issue_dev_paper_principals.py (2)"
+  ],
+  "not_completed": [
+   "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal did not finish inside 10 minutes (store-only test)"
+  ]
+ },
+ "residual_findings": [
+  "memory.peak and memory held by the serving process are no longer reset by a recreate: the reported peak covers the life of the container, and heap growth of a bounded run stays until the next deploy. Every run on 2026-12-24 reached the 6 GiB limit (oom_killed=false); watch on hosted.",
+  "A refresh that runs this script against a source-ingest image without the posture watcher refuses the bounded entry (no recreate) until that image is deployed."
+ ],
+ "hosted_acceptance": "pending (coordinator reads after deploy)"
+}

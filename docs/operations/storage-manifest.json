@@ -8934,6 +8934,29 @@
    "readers": [
     "OpenClaw Gateway"
    ]
+  },
+  {
+   "name": "source-ingest runtime posture files (/tmp/pantheon-source-ingest-posture/posture.json, applied.json)",
+   "kind": "container_private_files",
+   "owner": "source_ingestion",
+   "task": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+   "register_class": "RC2",
+   "bound_status": "bounded",
+   "writer": "runtime_posture_client (run by scripts/deploy_nonprod_vm.sh through docker exec) writes posture.json; the RuntimePosture thread of source-ingest writes applied.json",
+   "cadence": "one apply and one clear per bounded refresh window (a few per day, event driven; no new job); applied.json is also written once at process start",
+   "count_at_hosted_scale": "at most 2 files in the one source-ingest container",
+   "size": "posture.json under 4 KiB (five keys; it holds the FinMind token of a FinMind run, mode 0600); applied.json under 128 bytes",
+   "growth_driver": "none: fixed names, replaced atomically",
+   "growth_per_day": "0 net",
+   "cap": "RUNTIME_POSTURE_KEYS allows five keys; one posture.json and one applied.json",
+   "cleanup": "posture.json is removed by every restore, after RUNTIME_POSTURE_TTL_SECONDS (6 h) by the watcher, and with the container on recreate",
+   "bound_proof": {
+    "file": "services/source_ingestion/runtime.py",
+    "contains": "self.posture_path.unlink(missing_ok=True)"
+   },
+   "readers": [
+    "source-ingest"
+   ]
   }
  ]
 }

@@ -3577,6 +3577,14 @@ wait_for_bounded_source_ingest_readiness() {
   done
 }
 
+# Drops the bounded posture (status 3 = an image without one).
+source_ingest_runtime_posture_clear() {
+  local rc=0
+  [[ -n "${1:-}" ]] || return 0
+  docker exec -i "$1" sh -c 'test -e "${SOURCE_INGEST_RUNTIME_POSTURE_DIR:-/nonexistent}/applied.json" || exit 3; exec python3 -c "from services.source_ingestion.runtime import runtime_posture_client as c; raise SystemExit(c(\"$1\"))"' posture clear >/dev/null || rc=$?
+  (( rc == 0 || rc == 3 ))
+}
+
 manage_source_ingest_refresh_runtime() {
   local env_path="$1" action="$2" img_id="$3" arg="${4:-}"
   python3 - "${env_path}" "${action}" "${img_id}" "${arg}" <<'PY'
@@ -3602,7 +3610,8 @@ if action == "bounded":
         env["SOURCE_INGEST_BOUNDED_DATASET"] = bounded_dataset
     # A supplied FINMIND_API_TOKEN overrides the recorded one for this window only;
     # restore rebuilds the recorded pre-environment.
-    if os.environ.get("PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN") == "true" or os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") in ("tw-finmind-broker-daily-report", "tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation", "tw-finmind-kbar-1m"):
+    needs_finmind_token = os.environ.get("PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN") == "true" or os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") in ("tw-finmind-broker-daily-report", "tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation", "tw-finmind-kbar-1m")
+    if needs_finmind_token:
         finmind_token = os.environ.get("FINMIND_API_TOKEN") or ""
         if not finmind_token:
             raise SystemExit("FINMIND_API_TOKEN is required for the FinMind bounded refresh")
@@ -3630,6 +3639,60 @@ elif action == "restore":
     restored_env.update({k: env[k] for k in controlled if k != "SOURCE_INGEST_CONTROLLER_MODE" or k in restored_env})
 # "up --no-build" trusts image names and a stale tag can point at a rejected build:
 # pin source-ingest to the recorded running image ID, which must exist locally.
+POSTURE_SH = ('test -e "${SOURCE_INGEST_RUNTIME_POSTURE_DIR:-/nonexistent}/applied.json" || exit 3; '
+              'exec python3 -c "from services.source_ingestion.runtime import runtime_posture_client as c; raise SystemExit(c(\\"$1\\"))"')
+
+def running_container():
+    cid = subprocess.check_output(cmd + ["ps", "-q", "source-ingest"], text=True).strip()
+    if not cid:
+        return "", ""
+    image = subprocess.check_output(["docker", "inspect", "--format", "{{.Image}}", cid], text=True).strip()
+    return cid, image
+
+def posture(cid, operation, payload=""):
+    return subprocess.run(["docker", "exec", "-i", cid, "sh", "-c", POSTURE_SH, "posture", operation],
+                          input=payload, text=True, stdout=subprocess.DEVNULL).returncode
+
+def container_env(cid):
+    return json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .Config.Env}}", cid], text=True).strip())
+
+def intended_env():
+    # Compare against the intended restored environment: pre env with only the
+    # restore-controlled keys replaced; image/other env invariants stay strict.
+    # SOURCE_INGEST_CONTROLLER_MODE is only passed to the scheduler service in
+    # docker-compose.yml, never the source-ingest container, so it is expected
+    # only when the recorded pre-environment carried it. Egress keys stay strict.
+    pre_keys = {x.split("=", 1)[0] for x in pre_list}
+    intended = {x for x in pre_list if x.split("=", 1)[0] not in controlled}
+    return intended | {f"{k}={env[k]}" for k in controlled if k != "SOURCE_INGEST_CONTROLLER_MODE" or k in pre_keys}
+
+# Never recreated or stopped: the serving process takes the run's posture.
+if action == "bounded":
+    cid, current_img = running_container()
+    if not cid:
+        raise SystemExit("source-ingest container not found")
+    if current_img != expected_img:
+        raise SystemExit(f"source-ingest container image ID {current_img} != expected {expected_img}")
+    keys = ["PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "SOURCE_INGEST_MAX_RECORDS"]
+    if needs_finmind_token:
+        keys.append("FINMIND_API_TOKEN")
+    if arg:
+        keys.append("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS")
+    rc = posture(cid, "apply", json.dumps({k: env[k] for k in keys if k in env}))
+    if rc != 0:
+        raise SystemExit(f"source-ingest did not accept the bounded posture (status {rc}); not recreating it")
+    raise SystemExit(0)
+
+# Restore: drop the posture; recreate only a container that is not the steady one.
+force = []
+cid, current_img = running_container()
+if cid:
+    if posture(cid, "clear") not in (0, 3):
+        force = ["--force-recreate"]
+    elif current_img == expected_img and set(container_env(cid)) == intended_env():
+        health = subprocess.check_output(["docker", "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{end}}", cid], text=True).strip()
+        if health != "unhealthy":
+            raise SystemExit(0)
 if expected_img:
     import atexit, shutil, tempfile
     pin_dir = tempfile.mkdtemp(prefix="source-ingest-pin-")
@@ -3639,15 +3702,14 @@ if expected_img:
         os.chmod(pin_file, 0o600)
         json.dump({"services": {"source-ingest": {"image": expected_img, "pull_policy": "never"}}}, f)
     cmd += ["-f", pin_file]
-    if action == "restore":
-        env_file = os.path.join(pin_dir, "source-ingest-env.yml")
-        with open(env_file, "w", encoding="utf-8") as f:
-            os.chmod(env_file, 0o600)
-            # !override is already used by repository Compose files. $$ protects
-            # captured literal dollars (including secrets) from interpolation.
-            literal_env = {k: v.replace("$", "$$") for k, v in restored_env.items()}
-            f.write("services:\n  source-ingest:\n    environment: !override " + json.dumps(literal_env) + "\n")
-        cmd += ["-f", env_file]
+    env_file = os.path.join(pin_dir, "source-ingest-env.yml")
+    with open(env_file, "w", encoding="utf-8") as f:
+        os.chmod(env_file, 0o600)
+        # !override is already used by repository Compose files. $$ protects
+        # captured literal dollars (including secrets) from interpolation.
+        literal_env = {k: v.replace("$", "$$") for k, v in restored_env.items()}
+        f.write("services:\n  source-ingest:\n    environment: !override " + json.dumps(literal_env) + "\n")
+    cmd += ["-f", env_file]
     try:
         model = json.loads(subprocess.check_output(cmd + ["config", "--format", "json", "source-ingest"], env=env, text=True))
         ref = (model["services"]["source-ingest"].get("image") or "pantheon-source-ingest")
@@ -3657,28 +3719,20 @@ if expected_img:
         raise SystemExit("source-ingest compose image reference could not be resolved; not recreating") from None
     if resolved != expected_img:
         raise SystemExit(f"source-ingest compose image {ref} resolves to {resolved} != recorded running image {expected_img}; not recreating")
-subprocess.run(cmd + ["up", "-d", "--no-deps", "--no-build", "source-ingest"], env=env, check=True)
+subprocess.run(cmd + ["up", "-d", "--no-deps", "--no-build", *force, "source-ingest"], env=env, check=True)
 cid = subprocess.check_output(cmd + ["ps", "-q", "source-ingest"], text=True).strip()
 if not cid:
     raise SystemExit("source-ingest container not found")
 current_img = subprocess.check_output(["docker", "inspect", "--format", "{{.Image}}", cid], text=True).strip()
 if current_img != expected_img:
     raise SystemExit(f"source-ingest container image ID {current_img} != expected {expected_img}")
-if action == "restore":
-    post_list = json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .Config.Env}}", cid], text=True).strip())
-    # Compare against the intended restored environment: pre env with only the
-    # restore-controlled keys replaced; image/other env invariants stay strict.
-    intended = {x for x in pre_list if x.split("=", 1)[0] not in controlled}
-    # SOURCE_INGEST_CONTROLLER_MODE is only passed to the scheduler service in
-    # docker-compose.yml, never the source-ingest container, so it is expected
-    # only when the recorded pre-environment carried it. Egress keys stay strict.
-    pre_keys = {x.split("=", 1)[0] for x in pre_list}
-    intended |= {f"{k}={env[k]}" for k in controlled if k != "SOURCE_INGEST_CONTROLLER_MODE" or k in pre_keys}
-    if set(intended) != set(post_list):
-        # Report only key names, including keys whose value changed; never values.
-        added = sorted({x.split("=", 1)[0] for x in set(post_list) - intended})
-        removed = sorted({x.split("=", 1)[0] for x in intended - set(post_list)})
-        raise SystemExit(f"restored container env mismatch: added={added}, removed={removed}")
+post_list = container_env(cid)
+intended = intended_env()
+if set(intended) != set(post_list):
+    # Report only key names, including keys whose value changed; never values.
+    added = sorted({x.split("=", 1)[0] for x in set(post_list) - intended})
+    removed = sorted({x.split("=", 1)[0] for x in intended - set(post_list)})
+    raise SystemExit(f"restored container env mismatch: added={added}, removed={removed}")
 PY
   local runtime_rc=$?
   (( runtime_rc == 0 )) || return "${runtime_rc}"
@@ -5499,6 +5553,10 @@ bounded_runtime_retire_if_not_in_place() {
     retire_reason="restored_in_place"
   fi
   [[ -n "${retire_reason}" ]] || return 1
+  if ! source_ingest_runtime_posture_clear "${cid}"; then
+    info "bounded runtime record ${dir} looks ${retire_reason} but the bounded posture could not be dropped; restoring it as recorded"
+    return 1
+  fi
   steady_posture_problem
   if [[ -n "${reason}" ]]; then
     info "bounded runtime record ${dir} looks ${retire_reason} but the steady posture is not healthy (${reason}); restoring it as recorded"
@@ -5526,7 +5584,7 @@ print(json.dumps({"retired": {"current_image": a[3], "phase": a[1], "reason": a[
 # BOUNDED_RUNTIME_SUMMARY_JSON and, on failure, BOUNDED_RUNTIME_RESTORE_FAILED_PART.
 # The state directory is removed only on success.
 bounded_runtime_restore_from_state() {
-  local dir="$1" restore_rc=0 cid current_image="" parts=() sched_cid sched_mode readiness_rc=0 reason="" waited_cids=" "
+  local dir="$1" restore_rc=0 restore_recreates=0 cid current_image="" parts=() sched_cid sched_mode readiness_rc=0 reason="" waited_cids=" "
   BOUNDED_RUNTIME_SUMMARY_JSON=""; BOUNDED_RUNTIME_RETIRE_REASON=""; BOUNDED_RUNTIME_RESTORE_FAILED_PART=""
   [[ -s "${dir}/state.env" && -s "${dir}/pre_env.json" ]] || { info "bounded runtime state ${dir} is incomplete; refusing unverified restore" >&2; BOUNDED_RUNTIME_RESTORE_FAILED_PART="record_incomplete"; return 1; }
   cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
@@ -5551,6 +5609,9 @@ bounded_runtime_restore_from_state() {
   else
     SOURCE_INGEST_RESTORE_CONTROLLER_MODE="${BR_CONTROLLER_MODE:-reconcile_only}" \
       manage_source_ingest_refresh_runtime "${dir}/pre_env.json" restore "${BR_IMAGE_ID}" defer_ready || readiness_rc=$?
+    local restored_cid
+    restored_cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
+    [[ "${restored_cid}" == "${cid}" ]] || restore_recreates=1
     # Image/env/recreate failures are final; readiness is awaited only after the steady scheduler is up.
     if (( readiness_rc != 0 )); then restore_rc=1; parts+=("source_ingest_restore"); fi
   fi
@@ -5590,8 +5651,8 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' 2>/dev/null || 
   fi
   BOUNDED_RUNTIME_SUMMARY_JSON="$(python3 -c 'import json,sys
 a=sys.argv[1:]
-print(json.dumps({"enter_recreates": int(a[0] or 0), "restore_recreates": 1, "memory_peak_bytes": int(a[1]) if a[1].isdigit() else None, "memory_limit_bytes": int(a[2]) if a[2].isdigit() else None, "oom_killed": a[3] == "true", "hosts": a[4], "finmind_token": a[5] == "true"}, sort_keys=True))' \
-    "${BR_ENTER_COUNT}" "${BR_PEAK_BYTES}" "${BR_LIMIT_BYTES}" "${BR_OOM}" "${BR_HOSTS}" "${BR_FINMIND}")"
+print(json.dumps({"enter_count": int(a[0] or 0), "enter_recreates": 0, "restore_recreates": int(a[6]), "memory_peak_bytes": int(a[1]) if a[1].isdigit() else None, "memory_limit_bytes": int(a[2]) if a[2].isdigit() else None, "oom_killed": a[3] == "true", "hosts": a[4], "finmind_token": a[5] == "true"}, sort_keys=True))' \
+    "${BR_ENTER_COUNT}" "${BR_PEAK_BYTES}" "${BR_LIMIT_BYTES}" "${BR_OOM}" "${BR_HOSTS}" "${BR_FINMIND}" "${restore_recreates}")"
   if (( restore_rc == 0 )); then
     rm -rf "${dir}"
   else
@@ -5661,6 +5722,10 @@ steady_posture_problem() {
     fi
     if [[ -n "${hl}" && "${hl}" != "healthy" ]]; then reason="${s}_${hl}"; return 0; fi
   done
+  c="$(docker compose -p pantheon -f docker-compose.yml ps --status running -q source-ingest 2>/dev/null | head -n1 || true)"
+  if [[ "$(docker exec "${c}" sh -c 'test -e "${SOURCE_INGEST_RUNTIME_POSTURE_DIR:-/nonexistent}/posture.json" && echo bounded_posture_present' 2>/dev/null || true)" == "bounded_posture_present" ]]; then
+    reason="bounded_posture_present"; return 0
+  fi
   c="$(docker compose -p pantheon -f docker-compose.yml ps --status running -q source-ingest-scheduler 2>/dev/null | head -n1 || true)"
   md="$(docker inspect --format '{{json .Config.Env}}' "${c}" 2>/dev/null | python3 -c 'import json,sys
 try:
@@ -6115,7 +6180,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       fi
     fi
     if [[ "${BOUNDED_RUN_MODE:-false}" == "true" ]]; then
-      # One bounded runtime per run: the profile ends here without recreating source-ingest. Only its own
+      # One bounded runtime per run: the profile ends here and the bounded posture stays applied. Only its own
       # one-shot containers go; the single steady restore is the run's steady check.
       (( ${#bounded_containers[@]} )) && docker rm -f "${bounded_containers[@]}" >/dev/null 2>&1 || true
       remove_source_ingest_compose_leftovers
@@ -6200,7 +6265,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     (( ${#steady_ids[@]} )) && docker stop "${steady_ids[@]}" >/dev/null
     steady_stopped_at="$(date +%s)"
     if [[ "${BOUNDED_RUN_MODE}" == "true" ]]; then
-      # The one recreate into the bounded runtime of this run: egress is exactly the union of the
+      # The one entry into the bounded runtime of this run (the serving container is not recreated): egress is exactly the union of the
       # hosts of the run's profiles and the FinMind token is carried only when the run has a FinMind profile.
       PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS="${PANTHEON_BOUNDED_RUNTIME_HOSTS}" \
       PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN="${PANTHEON_BOUNDED_RUNTIME_FINMIND:-false}" \
@@ -6210,7 +6275,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       manage_source_ingest_refresh_runtime "${steady_env}" "bounded" "${running_image_id}" "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}"
     fi
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null || true)"
-    [[ -n "${cid}" ]] || error "running source-ingest container not found after bounded runtime recreation"
+    [[ -n "${cid}" ]] || error "running source-ingest container not found after entering the bounded runtime"
     lease_wait=$(( steady_lease_seconds + 1 - ($(date +%s) - steady_stopped_at) ))
     if (( steady_lease_seconds > 0 && lease_wait > 0 )); then
       info "waiting ${lease_wait}s for the stopped steady source controller lease to expire"
@@ -6224,7 +6289,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       info "bounded runtime of run ${PANTHEON_REFRESH_RUN_ID} entered once: hosts=${PANTHEON_BOUNDED_RUNTIME_HOSTS} finmind_token=${PANTHEON_BOUNDED_RUNTIME_FINMIND:-false}"
     fi
   else
-    # Already inside the run's bounded runtime: no stop, no recreate, no lease wait. Wait for its health.
+    # Already inside the run's bounded runtime: no stop, no second entry, no lease wait. Wait for its health.
     wait_for_bounded_source_ingest_readiness \
       || error "source-ingest of the bounded runtime did not report ready (bounded_runtime_not_ready)"
     cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null || true)"
