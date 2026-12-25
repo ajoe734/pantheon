@@ -1,0 +1,20 @@
+{
+  "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base": "origin/dev 2d461250ec",
+  "status": "analysis only; no product change; waiting for artifact-contract approval",
+  "hosted_behavior_claimed": false,
+  "measurement_status": "Not measured. The findings below come from reading the code plus the hosted stage lines quoted in the task brief. The local volume pantheon_source-ingest-data on the worker VM holds only small files dated 2026-09-02, not hosted-size data.",
+  "code_reading_findings": {
+    "warm_instrument_authority": "runtime.py _scan_dirs_with_summary: _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE (stat hints) is process-local, so on every start each summarized date re-hashes all of its run files with file_sha256. files_read and bytes_read count JSON decodes only, so they report 0 while the hashing runs. Likely the 116 to 143 s; to be measured. Grows with stored run files. Candidate fix (runtime.py): persist a stat signature (inode, size, mtime_ns, ctime_ns) beside each content hash and hash only on mismatch.",
+    "warm_latest_record": "runtime.py _sync_and_list_source_records: the Postgres repository starts lazy (startup_replay=False), but this call SELECTs every source_record row, builds all SourceRecord objects and retains them in repo._source_records. Likely the 2.6 GB and 45 s; to be measured. Also called by the metrics path (runtime.py, source_record_count). Candidate fix (runtime.py): select the per-connector winner and the count in the database without retaining rows, keeping the ranking of _source_record_rank_key.",
+    "schedule_store": "docker-compose.yml fixes SOURCE_INGEST_RECEIPT_RETENTION_DAYS to \"0\" (keeps every receipt; its comment calls enforcing an operator decision), and tests/test_retention.py test_compose_keeps_retention_report_only_and_mounts_the_evidence_read_only asserts that value. Each start scans and then replays the whole journal (scheduler.py JsonlIngestScheduleStore.reload). How many receipts a 30 day cap would drop on hosted is not known."
+  },
+  "requested_artifacts": [
+    "docker-compose.yml",
+    "services/source_ingestion/scheduler.py",
+    "services/source_ingestion/tests/test_retention.py"
+  ],
+  "manifest_sync_required": false
+}
