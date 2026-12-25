@@ -363,6 +363,9 @@ services:
       SOURCE_INGEST_CONTROLLER_STATE_PATH: /data/source-ingest/controller_state.json
       SOURCE_INGEST_REQUIREMENT_STATE_PATH: /data/source-ingest/requirement_snapshots.jsonl
       SOURCE_INGEST_CONTROLLER_TOKEN_FILE: /data/source-ingest/controller_token
+      # A bounded refresh applies its egress, token and record cap to the serving process through files here
+      # (container-private, never a shared volume), so this container is not recreated for a refresh.
+      SOURCE_INGEST_RUNTIME_POSTURE_DIR: /tmp/pantheon-source-ingest-posture
       # Stored-snapshot projection shared with completed ingest; paper reads via Source API.
       SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH: /data/source-ingest/latest_market_snapshots.jsonl
       # Snapshot store (design 4.2 S1). The dev value is dual: the journal is still written, SQLite is written
