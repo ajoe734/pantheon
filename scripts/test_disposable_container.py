@@ -151,9 +151,80 @@ def test_one_failed_removal_does_not_stop_the_rest(tmp_path):
     assert calls[-1] == ["volume", "prune", "--force"]
 
 
+# --- image pull with registry fallback, against a fake docker ----------------
+
+PUBLIC, MIRROR = dc.library_image("redis:7-alpine")
+DATA_LIMIT = "Error response from daemon: toomanyrequests: Data limit exceeded"
+RATE_EXCEEDED = "Error response from daemon: toomanyrequests: Rate exceeded"
+
+
+def _fake_pulls(monkeypatch, *answers: str, local: tuple[str, ...] = ()):
+    """Each pull takes the next answer: empty is success, anything else is the daemon error."""
+    pulls: list[str] = []
+    sleeps: list[float] = []
+    remaining = list(answers)
+
+    def run(cmd, **kwargs):
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0 if cmd[3] in local else 1, "", "")
+        assert cmd[:2] == ["docker", "pull"], cmd
+        pulls.append(cmd[2])
+        error = remaining.pop(0)
+        return subprocess.CompletedProcess(cmd, 1 if error else 0, "", error)
+
+    monkeypatch.setattr(dc.subprocess, "run", run)
+    monkeypatch.setattr(dc.time, "sleep", sleeps.append)
+    return pulls, sleeps
+
+
+@pytest.mark.parametrize("local", [PUBLIC, MIRROR])
+def test_available_image_uses_a_local_copy_without_pulling(monkeypatch, local):
+    pulls, _ = _fake_pulls(monkeypatch, local=(local,))
+    assert dc.available_image((PUBLIC, MIRROR)) == local
+    assert pulls == []
+
+
+@pytest.mark.parametrize(
+    "answers, expected, pulled, waited",
+    [
+        (("",), PUBLIC, [PUBLIC], []),
+        ((DATA_LIMIT, ""), PUBLIC, [PUBLIC, PUBLIC], [3.0]),
+        ((RATE_EXCEEDED, DATA_LIMIT, ""), MIRROR, [PUBLIC, PUBLIC, MIRROR], [3.0]),
+    ],
+    ids=["first-pull", "refused-once", "refused-by-first-registry"],
+)
+def test_available_image_retries_then_falls_back(monkeypatch, answers, expected, pulled, waited):
+    pulls, sleeps = _fake_pulls(monkeypatch, *answers)
+    assert dc.available_image((PUBLIC, MIRROR)) == expected
+    assert pulls == pulled
+    assert sleeps == waited
+
+
+def test_available_image_fails_when_both_registries_refuse(monkeypatch):
+    pulls, sleeps = _fake_pulls(monkeypatch, DATA_LIMIT, DATA_LIMIT, RATE_EXCEEDED, RATE_EXCEEDED)
+    # RuntimeError, not a skip: pytest.skip raises outside the Exception hierarchy.
+    with pytest.raises(RuntimeError) as failure:
+        dc.available_image((PUBLIC, MIRROR))
+    assert pulls == [PUBLIC, PUBLIC, MIRROR, MIRROR]
+    assert sleeps == [3.0, 3.0]
+    for text in (PUBLIC, MIRROR, DATA_LIMIT, RATE_EXCEEDED):
+        assert text in str(failure.value)
+
+
+def test_available_image_fails_at_once_on_an_unrelated_error(monkeypatch):
+    error = "Error response from daemon: manifest for redis:7-alpine not found: manifest unknown"
+    pulls, sleeps = _fake_pulls(monkeypatch, error)
+    with pytest.raises(RuntimeError) as failure:
+        dc.available_image((PUBLIC, MIRROR))
+    assert pulls == [PUBLIC]
+    assert sleeps == []
+    assert PUBLIC in str(failure.value) and error in str(failure.value)
+
+
 # --- real Docker daemon -------------------------------------------------------
 
-IMAGE = "public.ecr.aws/docker/library/redis:7-alpine"  # same index digest as docker.io/library/redis:7-alpine
+# Same index digest on both registries and as docker.io/library/redis:7-alpine.
+IMAGES = dc.library_image("redis:7-alpine")
 
 OWNER = """
 import subprocess, sys, time
@@ -187,7 +258,7 @@ def test_real_daemon_reaps_a_killed_owners_container_and_volume_only(tmp_path):
     named = f"reaper-test-named-{uuid.uuid4().hex[:10]}"
     # Anonymous volume that carries this test's label, so cleanup can be scoped to it.
     anonymous = f"type=volume,dst=/data,volume-label={scope}"
-    own = ["--label", scope, "--mount", anonymous, IMAGE, "sleep", "600"]
+    own = ["--label", scope, "--mount", anonymous, dc.available_image(IMAGES), "sleep", "600"]
 
     def volume_of(container: str) -> str:
         return _docker(

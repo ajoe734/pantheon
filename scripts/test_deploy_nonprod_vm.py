@@ -18,6 +18,12 @@ COMPOSE_PATH = ROOT / "docker-compose.yml"
 DEPLOY_SCRIPT = ROOT / "scripts" / "deploy_nonprod_vm.sh"
 
 MIN_POSTGRES_SHM_BYTES = 256 * 1024 * 1024  # 256MB floor
+# 8 KiB below the 512 KiB transport/read limits that reject a larger script.
+MAX_DEPLOY_SCRIPT_BYTES = 504 * 1024
+
+
+def test_deploy_script_keeps_size_headroom() -> None:
+    assert DEPLOY_SCRIPT.stat().st_size <= MAX_DEPLOY_SCRIPT_BYTES
 
 
 @pytest.mark.parametrize("failure,monitoring_bytes", [

@@ -310,18 +310,403 @@ def test_default_root_is_the_market_data_store_and_matches_compose_and_contract(
 def test_reader_follows_source_ingest_run_file_and_keyed_trees(tmp_path, monkeypatch):
     from services.research.regime.features import REGIME_INPUT_DATASETS, missing_input_datasets
     from services.source_ingestion.daily_bars_store import KEYED_DATASETS
+    from services.source_ingestion.feature_catalogue import normalized_dataset_for
 
     root = tmp_path / "market_data_store"
     assert missing_input_datasets(root) == list(REGIME_INPUT_DATASETS)
     for d in REGIME_INPUT_DATASETS:
-        (root / "normalized" / d).mkdir(parents=True)
+        (root / "normalized" / normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
     assert missing_input_datasets(root) == []
     monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
-    keyed = [d for d in REGIME_INPUT_DATASETS if d in KEYED_DATASETS]
+    keyed = [d for d in REGIME_INPUT_DATASETS if normalized_dataset_for(d) in KEYED_DATASETS]
     assert keyed and set(missing_input_datasets(root)) == set(keyed)
     for d in keyed:
-        (root / "keyed" / d).mkdir(parents=True)
+        (root / "keyed" / normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
     assert missing_input_datasets(root) == []
+
+
+def test_evaluate_succeeds_over_hosted_physical_store_and_409s_on_absent_dir(client, seeded, monkeypatch, tmp_path):
+    import json
+    import shutil
+    import tracemalloc
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import macro_feature_rows
+    from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+
+    a, _, _ = seeded
+    root = tmp_path / "market_data_store"
+    for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
+                     "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
+        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+
+    # Poison flow and margin files: evaluate must never open them.
+    for physical in ("tw_institutional_flow", "tw_margin_short_balance"):
+        p = root / "normalized" / physical / "date=2026-12-23" / "poison.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{invalid json", encoding="utf-8")
+
+    # Write real-shape hosted index observations from seeded fixture.
+    hosted_obs = S.hosted_observations("2026-12-23")
+    index_by_day: dict[str, list[dict]] = {}
+    for o in hosted_obs:
+        if o["dataset"] != "tw_index_daily":
+            continue
+        day = o["event_time"][:10]
+        index_by_day.setdefault(day, []).append({
+            "source_id": "tw-twse-mi-index",
+            "connector_id": "c-idx",
+            "dataset": "tw_index_daily",
+            "metadata": {
+                "dataset": "tw_index_daily",
+                "available_time": o["available_time"],
+                "ingest_time": o["ingest_time"],
+                "normalized_row": {
+                    "dataset": "tw_index_daily", "date": day, "series_id": o["entity"],
+                    "close": o["value"], "available_time": o["available_time"], "ingest_time": o["ingest_time"],
+                },
+            },
+        })
+    for day, recs in index_by_day.items():
+        p = root / "normalized" / "tw_index_daily" / f"date={day}" / "run-1.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+    # Write real NDC macro series (plus CBC noise that must be filtered out).
+    macro_src = [
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r1", trace_id="t1",
+            metadata={"series_id": "NDC:6099:MONITORING_SCORE", "period_end": "2026-08", "value": 33,
+                      "metrics": {"leading_index": 100.5, "coincident_index": 99.0},
+                      "available_time": "2026-09-28T08:00:00Z", "ingest_time": "2026-09-28T08:00:00Z"}),
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r2", trace_id="t2",
+            metadata={"series_id": "NDC:6099:MONITORING_SCORE", "period_end": "2026-09", "value": 35,
+                      "metrics": {"leading_index": 101.2, "coincident_index": 99.8},
+                      "available_time": "2026-10-29T08:00:00Z", "ingest_time": "2026-10-29T08:00:00Z"}),
+        SourceRecord(
+            source_id="collector-tw-macro-cbc", connector_id="c-cbc", source_type="macro", title="cbc",
+            content_ref="r3", trace_id="t3",
+            metadata={"series_id": "CBC:BP01D01:01", "period_end": "2026-09-30", "value": 31.8,
+                      "available_time": "2026-10-01T08:00:00Z", "ingest_time": "2026-10-01T08:00:00Z"}),
+    ]
+    macro_rows, rejected = macro_feature_rows(macro_src)
+    assert not rejected
+    mp = root / "normalized" / "tw_macro_series" / "date=2026-10-29" / "run-1.jsonl"
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    mp.write_text("\n".join(json.dumps({
+        "source_id": "c-macro", "connector_id": "c-macro", "dataset": "tw_macro_series",
+        "metadata": {"dataset": "tw_macro_series", "available_time": r["available_time"],
+                     "ingest_time": r["ingest_time"], "normalized_row": r},
+    }) for r in macro_rows) + "\n", encoding="utf-8")
+
+    # Write duplicated TAIFEX put/call rows for one session (newer wins).
+    opt_old = TaifexDerivativesChipAdapter().normalized_rows_from_payload([{
+        "Date": "20261222", "ContractCode": "TXO", "CallVolume": "10", "PutVolume": "9",
+        "PutCallVolumeRatio%": "90.00", "CallOI": "10", "PutOI": "5", "PutCallOIRatio%": "50.00",
+        "available_time": "2026-12-22T16:30:00Z", "ingest_time": "2026-12-22T16:30:00Z",
+    }], dataset="taifex_options_chip", contracts=["TXO"])[0]
+    opt_new = TaifexDerivativesChipAdapter().normalized_rows_from_payload([{
+        "Date": "20261222", "ContractCode": "TXO", "CallVolume": "10", "PutVolume": "10",
+        "PutCallVolumeRatio%": "98.66", "CallOI": "10", "PutOI": "6", "PutCallOIRatio%": "57.75",
+        "available_time": "2026-12-22T17:00:00Z", "ingest_time": "2026-12-22T17:00:00Z",
+    }], dataset="taifex_options_chip", contracts=["TXO"])[0]
+    for idx, row in enumerate((opt_old, opt_new), start=1):
+        op = root / "normalized" / "taifex_options_chip" / "date=2026-12-22" / f"run-{idx}.jsonl"
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps({
+            "source_id": "taifex", "connector_id": "c-taifex", "dataset": "taifex_options_chip",
+            "metadata": {"dataset": "taifex_options_chip", "available_time": row["available_time"],
+                         "ingest_time": row["ingest_time"], "normalized_row": row},
+        }) + "\n", encoding="utf-8")
+
+    monkeypatch.setenv(routes.STORE_ROOT_ENV, str(root))
+    monkeypatch.setattr(routes, "_observations_loader", _REAL_LOADER)
+    monkeypatch.setattr(routes, "utc_now_iso", lambda: "2026-12-24T10:02:00Z")
+
+    tracemalloc.start()
+    try:
+        resp = client.post("/api/registry/regime/evaluate", headers=a,
+                           json={"session": "2026-12-24", "latest_complete_session": True})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert resp.status_code == 200, resp.text
+    assert peak < 200 * 1024 * 1024, f"peak {peak} bytes"
+    body = resp.json()
+    assert body["evaluated_session"] == "2026-12-23"
+    ms = client.get("/api/registry/regime/market-state/TW/2026-12-23", headers=a).json()["market_states"][0]
+    assert ms["axes"]["volatility"]["short"]["available"] is True
+    assert ms["axes"]["macro"]["available"] is True
+    assert ms["axes"]["macro"]["as_of_session"] == "2026-09"
+    assert ms["axes"]["macro"]["state"] == "expansion"
+    assert ms["axes"]["risk_appetite"]["short"]["available"] is False
+
+    # Removing a real physical directory refuses 409 listing only that absent catalogue dataset.
+    shutil.rmtree(root / "normalized" / "tw_macro_series")
+    refused = client.post("/api/registry/regime/evaluate", headers=a,
+                          json={"session": "2026-12-24", "latest_complete_session": True})
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == {
+        "code": "session_data_incomplete",
+        "detail": "missing_datasets:tw_macro_ndc",
+    }
+
+
+def test_latest_complete_session_taifex_dedup_uses_evaluated_session_cutoff(monkeypatch, tmp_path):
+    """With latest_complete_session=True, non-index datasets use min(now, evaluated end-of-day)."""
+    import json
+    from services.research.regime.features import TAIEX_ENTITY, read_series
+    from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+
+    root = tmp_path / "market_data_store"
+    for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
+                     "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
+        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+
+    idx_path = root / "normalized" / "tw_index_daily" / "date=2026-12-23" / "run-1.jsonl"
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
+    idx_path.write_text(json.dumps({
+        "source_id": "tw-twse-mi-index", "connector_id": "c-idx", "dataset": "tw_index_daily",
+        "metadata": {
+            "dataset": "tw_index_daily",
+            "available_time": "2026-12-23T12:20:00Z",
+            "ingest_time": "2026-12-23T12:20:00Z",
+            "normalized_row": {
+                "dataset": "tw_index_daily", "date": "2026-12-23", "series_id": TAIEX_ENTITY,
+                "close": 23000.0,
+                "available_time": "2026-12-23T12:20:00Z",
+                "ingest_time": "2026-12-23T12:20:00Z",
+            },
+        },
+    }, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def _opt_row(ts: str, vol_ratio: str, oi_ratio: str) -> dict:
+        return TaifexDerivativesChipAdapter().normalized_rows_from_payload([{
+            "Date": "20261223", "ContractCode": "TXO", "CallVolume": "10", "PutVolume": "9",
+            "PutCallVolumeRatio%": vol_ratio, "CallOI": "10", "PutOI": "5", "PutCallOIRatio%": oi_ratio,
+            "available_time": ts, "ingest_time": ts,
+        }], dataset="taifex_options_chip", contracts=["TXO"])[0]
+
+    for fname, row in (
+        ("run-1.jsonl", _opt_row("2026-12-23T16:30:00Z", "90.00", "50.00")),
+        ("run-2.jsonl", _opt_row("2026-12-24T08:00:00Z", "98.66", "57.75")),
+    ):
+        op = root / "normalized" / "taifex_options_chip" / "date=2026-12-23" / fname
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps({
+            "source_id": "taifex", "connector_id": "c-taifex", "dataset": "taifex_options_chip",
+            "metadata": {"dataset": "taifex_options_chip", "available_time": row["available_time"],
+                         "ingest_time": row["ingest_time"], "normalized_row": row},
+        }) + "\n", encoding="utf-8")
+
+    monkeypatch.setenv(routes.STORE_ROOT_ENV, str(root))
+    monkeypatch.setattr(routes, "_observations_loader", _REAL_LOADER)
+
+    # Next-day request evaluating 2026-12-23 must keep Copy 1 (50.0), not let Copy 2 replace/hide it.
+    obs, evaluated = routes._preflight_observations(
+        routes.EvaluateRequest(session="2026-12-24", latest_complete_session=True),
+        now="2026-12-24T10:02:00Z",
+    )
+    assert evaluated == "2026-12-23"
+    pc = read_series(obs, "taifex_market_put_call", "open_interest_ratio", decision_time="2026-12-23", entity="TW")
+    assert len(pc) == 1 and float(pc.iloc[-1]) == 50.0
+
+    # Same-day cutoff: Copy 3 at 20:00Z must be excluded when now=17:00Z (min(now, end_of_day) == now).
+    copy3 = _opt_row("2026-12-23T20:00:00Z", "105.00", "65.00")
+    op3 = root / "normalized" / "taifex_options_chip" / "date=2026-12-23" / "run-3.jsonl"
+    op3.write_text(json.dumps({
+        "source_id": "taifex", "connector_id": "c-taifex", "dataset": "taifex_options_chip",
+        "metadata": {"dataset": "taifex_options_chip", "available_time": copy3["available_time"],
+                     "ingest_time": copy3["ingest_time"], "normalized_row": copy3},
+    }) + "\n", encoding="utf-8")
+
+    obs_same, eval_same = routes._preflight_observations(
+        routes.EvaluateRequest(session="2026-12-23", latest_complete_session=True),
+        now="2026-12-23T17:00:00Z",
+    )
+    assert eval_same == "2026-12-23"
+    pc_same = read_series(
+        obs_same, "taifex_market_put_call", "open_interest_ratio", decision_time="2026-12-23", entity="TW"
+    )
+    assert len(pc_same) == 1 and float(pc_same.iloc[-1]) == 50.0
+
+
+@pytest.mark.parametrize("use_latest", [False, True])
+def test_verify_inputs_detects_late_revisions_after_session_day(client, seeded, monkeypatch, tmp_path, use_latest):
+    """verify_inputs=true must invalidate and store revision N+1 when non-TAIFEX or TAIFEX inputs
+    for the evaluated session are revised after the session day, on both latest_complete_session paths."""
+    import json
+    from services.research.regime.features import TAIEX_ENTITY, read_series
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.collector_bundle import macro_feature_rows
+    from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+
+    a, _, _ = seeded
+    now = "2026-12-24T10:00:00Z"
+    req_session = "2026-12-24" if use_latest else "2026-12-23"
+    root = tmp_path / "market_data_store"
+    for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
+                     "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
+        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+
+    def _write_rec(rel_path: str, dataset: str, rows: list[dict]) -> None:
+        p = root / "normalized" / dataset / rel_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps({
+            "source_id": "test", "connector_id": "c-test", "dataset": dataset,
+            "metadata": {
+                "dataset": dataset,
+                "available_time": r["available_time"],
+                "ingest_time": r["ingest_time"],
+                "normalized_row": r,
+            },
+        }, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+    def _fut_rows(ts: str, net_offset: int) -> list[dict]:
+        payload = []
+        for c_idx, contract in enumerate(("TX", "MTX")):
+            for p_idx, part in enumerate(("外資及陸資", "投信", "自營商")):
+                net = (c_idx + 1) * 1000 + (p_idx + 1) * 100 + net_offset
+                payload.append({
+                    "Date": "20261223", "ContractCode": contract, "Identity": part,
+                    "TradingVolume(Long)": "10", "TradingVolume(Short)": "5", "TradingVolume(Net)": "5",
+                    "OpenInterest(Long)": str(max(net, 0) + 1000),
+                    "OpenInterest(Short)": str(max(-net, 0) + 1000),
+                    "OpenInterest(Net)": str(net),
+                    "available_time": ts, "ingest_time": ts,
+                })
+        return list(TaifexDerivativesChipAdapter().normalized_rows_from_payload(
+            payload, dataset="taifex_futures_chip", contracts=["TX", "MTX"],
+        ))
+
+    def _opt_row(ts: str, vol_ratio: str, oi_ratio: str) -> dict:
+        return TaifexDerivativesChipAdapter().normalized_rows_from_payload([{
+            "Date": "20261223", "ContractCode": "TXO", "CallVolume": "10", "PutVolume": "9",
+            "PutCallVolumeRatio%": vol_ratio, "CallOI": "10", "PutOI": "5", "PutCallOIRatio%": oi_ratio,
+            "available_time": ts, "ingest_time": ts,
+        }], dataset="taifex_options_chip", contracts=["TXO"])[0]
+
+    def _breadth_row(ts: str, adv: float) -> dict:
+        return {
+            "dataset": "tw_market_breadth_daily", "date": "2026-12-23",
+            "whole_market_advancers": adv, "whole_market_decliners": 400.0,
+            "available_time": ts, "ingest_time": ts,
+        }
+
+    def _idx_row(ts: str, close: float) -> dict:
+        return {
+            "dataset": "tw_index_daily", "date": "2026-12-23", "series_id": TAIEX_ENTITY,
+            "close": close, "available_time": ts, "ingest_time": ts,
+        }
+
+    # Initial store through 2026-12-23.
+    hosted_obs = S.hosted_observations("2026-12-23")
+    index_by_day: dict[str, list[dict]] = {}
+    orig_close_23 = 0.0
+    for o in hosted_obs:
+        if o["dataset"] != "tw_index_daily":
+            continue
+        day = o["event_time"][:10]
+        if day == "2026-12-23":
+            orig_close_23 = float(o["value"])
+        index_by_day.setdefault(day, []).append({
+            "dataset": "tw_index_daily", "date": day, "series_id": o["entity"],
+            "close": o["value"], "available_time": o["available_time"], "ingest_time": o["ingest_time"],
+        })
+    for day, recs in index_by_day.items():
+        _write_rec(f"date={day}/run-1.jsonl", "tw_index_daily", recs)
+
+    macro_rows, rejected = macro_feature_rows([
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r1", trace_id="t1",
+            metadata={"series_id": "NDC:6099:MONITORING_SCORE", "period_end": "2026-08", "value": 33,
+                      "metrics": {"leading_index": 100.5, "coincident_index": 99.0},
+                      "available_time": "2026-09-28T08:00:00Z", "ingest_time": "2026-09-28T08:00:00Z"}),
+        SourceRecord(
+            source_id="collector-tw-macro-ndc", connector_id="c-ndc", source_type="macro", title="ndc",
+            content_ref="r2", trace_id="t2",
+            metadata={"series_id": "NDC:6099:MONITORING_SCORE", "period_end": "2026-09", "value": 35,
+                      "metrics": {"leading_index": 101.2, "coincident_index": 99.8},
+                      "available_time": "2026-10-29T08:00:00Z", "ingest_time": "2026-10-29T08:00:00Z"}),
+    ])
+    assert not rejected
+    _write_rec("date=2026-10-29/run-1.jsonl", "tw_macro_series", list(macro_rows))
+    _write_rec("date=2026-12-23/run-1.jsonl", "tw_market_breadth_daily", [_breadth_row("2026-12-23T12:20:00Z", 500.0)])
+    _write_rec("date=2026-12-23/run-1.jsonl", "taifex_options_chip", [_opt_row("2026-12-23T16:30:00Z", "90.00", "50.00")])
+    _write_rec("date=2026-12-23/run-1.jsonl", "taifex_futures_chip", _fut_rows("2026-12-23T16:30:00Z", 0))
+
+    monkeypatch.setenv(routes.STORE_ROOT_ENV, str(root))
+    monkeypatch.setattr(routes, "_observations_loader", _REAL_LOADER)
+    monkeypatch.setattr(routes, "utc_now_iso", lambda: now)
+
+    def _eval(verify: bool = True):
+        r = client.post(
+            "/api/registry/regime/evaluate",
+            headers=a,
+            json={"session": req_session, "latest_complete_session": use_latest, "verify_inputs": verify},
+        )
+        assert r.status_code == 200, r.text
+        ms = client.get("/api/registry/regime/market-state/TW/2026-12-23", headers=a).json()["market_states"][-1]
+        assert ms["state"] == "current" and ms["revision"] == r.json()["sets"][0]["revision"]
+        return r.json()["sets"][0], ms
+
+    # 1. Initial evaluation -> revision 1.
+    s1, ms1 = _eval(verify=False)
+    assert s1["revision"] == 1 and s1["computed"] is True
+    d1 = ms1["input_digest"]
+    vol1 = ms1["axes"]["volatility"]["short"]["feature_values"]
+    base_obs, _ = routes._preflight_observations(
+        routes.EvaluateRequest(session=req_session, latest_complete_session=use_latest), now=now
+    )
+
+    # 2. Unchanged TAIFEX re-fetch after session day -> stays revision 1.
+    _write_rec("date=2026-12-24/run-1b.jsonl", "taifex_options_chip", [_opt_row("2026-12-24T07:00:00Z", "90.00", "50.00")])
+    _write_rec("date=2026-12-24/run-1b.jsonl", "taifex_futures_chip", _fut_rows("2026-12-24T07:00:00Z", 0))
+    s1b, ms1b = _eval()
+    assert s1b["revision"] == 1 and s1b["computed"] is False and s1b["invalidated"] == []
+    assert ms1b["input_digest"] == d1
+
+    # 3. Late breadth revision -> revision 2.
+    _write_rec("date=2026-12-24/run-2.jsonl", "tw_market_breadth_daily", [_breadth_row("2026-12-24T08:00:00Z", 550.0)])
+    s2, ms2 = _eval()
+    assert s2["revision"] == 2 and s2["computed"] is True and s2["invalidated"]
+    assert ms2["input_digest"] != d1
+
+    # 4. Late TAIEX close revision -> revision 3, volatility feature_values still use 12-23 EOD close.
+    _write_rec("date=2026-12-24/run-2.jsonl", "tw_index_daily", [_idx_row("2026-12-24T09:00:00Z", orig_close_23 * 1.05)])
+    s3, ms3 = _eval()
+    assert s3["revision"] == 3 and s3["computed"] is True and s3["invalidated"]
+    assert ms3["input_digest"] != ms2["input_digest"]
+    assert ms3["axes"]["volatility"]["short"]["feature_values"] == vol1
+
+    # 5. Late TAIFEX put/call revision -> revision 4; session EOD kept for builders, new copy visible to digest.
+    _write_rec("date=2026-12-24/run-2.jsonl", "taifex_options_chip", [_opt_row("2026-12-24T09:30:00Z", "98.66", "57.75")])
+    s4, ms4 = _eval()
+    assert s4["revision"] == 4 and s4["computed"] is True and s4["invalidated"]
+    assert ms4["input_digest"] != ms3["input_digest"]
+    obs4, _ = routes._preflight_observations(
+        routes.EvaluateRequest(session=req_session, latest_complete_session=use_latest), now=now
+    )
+    pc_eod = read_series(obs4, "taifex_market_put_call", "open_interest_ratio", decision_time="2026-12-23", entity="TW")
+    assert len(pc_eod) == 1 and float(pc_eod.iloc[-1]) == 50.0
+    assert S.E.input_digest(obs4, "2026-12-23", now) == ms4["input_digest"]
+    assert S.E.input_digest(obs4, "2026-12-23", now) != S.E.input_digest(base_obs, "2026-12-23", now)
+
+    # 6. Late TAIFEX futures positions revision -> revision 5.
+    _write_rec("date=2026-12-24/run-2.jsonl", "taifex_futures_chip", _fut_rows("2026-12-24T09:45:00Z", 50))
+    s5, ms5 = _eval()
+    assert s5["revision"] == 5 and s5["computed"] is True and s5["invalidated"]
+    assert ms5["input_digest"] != ms4["input_digest"]
+
+    # 7. Post-now revisions for breadth and TAIFEX put/call -> ignored, stays revision 5.
+    _write_rec("date=2026-12-24/run-3.jsonl", "tw_market_breadth_daily", [_breadth_row("2026-12-24T15:00:00Z", 600.0)])
+    _write_rec("date=2026-12-24/run-3.jsonl", "taifex_options_chip", [_opt_row("2026-12-24T15:00:00Z", "105.00", "65.00")])
+    s5b, ms5b = _eval()
+    assert s5b["revision"] == 5 and s5b["computed"] is False and s5b["invalidated"] == []
+    assert ms5b["input_digest"] == ms5["input_digest"]
 
 
 # -- latest complete session (REGIME-LATEST-COMPLETE-SESSION-20261224) ---------------------------

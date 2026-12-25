@@ -481,17 +481,31 @@ store's `evaluator_commit` / `evaluator_invalidate`). Paper scope only; no place
   `metadata.regime`), else the alpha template's applicable regimes, else a family default. Macro is never primary.
 - Governed data: read from the market data store source-ingest writes (hosted `/data/source-ingest/market_data_store`,
   datasets under `<root>/normalized/<dataset>`) mounted read-only at `REGISTRY_REGIME_STORE_ROOT`
-  (default `/data/source-ingest/market_data_store`; docker-compose.yml sets the same). The tree is resolved by
+  (default `/data/source-ingest/market_data_store`; docker-compose.yml sets the same). Each declared catalogue input
+  is resolved to its physical dataset directory via the single feature-catalogue mapping
+  `services.source_ingestion.feature_catalogue.normalized_dataset_for` before
   `services.source_ingestion.market_data_storage.normalized_dataset_base`, so `PANTHEON_KEYED_DATASET_READER` selects
   the keyed or run-file tree exactly as in source-ingest. `POST /regime/evaluate` loads and checks these inputs first:
-  an invalid request, an unmounted root, a declared input dataset with no normalized directory (each listed in a
-  `409 session_data_incomplete` detail `missing_datasets:...`) or a missing session index close refuses before any
-  registry entry is read. Only then are strategy specs and model artifacts read through bounded owner-store projections
+  an invalid request, an unmounted root, a declared input dataset with no physical directory (each listed by catalogue
+  name in a `409 session_data_incomplete` detail `missing_datasets:...`) or a missing session index close refuses before
+  any registry entry is read. Only then are strategy specs and model artifacts read through bounded owner-store projections
   (`list_regime_strategy_spec_rows` / `list_regime_model_artifact_rows` via `list_regime_evaluation_strategies` /
   `list_regime_evaluation_models`), filtering `artifact_type`, `artifact_state <> 'retired'`, and caller-visible
   `owner_tenant` in SQL on Postgres (with legacy JSON-string payload unwrap) and projecting only identity, semver,
   tenant, and regime-profile/model metadata fields without materializing full `RegistryEntry` or `RegistryEntryView`
   objects. Observations come from
   `services.research.regime.features.load_governed_observations`, which reads
-  every input through the feature catalogue (point in time).
+  every input through the feature catalogue (point in time): `tw_index_daily` keeps `TAIEX`
+  (`發行量加權股價指數`) `close` observations while skipping other index rows and fields; `tw_macro_ndc` reads only
+  the three `ndc_` series from `tw_macro_series`; non-TAIFEX datasets keep all folded versions at load so
+  `verify_inputs=true` / `input_digest` sees late revisions published after the evaluated session day while builders
+  filter by `decision_time=session` (and `latest_complete_session=true` applies `visible_at(now)`); `decision_time`
+  applies only to TAIFEX copy selection, where TAIFEX positions and put/call deduplicate run copies per
+  `(session, entity)` by newest `ingest_time` available at `decision_time` (`min(now, evaluated_session end-of-day)`
+  under `latest_complete_session=true`, or `session` end-of-day otherwise; keeping earlier versions when a newer copy
+  is not yet available, and leaving same-`ingest_time` conflicting values withheld), and when `digest_time` (`now`)
+  differs also expose a newer changed (or earlier digest-visible) complete version to `input_digest`;
+  `tw_market_institutional_flows`
+  and `tw_market_margin_balances` are never opened and are recorded withheld with `full_market_session_rule_not_defined`,
+  leaving `risk_appetite` unavailable while `volatility`, `trend`, and `macro` evaluate as allowed.
 - Statistical dependencies (numpy, pandas, scipy, scikit-learn, statsmodels) run in the registry image (design K5).

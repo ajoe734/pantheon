@@ -1,0 +1,99 @@
+{
+  "task_id": "INTRADAY-KBAR-MISSED-SESSION-20261224",
+  "scope": "functional evidence only; no VM, SSH or hosted access was used",
+  "design": {
+    "plan": "finmind_kbar_1m_run.py runs intraday_backfill.print_session_plan inside the source-ingest container named by KBAR_API_CONTAINER_ID (live store, zero provider calls, 60s exec timeout); run_finmind_kbar_1m_session passes only that id; a set KBAR_SESSION_PLAN overrides the exec",
+    "window": "5 newest governed trading days including the run day; only symbols with no stored, quarantined, provider-empty or non-trading entry are listed",
+    "execution": "newest session first with all active symbols (unchanged), then each missed session newest-first through the same schedule -> run-scheduled -> run_post_close_session path, with only the missing symbols",
+    "preflight_script": "unchanged"
+  },
+  "limits": {
+    "run_timeout": "all sessions share SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS; a late session starts only if the remainder is at least max(60s, longest session so far)",
+    "broker_window": "no late session starts if now or any moment of the pending cooldown wait is within 25 minutes before 11:30Z or 13:30Z; checked again after the sleep",
+    "provider_cap": "shared 4500 per hour KBar budget in the API process; a quota, credential or disk answer stops the run",
+    "disk_guard": "unchanged; checked by run_backfill before each request and write in every session",
+    "cooldown": "after a failed session the run waits the backoff stated in the failed run's receipt (typed_failure.failure_repeat.backoff_seconds, doubled by the owner on each identical failure) plus 2s; without a receipt value it waits SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS (default 60) plus 2s; the wait counts against the run timeout",
+    "unrun_session": "if the owner does not run a session, no later session is scheduled in that run",
+    "queued_job_from_earlier_run": "the owner claims its oldest queued job first; the run compares the claimed frontier run_date with the requested session, runs up to 5 older queued jobs before its own, and otherwise fails the session as claimed_session_mismatch and schedules no further session"
+  },
+  "receipt": {
+    "fields": [
+      "sessions[session_date,result,reason,symbols,requests]",
+      "catch_up"
+    ],
+    "failed_reasons_added": [
+      "kbar_catch_up_session_failed",
+      "kbar_catch_up_plan_unavailable",
+      "provider_credential_error",
+      "disk_budget_exhausted",
+      "claimed_session_mismatch"
+    ],
+    "fetched_reasons_added": [
+      "ran_from_earlier_queued_job"
+    ]
+  },
+  "runtime_budget": {
+    "hosted_3_symbols": {
+      "extra_provider_requests_per_missed_session": 3,
+      "approx_response_bytes_per_missed_session": 112224,
+      "projected_stored_bytes_per_missed_session": 37560,
+      "max_extra_requests_per_run_4_late_sessions": 12,
+      "max_total_requests_per_run": 15
+    },
+    "symbols_200": {
+      "extra_provider_requests_per_missed_session": 200,
+      "approx_response_bytes_per_missed_session": 7481600,
+      "projected_stored_bytes_per_missed_session": 2504000,
+      "max_extra_requests_per_run_4_late_sessions": 800,
+      "max_total_requests_per_run": 1000
+    },
+    "byte_basis": "response: 271 real-shaped KBar rows as JSON; stored: intraday_store projection 271 x 42 bytes + 10% quarantine allowance",
+    "new_schedule": false,
+    "new_writer": false
+  },
+  "manifest_sync_required": true,
+  "hosted_criterion_for_coordinator": "the first post-close refresh after deploy stores 2026-12-24 for 0050, 2317 and 2330",
+  "verification": {
+    "new_tests": "scripts/test_finmind_kbar_release_preflight.py, section INTRADAY-KBAR-MISSED-SESSION-20261224: real run.py, real runtime app, real store; only the FinMind read, clock and disk probe replaced",
+    "batch_1": "pytest -n 8 test_finmind_kbar_release_preflight.py test_intraday_*.py test_finmind_kbar.py: 1539 passed",
+    "batch_2": "pytest -n 8 test_dev_tw_market_refresh.py test_dev_tw_market_refresh_workflow.py test_deploy_nonprod_vm.py test_intraday_hosted_native_records.py: 829 passed, 2 skipped, 3 failed",
+    "preexisting_failures": "the 3 failures (test_deploy_nonprod_vm.py interrupt_while_entering, interrupt_at_any_profile[0-TERM-143], steady_check_fails_when_source_ingest_was_killed_for_memory) also fail on an unchanged origin/dev export, where that file had 12 failures; the failing set varies between runs",
+    "review_fix_batch": "after the PR 9262 review fixes: pytest -n 8 test_finmind_kbar_release_preflight.py test_intraday_*.py test_finmind_kbar.py: 1546 passed",
+    "size_bound_fix": {
+      "bound": "scripts/fetch_dev_artifact_evidence.py _read_regular_file: 524288 bytes",
+      "deploy_nonprod_vm_sh_bytes": {
+        "origin_dev": 524205,
+        "reviewed_head_43b2a886f8": 524793,
+        "now": 524242
+      },
+      "release_preflight": "pytest test_finmind_kbar_release_preflight.py: 190 passed",
+      "intraday_and_kbar": "pytest -n 8 test_intraday_*.py test_finmind_kbar.py: 1358 passed",
+      "refresh_and_deploy": "pytest -n 8 test_dev_tw_market_refresh.py test_dev_tw_market_refresh_workflow.py test_deploy_nonprod_vm.py test_dev_environment_lease_deploy_contract.py: 1045 passed, 2 skipped, 3 failed; the 3 failed tests pass when rerun serially on this branch and on an origin/dev export",
+      "restore": "the two size-bound tests named in the review pass; test_deploy_nonprod_artifact_restore.py has 6 failures on this branch (before the origin/dev merge) and the same 6 test names fail on an origin/dev export"
+    }
+  },
+  "changed_assertions": [
+    "test_shell_passes_live_store_plan_from_the_api_container_to_the_run, added by this task, is replaced because the docker exec moved into run.py: test_run_reads_the_live_store_plan_from_the_api_container covers the exec and its failure with the real run.py and store, and test_shell_hands_the_api_container_id_to_the_run covers the shell handoff and the override"
+  ],
+  "known_limits": [
+    "A reconciled late session moves the connector watermark back to that older date until the next reconciled newest session; no consumer of this watermark was found for tw_price_1m and configured.py is outside this task",
+    "If any late session fails, the receipt status is failed even though the newest session is stored",
+    "A session older than the 5-day window is not recovered automatically"
+  ],
+  "manifest_sync": {
+    "target": "docs/operations/storage-manifest.json, existing tw-finmind-kbar-1m entry (task INTRADAY-EXISTING-OWNER-WRITER-20261204)",
+    "owner": "source_ingestion / cb4f6795",
+    "kind": "intraday_gzip_jsonl_manifest_reconciled_json_and_shared_journals",
+    "pattern": "raw|normalized|reconciled tw_price_1m/<session_date>/ plus the shared journals already listed in the entry",
+    "cadence_or_trigger": "unchanged post-close refresh triggers; each run takes its own session and up to 4 missed sessions of the last 5 governed trading days",
+    "count_at_hosted_scale": "up to 5 sessions per run: 15 requests at 3 symbols, <=1000 requests at 200 symbols, within the shared 4500 per hour budget",
+    "growth_per_day": "unchanged on an ordinary day; a missed session adds its own per-session bytes once, when caught up",
+    "bytes_per_session": "about 37560 stored at 3 symbols and 2504000 at 200 symbols (runtime_budget.byte_basis)",
+    "cap": "5 governed sessions x 200 symbols per run; 20 GiB / 10x disk guard before every request and write; one bounded run timeout",
+    "cleanup": "unchanged: the entry's existing retention and prune posture applies",
+    "bound_proof": {
+      "file": "services/source_ingestion/intraday_backfill.py",
+      "contains": "CATCH_UP_TRADING_DAYS = 5"
+    }
+  }
+}
