@@ -15,18 +15,22 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
+import uuid
+import weakref
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from .tw_close_reconcile import COLLECTOR_PRICE_HISTORY_SOURCE_IDS
 
 from fastapi import HTTPException
 
+from services.external_egress import allowed_hosts as egress_allowed_hosts, resolve_mode as resolve_egress_mode
 from services.foundation import (
     ActorRef,
     ActorType,
@@ -868,6 +872,156 @@ _IngestPipelineService_mod.resolve_pending_dlq_for_completed_frontiers = (  # ty
 )
 
 
+# Bounded refresh posture (TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225). A bounded Taiwan refresh
+# changes these settings of the running process instead of recreating its container, so the API keeps serving.
+# The files live in the container's private filesystem (writing them needs docker access); nothing is exposed over HTTP.
+RUNTIME_POSTURE_DIR_ENV = "SOURCE_INGEST_RUNTIME_POSTURE_DIR"
+RUNTIME_POSTURE_KEYS = frozenset(
+    {
+        "PANTHEON_EXTERNAL_EGRESS",
+        "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS",
+        "FINMIND_API_TOKEN",
+        "SOURCE_INGEST_MAX_RECORDS",
+        "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS",
+    }
+)
+RUNTIME_POSTURE_TTL_SECONDS = 6 * 3600
+RUNTIME_POSTURE_ACK_SECONDS = 180.0
+
+
+def _write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.replace(tmp, path)
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    """The object in ``path``; ``None`` when there is no file, ``{}`` when it is not a JSON object."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+class RuntimePosture:
+    """Applies ``posture.json`` to this process's environment and reverts it when the file goes or expires.
+
+    ``applied.json`` acknowledges the applied posture id (``null`` = the values the process started with).
+    Values are never logged.
+    """
+
+    def __init__(self, directory: str | Path, *, on_change: Callable[[], None], clock: Callable[[], float] = time.time):
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.posture_path = self.directory / "posture.json"
+        self.applied_path = self.directory / "applied.json"
+        self._on_change = on_change
+        self._clock = clock
+        self._originals: dict[str, str | None] = {}
+        self._seen_id: str | None = None
+        self.applied_path.unlink(missing_ok=True)
+
+    def sync(self) -> None:
+        posture = _read_json_object(self.posture_path)
+        if posture is not None:
+            expires_at = posture.get("expires_at")
+            if not isinstance(expires_at, (int, float)) or expires_at <= self._clock():
+                logging.getLogger(__name__).warning("runtime posture expired or has no expiry; reverting")
+                self.posture_path.unlink(missing_ok=True)
+                posture = None
+        posture_id = None if posture is None else str(posture.get("id") or "invalid")
+        if posture_id == self._seen_id and self.applied_path.exists():
+            return
+        ack: dict[str, Any] = {"id": posture_id}
+        try:
+            self._revert()
+            if posture is not None:
+                self._apply(posture.get("env"))
+        except Exception as exc:  # noqa: BLE001 - an unusable posture must leave the started values in force
+            ack["error"] = type(exc).__name__
+            logging.getLogger(__name__).error("runtime posture not applied: %s", type(exc).__name__)
+            self._revert()
+        self._seen_id = posture_id
+        _write_private_json(self.applied_path, ack)
+
+    def _apply(self, env: Any) -> None:
+        if not isinstance(env, dict) or not set(env) <= RUNTIME_POSTURE_KEYS:
+            raise ValueError("unsupported posture keys")
+        if not all(isinstance(value, str) for value in env.values()):
+            raise ValueError("posture values must be strings")
+        if resolve_egress_mode(env) != "allowlist" or not egress_allowed_hosts(env):
+            raise ValueError("posture needs an exact egress allowlist")
+        if int(env.get("SOURCE_INGEST_MAX_RECORDS") or 0) < 1:
+            raise ValueError("posture needs a positive record cap")
+        self._originals = {key: os.environ.get(key) for key in env}
+        os.environ.update(env)
+        self._on_change()
+
+    def _revert(self) -> None:
+        if not self._originals:
+            return
+        for key, value in self._originals.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self._originals = {}
+        self._on_change()
+
+    def start(self, interval_seconds: float = 1.0) -> None:
+        ref = weakref.ref(self)
+
+        def loop() -> None:
+            while True:
+                time.sleep(interval_seconds)
+                posture = ref()
+                if posture is None:
+                    return
+                try:
+                    posture.sync()
+                except Exception as exc:  # noqa: BLE001 - the watcher must outlive one bad read
+                    logging.getLogger(__name__).error("runtime posture sync failed: %s", type(exc).__name__)
+                del posture
+
+        threading.Thread(target=loop, name="runtime-posture", daemon=True).start()
+
+
+def runtime_posture_client(
+    operation: str, *, stdin: Any = None, ack_seconds: float = RUNTIME_POSTURE_ACK_SECONDS
+) -> int:
+    """``apply`` (environment JSON on stdin) or ``clear``, run beside the serving process; 0 once acknowledged."""
+    directory = Path(os.environ[RUNTIME_POSTURE_DIR_ENV])
+    posture_path, applied_path = directory / "posture.json", directory / "applied.json"
+    posture_id: str | None = None
+    if operation == "apply":
+        posture_id = uuid.uuid4().hex
+        env = json.load(stdin if stdin is not None else sys.stdin)
+        _write_private_json(
+            posture_path, {"id": posture_id, "env": env, "expires_at": time.time() + RUNTIME_POSTURE_TTL_SECONDS}
+        )
+    elif operation == "clear":
+        posture_path.unlink(missing_ok=True)
+    else:
+        raise ValueError("operation must be apply or clear")
+    deadline = time.monotonic() + ack_seconds
+    while True:
+        ack = _read_json_object(applied_path)
+        if ack and "id" in ack and ack["id"] == posture_id:
+            if "error" not in ack:
+                return 0
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    if operation == "apply":
+        posture_path.unlink(missing_ok=True)
+    return 1
+
+
 class SourceIngestionRuntime:
     """Explicit runtime holding stores, managers, locks, and configuration."""
 
@@ -1104,7 +1258,19 @@ class SourceIngestionRuntime:
         start_queue_check = getattr(self.distillation_job_queue, "start_integrity_check", None)
         if start_queue_check is not None:
             start_queue_check()
+        # Last: the first sync re-reads the settings above when a posture outlived a process restart.
+        posture_dir = os.getenv(RUNTIME_POSTURE_DIR_ENV, "").strip()
+        if posture_dir:
+            self.runtime_posture = RuntimePosture(posture_dir, on_change=self._reload_posture_settings)
+            self.runtime_posture.sync()
+            self.runtime_posture.start()
         startup.total("runtime")
+
+    def _reload_posture_settings(self) -> None:
+        """Redo what start-up derives from the posture keys: the record cap and FinMind credential presence."""
+        self.MAX_RECORDS_PER_JOB = int(os.getenv("SOURCE_INGEST_MAX_RECORDS", "100"))
+        self._last_import_input_digest = None
+        self.import_configured_connectors_if_changed()
 
     def import_configured_connectors_if_changed(self, *, force: bool = False) -> Any | None:
         """Guarded startup/change import of configured connectors into SourceManagementStore (SD-SRCM § 10.1)."""
