@@ -114,6 +114,10 @@
     {
       "command": "after merging origin/dev (c8e8df276b): python -m pytest -q scripts/test_backfill_keyed_aux_datasets.py services/source_ingestion/tests/{test_datasets_keyed_write,test_market_data_storage,test_daily_bars_store}.py; python -m pytest -q scripts/test_check_market_data_budget.py; python scripts/check_market_data_budget.py; python scripts/check_storage_manifest.py",
       "result": "149 passed, 1 skipped; 22 passed, 6 subtests passed; both checks exit 0"
+    },
+    {
+      "command": "after merging origin/dev (5b480b47f6): python -m pytest -q scripts/test_backfill_keyed_aux_datasets.py services/source_ingestion/tests/{test_datasets_keyed_write,test_market_data_storage,test_daily_bars_store}.py scripts/test_check_market_data_budget.py; python scripts/check_market_data_budget.py; python scripts/check_storage_manifest.py",
+      "result": "171 passed, 1 skipped, 6 subtests passed; both checks exit 0"
     }
   ],
   "resume_point": "After merge, resume MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225: add proposed_manifest_entry to docs/operations/storage-manifest.json once the TW market refresh card releases it, run the measurement, then the operator-approved hosted backfill and readback.",
@@ -125,5 +129,13 @@
     "observed": "1 failed, 914 passed, 14 skipped; no_proposal_submitted, with 'ValueError: generator already executing' from the test's scripted model. All other service suites, smoke and test sweeps passed.",
     "assessment": "Likely intermittent and not caused by this change (inference): the same job passed on base 9721fff70d (run 51743927282) and on two other branches (runs 51747809448, 51746193192), and this change touches neither the adapter nor that test. Not reproduced locally.",
     "action": "Merged origin/dev for a new head; the test was not changed."
+  },
+  "ci_return_2": {
+    "head": "488057bf7ca23dcdbf9164122bad0506d7eaad87",
+    "run": 51758538473,
+    "failed_job": "Service suites (postgres) (cancelled at its 20 minute limit; the 'Service suites' aggregate failed because of it)",
+    "observed": "actions/checkout took 979 s in this job against 12-39 s in the run's other jobs, leaving about 3 minutes for the postgres tests before the cancel.",
+    "assessment": "Checkout slowness on the runner, not caused by this change (inference from step timings).",
+    "action": "Merged origin/dev (5b480b47f6) for a new head; no test or workflow changed."
   }
 }
