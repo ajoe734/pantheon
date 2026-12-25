@@ -227,6 +227,11 @@ def execute(ssh_helper: Path, script_file: Path, deadline_seconds: int, *,
         if ssh_helper.name != "dev_vm_ssh.sh" or not os.access(ssh_helper, os.X_OK):
             raise TransportError("trusted SSH helper required")
         _read_regular(ssh_helper, maximum=128 * 1024)
+        # Numbers only, never content or environment. Printed before the read so
+        # an oversized script also reports how far over the limit it is.
+        size = os.lstat(script_file).st_size
+        print(f"[artifact-transport] remote script bytes={size} limit={MAX_SCRIPT_BYTES} "
+              f"left={MAX_SCRIPT_BYTES - size}", file=sys.stderr, flush=True)
         script = _read_regular(script_file, maximum=MAX_SCRIPT_BYTES, private=True)
         source = _read_regular(Path(__file__).resolve().with_name("dev_remote_watchdog.py"),
                                maximum=MAX_SOURCE_BYTES)

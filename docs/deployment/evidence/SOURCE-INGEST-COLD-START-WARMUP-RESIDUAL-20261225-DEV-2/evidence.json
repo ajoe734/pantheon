@@ -1,0 +1,247 @@
+{
+  "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-2", "mother_task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225", "owner": "Claude",
+  "reviewer": "Antigravity2", "base": "origin/dev 5b480b47f6 (contains 790e40e8bb)",
+  "data_statement": "All data is synthetic. Numbers were taken on a shared development host, not the deployment image and not hosted; they show how cost grows, not what hosted costs.",
+  "hosted_behavior_claimed": false, "manifest_sync_required": false, "production_code_changed": false,
+  "method": "SourceIngestionRuntime construction, observing only the warm_latest_record and warm_instrument_authority stages of _warm_controller_readback (StartupClock replaced by a subclass in the measuring process). One fresh process per sample: 3 timing samples (median), 1 tracemalloc sample, 1 cProfile sample. Memory is allocation made during the stage (tracemalloc retained and peak) plus the RSS change, which the allocator can hide. top_calls is ordered by self time under profiling overhead.",
+  "command": "python -m services.source_ingestion.tests.test_cold_start_warmup_scaling --measure <this file>",
+  "findings": {
+    "warm_latest_record": {
+      "grows_with": "Total source_record rows in the evidence store (all history); the connector count was fixed at 7.",
+      "postgres_lazy": "The first warm-up reads every source_record row, decodes it and keeps it in repo._source_records, although construction in lazy mode holds none. 2000 / 8000 / 32000 rows: 0.055 / 0.278 / 0.938 s; retained 4.1 / 16.2 / 64.7 MiB (about 2 KiB per small synthetic row). Main cost: SourceRecord.from_dict with __post_init__ and JSON decode inside _sync_and_list_source_records, then _source_record_rank_key.",
+      "jsonl": "Rows are already in memory (loaded by the evidence_repository construction stage, not counted here), so the stage only ranks them: 0.004 / 0.019 / 0.059 s; retained 0.09 / 0.37 / 1.47 MiB. Main cost: _source_record_rank_key."
+    },
+    "warm_instrument_authority": {
+      "grows_with": "Run-file history under normalized/tw_price_daily: date directories times files, and the rows and bytes in them. With the ticker set fixed at 200, cost still grows with history.",
+      "no_summary": "30 / 120 / 480 date dirs (2.0 / 8.2 / 32.6 MB): 0.26 / 1.62 / 3.23 s; retained 2.1 / 8.5 / 34.1 MiB. Same 32.6 MB as 120 dirs with 800 rows per file: 2.43 s, 8.5 MiB. Time follows rows and bytes decoded; retained memory follows the file count (per-file cache _INSTRUMENT_AUTHORITY_FILE_CACHE). Main cost: JSON decode in _scan_run_file_symbols_checked.",
+      "summary_present": "30 / 120 / 480 date dirs: 0.042 / 0.23 / 0.42 s; retained 0.33 / 1.24 / 4.9 MiB; no file is JSON-decoded, but every run file is still read and hashed (file_sha256) and the summary parsed."
+    }
+  },
+  "recommended_change_locations": [
+    {
+      "file": "services/source_ingestion/runtime.py",
+      "symbols": ["SourceIngestionRuntime._sync_and_list_source_records", "SourceIngestionRuntime._latest_source_record_by_connector"],
+      "suggestion": "Largest growth in the Postgres path. Do not materialise the whole history to pick one record per connector: select candidates in the owner table (or stream in pages and keep only the current winner per connector). The result must keep _source_record_rank_key order, including the newest-session rule for the collector price-history connectors and the active paper symbols. Check the other readers of repo._source_records and _latest_record_cache_* before dropping the held rows."
+    },
+    {
+      "file": "services/source_ingestion/runtime.py", "symbols": ["_scan_dirs_with_summary", "_scan_run_file_symbols_checked", "_cached_stored_instrument_authority"],
+      "suggestion": "First confirm from hosted startup facts (summary, files_read, bytes_read) that the persisted summary survives restarts. If it does, the remaining cost is hashing all history, which is the content check that protects the summary; reducing it needs a different trusted proof per date, not removing the check. If it does not, fix persistence before touching the scan."
+    }
+  ],
+  "behaviour_baseline": "services/source_ingestion/tests/test_cold_start_warmup_scaling.py: latest-record winners after restart (JSONL and fake Postgres), instrument authority cold / summary / changed file, /readyz 503 while warming or after either stage fails and 200 after a later warm-up, snapshot query 200/404/422/503. The snapshot route does not check the warm flags itself; that current behaviour is pinned. No duration, memory or work-count assertion.",
+  "not_measured_and_limits": [
+    "No hosted or deployment-image measurement; mother acceptance is not satisfied by this task.",
+    "The Postgres numbers use an in-process fake: no network, server query or driver result-buffer cost, so real time and peak memory are expected to be higher.",
+    "Run files were in the OS page cache; cold-disk reads are not included.",
+    "The DAILY_PRICE_READER=daily_bars authority path was not measured (the repository compose files do not set it; hosted configuration was not checked).",
+    "Synthetic rows are smaller than real records."
+  ],
+  "return_to": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225: resumes at the locations above once runtime.py is released, compares against the baseline tests, and does the hosted measurement.",
+  "measurements": {
+    "data": "synthetic", "hosted_measurement": false, "python": "3.12.3", "cpu_count": 12, "repeats_per_timing": 3,
+    "warm_latest_record": [
+      {
+        "backend": "jsonl", "source_records": 2000, "seconds_median": 0.0035, "seconds_samples": [0.0035, 0.0041, 0.0035], "rss_delta_mb_median": 0.0, "traced_retained_mb": 0.09,
+        "traced_peak_mb": 0.09, "stage_facts": {"rss_before_mb": 85.1, "connectors": 7, "source_records_scanned": 2000},
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:2794(_source_record_rank_key)", "calls": 2000, "self_s": 0.0109, "cumulative_s": 0.0166},
+          {"function": "~:0(<method 'get' of 'dict' objects>)", "calls": 14000, "self_s": 0.0043, "cumulative_s": 0.0043},
+          {"function": "source_ingestion/runtime.py:2840(_latest_source_record_by_connector)", "calls": 1, "self_s": 0.0035, "cumulative_s": 0.022},
+          {"function": "~:0(<built-in method builtins.isinstance>)", "calls": 4002, "self_s": 0.0008, "cumulative_s": 0.0008},
+          {"function": "~:0(<method 'upper' of 'str' objects>)", "calls": 2001, "self_s": 0.0006, "cumulative_s": 0.0006},
+          {"function": "source_ingestion/runtime.py:2877(<genexpr>)", "calls": 2001, "self_s": 0.0006, "cumulative_s": 0.001}
+        ]
+      },
+      {
+        "backend": "postgres_fake", "source_records": 2000, "seconds_median": 0.0551, "seconds_samples": [0.067, 0.0551, 0.0491], "rss_delta_mb_median": 0.8,
+        "traced_retained_mb": 4.05, "traced_peak_mb": 4.05, "stage_facts": {"rss_before_mb": 84.2, "connectors": 7, "source_records_scanned": 2000},
+        "top_calls": [
+          {"function": "json/decoder.py:343(raw_decode)", "calls": 2000, "self_s": 0.0154, "cumulative_s": 0.0154},
+          {"function": "connectors/base.py:499(__post_init__)", "calls": 2000, "self_s": 0.0134, "cumulative_s": 0.0323},
+          {"function": "connectors/base.py:531(from_dict)", "calls": 2000, "self_s": 0.0129, "cumulative_s": 0.0577},
+          {"function": "source_ingestion/runtime.py:2794(_source_record_rank_key)", "calls": 2000, "self_s": 0.0125, "cumulative_s": 0.0189},
+          {"function": "source_ingestion/runtime.py:2699(_sync_and_list_source_records)", "calls": 1, "self_s": 0.0092, "cumulative_s": 0.1032},
+          {"function": "<string>:2(__init__)", "calls": 2000, "self_s": 0.0084, "cumulative_s": 0.0407}
+        ]
+      },
+      {
+        "backend": "jsonl", "source_records": 8000, "seconds_median": 0.0192, "seconds_samples": [0.0374, 0.0169, 0.0192], "rss_delta_mb_median": 0.1, "traced_retained_mb": 0.37,
+        "traced_peak_mb": 0.38, "stage_facts": {"rss_before_mb": 97.5, "connectors": 7, "source_records_scanned": 8000},
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:2794(_source_record_rank_key)", "calls": 8000, "self_s": 0.0458, "cumulative_s": 0.0701},
+          {"function": "~:0(<method 'get' of 'dict' objects>)", "calls": 56000, "self_s": 0.0181, "cumulative_s": 0.0181},
+          {"function": "source_ingestion/runtime.py:2840(_latest_source_record_by_connector)", "calls": 1, "self_s": 0.0126, "cumulative_s": 0.0912},
+          {"function": "~:0(<built-in method builtins.isinstance>)", "calls": 16002, "self_s": 0.0035, "cumulative_s": 0.0035},
+          {"function": "source_ingestion/runtime.py:2877(<genexpr>)", "calls": 8001, "self_s": 0.0033, "cumulative_s": 0.0053},
+          {"function": "~:0(<method 'upper' of 'str' objects>)", "calls": 8001, "self_s": 0.0028, "cumulative_s": 0.0028}
+        ]
+      },
+      {
+        "backend": "postgres_fake", "source_records": 8000, "seconds_median": 0.2776, "seconds_samples": [0.2797, 0.2417, 0.2776], "rss_delta_mb_median": 13.8,
+        "traced_retained_mb": 16.21, "traced_peak_mb": 16.41, "stage_facts": {"rss_before_mb": 84.1, "connectors": 7, "source_records_scanned": 8000},
+        "top_calls": [
+          {"function": "json/decoder.py:343(raw_decode)", "calls": 8000, "self_s": 0.0642, "cumulative_s": 0.0642},
+          {"function": "connectors/base.py:513(tenant_id)", "calls": 8000, "self_s": 0.0629, "cumulative_s": 0.065},
+          {"function": "connectors/base.py:499(__post_init__)", "calls": 8000, "self_s": 0.0512, "cumulative_s": 0.1245},
+          {"function": "connectors/base.py:531(from_dict)", "calls": 8000, "self_s": 0.0494, "cumulative_s": 0.2211},
+          {"function": "source_ingestion/runtime.py:2794(_source_record_rank_key)", "calls": 8000, "self_s": 0.0482, "cumulative_s": 0.0729},
+          {"function": "source_ingestion/runtime.py:2699(_sync_and_list_source_records)", "calls": 1, "self_s": 0.037, "cumulative_s": 0.4574}
+        ]
+      },
+      {
+        "backend": "jsonl", "source_records": 32000, "seconds_median": 0.0591, "seconds_samples": [0.1002, 0.0547, 0.0591], "rss_delta_mb_median": 0.8, "traced_retained_mb": 1.47,
+        "traced_peak_mb": 1.51, "stage_facts": {"rss_before_mb": 164.7, "connectors": 7, "source_records_scanned": 32000},
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:2794(_source_record_rank_key)", "calls": 32000, "self_s": 0.1592, "cumulative_s": 0.243},
+          {"function": "~:0(<method 'get' of 'dict' objects>)", "calls": 224000, "self_s": 0.0631, "cumulative_s": 0.0631},
+          {"function": "source_ingestion/runtime.py:2840(_latest_source_record_by_connector)", "calls": 1, "self_s": 0.0417, "cumulative_s": 0.3084},
+          {"function": "~:0(<built-in method builtins.isinstance>)", "calls": 64002, "self_s": 0.0118, "cumulative_s": 0.0118},
+          {"function": "~:0(<method 'upper' of 'str' objects>)", "calls": 32001, "self_s": 0.0094, "cumulative_s": 0.0094},
+          {"function": "~:0(<method 'strip' of 'str' objects>)", "calls": 32001, "self_s": 0.0086, "cumulative_s": 0.0086}
+        ]
+      },
+      {
+        "backend": "postgres_fake", "source_records": 32000, "seconds_median": 0.9378, "seconds_samples": [0.9378, 0.9922, 0.9189], "rss_delta_mb_median": 69.8,
+        "traced_retained_mb": 64.72, "traced_peak_mb": 66.13, "stage_facts": {"rss_before_mb": 95.0, "connectors": 7, "source_records_scanned": 32000},
+        "top_calls": [
+          {"function": "json/decoder.py:343(raw_decode)", "calls": 32000, "self_s": 0.6284, "cumulative_s": 0.6284},
+          {"function": "connectors/base.py:499(__post_init__)", "calls": 32000, "self_s": 0.464, "cumulative_s": 1.0602},
+          {"function": "connectors/base.py:531(from_dict)", "calls": 32000, "self_s": 0.4425, "cumulative_s": 1.873},
+          {"function": "source_ingestion/runtime.py:2699(_sync_and_list_source_records)", "calls": 1, "self_s": 0.346, "cumulative_s": 3.6854},
+          {"function": "source_ingestion/runtime.py:2794(_source_record_rank_key)", "calls": 32000, "self_s": 0.2898, "cumulative_s": 0.4425},
+          {"function": "connectors/base.py:513(tenant_id)", "calls": 32000, "self_s": 0.2603, "cumulative_s": 0.2782}
+        ]
+      }
+    ],
+    "warm_instrument_authority": [
+      {
+        "summary": "no_summary", "date_dirs": 30, "files_per_date": 2, "rows_per_file": 200, "tickers": 200, "run_file_bytes": 2040000, "seconds_median": 0.2605,
+        "seconds_samples": [0.2617, 0.2474, 0.2605], "rss_delta_mb_median": 0.0, "traced_retained_mb": 2.07, "traced_peak_mb": 2.29,
+        "stage_facts": {
+          "rss_before_mb": 84.2, "tickers": 200, "date_dirs": 30, "covered_dates": 0, "scan_dates": 30, "summary_hit_dates": 0, "files_read": 60, "bytes_read": 2040000,
+          "summary": "missing", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:445(_scan_run_file_symbols_checked)", "calls": 60, "self_s": 0.1321, "cumulative_s": 0.5701},
+          {"function": "json/decoder.py:343(raw_decode)", "calls": 12000, "self_s": 0.0846, "cumulative_s": 0.0846},
+          {"function": "json/decoder.py:332(decode)", "calls": 12000, "self_s": 0.0561, "cumulative_s": 0.1958},
+          {"function": "json/__init__.py:299(loads)", "calls": 12000, "self_s": 0.0483, "cumulative_s": 0.3323},
+          {"function": "~:0(<method 'match' of 're.Pattern' objects>)", "calls": 24090, "self_s": 0.0371, "cumulative_s": 0.0371},
+          {"function": "json/__init__.py:244(detect_encoding)", "calls": 12000, "self_s": 0.0354, "cumulative_s": 0.0665}
+        ]
+      },
+      {
+        "summary": "summary_present", "date_dirs": 30, "files_per_date": 2, "rows_per_file": 200, "tickers": 200, "run_file_bytes": 2040000, "seconds_median": 0.0419,
+        "seconds_samples": [0.0415, 0.0419, 0.0515], "rss_delta_mb_median": 0.0, "traced_retained_mb": 0.33, "traced_peak_mb": 0.72,
+        "stage_facts": {
+          "rss_before_mb": 84.2, "tickers": 200, "date_dirs": 30, "covered_dates": 0, "scan_dates": 30, "summary_hit_dates": 30, "files_read": 0, "bytes_read": 0,
+          "summary": "loaded", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:733(_scan_dirs_with_summary)", "calls": 1, "self_s": 0.0165, "cumulative_s": 0.0557},
+          {"function": "~:0(<method 'update' of '_hashlib.HASH' objects>)", "calls": 60, "self_s": 0.0152, "cumulative_s": 0.0152},
+          {"function": "source_ingestion/runtime.py:580(<genexpr>)", "calls": 6030, "self_s": 0.0067, "cumulative_s": 0.0168},
+          {"function": "~:0(<method 'rsplit' of 'str' objects>)", "calls": 6000, "self_s": 0.0047, "cumulative_s": 0.0047},
+          {"function": "source_ingestion/runtime.py:515(_is_nonneg_int)", "calls": 6060, "self_s": 0.0047, "cumulative_s": 0.0087},
+          {"function": "~:0(<built-in method builtins.isinstance>)", "calls": 13165, "self_s": 0.0046, "cumulative_s": 0.0046}
+        ]
+      },
+      {
+        "summary": "no_summary", "date_dirs": 120, "files_per_date": 2, "rows_per_file": 200, "tickers": 200, "run_file_bytes": 8160000, "seconds_median": 1.618,
+        "seconds_samples": [1.618, 1.6171, 1.6359], "rss_delta_mb_median": 5.3, "traced_retained_mb": 8.48, "traced_peak_mb": 9.23,
+        "stage_facts": {
+          "rss_before_mb": 84.2, "tickers": 200, "date_dirs": 120, "covered_dates": 0, "scan_dates": 120, "summary_hit_dates": 0, "files_read": 240, "bytes_read": 8160000,
+          "summary": "missing", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:445(_scan_run_file_symbols_checked)", "calls": 240, "self_s": 0.8804, "cumulative_s": 3.8805},
+          {"function": "json/decoder.py:343(raw_decode)", "calls": 48000, "self_s": 0.6377, "cumulative_s": 0.6377},
+          {"function": "json/decoder.py:332(decode)", "calls": 48000, "self_s": 0.4255, "cumulative_s": 1.4065},
+          {"function": "json/__init__.py:299(loads)", "calls": 48000, "self_s": 0.3264, "cumulative_s": 2.2958},
+          {"function": "json/__init__.py:244(detect_encoding)", "calls": 48000, "self_s": 0.2311, "cumulative_s": 0.4246},
+          {"function": "~:0(<method 'match' of 're.Pattern' objects>)", "calls": 96360, "self_s": 0.2258, "cumulative_s": 0.2258}
+        ]
+      },
+      {
+        "summary": "summary_present", "date_dirs": 120, "files_per_date": 2, "rows_per_file": 200, "tickers": 200, "run_file_bytes": 8160000, "seconds_median": 0.2329,
+        "seconds_samples": [0.2329, 0.2291, 0.3507], "rss_delta_mb_median": 0.0, "traced_retained_mb": 1.24, "traced_peak_mb": 1.82,
+        "stage_facts": {
+          "rss_before_mb": 84.2, "tickers": 200, "date_dirs": 120, "covered_dates": 0, "scan_dates": 120, "summary_hit_dates": 120, "files_read": 0, "bytes_read": 0,
+          "summary": "loaded", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "~:0(<method 'update' of '_hashlib.HASH' objects>)", "calls": 240, "self_s": 0.0491, "cumulative_s": 0.0491},
+          {"function": "source_ingestion/runtime.py:733(_scan_dirs_with_summary)", "calls": 1, "self_s": 0.0473, "cumulative_s": 0.1516},
+          {"function": "source_ingestion/runtime.py:580(<genexpr>)", "calls": 24120, "self_s": 0.0246, "cumulative_s": 0.062},
+          {"function": "source_ingestion/runtime.py:515(_is_nonneg_int)", "calls": 24240, "self_s": 0.0194, "cumulative_s": 0.0323},
+          {"function": "~:0(<built-in method builtins.isinstance>)", "calls": 51799, "self_s": 0.014, "cumulative_s": 0.014},
+          {"function": "~:0(<method 'rsplit' of 'str' objects>)", "calls": 24000, "self_s": 0.0128, "cumulative_s": 0.0128}
+        ]
+      },
+      {
+        "summary": "no_summary", "date_dirs": 480, "files_per_date": 2, "rows_per_file": 200, "tickers": 200, "run_file_bytes": 32640000, "seconds_median": 3.2321,
+        "seconds_samples": [3.2321, 2.9209, 3.332], "rss_delta_mb_median": 31.5, "traced_retained_mb": 34.06, "traced_peak_mb": 36.94,
+        "stage_facts": {
+          "rss_before_mb": 84.2, "tickers": 200, "date_dirs": 480, "covered_dates": 0, "scan_dates": 480, "summary_hit_dates": 0, "files_read": 960, "bytes_read": 32640000,
+          "summary": "missing", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:445(_scan_run_file_symbols_checked)", "calls": 960, "self_s": 1.3404, "cumulative_s": 6.0679},
+          {"function": "json/decoder.py:343(raw_decode)", "calls": 192000, "self_s": 0.9521, "cumulative_s": 0.9521},
+          {"function": "json/decoder.py:332(decode)", "calls": 192000, "self_s": 0.6367, "cumulative_s": 2.0743},
+          {"function": "json/__init__.py:299(loads)", "calls": 192000, "self_s": 0.5153, "cumulative_s": 3.4973},
+          {"function": "json/__init__.py:244(detect_encoding)", "calls": 192000, "self_s": 0.3709, "cumulative_s": 0.6886},
+          {"function": "~:0(<method 'get' of 'dict' objects>)", "calls": 769450, "self_s": 0.3015, "cumulative_s": 0.3015}
+        ]
+      },
+      {
+        "summary": "summary_present", "date_dirs": 480, "files_per_date": 2, "rows_per_file": 200, "tickers": 200, "run_file_bytes": 32640000, "seconds_median": 0.4196,
+        "seconds_samples": [0.549, 0.3644, 0.4196], "rss_delta_mb_median": 0.0, "traced_retained_mb": 4.93, "traced_peak_mb": 7.04,
+        "stage_facts": {
+          "rss_before_mb": 84.3, "tickers": 200, "date_dirs": 480, "covered_dates": 0, "scan_dates": 480, "summary_hit_dates": 480, "files_read": 0, "bytes_read": 0,
+          "summary": "loaded", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "~:0(<method 'update' of '_hashlib.HASH' objects>)", "calls": 960, "self_s": 0.1604, "cumulative_s": 0.1604},
+          {"function": "source_ingestion/runtime.py:733(_scan_dirs_with_summary)", "calls": 1, "self_s": 0.1411, "cumulative_s": 0.4718},
+          {"function": "source_ingestion/runtime.py:580(<genexpr>)", "calls": 96480, "self_s": 0.0626, "cumulative_s": 0.1522},
+          {"function": "source_ingestion/runtime.py:515(_is_nonneg_int)", "calls": 96960, "self_s": 0.0468, "cumulative_s": 0.0763},
+          {"function": "~:0(<method 'rsplit' of 'str' objects>)", "calls": 96000, "self_s": 0.0374, "cumulative_s": 0.0374},
+          {"function": "~:0(<method 'setdefault' of 'dict' objects>)", "calls": 96000, "self_s": 0.0348, "cumulative_s": 0.0348}
+        ]
+      },
+      {
+        "summary": "no_summary", "date_dirs": 120, "files_per_date": 2, "rows_per_file": 800, "tickers": 200, "run_file_bytes": 32640000, "seconds_median": 2.4256,
+        "seconds_samples": [2.1226, 2.4256, 2.9252], "rss_delta_mb_median": 5.3, "traced_retained_mb": 8.48, "traced_peak_mb": 9.23,
+        "stage_facts": {
+          "rss_before_mb": 84.2, "tickers": 200, "date_dirs": 120, "covered_dates": 0, "scan_dates": 120, "summary_hit_dates": 0, "files_read": 240, "bytes_read": 32640000,
+          "summary": "missing", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "source_ingestion/runtime.py:445(_scan_run_file_symbols_checked)", "calls": 240, "self_s": 1.4114, "cumulative_s": 6.243},
+          {"function": "json/decoder.py:343(raw_decode)", "calls": 192000, "self_s": 0.9872, "cumulative_s": 0.9872},
+          {"function": "json/decoder.py:332(decode)", "calls": 192000, "self_s": 0.6401, "cumulative_s": 2.1551},
+          {"function": "json/__init__.py:299(loads)", "calls": 192000, "self_s": 0.5487, "cumulative_s": 3.6997},
+          {"function": "json/__init__.py:244(detect_encoding)", "calls": 192000, "self_s": 0.4056, "cumulative_s": 0.7529},
+          {"function": "~:0(<method 'get' of 'dict' objects>)", "calls": 768370, "self_s": 0.3304, "cumulative_s": 0.3304}
+        ]
+      },
+      {
+        "summary": "summary_present", "date_dirs": 120, "files_per_date": 2, "rows_per_file": 800, "tickers": 200, "run_file_bytes": 32640000, "seconds_median": 0.3363,
+        "seconds_samples": [0.4333, 0.3363, 0.2578], "rss_delta_mb_median": 0.0, "traced_retained_mb": 1.24, "traced_peak_mb": 1.92,
+        "stage_facts": {
+          "rss_before_mb": 84.2, "tickers": 200, "date_dirs": 120, "covered_dates": 0, "scan_dates": 120, "summary_hit_dates": 120, "files_read": 0, "bytes_read": 0,
+          "summary": "loaded", "summary_write_error": null
+        },
+        "top_calls": [
+          {"function": "~:0(<method 'update' of '_hashlib.HASH' objects>)", "calls": 240, "self_s": 0.163, "cumulative_s": 0.163},
+          {"function": "source_ingestion/runtime.py:733(_scan_dirs_with_summary)", "calls": 1, "self_s": 0.0371, "cumulative_s": 0.2527},
+          {"function": "source_ingestion/runtime.py:580(<genexpr>)", "calls": 24120, "self_s": 0.0144, "cumulative_s": 0.0351},
+          {"function": "~:0(<method 'read' of '_io.BufferedReader' objects>)", "calls": 481, "self_s": 0.0109, "cumulative_s": 0.0109},
+          {"function": "source_ingestion/runtime.py:515(_is_nonneg_int)", "calls": 24240, "self_s": 0.0108, "cumulative_s": 0.0176},
+          {"function": "~:0(<method 'rsplit' of 'str' objects>)", "calls": 24000, "self_s": 0.0097, "cumulative_s": 0.0097}
+        ]
+      }
+    ]
+  }
+}
