@@ -445,6 +445,16 @@ TW_TRADING_HOLIDAYS_DATASET = "tw_trading_holidays"
 TW_TRADING_SUSPENSION_DATASET = "tw_trading_suspension"
 SURVIVORSHIP_EVIDENCE_DATASETS = frozenset({TW_TRADING_HOLIDAYS_DATASET, TW_TRADING_SUSPENSION_DATASET})
 CORPORATE_ACTION_DATASET = "tw_corporate_action"
+# Official non-regular volume of one (date, symbol, category), read by intraday reconciliation.
+VOLUME_COMPONENT_DATASET = "tw_price_daily_volume_components"
+# Bundles of those rows are not price sessions: they are skipped by the newest-close paths.
+VOLUME_COMPONENT_RUN_PREFIX = "volume-components-"
+_VOLUME_COMPONENT_REPORTS = {  # category: (report, path, unit, selectType)
+    "intraday_odd": ("TWTC7U", "/rwd/zh/afterTrading/TWTC7U", "shares", None),
+    "afterhours_odd": ("TWT53U", "/rwd/zh/afterTrading/TWT53U", "shares", None),
+    "afterhours_fixed": ("BFT41U", "/rwd/zh/afterTrading/BFT41U", "lots", "ALLBUT0999"),
+    "block": ("BFIAUU", "/rwd/zh/block/BFIAUU", "shares", "S"),
+}
 CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
 CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
 CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
@@ -1349,7 +1359,7 @@ class CollectorBundleAdapter:
             e for e in entries
             if isinstance(e, dict) and str(e.get("source_id") or "") == self.source_id
             and str(e.get("status") or "complete") == "complete"
-            and not str(e.get("run_id") or "").startswith("status-recollect-")
+            and not str(e.get("run_id") or "").startswith(("status-recollect-", VOLUME_COMPONENT_RUN_PREFIX))
         ]
         if not mine:
             return None
@@ -1796,7 +1806,7 @@ class CollectorBundleAdapter:
                     and skip == 0
                     and (
                         self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS
-                        or str(entry.get("run_id") or "").startswith("status-recollect-")
+                        or str(entry.get("run_id") or "").startswith(("status-recollect-", VOLUME_COMPONENT_RUN_PREFIX))
                     )
                 ):
                     metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
@@ -2611,6 +2621,10 @@ class CollectorBundleAdapter:
             if str(row.get("dataset") or "") == "tw_market_status_capture" or bundle.run_id.startswith("status-recollect-"):
                 market_row = self._status_capture_row(row, manifest_item)
                 metadata["dataset"] = "tw_market_status_capture"
+            if row.get("dataset") == VOLUME_COMPONENT_DATASET:
+                market_row = self._volume_component_row(item_id, row, manifest_item)
+                metadata["dataset"] = VOLUME_COMPONENT_DATASET
+                metadata["body"] = json.dumps(market_row, sort_keys=True)
             if (self.source_id in PRICE_HISTORY_SOURCE_IDS and self.dataset in PRIORITY_LATEST_DATASETS
                     and row.get("trade_date") and metadata.get("dataset", self.dataset) == self.dataset):
                 # An official daily price is available from its publication (the validated event time), the
@@ -2625,7 +2639,7 @@ class CollectorBundleAdapter:
                 metadata[COLLECTOR_CAPTURE_TIME_FIELD] = _iso(fetched_at)
             if market_row:
                 metadata.setdefault("normalized_row", market_row)
-            if self.dataset in PRIORITY_LATEST_DATASETS:
+            if self.dataset in PRIORITY_LATEST_DATASETS and metadata.get("dataset") != VOLUME_COMPONENT_DATASET:
                 # Exchange-website close relayed by the collector: provisional, never official truth.
                 metadata["collector_close"] = {
                     "provisional": True,
@@ -2651,6 +2665,41 @@ class CollectorBundleAdapter:
             trace_id=trace_id,
         )
         return validate_external_source_record(record, connector=self.connector(), force=True)
+
+    def _volume_component_row(
+        self, item_id: str, row: Mapping[str, Any], manifest_item: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """One official volume component with its report proof; anything unproven rejects the pull."""
+        from urllib.parse import parse_qs, urlsplit
+
+        category = row.get("category")
+        spec = _VOLUME_COMPONENT_REPORTS.get(category) if isinstance(category, str) else None
+        if self.source_id != "collector-tw-twse-price-history" or spec is None:
+            raise SourceEvidenceError(f"collector item {item_id} is not a governed volume component")
+        report, path, unit, select = spec
+        url = urlsplit(str(row.get("url") or ""))
+        query = parse_qs(url.query)
+        day, symbol, volume = str(row.get("trade_date") or ""), row.get("symbol"), row.get("volume")
+        valid = (
+            url.scheme == "https" and url.netloc == "www.twse.com.tw" and url.path == path
+            and query.get("date") == [day.replace("-", "")]
+            and query.get("selectType") == ([select] if select else None)
+            and row.get("api_endpoint") == row.get("url") and row.get("upstream_endpoint") == report
+            and row.get("date") == day and row.get("exchange") == "TWSE" and row.get("market") == "TWSE"
+            and isinstance(symbol, str) and re.fullmatch(r"[0-9A-Z]{4,6}", symbol) is not None
+            and isinstance(volume, int) and not isinstance(volume, bool) and volume >= 0
+            # "unknown" is kept so reconciliation reports the unsupported unit instead of converting it.
+            and row.get("unit") in (unit, "unknown")
+            and re.fullmatch(r"[0-9a-f]{64}", str(row.get("response_sha256") or "")) is not None
+            and manifest_item.get("http_status") == 200
+        )
+        if not valid:
+            raise SourceEvidenceError(f"collector item {item_id} has invalid volume component evidence")
+        return {
+            **{k: row[k] for k in ("dataset", "symbol", "date", "trade_date", "exchange", "market", "category",
+                                   "volume", "unit", "upstream_endpoint", "api_endpoint", "response_sha256")},
+            "item_content_sha256": str(manifest_item["content_sha256"]).lower(),
+        }
 
     def _status_capture_row(self, row: Mapping[str, Any], manifest_item: Mapping[str, Any]) -> dict[str, Any]:
         from urllib.parse import parse_qs, urlparse
@@ -3348,7 +3397,7 @@ class CollectorBundleAdapter:
                 if candidate_dir == root:
                     continue
                 dir_run_id = bundle_entry.name[len("bundle-"):]
-                if dir_run_id.startswith("status-recollect-"):
+                if dir_run_id.startswith(("status-recollect-", VOLUME_COMPONENT_RUN_PREFIX)):
                     continue
                 dir_run_day = _run_trade_date(dir_run_id)
                 if dir_run_day is not None and dir_run_day != bundle_trade_date:
@@ -3462,7 +3511,8 @@ class CollectorBundleAdapter:
         return not remaining
 
     def _is_survivorship_aux_bundle(self, bundle: VerifiedBundle) -> bool:
-        return self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS or bundle.run_id.startswith("status-recollect-")
+        return (self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS
+                or bundle.run_id.startswith(("status-recollect-", VOLUME_COMPONENT_RUN_PREFIX)))
 
     def _keyed_aux_bundle_persisted(self, bundle: VerifiedBundle) -> bool:
         """Confirm that the keyed store already holds every partition/coverage summary of ``bundle``."""
@@ -3474,6 +3524,9 @@ class CollectorBundleAdapter:
         )
 
         root = self._raw_root()
+        if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
+            # Reconciliation refuses a category stored twice, so skip only rows proven stored.
+            return self._volume_components_persisted(root, bundle)
         if self.dataset == TW_TRADING_SUSPENSION_DATASET:
             store = KeyedDatasetStore(root, KEYED_DATASETS[TW_TRADING_SUSPENSION_DATASET])
             needed_coverage: dict[str, set[tuple[str, str, str, str]]] = {}
@@ -3538,6 +3591,21 @@ class CollectorBundleAdapter:
                     return False
             return True
         return False
+
+    @staticmethod
+    def _volume_components_persisted(root: Path, bundle: VerifiedBundle) -> bool:
+        wanted: dict[str, set[str]] = {}
+        for row in bundle.items:
+            sha = str(bundle.manifest_items[str(row["id"]).strip()]["content_sha256"]).lower()
+            wanted.setdefault(str(row.get("trade_date") or ""), set()).add(sha)
+        for day, shas in wanted.items():
+            for path in (root / "normalized" / VOLUME_COMPONENT_DATASET / f"date={day}").glob("*.jsonl*"):
+                opener = gzip.open if path.suffix == ".gz" else open
+                with opener(path, "rt", encoding="utf-8") as handle:
+                    for line in handle:
+                        row = (json.loads(line).get("metadata") or {}).get("normalized_row") or {}
+                        shas.discard(row.get("item_content_sha256"))
+        return bool(wanted) and not any(wanted.values())
 
     def _find_persisted_identical_bundle(
         self,
