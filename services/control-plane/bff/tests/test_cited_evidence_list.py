@@ -1017,3 +1017,102 @@ def test_registry_entry_reads_share_the_item_read_cap(store, owners, spec_labels
     unread = [r for r in body["data"]["items"]
               if r["ref_kind"] == "registry_entry" and r["ref_id"] not in owners["registry_reads"]]
     assert unread and all(r["name_missing"] is True and r["route_href"] is None for r in unread)
+
+
+# ---------------------------------------------------------------------------
+# CASE-FILE-PROBES-JUDGE-SERVED-FIX-20261224: verified excerpt counts
+# ---------------------------------------------------------------------------
+
+
+def _verified_demand(demand_id: str, *, created_at: str = "2026-12-24T10:10:32Z",
+                     tenant_id: str = TENANT, excerpt_count: int = 8, include_test: bool = False,
+                     non_search: int = 0, valid_case: bool = True) -> Dict[str, Any]:
+    from services.knowledge import case_file as _cf
+
+    sids = [f"ko-hosted-{demand_id}-{i}" for i in range(excerpt_count)]
+    if include_test:
+        sids.append(f"ko-l12-e2e-{demand_id}")
+    items = [
+        {"item_id": f"evidence:search_excerpt:{sid}", "group": "evidence", "kind": "search_excerpt",
+         "source_owner": "search", "source_id": sid, "excerpt": f"secret-excerpt-{sid}"}
+        for sid in sids
+    ]
+    cited_ids = [f"evidence:search_excerpt:{sid}" for sid in sids] + [
+        f"facts:strategy_pool:{PERSONA}@{i}" for i in range(non_search)
+    ]
+    case: Dict[str, Any] = {
+        "schema_version": _cf.SCHEMA_VERSION,
+        "subject": {"decision_type": "research_demand", "persona_id": PERSONA, "tenant_id": tenant_id},
+        "groups": {"evidence": {"status": "ok", "items": items}},
+    }
+    digest = _cf._digest({k: v for k, v in case.items() if k not in ("case_file_id", "digest")})
+    case_id = f"casefile-{digest[:24]}"
+    case["digest"] = digest if valid_case else "0" * 64
+    case["case_file_id"] = case_id
+    return {
+        "demand_id": demand_id,
+        "tenant_id": tenant_id,
+        "persona_id": PERSONA,
+        "short_measure": f"secret-title-{demand_id}",
+        "created_at": created_at,
+        "case_file_id": case_id,
+        "case_file_digest": digest,
+        "case_file": case,
+        "retrieval_influence": {"metadata": {
+            "decision_type": "research_demand", "demand_id": demand_id, "tenant_id": tenant_id,
+            "case_file_id": case_id, "case_file_digest": digest, "cited_item_ids": cited_ids,
+        }},
+    }
+
+
+def test_research_demand_verified_counts_redacted_and_hosted_shape(store, owners):
+    hosted_id = "rd-49da96dd116b34d280f6"
+    owners["demands"] = [
+        _verified_demand(hosted_id, excerpt_count=8, include_test=True, non_search=11),
+        _verified_demand("rd-unverified", excerpt_count=2, valid_case=False),
+        _verified_demand("rd-foreign", tenant_id="tenant-b", excerpt_count=3),
+    ]
+    params = {"cited_source": "research_demands", "page_size": 100}
+    viewer_body = _cited(store, headers=VIEWER, **params)
+    src = viewer_body["data"]["sources"]["research_demands"]
+    assert src["verified_search_excerpts_by_demand"] == {hosted_id: 8, "rd-unverified": 0}
+    assert src["verified_search_excerpts_truncated"] is False
+    assert viewer_body["meta"]["surfaces"]["cited_evidence_sources"]["research_demands"][
+        "verified_search_excerpts_by_demand"
+    ] == {hosted_id: 8, "rd-unverified": 0}
+    counts_text = json.dumps(src["verified_search_excerpts_by_demand"])
+    assert "secret-excerpt" not in counts_text and "secret-title" not in counts_text
+    assert "evidence:search_excerpt:" not in counts_text and "rd-foreign" not in counts_text
+    # Redacted rows are unchanged: no label, no search_excerpt_status, same capability.
+    search_rows = [r for r in viewer_body["data"]["items"] if r["source_owner"] == "search"]
+    assert len(search_rows) == 11
+    assert all(r["redacted"] is True and r["label"] == r["ref_id"] for r in search_rows)
+    assert "search_excerpt_status" not in json.dumps(viewer_body)
+    # Operator sees the same count block and visible verified rows.
+    admin_body = _cited(store, headers=ADMIN, **params)
+    assert admin_body["data"]["sources"]["research_demands"]["verified_search_excerpts_by_demand"] == {
+        hosted_id: 8, "rd-unverified": 0,
+    }
+    # Other sources do not gain the research_demands count fields.
+    full = _cited(store, headers=VIEWER, page_size=100)
+    for key, entry in full["data"]["sources"].items():
+        if key != "research_demands":
+            assert "verified_search_excerpts_by_demand" not in entry
+
+
+def test_research_demand_verified_counts_capped_at_100_newest(store, owners):
+    owners["demands"] = [
+        _verified_demand(f"rd-cap-{i:03d}", created_at=f"2026-12-24T{(i // 60):02d}:{(i % 60):02d}:00Z",
+                         excerpt_count=1)
+        for i in range(105)
+    ]
+    body = _cited(store, headers=VIEWER, cited_source="research_demands", page_size=100)
+    src = body["data"]["sources"]["research_demands"]
+    got = src["verified_search_excerpts_by_demand"]
+    assert len(got) == 100 and src["verified_search_excerpts_truncated"] is True
+    assert "rd-cap-104" in got and "rd-cap-000" not in got and "rd-cap-004" not in got
+    assert "rd-cap-005" in got
+    owners["demands"] = owners["demands"][:100]
+    exact = _cited(store, headers=VIEWER, cited_source="research_demands", page_size=100)
+    assert exact["data"]["sources"]["research_demands"]["verified_search_excerpts_truncated"] is False
+    assert len(exact["data"]["sources"]["research_demands"]["verified_search_excerpts_by_demand"]) == 100

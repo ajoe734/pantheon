@@ -854,12 +854,9 @@ FULL_MARKET_CHIP_KEYS: dict[str, tuple[str, ...]] = {
     "tw_institutional_flow": ("symbol", "trade_date", "investor_class"),
 }
 
-# Retention and size bounds of section 6A, used by the runtime-budget evidence.
+# Retention of section 6A, used by the runtime-budget evidence. Day size budgets are declared once, in
+# ``daily_bars_store.KEYED_DATASETS``.
 FULL_MARKET_CHIP_RETENTION_DAYS = 2555
-FULL_MARKET_CHIP_DAILY_MB_BOUND: dict[str, float] = {
-    "tw_institutional_flow": 0.3,
-    "tw_margin_short_balance": 0.2,
-}
 
 
 class ChipSessionUndecidable(ValueError):

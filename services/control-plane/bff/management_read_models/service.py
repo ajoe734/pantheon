@@ -255,8 +255,36 @@ def _cockpit_shared_telemetry_summaries(store: Any) -> Any:
     """
     return cached_owner_call(
         ("cockpit_req_telemetry_summaries", id(store), selected_tenant.get()),
-        lambda: store.list_telemetry_summaries(),
+        lambda: stamp_owner_response(store.list_telemetry_summaries()),
     )
+
+
+class _OwnerList(list):
+    received_at: str
+
+
+class _OwnerDict(dict):
+    received_at: str
+
+
+def _owner_received_at() -> str:
+    # Full precision: a whole-second clock would refuse a record written earlier in the same second.
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def stamp_owner_response(response: Any) -> Any:
+    """Carry the moment an owner response was received along with its records.
+
+    Call it on the value the owner just returned. Other values pass unchanged.
+    """
+    if isinstance(response, list):
+        stamped: Any = _OwnerList(response)
+    elif isinstance(response, dict):
+        stamped = _OwnerDict(response)
+    else:
+        return response
+    stamped.received_at = _owner_received_at()
+    return stamped
 
 
 class _HumanInboxContributorDegraded(Exception):
@@ -2128,9 +2156,14 @@ def _pulse_operator_scope(store: Any, bindings: List[Dict[str, Any]], directory:
 
 
 def _pulse_matching_record(
-    record: Dict[str, Any], binding: Dict[str, Any], snap: str, *, monitoring_session: bool = False
+    record: Dict[str, Any], binding: Dict[str, Any], snap: str, *,
+    received_at: Optional[str] = None, monitoring_session: bool = False
 ) -> bool:
-    """A runtime name alone cannot prove the binding, tenant or business period."""
+    """A runtime name alone cannot prove the binding, tenant or business period.
+
+    ``received_at`` is when the record's owner response arrived. A record
+    written after the request snapshot but before that moment is current.
+    """
     bid = _trading_pulse_binding_id(binding) or str(binding.get("id") or "")
     if _trading_pulse_binding_id(record) != bid:
         return False
@@ -2145,7 +2178,8 @@ def _pulse_matching_record(
     start = binding.get("activated_at") or binding.get("created_at")
     if at and _parse_time(at) == _parse_time(None):
         return False
-    return not (at and (_parse_time(at) > _parse_time(snap) or (start and _parse_time(at) < _parse_time(start))))
+    latest = max(_parse_time(snap), _parse_time(received_at))
+    return not (at and (_parse_time(at) > latest or (start and _parse_time(at) < _parse_time(start))))
 
 
 def _pulse_portfolio_pnl_currency(
@@ -2200,6 +2234,9 @@ def _pulse_portfolio_pnl_currency(
 
 def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap: str) -> None:
     raw = raw or {}
+    # A joined record may be newer than the snapshot; its own values are as current as it is.
+    collected = raw.get("collected_at") or raw.get("last_event_at")
+    values_until = collected if _parse_time(collected) > _parse_time(snap) else snap
     metrics = _trading_pulse_metric_map(row)
     reasons = {}
     ledger_count = _pulse_number(raw.get("ledger_fill_count"))
@@ -2221,7 +2258,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
         if metric_binding and metric_binding != row.get("runtime_binding_id"):
             metrics[metric] = None
             reason = "binding_mismatch"
-        elif at and _parse_time(at) > _parse_time(snap):
+        elif at and _parse_time(at) > _parse_time(values_until):
             metrics[metric] = None
             reason = "outside_snapshot"
         if raw.get(f"{metric}_status") in {"insufficient_samples", "zero_variance", "unknown", "unavailable", "no_fills"}:
@@ -2265,7 +2302,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
             "capital_pool_id": row.get("capital_pool_id"),
         },
         raw,
-        snapshot_at=snap,
+        snapshot_at=values_until,
     )
     if ledger_perf["has_valued_sample"]:
         if metrics.get("pnl") is None and ledger_perf["pnl"] is not None:
@@ -2355,13 +2392,14 @@ def _pulse_telemetry_index(telemetry_summaries: List[Any]) -> Dict[Tuple[str, st
 
 
 def _pulse_binding_telemetry(
-    binding: Dict[str, Any], index: Dict[Tuple[str, str, Any], Dict[str, Any]], snap: str
+    binding: Dict[str, Any], index: Dict[Tuple[str, str, Any], Dict[str, Any]], snap: str,
+    received_at: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """The one binding/staleness join Trading Pulse and the strategy list share."""
     runtime_id = str(binding.get("runtime_id") or binding.get("id") or "")
     binding_id = str(binding.get("runtime_binding_id") or binding.get("binding_id") or binding.get("id") or "")
     raw = index.get((runtime_id, binding_id, binding.get("tenant_id")))
-    if raw is not None and not _pulse_matching_record(raw, binding, snap):
+    if raw is not None and not _pulse_matching_record(raw, binding, snap, received_at=received_at):
         return None
     return raw
 
@@ -2404,7 +2442,8 @@ def read_strategy_telemetry(store: Any, *, raise_errors: bool = False) -> Option
         if raise_errors:
             raise
         return None
-    return list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else []
+    return stamp_owner_response(
+        list(res.values()) if isinstance(res, dict) else list(res) if isinstance(res, list) else [])
 
 
 def read_strategy_runtime_truth_inputs(store: Any) -> Tuple[Optional[List[Any]], List[Any]]:
@@ -2455,7 +2494,8 @@ def select_strategy_paper_account(
 
 def select_binding_summary(binding: Dict[str, Any], telemetry: List[Any], snapshot_at: str) -> Optional[Dict[str, Any]]:
     """The strategy list's binding/telemetry join for one binding (no metric projection)."""
-    return _pulse_binding_telemetry(binding, _pulse_telemetry_index(telemetry), snapshot_at)
+    return _pulse_binding_telemetry(
+        binding, _pulse_telemetry_index(telemetry), snapshot_at, getattr(telemetry, "received_at", None))
 
 
 def read_strategy_runtime_truth(
@@ -2484,12 +2524,13 @@ def read_strategy_runtime_truth(
     if admitted is None:
         return {"status": "unavailable", "reason": scope_reason, "by_strategy": {}}
     index = _pulse_telemetry_index(telemetry)
+    received_at = getattr(telemetry, "received_at", None)
     by_strategy: Dict[str, Dict[str, Any]] = {}
     for binding in admitted:
         sid = binding.get("strategy_id")
         if not isinstance(sid, str) or not sid.strip():
             continue
-        raw = _pulse_binding_telemetry(binding, index, snapshot_at)
+        raw = _pulse_binding_telemetry(binding, index, snapshot_at, received_at)
         row: Dict[str, Any] = {
             "runtime_binding_id": _trading_pulse_binding_id(binding) or str(binding.get("id") or ""),
             "runtime_id": _trading_pulse_runtime_id(binding),
@@ -4899,6 +4940,7 @@ class ManagementService:
         enriched = sources["enriched"]
         batch_rollbacks = sources["batch_rollbacks"]
         rollbacks_by_runtime = sources["rollbacks_by_runtime"]
+        telemetry_received_at = getattr(telemetry_summaries, "received_at", None)
         if isinstance(telemetry_summaries, dict):
             telemetry_summaries = list(telemetry_summaries.values())
         telemetry_by_binding = _pulse_telemetry_index(telemetry_summaries or [])
@@ -4917,7 +4959,7 @@ class ManagementService:
                 or binding.get("id")
                 or ""
             )
-            raw = _pulse_binding_telemetry(binding, telemetry_by_binding, snap)
+            raw = _pulse_binding_telemetry(binding, telemetry_by_binding, snap, telemetry_received_at)
             session = monitoring_by_binding_id.get(binding_id)
             if session and not _pulse_matching_record(session, binding, snap, monitoring_session=True):
                 session = None

@@ -9,6 +9,8 @@ from rewrite.dev_plan import _require
 
 # Written only by enter_acceptance. It binds one landed delivery and its owner.
 UNAVAILABLE_OWNER = "unavailable_owner_closeout"
+_MISSING_PROBE_NOTE = (" Missing completion_tracks.hosted.required_probes "
+                       "or an acceptance/probes/<name> artifact.")
 _SETTLED_WORKERS = frozenset({"completed", "failed", "superseded"})
 _SETTLED_QUEUE = frozenset({
     "completed", "done", "failed", "cancelled", "canceled", "superseded", "skipped", "expired",
@@ -61,6 +63,18 @@ def _wait_message(record):
             "Awaiting hosted acceptance before closeout.")
 
 
+def holds_proven_wait(task):
+    """A marked card still blocked although its hosted proof has been recorded.
+
+    Recording the milestone rewrites `next` and the hosted track but leaves the
+    block, so enter_acceptance identifies its own wait by the open blocker.
+    Releasing it does not depend on the owner staying unavailable.
+    """
+    return bool(task.get("status") == "blocked" and task.get("waiting_for") == "Human/Ops"
+                and task.get("owner") != "Human/Ops"
+                and unavailable_owner_marker(task) and _hosted_proven(task))
+
+
 def _superseded_wait(task):
     """The wait formerly added to every unproven card, though none declared a hosted duty.
 
@@ -76,6 +90,12 @@ def _superseded_wait(task):
                            updated_by="Orchestrator")
             and not _probe_artifacts(task)
             and task.get("next") == _wait_message(record))
+
+
+def _wait_messages(record):
+    """Both texts enter_acceptance can have written for one record."""
+    message = _wait_message(record)
+    return (message, message + _MISSING_PROBE_NOTE)
 
 
 def _wait_blocker(api, task, message, created_at):
@@ -442,13 +462,14 @@ def awaits_unavailable_owner(task):
         return False
     if task.get("status") == "review_approved":
         return not (unavailable_owner_marker(task) and _hosted_settled(task))
-    return _superseded_wait(task)
+    return _superseded_wait(task) or holds_proven_wait(task)
 
 
 def verify_unavailable_closeout(api, live, task, root, *, runtime=None):
     """Slow git and GitHub proof of the landed, independently approved head. No writes."""
     _require(awaits_unavailable_owner(task)
-             and (_superseded_wait(task) or not task.get("waiting_for")),
+             and (_superseded_wait(task) or holds_proven_wait(task)
+                  or not task.get("waiting_for")),
              "not an approved closeout awaiting its owner")
     reassigned = _unreserved(api, task, owner_unavailable=True, live=live)
     _validate_unavailable_runtime_fence(api, live, runtime, task, reassigned_recovery=reassigned)
@@ -465,10 +486,13 @@ def enter_acceptance(api, live, state, task, reason, *, runtime=None):
     Delivery, approval, owner and reviewer stay as they are. A card owing no
     hosted proof, or already holding it, only needs the closeout marker. An
     outstanding obligation becomes a Human/Ops external wait, which the existing
-    hosted route resumes. A superseded wait is released first.
+    hosted route resumes. A superseded wait, or one whose hosted proof has since
+    been recorded, is released first. `reason` is unused for the latter, which
+    keeps the marker that wrote the wait.
     """
     key, owner = task["id"], task["owner"]
-    release = _superseded_wait(task)
+    superseded, proven = _superseded_wait(task), holds_proven_wait(task)
+    release = superseded or proven
     _require(awaits_unavailable_owner(task) and (release or not task.get("waiting_for"))
              and not api.has_terminal_fact(state, key), "closeout changed")
     reassigned = _unreserved(api, task, owner_unavailable=True, live=live)
@@ -480,9 +504,14 @@ def enter_acceptance(api, live, state, task, reason, *, runtime=None):
               if b["task_id"] == key and b["status"] != "resolved"]
     if release:
         record = task[UNAVAILABLE_OWNER]
-        expected = _wait_blocker(api, task, _wait_message(record), record["recorded_at"])
-        _require(opened == [expected], "outstanding handoff or blocker")
-        tracks = {name: t for name, t in tracks.items() if name != "hosted"}
+        messages = _wait_messages(record) if proven else (_wait_message(record),)
+        _require(any(opened == [_wait_blocker(api, task, m, record["recorded_at"])]
+                     for m in messages), "outstanding handoff or blocker")
+        if superseded:
+            tracks = {name: t for name, t in tracks.items() if name != "hosted"}
+        else:
+            # The closeout refuses malformed evidence; never release into that.
+            api.validate_hosted_completion(task)
         opened = []
     settled = _hosted_settled(dict(task, completion_tracks=tracks))
     # The closeout needs every track done, and only these two are settled here.
@@ -495,9 +524,10 @@ def enter_acceptance(api, live, state, task, reason, *, runtime=None):
         api.apply_task_lifecycle_transition(task, "resume_integration")
         task.pop("waiting_for")
         api.mark_blockers_resolved(state, key)
-    record = task[UNAVAILABLE_OWNER] = dict(
-        owner=owner, head_sha=task["review_binding"]["head_sha"],
-        merge_commit_sha=merge, reason=reason, recorded_at=now)
+    if not proven:
+        record = task[UNAVAILABLE_OWNER] = dict(
+            owner=owner, head_sha=task["review_binding"]["head_sha"],
+            merge_commit_sha=merge, reason=reason, recorded_at=now)
     task["last_update"] = now
     task["completion_tracks"] = tracks
     if tracks.get("functional", {}).get("status") != "done":
@@ -506,14 +536,13 @@ def enter_acceptance(api, live, state, task, reason, *, runtime=None):
     if settled:
         duty = ("Hosted evidence is recorded" if "hosted" in tracks
                 else "No hosted obligation is declared")
-        task["next"] = (f"{owner} unavailable ({reason}). {duty}; "
-                        "Orchestrator closes the landed delivery.")
+        why = "" if proven else f"{owner} unavailable ({reason}). "
+        task["next"] = f"{why}{duty}; Orchestrator closes the landed delivery."
         return task["next"]
     message = _wait_message(record)
     hosted = tracks.get("hosted", {})
     if not (hosted.get("required_probes") or any(len(p.parts) >= 3 for p in _probe_artifacts(task))):
-        message += (" Missing completion_tracks.hosted.required_probes "
-                    "or an acceptance/probes/<name> artifact.")
+        message += _MISSING_PROBE_NOTE
     # The message marks this wait as a real obligation; see _superseded_wait.
     tracks["hosted"] = dict(hosted, status="external_wait", message=message,
                             updated_at=now, updated_by="Orchestrator")

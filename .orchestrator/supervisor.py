@@ -12175,6 +12175,9 @@ def reconcile_unavailable_approved_closeouts(
     ``reconcile_unavailable_assignments`` never reassigns a bound approval, so
     the card would otherwise wait for that owner. At most one card moves per
     pass, and a refused card is verified again only after a cool-down.
+
+    A wait this pass wrote is also released once hosted proof is recorded,
+    whether or not the owner has recovered: no other route takes such a card.
     """
 
     if not (config.get("paths") or {}).get("status_file"):
@@ -12195,7 +12198,8 @@ def reconcile_unavailable_approved_closeouts(
             continue
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
         reason = assignment_terminal_unavailability(config, state, owner)
-        if not reason or not reason.startswith(("terminal_quota:", "terminal_auth:")):
+        if (not (reason or "").startswith(("terminal_quota:", "terminal_auth:"))
+                and not rewrite_dev_closeout.holds_proven_wait(task)):
             continue
         probe_key = (str(config_path(config, "status_file")), task_id)
         refused_at = _APPROVED_CLOSEOUT_REFUSALS.get(probe_key)

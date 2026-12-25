@@ -1,0 +1,38 @@
+{
+  "task_id": "DEV-FIX-E99B63AE6FD06BCC",
+  "problem": "hosted-done-blocked-closeout-release",
+  "origin_task": "SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "c27232a299",
+  "code_commit": "9084b8e09c",
+  "cause": "Recording hosted=done left the closeout's own block in place. route() needs external_wait and awaits_unavailable_owner() accepted only review_approved or the superseded wait.",
+  "change": [
+    "dev_closeout.holds_proven_wait and enter_acceptance release the card when the only open blocker equals the one enter_acceptance wrote (with or without the missing-probe note) and hosted is done with evidence. The card's next is not compared. The marker, delivery, approval, owner and reviewer are unchanged.",
+    "The supervisor closeout pass also takes such a card when the owner has recovered. Runtime fence, _unreserved, review proof and merge verification still apply."
+  ],
+  "acceptance": {
+    "1_isolated_reproduction": "test_proven_wait_is_released_and_closed: 4 cases fail with the two source files reverted and pass with them",
+    "2_owner_paused_and_recovered": "same test, both owner states",
+    "3_refusals": "test_unproven_or_held_waits_stay and test_proven_wait_keeps_runtime_and_handoff_fences (the latter covers a running worker and an active lease)",
+    "4_history_and_idempotence": "frozen fields and blocker record compared; repeated cycles leave the journal unchanged and enqueue nothing",
+    "5_regressions": "existing external_wait and superseded-wait tests pass"
+  },
+  "verification": [
+    {
+      "command": "python -m pytest -q -n 8 .orchestrator/rewrite/test_dev_plan.py .orchestrator/test_supervisor.py",
+      "result": "1182 passed, 36 skipped, 1 failed",
+      "failure": "test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart: its sandboxed fake worker hits a read-only filesystem in this worker environment; it fails the same way on unchanged c27232a299"
+    },
+    {
+      "command": "python -m pytest -q -n 8 scripts/test_ai_status.py",
+      "result": "586 passed"
+    }
+  ],
+  "not_verified": [
+    "Tests that require the installed development Supervisor adapter are skipped",
+    "No live board, configuration or service was changed"
+  ],
+  "resume": "After merge, the live command runtime (7b782d4) needs a separate governed promotion. A read-only check on 2026-12-24 showed SEARCH-LEXICAL-BOUNDED-TIMEOUT-20261222 holds exactly the blocker this release matches, so the promoted supervisor is expected to take it; its closeout still has to pass git, GitHub and runtime-fence checks.",
+  "manifest_sync_required": false
+}

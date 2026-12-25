@@ -2946,6 +2946,169 @@ def test_settlement_keeps_request_and_hold_checks(sandbox, monkeypatch, case):
 
 
 # ---------------------------------------------------------------------------
+# returned-review-delivered-scope
+# ---------------------------------------------------------------------------
+
+def return_bridge(**changes):
+    """The record a native reviewer reopen keeps on the card."""
+    head = "d" * 40
+    bridge = dict(mode="pull_request_review", decision="reopen", actor="Antigravity",
+                repository="ajoe734/pantheon", base="dev", head_branch="task/consumer", head_sha=head,
+                pr=9280, github_review_id=6503344216, intent_nonce="effa724b",
+                review_proof_ref=f"refs/tags/pantheon-review/reopen/{head}",
+                recorded_at="2026-12-17T07:57:58Z") | changes
+    # An ellipsis leaves the field out of the record altogether.
+    return {key: value for key, value in bridge.items() if value is not ...}
+
+
+def returned_delivery(sandbox, monkeypatch, *, additions=(AGENT_SYNC,), bridge=None, child=None, fields=None,
+                      record=None):
+    """A consumed formal return, a later native request, then the child's merge."""
+    original = ["integrations/openclaw/broker_reader.py"]
+    _, _, changes = engineering_request(monkeypatch, original, list(additions))
+    task = row("consumer", status="in_progress", artifacts=original,
+               github_review_bridge=return_bridge(**(bridge or {})))
+    task["review_requeue_intent"] = api.new_review_requeue_intent(
+        "consumer", 1, task["owner"], task["reviewer"], "Antigravity", "CI failed", "2026-12-17T07:58:00Z")
+    handoffs = [{"task_id": "consumer", "from": actor, "to": recipient, "status": "done"}
+                for actor, recipient in [("Codex", "Antigravity"), ("Antigravity", "Codex")]]
+    journal = sandbox(task, handoffs=handoffs)
+    materialize_return(journal, monkeypatch)
+    with monkeypatch.context() as owner, transaction() as (state, _):
+        owner.setenv("AI_NAME", task["owner"])
+        owner.setattr(api, "iso_now", lambda: "2026-12-17T08:00:00Z")
+        api.command_blocker(state, ["consumer", "Need the file", "Human/Ops", "artifact-contract", *additions])
+        api.sync_all(state, refresh_views=False)
+    state = store.load_snapshot(journal)["state"]
+    state["tasks"][0].update(fields or {})
+    state["tasks"][0]["review_requeue_intent"].update(record or {})
+    state["tasks"].append(merged_child() if child is None else child)
+    store.append_state_commit(journal, state, source="isolated-test")
+    api.STATUS_FILE.write_text(json.dumps(state))
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q",
+                    "--allow-empty", "-m", "archive base"], check=True, timeout=10)
+    with transaction() as (state, _):
+        api.archive_terminal_task_from_state(state, api.get_task(state, "consumer-DEV-2"))
+        api.sync_all(state, refresh_views=False)
+    return journal, store.load_snapshot(journal)["state"], changes | {"next": "Sync dev"}
+
+
+def test_delivered_return_resumes_without_new_scope(sandbox, monkeypatch):
+    journal, before, changes = returned_delivery(sandbox, monkeypatch)
+    source, = before["tasks"]
+    history = api.load_logs()
+    digest = api.task_mutation_cas_digest(source)
+    with transaction() as (state, events):
+        revise(state, changes, expected_sha256=digest, resolve_scope=True)
+        event, = events
+        api.sync_all(state, refresh_views=False)
+    after = store.load_snapshot(journal)["state"]
+    saved, = after["tasks"]
+    expected = source | dict(status="in_progress", generation=2, next="Sync dev",
+                             last_update=saved["last_update"])
+    receipt = expected.pop("review_requeue_intent")
+    expected.pop("waiting_for")
+    # Same files and reopen record. No approval, so review starts over.
+    assert saved == expected and after["handoffs"] == before["handoffs"]
+    assert after["blockers"][0]["status"] == "resolved"
+    assert event["changes"]["review_requeue_intent"] == [receipt, None]
+    assert "github_review_bridge" not in event["changes"]
+    assert [d["path"] for d in event["scope_deliveries"]] == [AGENT_SYNC]
+    assert api.load_logs()[:-1] == history
+    with pytest.raises(SystemExit, match="cannot done"):
+        api.validate_task_lifecycle_transition(saved, "done")
+    for _ in range(3):
+        refused(journal, changes, expected_sha256=digest, resolve_scope=True)
+    queued = assert_one_launch(journal, monkeypatch)
+    assert queued["task_generation"] == 2 and AGENT_SYNC not in queued["target_files"]
+    assert [e["type"] for e in api.load_logs()].count("dev_plan_revised") == 1
+
+
+def test_external_board_delivered_return(sandbox, monkeypatch, tmp_path):
+    """The installed adapter still refuses this card before the native editor runs."""
+    # Build the board first: the adapter directory has its own supervisor module.
+    journal, before, _ = returned_delivery(sandbox, monkeypatch)
+    board = manager(monkeypatch)
+    import plan as adapter
+    from plan import digest, revision
+
+    if hashlib.sha256(Path(adapter.__file__).read_bytes()).hexdigest() != "acf63b13e14b2f7b9f1351c13ba5c40572132977b7a0e0873ebd79567e7f9a72":
+        pytest.skip("adapter changed; verify returned-review resume against it")
+    plan = dict(id="consumer", include=[AGENT_SYNC], resume=True, next="Sync dev", reason="Child delivered it",
+                cleared={"1-" + digest(before["blockers"][0])[:12]: "Child merge verified"})
+    history = api.load_logs()
+    with pytest.raises(ValueError, match="missing original scope request") as denial:
+        board.commit(config(tmp_path), {"consumer": revision(before, "consumer")}, [plan])
+    assert "apply_dev_plan" not in [frame.name for frame in denial.traceback]
+    assert store.load_snapshot(journal)["state"] == before and api.load_logs() == history
+
+
+@pytest.mark.parametrize("additions", [["tests/test_extra.py"], [AGENT_SYNC, "tests/test_extra.py"]])
+def test_delivered_return_never_grants_new_files(sandbox, monkeypatch, additions):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=additions)
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("bridge", [
+    dict(mode="anchor"), dict(decision="approve"), dict(repository="ajoe734/execute-plans"),
+    dict(base="master"), dict(head_branch="task/other"), dict(head_sha="e" * 40), dict(head_sha=None),
+    dict(pr=0), dict(pr=True), dict(actor="Claude"), dict(intent_nonce=""), dict(recorded_at="2026-12-17T07:58:01Z"),
+])
+def test_delivered_return_requires_the_matching_reopen_record(sandbox, monkeypatch, bridge):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, bridge=bridge)
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("bridge, reopened_by", [
+    (dict(base=...), "Antigravity"),
+    (dict(pr=..., pr_number=9280), "Antigravity"),
+    (dict(github_review_id=...), "Antigravity"),
+    (dict(github_review_id=None), "Antigravity"),
+    (dict(github_review_id=0), "Antigravity"),
+    (dict(github_review_id="6503344216"), "Antigravity"),
+    (dict(actor=""), ""),
+    (dict(actor=None), None),
+    (dict(actor="Codex"), "Codex"),
+], ids=["no-base", "legacy-pr", "no-review-id", "null-review-id", "zero-review-id",
+        "text-review-id", "empty-actor", "null-actor", "owner-actor"])
+def test_delivered_return_rejects_an_incomplete_reopen_record(sandbox, monkeypatch, bridge, reopened_by):
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, bridge=bridge,
+                                            record={"reopened_by": reopened_by})
+    with transaction() as (state, events):
+        with pytest.raises(ValueError, match="returned review bridge"):
+            revise(state, changes, resolve_scope=True)
+        assert events == []
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_delivered_return_does_not_bypass_the_control_script_fence(sandbox, monkeypatch):
+    control = "scripts/test_dev_environment_lease_deploy_contract.py"
+    child = merged_child()
+    child["artifacts"] = [control, child["review_file"]]
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=(control,), child=child)
+    with transaction() as (state, events):
+        with pytest.raises(ValueError, match="cannot expand operational scripts or dispatch controls"):
+            revise(state, changes, resolve_scope=True)
+        assert events == []
+    refused(journal, changes, resolve_scope=True)
+
+
+@pytest.mark.parametrize("case", ["unreviewed", "early", "manual_hold", "operator_pause",
+                                  "review_file", "delivery_binding", "background"])
+def test_delivered_return_keeps_existing_fences(sandbox, monkeypatch, case):
+    child = merged_child()
+    fields = {}
+    if case == "unreviewed":
+        del child["review_binding"]
+    elif case == "early":
+        child["integration_receipt"]["observed_at"] = "2026-12-17T07:59:59Z"
+    elif case != "background":
+        fields[case] = {"held": True}
+    journal, _, changes = returned_delivery(sandbox, monkeypatch, child=child, fields=fields)
+    refused(journal, changes, resolve_scope=case != "background")
+
+
+# ---------------------------------------------------------------------------
 # approved-merged-closeout-owner-unavailable
 # ---------------------------------------------------------------------------
 
@@ -3728,3 +3891,118 @@ def test_installed_adapter_closes_superseded_wait(sandbox, monkeypatch, tmp_path
     result = merged_recovery.poll_taskstore(
         config(tmp_path), api.load_state(), {"workers": {}}, lambda: None)
     assert result["prior"]["status"] == "done", result
+
+
+# ---------------------------------------------------------------------------
+# hosted-done-blocked-closeout-release
+# ---------------------------------------------------------------------------
+
+PROBE_NOTE = (" Missing completion_tracks.hosted.required_probes "
+              "or an acceptance/probes/<name> artifact.")
+
+
+def recover_owner(card):
+    card.state["delivery_health"]["accounts"].clear()
+    assert not card.supervisor.assignment_terminal_unavailability(card.config, card.state, "Codex")
+
+
+def proven_wait_card(sandbox, monkeypatch, tmp_path, *, edit=None, prepare=None):
+    """The closeout writes its own hosted wait, then the milestone is recorded done."""
+    card = paused_card(sandbox, monkeypatch, tmp_path, prepare=prepare)
+    assert card.cycle()
+    monkeypatch.setenv("AI_NAME", "Human/Ops")
+    monkeypatch.setenv("TASK_MILESTONE_EVIDENCE", "run:1")
+    with transaction() as (board, _):
+        api.command_milestone(board, ["prior", "hosted", "done", "hosted proof recorded"])
+        if edit:
+            edit(board)
+        api.sync_all(board, refresh_views=False)
+    monkeypatch.setenv("AI_NAME", "Orchestrator")
+    card.task = saved_board(card)["tasks"][0]
+    return card
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["owner_paused", "owner_recovered"])
+@pytest.mark.parametrize("probes", [False, True], ids=["probe_note", "probes"])
+def test_proven_wait_is_released_and_closed(sandbox, monkeypatch, tmp_path, recovered, probes):
+    def declare(task):
+        if not probes:
+            no_hosted_duty(task)
+            task["completion_tracks"] = {"hosted": {"status": "pending"}}
+
+    card = proven_wait_card(sandbox, monkeypatch, tmp_path, prepare=declare)
+    held = saved_board(card)
+    item = held["tasks"][0]
+    assert item["status"] == "blocked" and item["next"] == "hosted proof recorded"
+    assert held["blockers"][0]["message"].endswith(PROBE_NOTE) is not probes
+    # Neither pre-existing route takes the card, which is what stalled it.
+    assert closeout.route(item) is None
+    if recovered:
+        recover_owner(card)
+    assert card.cycle()
+    board = saved_board(card)
+    released = board["tasks"][0]
+    assert released["status"] == "review_approved" and not released.get("waiting_for")
+    kept = (*FROZEN, "unavailable_owner_closeout")
+    assert {k: released.get(k) for k in kept} == {k: card.task.get(k) for k in kept}
+    assert released["completion_tracks"] == card.task["completion_tracks"]
+    assert [dict(b, status="open", resolved_at=None) for b in board["blockers"]] == [
+        dict(held["blockers"][0], resolved_at=None)]
+    assert board["blockers"][0]["status"] == "resolved"
+    assert card.state["queue"]["events"] == {}
+    before = store.load_snapshot(card.journal)
+    for _ in range(3):
+        assert not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+    with transaction() as (state, _):
+        current = state["tasks"][0]
+        assert closeout.route(current) == "reconcile_merged_done"
+        apply(state, current, card.receipt)
+        api.sync_all(state, refresh_views=False)
+    archived = api.load_archived_snapshot("prior")["task"]
+    assert archived["status"] == "done" and not saved_board(card)["tasks"]
+    assert {k: archived.get(k) for k in FROZEN} == {k: card.task.get(k) for k in FROZEN}
+
+
+def _board_task(**fields):
+    return lambda board: board["tasks"][0].update(fields)
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["owner_paused", "owner_recovered"])
+@pytest.mark.parametrize("edit", [
+    _hosted_field(status="external_wait"),
+    _hosted_field(evidence=[]),
+    _hosted_field(evidence="run:1"),
+    _board_task(manual_hold=True),
+    _board_task(waiting_for="Antigravity"),
+    _board_task(review_binding={"head_sha": "f" * 40}),
+    _board_task(unavailable_owner_closeout=None),
+    lambda board: board["tasks"][0]["unavailable_owner_closeout"].update(merge_commit_sha="f" * 40),
+    lambda board: board["tasks"][0]["completion_tracks"].update(extra={"status": "pending"}),
+    lambda board: board["blockers"][0].update(message="operator hold"),
+    lambda board: board["blockers"][0].update(requested_artifacts=["src/x.py"]),
+    lambda board: board["blockers"].append(dict(board["blockers"][0], message="second")),
+    lambda board: board["blockers"].clear(),
+], ids=["not_done", "no_evidence", "malformed_evidence", "manual_hold", "waiting_for",
+        "other_head", "no_marker", "other_merge", "other_track", "blocker_text",
+        "scope_request", "second_blocker", "no_blocker"])
+def test_unproven_or_held_waits_stay(sandbox, monkeypatch, tmp_path, edit, recovered):
+    card = proven_wait_card(sandbox, monkeypatch, tmp_path, edit=edit)
+    if recovered:
+        recover_owner(card)
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before
+
+
+@pytest.mark.parametrize("busy", ["worker", "lease"])
+def test_proven_wait_keeps_runtime_and_handoff_fences(sandbox, monkeypatch, tmp_path, busy):
+    card = proven_wait_card(sandbox, monkeypatch, tmp_path)
+    recover_owner(card)
+    if busy == "worker":
+        card.state["workers"]["w1"] = {"task_id": "prior", "status": "running"}
+    else:
+        card.state["worker_worktrees"] = {"leases": {"prior": {"task_id": "prior", "active": True}}}
+    before = store.load_snapshot(card.journal)
+    assert not card.cycle() and not card.cycle()
+    assert store.load_snapshot(card.journal) == before

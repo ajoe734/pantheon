@@ -22,20 +22,19 @@ It never sends a Search query, never convenes a meeting and never starts a cycle
 numeric examples and a full-population summary. Only aggregate fingerprints of the sample keys leave the probe.
 This is cumulative history. The fixed offline cohort in test_case_file_research_evidence.py
 is evaluated separately. Neither public projection attests a composer release.
-From the command line the report always carries ``diagnostics.time_split``. The cut is FIXED_AFTER, the completion
-of the first successful dev deploy serving backend 95ad18ff728672812d65380eb25183d4aa7f6809 (nonprod-deploy run
-50966010354; see this task's evidence.json). ACCEPTANCE_CASE_FILE_AFTER (ISO-8601 with a UTC offset or Z) overrides
-it; unset or blank keeps FIXED_AFTER. run() called without a cut adds no split. The split groups the
-case files, their verdicts and ``search_http_5xx`` counts, grouped by the case file's own ``composed_at`` as
-``after`` (later than the cut), ``at_or_before`` (the cut instant included) and ``unknown`` (missing, not text,
-no offset or unparseable; never counted as ``after``). ``composed_at`` is read back as projected, never inferred
-from meeting time. /bff/ooda/packets and /bff/meetings/{id} ``evidence_search`` both project it; a backend serving
-an older BFF omits it from meetings, and those case files land in ``unknown``. The split is diagnostic only:
-``passed``, thresholds, the verdicts and the exit code stay those of the cumulative population, so an old failure is
-never filtered out. An invalid override exits 1.
+From the command line the report always carries ``diagnostics.time_split``. The cut is FIXED_AFTER, the end of
+the switch job of nonprod deploy run 51214753490 that first served ec25fed0e6 as backend 9294fe98b1
+(2026-12-23T01:52:36Z). ACCEPTANCE_CASE_FILE_AFTER (ISO-8601 with a UTC offset or Z) overrides it; unset or blank
+keeps FIXED_AFTER. run() called without a cut judges the cumulative population and adds no split. With a cut,
+``run()`` judges only case files whose own ``composed_at`` is later than the cut or missing/unparseable
+(``unknown``; never dropped), while ``at_or_before`` case files stay in ``diagnostics.time_split`` with counts by
+verdict and by reason so full history remains visible in the 2,000-character output. ``composed_at`` is read back
+as projected, never inferred from meeting time. /bff/ooda/packets and /bff/meetings/{id} ``evidence_search`` both
+project it; a backend serving an older BFF omits it from meetings, and those case files land in ``unknown``. Zero
+judged case files skip (77) with ``no_case_file_after_cut`` (or ``no_case_file_from_question_aware_composer`` when
+none exist at all), never a pass. An invalid override exits 1.
 Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
-Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no case file from the new composer
-exists yet).
+Exit 0 passed, 1 failed, 77 skipped (BFF URL or viewer credential missing, or no judged case file exists yet).
 """
 from __future__ import annotations
 
@@ -51,8 +50,9 @@ import urllib.request
 
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
 QUESTION_VERSION = "evidence_question.v1"
-FIXED_AFTER = "2026-12-22T04:51:33Z"
+FIXED_AFTER = "2026-12-23T01:52:36Z"
 NO_CASE_FILE = "no_case_file_from_question_aware_composer"
+NO_CASE_FILE_AFTER_CUT = "no_case_file_after_cut"
 MIN_EXCERPTS = 3
 MIN_PAGES = 3
 MIN_TERM_MATCHES = 2
@@ -174,8 +174,8 @@ def _parse_instant(value):
 
 
 def _time_split(rows, cut):
-    """Per time group: case files, verdicts and search_http_5xx. rows = (composed_at, result)."""
-    groups = {name: {"case_files": 0, "search_http_5xx": 0, **dict.fromkeys(VERDICTS, 0)}
+    """Per time group: case files, verdicts, search_http_5xx, and reasons. rows = (composed_at, result)."""
+    groups = {name: {"case_files": 0, "search_http_5xx": 0, "reasons": {}, **dict.fromkeys(VERDICTS, 0)}
               for name in ("after", "at_or_before", "unknown")}
     for composed, result in rows:
         instant = _parse_instant(composed)
@@ -183,7 +183,10 @@ def _time_split(rows, cut):
         group = groups[name]
         group["case_files"] += 1
         group[result["verdict"]] += 1
-        group["search_http_5xx"] += result.get("why") == "search_http_5xx"
+        why = result.get("why")
+        group["search_http_5xx"] += int(why == "search_http_5xx")
+        if why:
+            group["reasons"][why] = group["reasons"].get(why, 0) + 1
     return {"after_utc": cut.isoformat().replace("+00:00", "Z"), **groups}
 
 
@@ -308,7 +311,7 @@ def _fingerprint(rows):
 
 
 def run(fetch, after=None):
-    judged, seen, composed_rows = [], set(), []
+    all_rows, judged, seen, composed_rows = [], [], set(), []
     sources = (("meeting", "/bff/meetings?page_size=50", "/bff/meetings/", "page_token"),
                ("daily_cycle", "/bff/ooda/packets?page_size=100", "/bff/ooda/packets/", "page_token"))
     by_source = {kind: dict.fromkeys(VERDICTS, 0) for kind, *_ in sources}
@@ -335,14 +338,21 @@ def run(fetch, after=None):
                     continue
                 seen.add(key)
                 result = {"kind": kind, "ref": row_id, **_judge(case_file)}
-                judged.append(result)
-                composed_rows.append((case_file.get("composed_at"), result))
-                by_source[kind][result["verdict"]] += 1
-                flag = evidence.get("truncated")
-                truncation["yes" if flag is True else "no" if flag is False else "unknown"] += 1
                 reason = _failure_reason(evidence, result)
                 if reason:
                     result["why"] = reason
+                all_rows.append(result)
+                composed_at = case_file.get("composed_at")
+                composed_rows.append((composed_at, result))
+                instant = _parse_instant(composed_at) if after is not None else None
+                is_judged = (after is None) or (instant is None) or (instant > after)
+                if not is_judged:
+                    continue
+                judged.append(result)
+                by_source[kind][result["verdict"]] += 1
+                flag = evidence.get("truncated")
+                truncation["yes" if flag is True else "no" if flag is False else "unknown"] += 1
+                if reason:
                     reasons[reason] = reasons.get(reason, 0) + 1
                     if evidence.get("items") == []:
                         empty_items.setdefault(reason, [0] * len(sources))[index] += 1
@@ -362,17 +372,19 @@ def run(fetch, after=None):
         "sample_sha256": _fingerprint(judged),
         "rejected_sample_sha256": _fingerprint(j for j in judged if j["verdict"] in ("not_relevant", "failed")),
     }
-    if after is not None:  # diagnostic grouping only; verdict counts and passed stay cumulative
+    if after is not None:  # full history (after, at_or_before, unknown) stays visible in diagnostics
         diagnostics["time_split"] = _time_split(composed_rows, after)
-    report = {"population": "cumulative_history", "question_version": QUESTION_VERSION,
-              "case_files_from_new_composer": len(judged), **counts,
+    report = {"population": "cumulative_history" if after is None else "after_cut",
+              "question_version": QUESTION_VERSION,
+              "case_files_from_new_composer": len(all_rows),
+              "case_files_judged": len(judged), **counts,
               "case_files": judged[:MAX_EXAMPLES], "diagnostics": diagnostics}
     report["skipped"] = not judged
     if report["skipped"]:
-        report["reason"] = NO_CASE_FILE
+        report["reason"] = NO_CASE_FILE if not all_rows else NO_CASE_FILE_AFTER_CUT
     report["passed"] = bool(judged) and counts["relevant"] >= 1 and counts["not_relevant"] == 0 and counts["failed"] == 0
     if judged and not report["passed"]:
-        # Use the full population even if the only rejection falls beyond MAX_EXAMPLES.
+        # Use the full judged population even if the only rejection falls beyond MAX_EXAMPLES.
         failures = [reason for reason, total in reasons.items() if total]
         report["reason"] = (failures[0] if len(failures) == 1 else
                             "multiple_rejection_reasons" if failures else "no_relevant_case")

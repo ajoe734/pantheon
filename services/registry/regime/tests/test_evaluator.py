@@ -428,3 +428,39 @@ def test_latest_complete_session_refuses_when_no_close_is_visible():
     with pytest.raises(E.EvaluationRefused) as refused:
         E.latest_complete_session(rows, "2026-12-23", now="2026-12-23T13:00:00Z")
     assert refused.value.detail.endswith("requested=2026-12-23,evaluated=none")
+
+
+def test_macro_available_while_risk_appetite_unavailable_records_both_and_keeps_model_identity():
+    store = RegimeStore()
+    session = sessions()[-1]
+    # Simulate hosted reality: flow and margin withheld, TAIFEX short (<500), macro NDC present.
+    obs = [o for o in observations()
+           if o["dataset"] not in ("tw_market_institutional_flows", "tw_market_margin_balances")]
+    _run(store, session, evaluator=_evaluator(store, obs),
+         strategies=[strategy("vol-only", regime={"primary_axis": "volatility", "horizon": "short"})])
+    ms = store.list_market_states("TW", session)[0]
+    assert ms["axes"]["volatility"]["short"]["available"] is True
+    assert ms["axes"]["macro"]["available"] is True
+    assert ms["axes"]["risk_appetite"]["short"]["available"] is False
+    assert "tw_market_institutional_flows" in ms["axes"]["risk_appetite"]["short"]["reason"]
+    assert "tw_market_margin_balances" in ms["axes"]["risk_appetite"]["short"]["reason"]
+    record = store.list_regimes(strategy_id="vol-only")[0]["record"]
+    assert not list(E._schema_validator().iter_errors(record))
+    assert record["feature_snapshot"]["axes"]["macro"]["available"] is True
+    assert record["feature_snapshot"]["axes"]["risk_appetite"]["available"] is False
+
+    # Model identity for volatility and trend is unchanged when macro and TAIFEX observations are added.
+    base_obs = [o for o in obs if o["dataset"] not in ("tw_macro_ndc", "taifex_market_positions", "taifex_market_put_call")]
+    for axis in ("volatility", "trend"):
+        inp_a = BUILDERS[axis](base_obs, decision_time=session, horizon="short", config=CONFIG)
+        inp_b = BUILDERS[axis](obs, decision_time=session, horizon="short", config=CONFIG)
+        if axis == "volatility":
+            m_a = fit_volatility(inp_a.frame, horizon="short", cadence_sessions=inp_a.cadence_sessions)
+            m_b = fit_volatility(inp_b.frame, horizon="short", cadence_sessions=inp_b.cadence_sessions)
+        else:
+            m_a = fit_jump_axis(inp_a.frame, inp_a.returns, axis=axis, horizon="short", n_states=3,
+                                jump_penalty=30.0, config=CONFIG)
+            m_b = fit_jump_axis(inp_b.frame, inp_b.returns, axis=axis, horizon="short", n_states=3,
+                                jump_penalty=30.0, config=CONFIG)
+        assert model_version_for(m_a) == model_version_for(m_b)
+        assert artifact_id_for(m_a) == artifact_id_for(m_b)

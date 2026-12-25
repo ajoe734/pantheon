@@ -1,0 +1,183 @@
+{
+  "task_id": "REGIME-INPUT-PHYSICAL-DATASETS-20261224",
+  "evidence_type": "functional",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "base_commit": "6f3911820a30f6092276030464c078c4a81a9daf",
+  "register_classes": [
+    "RC3 WP3.1 (2026-12-22 tw_institutional_flow full copies; second reader at risk)",
+    "WP2.2 (REGIME-DATA-HOSTED-ACCEPTANCE-20261114)"
+  ],
+  "coordinator_decisions": [
+    {
+      "timestamp": "2026-12-24T18:04:52Z",
+      "decision": "Option C with one addition: resolve all five aliased inputs via the single catalogue mapping; read only the three ndc_ series of tw_macro_series for tw_macro_ndc; deduplicate TAIFEX positions and put/call per (session, entity) using the newest ingest_time available at decision_time (keeping earlier versions when later ones are unavailable, withholding same-ingest_time conflicting values); do not open tw_market_institutional_flows or tw_market_margin_balances (neither normalized nor keyed) and record them withheld with full_market_session_rule_not_defined; leave market_chip_observations completeness rules, 500 cap, RISK_APPETITE_INPUTS, and RegimeConfig.min_input_sessions=500 unchanged."
+    },
+    {
+      "timestamp": "2026-12-24T18:18:56Z",
+      "decision": "Second decision after 18:12:05Z blocker: persona packet refusal detail moved out of this task to REGIME-REFUSAL-DETAIL-IN-PACKET-20261224; services/persona is untouched. Registry 409 detail listing genuinely absent datasets satisfies acceptance item 6 here."
+    }
+  ],
+  "summary": "Resolved all seven regime inputs to their physical dataset directories via the single feature-catalogue mapping (feature_catalogue.normalized_dataset_for backed by DATASET_SPECS), filtered tw_macro_ndc strictly to the three ndc_ series in tw_macro_series with order-independent causal per-timestamp version folding (one entry per (key, available_time), emitted in ascending available_time order with no cross-timestamp value collapsing so reverting A->B->A corrections, earliest PIT availability, and causal input_digest(..., now) all hold regardless of run-file order), kept only TAIEX close observations from tw_index_daily while still counting every normalized row, kept non-TAIFEX observations unfiltered by decision_time at load so verify_inputs=true detects post-session revisions visible at now (while builders filter by decision_time=session and latest_complete_session=true applies visible_at(now)), applied decision_time solely to TAIFEX copy selection (newest available ingest_time per (session, entity), same-ingest_time conflicts withheld) with digest_time=now exposing changed or earlier digest-visible complete versions to input_digest while skipping unchanged re-fetches, and left tw_market_institutional_flows and tw_market_margin_balances unopened and recorded withheld with full_market_session_rule_not_defined.",
+  "acceptance": {
+    "1_single_catalogue_mapping_and_ndc_only": {
+      "status": "passed_functional",
+      "detail": "Added feature_catalogue.normalized_dataset_for(dataset) backed directly by DATASET_SPECS (zero duplicate table). Also precomputed _FIELDS_SORTED and _FIELDS_BY_DATASET caches once at import with no behaviour change. features.missing_input_datasets and features._normalized_rows resolve through normalized_dataset_for before normalized_dataset_base. tw_macro_ndc pre-filters raw lines for ASCII 'ndc_' and filters normalized rows strictly to the three ndc_ series in MACRO_SERIES_MAP (ndc_monitoring_score, ndc_leading_index, ndc_coincident_index). tw_index_daily counts all normalized rows in notes['tw_index_daily']['rows'] while emitting only TAIEX_ENTITY ('發行量加權股價指數') close observations."
+    },
+    "2_hosted_directory_names_test": {
+      "status": "passed_functional",
+      "detail": "test_hosted_physical_directories_resolve_through_catalogue_mapping builds a store with the seven hosted physical directory names (tw_index_daily, tw_market_breadth_daily, tw_institutional_flow, tw_margin_short_balance, taifex_futures_chip, taifex_options_chip, tw_macro_series) and proves direct normalized_dataset_base(root, d) misses the exact five aliased catalogue names while missing_input_datasets(root) returns []. Removing any single physical directory reports its catalogue name as missing."
+    },
+    "3_amended_taifex_dedup_and_flow_margin_withheld": {
+      "status": "passed_functional",
+      "detail": "Replaces keyed flow per coordinator decision DO #3 and #4. Keyed flow/margin are never read. test_taifex_deduplicates_per_entity_by_newest_available_ingest_time_and_withholds_conflicts uses real TaifexDerivativesChipAdapter row shapes for both taifex_futures_chip (all 6 TX/MTX investor cells) and taifex_options_chip (TXO PutCallVolumeRatio% and PutCallOIRatio%) to verify: newest ingest_time available at decision_time wins; earlier version is kept when newer copy is not yet available; identical duplicates at same ingest_time collapse and complete; conflicting values at same ingest_time stay withheld (duplicate_entity_rows / incomplete_or_duplicate_txo_market_row); incomplete sessions stay withheld (incomplete_governed_entity_set). test_flow_and_margin_files_are_never_opened_and_recorded_withheld places invalid JSON poison files in both normalized/ and keyed/ for tw_institutional_flow and tw_margin_short_balance, spies on Path.open, and asserts zero opens and status='withheld', reason='full_market_session_rule_not_defined'."
+    },
+    "4_hosted_scale_memory_and_latency": {
+      "status": "passed_functional",
+      "bounds": {
+        "tracemalloc_peak_mib_max": 200.0,
+        "registry_container_mem_limit_mib": 768,
+        "persona_cycle_http_transport_timeout_seconds": 20.0,
+        "timeout_source": "services/persona/persona_cycle_controller.py:1416"
+      },
+      "measured": {
+        "fixture_build_seconds": 15.788,
+        "file_counts": {
+          "tw_macro_series": 5104,
+          "tw_index_daily": 4128,
+          "taifex_options_chip": 724,
+          "taifex_futures_chip": 41,
+          "tw_market_breadth_daily": 24
+        },
+        "disk_bytes": {
+          "tw_macro_series": 2665159,
+          "tw_index_daily": 36745759,
+          "taifex_options_chip": 746397,
+          "taifex_futures_chip": 295182,
+          "tw_market_breadth_daily": 10704
+        },
+        "disk_mib": {
+          "tw_macro_series": 2.54,
+          "tw_index_daily": 35.04,
+          "taifex_options_chip": 0.71,
+          "taifex_futures_chip": 0.28,
+          "tw_market_breadth_daily": 0.01
+        },
+        "loader_untimed": {
+          "elapsed_seconds": 2.493,
+          "total_observations": 4848,
+          "notes_summary": {
+            "tw_index_daily": {"rows": 90816, "observations": 4128, "status": "ok", "withheld_count": 0},
+            "tw_market_breadth_daily": {"rows": 24, "observations": 48, "status": "ok", "withheld_count": 0},
+            "tw_market_institutional_flows": {"rows": 0, "observations": 0, "status": "withheld", "reason": "full_market_session_rule_not_defined", "withheld_count": 1},
+            "tw_market_margin_balances": {"rows": 0, "observations": 0, "status": "withheld", "reason": "full_market_session_rule_not_defined", "withheld_count": 1},
+            "taifex_market_positions": {"rows": 246, "observations": 168, "status": "ok", "withheld_count": 0},
+            "taifex_market_put_call": {"rows": 724, "observations": 0, "status": "ok", "withheld_count": 46},
+            "tw_macro_ndc": {"rows": 504, "observations": 504, "status": "ok", "withheld_count": 0}
+          }
+        },
+        "evaluate_http_untimed": {
+          "status_code": 200,
+          "evaluated_session": "2026-12-23",
+          "elapsed_seconds": 3.492
+        },
+        "evaluate_http_tracemalloc": {
+          "status_code": 200,
+          "evaluated_session": "2026-12-23",
+          "elapsed_seconds": 16.29,
+          "tracemalloc_current_mib": 0.49,
+          "tracemalloc_peak_mib": 8.85,
+          "ru_maxrss_before_kib": 472976,
+          "ru_maxrss_after_kib": 472976,
+          "ru_maxrss_delta_kib": 0,
+          "axes_summary": {
+            "volatility_short": true,
+            "trend_short": false,
+            "risk_appetite_short": false,
+            "macro_available": true,
+            "macro_as_of_session": "2026-09",
+            "macro_state": "expansion"
+          }
+        },
+        "benchmark_notes": [
+          "Re-run on idle CPU after fixing verify_inputs=true late-revision detection (non-TAIFEX kept at load; TAIFEX decision_time + digest_time=now) and causal per-timestamp series folding in two passes: Pass 1 untimed (tracemalloc OFF) measured true wall-clock elapsed_seconds=3.492 s (5.7x below 20.0 s timeout); Pass 2 (tracemalloc ON over freshly reset store) measured peak traced allocation 8.85 MiB (22.6x below 200.0 MiB bound) and 0 KiB RSS delta.",
+          "In the synthetic benchmark fixture, tw_index_daily emitted all 4128 daily TAIEX closes (90816 total rows including 21 non-TAIEX indices), and taifex_options_chip cycled timestamps across 7 hours while varying PutCallVolumeRatio% across 5 values, intentionally producing same-ingest_time conflicting values that stayed withheld across all 46 sessions (clean completion when ingest_time advances is proved directly in test_features.py and test_routes.py).",
+          "Exact hosted file counts: 5104 tw_macro_series (168 NDC monthly files x 3 series + 4936 non-NDC CBC files), 4128 tw_index_daily, 724 taifex_options_chip, 41 taifex_futures_chip, 24 tw_market_breadth_daily. Flow and margin directories carried invalid JSON poison files and were never opened."
+        ]
+      }
+    },
+    "5_point_in_time_and_unchanged_invariants": {
+      "status": "passed_functional",
+      "detail": "Fixed da0cd68459 reopen finding (verify_inputs=true late-revision detection) plus earlier d5b5f2f8b0 finding (order-independent folding): (1) load_governed_observations no longer drops non-TAIFEX observations past decision_time at load (routes._preflight_observations passes decision_time=None for tw_index_daily under latest_complete_session=true, and builders still filter by decision_time=session while latest_complete_session=true applies visible_at(now)), so evaluator.input_digest(..., now) detects non-TAIFEX revisions published after the session day. (2) decision_time applies only to TAIFEX copy selection (min(now, evaluated_session end-of-day) under latest_complete_session=true, or body.session end-of-day otherwise), and routes._observations_loader passes digest_time=now so load_governed_observations also exposes changed (or earlier digest-visible) complete TAIFEX versions to input_digest while preserving session EOD copies and skipping unchanged re-fetches. (3) _compact_series_versions keeps every distinct (key, available_time) version in ascending available_time order (only exact same-timestamp duplicates are folded in _fold_series_observation), keeping earliest PIT availability, reverting A->B->A corrections, causal input_digest(..., now) stability when unchanged post-now rows arrive, and scripts/test_publish_index_t86_available_time_version.py intact. Proved end-to-end across both latest_complete_session=False and True in test_verify_inputs_detects_late_revisions_after_session_day (unchanged TAIFEX re-fetch stays rev 1, late breadth -> rev 2, late TAIEX close -> rev 3 keeping 12-23 EOD volatility feature_values, late TAIFEX put/call -> rev 4 keeping 12-23 EOD 50.0 while exposing 57.75 to digest, late TAIFEX futures -> rev 5, post-now breadth and TAIFEX revisions ignored -> stays rev 5), plus test_taifex_digest_time_exposes_late_revision_while_preserving_session_eod, test_series_folding_is_read_order_independent_for_reverting_corrections, and test_latest_complete_session_taifex_dedup_uses_evaluated_session_cutoff. market_chip_observations completeness rules, record_cap=500, RISK_APPETITE_INPUTS, and RegimeConfig.min_input_sessions=500 are unchanged (asserted by test_unchanged_invariants_and_fit_identity)."
+    },
+    "6_amended_absent_dataset_refusal": {
+      "status": "passed_functional",
+      "detail": "test_evaluate_succeeds_over_hosted_physical_store_and_409s_on_absent_dir deletes normalized/tw_macro_series and verifies POST /api/registry/regime/evaluate returns HTTP 409 with detail={'code': 'session_data_incomplete', 'detail': 'missing_datasets:tw_macro_ndc'} and stores nothing. Per Second Decision (2026-12-24T18:18:56Z), carrying refusal detail into persona packets is out of scope here and handled by REGIME-REFUSAL-DETAIL-IN-PACKET-20261224 (services/persona untouched)."
+    },
+    "7_amended_fit_inputs_and_model_identity": {
+      "status": "passed_functional",
+      "before": ["tw_index_daily", "tw_market_breadth_daily"],
+      "after_gained": ["tw_macro_ndc", "taifex_market_positions", "taifex_market_put_call"],
+      "still_withheld_at_load": ["tw_market_institutional_flows", "tw_market_margin_balances"],
+      "risk_appetite_impact": "Both TAIFEX inputs (28 days positions, 46 days put/call on hosted) remain below RegimeConfig.min_input_sessions=500, and flow/margin remain withheld, so risk_appetite stays unavailable with its recorded reason.",
+      "macro_impact": "tw_macro_ndc gains the three NDC series from tw_macro_series (rule-based macro axis; no fitted model or model_version).",
+      "model_identity_changed": false,
+      "model_identity_proof": "Volatility and trend AxisInputs frames, input_refs, model fingerprints, artifact_id_for, and model_version_for are identical before and after adding tw_macro_ndc and TAIFEX observations (verified in test_unchanged_invariants_and_fit_identity and test_macro_available_while_risk_appetite_unavailable_records_both_and_keeps_model_identity)."
+    },
+    "8_no_new_writer_or_storage_manifest_change": {
+      "status": "passed_functional",
+      "manifest_sync_required": false,
+      "storage_manifest_untouched": true,
+      "runtime_budget": {
+        "new_writers": 0,
+        "new_jobs": 0,
+        "new_data_copies": 0,
+        "stored_market_states": "unchanged (at most one per session and model set)"
+      }
+    },
+    "9_hosted_criterion": {
+      "status": "not_verified",
+      "criterion": "After deploy, the first daily cycle stores one market state for the latest complete session and the three packets carry no session_data_incomplete.",
+      "verified_by": "later operator hosted acceptance task (no VM/SSH access used in this task)"
+    },
+    "10_no_existing_test_weakened_or_deleted": {
+      "status": "passed_functional",
+      "detail": "No existing test was weakened or deleted. One existing test assertion setup in services/registry/regime/tests/test_routes.py was updated to reflect physical dataset directories (see changed_existing_assertions)."
+    }
+  },
+  "changed_existing_assertions": [
+    {
+      "file": "services/registry/regime/tests/test_routes.py",
+      "test": "test_reader_follows_source_ingest_run_file_and_keyed_trees",
+      "change": "Created physical directories via normalized_dataset_for(d) instead of catalogue alias names d, and filtered keyed = [d for d in REGIME_INPUT_DATASETS if normalized_dataset_for(d) in KEYED_DATASETS].",
+      "justification": "The old test created directories under catalogue alias names (e.g. normalized/tw_macro_ndc), mirroring the exact bug fixed by this task. Both run-file and keyed mode assertions remain intact and strict."
+    }
+  ],
+  "verification": [
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/regime/tests/test_features.py services/registry/regime/tests/ services/registry/test_regime_evaluate_memory_bound.py services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py scripts/test_publish_index_t86_available_time_version.py", "result": "exit 0; 221 passed, 2 skipped, 1 warning in 314.24s"},
+    {"command": "REGISTRY_STORE_BACKEND=memory .venv-pantheon/bin/python3 \"$TMPDIR/bench_hosted_scale.py\"", "result": "exit 0; loader=2.493 s (4848 obs), untimed evaluate=3.492 s (<20 s), tracemalloc evaluate=16.29 s, tracemalloc peak=8.85 MiB (<200 MiB), RSS delta=0 KiB, HTTP 200, macro available (2026-09, expansion), tw_macro_ndc=504 obs, flow/margin unopened/withheld"},
+    {"command": "python3 scripts/git/diff_budget.py --base origin/dev", "result": "exit 0; production +342/-43 (+299), test +1006/-3 (+1003), docs/evidence +202/-5 (+197)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cleanup_market_run_files.py services/research/regime/tests/test_features.py services/research/regime/tests/test_registration.py services/research/tests/test_regime_research_route.py services/registry/regime/tests/ services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py scripts/test_publish_index_t86_available_time_version.py", "result": "exit 0; 317 passed, 1 skipped, 219 warnings in 959.13s (includes scripts/test_cleanup_market_run_files.py::test_known_readers_list_matches_the_code passing after restoring normalized_dataset_base(root, dataset) in features._normalized_rows)"}
+  ],
+  "residual_findings": [
+    {
+      "class": "RC3 WP3.1 / Regime risk_appetite history",
+      "finding": "risk_appetite requires at least 500 sessions (RegimeConfig.min_input_sessions=500) of every input, while hosted holds 30 days of margin, 28 days of TAIFEX positions, 46 days of put/call, and 24 days of breadth."
+    },
+    {
+      "class": "RC3 WP3.1 / Full-market completeness rule",
+      "finding": "No full-market session completeness rule is yet defined for tw_market_institutional_flows and tw_market_margin_balances; this task leaves their files unopened and records them withheld with reason full_market_session_rule_not_defined."
+    },
+    {
+      "class": "RC2 / Keyed dataset day budgets",
+      "finding": "keyed/tw_margin_short_balance held one row per day until 2026-12-21 and only TPEx since 2026-12-22 (TWSE 1,321 rows refused by the day budget); keyed/tw_institutional_flow lacks T86 batches of 2026-12-22 and 2026-12-23."
+    }
+  ],
+  "scope_boundaries_respected": {
+    "services_persona_untouched": true,
+    "services_research_main_py_untouched": true,
+    "docker_compose_untouched": true,
+    "storage_manifest_untouched": true,
+    "no_vm_or_ssh_access": true
+  }
+}

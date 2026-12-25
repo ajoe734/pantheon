@@ -4,25 +4,56 @@
 docker compose exec -T research-orchestrator-svc python -B - 2026-12-14 < scripts/probe_template_search_same_day_reuse.py
 
 Only the two research JSON files are opened. No service calls or credentials.
+
+Due rule for UTC day D (current `status` is never used):
+  - (a) `created_at` is before D 00:00Z, and its close instant (`satisfied_at`
+    when set, otherwise `expires_at`) is at or after D+1 00:00Z; or
+  - (b) it has at least one `template_search` run dated D (from `run_at` or
+    `created_at`).
+
+A demand missing `created_at` or missing both `satisfied_at` and `expires_at`
+produces an `undated_demand` error naming the demand (no fallback to `status`).
+
+Accepted leniency: a demand created on D is first due on D+1, and a demand that
+closes on D without a run on D is not due on D. Reason: searches run once per
+day around 10:00Z, demands are opened inside the cycle, and expiry instants fall
+inside the cycle window.
 """
 import argparse
 from collections import Counter, defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
 
+DUE_RULE_LENIENCY = (
+    "A demand created on D is first due on D+1, and a demand that closes on D "
+    "without a run on D is not due on D. Reason: searches run once per day around "
+    "10:00Z, demands are opened inside the cycle, and expiry instants fall inside "
+    "the cycle window."
+)
 
-def utc_day(value):
+
+def utc_instant(value):
     if not value:
         return None
-    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    try:
+        instant = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=timezone.utc)
-    return instant.astimezone(timezone.utc).date()
+    return instant.astimezone(timezone.utc)
+
+
+def utc_day(value):
+    instant = utc_instant(value)
+    return None if instant is None else instant.date()
 
 
 def audit(day, runs, demands):
+    day_start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    day_end = day_start + timedelta(days=1)
     by_demand = defaultdict(lambda: {"evaluated": [], "reused": [], "refused": [], "runs": []})
     trials = Counter()
     templates = defaultdict(set)
@@ -31,6 +62,7 @@ def audit(day, runs, demands):
     errors = []
     snapshots = []
     completed = set()
+    ran_on_day = set()
     for run_id, run in runs.items():
         params = run.get("parameters") or {}
         if params.get("action_type") != "template_search":
@@ -39,6 +71,7 @@ def audit(day, runs, demands):
         if utc_day(result.get("run_at") or run.get("created_at")) != day:
             continue
         did = params["demand_id"]
+        ran_on_day.add(did)
         by_demand[did]["runs"].append(run_id)
         if run.get("status") == "completed" and result.get("reason") not in (None, "demand_closed"):
             completed.add(did)
@@ -46,14 +79,27 @@ def audit(day, runs, demands):
         reason = result.get("reason") or (run.get("rejection") or {}).get("detail") or ""
         snapshots.append((did, {**result, "reason": reason,
                                 "run_at": result.get("run_at") or run.get("created_at")}))
+    due_demands = set(ran_on_day)
+    not_due = {}
     for row in demands:
         did = row["demand_id"]
         result = (row.get("discovery") or {}).get("template_search") or {}
-        if row["status"] == "open":
-            by_demand[did]["open"] = True
-            if did not in completed:
-                errors.append({"no_completed_search": did})
+        created_at = utc_instant(row.get("created_at"))
+        close_at = utc_instant(row.get("satisfied_at") or row.get("expires_at"))
+        if created_at is None or close_at is None:
+            errors.append({"undated_demand": did})
+        elif did in ran_on_day or (created_at < day_start and close_at >= day_end):
+            due_demands.add(did)
+        elif created_at >= day_start:
+            not_due[did] = "created_on_or_after_day"
+        else:
+            not_due[did] = "closed_before_day_end_without_run"
         snapshots.append((did, result))
+
+    for did in sorted(due_demands):
+        by_demand[did]["due"] = True
+        if did not in completed:
+            errors.append({"no_completed_search": did})
 
     # Both stores carry cumulative snapshots. Date and count the original
     # receipt, even if a later run re-published it or its demand has closed.
@@ -102,10 +148,19 @@ def audit(day, runs, demands):
             errors.append({"duplicate": tid, "dataset_id": dataset, "count": count})
     if not snapshots or not any(row["runs"] for row in by_demand.values()):
         errors.append("no_template_search_runs")
-    return {"day": day.isoformat(), "demands": dict(by_demand),
-            "families": {f: {"trials_added": n, "distinct_templates": len(templates[f]),
-                             "templates": sorted(templates[f])} for f, n in trials.items()},
-            "errors": errors}
+    return {
+        "day": day.isoformat(),
+        "due_demands": sorted(due_demands),
+        "not_due": dict(sorted(not_due.items())),
+        "due_rule_leniency": DUE_RULE_LENIENCY,
+        "demands": dict(by_demand),
+        "families": {
+            f: {"trials_added": n, "distinct_templates": len(templates[f]),
+                "templates": sorted(templates[f])}
+            for f, n in trials.items()
+        },
+        "errors": errors,
+    }
 
 
 def main():
