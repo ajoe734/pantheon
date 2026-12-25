@@ -39,6 +39,21 @@ How to use it:
   `Service suites` failed only as the aggregate of its skipped legs; the next
   push `bc2f3e02a` passed both. Merge register PRs with a merge commit, not a
   squash.
+  Hosted on 2026-12-25 05:15Z (read-only by `f4c32790`) is backend `fd0805881`
+  with frontend `3e7414bb1` from Root
+  [51718365344](https://github.com/ajoe734/pantheon/actions/runs/51718365344)
+  (Deploy 03:40:24Z to 04:39:58Z; Admit and switch 04:43:31Z to 04:55:21Z;
+  verdict 04:57:20Z to 05:10:02Z): `deployed, not accepted`, 16 checks passed,
+  1 failed (`probe:mgmt-strategy-meeting-research-readable`, equity section of
+  one strategy, dropped as `pool_equity_history_binding_mismatch` when a new
+  heartbeat lands between the request's `snapshot_at` and the equity read;
+  reproduced 5 of 166 reads on hosted by `90e6558d`, who owns the fix task
+  BFF-TELEMETRY-JOIN-READ-TIME-20261225 and the WP6.3 and WP1.2 rows; not
+  caused by this release) and 3 skipped (the same three exit-77 probes). `/bff/version` and `/deployment.json`
+  `bffCommit` are both `fd0805881`. All 59 services are running with none
+  unhealthy; 54 were recreated by this Root and the labelled ones show
+  `fd0805881` (13) and `2d2ddc43d` (1). The last `accepted` release stays Root
+  51701438049.
   Hosted on 2026-12-25 02:5xZ (read-only by `f4c32790`) is backend `c2498aeae`
   with frontend `3e7414bb1` from Root
   [51701438049](https://github.com/ajoe734/pantheon/actions/runs/51701438049)
