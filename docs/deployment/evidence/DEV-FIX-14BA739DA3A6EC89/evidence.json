@@ -1,0 +1,61 @@
+{
+  "task_id": "DEV-FIX-14BA739DA3A6EC89",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "source_card": "TEMPLATE-SEARCH-RUN-BUDGET-20261224",
+  "base_sha": "ff90e93336771fe3c9694106170a796ed4903951",
+  "outcome": "The current refusal is correct. No product code or rule changed. The source card needs a fresh independent review.",
+  "manifest_sync_required": false,
+  "first_refusal": {
+    "entry": ".orchestrator/supervisor.py reconcile_unavailable_approved_closeouts -> rewrite/dev_closeout.py verify_unavailable_closeout",
+    "location": ".orchestrator/rewrite/dev_closeout.py:404 (_verify_git)",
+    "message": "unverified independent reviewer family",
+    "activity_log": "approved_closeout_owner_unavailable_refused for the source card, repeated about every 10 minutes (read 15:48Z to 19:38Z on 2026-12-25)",
+    "other_message_seen_once": "19:28:54Z 'no available owner outside the reviewer's model family': the successor planner found no eligible lane on that pass. The 19:38:56Z pass was back to the family refusal."
+  },
+  "cause": {
+    "commit": "d268dc01f1053238daec64fcc4d7292b8b954044",
+    "commit_trailers": "LLM-Agent: Antigravity, Reviewer: Codex",
+    "change": "compacts docs/deployment/evidence/TEMPLATE-SEARCH-RUN-BUDGET-20261224/evidence.json, the review manifest of the source card",
+    "reviewer_of_record": "Antigravity2 (same model family: antigravity)",
+    "delivery": {"pr": 9229, "base_sha": "fe0f1d277338581da63f0d937bbade26d000ce7a", "head_sha": "fb2c33236caddd28f122961ef824393f0b773ae9", "merge_commit_sha": "1a55e4bd663d29aa54dc1443e117cd6418094035"},
+    "other_task_commit_authors": {"ed3db4557b": "Claude2", "7d4a45a0d3": "Claude", "7221e25769": "Claude", "1b291383b8": "Claude"}
+  },
+  "live_read_only_reproduction": {
+    "method": "Ran verify_unavailable_closeout (no writes) with origin/dev code against the live card, board and runtime state; the real _task_commit_agents read the frozen binding.",
+    "as_is": "ValueError unverified independent reviewer family at _verify_git",
+    "successor_Claude": "ValueError unverified independent reviewer family at _verify_git",
+    "counterfactual_without_Antigravity_commit_successor_Claude": "PASS (in-process substitution only)"
+  },
+  "hypotheses": {
+    "worker_recovery_validation_refuses": "ruled out: the counterfactual passes with the live materialized record",
+    "commit_author_in_reviewer_family": "confirmed: d268dc01f1",
+    "worktree_lease_record": "ruled out: the runtime fence passes in the counterfactual",
+    "replacement_transaction_refuses": "not reached on the live card; the isolated-board case completes it when no Antigravity commit exists",
+    "card_skipped_before_probe": "ruled out: a refusal is logged for the card"
+  },
+  "re_review_route": {
+    "status": "proposed, not executed; needs Human/Ops",
+    "why_new_delivery": "PR 9229 is merged and normal approve accepts only an OPEN PR.",
+    "steps": [
+      "Human/Ops reopens the source card (review_approved -> in_progress, new generation).",
+      "Human/Ops assigns an available owner and a reviewer outside the antigravity and claude families (for example Codex or Codex2).",
+      "Owner opens a new PR from current dev that updates the source card evidence manifest, then hands off with REVIEW_PR, REVIEW_HEAD_SHA and REVIEW_FILE.",
+      "Reviewer reviews the whole landed change fe0f1d2773..fb2c33236c as well as the new commit, then approves; the integrator merges and the card closes through the normal route.",
+      "The hosted evaluation-count check (source acceptance 9) is read back separately."
+    ],
+    "caveat": "The automatic family check reads only the commits of the new binding. Coverage of the original range must be stated in the review record; the code does not enforce it."
+  },
+  "acceptance": {
+    "1_first_refusal_recorded": "met",
+    "2_regression_fails_before_fix": "not applicable: there is no fix. The added case uses the real worker_recovery validation and commit author reader and passes on unchanged code.",
+    "3_native_closeout_after_fix": "not met: the source card cannot close natively until it has a fresh independent review",
+    "4_unsafe_cases_refused": "met by existing and added cases",
+    "5_tests_review_ci": "local tests passed; independent review and CI pending"
+  },
+  "verification": [
+    {"command": "pytest -q .orchestrator/rewrite/test_dev_closeout_owner_family.py .orchestrator/rewrite/test_dev_plan.py", "result": "745 passed, 37 skipped, exit 0"},
+    {"command": "pytest -q .orchestrator/test_supervisor.py -k 'closeout or reassign'", "result": "48 passed, 456 deselected, 8 subtests passed, exit 0"}
+  ],
+  "follow_up_not_changed": "reviewer_authored_head_message (scripts/ai_status.py) compares exact agent names, so a same-family reviewer is not held at handoff. Other admission paths were not audited."
+}
