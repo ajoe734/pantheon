@@ -417,6 +417,26 @@ def measure(record_counts: list[int], run_file_shapes: list[tuple[int, int, int,
     return result
 
 
+def _dump(value, indent: int = 0) -> str:
+    """JSON with short fields sharing a line, so the committed evidence stays reviewable and under its line cap."""
+    flat = json.dumps(value)
+    if len(flat) + indent <= 180 or not (isinstance(value, (dict, list)) and value):
+        return flat
+    pad = " " * (indent + 2)
+    if isinstance(value, dict):
+        items = [f"{json.dumps(k)}: {_dump(v, indent + 2)}" for k, v in value.items()]
+    else:
+        items = [_dump(v, indent + 2) for v in value]
+    lines: list[str] = []
+    for item in items:
+        if lines and "\n" not in item + lines[-1] and len(lines[-1]) + len(item) + 2 <= 180:
+            lines[-1] += ", " + item
+        else:
+            lines.append(pad + item)
+    opening, closing = ("{", "}") if isinstance(value, dict) else ("[", "]")
+    return opening + "\n" + ",\n".join(lines) + "\n" + " " * indent + closing
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--measure", type=Path, help="write measurements under the 'measurements' key of this file")
@@ -435,7 +455,7 @@ def main() -> None:
     )
     document = json.loads(args.measure.read_text(encoding="utf-8")) if args.measure.is_file() else {}
     document["measurements"] = measurements
-    args.measure.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    args.measure.write_text(_dump(document) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
