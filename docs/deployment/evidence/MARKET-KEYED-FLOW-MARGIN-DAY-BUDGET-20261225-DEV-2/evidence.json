@@ -1,0 +1,108 @@
+{
+  "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-2",
+  "development_for": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base": "666e1be0da (origin/dev)",
+  "budgets": {
+    "source": "ESTIMATE from the original card brief (about 0.5 MB flow, 0.44 MB margin). Not measured by this task; no host access was used.",
+    "basis": "Original card hosted read of 2026-12-25: partial keyed partitions of 273559 B / 1207 flow rows and about 181 KB / 931 margin rows, scaled to the 2026-12-23 normalized rows (866 TPEx + 1341 TWSE flow; 931 TPEx + 1321 TWSE margin).",
+    "tw_institutional_flow": {
+      "estimated_full_day_bytes": 500000,
+      "former_budget_bytes": 300000,
+      "new_budget_bytes": 1000000,
+      "multiple": 2.0
+    },
+    "tw_margin_short_balance": {
+      "estimated_full_day_bytes": 440000,
+      "former_budget_bytes": 200000,
+      "new_budget_bytes": 1000000,
+      "multiple": 2.27
+    },
+    "retention_days": 2555
+  },
+  "measurement_command_for_coordinator": {
+    "purpose": "Read-only. Per date from 2026-12-22: rows after dedupe, rows by connector, gzip bytes (close to the keyed partition size). Confirm 1000000 is at least 1.5x the largest full TWSE plus TPEx day of each dataset.",
+    "run": "Save script_lines joined by newlines as measure.py, then: docker exec -i <research-orchestrator container> python3 -I - < measure.py",
+    "script_lines": [
+      "import glob,gzip,json,os,sys",
+      "root=sys.argv[1] if len(sys.argv)>1 else \"/data/source-ingest/market_data_store\"",
+      "for ds in (\"tw_institutional_flow\",\"tw_margin_short_balance\"):",
+      "    for d in sorted(glob.glob(f\"{root}/normalized/{ds}/date=*\")):",
+      "        if d[-10:]<\"2026-12-22\": continue",
+      "        keys={}",
+      "        for p in sorted(glob.glob(d+\"/*.jsonl*\"),key=os.path.getmtime):",
+      "            with (gzip.open if p.endswith(\".gz\") else open)(p,\"rt\",encoding=\"utf-8\") as f:",
+      "                for line in f:",
+      "                    if line.strip():",
+      "                        r=json.loads(line); m=r.get(\"metadata\") or {}; n=m.get(\"normalized_row\") or {}",
+      "                        keys[(n.get(\"symbol\") or m.get(\"symbol\") or n.get(\"market\"),n.get(\"investor_class\"))]={k:r.get(k) for k in (\"source_id\",\"connector_id\",\"dataset\",\"metadata\")}",
+      "        by={}",
+      "        for r in keys.values(): by[r[\"connector_id\"]]=by.get(r[\"connector_id\"],0)+1",
+      "        body=\"\".join(json.dumps(keys[k],sort_keys=True,separators=(\",\",\":\"),ensure_ascii=False)+\"\\n\" for k in sorted(keys,key=str))",
+      "        print(ds,d[-10:],len(keys),by,len(gzip.compress(body.encode())))"
+    ],
+    "status": "not run on the host; checked here against a one-row fixture only",
+    "after_deploy": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance   (dry run, no writes; dates[].projected_bytes is exact)"
+  },
+  "readback": "Dual mode (default): write_run result storage_refs.keyed_rejections = [{dataset, partition, bytes, day_budget_bytes}], kept by the receipt compaction. keyed_only mode: the run raises DailyBudgetError naming the same four values. runtime.py and pipeline.py unchanged.",
+  "limits": [
+    "A collector re-delivery reuses records already in normalized run files and does not rewrite them to the keyed store, so partial days need the backfill.",
+    "The backfill --apply on the host is an operator-approved step of the original card."
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Existing official and collector flow and margin ingest runs; no new process, job, writer or cadence.",
+    "count": "One partition per dataset per trading day; about 2200 flow rows and 2250 margin rows.",
+    "size_bytes_per_day_estimate": {
+      "tw_institutional_flow": 500000,
+      "tw_margin_short_balance": 440000
+    },
+    "growth_per_day_estimate_bytes": 940000,
+    "cap_bytes_per_partition": 1000000,
+    "cap_total_bytes_at_1750_partitions_per_dataset": 1750000000,
+    "retention_days": 2555
+  },
+  "proposed_manifest_entry": {
+    "name": "Keyed official flow and margin partitions (keyed/tw_institutional_flow, keyed/tw_margin_short_balance)",
+    "task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+    "owner": "market-data domain / source_ingestion",
+    "writer": "MarketDataStorageWriter.write_run via KeyedDatasetStore.write_records; scripts/backfill_keyed_aux_datasets.py --apply",
+    "register_class": "RC2",
+    "bound_status": "bounded",
+    "cadence": "Existing flow and margin ingest runs; one partition per trading day.",
+    "count_at_hosted_scale": "One part file and one manifest per dataset per trading day; about 2200 flow and 2250 margin rows.",
+    "size": "Estimated 0.5 MB (flow) and 0.44 MB (margin) gzip per day.",
+    "growth_per_day": "Estimated 0.94 MB for both datasets.",
+    "cap": "1000000 B per partition per dataset (day_budget_bytes); a larger partition is refused and reported in storage_refs.keyed_rejections.",
+    "cleanup": "Retention sweeper deletes partitions older than 2555 days; a re-run replaces the partition and removes the superseded generation.",
+    "readers": [
+      "services/research/regime/features.py",
+      "services/source_ingestion/feature_catalogue.py"
+    ],
+    "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "optional=(\"symbol\",), budget=1 * _MB,"
+    },
+    "kind": "jsonl"
+  },
+  "verification": [
+    {
+      "command": "python -m pytest -q scripts/test_backfill_keyed_aux_datasets.py services/source_ingestion/tests/test_datasets_keyed_write.py scripts/test_check_market_data_budget.py services/source_ingestion/tests/test_market_data_storage.py",
+      "result": "94 passed, 1 skipped, 6 subtests passed"
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_survivorship_attestation.py (run together with the four files above, before the SD table and one test fixture were corrected)",
+      "result": "no failures in these two files; that run's 21 failures were all in test_datasets_keyed_write.py (1) and test_check_market_data_budget.py (20), rerun green above"
+    },
+    {
+      "command": "python scripts/check_market_data_budget.py",
+      "result": "exit 0"
+    },
+    {
+      "command": "python scripts/check_storage_manifest.py",
+      "result": "passed, 4 waivers"
+    }
+  ],
+  "resume_point": "After merge, resume MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225: add proposed_manifest_entry to docs/operations/storage-manifest.json once the TW market refresh card releases it, run the measurement, then the operator-approved hosted backfill and readback."
+}
