@@ -2946,6 +2946,74 @@ def test_settlement_keeps_request_and_hold_checks(sandbox, monkeypatch, case):
 
 
 # ---------------------------------------------------------------------------
+# delivered-script-request-settlement
+# ---------------------------------------------------------------------------
+
+RELEASE_TEST = "scripts/test_release_manifest.py"
+
+
+def control_child(*paths, **changes):
+    child = merged_child()
+    child["artifacts"] = [*paths, child["review_file"]]
+    return child | changes
+
+
+@pytest.mark.parametrize("path", [
+    RELEASE_TEST, "scripts/test_supervisor_restart.py", ".orchestrator/rewrite/test_dev_plan.py",
+    "services/broker/test_main.py",
+])
+def test_merged_child_settles_control_named_request(sandbox, monkeypatch, path):
+    journal, task, changes = settlement(sandbox, monkeypatch, control_child(path), additions=[path], peers=[])
+    with transaction() as (state, events):
+        revise(state, changes, resolve_scope=True)
+        event, = events
+        api.sync_all(state, refresh_views=False)
+    saved = store.load_snapshot(journal)["state"]
+    current = saved["tasks"][0]
+    assert current["artifacts"] == task["artifacts"] and "artifacts" not in event["changes"]
+    assert current["status"] == "in_progress" and saved["blockers"][0]["status"] == "resolved"
+    assert [d["path"] for d in event["scope_deliveries"]] == [path]
+
+
+@pytest.mark.parametrize("case", ["no_child", "unreviewed", "operator_accepted", "early", "other_parent",
+                                  "other_repository", "other_file", "background"])
+def test_control_named_request_needs_a_qualified_child(sandbox, monkeypatch, case):
+    child = control_child(RELEASE_TEST)
+    if case == "unreviewed":
+        del child["review_binding"]
+    elif case == "operator_accepted":
+        child["operator_acceptance"] = {"pr": 37}
+    elif case == "early":
+        child["integration_receipt"]["observed_at"] = "2025-12-31T23:59:59Z"
+    elif case == "other_parent":
+        child["development_for"] = "another"
+    elif case == "other_repository":
+        child["integration_receipt"]["repository"] = "another/project"
+    elif case == "other_file":
+        child = control_child("scripts/test_release_other.py")
+    children = [] if case == "no_child" else [child]
+    journal, _, changes = settlement(sandbox, monkeypatch, *children, additions=[RELEASE_TEST], peers=[])
+    refused(journal, changes, resolve_scope=case != "background")
+
+
+@pytest.mark.parametrize("path", [
+    "ai-status.json", "scripts/release.pem", "docs/deployment/evidence/consumer-DEV-2/evidence.json",
+    "scripts/test_release_*.py", "execute-plans:scripts/test_release_manifest.py",
+])
+def test_delivery_does_not_relax_path_checks(sandbox, monkeypatch, path):
+    journal, _, changes = settlement(sandbox, monkeypatch, control_child(path), additions=[path], peers=[])
+    refused(journal, changes, resolve_scope=True)
+
+
+def test_delivery_does_not_relax_the_symlink_check(sandbox, monkeypatch):
+    journal, task, changes = settlement(sandbox, monkeypatch, control_child(RELEASE_TEST),
+                                        additions=[RELEASE_TEST], peers=[])
+    Path(RELEASE_TEST).unlink()
+    Path(RELEASE_TEST).symlink_to(api.STATUS_ROOT / task["artifacts"][0])
+    refused(journal, changes, resolve_scope=True)
+
+
+# ---------------------------------------------------------------------------
 # returned-review-delivered-scope
 # ---------------------------------------------------------------------------
 
@@ -3081,16 +3149,15 @@ def test_delivered_return_rejects_an_incomplete_reopen_record(sandbox, monkeypat
     refused(journal, changes, resolve_scope=True)
 
 
-def test_delivered_return_does_not_bypass_the_control_script_fence(sandbox, monkeypatch):
+def test_delivered_return_settles_a_control_named_script_test(sandbox, monkeypatch):
     control = "scripts/test_dev_environment_lease_deploy_contract.py"
-    child = merged_child()
-    child["artifacts"] = [control, child["review_file"]]
-    journal, _, changes = returned_delivery(sandbox, monkeypatch, additions=(control,), child=child)
+    journal, before, changes = returned_delivery(sandbox, monkeypatch, additions=(control,),
+                                                 child=control_child(control))
     with transaction() as (state, events):
-        with pytest.raises(ValueError, match="cannot expand operational scripts or dispatch controls"):
-            revise(state, changes, resolve_scope=True)
-        assert events == []
-    refused(journal, changes, resolve_scope=True)
+        revise(state, changes, resolve_scope=True)
+        assert [d["path"] for d in events[0]["scope_deliveries"]] == [control]
+        assert state["tasks"][0]["artifacts"] == before["tasks"][0]["artifacts"]
+        assert state["tasks"][0]["status"] == "in_progress"
 
 
 @pytest.mark.parametrize("case", ["unreviewed", "early", "manual_hold", "operator_pause",
