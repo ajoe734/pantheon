@@ -1,0 +1,36 @@
+{
+  "task_id": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225-DEV-2",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "origin_task": {
+    "task_id": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225",
+    "pr": 9280,
+    "head": "d7b4e4164f",
+    "resume_point": "The origin card keeps its delivery and external acceptance. Still left to it: the combined headroom test for both bounds (scripts/test_deploy_nonprod_vm.py) and the CI wiring (.github/workflows/branch-ci.yml). PR #9280 and its branch were not modified."
+  },
+  "base_dev_sha": "5b480b47f671e5564801f9a756b6766972884f7a",
+  "delivered": [
+    "build_restore_remote_script no longer bounds the total deploy script length; it streams three named functions, each capped at 24576 bytes, and fails closed naming the function when one is missing, unterminated or oversized.",
+    "dev_remote_guarded_exec writes one numbers-only [artifact-transport] size line to stderr before reading the script. MAX_SCRIPT_BYTES and the bytes sent to the VM are unchanged."
+  ],
+  "verification": {
+    "tests": {
+      "command": "umask 022 clean clone of base + this diff: PYTHONPATH=<clone> python -m pytest -q -p no:cacheprovider scripts/test_fetch_dev_artifact_evidence.py scripts/test_dev_remote_guarded_exec.py scripts/test_deploy_nonprod_artifact_restore.py scripts/test_dev_environment_lease_deploy_contract.py",
+      "result": "596 passed, exit 0"
+    },
+    "task_worktree_run": "Same four files in the task worktree (umask 0002): 31 failed, 565 passed. The sender rejects group-writable inputs (dev_remote_guarded_exec.py _read_regular), and this checkout has mode 664/775 files.",
+    "restore_script_parity": {
+      "identical": true,
+      "bytes": 28790,
+      "sha256": "abc2196baf6b479cb725a23b791eba99daa17920d7aeefe6785af6f59f940e03",
+      "note": "Before and after functions run on the same base deploy_nonprod_vm.sh and the same fixed synthetic inputs."
+    },
+    "function_bytes_on_base": {
+      "memory_llm_bridge_env": 1265,
+      "with_dev_bff_runtime_env": 7822,
+      "run_dev_artifact_driver": 9345
+    },
+    "not_completed": "scripts/test_deploy_nonprod_vm.py (not in this card's test list, references none of the changed code) hit the 500s bound, exit 124; not counted as passed."
+  },
+  "hosted_operations": "none"
+}
