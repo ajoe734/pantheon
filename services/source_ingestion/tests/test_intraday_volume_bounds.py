@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -228,3 +229,110 @@ def test_components_outside_a_components_run_are_rejected(tmp_path, monkeypatch)
     _publish_components(host, _items(), run_id="close-2026-12-22-1800")
     with pytest.raises(SourceEvidenceError):
         _adapter(host, root).pull()
+
+
+PRICE_RUN = "close-2026-12-22-1440"
+PRICE_AT = "2026-12-22T06:40:00Z"
+# The collector writes status.json for price runs only; a components run leaves it as it was.
+HOST_PRICE = {"status": "complete", "last_run_at": PRICE_AT, "last_run_id": PRICE_RUN}
+MISMATCH = {"collector_complete_time_mismatch", "collector_complete_run_mismatch"}
+
+
+def _publish_price(host: Path) -> None:
+    bundle, config, reports = _collector_modules()
+    source = reports.SOURCE
+    policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    spider, transport, _ = reports.make_spider({})
+    fields = ["證券代號", "證券名稱", "成交股數", "開盤價", "最高價", "最低價", "收盤價"]
+    table = {"fields": fields, "data": [["2330", "台積電", "23,081,444", "2,145", "2,180", "2,135", "2,145"]]}
+    transport.register(spider.build_date_url(reports.DAY),
+                       json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
+    writer = bundle.BundleWriter(host, policies={source: policy})
+    writer.write_bundle(policy=policy, run_id=PRICE_RUN, items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
+                        started_at=PRICE_AT, finished_at=PRICE_AT)
+    _host_status(host)
+
+
+def _host_status(host: Path, **status) -> None:
+    bundle, _, reports = _collector_modules()
+    bundle.BundleWriter(host).update_host_status(source_id=reports.SOURCE, **{**HOST_PRICE, **status})
+
+
+def _publish_components_after_price(host: Path, **status) -> None:
+    # This helper's write_bundle also writes status; the runner's components run does not.
+    _publish_components(host, _items())
+    _host_status(host, **status)
+
+
+def _health(result) -> tuple[str, tuple[str, ...]]:
+    return result.observed["health_state"], tuple(result.observed["reasons"])
+
+
+# 0 keeps plain cursor order; 1800 is the hosted price cadence with the newest-close path.
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("price_consumed_first", [False, True])
+def test_newest_components_bundle_does_not_degrade_the_price_source(
+        tmp_path, monkeypatch, price_consumed_first, cadence):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    host, root = tmp_path / "host", tmp_path / "root"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = None
+    if price_consumed_first:
+        first = _deliver(adapter, root, run="price-1")
+        assert _health(first) == ("healthy", ())
+        cursor = first.next_cursor
+    _publish_components_after_price(host)
+
+    result = _deliver(adapter, root, cursor=cursor, run="components-1")
+    assert result.complete and result.next_cursor.endswith("volume-components-20261222T100000Z")
+    assert _health(result) == ("healthy", ())
+    idle = _deliver(adapter, root, cursor=result.next_cursor, run="components-2")
+    assert idle.no_new_data and _health(idle) == ("healthy", ())
+
+
+@pytest.mark.parametrize("status, reason", [
+    ({"last_run_id": "close-2026-12-22-1500"}, "collector_complete_run_mismatch"),
+    ({"last_run_at": "2026-12-22T07:00:00Z"}, "collector_complete_time_mismatch"),
+    # Host status naming the components run itself is not a price run.
+    ({"last_run_id": "volume-components-20261222T100000Z", "last_run_at": "2026-12-22T10:01:00Z"},
+     "collector_complete_run_mismatch"),
+    ({"status": "paused", "paused_reason": "http_429"}, "collector_source_paused:http_429"),
+    ({"status": "failed"}, "collector_source_failed"),
+])
+def test_real_price_status_problems_still_degrade_under_a_components_bundle(tmp_path, monkeypatch, status, reason):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    host, root = tmp_path / "host", tmp_path / "root"
+    _publish_price(host)
+    _publish_components_after_price(host, **status)
+    adapter = _adapter(host, root)
+
+    result = _deliver(adapter, root, run="components-1")
+    idle = _deliver(adapter, root, cursor=result.next_cursor, run="components-2")
+
+    for pulled in (result, idle):
+        assert pulled.observed["health_state"] == "degraded" and reason in pulled.observed["reasons"]
+    assert not idle.no_new_data
+
+
+def test_cursor_short_of_the_components_bundle_still_degrades(tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    host, root = tmp_path / "host", tmp_path / "root"
+    _publish_price(host)
+    _publish_components_after_price(host)
+
+    with deferred_collector_acknowledgement():
+        result = _adapter(host, root).pull(max_records=2)
+
+    assert not result.complete and result.observed["health_state"] == "degraded"
+    assert "collector_complete_boundary_unverified" in result.observed["reasons"]
+    assert not MISMATCH & set(result.observed["reasons"])
+
+
+def test_components_without_any_price_bundle_stay_degraded(tmp_path, monkeypatch):
+    root, host, adapter = _setup(tmp_path, monkeypatch, "2330.TWSE")
+    _host_status(host)
+
+    result = _deliver(adapter, root, run="components-1")
+
+    assert result.observed["health_state"] == "degraded" and MISMATCH <= set(result.observed["reasons"])
