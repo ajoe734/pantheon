@@ -1997,41 +1997,52 @@ class _RecordingLock:
         self.release()
 
 
-def test_schedule_bounded_when_source_execution_lock_held(
+def test_schedule_enqueues_without_waiting_when_source_execution_lock_held(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     settled_universe_fixture: dict[str, Any],
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import logging
     from services.source_ingestion.routers import catalog_controller
 
     # Structural budget invariants: 20 s total budget leaves 10 s under the 30 s caller timeout.
     assert catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS == 20.0
-    assert 0.0 < catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_LOCK_TIMEOUT_SECONDS < catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS
+    assert (
+        0.0
+        < catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS
+        < catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS
+    )
     assert (
         au.FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS
-        + catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_LOCK_TIMEOUT_SECONDS
+        + catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS
         <= catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS
     )
 
     store_root = settled_universe_fixture["store_root"]
     clear_finmind_gate_universe_cache()
     rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
-    reconcile_free_during_wait = {"ok": False}
-
-    class _ProbingExecLock(_RecordingLock):
-        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-            got = rt.authoritative_reconcile_lock.acquire(blocking=False)
-            if got:
-                reconcile_free_during_wait["ok"] = True
-                rt.authoritative_reconcile_lock.release()
-            return super().acquire(blocking=blocking, timeout=timeout)
+    valuation_cid = "tw-finmind-valuation"
+    val_adapter = FinMindTaiwanFundamentalsAdapter(
+        connector_id=valuation_cid,
+        max_records=500,
+        connector_metadata={
+            "definition_id": valuation_cid,
+            "refresh_profile": TW_CHIP_REFRESH_PROFILES[valuation_cid],
+        },
+    )
+    val_connector = val_adapter.connector()
+    val_fetch_raw = dict(val_adapter.fetch_config())
+    val_fetch_cfg = {
+        **{k: val_fetch_raw[k] for k in ("mode", "adapter", "adapter_config", "next_watermark") if k in val_fetch_raw},
+        "request": {"dataset": "tw_valuation_bwibbu", "symbols": list(ACTIVE_INPUT)},
+        "max_records": 500,
+    }
+    rt.manager.register_connector(val_connector)
+    rt.connector_store.upsert_config(val_connector, val_fetch_cfg)
+    rt.schedule_config_store.upsert_schedule(valuation_cid, interval_seconds=86400, enabled=True)
 
     raw_exec_lock = rt.source_execution_lock
-    recorded_exec_lock = _ProbingExecLock(raw_exec_lock)
+    recorded_exec_lock = _RecordingLock(raw_exec_lock)
     rt.source_execution_lock = recorded_exec_lock  # type: ignore[assignment]
-    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_LOCK_TIMEOUT_SECONDS", 0.15)
     headers = {"Authorization": f"Bearer {rt.controller_token}"}
 
     held = threading.Event()
@@ -2049,13 +2060,159 @@ def test_schedule_bounded_when_source_execution_lock_held(
     holder.start()
     assert held.wait(timeout=5.0)
     try:
+        r_monthly = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        r_quarterly = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(QUARTERLY, "tw_financial_statement", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        r_valuation = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(valuation_cid, "tw_valuation_bwibbu", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        r_monthly_dup = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        # All requests returned while holder still owns source_execution_lock.
+        assert not release.is_set()
+        assert holder.is_alive()
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    expected_cache_states = [
+        (r_monthly, "miss"),
+        (r_quarterly, "hit"),
+        (r_valuation, "not_applicable"),
+        (r_monthly_dup, "hit"),
+    ]
+    for resp, cache_state in expected_cache_states:
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["enqueue_status"] == "enqueued"
+        assert len(body["enqueued"]) == 1
+        assert body["phase_timing"]["lock_timed_out"] is False
+        assert body["phase_timing"]["source_execution_lock_wait_ms"] == 0.0
+        assert body["phase_timing"]["ranking_cache_state"] == cache_state
+
+    assert recorded_exec_lock.acquire_calls == []
+    assert r_monthly_dup.json()["enqueued"][0]["frontier_id"] == r_monthly.json()["enqueued"][0]["frontier_id"]
+    queued = rt.store.list_frontier(status="queued")
+    assert len(queued) == 3
+
+    claimed = rt.store.claim_due_frontier(limit=10)
+    assert len(claimed) == 3
+    assert {item.connector_id for item in claimed} == {MONTHLY, QUARTERLY, valuation_cid}
+
+
+def test_schedule_waits_past_2s_for_authoritative_reconcile_lock_within_budget_and_enqueues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    held = threading.Event()
+    wait_started = threading.Event()
+    released = threading.Event()
+    stop_early = threading.Event()
+    raw_reconcile_lock = rt.authoritative_reconcile_lock
+
+    class _SignalOnAcquireLock(_RecordingLock):
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            wait_started.set()
+            return super().acquire(blocking=blocking, timeout=timeout)
+
+    rt.authoritative_reconcile_lock = _SignalOnAcquireLock(raw_reconcile_lock)  # type: ignore[assignment]
+
+    def _hold_reconcile_lock_briefly() -> None:
+        raw_reconcile_lock.acquire()
+        try:
+            held.set()
+            # Start the 2.2 s hold only once the handler enters acquire(), so ranking
+            # time cannot shorten the measured lock wait below 2 s.
+            wait_started.wait(timeout=10.0)
+            stop_early.wait(timeout=2.2)
+        finally:
+            raw_reconcile_lock.release()
+            released.set()
+
+    holder = threading.Thread(target=_hold_reconcile_lock_briefly, daemon=True)
+    holder.start()
+    assert held.wait(timeout=5.0)
+    try:
+        resp = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+    finally:
+        stop_early.set()
+        holder.join(timeout=5.0)
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    assert released.is_set()
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["enqueue_status"] == "enqueued"
+    assert len(body["enqueued"]) == 1
+    assert body["phase_timing"]["lock_timed_out"] is False
+    assert body["phase_timing"]["timed_out_lock"] is None
+    assert body["phase_timing"]["authoritative_reconcile_lock_wait_ms"] >= 2000.0
+    assert body["phase_timing"]["lock_timeout_seconds"] > 2.0
+    assert len(rt.store.list_frontier()) == 1
+
+
+def test_schedule_bounded_when_authoritative_reconcile_lock_held_past_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from services.source_ingestion.routers import catalog_controller
+
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    raw_reconcile_lock = rt.authoritative_reconcile_lock
+    recorded_reconcile_lock = _RecordingLock(raw_reconcile_lock)
+    rt.authoritative_reconcile_lock = recorded_reconcile_lock  # type: ignore[assignment]
+    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS", 0.25)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def _hold_reconcile_lock() -> None:
+        raw_reconcile_lock.acquire()
+        try:
+            held.set()
+            release.wait(timeout=10.0)
+        finally:
+            raw_reconcile_lock.release()
+
+    holder = threading.Thread(target=_hold_reconcile_lock, daemon=True)
+    holder.start()
+    assert held.wait(timeout=5.0)
+    try:
         with caplog.at_level(logging.WARNING, logger="services.source_ingestion.routers.catalog_controller"):
             resp = client.post(
                 "/api/source-ingest/active-universe/schedule",
                 json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
                 headers=headers,
             )
-        # Response returned while holder still owns source_execution_lock (proves bounded wait).
         assert not release.is_set()
         assert holder.is_alive()
     finally:
@@ -2067,80 +2224,22 @@ def test_schedule_bounded_when_source_execution_lock_held(
     body = resp.json()
     assert body["enqueue_status"] == "lock_timeout"
     assert body["detail"]["code"] == "active_universe_schedule_lock_timeout"
-    assert body["detail"]["lock"] == "source_execution_lock"
-    assert body["lock_timeout"]["lock"] == "source_execution_lock"
-    assert body["enqueued"] == []
-    assert body["summary"]["enqueued_count"] == 0
-    assert body["summary"]["enqueue_status"] == "lock_timeout"
-    assert body["phase_timing"]["lock_timed_out"] is True
-    assert body["phase_timing"]["timed_out_lock"] == "source_execution_lock"
-    assert body["phase_timing"]["enqueue_ms"] == 0.0
-    assert body["phase_timing"]["lock_timeout_seconds"] <= 0.15
-    assert rt.store.list_frontier() == []
-    assert reconcile_free_during_wait["ok"] is True
-    assert recorded_exec_lock.acquire_calls
-    blocking, timeout = recorded_exec_lock.acquire_calls[0]
-    assert blocking is True
-    assert 0.0 < timeout <= 0.15
-    assert any(
-        "active_universe_schedule outcome=lock_timeout" in rec.message
-        and "timed_out_lock=source_execution_lock" in rec.message
-        for rec in caplog.records
-    )
-
-
-def test_schedule_bounded_when_authoritative_reconcile_lock_held_and_releases_exec_lock(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    settled_universe_fixture: dict[str, Any],
-) -> None:
-    from services.source_ingestion.routers import catalog_controller
-
-    store_root = settled_universe_fixture["store_root"]
-    clear_finmind_gate_universe_cache()
-    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
-    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_LOCK_TIMEOUT_SECONDS", 0.15)
-    headers = {"Authorization": f"Bearer {rt.controller_token}"}
-
-    held = threading.Event()
-    release = threading.Event()
-
-    def _hold_reconcile_lock() -> None:
-        rt.authoritative_reconcile_lock.acquire()
-        try:
-            held.set()
-            release.wait(timeout=10.0)
-        finally:
-            rt.authoritative_reconcile_lock.release()
-
-    holder = threading.Thread(target=_hold_reconcile_lock, daemon=True)
-    holder.start()
-    assert held.wait(timeout=5.0)
-    try:
-        resp = client.post(
-            "/api/source-ingest/active-universe/schedule",
-            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
-            headers=headers,
-        )
-        assert not release.is_set()
-        assert holder.is_alive()
-    finally:
-        release.set()
-        holder.join(timeout=5.0)
-        clear_finmind_gate_universe_cache(wait_seconds=5.0)
-
-    assert resp.status_code == 503, resp.text
-    body = resp.json()
-    assert body["enqueue_status"] == "lock_timeout"
     assert body["detail"]["lock"] == "authoritative_reconcile_lock"
+    assert body["lock_timeout"]["lock"] == "authoritative_reconcile_lock"
     assert body["enqueued"] == []
     assert body["phase_timing"]["lock_timed_out"] is True
     assert body["phase_timing"]["timed_out_lock"] == "authoritative_reconcile_lock"
+    assert body["phase_timing"]["lock_timeout_seconds"] <= 0.25
     assert rt.store.list_frontier() == []
-    # source_execution_lock must have been cleanly released on reconcile lock timeout.
-    got_exec = rt.source_execution_lock.acquire(blocking=False)
-    assert got_exec is True
-    rt.source_execution_lock.release()
+    assert recorded_reconcile_lock.acquire_calls
+    blocking, timeout = recorded_reconcile_lock.acquire_calls[0]
+    assert blocking is True
+    assert 0.0 <= timeout <= 0.25
+    assert any(
+        "active_universe_schedule outcome=lock_timeout" in rec.message
+        and "timed_out_lock=authoritative_reconcile_lock" in rec.message
+        for rec in caplog.records
+    )
 
 
 def test_schedule_clamps_lock_wait_to_remaining_budget_and_no_partial_enqueue_on_auth_error(
@@ -2169,7 +2268,7 @@ def test_schedule_clamps_lock_wait_to_remaining_budget_and_no_partial_enqueue_on
 
     # 1. Verify ranking budget reserves lock headroom and lock timeout clamps to remaining handler budget.
     monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS", 1.0)
-    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_LOCK_TIMEOUT_SECONDS", 0.4)
+    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS", 0.4)
     seen_ranking_timeouts: list[float | None] = []
     real_fanout = catalog_controller.build_active_universe_job_fanout
 

@@ -242,3 +242,30 @@ def test_measure_harness_compatible_with_deployed_active_universe_without_phase_
     assert all_rules["per_rule_source"] == "individual_rule_calls"
     assert len(all_rules["per_rule_ms"]) == len(au.DEFAULT_SOURCE_UPDATE_RULES)
     assert all(isinstance(row["elapsed_ms"], float) and row["elapsed_ms"] >= 0.0 for row in all_rules["per_rule_ms"])
+
+
+def test_cgroup_memory_snapshot_numeric_and_max(tmp_path: Path) -> None:
+    cgroup_num = tmp_path / "cgroup_num"
+    cgroup_num.mkdir()
+    (cgroup_num / "memory.current").write_text(str(2048 * 1024 * 1024) + "\n", encoding="utf-8")
+    (cgroup_num / "memory.max").write_text(str(6144 * 1024 * 1024) + "\n", encoding="utf-8")
+    (cgroup_num / "memory.peak").write_text(str(4096 * 1024 * 1024) + "\n", encoding="utf-8")
+    snap_num = harness._cgroup_memory_snapshot(cgroup_num)
+    assert snap_num == {
+        "cgroup_memory_current_mb": 2048.0,
+        "cgroup_memory_max_mb": 6144.0,
+        "cgroup_memory_peak_mb": 4096.0,
+        "cgroup_memory_headroom_mb": 4096.0,
+    }
+
+    cgroup_max = tmp_path / "cgroup_max"
+    cgroup_max.mkdir()
+    (cgroup_max / "memory.current").write_text(str(1024 * 1024 * 1024) + "\n", encoding="utf-8")
+    (cgroup_max / "memory.max").write_text("max\n", encoding="utf-8")
+    snap_max = harness._cgroup_memory_snapshot(cgroup_max)
+    assert snap_max == {
+        "cgroup_memory_current_mb": 1024.0,
+        "cgroup_memory_max_mb": None,
+        "cgroup_memory_peak_mb": None,
+        "cgroup_memory_headroom_mb": None,
+    }

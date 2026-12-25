@@ -45,9 +45,11 @@ if TYPE_CHECKING:
 _DEFAULT_FINANCIAL_CATALOG_FN = financial_data_source_catalog_payload
 _CACHED_FINANCIAL_CATALOG: dict[str, Any] | None = None
 logger = logging.getLogger(__name__)
-# Total handler budget stays 10 s under the 30 s caller timeout (ranking <= 18 s + lock <= 2 s).
+# Total handler budget stays 10 s under the 30 s caller timeout.
+# Reserve at least 2 s from ranking so lock+enqueue always keeps headroom, while lock
+# acquisition itself waits up to the full remaining handler budget (never capped at 2 s).
 ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS: float = 20.0
-ACTIVE_UNIVERSE_SCHEDULE_LOCK_TIMEOUT_SECONDS: float = 2.0
+ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS: float = 2.0
 
 
 def _get_financial_catalog() -> dict[str, Any]:
@@ -240,8 +242,8 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
         total_started = time.monotonic()
         budget_seconds = max(0.0, float(ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS))
         handler_deadline = total_started + budget_seconds
-        configured_lock_timeout = max(0.0, float(ACTIVE_UNIVERSE_SCHEDULE_LOCK_TIMEOUT_SECONDS))
-        lock_reserve = min(configured_lock_timeout, budget_seconds * 0.25) if request.enqueue else 0.0
+        configured_lock_reserve = max(0.0, float(ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS))
+        lock_reserve = min(configured_lock_reserve, budget_seconds * 0.25) if request.enqueue else 0.0
         watermarks_ms = 0.0
         fanout_ms = 0.0
         reconcile_lock_wait_ms = 0.0
@@ -259,9 +261,7 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
             return {
                 "total_ms": round((time.monotonic() - total_started) * 1000.0, 3),
                 "budget_seconds": round(budget_seconds, 3),
-                "lock_timeout_seconds": (
-                    round(lock_budget, 3) if lock_budget is not None else round(configured_lock_timeout, 3)
-                ),
+                "lock_timeout_seconds": round(lock_budget, 3) if lock_budget is not None else 0.0,
                 "lock_timed_out": lock_timed_out,
                 "timed_out_lock": timed_out_lock,
                 "watermarks_ms": round(watermarks_ms, 3),
@@ -389,36 +389,21 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
         enqueued: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = list(fanout["skipped"])
         if request.enqueue and fanout["jobs"]:
-            lock_budget = min(configured_lock_timeout, max(0.0, handler_deadline - time.monotonic()))
-            exec_acquired = False
+            # Do not acquire source_execution_lock here: this endpoint only reads connector
+            # configs (guarded by authoritative_reconcile_lock) and appends frontier rows via
+            # store.enqueue_frontier, which has its own file lock and dedupe. Waiting on
+            # source_execution_lock blocked enqueue behind 30 s+ steady pulls and refreshes.
+            lock_budget = max(0.0, handler_deadline - time.monotonic())
             reconcile_acquired = False
             try:
-                # Acquire source_execution_lock first with a bounded wait so waiting on a running
-                # refresh never holds authoritative_reconcile_lock or exceeds the handler budget.
-                exec_wait_started = time.monotonic()
-                exec_acquired = runtime.source_execution_lock.acquire(timeout=lock_budget)
-                source_execution_lock_wait_ms = (time.monotonic() - exec_wait_started) * 1000.0
-                if not exec_acquired:
-                    lock_wait_ms = source_execution_lock_wait_ms
-                    lock_timed_out = True
-                    timed_out_lock = "source_execution_lock"
-                    return _lock_timeout_response("source_execution_lock", lock_budget)
-
-                reconcile_timeout = max(
-                    0.0,
-                    min(
-                        lock_budget - (source_execution_lock_wait_ms / 1000.0),
-                        handler_deadline - time.monotonic(),
-                    ),
-                )
                 reconcile_wait_started = time.monotonic()
-                reconcile_acquired = runtime.authoritative_reconcile_lock.acquire(timeout=reconcile_timeout)
+                reconcile_acquired = runtime.authoritative_reconcile_lock.acquire(timeout=lock_budget)
                 reconcile_lock_wait_ms = (time.monotonic() - reconcile_wait_started) * 1000.0
-                lock_wait_ms = source_execution_lock_wait_ms + reconcile_lock_wait_ms
+                lock_wait_ms = reconcile_lock_wait_ms
                 if not reconcile_acquired:
                     lock_timed_out = True
                     timed_out_lock = "authoritative_reconcile_lock"
-                    return _lock_timeout_response("authoritative_reconcile_lock", reconcile_timeout)
+                    return _lock_timeout_response("authoritative_reconcile_lock", lock_budget)
 
                 enqueue_started = time.monotonic()
                 try:
@@ -484,8 +469,6 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
             finally:
                 if reconcile_acquired:
                     runtime.authoritative_reconcile_lock.release()
-                if exec_acquired:
-                    runtime.source_execution_lock.release()
 
         phase_timing = _build_phase_timing()
         _log_phase_timing(

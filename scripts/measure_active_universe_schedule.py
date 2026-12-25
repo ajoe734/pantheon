@@ -44,6 +44,32 @@ FUNDAMENTALS_PROFILES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _cgroup_memory_snapshot(cgroup_dir: Path = Path("/sys/fs/cgroup")) -> dict[str, float | None]:
+    def _read_mb(name: str) -> float | None:
+        try:
+            raw = (cgroup_dir / name).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not raw or raw == "max" or not raw.isdigit():
+            return None
+        return round(int(raw) / (1024.0 * 1024.0), 2)
+
+    current_mb = _read_mb("memory.current")
+    max_mb = _read_mb("memory.max")
+    peak_mb = _read_mb("memory.peak")
+    headroom_mb = (
+        round(max_mb - current_mb, 2)
+        if current_mb is not None and max_mb is not None
+        else None
+    )
+    return {
+        "cgroup_memory_current_mb": current_mb,
+        "cgroup_memory_max_mb": max_mb,
+        "cgroup_memory_peak_mb": peak_mb,
+        "cgroup_memory_headroom_mb": headroom_mb,
+    }
+
+
 def _memory_snapshot() -> dict[str, float | None]:
     ru_maxrss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_rss_mb = round(float(ru_maxrss_kb) / 1024.0, 2) if sys.platform != "darwin" else round(float(ru_maxrss_kb) / (1024.0 * 1024.0), 2)
@@ -67,6 +93,7 @@ def _memory_snapshot() -> dict[str, float | None]:
         "peak_rss_mb": peak_rss_mb,
         "vm_rss_mb": vm_rss_mb,
         "vm_hwm_mb": vm_hwm_mb,
+        **_cgroup_memory_snapshot(),
     }
 
 

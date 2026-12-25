@@ -6,7 +6,7 @@
   "review_independence": "Antigravity2 (Antigravity family) -> Claude (Claude family)",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "22098b2d3bdef86e88ca9d6834e2a4442b764f18",
+  "base_commit": "354154a9963df6bb692d4c46d3564aa0c6db52a2",
   "anchor_commit": "2427717efb982b481bd0e19721bd08d14e2bf66d",
   "hosted_writes": false,
   "caller_timeout_unchanged": true,
@@ -15,6 +15,7 @@
     "scripts/deploy_nonprod_vm.sh:4295 (request_json default timeout=30.0, used at :4394)"
   ],
   "old_unbounded_lock_path_removed": true,
+  "source_execution_lock_removed_from_schedule_enqueue": true,
   "partial_enqueue_possible": false,
   "new_schedulers_jobs_or_writers": false,
   "manifest_sync_required": false,
@@ -39,7 +40,8 @@
       "read_only": true,
       "network_used": false,
       "avoids_jsonl_lock_and_daily_bars_store_repair": true,
-      "stdin_exec_compatible_with_deployed_build": true
+      "stdin_exec_compatible_with_deployed_build": true,
+      "reports_cgroup_memory_headroom": true
     },
     "phase_timing_fields": [
       "total_ms",
@@ -66,17 +68,19 @@
   "stage_2_fix_summary": {
     "handler_budget_seconds": 20.0,
     "margin_under_caller_timeout_seconds": 10.0,
-    "lock_timeout_seconds": 2.0,
+    "min_lock_reserve_seconds": 2.0,
     "ranking_budget_formula": "min(FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS, max(0.0, handler_deadline - now - lock_reserve))",
-    "lock_acquisition_order": "source_execution_lock (bounded timeout) -> authoritative_reconcile_lock (bounded remaining timeout)",
+    "source_execution_lock_policy": "Dropped from active_universe_schedule enqueue path: this handler only reads connector configs (guarded by authoritative_reconcile_lock) and appends frontier rows via store.enqueue_frontier, which uses its own exclusive_file_lock and active-item deduplication. Running refreshes/steady pulls holding source_execution_lock for 30 s+ can no longer block or 503-fail schedule calls. source_execution_lock_wait_ms stays 0.0 in phase_timing and logs for schema continuity.",
+    "authoritative_reconcile_lock_policy": "Acquires authoritative_reconcile_lock with timeout=max(0.0, handler_deadline - time.monotonic()) — the full remaining 20 s handler budget (ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS=2.0 only reserves ranking headroom, never caps lock wait). Holds >2 s within budget wait and return HTTP 200 enqueued; only holds exceeding the remaining handler budget return bounded HTTP 503 lock_timeout with enqueued=[].",
     "lock_timeout_response": {
       "http_status": 503,
       "enqueue_status": "lock_timeout",
       "detail_code": "active_universe_schedule_lock_timeout",
+      "lock": "authoritative_reconcile_lock",
       "enqueued": [],
       "partial_enqueue": false
     },
-    "connector_scoped_rules": "filter_source_update_rules() + optional ?connector_id=... query parameter on /active-universe/plan and /active-universe/schedule",
+    "connector_scoped_rules": "filter_source_update_rules() + optional ?connector_id=... query parameter on /active-universe/plan and /active-universe/schedule (note: existing scripts/deploy_nonprod_vm.sh callers already pass a single rule; ?connector_id=... remains optional for default-rules callers).",
     "connector_scoped_watermarks": "_finmind_gate_watermarks(rules) queries store.get_watermark() only for requested gate fundamental connectors (0 calls for tw-finmind-valuation)",
     "deduplicated_gate_rotation_plan": "build_active_universe_job_fanout computes _plan_finmind_gate_rotation once per gate rule and passes _precomputed_gate_plans into build_active_universe_update_plan",
     "no_partial_enqueue_on_auth_failure": "Reads connector configs once per distinct connector_id and validates controller authorization for all managed jobs before any enqueue_frontier call"
@@ -209,39 +213,21 @@
         "client_wall_ms": 13.514
       }
     ],
-    "endpoint_held_source_execution_lock_default_timeout": {
-      "connector_id": "tw-finmind-monthly-revenue",
-      "dataset": "tw_monthly_revenue",
-      "http_status": 503,
-      "enqueue_status": "lock_timeout",
-      "enqueued_count": 0,
-      "ranking_cache_state": "hit",
-      "watermarks_ms": 0.417,
-      "gate_ranking_ms": 14.513,
-      "fanout_ms": 15.349,
-      "lock_timeout_seconds": 2.0,
-      "source_execution_lock_wait_ms": 2000.134,
-      "authoritative_reconcile_lock_wait_ms": 0.0,
-      "lock_wait_ms": 2000.134,
-      "lock_timed_out": true,
-      "timed_out_lock": "source_execution_lock",
-      "enqueue_ms": 0.0,
-      "total_ms": 2015.992,
-      "client_wall_ms": 2025.705
+    "deterministic_lock_behaviors": {
+      "source_execution_lock_held": "All 3 fundamentals profiles (tw-finmind-monthly-revenue, tw-finmind-quarterly-statements, tw-finmind-valuation) plus duplicate monthly enqueue return HTTP 200 enqueue_status=enqueued with source_execution_lock_wait_ms=0.0, zero acquire calls on source_execution_lock, deduped frontier_id, and 3 queued items claimable once the lock releases.",
+      "authoritative_reconcile_lock_held_over_2s_within_budget": "A 2.2 s hold on authoritative_reconcile_lock under the default 20 s handler budget waits and returns HTTP 200 enqueue_status=enqueued with lock_timed_out=false, authoritative_reconcile_lock_wait_ms>=2000.0, and lock_timeout_seconds>2.0.",
+      "authoritative_reconcile_lock_held_past_budget": "A hold exceeding the remaining handler budget (0.25 s in test) returns HTTP 503 enqueue_status=lock_timeout with detail.lock=authoritative_reconcile_lock, enqueued=[], zero frontier writes, and warning log outcome=lock_timeout."
     }
   },
   "pending_coordinator_hosted_acceptance": [
-    "Coordinator runs scripts/measure_active_universe_schedule.py read-only on hosted (docker compose exec -T source-ingest python -B - --run-date 2026-12-23 < scripts/measure_active_universe_schedule.py) and records real hosted per-phase timings before final closeout.",
+    "Coordinator checks container cgroup memory headroom first (source-ingest previously peaked at the 6 GiB limit), then runs scripts/measure_active_universe_schedule.py read-only on hosted (docker compose exec -T source-ingest python -B - --run-date 2026-12-23 < scripts/measure_active_universe_schedule.py) and records real hosted per-phase timings before final closeout. Note: the harness reports watermarks, store fingerprint, ranking, fanout, and cgroup memory headroom, not live lock contention.",
     "After deploy, one Taiwan refresh runs tw-finmind-monthly-revenue, tw-finmind-quarterly-statements, and tw-finmind-valuation without a schedule timeout, and the coordinator reads gate_coverage and the rotation cursor on hosted."
   ],
   "verification": {
     "status": "passed",
-    "focused_suites": "81 passed (79 passed in initial batch of scripts/test_measure_active_universe_schedule.py, services/source_ingestion/tests/test_active_universe.py, services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py, services/source_ingestion/tests/test_finmind_fundamentals_freshness.py, services/source_ingestion/tests/test_market_data_foundation.py; then 2 fixed tests passed in 26.89s after making reconcile-free probe deterministic and marking the second connector controller-owned in the unauth test)",
-    "controller_worker_schedule_test": "1 passed in 9.84s (services/source_ingestion/tests/test_controller_worker.py -k test_active_universe_schedule_binds_pending_cash_symbols_through_runtime_and_reconciles)",
-    "deploy_diagnostics_schedule_tests": "3 passed in 8.31s (scripts/test_source_ingest_deploy_diagnostics_contract.py -k schedule)",
-    "deploy_and_tw_refresh_schedule_tests": "27 passed in 62.37s (scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -k schedule)",
-    "cleanup_scanner_tests": "62 passed in 15.39s (scripts/test_cleanup_market_run_files.py)",
-    "ci_guard_tests": "53 passed in 4.52s (scripts/test_check_test_wall_clock.py scripts/test_ci_test_inventory.py)",
-    "static_guards": "check_test_wall_clock.py check ok; ci_test_inventory.py check ok; py_compile ok; git diff --check origin/dev clean"
+    "focused_suites": "83 passed (81 passed in 266.87s initial batch of scripts/test_measure_active_universe_schedule.py, services/source_ingestion/tests/test_active_universe.py, services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py, services/source_ingestion/tests/test_finmind_fundamentals_freshness.py, services/source_ingestion/tests/test_market_data_foundation.py; then 2 fixed new lock tests passed in 26.98s after registering tw-finmind-valuation in the exec-lock test and starting the 2.2s reconcile-lock hold timer on acquire() entry)",
+    "scheduled_connector_and_controller_worker": "111 passed, 1 skipped, 238 deselected in 262.36s (services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_controller_worker.py -k \"schedule or lock\")",
+    "deploy_and_tw_refresh_schedule_tests": "30 passed, 651 deselected in 63.13s (scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_deploy_nonprod_vm.py scripts/test_dev_tw_market_refresh.py -k \"schedule\")",
+    "static_guards": "py_compile ok; test wall-clock check: ok; test inventory ok; git diff --check origin/dev clean"
   }
 }
