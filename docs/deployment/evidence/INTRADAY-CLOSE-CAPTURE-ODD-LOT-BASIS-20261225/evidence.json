@@ -1,0 +1,227 @@
+{
+ "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+ "retrieved_at": "2026-12-25",
+ "status": "blocked_on_artifact_scope",
+ "official_statement": "MI_INDEX and STOCK_DAY notes: totals include regular, odd-lot, after-hours fixed-price and block trades; auctions and tender offers excluded.",
+ "provenance": {
+  "close_capture_1440": "task brief (coordinator read-only from collector host); not re-read by owner",
+  "other_values": "public TWSE reports fetched by owner; sha256 below"
+ },
+ "symbol_days": {
+  "2026-12-21": {
+   "2330": {
+    "official_total": 28841692,
+    "close_capture_1440": 25754000,
+    "intraday_odd": 1920972,
+    "afterhours_odd": 39620,
+    "afterhours_fixed": 17000,
+    "block_single": 1110100,
+    "official_minus_components": 25754000,
+    "total_minus_close_capture": 3087692
+   },
+   "0050": {
+    "official_total": 137785525,
+    "close_capture_1440": 131314000,
+    "intraday_odd": 5873611,
+    "afterhours_odd": 144914,
+    "afterhours_fixed": 453000,
+    "block_single": 0,
+    "official_minus_components": 131314000,
+    "total_minus_close_capture": 6471525
+   },
+   "2317": {
+    "official_total": 33359668,
+    "close_capture_1440": 32640000,
+    "intraday_odd": 593511,
+    "afterhours_odd": 32157,
+    "afterhours_fixed": 19000,
+    "block_single": 75000,
+    "official_minus_components": 32640000,
+    "total_minus_close_capture": 719668
+   }
+  },
+  "2026-12-22": {
+   "2330": {
+    "official_total": 23705444,
+    "close_capture_1440": 23081444,
+    "intraday_odd": 1112251,
+    "afterhours_odd": 21193,
+    "afterhours_fixed": 27000,
+    "block_single": 624000,
+    "official_minus_components": 21921000,
+    "total_minus_close_capture": 624000
+   },
+   "0050": {
+    "official_total": 98901290,
+    "close_capture_1440": 98901290,
+    "intraday_odd": 5535737,
+    "afterhours_odd": 70553,
+    "afterhours_fixed": 194000,
+    "block_single": 0,
+    "official_minus_components": 93101000,
+    "total_minus_close_capture": 0
+   },
+   "2317": {
+    "official_total": 28733769,
+    "close_capture_1440": 28733769,
+    "intraday_odd": 336441,
+    "afterhours_odd": 6328,
+    "afterhours_fixed": 21000,
+    "block_single": 0,
+    "official_minus_components": 28370000,
+    "total_minus_close_capture": 0
+   }
+  },
+  "2026-12-23": {
+   "2330": {
+    "official_total": 26016548,
+    "close_capture_1440": 25865548,
+    "intraday_odd": 1833345,
+    "afterhours_odd": 62203,
+    "afterhours_fixed": 93000,
+    "block_single": 151000,
+    "official_minus_components": 23877000,
+    "total_minus_close_capture": 151000
+   },
+   "0050": {
+    "official_total": 181737995,
+    "close_capture_1440": 181737995,
+    "intraday_odd": 14924043,
+    "afterhours_odd": 251952,
+    "afterhours_fixed": 522000,
+    "block_single": 0,
+    "official_minus_components": 166040000,
+    "total_minus_close_capture": 0
+   },
+   "2317": {
+    "official_total": 29075069,
+    "close_capture_1440": 29060069,
+    "intraday_odd": 356719,
+    "afterhours_odd": 11350,
+    "afterhours_fixed": 39000,
+    "block_single": 0,
+    "official_minus_components": 28668000,
+    "total_minus_close_capture": 15000
+   }
+  },
+  "2026-12-24": {
+   "2330": {
+    "official_total": 14879244,
+    "close_capture_1440": 14491244,
+    "intraday_odd": 935044,
+    "afterhours_odd": 19200,
+    "afterhours_fixed": 25000,
+    "block_single": 388000,
+    "official_minus_components": 13512000,
+    "total_minus_close_capture": 388000
+   },
+   "0050": {
+    "official_total": 75187897,
+    "close_capture_1440": 75187897,
+    "intraday_odd": 2854759,
+    "afterhours_odd": 104138,
+    "afterhours_fixed": 199000,
+    "block_single": 0,
+    "official_minus_components": 72030000,
+    "total_minus_close_capture": 0
+   },
+   "2317": {
+    "official_total": 24256612,
+    "close_capture_1440": 24256612,
+    "intraday_odd": 365023,
+    "afterhours_odd": 17589,
+    "afterhours_fixed": 31000,
+    "block_single": 0,
+    "official_minus_components": 23843000,
+    "total_minus_close_capture": 0
+   }
+  }
+ },
+ "sources": [
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261221&type=ALLBUT0999&response=json",
+   "sha256": "41b6992f3cc38c4206e07448acf0b2f162ab0d70d5f211cb22700739b45f379a"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261221&response=json",
+   "sha256": "879a076af79fb44091d7688ad3d92f5969533a0e51b367af0dc0afb79cff6a46"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261221&response=json",
+   "sha256": "7ab84e894577db111effad95e331cfd7eac00f5192673f067913c2e1d3b09026"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261221&selectType=ALL&response=json",
+   "sha256": "84a57b1a3ee43d43d668322013e7f348c94ece47d1ed7bf4f0ce993be68de439"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261221&selectType=S&response=json",
+   "sha256": "1e3c829db701b57398563586971678595dafe1386621e54183c56a51cd27aa5f"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261222&type=ALLBUT0999&response=json",
+   "sha256": "4956344edf9ed90d40f80d3e17aff9e925a3dcf14fc795f8be77e186e2fbacd7"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261222&response=json",
+   "sha256": "383626d68fa71d91a39bf6295f1ff09ff3eaa7ef9224aa06f456462b997825ab"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261222&response=json",
+   "sha256": "cd5cfdf296065cd2ce707968b7c29b5563d1c1dce4ab282f5e0be133747bf861"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261222&selectType=ALL&response=json",
+   "sha256": "7e9a3c72539dc14887e80fcf146a5a21670e911dbdd557759d3e7babd35bf33c"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261222&selectType=S&response=json",
+   "sha256": "c0efb914c77d200ffe79bd6d9b6a801caf2ff53eacd9cb536db08cbd99338a39"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261223&type=ALLBUT0999&response=json",
+   "sha256": "3e21f539f425b6e63cedb7e69ad89cf71ac8c46ebab6959a12919f5f16d44c2e"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261223&response=json",
+   "sha256": "6b845ec9fae4a802142aafce669aeafc85f4340f9020702d02791453021a90c2"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261223&response=json",
+   "sha256": "6cb99c4b1aa90d580bd86624803d06fb8fd01fa4cb1173682fe2b31bf27476a7"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261223&selectType=ALLBUT0999&response=json",
+   "sha256": "f2255bf7a77f54c683250e3e6636edf01dcabc0fc158404b9b89130fd7fae6de"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261223&selectType=S&response=json",
+   "sha256": "68e74b3a2f6790e509bb2f311278978c86940c82c701d0e3cdd1c390538229c8"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261224&type=ALLBUT0999&response=json",
+   "sha256": "c4819e6c20eb40212ab09fc45ba3bb0f6f4402f66c3b6b75e2ca3641b29ff553"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261224&response=json",
+   "sha256": "f3c57eac13e402fd1d93e08d1e5e71204674495aa33e23346940e245564df7c1"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261224&response=json",
+   "sha256": "eb8def2a08a112edf5914f6f3c918898a613137cd9232a7336e241e17c26a116"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261224&selectType=ALLBUT0999&response=json",
+   "sha256": "5ae7ee655f76ed950ccd6e6f3b5d5b4a1858f40cb91e5e22c1624d81673338ed"
+  },
+  {
+   "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261224&selectType=S&response=json",
+   "sha256": "7034414918907b4ae0cdee5dd4c51f461c15ea57bf9cac0a6109e16fa8026cac"
+  }
+ ],
+ "findings": [
+  "2026-12-21 official_minus_components equals the 14:40 value for 2330, 0050, 2317 (regular board lots only).",
+  "2026-12-22 to 12-24 the 14:40 value includes odd-lot and after-hours fixed-price volume and leaves out single-security block volume, except 2317 on 2026-12-23: 15000 shares left out with no single-security block row (stock-basket report has trades that day; per-symbol detail not verified).",
+  "2026-12-22 official_minus_components 2330=21921000 and 0050=93101000 equal the observed 1-minute sums in the brief."
+ ]
+}
