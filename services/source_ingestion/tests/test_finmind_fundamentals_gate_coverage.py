@@ -1754,3 +1754,727 @@ def test_gate_store_fingerprint_uses_readonly_daily_bars_reader_and_invalidates_
         max(st_m1_updated.st_mtime_ns, st_m2.st_mtime_ns),
         st_m1_updated.st_size + st_m2.st_size,
     )
+
+
+def _parse_schedule_log_events(stderr: str) -> list[dict[str, Any]]:
+    """Extract structured active_universe_schedule JSON events from captured stderr."""
+    events: list[dict[str, Any]] = []
+    for line in stderr.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and payload.get("event") == "active_universe_schedule":
+            events.append(payload)
+    return events
+
+
+def test_schedule_endpoint_reports_phase_timing_and_logs_cache_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+    required_keys = {
+        "total_ms",
+        "watermarks_ms",
+        "fanout_ms",
+        "gate_ranking_ms",
+        "gate_ranking_fingerprint_ms",
+        "ranking_cache_state",
+        "ranking_cache_hit",
+        "ranking_status",
+        "ranking_reason",
+        "plan_ms",
+        "fanout_rules_ms",
+        "lock_wait_ms",
+        "authoritative_reconcile_lock_wait_ms",
+        "source_execution_lock_wait_ms",
+        "enqueue_ms",
+    }
+
+    capsys.readouterr()
+    try:
+        r1 = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        r2 = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(QUARTERLY, "tw_financial_statement", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        val_payload = _deploy_schedule_payload("tw-finmind-valuation", "tw_valuation_bwibbu", ACTIVE_INPUT, RUN_DATE)
+        r3 = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=val_payload,
+            headers=headers,
+        )
+    finally:
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    captured_err = capsys.readouterr().err
+    assert r1.status_code == 200, r1.text
+    assert r2.status_code == 200, r2.text
+    assert r3.status_code == 200, r3.text
+
+    t1 = r1.json()["phase_timing"]
+    t2 = r2.json()["phase_timing"]
+    t3 = r3.json()["phase_timing"]
+    for t in (t1, t2, t3):
+        assert required_keys.issubset(t.keys())
+        for ms_key in (
+            "total_ms",
+            "watermarks_ms",
+            "fanout_ms",
+            "gate_ranking_ms",
+            "plan_ms",
+            "lock_wait_ms",
+            "authoritative_reconcile_lock_wait_ms",
+            "source_execution_lock_wait_ms",
+            "enqueue_ms",
+        ):
+            assert isinstance(t[ms_key], float)
+            assert t[ms_key] >= 0.0
+        assert len(t["fanout_rules_ms"]) == 1
+
+    assert t1["ranking_cache_state"] == "miss"
+    assert t1["ranking_cache_hit"] is False
+    assert isinstance(t1["gate_ranking_fingerprint_ms"], float)
+    assert t2["ranking_cache_state"] == "hit"
+    assert t2["ranking_cache_hit"] is True
+    assert isinstance(t2["gate_ranking_fingerprint_ms"], float)
+    assert t3["ranking_cache_state"] == "not_applicable"
+    assert t3["ranking_cache_hit"] is None
+    assert t3["gate_ranking_fingerprint_ms"] is None
+
+    events = _parse_schedule_log_events(captured_err)
+    assert len(events) == 3
+    assert [e["outcome"] for e in events] == ["ok", "ok", "ok"]
+    assert [e["ranking_cache_state"] for e in events] == ["miss", "hit", "not_applicable"]
+    expected_rules = [
+        (MONTHLY, "tw_monthly_revenue", 1),
+        (QUARTERLY, "tw_financial_statement", 1),
+        ("tw-finmind-valuation", "tw_valuation_bwibbu", 1),
+    ]
+    for event, response_timing, (exp_cid, exp_ds, exp_jobs) in zip(
+        events, (t1, t2, t3), expected_rules, strict=True
+    ):
+        assert required_keys.issubset(event.keys())
+        assert event["fanout_rules_ms"] == response_timing["fanout_rules_ms"]
+        assert len(event["fanout_rules_ms"]) == 1
+        rule_entry = event["fanout_rules_ms"][0]
+        assert rule_entry["connector_id"] == exp_cid
+        assert rule_entry["dataset"] == exp_ds
+        assert isinstance(rule_entry["elapsed_ms"], (int, float))
+        assert rule_entry["elapsed_ms"] >= 0.0
+        assert rule_entry["job_count"] == exp_jobs
+
+
+def test_schedule_three_fundamentals_profiles_scoped_watermarks_and_cache_hit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    valuation_cid = "tw-finmind-valuation"
+    val_adapter = FinMindTaiwanFundamentalsAdapter(
+        connector_id=valuation_cid,
+        max_records=500,
+        connector_metadata={
+            "definition_id": valuation_cid,
+            "refresh_profile": TW_CHIP_REFRESH_PROFILES[valuation_cid],
+        },
+    )
+    val_connector = val_adapter.connector()
+    val_fetch_raw = dict(val_adapter.fetch_config())
+    val_fetch_cfg = {
+        **{k: val_fetch_raw[k] for k in ("mode", "adapter", "adapter_config", "next_watermark") if k in val_fetch_raw},
+        "request": {"dataset": "tw_valuation_bwibbu", "symbols": list(ACTIVE_INPUT)},
+        "max_records": 500,
+    }
+    rt.manager.register_connector(val_connector)
+    rt.connector_store.upsert_config(val_connector, val_fetch_cfg)
+    rt.schedule_config_store.upsert_schedule(valuation_cid, interval_seconds=86400, enabled=True)
+
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+    wm_calls: list[str] = []
+    real_get_watermark = rt.store.get_watermark
+
+    def _recording_get_watermark(connector_id: str):
+        wm_calls.append(connector_id)
+        return real_get_watermark(connector_id)
+
+    monkeypatch.setattr(rt.store, "get_watermark", _recording_get_watermark)
+    real_build_boundary = gmd.build_market_boundary
+    boundary_calls = {"n": 0}
+
+    def _counting_boundary(*args: Any, **kwargs: Any):
+        boundary_calls["n"] += 1
+        return real_build_boundary(*args, **kwargs)
+
+    # Empty request rules with ?connector_id=... proves server-side filtering against DEFAULT_SOURCE_UPDATE_RULES.
+    def _query_payload() -> dict[str, Any]:
+        return {
+            "members": [
+                {
+                    "symbol": sym,
+                    "tier": "core_universe",
+                    "market": "TW",
+                    "reason": "paper_active",
+                    "metadata": {"mode": "paper", "status": "active"},
+                }
+                for sym in ACTIVE_INPUT
+            ],
+            "rules": [],
+            "run_date": RUN_DATE,
+            "enqueue": True,
+        }
+
+    capsys.readouterr()
+    try:
+        with patch.object(gmd, "build_market_boundary", side_effect=_counting_boundary):
+            r_m = client.post(
+                f"/api/source-ingest/active-universe/schedule?connector_id={MONTHLY}",
+                json=_query_payload(),
+                headers=headers,
+            )
+            wm_after_m = list(wm_calls)
+            wm_calls.clear()
+
+            r_q = client.post(
+                f"/api/source-ingest/active-universe/schedule?connector_id={QUARTERLY}",
+                json=_query_payload(),
+                headers=headers,
+            )
+            wm_after_q = list(wm_calls)
+            wm_calls.clear()
+
+            r_v = client.post(
+                f"/api/source-ingest/active-universe/schedule?connector_id={valuation_cid}",
+                json=_query_payload(),
+                headers=headers,
+            )
+            wm_after_v = list(wm_calls)
+    finally:
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    captured_err = capsys.readouterr().err
+    assert r_m.status_code == 200, r_m.text
+    assert r_q.status_code == 200, r_q.text
+    assert r_v.status_code == 200, r_v.text
+    assert boundary_calls["n"] == 1
+    assert wm_after_m == [MONTHLY]
+    assert wm_after_q == [QUARTERLY]
+    assert wm_after_v == []
+
+    b_m, b_q, b_v = r_m.json(), r_q.json(), r_v.json()
+    assert b_m["enqueue_status"] == "enqueued"
+    assert b_q["enqueue_status"] == "enqueued"
+    assert b_v["enqueue_status"] == "enqueued"
+    assert [(j["connector_id"], j["dataset"]) for j in b_m["jobs"]] == [(MONTHLY, "tw_monthly_revenue")]
+    assert [(j["connector_id"], j["dataset"]) for j in b_q["jobs"]] == [(QUARTERLY, "tw_financial_statement")]
+    assert [(j["connector_id"], j["dataset"]) for j in b_v["jobs"]] == [(valuation_cid, "tw_valuation_bwibbu")]
+    assert len(b_m["enqueued"]) == len(b_q["enqueued"]) == len(b_v["enqueued"]) == 1
+    assert b_m["jobs"][0]["gate_coverage"]["status"] == "ok"
+    assert b_q["jobs"][0]["gate_coverage"]["status"] == "ok"
+    assert "gate_coverage" not in b_v["jobs"][0]
+    assert b_m["phase_timing"]["ranking_cache_state"] == "miss"
+    assert b_q["phase_timing"]["ranking_cache_state"] == "hit"
+    assert b_q["phase_timing"]["ranking_cache_hit"] is True
+    assert b_v["phase_timing"]["ranking_cache_state"] == "not_applicable"
+    assert len(b_m["phase_timing"]["fanout_rules_ms"]) == 1
+    assert len(b_q["phase_timing"]["fanout_rules_ms"]) == 1
+    assert len(b_v["phase_timing"]["fanout_rules_ms"]) == 1
+    assert len(rt.store.list_frontier()) == 3
+
+    events = _parse_schedule_log_events(captured_err)
+    assert len(events) == 3
+    assert all(e["outcome"] == "ok" and e["rule_count"] == 1 for e in events)
+    for event, (exp_cid, exp_ds) in zip(
+        events,
+        [
+            (MONTHLY, "tw_monthly_revenue"),
+            (QUARTERLY, "tw_financial_statement"),
+            (valuation_cid, "tw_valuation_bwibbu"),
+        ],
+        strict=True,
+    ):
+        assert len(event["fanout_rules_ms"]) == 1
+        assert event["fanout_rules_ms"][0]["connector_id"] == exp_cid
+        assert event["fanout_rules_ms"][0]["dataset"] == exp_ds
+        assert isinstance(event["fanout_rules_ms"][0]["elapsed_ms"], (int, float))
+        assert event["fanout_rules_ms"][0]["elapsed_ms"] >= 0.0
+
+
+class _RecordingLock:
+    """Thread-lock wrapper that records acquire(timeout=...) arguments."""
+
+    def __init__(self, inner: threading.RLock) -> None:
+        self._inner = inner
+        self.acquire_calls: list[tuple[bool, float]] = []
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.acquire_calls.append((blocking, timeout))
+        return self._inner.acquire(blocking=blocking, timeout=timeout)
+
+    def release(self) -> None:
+        self._inner.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def test_schedule_enqueues_without_waiting_when_source_execution_lock_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    from services.source_ingestion.routers import catalog_controller
+
+    # Structural budget invariants: 20 s total budget leaves 10 s under the 30 s caller timeout.
+    assert catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS == 20.0
+    assert (
+        0.0
+        < catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS
+        < catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS
+    )
+    assert (
+        au.FINMIND_GATE_UNIVERSE_RANKING_TIMEOUT_SECONDS
+        + catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS
+        <= catalog_controller.ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS
+    )
+
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    valuation_cid = "tw-finmind-valuation"
+    val_adapter = FinMindTaiwanFundamentalsAdapter(
+        connector_id=valuation_cid,
+        max_records=500,
+        connector_metadata={
+            "definition_id": valuation_cid,
+            "refresh_profile": TW_CHIP_REFRESH_PROFILES[valuation_cid],
+        },
+    )
+    val_connector = val_adapter.connector()
+    val_fetch_raw = dict(val_adapter.fetch_config())
+    val_fetch_cfg = {
+        **{k: val_fetch_raw[k] for k in ("mode", "adapter", "adapter_config", "next_watermark") if k in val_fetch_raw},
+        "request": {"dataset": "tw_valuation_bwibbu", "symbols": list(ACTIVE_INPUT)},
+        "max_records": 500,
+    }
+    rt.manager.register_connector(val_connector)
+    rt.connector_store.upsert_config(val_connector, val_fetch_cfg)
+    rt.schedule_config_store.upsert_schedule(valuation_cid, interval_seconds=86400, enabled=True)
+
+    raw_exec_lock = rt.source_execution_lock
+    recorded_exec_lock = _RecordingLock(raw_exec_lock)
+    rt.source_execution_lock = recorded_exec_lock  # type: ignore[assignment]
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def _hold_execution_lock() -> None:
+        raw_exec_lock.acquire()
+        try:
+            held.set()
+            release.wait(timeout=10.0)
+        finally:
+            raw_exec_lock.release()
+
+    holder = threading.Thread(target=_hold_execution_lock, daemon=True)
+    holder.start()
+    assert held.wait(timeout=5.0)
+    try:
+        r_monthly = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        r_quarterly = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(QUARTERLY, "tw_financial_statement", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        r_valuation = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(valuation_cid, "tw_valuation_bwibbu", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        r_monthly_dup = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        # All requests returned while holder still owns source_execution_lock.
+        assert not release.is_set()
+        assert holder.is_alive()
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    expected_cache_states = [
+        (r_monthly, "miss"),
+        (r_quarterly, "hit"),
+        (r_valuation, "not_applicable"),
+        (r_monthly_dup, "hit"),
+    ]
+    for resp, cache_state in expected_cache_states:
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["enqueue_status"] == "enqueued"
+        assert len(body["enqueued"]) == 1
+        assert body["phase_timing"]["lock_timed_out"] is False
+        assert body["phase_timing"]["source_execution_lock_wait_ms"] == 0.0
+        assert body["phase_timing"]["ranking_cache_state"] == cache_state
+
+    assert recorded_exec_lock.acquire_calls == []
+    assert r_monthly_dup.json()["enqueued"][0]["frontier_id"] == r_monthly.json()["enqueued"][0]["frontier_id"]
+    queued = rt.store.list_frontier(status="queued")
+    assert len(queued) == 3
+
+    claimed = rt.store.claim_due_frontier(limit=10)
+    assert len(claimed) == 3
+    assert {item.connector_id for item in claimed} == {MONTHLY, QUARTERLY, valuation_cid}
+
+
+def test_schedule_waits_past_2s_for_authoritative_reconcile_lock_within_budget_and_enqueues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    held = threading.Event()
+    wait_started = threading.Event()
+    released = threading.Event()
+    stop_early = threading.Event()
+    raw_reconcile_lock = rt.authoritative_reconcile_lock
+
+    class _SignalOnAcquireLock(_RecordingLock):
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            wait_started.set()
+            return super().acquire(blocking=blocking, timeout=timeout)
+
+    rt.authoritative_reconcile_lock = _SignalOnAcquireLock(raw_reconcile_lock)  # type: ignore[assignment]
+
+    def _hold_reconcile_lock_briefly() -> None:
+        raw_reconcile_lock.acquire()
+        try:
+            held.set()
+            # Start the 2.2 s hold only once the handler enters acquire(), so ranking
+            # time cannot shorten the measured lock wait below 2 s.
+            wait_started.wait(timeout=10.0)
+            stop_early.wait(timeout=2.2)
+        finally:
+            raw_reconcile_lock.release()
+            released.set()
+
+    holder = threading.Thread(target=_hold_reconcile_lock_briefly, daemon=True)
+    holder.start()
+    assert held.wait(timeout=5.0)
+    try:
+        resp = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+    finally:
+        stop_early.set()
+        holder.join(timeout=5.0)
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    assert released.is_set()
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["enqueue_status"] == "enqueued"
+    assert len(body["enqueued"]) == 1
+    assert body["phase_timing"]["lock_timed_out"] is False
+    assert body["phase_timing"]["timed_out_lock"] is None
+    assert body["phase_timing"]["authoritative_reconcile_lock_wait_ms"] >= 2000.0
+    assert body["phase_timing"]["lock_timeout_seconds"] > 2.0
+    assert len(rt.store.list_frontier()) == 1
+
+
+def test_schedule_bounded_when_authoritative_reconcile_lock_held_past_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from services.source_ingestion.routers import catalog_controller
+
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    raw_reconcile_lock = rt.authoritative_reconcile_lock
+    recorded_reconcile_lock = _RecordingLock(raw_reconcile_lock)
+    rt.authoritative_reconcile_lock = recorded_reconcile_lock  # type: ignore[assignment]
+    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS", 0.25)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def _hold_reconcile_lock() -> None:
+        raw_reconcile_lock.acquire()
+        try:
+            held.set()
+            release.wait(timeout=10.0)
+        finally:
+            raw_reconcile_lock.release()
+
+    holder = threading.Thread(target=_hold_reconcile_lock, daemon=True)
+    holder.start()
+    assert held.wait(timeout=5.0)
+    capsys.readouterr()
+    try:
+        resp = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+            headers=headers,
+        )
+        assert not release.is_set()
+        assert holder.is_alive()
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+        clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+    captured_err = capsys.readouterr().err
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body["enqueue_status"] == "lock_timeout"
+    assert body["detail"]["code"] == "active_universe_schedule_lock_timeout"
+    assert body["detail"]["lock"] == "authoritative_reconcile_lock"
+    assert body["lock_timeout"]["lock"] == "authoritative_reconcile_lock"
+    assert body["enqueued"] == []
+    assert body["phase_timing"]["lock_timed_out"] is True
+    assert body["phase_timing"]["timed_out_lock"] == "authoritative_reconcile_lock"
+    assert body["phase_timing"]["lock_timeout_seconds"] <= 0.25
+    assert rt.store.list_frontier() == []
+    assert recorded_reconcile_lock.acquire_calls
+    blocking, timeout = recorded_reconcile_lock.acquire_calls[0]
+    assert blocking is True
+    assert 0.0 <= timeout <= 0.25
+    events = _parse_schedule_log_events(captured_err)
+    assert len(events) == 1
+    event = events[0]
+    assert event["outcome"] == "lock_timeout"
+    assert event["lock_timed_out"] is True
+    assert event["timed_out_lock"] == "authoritative_reconcile_lock"
+    assert event["enqueued_count"] == 0
+    assert len(event["fanout_rules_ms"]) == 1
+    assert event["fanout_rules_ms"][0]["connector_id"] == MONTHLY
+    assert event["fanout_rules_ms"][0]["dataset"] == "tw_monthly_revenue"
+
+
+def test_schedule_clamps_lock_wait_to_remaining_budget_and_no_partial_enqueue_on_auth_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from services.source_ingestion.routers import catalog_controller
+
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+
+    # Mark only the SECOND connector (QUARTERLY) as controller-owned so an unauthenticated
+    # multi-job request must reject with 401 before enqueuing the FIRST connector (MONTHLY).
+    q_cfg = rt.connector_store.get_config(QUARTERLY)
+    assert q_cfg is not None
+    managed_q = replace(
+        q_cfg.connector,
+        metadata={
+            **dict(q_cfg.connector.metadata),
+            "persona_source_reconciliation": {"managed_by": "persona_source_provisioning_reconciler"},
+        },
+    )
+    rt.connector_store.upsert_config(managed_q, q_cfg.fetch)
+
+    # 1. Verify ranking budget reserves lock headroom and lock timeout clamps to remaining handler budget.
+    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_BUDGET_SECONDS", 1.0)
+    monkeypatch.setattr(catalog_controller, "ACTIVE_UNIVERSE_SCHEDULE_MIN_LOCK_RESERVE_SECONDS", 0.4)
+    seen_ranking_timeouts: list[float | None] = []
+    real_fanout = catalog_controller.build_active_universe_job_fanout
+
+    def _spy_fanout(*args: Any, **kwargs: Any):
+        seen_ranking_timeouts.append(kwargs.get("ranking_timeout_seconds"))
+        return real_fanout(*args, **kwargs)
+
+    monkeypatch.setattr(catalog_controller, "build_active_universe_job_fanout", _spy_fanout)
+
+    # 2. Multi-job request where the second connector is controller-owned without auth must enqueue ZERO jobs.
+    capsys.readouterr()
+    r_unauth = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={
+            "members": [
+                {"symbol": sym, "tier": "core_universe", "market": "TW", "reason": "paper_active"}
+                for sym in ACTIVE_INPUT
+            ],
+            "rules": [
+                next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == MONTHLY).to_dict(),
+                next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == QUARTERLY).to_dict(),
+            ],
+            "run_date": RUN_DATE,
+            "enqueue": True,
+        },
+    )
+    captured_err = capsys.readouterr().err
+    clear_finmind_gate_universe_cache(wait_seconds=5.0)
+    assert r_unauth.status_code == 401
+    assert rt.store.list_frontier() == []
+    assert seen_ranking_timeouts
+    assert seen_ranking_timeouts[0] is not None
+    # lock_reserve = min(0.4, 1.0 * 0.25) = 0.25 -> ranking budget <= 0.75
+    assert 0.0 < seen_ranking_timeouts[0] <= 0.75
+    events = _parse_schedule_log_events(captured_err)
+    assert len(events) == 1
+    assert events[0]["outcome"] == "error"
+    assert events[0]["rule_count"] == 2
+    assert [(r["connector_id"], r["dataset"]) for r in events[0]["fanout_rules_ms"]] == [
+        (MONTHLY, "tw_monthly_revenue"),
+        (QUARTERLY, "tw_financial_statement"),
+    ]
+
+
+def test_schedule_phase_timing_log_reaches_stderr_under_default_uvicorn_logging(
+    tmp_path: Path,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    store_root = settled_universe_fixture["store_root"]
+    data_dir = tmp_path / "data"
+    env = {
+        **os.environ,
+        "SOURCE_INGEST_STARTUP_STAGE_LOG": "0",
+        "SOURCE_INGEST_DATA_DIR": str(data_dir),
+        "SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT": str(store_root),
+        "FINMIND_API_TOKEN": "test-token",
+    }
+    script = f"""
+import logging
+import logging.config
+import uvicorn.config
+from fastapi.testclient import TestClient
+
+logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)
+
+import services.source_ingestion.main as svc_main
+import services.source_ingestion.routers.catalog_controller as cc
+from services.source_ingestion.active_universe import DEFAULT_SOURCE_UPDATE_RULES
+from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
+from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanFundamentalsAdapter
+
+assert logging.getLogger().handlers == []
+cc_logger = logging.getLogger(cc.__name__)
+assert cc_logger.getEffectiveLevel() == logging.WARNING
+assert cc_logger.isEnabledFor(logging.INFO) is False
+
+rt = svc_main.runtime
+active = {list(ACTIVE_INPUT)!r}
+try:
+    for cid, ds in (({MONTHLY!r}, "tw_monthly_revenue"), ({QUARTERLY!r}, "tw_financial_statement")):
+        adapter = FinMindTaiwanFundamentalsAdapter(
+            connector_id=cid,
+            max_records=500,
+            connector_metadata={{"definition_id": cid, "refresh_profile": TW_CHIP_REFRESH_PROFILES[cid]}},
+        )
+        connector = adapter.connector()
+        fetch_raw = dict(adapter.fetch_config())
+        fetch_cfg = {{
+            **{{k: fetch_raw[k] for k in ("mode", "adapter", "adapter_config", "next_watermark") if k in fetch_raw}},
+            "request": {{"dataset": ds, "symbols": active}},
+            "max_records": 500,
+        }}
+        rt.manager.register_connector(connector)
+        rt.connector_store.upsert_config(connector, fetch_cfg)
+        rt.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+
+    client = TestClient(svc_main.app)
+    headers = {{"Authorization": f"Bearer {{rt.controller_token}}"}}
+    members = [
+        {{
+            "symbol": sym,
+            "tier": "core_universe",
+            "market": "TW",
+            "reason": "paper_active",
+            "metadata": {{"mode": "paper", "status": "active"}},
+        }}
+        for sym in active
+    ]
+    for cid, ds in (({MONTHLY!r}, "tw_monthly_revenue"), ({QUARTERLY!r}, "tw_financial_statement")):
+        rule = next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == cid and r.dataset == ds)
+        resp = client.post(
+            "/api/source-ingest/active-universe/schedule",
+            json={{
+                "members": members,
+                "rules": [rule.to_dict()],
+                "run_date": {RUN_DATE!r},
+                "enqueue": True,
+            }},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+finally:
+    rt.snapshot_universe.stop_background_sweeps()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"subprocess failed\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    events = _parse_schedule_log_events(proc.stderr)
+    assert len(events) == 2
+
+    ev_m, ev_q = events
+    assert ev_m["outcome"] == "ok"
+    assert ev_m["ranking_cache_state"] == "miss"
+    assert ev_m["enqueued_count"] == 1
+    for key in ("watermarks_ms", "fanout_ms", "lock_wait_ms", "enqueue_ms"):
+        assert isinstance(ev_m[key], (int, float))
+        assert ev_m[key] >= 0.0
+    assert len(ev_m["fanout_rules_ms"]) == 1
+    assert ev_m["fanout_rules_ms"][0]["connector_id"] == MONTHLY
+    assert ev_m["fanout_rules_ms"][0]["dataset"] == "tw_monthly_revenue"
+    assert isinstance(ev_m["fanout_rules_ms"][0]["elapsed_ms"], (int, float))
+    assert ev_m["fanout_rules_ms"][0]["elapsed_ms"] >= 0.0
+    assert ev_m["fanout_rules_ms"][0]["job_count"] == 1
+
+    assert ev_q["outcome"] == "ok"
+    assert ev_q["ranking_cache_state"] == "hit"
+    assert ev_q["enqueued_count"] == 1
+    assert len(ev_q["fanout_rules_ms"]) == 1
+    assert ev_q["fanout_rules_ms"][0]["connector_id"] == QUARTERLY
+    assert ev_q["fanout_rules_ms"][0]["dataset"] == "tw_financial_statement"
+    assert isinstance(ev_q["fanout_rules_ms"][0]["elapsed_ms"], (int, float))
+    assert ev_q["fanout_rules_ms"][0]["elapsed_ms"] >= 0.0
+    assert ev_q["fanout_rules_ms"][0]["job_count"] == 1
