@@ -281,13 +281,17 @@ class MarketDataStorageManifest:
     skipped_not_listed_count: int = 0
     unchanged_company_profile_venues: tuple[str, ...] = ()
     skipped_unchanged_fundamentals_count: int = 0
+    # Keyed partitions of this run refused by their section 6A day budget (dual mode: the run files were written).
+    keyed_rejections: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         unchanged = {"unchanged_company_profile_venues": list(self.unchanged_company_profile_venues)} \
             if self.unchanged_company_profile_venues else {}
         skipped_fund = {"skipped_unchanged_fundamentals_count": self.skipped_unchanged_fundamentals_count} \
             if self.skipped_unchanged_fundamentals_count else {}
+        refused = {"keyed_rejections": [dict(r) for r in self.keyed_rejections]} if self.keyed_rejections else {}
         return {
+            **refused,  # top level: a receipt compacts the ref lists and replaces no other key
             "schema_version": self.schema_version,
             "ingest_run_id": self.ingest_run_id,
             "created_at": self.created_at,
@@ -877,10 +881,12 @@ class MarketDataStorageWriter:
         *,
         ingest_run_id: str,
         fail_closed: bool = False,
+        rejections: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Write one declared 6A dataset through the keyed partition writer. In dual mode a failure is
-        recorded in ``keyed_errors`` and does not fail the run; in keyed_only or fail_closed mode it raises."""
-        from .daily_bars_store import keyed_dataset_store
+        recorded in ``keyed_errors`` and does not fail the run; in keyed_only or fail_closed mode it raises.
+        A day budget refusal that does not raise is also appended to ``rejections`` (this run's readback)."""
+        from .daily_bars_store import DailyBudgetError, keyed_dataset_store
 
         store = keyed_dataset_store(self.root, dataset)
         if store is None:
@@ -892,6 +898,8 @@ class MarketDataStorageWriter:
             if fail_closed or keyed_datasets_write_mode() == "keyed_only":
                 raise
             self.keyed_errors[dataset] = f"{type(exc).__name__}: {exc}"[:300]
+            if rejections is not None and isinstance(exc, DailyBudgetError):
+                rejections.append(exc.rejection())
             return None
         self.keyed_counters["partitions_written"] += len(out["partitions_written"])
         self.keyed_counters["partitions_unchanged"] += len(out["partitions_unchanged"])
@@ -1021,6 +1029,7 @@ class MarketDataStorageWriter:
             raw_refs: list[dict[str, Any]] = []
             normalized_refs: list[dict[str, Any]] = []
             feature_refs: list[dict[str, Any]] = []
+            keyed_rejections: list[dict[str, Any]] = []
             source = _slug(connector.connector_id)
             has_corporate_action = any(
                 _slug(dataset) in CORPORATE_ACTION_RUN_FILE_DATASETS for dataset, _ in grouped
@@ -1074,7 +1083,8 @@ class MarketDataStorageWriter:
                     continue  # daily_bars (dual write below) is the only store of this dataset
 
                 if keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
-                    self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id)
+                    self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id,
+                                      rejections=keyed_rejections)
                     if keyed_mode == "keyed_only":
                         continue  # the keyed store is the only store of this dataset
                 raw_policy = _raw_storage_policy(dataset_records, connector, dataset)
@@ -1185,6 +1195,7 @@ class MarketDataStorageWriter:
             skipped_not_listed_count=skipped_not_listed,
             unchanged_company_profile_venues=unchanged_venues,
             skipped_unchanged_fundamentals_count=skipped_fundamentals,
+            keyed_rejections=tuple(keyed_rejections),
         )
 
 

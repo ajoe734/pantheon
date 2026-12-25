@@ -11,11 +11,17 @@ file/row counts, input and projected keyed bytes, elapsed run time, and every da
 duplicate copies of the same key disagree in substantive content. Pass ``--apply`` (requires
 operator approval on hosted) to write the keyed partitions and per-date summaries through
 ``KeyedDatasetStore``. Never deletes any existing run files.
+
+MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225: ``--datasets tw_institutional_flow tw_margin_short_balance``
+(not in the default set) rebuilds the partitions from ``--since`` (default 2026-12-22) onward. The report
+gives, per date, rows by connector and the projected bytes of the merge with the stored partition against
+the day budget. A refused date is listed and the other dates are still applied.
 """
 from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
 import sys
 import time
@@ -31,6 +37,9 @@ DEFAULT_DATASETS: tuple[str, ...] = (
     "tw_trading_holidays",
     "tw_market_status_capture",
 )
+OFFICIAL_CHIP_DATASETS: tuple[str, ...] = ("tw_institutional_flow", "tw_margin_short_balance")
+# First date written under the current key (symbol.before.market); older partitions are left alone.
+OFFICIAL_CHIP_SINCE = "2026-12-22"
 SCHEMA_VERSION = "backfill_keyed_aux_datasets.v1"
 _MAX_SAMPLE_FILES_PER_KEY = 4
 
@@ -105,16 +114,64 @@ def _scan_run_files(root: Path, dataset: str) -> list[tuple[str, int, str, int, 
     return entries
 
 
+def _part_size(items: Mapping[tuple[str, ...], Mapping[str, Any]], generation: int) -> int:
+    """Bytes ``KeyedDatasetStore`` would publish for these items (same lines, same gzip header)."""
+    from services.source_ingestion.daily_bars_store import _canonical
+
+    out = io.BytesIO()
+    with gzip.GzipFile(filename=f"part-g{generation}.jsonl.gz.tmp", fileobj=out, mode="wb", mtime=0) as gz:
+        for key in sorted(items):
+            gz.write((_canonical({k: v for k, v in items[key].items() if k != "_hash"}) + "\n").encode("utf-8"))
+    return len(out.getvalue())
+
+
+def _project_partition(store: Any, part: str, incoming: Mapping[tuple[str, ...], Mapping[str, Any]]) -> dict[str, Any]:
+    """Read-only projection of one date: what ``--apply`` would publish, against the day budget."""
+    decl = store.declaration
+    manifest = store.read_manifest(part)
+    preserved = manifest is not None and manifest.get("key_version") != decl.key_version
+    merged = store.read_partition(manifest) if manifest is not None and not preserved else {}
+    changed = manifest is None
+    for key, item in incoming.items():
+        old = merged.get(key)
+        if old is None or old["_hash"] != item["_hash"]:
+            merged[key] = item
+            changed = True
+    by_connector: dict[str, int] = {}
+    for item in incoming.values():
+        connector = str(item.get("connector_id") or "")
+        by_connector[connector] = by_connector.get(connector, 0) + 1
+    if preserved:
+        size = int(manifest.get("bytes") or 0)
+    else:
+        size = _part_size(merged, int((manifest or {}).get("generation", 0)) + 1) if changed else int(manifest["bytes"])
+    return {
+        "date": part,
+        "rows_by_connector": dict(sorted(by_connector.items())),
+        "normalized_rows": len(incoming),
+        "stored_rows": int((manifest or {}).get("row_count", 0)),
+        "projected_rows": int(manifest.get("row_count", 0)) if preserved else len(merged),
+        "stored_rows_not_in_run_files": 0 if preserved else len(set(merged) - set(incoming)),
+        "projected_bytes": size,
+        "day_budget_bytes": decl.day_budget_bytes,
+        "over_budget": decl.day_budget_bytes is not None and size > decl.day_budget_bytes,
+        "preserved_other_key_version": preserved,
+    }
+
+
 def backfill_dataset(
     root: Path,
     dataset: str,
     *,
     apply: bool = False,
+    since: str | None = None,
 ) -> dict[str, Any]:
     """Scan existing run files for one dataset, detect disagreements, and dry-run or apply keyed backfill."""
     from services.source_ingestion.daily_bars_store import (
         KEYED_DATASETS,
         KEYED_SCHEMA_VERSION,
+        SURVIVORSHIP_AUX_KEYED_DATASETS,
+        DailyBudgetError,
         KeyedDatasetStore,
         _canonical,
         _sha,
@@ -130,7 +187,11 @@ def backfill_dataset(
     store = KeyedDatasetStore(root, decl)
     started = time.perf_counter()
 
+    chips = dataset in OFFICIAL_CHIP_DATASETS
+    since = (since or OFFICIAL_CHIP_SINCE) if chips else None
     files = _scan_run_files(root, dataset)
+    if since:
+        files = [item for item in files if item[0] >= since]
     run_files_scanned = len(files)
     run_files_bytes = sum(item[3] for item in files)
     rows_read = 0
@@ -168,6 +229,8 @@ def backfill_dataset(
                 rows_skipped_no_key += 1
                 continue
             key, partition = keyed
+            if since and partition < since:
+                continue
             h = store.content_hash(compact)
             by_part.setdefault(partition, {})[key] = {"_hash": h, **compact}
             bucket = seen_hashes.setdefault((partition, key), {})
@@ -217,8 +280,36 @@ def backfill_dataset(
     partitions_unchanged = 0
     verified_partitions = 0
     verification_failures: list[dict[str, Any]] = []
+    # Projected before any write, so both modes report the same per-date figures.
+    dates = [_project_partition(store, part, by_part[part]) for part in sorted(by_part)] if chips else []
 
-    if apply:
+    if apply and chips:
+        # One write per date: a refused date must not stop the dates after it.
+        for part in sorted(by_part):
+            records = [{k: v for k, v in item.items() if k != "_hash"}
+                       for _key, item in sorted(by_part[part].items())]
+            try:
+                write_out = store.write_records(records, ingest_run_id="backfill-keyed-aux-datasets")
+            except DailyBudgetError as exc:
+                over_budget_partitions.append(
+                    {"partition": exc.partition, "bytes": exc.size, "day_budget_bytes": exc.limit})
+                continue
+            partitions_written += len(write_out["partitions_written"])
+            partitions_unchanged += len(write_out["partitions_unchanged"])
+            v = store.verify_partition(part)
+            if v.get("verified"):
+                verified_partitions += 1
+            else:
+                verification_failures.append({"partition": part, "verify": v.get("reason")})
+            manifest = store.read_manifest(part)
+            if manifest is not None:
+                pbytes = int(manifest.get("bytes") or 0)
+                mbytes = store._manifest_path(part).stat().st_size
+                keyed_part_bytes += pbytes
+                keyed_manifest_bytes += mbytes
+                max_day_part_bytes = max(max_day_part_bytes, pbytes)
+                max_day_manifest_bytes = max(max_day_manifest_bytes, mbytes)
+    elif apply:
         all_records = [
             {k: v for k, v in item.items() if k != "_hash"}
             for part in sorted(by_part)
@@ -265,22 +356,30 @@ def backfill_dataset(
                 "files": [{"path": f"date={part}/part-g1.jsonl.gz", "rows": len(merged), "bytes": pbytes}],
                 "content_digest": digest,
             }
-            manifest["survivorship_summary"] = build_keyed_survivorship_summary(
-                dataset, part, manifest, merged.values(),
-            )
+            if dataset in SURVIVORSHIP_AUX_KEYED_DATASETS:
+                manifest["survivorship_summary"] = build_keyed_survivorship_summary(
+                    dataset, part, manifest, merged.values(),
+                )
             mbytes = len(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
             keyed_part_bytes += pbytes
             keyed_manifest_bytes += mbytes
             max_day_part_bytes = max(max_day_part_bytes, pbytes)
             max_day_manifest_bytes = max(max_day_manifest_bytes, mbytes)
-            if decl.day_budget_bytes is not None and pbytes > decl.day_budget_bytes:
+            if not chips and decl.day_budget_bytes is not None and pbytes > decl.day_budget_bytes:
                 over_budget_partitions.append(
                     {"partition": part, "bytes": pbytes, "day_budget_bytes": decl.day_budget_bytes}
                 )
 
+    if chips and not apply:
+        over_budget_partitions = [
+            {"partition": d["date"], "bytes": d["projected_bytes"], "day_budget_bytes": d["day_budget_bytes"]}
+            for d in dates if d["over_budget"]
+        ]
+
     elapsed_seconds = round(time.perf_counter() - started, 4)
     return {
         "dataset": dataset,
+        **({"since": since, "dates": dates} if chips else {}),
         "run_files_scanned": run_files_scanned,
         "run_files_bytes": run_files_bytes,
         "rows_read": rows_read,
@@ -311,10 +410,11 @@ def backfill_store(
     *,
     datasets: Sequence[str] = DEFAULT_DATASETS,
     apply: bool = False,
+    since: str | None = None,
 ) -> dict[str, Any]:
     root_path = Path(root).resolve()
     started = time.perf_counter()
-    results = {ds: backfill_dataset(root_path, ds, apply=apply) for ds in datasets}
+    results = {ds: backfill_dataset(root_path, ds, apply=apply, since=since) for ds in datasets}
     elapsed_seconds = round(time.perf_counter() - started, 4)
     totals = {
         "run_files_scanned": sum(r["run_files_scanned"] for r in results.values()),
@@ -353,12 +453,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--datasets",
         nargs="+",
         default=list(DEFAULT_DATASETS),
-        choices=list(DEFAULT_DATASETS),
-        help="Subset of auxiliary datasets to process (default: all three)",
+        choices=[*DEFAULT_DATASETS, *OFFICIAL_CHIP_DATASETS],
+        help="Datasets to process (default: the three auxiliary datasets)",
+    )
+    parser.add_argument(
+        "--since",
+        help=f"First date of the flow and margin datasets (default {OFFICIAL_CHIP_SINCE}; ignored by the others)",
     )
     parser.add_argument("--output", type=Path, help="Optional JSON report output path")
     args = parser.parse_args(argv)
-    report = backfill_store(args.root, datasets=tuple(args.datasets), apply=bool(args.apply))
+    report = backfill_store(args.root, datasets=tuple(args.datasets), apply=bool(args.apply), since=args.since)
     text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
