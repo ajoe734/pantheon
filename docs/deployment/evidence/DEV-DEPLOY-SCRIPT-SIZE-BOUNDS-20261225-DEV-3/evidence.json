@@ -3,7 +3,7 @@
   "task_id": "DEV-DEPLOY-SCRIPT-SIZE-BOUNDS-20261225-DEV-3",
   "owner": "Claude2",
   "reviewer": "Antigravity2",
-  "base_dev_sha": "0d5bcbc718a882203add104c45d434add3fafd89",
+  "base_dev_sha": "c32aaee418080d6884ed39d8afca68ff0b8a0bef",
   "scope": "functional only; no VM, SSH or hosted access; no hosted write",
   "manifest_sync_required": false,
   "origin_task": {
@@ -16,12 +16,12 @@
     "scripts/test_deploy_script_size_bounds.py: the #9280 two-bound headroom test as its own file, using dev's RESTORE_FUNCTION_CAPS; temporary padded copies show each of the four bounds passes at 8192 B left and fails at 8191 B; differing transport limits fail.",
     "branch-ci.yml: Smoke acceptance step 'Deploy script size bounds gate' on every non-docs-only change."
   ],
-  "not_changed": "No limit, cap or bytes sent to the VM; scripts/test_deploy_nonprod_vm.py (#9311 is changing it) and its whole-file MAX_DEPLOY_SCRIPT_BYTES check are untouched.",
+  "not_changed": "No limit, cap or bytes sent to the VM; scripts/test_deploy_nonprod_vm.py (changed by #9311, merged during this task and included in the base) is not edited here.",
   "headroom_on_base": {
     "memory_llm_bridge_env": {"bytes": 1265, "limit": 24576, "left": 23311},
     "with_dev_bff_runtime_env": {"bytes": 7822, "limit": 24576, "left": 16754},
     "run_dev_artifact_driver": {"bytes": 9345, "limit": 24576, "left": 15231},
-    "transport_with_prefix_allowance": {"bytes": 479530, "limit": 524288, "left": 44758}
+    "transport_with_prefix_allowance": {"bytes": 483129, "limit": 524288, "left": 41159}
   },
   "prefix_allowance_basis": {
     "allowance_bytes": 49152,
@@ -38,5 +38,8 @@
     "ci_contract": "pytest -q test_ci_test_inventory.py test_branch_ci_gate_selection.py test_ci_worker_sandbox_provision.py test_branch_ci_postgres_images.py test_ci_docs_only_change.py test_component_boundary.py (under scripts/): 157 passed, exit 0; ci_test_inventory.py check ok; check_test_wall_clock.py check ok",
     "reader_inventory_guard_advisory": "2 failed, 1 passed. Unaudited readers named: services/research/regime/features.py:487 and services/source_ingestion/connectors/collector_bundle.py:3648; neither file is changed here and the new test file is not named."
   },
+  "residuals": [
+    "scripts/test_deploy_nonprod_vm.py still has the whole-file check MAX_DEPLOY_SCRIPT_BYTES=516096; deploy_nonprod_vm.sh is 515916 B on this base, 180 B left. #9280 replaced that check with the two-bound test; this card may not edit that file, so its removal remains for the origin card or a follow-up."
+  ],
   "hosted_operations": "none"
 }
