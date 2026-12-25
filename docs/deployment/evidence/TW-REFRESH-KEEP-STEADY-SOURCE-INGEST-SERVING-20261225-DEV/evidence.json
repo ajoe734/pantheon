@@ -1,5 +1,5 @@
 {
- "task_id": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+ "task_id": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV",
  "design_written_before_code": true,
  "why_recreated_today": [
   "manage_source_ingest_refresh_runtime runs 'docker compose up' with another environment: PANTHEON_EXTERNAL_EGRESS(_ALLOWED_HOSTS), FINMIND_API_TOKEN and SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS come from the container environment, which only a recreate can change; SOURCE_INGEST_MAX_RECORDS is also cached once in SourceIngestRuntime.__init__ (MAX_RECORDS_PER_JOB); startup also imports credential presence for the FinMind token.",
@@ -35,30 +35,27 @@
    "cadence": "per bounded refresh window",
    "cleanup": "restore, 6 h expiry, container recreate"
   },
-  "outcome_fields": "bounded_runtime.enter_recreates=0, restore_recreates=0 on the normal path (1 only when restore had to recreate); enter_count added"
+  "outcome_fields": "bounded_runtime.enter_recreates=0, restore_recreates=0 on the normal path (1 only when restore had to recreate); enter_count added",
+  "new_containers": 0
  },
  "offline_verification": {
-  "after_merge_of_origin_dev": true,
+  "merged_origin_dev": "790e40e8bb",
   "passed": [
-   "test_dev_tw_market_refresh.py, test_dev_tw_market_refresh_workflow.py, test_dev_finmind_broker_backfill_workflow.py: 386",
-   "test_deploy_nonprod_vm.py with -n 6: 355 passed, 9 failed; the 18 tests matching those names pass when run serially",
-   "storage manifest check and its unit tests"
+   "test_finmind_kbar_release_preflight.py, test_dev_tw_market_refresh.py, test_dev_tw_market_refresh_workflow.py, test_dev_finmind_broker_backfill_workflow.py, test_check_storage_manifest.py with -n 6: 588 passed (after the last merge)",
+   "scripts/check_storage_manifest.py: passed",
+   "test_deploy_nonprod_vm.py with -n 6 (before the last merge, which changed no file it covers): 353 passed, 11 failed, 2 skipped; the 11 passed when run serially"
   ],
-  "failing_out_of_scope": {
-   "scripts/test_finmind_kbar_release_preflight.py": "29 failures caused by this change: they expect source-ingest compose up on enter and restore. Passes on origin/dev."
-  },
-  "failing_on_origin_dev_too": [
-   "test_deploy_nonprod_artifact_restore.py",
-   "test_dev_acceptance_stage.py (1)",
-   "test_issue_dev_paper_principals.py (2)"
-  ],
-  "not_completed": [
-   "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal did not finish inside 10 minutes (store-only test)"
+  "release_preflight_change": "compose_up expectations replaced by posture apply/clear; the helper also asserts the serving source-ingest is never stopped or recreated, egress is exactly the run host and the FinMind token is carried. New case: a failed posture clear force-recreates back to egress deny.",
+  "parallel_failures_on_unchanged_origin_dev": "test_deploy_nonprod_vm.py with -n 6 on an export of origin/dev: 5 failed, 349 passed (same interrupt and steady-check family)",
+  "not_completed_locally": [
+   "services/source_ingestion full suite did not finish inside one bounded batch (2825 tests passed before the limit; the 5 that hit the added 90 s per-test timeout passed when rerun). PR CI is the full run."
   ]
  },
  "residual_findings": [
   "memory.peak and memory held by the serving process are no longer reset by a recreate: the reported peak covers the life of the container, and heap growth of a bounded run stays until the next deploy. Every run on 2026-12-24 reached the 6 GiB limit (oom_killed=false); watch on hosted.",
   "A refresh that runs this script against a source-ingest image without the posture watcher refuses the bounded entry (no recreate) until that image is deployed."
  ],
- "hosted_acceptance": "pending (coordinator reads after deploy)"
+ "hosted_acceptance": "pending (coordinator reads after deploy)",
+ "development_for": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+ "handback": "The original card keeps delivery and hosted acceptance. Its local commit c0ae7de160 is merged unchanged into the -DEV task branch; its evidence file moved to this path. The original branch was not modified."
 }
