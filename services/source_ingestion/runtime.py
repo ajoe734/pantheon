@@ -25,6 +25,7 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from .tw_close_reconcile import COLLECTOR_PRICE_HISTORY_SOURCE_IDS
 
@@ -1223,9 +1224,7 @@ class SourceIngestionRuntime:
         self._cached_freshness_key: Any | None = None
         self._cached_freshness_group: dict[str, Any] | None = None
         self._cached_provider_examples: list[dict[str, Any]] | None = None
-        self._evidence_pg_initialized_repo_id: int | None = None
-        self._evidence_pg_last_append_id: int = 0
-        self._evidence_pg_last_count: int = 0
+        self._latest_record_scan_count = 0
         self._run_winner_records: dict[str, tuple[str, SourceRecord]] = {}
         self._latest_record_cache_key: Any | None = None
         self._latest_record_cache_records: tuple[SourceRecord, ...] = ()
@@ -2862,100 +2861,39 @@ class SourceIngestionRuntime:
                 }
         return None
 
-    def _sync_and_list_source_records(self) -> Sequence[SourceRecord]:
-        from services.knowledge.evidence import InMemoryEvidenceRepository
+    def _pg_source_owner(self) -> Any | None:
+        """The evidence repository when latest records must be chosen from its PostgreSQL table, else None."""
         from .pg_store import PostgresSourceEvidenceRepository
 
         repo = self.evidence_repository
-        cls_method = getattr(type(repo), "list_source_records", None)
         if (
-            "list_source_records" in getattr(repo, "__dict__", {})
-            or not hasattr(repo, "_source_records")
-            or cls_method not in (
-                InMemoryEvidenceRepository.list_source_records,
-                PostgresSourceEvidenceRepository.list_source_records,
-            )
+            getattr(type(repo), "list_source_records", None) is PostgresSourceEvidenceRepository.list_source_records
+            and "list_source_records" not in getattr(repo, "__dict__", {})
         ):
-            return tuple(repo.list_source_records())
+            return repo
+        return None
 
-        if cls_method is PostgresSourceEvidenceRepository.list_source_records and hasattr(repo, "_get_connection"):
-            rel_name = getattr(repo, "table", "")
-            try:
-                with repo._get_connection() as conn:
-                    meta_row = conn.execute(
-                        f"SELECT COALESCE(MAX(append_id), 0), COUNT(*) FROM {rel_name} WHERE record_type = %s",
-                        ("source_record",),
-                    ).fetchone()
-                    if isinstance(meta_row, (tuple, list)) and len(meta_row) >= 2:
-                        max_append_id = int(meta_row[0])
-                        db_count = int(meta_row[1])
-                    elif isinstance(meta_row, Mapping) and len(meta_row) >= 2:
-                        vals = list(meta_row.values())
-                        max_append_id = int(vals[0])
-                        db_count = int(vals[1])
-                    else:
-                        raise ValueError("unexpected metadata row format")
-
-                    by_tenant_count = len(getattr(repo, "_source_records_by_tenant", ()) or ())
-                    if self._evidence_pg_initialized_repo_id != id(repo):
-                        if len(repo._source_records) == db_count or by_tenant_count == db_count:
-                            self._evidence_pg_last_append_id = max_append_id
-                            self._evidence_pg_last_count = db_count
-                            self._evidence_pg_initialized_repo_id = id(repo)
-                        else:
-                            rows = conn.execute(
-                                f"SELECT append_id, payload FROM {rel_name} WHERE record_type = %s ORDER BY append_id ASC",
-                                ("source_record",),
-                            ).fetchall()
-                            for row in rows:
-                                payload = row[1] if isinstance(row, (tuple, list)) else row.get("payload")
-                                if isinstance(payload, str):
-                                    payload = json.loads(payload)
-                                if isinstance(payload, dict):
-                                    rec = SourceRecord.from_dict(payload)
-                                    repo._source_records[rec.source_id] = rec
-                                    if hasattr(repo, "_source_records_by_tenant"):
-                                        repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
-                            self._evidence_pg_last_append_id = max_append_id
-                            self._evidence_pg_last_count = db_count
-                            self._evidence_pg_initialized_repo_id = id(repo)
-                    elif max_append_id > self._evidence_pg_last_append_id:
-                        rows = conn.execute(
-                            f"SELECT append_id, payload FROM {rel_name} WHERE record_type = %s AND append_id > %s ORDER BY append_id ASC",
-                            ("source_record", self._evidence_pg_last_append_id),
-                        ).fetchall()
-                        for row in rows:
-                            payload = row[1] if isinstance(row, (tuple, list)) else row.get("payload")
-                            if isinstance(payload, str):
-                                payload = json.loads(payload)
-                            if isinstance(payload, dict):
-                                rec = SourceRecord.from_dict(payload)
-                                repo._source_records[rec.source_id] = rec
-                                if hasattr(repo, "_source_records_by_tenant"):
-                                    repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
-                        self._evidence_pg_last_append_id = max_append_id
-                        self._evidence_pg_last_count = db_count
-                    elif db_count != self._evidence_pg_last_count:
-                        rows = conn.execute(
-                            f"SELECT append_id, payload FROM {rel_name} WHERE record_type = %s ORDER BY append_id ASC",
-                            ("source_record",),
-                        ).fetchall()
-                        repo._source_records.clear()
-                        for row in rows:
-                            payload = row[1] if isinstance(row, (tuple, list)) else row.get("payload")
-                            if isinstance(payload, str):
-                                payload = json.loads(payload)
-                            if isinstance(payload, dict):
-                                rec = SourceRecord.from_dict(payload)
-                                repo._source_records[rec.source_id] = rec
-                                if hasattr(repo, "_source_records_by_tenant"):
-                                    repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
-                        self._evidence_pg_last_append_id = max_append_id
-                        self._evidence_pg_last_count = db_count
-            except Exception:
-                return tuple(repo.list_source_records())
-
-        return tuple(repo._source_records.values())
+    def _scan_latest_source_records(
+        self, repo: Any, latest_run_by_connector: Mapping[str, str], active_symbols: Iterable[str]
+    ) -> tuple[dict[str, SourceRecord], int]:
+        """Winner per connector and the number of source records, holding one page plus the current winners."""
+        best: dict[str, tuple[tuple[Any, ...], str]] = {}
+        scanned = 0
+        for record_id, source_id, connector_id, created_at, metadata in repo.iter_source_record_rank_rows():
+            scanned += 1
+            # The stripped identity and the raw stored values ``SourceRecord.from_dict`` would hand the rank rule.
+            candidate = SimpleNamespace(
+                source_id=str(source_id or "").strip(),
+                connector_id=str(connector_id or "").strip(),
+                created_at=created_at,
+                metadata=metadata,
+            )
+            cid = candidate.connector_id
+            key = self._source_record_rank_key(candidate, latest_run_by_connector.get(cid, ""), active_symbols)
+            if cid not in best or key > best[cid][0]:
+                best[cid] = (key, record_id)
+        records = repo.get_source_records_by_record_id([record_id for _, record_id in best.values()]) if best else {}
+        return {cid: records[record_id] for cid, (_, record_id) in best.items()}, scanned
 
     @staticmethod
     def _source_record_rank_key(
@@ -3038,14 +2976,19 @@ class SourceIngestionRuntime:
                     if latest_completed and latest_completed.ingest_run_id:
                         latest_run_by_connector[cid] = str(latest_completed.ingest_run_id)
 
-        records = self._sync_and_list_source_records()
-        self._latest_record_scan_count = len(records)
-        record_ids_key = tuple(id(record) for record in records)
-        all_runs_key = tuple(sorted(latest_run_by_connector.items()))
+        repo = self.evidence_repository
+        pg_owner = self._pg_source_owner()
+        if pg_owner is None:
+            records = tuple(repo.list_source_records())
+            population_key: Any = tuple(id(record) for record in records)
+        else:
+            # Read before the scan: a write that lands during it changes the next readback's revision.
+            records = ()
+            population_key = pg_owner.source_record_revision()
         full_cache_key = (
-            id(self.evidence_repository),
-            record_ids_key,
-            all_runs_key,
+            id(repo),
+            population_key,
+            tuple(sorted(latest_run_by_connector.items())),
             frozenset(active_symbols),
         )
         with self._registry_cache_lock:
@@ -3055,16 +2998,21 @@ class SourceIngestionRuntime:
                     return dict(cached_map)
                 return {cid: rec for cid, rec in cached_map.items() if cid in target_cids}
 
-        latest: dict[str, tuple[tuple[Any, ...], SourceRecord]] = {}
-        for record in records:
-            cid = record.connector_id
-            rec_key = self._source_record_rank_key(record, latest_run_by_connector.get(cid, ""), active_symbols)
-            if cid not in latest or rec_key > latest[cid][0]:
-                latest[cid] = (rec_key, record)
-
-        result = {cid: item[1] for cid, item in latest.items()}
+        if pg_owner is None:
+            latest: dict[str, tuple[tuple[Any, ...], SourceRecord]] = {}
+            for record in records:
+                cid = record.connector_id
+                rec_key = self._source_record_rank_key(record, latest_run_by_connector.get(cid, ""), active_symbols)
+                if cid not in latest or rec_key > latest[cid][0]:
+                    latest[cid] = (rec_key, record)
+            result = {cid: item[1] for cid, item in latest.items()}
+            scanned = len(records)
+        else:
+            result, scanned = self._scan_latest_source_records(pg_owner, latest_run_by_connector, active_symbols)
         with self._registry_cache_lock:
+            self._latest_record_scan_count = scanned
             self._latest_record_cache_key = full_cache_key
+            # In-memory keys are record ids: holding the records keeps those ids from being reused.
             self._latest_record_cache_records = records
             self._latest_record_cache_value = dict(result)
         if target_cids is None:
@@ -3309,12 +3257,11 @@ class SourceIngestionRuntime:
         controller_state = read_controller_state(self.CONTROLLER_STATE_PATH)
         requirement_snapshot = self.requirement_snapshot_store.latest
         dlq_summary = self._dlq_readback_summary()
-        if hasattr(self.evidence_repository, "_source_records") and getattr(
-            self.evidence_repository, "startup_replay", True
-        ):
-            source_record_count = len(self.evidence_repository._source_records)
+        if self._pg_source_owner() is None:
+            source_record_count = len(self.evidence_repository.list_source_records())
         else:
-            source_record_count = len(self._sync_and_list_source_records())
+            # Counted by the latest-record scan that the connector readbacks above just validated.
+            source_record_count = self._latest_record_scan_count
         return {
             "schema_version": "source_ingest_controller_readback.v1",
             "captured_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),

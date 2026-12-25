@@ -368,7 +368,7 @@ def _guard_global_reads(runtime, monkeypatch):
         raise AssertionError("run-derived write must not read fleet freshness or scan all source records")
 
     monkeypatch.setattr(runtime, "_grouped_freshness_snapshot", boom)
-    monkeypatch.setattr(runtime, "_sync_and_list_source_records", boom)
+    monkeypatch.setattr(runtime, "_scan_latest_source_records", boom)
     monkeypatch.setattr(runtime, "_latest_source_record_by_connector", boom)
 
 
@@ -748,7 +748,7 @@ def test_r7_legacy_recovery_does_not_scan_all_source_records(tmp_path, monkeypat
     active = []
     scans = []
     original_observe = rt.SourceIngestionRuntime.record_run_observed_state
-    original_sync = rt.SourceIngestionRuntime._sync_and_list_source_records
+    original_latest = rt.SourceIngestionRuntime._latest_source_record_by_connector
 
     def observe(self, *args, **kwargs):
         active.append(True)
@@ -757,14 +757,14 @@ def test_r7_legacy_recovery_does_not_scan_all_source_records(tmp_path, monkeypat
         finally:
             active.pop()
 
-    def sync(self, *args, **kwargs):
-        result = original_sync(self, *args, **kwargs)
+    def latest(self, *args, **kwargs):
+        result = original_latest(self, *args, **kwargs)
         if active:
-            scans.append(len(result))
+            scans.append(self._latest_record_scan_count)
         return result
 
     monkeypatch.setattr(rt.SourceIngestionRuntime, 'record_run_observed_state', observe)
-    monkeypatch.setattr(rt.SourceIngestionRuntime, '_sync_and_list_source_records', sync)
+    monkeypatch.setattr(rt.SourceIngestionRuntime, '_latest_source_record_by_connector', latest)
     test_r6_cold_cache_failed_run_without_pointer_reads_pending(tmp_path, monkeypatch, 'legacy_import')
     assert scans == [], f'run hook read the complete source-record population: {scans}'
 

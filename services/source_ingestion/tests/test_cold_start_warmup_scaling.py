@@ -26,12 +26,14 @@ import sys
 import tempfile
 import time
 import tracemalloc
+import uuid
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from services.source_ingestion import runtime as rt
+from services.source_ingestion.connectors.base import SourceRecord
 from services.source_ingestion.requirement_state import MarketSnapshotStateError
 from services.source_ingestion.scheduler import IngestReceipt
 
@@ -41,6 +43,8 @@ OFFICIAL = "tw-twse-tpex-official-market"
 HISTORY = "collector-tw-twse-price-history"
 UNRECEIPTED = "synthetic-no-receipt"
 _PG_DSN = "postgresql://fake@example/db"
+# Read at import: ``_clean_env`` removes every SOURCE_INGEST_* variable before each test.
+_REAL_PG_ENV = os.getenv("SOURCE_INGEST_TEST_POSTGRES_DSN")
 
 
 # --- synthetic data ----------------------------------------------------------------------------------------------
@@ -67,7 +71,7 @@ def _write_evidence(data_dir: Path, records: list[dict]) -> None:
 
 
 def _fake_psycopg(payloads: list[str]):
-    """Serves the source_record rows to the lazy Postgres repository; every other statement returns nothing."""
+    """Serves the source_record rows (one page) to the latest-record scan; every other statement returns nothing."""
 
     class Cursor:
         def __init__(self, rows):
@@ -94,10 +98,15 @@ def _fake_psycopg(payloads: list[str]):
 
         def execute(self, sql, params=()):
             text = " ".join(sql.split())
-            if text.startswith("SELECT COALESCE(MAX(append_id), 0), COUNT(*)"):
-                return Cursor([(len(payloads), len(payloads))])
-            if text.startswith("SELECT append_id, payload FROM") and "append_id >" not in text:
-                return Cursor([(n, payload) for n, payload in enumerate(payloads, start=1)])
+            rows = [json.loads(payload) for payload in payloads]
+            if "SUM(xmin" in text:
+                return Cursor([(len(rows), len(rows), len(rows))])
+            if text.startswith("SELECT DISTINCT ON"):
+                return Cursor([] if params[0] else [
+                    (row["source_id"], row["source_id"], row["connector_id"], row["created_at"], row["metadata"])
+                    for row in sorted(rows, key=lambda row: row["source_id"])])
+            if "record_id = ANY(%s)" in text:
+                return Cursor([(row["source_id"], row) for row in rows if row["source_id"] in params[0]])
             return Cursor([])
 
     return mock.MagicMock(connect=lambda dsn, **kwargs: Conn())
@@ -189,7 +198,7 @@ def test_warm_latest_record_readback_after_restart(tmp_path, monkeypatch, backen
     warmed = {cid: record.source_id for cid, record in runtime._latest_record_cache_value.items()}
     assert warmed == EXPECTED_LATEST
     assert {cid: r.source_id for cid, r in runtime._latest_source_record_by_connector().items()} == EXPECTED_LATEST
-    assert {r.source_id for r in runtime._sync_and_list_source_records()} == {r["source_id"] for r in records}
+    assert runtime._controller_readback_payload()["source_record_count"] == len(records)
 
 
 def _authority(runtime) -> dict:
@@ -282,6 +291,218 @@ def test_snapshot_query_guard_and_readback(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime.snapshot_universe, "snapshot_for_request", unavailable)
     response = client.get(SNAPSHOT_URL, params={"symbol": "1001.TWSE"})
     assert response.status_code == 503 and response.json()["detail"]["code"] == "market_snapshot_store_unavailable"
+
+
+# --- Postgres owner table: nothing held but the winners (SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-3) --
+
+
+@pytest.fixture
+def pg_table():
+    from services.source_ingestion.test_pg_store import _get_test_pg_dsn
+
+    if _REAL_PG_ENV:
+        os.environ["SOURCE_INGEST_TEST_POSTGRES_DSN"] = _REAL_PG_ENV
+    try:
+        dsn = _get_test_pg_dsn()
+    finally:
+        os.environ.pop("SOURCE_INGEST_TEST_POSTGRES_DSN", None)
+    if not dsn:
+        pytest.skip("real PostgreSQL required; set SOURCE_INGEST_TEST_POSTGRES_DSN")
+    import psycopg
+
+    schema = f"warm_latest_{uuid.uuid4().hex[:12]}"
+    try:
+        yield dsn, f"{schema}.source_evidence"
+    finally:
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def _pg_repo(pg_table, **kwargs):
+    from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
+
+    return PostgresSourceEvidenceRepository(pg_table[0], table=pg_table[1], startup_replay=False, **kwargs)
+
+
+def _store(repo, payload: dict, tenant: str | None = None) -> None:
+    """One owner write, as another process would make it (nothing mirrored into ``repo``)."""
+    if tenant:
+        payload = {**payload, "metadata": {**payload["metadata"], "tenant_id": tenant}}
+    repo._upsert("source_record", payload["source_id"], payload, tenant_id=tenant)
+
+
+def _expected_winners(runtime, rows: list[dict], runs: dict[str, str]) -> dict[str, dict]:
+    """The full rule over every stored row: per bare source_id the last appended, then the highest rank key."""
+    best: dict = {}
+    for record in {row["source_id"]: SourceRecord.from_dict(row) for row in rows}.values():
+        key = runtime._source_record_rank_key(record, runs.get(record.connector_id, ""), rt._active_contract_symbols())
+        if record.connector_id not in best or key > best[record.connector_id][0]:
+            best[record.connector_id] = (key, record)
+    return {cid: item[1].to_dict() for cid, item in best.items()}
+
+
+def _winners(runtime) -> dict[str, dict]:
+    return {cid: record.to_dict() for cid, record in runtime._latest_source_record_by_connector().items()}
+
+
+def _lazy_runtime(tmp_path, monkeypatch, repo):
+    monkeypatch.setattr(rt, "build_source_evidence_repository", lambda _path: repo)
+    runtime = rt.SourceIngestionRuntime(data_dir=tmp_path)
+    runtime.snapshot_universe.stop_background_sweeps()
+    return runtime
+
+
+def _held_records(runtime) -> int:
+    repo = runtime.evidence_repository
+    return (len(repo._source_records) + len(repo._source_records_by_tenant)
+            + len(getattr(runtime, "_latest_record_cache_records", ())))
+
+
+def test_pg_warm_up_and_readback_hold_no_history(tmp_path, monkeypatch, pg_table):
+    repo = _pg_repo(pg_table)
+    for n in range(2500):
+        _store(repo, _record(f"row-{n:05d}", UNRECEIPTED, run_id="a", available="2026-08-27T05:30:00Z"))
+
+    runtime = _lazy_runtime(tmp_path, monkeypatch, repo)
+    assert runtime.controller_readback_ready is True, runtime.controller_readback_warm_error
+    assert runtime._controller_readback_payload()["source_record_count"] == 2500
+    repo.add_source_record(SourceRecord.from_dict(_record("row-new", UNRECEIPTED, run_id="a",
+                                                          available="2026-08-28T05:30:00Z")))
+    assert _winners(runtime)[UNRECEIPTED]["source_id"] == "row-new"
+    assert _held_records(runtime) == 0
+    assert len(runtime._latest_record_cache_value) == 1
+
+
+def _rank_edge_rows() -> list[tuple[dict, str | None]]:
+    """Rows where a projected or SQL-side shortcut would pick differently from the full rule."""
+    base = dict(run_id="other", available="2026-08-27T05:30:00Z")
+    nested = _record("nested-only", UNRECEIPTED, **base)
+    nested["metadata"] = {"normalized_row": {"dataset": "tw_price_daily", "symbol": " 2317.twse ",
+                                            "date": "2026-08-31"}}
+    number = _record("numeric-available", "synthetic-numeric", **base)
+    number["metadata"] = {"available_time": 20260831}
+    text = _record("text-available", "synthetic-numeric", **base)
+    text["metadata"] = {"available_time": "2026"}
+    text_row = _record("row-is-not-an-object", "synthetic-numeric", **base)
+    text_row["metadata"] = {"normalized_row": "tw_price_daily", "available_time": ""}
+    event_only = _record("history-event-time", HISTORY, **base)
+    event_only["metadata"] = {"dataset": "tw_price_daily", "event_time": "2026-08-30T06:30:00Z"}
+    legacy_run = _record("legacy-run-key", "synthetic-legacy-run", **base)
+    legacy_run["metadata"] = {"ingest_run_id": "run-legacy", "dataset": "tw_price_daily"}
+    newer = _record("legacy-run-newer", "synthetic-legacy-run", run_id="x", available="2026-08-29T05:30:00Z")
+    active = _record("active-symbol", "synthetic-active", **base)
+    active["metadata"]["symbol"] = "2317"
+    inactive = _record("inactive-later", "synthetic-active", run_id="x", available="2026-08-29T05:30:00Z")
+    tie_a = _record("tie-a", "synthetic-tie", **base)
+    tie_b = _record("tie-b", "synthetic-tie", **base)
+    # One source_id under two tenants: the later appended row stands for it, although the earlier one ranks higher.
+    shared_high = _record("shared-id", "synthetic-tenant", run_id="x", available="2026-08-30T05:30:00Z")
+    shared_low = _record("shared-id", "synthetic-tenant", run_id="x", available="2026-08-01T05:30:00Z")
+    middle = _record("tenant-middle", "synthetic-tenant", run_id="x", available="2026-08-15T05:30:00Z")
+    rows = [(row, None) for row in (nested, number, text, text_row, event_only, legacy_run, newer, active, inactive,
+                                    tie_b, tie_a, middle)]
+    return rows + [(shared_high, "tenant-a"), (shared_low, "tenant-b")]
+
+
+def test_pg_winners_match_the_full_rank_rule(tmp_path, monkeypatch, pg_table):
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2317.TWSE")
+    repo = _pg_repo(pg_table)
+    runs = {OFFICIAL: "run-accepted", HISTORY: "run-backfill", "synthetic-legacy-run": "run-legacy"}
+    stored: list[dict] = []
+    for payload, tenant in [(row, None) for row in _baseline_records()] + _rank_edge_rows():
+        _store(repo, payload, tenant)
+        stored.append({**payload, "metadata": {**payload["metadata"], **({"tenant_id": tenant} if tenant else {})}})
+    runtime = _lazy_runtime(tmp_path, monkeypatch, repo)
+    for connector_id, run_id in runs.items():
+        runtime.store.upsert_receipt(_receipt(connector_id, run_id))
+
+    winners = _winners(runtime)
+
+    assert winners == _expected_winners(runtime, stored, runs)
+    assert winners["synthetic-tenant"]["source_id"] == "tenant-middle"
+    assert winners["synthetic-legacy-run"]["source_id"] == "legacy-run-key"
+    assert winners["synthetic-active"]["source_id"] == "active-symbol"
+    assert winners["synthetic-numeric"]["source_id"] == "numeric-available"
+    assert winners[HISTORY]["source_id"] == "history-event-time"
+    assert runtime._latest_record_scan_count == len({row["source_id"] for row in stored})
+    # A newly accepted run changes the winner with no table write.
+    runtime.store.upsert_receipt(_receipt(OFFICIAL, "run-other"))
+    assert _winners(runtime)[OFFICIAL]["source_id"] == "official-later-unaccepted"
+    assert _held_records(runtime) == 0
+
+
+def test_pg_readback_follows_other_writers_inserts_updates_and_deletes(tmp_path, monkeypatch, pg_table):
+    import psycopg
+
+    repo = _pg_repo(pg_table)
+    first = _record("first", UNRECEIPTED, run_id="a", available="2026-08-27T05:30:00Z")
+    second = _record("second", UNRECEIPTED, run_id="a", available="2026-08-28T05:30:00Z")
+    _store(repo, first)
+    runtime = _lazy_runtime(tmp_path, monkeypatch, repo)
+
+    def read() -> tuple[str, str, int]:
+        record = _winners(runtime)[UNRECEIPTED]
+        return record["source_id"], record["title"], runtime._controller_readback_payload()["source_record_count"]
+
+    assert read() == ("first", "synthetic", 1)
+    _store(repo, second)
+    assert read() == ("second", "synthetic", 2)
+    _store(repo, {**second, "title": "rewritten in place"})  # same append_id, same row count
+    assert read() == ("second", "rewritten in place", 2)
+    with psycopg.connect(pg_table[0]) as conn:  # an update outside the owner code path
+        conn.execute(f"UPDATE {repo.table} SET payload = jsonb_set(payload, '{{title}}', '\"by hand\"') "
+                     "WHERE record_id = 'second'")
+    assert read() == ("second", "by hand", 2)
+    with psycopg.connect(pg_table[0]) as conn:
+        conn.execute(f"DELETE FROM {repo.table} WHERE record_id = 'second'")
+    assert read() == ("first", "synthetic", 1)
+
+
+@pytest.mark.parametrize("failing", ["source_record_revision", "iter_source_record_rank_rows",
+                                     "get_source_records_by_record_id"])
+def test_pg_read_failure_is_an_error_not_a_cached_or_empty_answer(tmp_path, monkeypatch, pg_table, failing):
+    repo = _pg_repo(pg_table)
+    _store(repo, _record("first", UNRECEIPTED, run_id="a", available="2026-08-27T05:30:00Z"))
+    runtime = _lazy_runtime(tmp_path, monkeypatch, repo)
+    _store(repo, _record("second", UNRECEIPTED, run_id="a", available="2026-08-28T05:30:00Z"))
+    real_query = repo._query_rows
+    marker = {"source_record_revision": "SUM(xmin", "iter_source_record_rank_rows": "DISTINCT ON",
+              "get_source_records_by_record_id": "ANY(%s)"}[failing]
+
+    def broken(sql, params):
+        return real_query("SELECT synthetic_failure", ()) if marker in sql else real_query(sql, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "_query_rows", broken)
+        with pytest.raises(RuntimeError, match="PostgreSQL evidence query failed"):
+            runtime._latest_source_record_by_connector()
+        assert runtime._warm_controller_readback() is False
+        assert _client(runtime).get("/readyz").status_code == 503
+
+    assert _winners(runtime)[UNRECEIPTED]["source_id"] == "second"
+
+
+def test_pg_scan_projects_every_metadata_key_the_rank_rule_reads():
+    from services.source_ingestion import pg_store
+
+    read: dict[str, set] = {"metadata": set(), "normalized_row": set()}
+
+    class Spy(dict):
+        def __init__(self, name, **values):
+            super().__init__(**values)
+            self.name = name
+
+        def get(self, key, default=None):
+            read[self.name].add(key)
+            return super().get(key, default)
+
+    for connector_id in (OFFICIAL, HISTORY):
+        record = SourceRecord.from_dict(_record("spy", connector_id, run_id="a", available=""))
+        object.__setattr__(record, "metadata", Spy("metadata", normalized_row=Spy("normalized_row")))
+        rt.SourceIngestionRuntime._source_record_rank_key(record, "a", {"2330"})
+
+    assert read["metadata"] - {"normalized_row"} == set(pg_store._SOURCE_RANK_METADATA_KEYS)
+    assert read["normalized_row"] == set(pg_store._SOURCE_RANK_NORMALIZED_ROW_KEYS)
 
 
 # --- offline measurement (not collected by pytest) ---------------------------------------------------------------
