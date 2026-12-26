@@ -38,27 +38,25 @@
   "outcome_fields": "bounded_runtime.enter_recreates=0, restore_recreates=0 on the normal path (1 only when restore had to recreate); enter_count added"
  },
  "offline_verification": {
-  "after_merge_of_origin_dev": true,
+  "tree": "01166e4919 (merge of origin/dev f8203388e5)",
   "passed": [
-   "test_dev_tw_market_refresh.py, test_dev_tw_market_refresh_workflow.py, test_dev_finmind_broker_backfill_workflow.py: 386",
-   "test_deploy_nonprod_vm.py with -n 6: 355 passed, 9 failed; the 18 tests matching those names pass when run serially",
-   "storage manifest check and its unit tests"
+   "test_finmind_kbar_release_preflight.py, test_dev_tw_market_refresh.py, test_dev_tw_market_refresh_workflow.py, test_dev_finmind_broker_backfill_workflow.py, test_check_storage_manifest.py with -n 6: 588 passed",
+   "scripts/check_storage_manifest.py: exit 0",
+   "test_deploy_nonprod_vm.py with -n 6: 359 passed, 5 failed, 2 skipped; the 12 tests matching the failed names pass when run serially"
   ],
-  "failing_out_of_scope": {
-   "scripts/test_finmind_kbar_release_preflight.py": "29 failures caused by this change: they expect source-ingest compose up on enter and restore. Passes on origin/dev."
-  },
-  "failing_on_origin_dev_too": [
-   "test_deploy_nonprod_artifact_restore.py",
-   "test_dev_acceptance_stage.py (1)",
-   "test_issue_dev_paper_principals.py (2)"
-  ],
-  "not_completed": [
-   "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal did not finish inside 10 minutes (store-only test)"
+  "not_rerun": [
+   "services/source_ingestion test suite (those files are identical to origin/dev; PR CI runs them)"
   ]
  },
  "residual_findings": [
   "memory.peak and memory held by the serving process are no longer reset by a recreate: the reported peak covers the life of the container, and heap growth of a bounded run stays until the next deploy. Every run on 2026-12-24 reached the 6 GiB limit (oom_killed=false); watch on hosted.",
-  "A refresh that runs this script against a source-ingest image without the posture watcher refuses the bounded entry (no recreate) until that image is deployed."
+  "A refresh that runs this script against a source-ingest image without the posture watcher refuses the bounded entry (no recreate) until that image is deployed.",
+  "test_deploy_nonprod_vm.py has interrupt and steady-check cases that fail only under -n 6 (evidence of the -DEV card records the same family on unchanged origin/dev)."
  ],
- "hosted_acceptance": "pending (coordinator reads after deploy)"
+ "hosted_acceptance": "pending: acceptance items 5 and 6 are read back by the coordinator after deploy. TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV-2 (PR 9337, open when written) adds a read-only observation command for item 5.",
+ "delivery": {
+  "implementation_on_dev": "PR 9311, task TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV (done): carries the content of this card's commit c0ae7de160, including the updated scripts/test_finmind_kbar_release_preflight.py and the storage-manifest entry.",
+  "this_branch": "after merging origin/dev f8203388e5 the only difference from dev is this evidence file; no product, test or manifest change is delivered by this PR.",
+  "release_preflight_change": "compose_up expectations replaced by posture apply/clear; the helper also asserts the serving source-ingest is never stopped or recreated, egress is exactly the run host and the FinMind token is carried only in the posture. Added case: a failed posture clear force-recreates back to egress deny."
+ }
 }
