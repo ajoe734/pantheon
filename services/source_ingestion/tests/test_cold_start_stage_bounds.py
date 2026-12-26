@@ -8,8 +8,9 @@ changed files are read.  Counters only, no wall-clock bound.
 """
 from __future__ import annotations
 
-import gc
 import json
+import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -481,12 +482,7 @@ def bench_evidence_reload(argv: list[str]) -> dict:
     return result
 
 
-if __name__ == "__main__":
-    _commands = {"bench-authority": bench_authority, "bench-evidence-reload": bench_evidence_reload}
-    _commands[sys.argv[1]](sys.argv[2:])
-
-
-# ---- schedule store replay runs with cyclic GC suspended ----
+# ---- deferred schedule store replay ----
 
 
 @pytest.fixture()
@@ -496,50 +492,77 @@ def schedule_journal(tmp_path):
     return path
 
 
-@pytest.fixture()
-def gc_state():
-    was_enabled = gc.isenabled()
-    yield
-    (gc.enable if was_enabled else gc.disable)()
-
-
-def _record_gc_in_replay(monkeypatch) -> list[bool]:
-    seen: list[bool] = []
+def _count_rows_applied(monkeypatch) -> list[int]:
+    rows = [0]
     real = sched.JsonlIngestScheduleStore._apply_line_unlocked
 
-    def recording(self, line, line_no):
-        seen.append(gc.isenabled())
+    def counting(self, line, line_no):
+        rows[0] += 1
         real(self, line, line_no)
 
-    monkeypatch.setattr(sched.JsonlIngestScheduleStore, "_apply_line_unlocked", recording)
-    return seen
+    monkeypatch.setattr(sched.JsonlIngestScheduleStore, "_apply_line_unlocked", counting)
+    return rows
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_full_replay_pauses_cyclic_gc_and_restores_it(schedule_journal, monkeypatch, gc_state, enabled):
-    (gc.enable if enabled else gc.disable)()
-    seen = _record_gc_in_replay(monkeypatch)
-    sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
-    assert len(seen) == schedule_journal.read_bytes().count(b"\n")
-    assert not any(seen)
-    assert gc.isenabled() is enabled
+def _deferred(path):
+    return sched.JsonlIngestScheduleStore(path, retention_days=0, defer_replay=True)
 
 
-def test_a_failed_replay_restores_cyclic_gc(schedule_journal, gc_state):
-    gc.enable()
-    schedule_journal.write_bytes(schedule_journal.read_bytes() + b"not json\n")
-    with pytest.raises(sched.SourceEvidenceError):
-        sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
-    assert gc.isenabled()
+def test_deferred_construction_reads_nothing_and_reports_counts_as_unknown(schedule_journal, monkeypatch):
+    rows = _count_rows_applied(monkeypatch)
+    store = _deferred(schedule_journal)
+    stats = sched.JsonlIngestScheduleStore.journal_stats_for_path(schedule_journal)
+    assert rows == [0] and not store.loaded
+    assert (stats["journal_lines"], stats["run_count"], stats["receipt_count"]) == (None, None, None)
+    store.load()
+    store.load()
+    assert rows == [schedule_journal.read_bytes().count(b"\n")]
+    assert (store.journal_stats()["run_count"], store.journal_stats()["receipt_count"]) == (60, 50)
 
 
-def test_tail_catch_up_leaves_cyclic_gc_on(schedule_journal, monkeypatch, gc_state):
-    gc.enable()
-    store = sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
+def test_concurrent_first_readers_share_one_replay_and_see_all_of_it(schedule_journal, monkeypatch):
+    rows = _count_rows_applied(monkeypatch)
+    store = _deferred(schedule_journal)
+    seen, start = [], threading.Barrier(6)
+
+    def read(call):
+        start.wait()
+        seen.append(len(call()))
+
+    calls = [store.list_runs, store.list_receipts] * 3
+    threads = [threading.Thread(target=read, args=(call,)) for call in calls]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert sorted(seen) == [50, 50, 50, 60, 60, 60]
+    assert rows == [schedule_journal.read_bytes().count(b"\n")]
+
+
+@pytest.mark.parametrize("first_call", ["load", "get_receipt"])
+def test_deferred_start_recovers_an_interrupted_receipt(schedule_journal, first_call):
     writer = sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
-    mark = sched.SourceWatermark(connector_id="connector-tail", source_type="market", value="v",
-                                 updated_at="2026-12-26T00:00:00Z", last_ingest_run_id="ingest-000000000001")
-    writer.update_watermark(mark)
-    seen = _record_gc_in_replay(monkeypatch)
-    assert store.get_watermark("connector-tail") is not None
-    assert seen == [True]
+    stranded = replace(writer.get_receipt("ingest-000000000007"), status="processing")
+    writer.upsert_receipt(stranded)
+    store = _deferred(schedule_journal)
+    if first_call == "load":
+        store.load()
+    recovered = store.get_receipt("ingest-000000000007")
+    assert recovered.typed_failure["code"] == "post_processing_interrupted"
+    reopened = sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
+    assert reopened.get_receipt("ingest-000000000007").status == "failed"
+
+
+def test_a_failed_deferred_start_stays_unloaded_and_serves_nothing(schedule_journal):
+    schedule_journal.write_bytes(schedule_journal.read_bytes() + b"not json\n")
+    store = _deferred(schedule_journal)
+    for call in (store.load, store.list_runs, store.list_runs):
+        with pytest.raises(sched.SourceEvidenceError):
+            call()
+        assert not store.loaded
+        assert store.journal_stats()["run_count"] is None
+
+
+if __name__ == "__main__":
+    _commands = {"bench-authority": bench_authority, "bench-evidence-reload": bench_evidence_reload}
+    _commands[sys.argv[1]](sys.argv[2:])

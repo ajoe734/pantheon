@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import gc
 import gzip
 import hashlib
 import json
@@ -18,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Iterable, Iterator, Mapping
+from typing import Any, Callable, ClassVar, Iterable, Mapping
 from uuid import uuid4
 
 from services.external_egress import ExternalEgressBlocked
@@ -841,22 +839,6 @@ class IngestReceipt:
         )
 
 
-@contextlib.contextmanager
-def _cyclic_gc_paused() -> Iterator[None]:
-    """Suspend cyclic GC, restoring its previous state.
-
-    A full replay allocates millions of long-lived objects and no garbage cycles, so each collection
-    only rescans a growing heap. Reference counting still frees the decoded rows.
-    """
-    was_enabled = gc.isenabled()
-    gc.disable()
-    try:
-        yield
-    finally:
-        if was_enabled:
-            gc.enable()
-
-
 class JsonlIngestScheduleStore:
     """Append/replay store for ingest-run state and connector watermarks."""
 
@@ -966,7 +948,10 @@ class JsonlIngestScheduleStore:
         *,
         retention_days: int | None = None,
         pinned_run_ids: Callable[[], Iterable[str]] | None = None,
+        defer_replay: bool = False,
     ) -> None:
+        # ``defer_replay``: construction reads nothing. ``load()``, or the first journal read or write,
+        # does the whole start (sweep, replay, recovery) while every other caller waits on the lock.
         self.path = Path(path)
         # Receipts older than this many days expire unless a run, watermark, frontier item or
         # lineage (``pinned_run_ids``) still references them; 0 keeps every receipt.
@@ -991,13 +976,32 @@ class JsonlIngestScheduleStore:
         self._read_offset = 0
         self._read_line_no = 0
         self._last_slim: dict[str, Any] | None = None
-        self.reload()
+        self._loaded = False
+        if not defer_replay:
+            self.reload()
         JsonlIngestScheduleStore._live_by_path[str(self.path)] = weakref.ref(self)
 
     def reload(self) -> None:
         with exclusive_file_lock(self._lock_path, self._lock):
-            self._slim_journal_unlocked()
-            self._reload_unlocked(recover_incomplete=True)
+            self._start_unlocked()
+
+    def load(self) -> None:
+        """Run a deferred start now; does nothing once one has succeeded."""
+        with exclusive_file_lock(self._lock_path, self._lock):
+            if not self._loaded:
+                self._start_unlocked()
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded
+
+    def _start_unlocked(self) -> None:
+        # A failed start leaves the store unloaded, so the next caller retries and fails the same way
+        # instead of reading a partial replay.
+        self._loaded = False
+        self._slim_journal_unlocked()
+        self._reload_unlocked(recover_incomplete=True)
+        self._loaded = True
 
     def _slim_journal_unlocked(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Crash-safe in-place rewrite: receipts become counts and references; old ones expire.
@@ -1148,9 +1152,10 @@ class JsonlIngestScheduleStore:
             alarms.append("ingest_schedule_journal_growth_over_5mb_per_hour")
         stats: dict[str, Any] = {
             "journal_bytes": size,
-            "journal_lines": self._read_line_no,
-            "receipt_count": len(self._receipts),
-            "run_count": len(self._runs),
+            # Unknown, not zero, until a deferred start has replayed the journal.
+            "journal_lines": self._read_line_no if self._loaded else None,
+            "receipt_count": len(self._receipts) if self._loaded else None,
+            "run_count": len(self._runs) if self._loaded else None,
             "warn_bytes": JOURNAL_WARN_BYTES,
             "warning": "ingest_schedule_journal_large" if size >= JOURNAL_WARN_BYTES else None,
             "receipt_line_budget_bytes": RECEIPT_LINE_BUDGET_BYTES,
@@ -1187,7 +1192,9 @@ class JsonlIngestScheduleStore:
 
     def _reload_if_changed_unlocked(self) -> None:
         """Catch up under the transaction lock only when the journal changed."""
-        if self._stat_key() != self._read_key:
+        if not self._loaded:
+            self._start_unlocked()
+        elif self._stat_key() != self._read_key:
             self._reload_unlocked(recover_incomplete=False)
 
     def _reload_unlocked(self, *, recover_incomplete: bool) -> None:
@@ -1219,9 +1226,7 @@ class JsonlIngestScheduleStore:
         if key is not None:
             # Binary offsets remain correct even if a writer stops within a
             # multibyte character. Only newline-terminated rows are consumed.
-            # Only a replay from the first row is large; a tail catch-up leaves GC alone.
-            pause = _cyclic_gc_paused() if self._read_offset == 0 else contextlib.nullcontext()
-            with pause, self.path.open("rb") as handle:
+            with self.path.open("rb") as handle:
                 handle.seek(self._read_offset)
                 while line := handle.readline():
                     if not line.endswith(b"\n"):
