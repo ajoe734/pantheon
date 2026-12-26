@@ -1,0 +1,124 @@
+{
+  "task_id": "DEV-FIX-6A40794426268960",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "recorded_on": "2026-12-26",
+  "problem_id": "runtime-current-binding-read",
+  "work_package": "RC2 WP2.1/WP2.3",
+  "origin_task": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+  "origin_pr": 9387,
+  "reattachment_note": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226 and PR #9387 retain their own delivery and hosted verification responsibility. This task delivers only the pantheon BFF runtime current-binding selection fix for post-deploy read-only comparison on OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226. No hosted, deployment, or trading actions were performed.",
+  "base_commit": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e",
+  "includes_required_ancestor": "0ed4134bc96c47f0841d66d1d4e98122ecc1be07",
+  "code_commit": "828a685cb89831155804b47b0fd92f097cf2a4fc",
+  "cause": [
+    "RuntimePort.get_runtime_binding_by_runtime_id() linearly scanned list_runtime_bindings() and returned the first matching row without filtering terminal/historical bindings or detecting conflicts.",
+    "Because RT-01 (GET /api/v1/runtime-bindings) intentionally retains retired/failed predecessors before forward replacements (e.g., pool envelope publication), RT-03 (GET /api/v1/runtimes/{runtime_id}/status), BFF detail (GET /bff/runtimes/{runtime_id}), and drift (GET /api/v1/operator/paper-live-drift/{runtime_id} and ReadSurfacePorts.get_paper_live_drift_report) returned the first retired row instead of the single current binding."
+  ],
+  "change": [
+    "services/control-plane/bff/ports/persona_capital_runtime.py: Added TERMINAL_RUNTIME_BINDING_STATUSES, is_terminal_runtime_binding, runtime_binding_tenant_id, runtime_binding_matches_tenant, RuntimeBindingConflictError, CurrentRuntimeBindingResolution, select_current_runtime_binding, RuntimePort._get_raw_bindings_with_error, _normalize_runtime_binding, and resolve_current_runtime_binding (delegated on PersonaCapitalRuntimeDomainPort). Updated RuntimePort.get_runtime_binding_by_runtime_id to return binding only when status == 'found' else None. Kept RuntimePort.get_runtime_binding(binding_id) and list_runtime_bindings() historical behavior intact.",
+    "services/control-plane/bff/ports/read_surface_ports.py: Added resolve_current_runtime_binding (preserving test-double/monkeypatch compatibility) and switched get_paper_live_drift_report to use resolve_current_runtime_binding.",
+    "services/control-plane/bff/runtime/router.py: Added tenant scope resolution (_caller_read_allowed_tenants, _resolve_read_tenant_scope), explicit unavailable/conflict error helpers, and _resolve_current_runtime_binding_for_request. Updated RT-03, BFF detail, and paper-live drift routes to select the unique non-terminal binding (200), return 404 on unknown/no_current_binding/cross-tenant (without falling back to retired rows on no_current_binding), 409 RESOURCE_CONFLICT on multiple current bindings, 503 DEPENDENCY_UNAVAILABLE on missing/failing source, and 403 FORBIDDEN on out-of-scope X-Tenant-Id. Added tenant filtering on RT-01, RT-02, and GET /bff/runtimes while preserving historical binding_id lookup.",
+    "services/control-plane/bff/test_bff_runtimes_contract.py: Removed naive first-match override in RuntimesTestReadPorts, added _real_port_runtime_bff helper exercising the full real RuntimePort -> PersonaCapitalRuntimeDomainPort -> ReadSurfacePorts -> runtime/router.py stack, and added deterministic regression tests for 3/4 retired + 1 active across forward/reverse/interleaved order permutations and active/paused/pending_pause states, all-retired/failed 404, conflict 409 (and port returning None), unknown ID 404, unconfigured/raising source 503, historical binding_id lookup 200, cross-tenant isolation/same runtime_id across tenants/spoofed X-Tenant-Id 403/tenant-A retired vs tenant-B active 404, and drift resolution."
+  ],
+  "caller_audit": {
+    "services/control-plane/bff/ports/persona_capital_runtime.py": "Centralized selector and resolve_current_runtime_binding; get_runtime_binding_by_runtime_id delegates to it and returns Optional[Dict] (None on all-retired/conflict/unavailable).",
+    "services/control-plane/bff/ports/read_surface_ports.py": "Delegates resolve_current_runtime_binding and get_runtime_binding_by_runtime_id; get_paper_live_drift_report uses resolve_current_runtime_binding.",
+    "services/control-plane/bff/runtime/router.py": "RT-03, BFF detail, and paper-live drift use _resolve_current_runtime_binding_for_request (get_runtime_binding_by_runtime_id used only as legacy fallback when neither resolve_current_runtime_binding nor list_runtime_bindings exists).",
+    "services/control-plane/bff/command_adapters/preconditions.py": "Unchanged (outside scope). Already selects single non-{retired,failed} binding from list_runtime_bindings() first and falls back to get_runtime_binding_by_runtime_id expecting Optional[Dict].",
+    "services/control-plane/bff/command_adapters/runtime_adapter.py": "Unchanged (outside scope). Calls get_runtime_binding_by_runtime_id, ignores retired/failed, and falls back to authoritative rm_client.list_all() where >1 candidate raises AMBIGUOUS_RUNTIME_BINDING and 0 raises 404. Returning None on conflict/all-retired/unavailable preserves this command boundary.",
+    "services/control-plane/bff/command_adapters/service.py": "Unchanged (outside scope). _runtime_command_context expects Optional[Dict] without try/except; returning None on non-unique/terminal preserves safety.",
+    "services/control-plane/bff/incidents/service.py": "Unchanged (outside scope). Tries historical get_runtime_binding(incident['binding_id']) first, then falls back to get_runtime_binding_by_runtime_id expecting Optional[Dict] without try/except."
+  },
+  "reproduction": {
+    "method": "Isolated in-process FastAPI TestClient over unmodified RuntimePort + ReadSurfacePorts + create_runtime_router with PANTHEON_BFF_AUTH_STUB=true PANTHEON_BFF_AUTH_MODE=permissive and Bearer op-a:operator:tenant-a",
+    "pre_fix_results": [
+      {
+        "fixture": "3_retired_then_1_active",
+        "expected_binding_id": "rb-active-v4",
+        "rt03_status_code": 200,
+        "rt03_binding_id": "rb-retired-v1",
+        "rt03_binding_status": "retired",
+        "rt03_artifact_version": "1.0.0",
+        "bff_detail_status_code": 200,
+        "bff_detail_binding_id": "rb-retired-v1",
+        "bff_detail_binding_status": "retired",
+        "bff_detail_artifact_version": "1.0.0"
+      },
+      {
+        "fixture": "4_retired_then_1_active",
+        "expected_binding_id": "rb-active-v5",
+        "rt03_status_code": 200,
+        "rt03_binding_id": "rb-retired-v1",
+        "rt03_binding_status": "retired",
+        "rt03_artifact_version": "1.0.0",
+        "bff_detail_status_code": 200,
+        "bff_detail_binding_id": "rb-retired-v1",
+        "bff_detail_binding_status": "retired",
+        "bff_detail_artifact_version": "1.0.0"
+      }
+    ],
+    "post_fix_results": "3 retired + 1 current and 4 retired + 1 current across forward, reverse, and interleaved orders and active/paused/pending_pause states all return the unique current binding on both RT-03 and BFF detail (covered by test_rt03_and_bff_detail_select_unique_current_binding_across_permutations)."
+  },
+  "tests": {
+    "baseline_before_edit": "96 passed, 3 warnings in 85.93s (exit 0)",
+    "batch_1_pre_rebase": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_persona_capital_runtime_ports.py services/control-plane/bff/tests/test_runtime_router.py services/control-plane/bff/tests/test_read_surface_port_cutover.py services/control-plane/bff/test_read_store_service_clients.py",
+      "result": "85 passed, 3 warnings in 43.22s (exit 0)"
+    },
+    "batch_1_post_rebase": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_persona_capital_runtime_ports.py services/control-plane/bff/tests/test_runtime_router.py services/control-plane/bff/tests/test_read_surface_port_cutover.py services/control-plane/bff/test_read_store_service_clients.py",
+      "result": "85 passed, 3 warnings in 57.80s (exit 0)"
+    },
+    "batch_2": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_pkt010_runtime_state_board_contract.py services/control-plane/bff/test_pkt014_paper_live_drift_contract.py services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_incident_router.py services/control-plane/bff/tests/test_owner_read_wiring.py",
+      "result": "61 passed, 3 warnings in 131.41s (exit 0)"
+    },
+    "batch_3": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_runtime_resume_operator_pause.py services/control-plane/bff/tests/test_command_adapters_router.py services/control-plane/bff/tests/test_tenant_fallback_audit.py services/control-plane/bff/test_bff_write_gap_2026_05_28.py services/control-plane/bff/test_bff_consol_016_detail_smoke_a.py services/control-plane/bff/test_bff_governance_runtime_risk_audit_contract.py",
+      "result": "726 passed, 2 skipped, 5 failed (pre-existing out-of-scope) in 551.17s (0:09:11)"
+    },
+    "additional_router_contracts": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_pkt004_capital_binding_drilldowns_contract.py services/control-plane/bff/tests/test_bff_b2_006_v5_closed_loop_reads.py",
+      "result": "14 passed, 3 warnings in 17.85s (exit 0)"
+    },
+    "write_gap_runtime_and_governance_audit": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_write_gap_2026_05_28.py -k runtime && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_governance_runtime_risk_audit_contract.py",
+      "result": "write_gap -k runtime: 4 passed, 24 deselected, 3 warnings in 7.92s (exit 0); governance_runtime_risk_audit: 4 passed, 1 warning in 7.60s (exit 0)"
+    },
+    "syntax_check": "py_compile passed on all 4 modified Python files; git diff --check clean"
+  },
+  "residual_findings": [
+    {
+      "id": "RES-OUT-OF-SCOPE-1",
+      "scope": "outside_task_artifacts",
+      "file": "services/control-plane/bff/test_bff_write_gap_2026_05_28.py",
+      "tests": [
+        "test_get_persona_management_returns_200_with_six_top_level_data_keys",
+        "test_get_persona_management_health_field_has_required_structure",
+        "test_get_persona_management_health_parity_with_fleet",
+        "test_get_persona_management_deploymentplans_and_approvals_are_lists"
+      ],
+      "error": "GET /api/v1/operator/persona-management/persona-alpha returns 404 RESOURCE_NOT_FOUND ('Persona persona-alpha does not exist') against local-snapshot PersonaService fixture; all runtime tests in the same file pass.",
+      "disposition": "Pre-existing outside DEV-FIX-6A40794426268960 artifacts; recorded for coordinator register attachment."
+    },
+    {
+      "id": "RES-OUT-OF-SCOPE-2",
+      "scope": "outside_task_artifacts",
+      "file": "services/control-plane/bff/test_bff_consol_016_detail_smoke_a.py",
+      "tests": [
+        "test_detail_smoke_a_pack_a_routes_resolve_acceptance_links"
+      ],
+      "error": "GET /bff/deployments -> services/control-plane/bff/deployment/service.py:579 raises TypeError: build_consolidated_cross_cutting_app.<locals>.<lambda>() got an unexpected keyword argument 'source' (tests/conftest.py lambda signature mismatch after a241f34753).",
+      "disposition": "Pre-existing outside DEV-FIX-6A40794426268960 artifacts; recorded for coordinator register attachment."
+    }
+  ],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "daily_growth_bytes": 0,
+    "cleanup": "not_applicable_read_only"
+  },
+  "manifest_sync_required": false,
+  "hosted_data_inspected": false
+}
