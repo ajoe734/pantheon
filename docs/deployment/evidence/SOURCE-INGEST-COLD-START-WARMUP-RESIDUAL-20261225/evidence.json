@@ -10,7 +10,7 @@
   "change": {
     "scheduler": "services/source_ingestion/scheduler.py: a replay of the schedule journal from its first row runs with cyclic GC suspended and restores the previous GC state, also on a failed replay. A tail catch-up is unchanged.",
     "tests": [
-      "test_schedule_store_load_bound.py: GC is off for every row of a full replay, restored to its previous state (also after a corrupt row), and on during a tail catch-up.",
+      "test_cold_start_stage_bounds.py: GC is off for every row of a full replay, restored to its previous state (also after a corrupt row), and on during a tail catch-up.",
       "test_retention.py: with a 30 day window the receipts loaded after a sweep do not depend on how long the old history is, while run rows all remain; with 0 every receipt is kept and the journal is untouched."
     ]
   },
@@ -31,6 +31,7 @@
   },
   "verification": {
     "environment": "shared worker VM, temporary venv from dependencies/locks/services-source_ingestion.txt plus pytest; no PostgreSQL",
+    "after_moving_the_gc_tests": "test_cold_start_stage_bounds and test_schedule_store_load_bound: rerun passed; the GC tests had first been written in the latter, which is outside the artifact contract",
     "tests_referencing_the_store_or_cold_start_plus_acceptance_judge": "912 passed, 71 skipped",
     "test_retention": "full file: 44 passed, 1 skipped, 2 failed because the two new tests opened the store with the real clock; after fixing them, the new tests and the compose test: 5 passed"
   },

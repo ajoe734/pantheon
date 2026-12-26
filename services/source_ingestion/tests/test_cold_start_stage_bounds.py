@@ -8,6 +8,7 @@ changed files are read.  Counters only, no wall-clock bound.
 """
 from __future__ import annotations
 
+import gc
 import json
 from pathlib import Path
 
@@ -15,7 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from services.source_ingestion import runtime as rt
+from services.source_ingestion import scheduler as sched
 from services.source_ingestion.main import create_app
+from services.source_ingestion.tests.test_schedule_store_load_bound import write_journal
 
 FILES_PER_DATE = 2
 # Resolved lazily so this module also runs (and fails on behaviour, not on import) against the code before the repair.
@@ -481,3 +484,62 @@ def bench_evidence_reload(argv: list[str]) -> dict:
 if __name__ == "__main__":
     _commands = {"bench-authority": bench_authority, "bench-evidence-reload": bench_evidence_reload}
     _commands[sys.argv[1]](sys.argv[2:])
+
+
+# ---- schedule store replay runs with cyclic GC suspended ----
+
+
+@pytest.fixture()
+def schedule_journal(tmp_path):
+    path = tmp_path / "ingest_schedule.jsonl"
+    write_journal(path, runs=60, receipts=50, detail=4, side_rows=10)
+    return path
+
+
+@pytest.fixture()
+def gc_state():
+    was_enabled = gc.isenabled()
+    yield
+    (gc.enable if was_enabled else gc.disable)()
+
+
+def _record_gc_in_replay(monkeypatch) -> list[bool]:
+    seen: list[bool] = []
+    real = sched.JsonlIngestScheduleStore._apply_line_unlocked
+
+    def recording(self, line, line_no):
+        seen.append(gc.isenabled())
+        real(self, line, line_no)
+
+    monkeypatch.setattr(sched.JsonlIngestScheduleStore, "_apply_line_unlocked", recording)
+    return seen
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_full_replay_pauses_cyclic_gc_and_restores_it(schedule_journal, monkeypatch, gc_state, enabled):
+    (gc.enable if enabled else gc.disable)()
+    seen = _record_gc_in_replay(monkeypatch)
+    sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
+    assert len(seen) == schedule_journal.read_bytes().count(b"\n")
+    assert not any(seen)
+    assert gc.isenabled() is enabled
+
+
+def test_a_failed_replay_restores_cyclic_gc(schedule_journal, gc_state):
+    gc.enable()
+    schedule_journal.write_bytes(schedule_journal.read_bytes() + b"not json\n")
+    with pytest.raises(sched.SourceEvidenceError):
+        sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
+    assert gc.isenabled()
+
+
+def test_tail_catch_up_leaves_cyclic_gc_on(schedule_journal, monkeypatch, gc_state):
+    gc.enable()
+    store = sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
+    writer = sched.JsonlIngestScheduleStore(schedule_journal, retention_days=0)
+    mark = sched.SourceWatermark(connector_id="connector-tail", source_type="market", value="v",
+                                 updated_at="2026-12-26T00:00:00Z", last_ingest_run_id="ingest-000000000001")
+    writer.update_watermark(mark)
+    seen = _record_gc_in_replay(monkeypatch)
+    assert store.get_watermark("connector-tail") is not None
+    assert seen == [True]

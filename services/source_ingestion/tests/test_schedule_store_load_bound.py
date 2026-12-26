@@ -12,7 +12,6 @@ The module is also the offline measurement (synthetic journal, not a hosted meas
 from __future__ import annotations
 
 import argparse
-import gc
 import hashlib
 import json
 import resource
@@ -180,55 +179,6 @@ def test_corrupt_journal_still_fails_and_is_left_alone(journal):
     with pytest.raises(sched.SourceEvidenceError):
         sched.JsonlIngestScheduleStore(journal, retention_days=0)
     assert journal.read_bytes() == before
-
-
-@pytest.fixture()
-def gc_state():
-    was_enabled = gc.isenabled()
-    yield
-    (gc.enable if was_enabled else gc.disable)()
-
-
-def _record_gc_in_replay(monkeypatch) -> list[bool]:
-    seen: list[bool] = []
-    real = sched.JsonlIngestScheduleStore._apply_line_unlocked
-
-    def recording(self, line, line_no):
-        seen.append(gc.isenabled())
-        real(self, line, line_no)
-
-    monkeypatch.setattr(sched.JsonlIngestScheduleStore, "_apply_line_unlocked", recording)
-    return seen
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_full_replay_pauses_cyclic_gc_and_restores_it(journal, monkeypatch, gc_state, enabled):
-    (gc.enable if enabled else gc.disable)()
-    seen = _record_gc_in_replay(monkeypatch)
-    sched.JsonlIngestScheduleStore(journal, retention_days=0)
-    assert len(seen) == journal.read_bytes().count(b"\n")
-    assert not any(seen)
-    assert gc.isenabled() is enabled
-
-
-def test_a_failed_replay_restores_cyclic_gc(journal, gc_state):
-    gc.enable()
-    journal.write_bytes(journal.read_bytes() + b"not json\n")
-    with pytest.raises(sched.SourceEvidenceError):
-        sched.JsonlIngestScheduleStore(journal, retention_days=0)
-    assert gc.isenabled()
-
-
-def test_tail_catch_up_leaves_cyclic_gc_on(journal, monkeypatch, gc_state):
-    gc.enable()
-    store = sched.JsonlIngestScheduleStore(journal, retention_days=0)
-    writer = sched.JsonlIngestScheduleStore(journal, retention_days=0)
-    mark = sched.SourceWatermark(connector_id="connector-tail", source_type="market", value="v",
-                                 updated_at="2026-12-26T00:00:00Z", last_ingest_run_id="ingest-000000000001")
-    writer.update_watermark(mark)
-    seen = _record_gc_in_replay(monkeypatch)
-    assert store.get_watermark("connector-tail") is not None
-    assert seen == [True]
 
 
 def _status_kib(field: str) -> int:
