@@ -10,8 +10,8 @@ Verifies without wall-clock threshold assertions (per CI non-flakiness policy):
    - smoke_source_search_bounded & run_dev_paired_readonly_qa
 2. No full-table PostgresSourceEvidenceRepository payload load on
    GET /api/source-ingest/registry: an unchanged table is not scanned again (one
-   revision aggregate per read); an external write causes exactly one rank-column
-   scan, and only the winning records are read in full, by key.
+   revision aggregate per read); an external write causes exactly one rank
+   lookup, and only the winning records are read in full, by key.
 3. Elimination of repeated schedule journal receipt sorting and run timestamp
    parsing when ingest_schedule.jsonl is unchanged across registry reads.
 4. Immediate freshness update when a new tw-twse-tpex-official-market SourceRecord
@@ -111,7 +111,7 @@ class _FakePostgresCursor:
 
 
 class _FakePostgresEvidenceHarness:
-    """In-memory SQL harness for the revision, keyset scan page and by-key reads of the evidence table.
+    """In-memory SQL harness for the revision, winner, count and by-key reads of the evidence table.
 
     Any other statement fails, so a full-table payload load cannot pass unnoticed.
     """
@@ -140,17 +140,18 @@ class _FakePostgresEvidenceHarness:
             # append_id stands in for xmin: every write through this harness takes a new one.
             total = sum(r[0] for r in rows)
             return _FakePostgresCursor([(len(rows), total, total)])
-        if normalized.startswith("SELECT DISTINCT ON"):
-            after, limit = params
-            if not after:
-                self.scans += 1
+        if normalized.startswith("WITH RECURSIVE"):
+            # Every current row is a candidate here: the bounded selection itself is tested on real PostgreSQL.
+            self.scans += 1
             latest = {json.loads(r[3])["source_id"]: (r[1], json.loads(r[3])) for r in sorted(rows)}
-            page = [
+            return _FakePostgresCursor([
                 (record_id, source_id, payload["connector_id"], payload["created_at"], payload["metadata"])
-                for source_id, (record_id, payload) in sorted(latest.items())
-                if source_id > after
-            ]
-            return _FakePostgresCursor(page[:limit])
+                for source_id, (record_id, payload) in latest.items()
+            ])
+        if normalized.endswith("IS NULL"):
+            return _FakePostgresCursor([])
+        if normalized.startswith("SELECT COUNT(*) FROM (SELECT"):
+            return _FakePostgresCursor([(len({json.loads(r[3])["source_id"] for r in rows}),)])
         if "record_id = ANY(%s)" in normalized:
             self.keyed_reads.append(len(params[0]))
             return _FakePostgresCursor([(r[1], r[3]) for r in rows if r[1] in params[0]])
@@ -205,7 +206,7 @@ def _attach_fake_postgres_evidence_repo(
 
     InMemoryEvidenceRepository.__init__(pg_repo)
     pg_repo.dsn = "postgresql://fake/test"
-    pg_repo.table = "source_ingest.source_evidence"
+    pg_repo.schema, pg_repo.table = "source_ingest", "source_ingest.source_evidence"
     pg_repo._replaying = False
     pg_repo._get_connection = harness.connection  # type: ignore[method-assign]
 

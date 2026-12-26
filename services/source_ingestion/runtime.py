@@ -2242,6 +2242,8 @@ class SourceIngestionRuntime:
                 )
                 facts["connectors"] = len(latest)
                 facts["source_records_scanned"] = getattr(self, "_latest_record_scan_count", None)
+                # Rows PostgreSQL cannot rank, so each read ranks them in Python; expected 0.
+                facts["irregular_rows"] = getattr(self.evidence_repository, "irregular_source_record_count", None)
             with clock.stage("warm_dlq_summary"):
                 self._dlq_readback_summary()
             if (self.MARKET_DATA_STORAGE_ROOT / "daily_bars" / "_manifest").is_dir() or (
@@ -2917,11 +2919,10 @@ class SourceIngestionRuntime:
     def _scan_latest_source_records(
         self, repo: Any, latest_run_by_connector: Mapping[str, str], active_symbols: Iterable[str]
     ) -> tuple[dict[str, SourceRecord], int]:
-        """Winner per connector and the number of source records, holding one page plus the current winners."""
+        """Winner per connector and the number of source records, reading only the rows that can win."""
         best: dict[str, tuple[tuple[Any, ...], str]] = {}
-        scanned = 0
-        for record_id, source_id, connector_id, created_at, metadata in repo.iter_source_record_rank_rows():
-            scanned += 1
+        rows, count = repo.latest_source_record_candidates(latest_run_by_connector, active_symbols)
+        for record_id, source_id, connector_id, created_at, metadata in rows:
             # The stripped identity and the raw stored values ``SourceRecord.from_dict`` would hand the rank rule.
             candidate = SimpleNamespace(
                 source_id=str(source_id or "").strip(),
@@ -2934,7 +2935,7 @@ class SourceIngestionRuntime:
             if cid not in best or key > best[cid][0]:
                 best[cid] = (key, record_id)
         records = repo.get_source_records_by_record_id([record_id for _, record_id in best.values()]) if best else {}
-        return {cid: records[record_id] for cid, (_, record_id) in best.items()}, scanned
+        return {cid: records[record_id] for cid, (_, record_id) in best.items()}, count
 
     @staticmethod
     def _source_record_rank_key(
