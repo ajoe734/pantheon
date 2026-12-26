@@ -121,6 +121,14 @@ _ALIASES = {
     "moderate": "medium",
 }
 
+# Time-series families of the built-in alpha template catalog (a test pins the two together).
+TEMPLATE_FAMILIES = frozenset({"kbar", "momentum", "reversal", "volatility", "volume"})
+# The whole feature hints accepted as a family: a catalog name, or a spelling of mean reversion.
+_HINT_FAMILIES = {
+    **{family: family for family in TEMPLATE_FAMILIES},
+    **{spelling: "reversal" for spelling in ("mean_reversion", "mean reversion", "mean-reversion")},
+}
+
 
 @dataclass(frozen=True)
 class PersonaStrategyProfile:
@@ -250,6 +258,7 @@ class StrategyCandidate:
     execution_mode_hint: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     declared_strategy_families: tuple[str, ...] = field(default_factory=tuple)
+    hinted_strategy_families: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -740,6 +749,7 @@ class PersonaStrategyDiscoveryService:
                 "candidate_execution_mode_hint": candidate.execution_mode_hint,
                 "negative_memory_match": candidate.metadata.get("negative_memory_match"),
                 "declared_strategy_families": list(candidate.declared_strategy_families),
+                "hinted_strategy_families": list(candidate.hinted_strategy_families),
             },
         )
 
@@ -837,6 +847,7 @@ def _candidate_from_seed(seed: StrategySpecSeed | Mapping[str, Any]) -> Strategy
         execution_mode_hint=_optional_text(metadata.get("execution_mode_hint")),
         metadata=metadata,
         declared_strategy_families=declared_families,
+        hinted_strategy_families=_hinted_template_families(raw.get("feature_hints")),
     )
 
 
@@ -948,6 +959,7 @@ def _candidate_from_strategy_spec(spec: Mapping[str, Any]) -> StrategyCandidate:
         execution_mode_hint=_optional_text(execution_profile.get("execution_mode_hint")),
         metadata=metadata,
         declared_strategy_families=declared_families,
+        hinted_strategy_families=_hinted_template_families(metadata.get("feature_hints")),
     )
 
 
@@ -1309,6 +1321,17 @@ def _declared_families(values: Any) -> tuple[str, ...]:
         if normalized:
             tokens.append(normalized)
     return _unique_strings(tokens)
+
+
+def _hinted_template_families(hints: Any) -> tuple[str, ...]:
+    """Families named by whole feature hints, for records that declare no family.
+
+    Only letter case and outer whitespace are normalized before the lookup. A hint is never split,
+    stripped of characters or matched in part; titles and hypotheses are never read.
+    """
+    values = (hints,) if isinstance(hints, str) else hints if isinstance(hints, (list, tuple)) else ()
+    names = (_HINT_FAMILIES.get(value.strip().lower()) for value in values if isinstance(value, str))
+    return _unique_strings([name for name in names if name])
 
 
 def _stable_tokens(values: Any) -> tuple[str, ...]:

@@ -491,6 +491,72 @@ def _prune_worker_recovery_receipts(
                 task.pop(WORKER_RECOVERY_TASK_KEY, None)
 
 
+_SETTLED_RUNTIME_RECEIPT_STATUSES = frozenset({"held", "materialized", "reassigned"})
+
+
+def prune_runtime_worker_recovery_receipts(
+    state: dict[str, Any],
+    status: Mapping[str, Any],
+) -> int:
+    """Bound the runtime copy of canonical recovery receipts.
+
+    The runtime cache projects the board's receipts, but only the board was
+    ever pruned, so the cache kept every receipt since launch and each whole
+    state transaction paid for all of them.  A receipt stays while a board
+    task points at it (dropping it would make the next poll adopt it again),
+    while a queue record, worker, or worktree lease refers to it, or while it
+    is unsettled (it still protects its worker home).  The newest others fill
+    the board's own limit.  Returns the number of removed receipts.
+    """
+
+    receipts = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+    if not isinstance(receipts, dict) or len(receipts) <= MAX_WORKER_RECOVERY_RECEIPTS:
+        return 0
+
+    def rows(value: Any) -> list[Mapping[str, Any]]:
+        if not isinstance(value, Mapping):
+            return []
+        return [row for row in value.values() if isinstance(row, Mapping)]
+
+    queue_records = rows((state.get("queue") or {}).get("events"))
+    referrers = [
+        *queue_records,
+        *(row["intent"] for row in queue_records if isinstance(row.get("intent"), Mapping)),
+        *rows(state.get("workers")),
+        *rows((state.get("worker_worktrees") or {}).get("leases")),
+    ]
+    protected = {
+        str(row.get(field) or "")
+        for row in referrers
+        for field in ("recovery_receipt_id", "lost_lease_receipt_id")
+    }
+    for task in status.get("tasks", []) or []:
+        pointer = task.get(WORKER_RECOVERY_TASK_KEY) if isinstance(task, Mapping) else None
+        if isinstance(pointer, Mapping):
+            protected.add(str(pointer.get("receipt_id") or ""))
+
+    def settled(receipt: Any) -> bool:
+        return isinstance(receipt, Mapping) and (
+            str(receipt.get("status") or "") in _SETTLED_RUNTIME_RECEIPT_STATUSES
+        )
+
+    prunable = sorted(
+        (
+            receipt_id
+            for receipt_id, receipt in receipts.items()
+            if receipt_id not in protected and settled(receipt)
+        ),
+        key=lambda receipt_id: (
+            str(receipts[receipt_id].get("detected_at") or ""),
+            receipt_id,
+        ),
+    )
+    removed = prunable[: len(receipts) - MAX_WORKER_RECOVERY_RECEIPTS]
+    for receipt_id in removed:
+        receipts.pop(receipt_id)
+    return len(removed)
+
+
 def worker_recovery_responsibility_is_obsolete(
     config: dict[str, Any],
     task: Mapping[str, Any],
