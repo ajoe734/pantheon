@@ -31,11 +31,16 @@ consumer_mod = _load("consumer")
 listener_mod = _load("incident_listener")
 
 
-def _leftover(path: Path, name: str, *, older: bool) -> Path:
+def _leftover(path: Path, name: str, *, older: bool, age_seconds: float | None = None) -> Path:
+    import time
+
     temp = path.with_name(name)
     temp.write_text("partial")
-    base = path.stat().st_mtime_ns
-    ns = base - 10**9 if older else base + 10**9
+    if age_seconds is not None:
+        ns = time.time_ns() - int(age_seconds * 10**9)
+    else:
+        base = path.stat().st_mtime_ns
+        ns = base - 10**9 if older else base + 10**9
     os.utime(temp, ns=(ns, ns))
     return temp
 
@@ -80,10 +85,11 @@ def _cases(tmp_path):
 def test_killed_write_then_restart_leaves_one_real_file_and_no_temp(tmp_path):
     for path, make, write in _cases(tmp_path):
         write(make())
+        age_seconds = 48 * 3600 if path.name == "drift_evaluations.json" else None
         leftovers = [
-            _leftover(path, f".{path.name}.{HEX}.tmp", older=True),
-            _leftover(path, f".{path.name}.4242.{HEX}.tmp", older=True),
-            _leftover(path, f"{path.name}.tmp", older=True),
+            _leftover(path, f".{path.name}.{HEX}.tmp", older=True, age_seconds=age_seconds),
+            _leftover(path, f".{path.name}.4242.{HEX}.tmp", older=True, age_seconds=age_seconds),
+            _leftover(path, f"{path.name}.tmp", older=True, age_seconds=age_seconds),
         ]
         write(make())  # restart + first write
         assert not any(p.exists() for p in leftovers)
@@ -839,3 +845,182 @@ def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
     assert cv_count == max(d0_count, d1_count)
     assert all(overlap_seen[f"k{idx}"] == 1 for idx in range(d1_count))
     assert peak_cv < 5 * 1024 * 1024, f"concat batch verify peak memory too high: {peak_cv} bytes"
+
+
+def test_reconciliation_drift_json_enforces_24h_and_content_gate_across_mtime_orders_and_entries(
+    tmp_path,
+):
+    import fcntl
+    import time
+
+    now_ns = time.time_ns()
+    min_ns = 60 * 10**9
+    hour_ns = 3600 * 10**9
+
+    def _seed_put_eval(case_dir: Path, records: list[dict[str, object]]) -> str:
+        seeder = store_mod.ReconciliationDriftStore(case_dir, _sweep_on_init=False)
+        for rec in records:
+            seeder.put_evaluation(rec)
+        return seeder.evaluations_path.read_text(encoding="utf-8")
+
+    # 1. Exact Codex restart repro using put_evaluation:
+    #    real e1 (2m ago), drift_evaluations.json.tmp e1,e2 (1m ago)
+    #    -> startup keeps -> put_evaluation(e3) writes e1,e3 and keeps tmp
+    #    -> restart STILL keeps tmp (both at 1m old and aged to 48h while real is 2m old)
+    repro_dir = tmp_path / "codex_restart_repro"
+    repro_dir.mkdir()
+    e1_e2_text = _seed_put_eval(
+        repro_dir,
+        [{"evaluation_id": "e1"}, {"evaluation_id": "e2"}],
+    )
+    repro_tmp = repro_dir / "drift_evaluations.json.tmp"
+    repro_tmp.write_text(e1_e2_text, encoding="utf-8")
+    repro_real = repro_dir / "drift_evaluations.json"
+    repro_real.unlink()
+    e1_text = _seed_put_eval(repro_dir, [{"evaluation_id": "e1"}])
+    os.utime(repro_real, ns=(now_ns - 2 * min_ns, now_ns - 2 * min_ns))
+    os.utime(repro_tmp, ns=(now_ns - 1 * min_ns, now_ns - 1 * min_ns))
+
+    s_repro = store_mod.ReconciliationDriftStore(repro_dir)
+    assert repro_tmp.exists() and set(json.loads(repro_tmp.read_text(encoding="utf-8"))) == {"e1", "e2"}
+    assert set(json.loads(repro_real.read_text(encoding="utf-8"))) == {"e1"}
+
+    s_repro.put_evaluation({"evaluation_id": "e3"})
+    assert repro_tmp.exists() and set(json.loads(repro_tmp.read_text(encoding="utf-8"))) == {"e1", "e2"}
+    assert set(json.loads(repro_real.read_text(encoding="utf-8"))) == {"e1", "e3"}
+
+    store_mod.ReconciliationDriftStore(repro_dir)
+    assert repro_tmp.exists() and set(json.loads(repro_tmp.read_text(encoding="utf-8"))) == {"e1", "e2"}
+    assert set(json.loads(repro_real.read_text(encoding="utf-8"))) == {"e1", "e3"}
+
+    # Age temp to 48h while real remains 2m old -> restart still keeps valid differing temp
+    os.utime(repro_real, ns=(now_ns - 2 * min_ns, now_ns - 2 * min_ns))
+    os.utime(repro_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    store_mod.ReconciliationDriftStore(repro_dir)
+    assert repro_tmp.exists() and set(json.loads(repro_tmp.read_text(encoding="utf-8"))) == {"e1", "e2"}
+    assert set(json.loads(repro_real.read_text(encoding="utf-8"))) == {"e1", "e3"}
+
+    # 2. Equal-mtime 1h repro on BOTH startup and first write (valid differing & corrupt)
+    for entry in ("startup", "first_write"):
+        eq_dir = tmp_path / f"equal_1h_{entry}"
+        eq_dir.mkdir()
+        eq_e1_e2 = _seed_put_eval(eq_dir, [{"evaluation_id": "e1"}, {"evaluation_id": "e2"}])
+        eq_real = eq_dir / "drift_evaluations.json"
+        eq_tmp = eq_dir / "drift_evaluations.json.tmp"
+        eq_tmp.write_text(eq_e1_e2, encoding="utf-8")
+        eq_real.unlink()
+        _seed_put_eval(eq_dir, [{"evaluation_id": "e1"}])
+        eq_corrupt = eq_dir / ".drift_evaluations.json.deadbeef.tmp"
+        eq_corrupt.write_text('{"e1": {"evaluation_id": "e1"', encoding="utf-8")
+        os.utime(eq_real, ns=(now_ns - hour_ns, now_ns - hour_ns))
+        os.utime(eq_tmp, ns=(now_ns - hour_ns, now_ns - hour_ns))
+        os.utime(eq_corrupt, ns=(now_ns - hour_ns, now_ns - hour_ns))
+
+        if entry == "startup":
+            store_mod.ReconciliationDriftStore(eq_dir)
+            assert set(json.loads(eq_real.read_text(encoding="utf-8"))) == {"e1"}
+        else:
+            s_eq = store_mod.ReconciliationDriftStore(eq_dir, _sweep_on_init=False)
+            s_eq.put_evaluation({"evaluation_id": "e3"})
+            assert set(json.loads(eq_real.read_text(encoding="utf-8"))) == {"e1", "e3"}
+        assert eq_tmp.exists() and set(json.loads(eq_tmp.read_text(encoding="utf-8"))) == {"e1", "e2"}
+        assert eq_corrupt.exists()
+
+        # Newer real (0s) with 1h corrupt temp -> kept on both entries
+        nc_dir = tmp_path / f"newer_real_1h_corrupt_{entry}"
+        nc_dir.mkdir()
+        nc_real = nc_dir / "drift_evaluations.json"
+        nc_real.write_text(e1_text, encoding="utf-8")
+        nc_corrupt = nc_dir / ".drift_evaluations.json.cafebabe.tmp"
+        nc_corrupt.write_text('{"e1": {"evaluation_id": "e1"', encoding="utf-8")
+        os.utime(nc_real, ns=(now_ns, now_ns))
+        os.utime(nc_corrupt, ns=(now_ns - hour_ns, now_ns - hour_ns))
+        if entry == "startup":
+            store_mod.ReconciliationDriftStore(nc_dir)
+        else:
+            store_mod.ReconciliationDriftStore(nc_dir, _sweep_on_init=False).put_evaluation({"evaluation_id": "e3"})
+        assert nc_corrupt.exists()
+
+    # 3. 48h valid concatenated map (kept) vs 48h truncated/identical (removed)
+    #    with same-mtime (48h) and newer (1h) real file on BOTH startup and first write
+    concat_payload = (
+        '{"e1":{"evaluation_id":"e1","status":"stale"}}\n'
+        '{"e2":{"evaluation_id":"e2"},"e1":{"evaluation_id":"e1","status":"fresh"}}'
+    )
+    for entry in ("startup", "first_write"):
+        for order, real_age_ns in (("same_mtime_48h", 48 * hour_ns), ("newer_real_1h", hour_ns)):
+            cdir = tmp_path / f"old48_{entry}_{order}"
+            cdir.mkdir()
+            real = cdir / "drift_evaluations.json"
+            real_payload = _seed_put_eval(cdir, [{"evaluation_id": "e1"}])
+            concat_tmp = cdir / ".drift_evaluations.json.1111aaaa.tmp"
+            concat_tmp.write_text(concat_payload, encoding="utf-8")
+            identical_tmp = cdir / ".drift_evaluations.json.2222bbbb.tmp"
+            identical_tmp.write_text(real_payload, encoding="utf-8")
+            trunc_single = cdir / ".drift_evaluations.json.3333cccc.tmp"
+            trunc_single.write_text('{"e1":{"evaluation_id":"e1"', encoding="utf-8")
+            trunc_second = cdir / ".drift_evaluations.json.4444dddd.tmp"
+            trunc_second.write_text('{"e1":{}}\n{"e2":{"a":1', encoding="utf-8")
+
+            os.utime(real, ns=(now_ns - real_age_ns, now_ns - real_age_ns))
+            for tp in (concat_tmp, identical_tmp, trunc_single, trunc_second):
+                os.utime(tp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+            if entry == "startup":
+                store_mod.ReconciliationDriftStore(cdir)
+                assert real.read_text(encoding="utf-8") == real_payload
+            else:
+                store_mod.ReconciliationDriftStore(cdir, _sweep_on_init=False).put_evaluation({"evaluation_id": "e3"})
+                assert set(json.loads(real.read_text(encoding="utf-8"))) == {"e1", "e3"}
+
+            assert concat_tmp.exists(), (entry, order)
+            assert not identical_tmp.exists(), (entry, order)
+            assert not trunc_single.exists(), (entry, order)
+            assert not trunc_second.exists(), (entry, order)
+
+    # 4. Lock ordering check: sweep_stale_temps() waits for exclusive lock before reclaiming
+    lock_dir = tmp_path / "lock_wait"
+    lock_dir.mkdir()
+    l_real = lock_dir / "drift_evaluations.json"
+    l_real.write_text(e1_text, encoding="utf-8")
+    os.utime(l_real, ns=(now_ns - hour_ns, now_ns - hour_ns))
+    l_corrupt = lock_dir / ".drift_evaluations.json.5555eeee.tmp"
+    l_corrupt.write_text('{"e1":', encoding="utf-8")
+    os.utime(l_corrupt, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    lock_file = lock_dir / ".drift_evaluations.json.lock"
+    events: list[str] = []
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_lock():
+        with lock_file.open("a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            events.append("holder_locked")
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+            events.append("holder_existed_before_release" if l_corrupt.exists() else "removed_while_locked")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    l_store = store_mod.ReconciliationDriftStore(lock_dir, _sweep_on_init=False)
+    holder = threading.Thread(target=_hold_lock)
+    holder.start()
+    assert lock_acquired.wait(timeout=5.0)
+    sweeper_done = threading.Event()
+    swept: list[Path] = []
+
+    def _run_sweep():
+        swept.extend(l_store.sweep_stale_temps())
+        events.append("sweep_done")
+        sweeper_done.set()
+
+    sweeper = threading.Thread(target=_run_sweep)
+    sweeper.start()
+    assert not sweeper_done.wait(timeout=0.05)
+    assert l_corrupt.exists()
+    release_lock.set()
+    holder.join(timeout=5.0)
+    sweeper.join(timeout=5.0)
+    assert sweeper_done.is_set()
+    assert swept == [l_corrupt]
+    assert not l_corrupt.exists()
+    assert events == ["holder_locked", "holder_existed_before_release", "sweep_done"]

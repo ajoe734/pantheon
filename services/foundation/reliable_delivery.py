@@ -1231,8 +1231,11 @@ def sweep_stale_temp_siblings(
     real file (or any temp when the real file is absent) is kept, appended to
     ``kept`` and reported once with its path and size, because it may hold data
     the real file does not.  When ``reclaim_corrupt_older_than_seconds`` is set,
-    such a kept candidate older than that threshold is still removed if streaming
-    validation proves it is invalid/truncated JSON or byte-identical to ``target``.
+    every matching temp sibling is gated unconditionally on that age threshold
+    and content check regardless of ``target`` mtime ordering: recent temps are
+    kept without parsing, and temps older than the threshold are removed only if
+    streaming validation proves them invalid/truncated JSON or byte-identical to
+    ``target``.
     """
 
     target = Path(target)
@@ -1242,20 +1245,21 @@ def sweep_stale_temp_siblings(
     except OSError:
         return removed
     name = target.name
+    reclaim_by_age_and_content = reclaim_corrupt_older_than_seconds is not None
     target_mtime_ns: int | None = None
-    if keep_newer:
+    if keep_newer and not reclaim_by_age_and_content:
         try:
             target_mtime_ns = os.stat(target, follow_symlinks=False).st_mtime_ns
         except OSError:
             target_mtime_ns = None
     effective_now_ns = (
         (time.time_ns() if now_ns is None else int(now_ns))
-        if reclaim_corrupt_older_than_seconds is not None
+        if reclaim_by_age_and_content
         else None
     )
     min_age_ns = (
         int(float(reclaim_corrupt_older_than_seconds) * 1_000_000_000)
-        if reclaim_corrupt_older_than_seconds is not None
+        if reclaim_by_age_and_content
         else None
     )
     for entry in entries:
@@ -1269,7 +1273,7 @@ def sweep_stale_temp_siblings(
             continue
         if not stat.S_ISREG(info.st_mode):
             continue
-        if keep_newer and (target_mtime_ns is None or info.st_mtime_ns > target_mtime_ns):
+        if reclaim_by_age_and_content:
             if (
                 effective_now_ns is not None
                 and min_age_ns is not None
@@ -1284,7 +1288,7 @@ def sweep_stale_temp_siblings(
                     == "invalid"
                 ):
                     reason = "corrupt"
-                elif target_mtime_ns is not None and files_byte_identical(entry.path, target):
+                elif files_byte_identical(entry.path, target):
                     reason = "identical"
                 if reason is not None:
                     try:
@@ -1308,6 +1312,20 @@ def sweep_stale_temp_siblings(
                             continue
                     except OSError:
                         continue
+            path = Path(entry.path)
+            if kept is not None:
+                kept.append(path)
+            key = (entry.path, info.st_mtime_ns, info.st_size)
+            if key not in _KEPT_TEMP_REPORTED:
+                _KEPT_TEMP_REPORTED.add(key)
+                _LOG.warning(
+                    "kept temp file for %s: %s (%d bytes)",
+                    target,
+                    entry.path,
+                    info.st_size,
+                )
+            continue
+        if keep_newer and (target_mtime_ns is None or info.st_mtime_ns > target_mtime_ns):
             path = Path(entry.path)
             if kept is not None:
                 kept.append(path)

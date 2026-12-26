@@ -875,6 +875,98 @@ class JsonValueEqualityAndBatchVerifyTest(unittest.TestCase):
                 if create_older_target:
                     self.assertEqual(target.read_text(encoding="utf-8"), "{}", case_name)
 
+    def test_sweep_reclaim_enforces_age_and_content_regardless_of_mtime_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            now_ns = 1_800_000_000 * 10**9
+            hour_ns = 3600 * 10**9
+            day_ns = int(ORPHAN_STALE_TEMP_MIN_AGE_SECONDS) * 10**9
+            concat_payload = (
+                '{"e1":{"evaluation_id":"e1","status":"stale"}}\n'
+                '{"e2":{"evaluation_id":"e2"},"e1":{"evaluation_id":"e1","status":"fresh"}}'
+            )
+
+            # Opt-in age/content mode: equal-mtime and newer targets never bypass gate.
+            for case_name, target_age_ns in (
+                ("equal_1h", hour_ns),
+                ("newer_0h", 0),
+                ("equal_48h", 48 * hour_ns),
+                ("newer_1h_vs_48h", hour_ns),
+            ):
+                case_dir = root / case_name
+                case_dir.mkdir()
+                target = case_dir / "drift_evaluations.json"
+                real_text = '{"e1":{"evaluation_id":"e1"}}'
+                target.write_text(real_text, encoding="utf-8")
+                os.utime(target, ns=(now_ns - target_age_ns, now_ns - target_age_ns))
+
+                temp_age_ns = 48 * hour_ns if "48h" in case_name else hour_ns
+                valid_diff = case_dir / ".drift_evaluations.json.11111111.tmp"
+                valid_diff.write_text('{"e1":{"evaluation_id":"e1"},"e2":{"evaluation_id":"e2"}}', encoding="utf-8")
+                os.utime(valid_diff, ns=(now_ns - temp_age_ns, now_ns - temp_age_ns))
+
+                concat_tmp = case_dir / ".drift_evaluations.json.22222222.tmp"
+                concat_tmp.write_text(concat_payload, encoding="utf-8")
+                os.utime(concat_tmp, ns=(now_ns - temp_age_ns, now_ns - temp_age_ns))
+
+                identical = case_dir / ".drift_evaluations.json.33333333.tmp"
+                identical.write_text(real_text, encoding="utf-8")
+                os.utime(identical, ns=(now_ns - temp_age_ns, now_ns - temp_age_ns))
+
+                trunc_single = case_dir / ".drift_evaluations.json.44444444.tmp"
+                trunc_single.write_text('{"e1":{"evaluation_id":"e1"', encoding="utf-8")
+                os.utime(trunc_single, ns=(now_ns - temp_age_ns, now_ns - temp_age_ns))
+
+                trunc_second = case_dir / ".drift_evaluations.json.55555555.tmp"
+                trunc_second.write_text('{"e1":{}}\n{"e2":{"a":1', encoding="utf-8")
+                os.utime(trunc_second, ns=(now_ns - temp_age_ns, now_ns - temp_age_ns))
+
+                kept: list[Path] = []
+                removed = sweep_stale_temp_siblings(
+                    target,
+                    keep_newer=True,
+                    kept=kept,
+                    reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                    allow_concatenated_objects=True,
+                    now_ns=now_ns,
+                )
+                if temp_age_ns <= day_ns:
+                    self.assertEqual(removed, [], case_name)
+                    self.assertEqual(
+                        set(kept),
+                        {valid_diff, concat_tmp, identical, trunc_single, trunc_second},
+                        case_name,
+                    )
+                else:
+                    self.assertEqual(
+                        set(removed),
+                        {identical, trunc_single, trunc_second},
+                        case_name,
+                    )
+                    self.assertEqual(set(kept), {valid_diff, concat_tmp}, case_name)
+                self.assertEqual(target.read_text(encoding="utf-8"), real_text, case_name)
+
+            # Default mode (reclaim_corrupt_older_than_seconds=None): equal-mtime and older temps still removed immediately.
+            default_dir = root / "default_mode"
+            default_dir.mkdir()
+            d_target = default_dir / "state.json"
+            d_target.write_text('{"e1":{}}', encoding="utf-8")
+            os.utime(d_target, ns=(now_ns - hour_ns, now_ns - hour_ns))
+            d_equal = default_dir / ".state.json.aaaaaaaa.tmp"
+            d_equal.write_text('{"e1":{},"e2":{}}', encoding="utf-8")
+            os.utime(d_equal, ns=(now_ns - hour_ns, now_ns - hour_ns))
+            d_older = default_dir / ".state.json.bbbbbbbb.tmp"
+            d_older.write_text('{"e1":{},"e3":{}}', encoding="utf-8")
+            os.utime(d_older, ns=(now_ns - 2 * hour_ns, now_ns - 2 * hour_ns))
+            d_newer = default_dir / ".state.json.cccccccc.tmp"
+            d_newer.write_text('{"e1":{},"e4":{}}', encoding="utf-8")
+            os.utime(d_newer, ns=(now_ns, now_ns))
+
+            removed_default = sweep_stale_temp_siblings(d_target, keep_newer=True)
+            self.assertEqual(set(removed_default), {d_equal, d_older})
+            self.assertTrue(d_newer.exists())
+            self.assertTrue(d_target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

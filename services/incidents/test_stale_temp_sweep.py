@@ -245,17 +245,20 @@ def test_reconciliation_drift_store_and_consumer_sweep_on_init(tmp_path):
     store_mod = _load("store")
     consumer_mod = _load("consumer")
 
-    # 1. ReconciliationDriftStore JSON init sweeps legacy NamedTemporaryFile leftovers without writing
+    # 1. ReconciliationDriftStore JSON init sweeps >24h corrupt legacy leftovers without writing, keeping recent temps
+    import time
+
     evals = tmp_path / "drift_evaluations.json"
     evals.write_text("{}")
     old_eval = _leftover(evals, ".drift_evaluations.json.g_lev0lp.tmp", older=True)
+    _age(old_eval, time.time_ns() - 48 * 3600 * 10**9)
+    recent_older_eval = _leftover(evals, ".drift_evaluations.json.r1h2o3l4.tmp", older=True)
+    _age(recent_older_eval, time.time_ns() - 3600 * 10**9)
     newer_eval = _leftover(evals, ".drift_evaluations.json.z1y2x3w4.tmp", older=False)
     store_mod.ReconciliationDriftStore(tmp_path)
-    assert not old_eval.exists() and newer_eval.exists() and evals.exists()
+    assert not old_eval.exists() and recent_older_eval.exists() and newer_eval.exists() and evals.exists()
 
     # 2. PostgresReconciliationDriftStore init also sweeps >24h legacy JSON leftovers
-    import time
-
     pg_dir = tmp_path / "pg_rd"
     pg_dir.mkdir()
     pg_evals = pg_dir / "drift_evaluations.json"
@@ -406,10 +409,12 @@ def test_removal_report_visible_at_default_log_level_in_deployment_and_drift(tmp
     drift_data.mkdir()
     evals = drift_data / "drift_evaluations.json"
     evals.write_text("{}")
+    import time
+
     eval_tmp = _leftover(evals, ".drift_evaluations.json.g_lev0lp.tmp", older=True)
     eval_payload = "eval-stale-data"
     eval_tmp.write_text(eval_payload)
-    _age(eval_tmp, evals.stat().st_mtime_ns - 10**9)
+    _age(eval_tmp, time.time_ns() - 48 * 3600 * 10**9)
 
     cstate = drift_data / "consumer-worker-state.json"
     cstate.write_text(json.dumps({"version": 2, "pending": {}, "dead_letters": {}, "completed": {}}))

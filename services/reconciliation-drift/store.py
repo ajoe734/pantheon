@@ -118,7 +118,12 @@ class ReconciliationDriftStore:
             except OSError:
                 pass
 
-    def sweep_stale_temps(self) -> List[Path]:
+    def sweep_stale_temps(
+        self,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+    ) -> List[Path]:
         """Remove stale temp siblings for all reconciliation JSON stores under lock."""
         removed: List[Path] = []
         for path in (
@@ -134,8 +139,9 @@ class ReconciliationDriftStore:
                     path,
                     lock_path=path.parent / f".{path.name}.lock",
                     keep_newer=True,
-                    reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                    reclaim_corrupt_older_than_seconds=min_age_seconds,
                     allow_concatenated_objects=True,
+                    now_ns=now_ns,
                 )
             )
         return removed
@@ -293,7 +299,12 @@ class ReconciliationDriftStore:
         swept = self.__dict__.setdefault("_swept_temp_paths", set())
         if path not in swept:
             swept.add(path)
-            sweep_stale_temp_siblings(path, keep_newer=True)
+            sweep_stale_temp_siblings(
+                path,
+                keep_newer=True,
+                reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                allow_concatenated_objects=True,
+            )
         tmp_name = ""
         try:
             # A retained newer sibling may hold recovery data. Do not truncate
