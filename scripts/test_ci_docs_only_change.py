@@ -359,13 +359,16 @@ def test_service_suites_accepts_skipped_legs_only_for_docs_only(branch_jobs):
     leg_expr = spec["steps"][0]["env"]["LEG_RESULTS"]
     assert {f"${{{{ needs.{leg}.result }}}}" for leg in legs} <= set(re.findall(r"\$\{\{[^}]+\}\}", leg_expr))
     assert "needs.*" not in leg_expr and "docs-only.result" not in leg_expr
-    assert run_aggregator(branch_jobs, "success success", "") == 0
-    assert run_aggregator(branch_jobs, "skipped skipped", "true") == 0
-    assert run_aggregator(branch_jobs, "success skipped", "true") == 0
-    assert run_aggregator(branch_jobs, "skipped success", "") == 1
-    assert run_aggregator(branch_jobs, "skipped success", "false") == 1
-    assert run_aggregator(branch_jobs, "failure skipped", "true") == 1
-    assert run_aggregator(branch_jobs, "cancelled", "true") == 1
+    success = ["success"] * len(legs)
+    skipped = ["skipped"] * len(legs)
+    assert run_aggregator(branch_jobs, " ".join(success), "") == 0
+    assert run_aggregator(branch_jobs, " ".join(skipped), "true") == 0
+    assert run_aggregator(branch_jobs, " ".join(["success", *skipped[1:]]), "true") == 0
+    for bad in ("failure", "cancelled"):
+        assert run_aggregator(branch_jobs, " ".join([bad, *skipped[1:]]), "true") == 1
+    for answer in ("", "false", "true"):
+        assert run_aggregator(branch_jobs, " ".join(success[1:]), answer) == 1
+        assert run_aggregator(branch_jobs, "", answer) == 1
 
 
 @pytest.mark.parametrize("job", ["packaging", "research-suite"])
@@ -378,10 +381,10 @@ def test_dev_pull_requests_run_the_same_jobs_as_dev_pushes(branch_jobs, job):
     assert evaluate(condition, passed, "true") is False  # docs-only dev pull request
 
 
-@pytest.mark.parametrize("leg", ["packaging", "research-suite"])
+@pytest.mark.parametrize("leg", sorted(TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES))
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
 @pytest.mark.parametrize("docs_only", ["", "false"])
-def test_service_suites_fails_when_packaging_or_research_does_not_succeed(branch_jobs, leg, result, docs_only):
+def test_service_suites_fails_when_any_required_leg_does_not_succeed(branch_jobs, leg, result, docs_only):
     spec = branch_jobs["service-suites"]
     assert leg in spec["needs"]
     leg_expr = spec["steps"][0]["env"]["LEG_RESULTS"]

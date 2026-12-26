@@ -1,0 +1,96 @@
+{
+  "task_id": "DEV-FIX-162C137CB2CEDB6C",
+  "problem": "branch-ci-postgres-registry-limit",
+  "register_class": "RC1",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "original_task": "OPS-CROSS-PROJECT-HOST-ACCESS-20261226",
+  "workflow_blob": "c377be0c3cd7d5f9c1d005673586023548ee2289",
+  "incidents": [
+    {
+      "pr": 9341,
+      "head": "710b913d07598999400d944e0da346fcf13cab94",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/51941894405/job/160595134066"
+    },
+    {
+      "pr": 9360,
+      "head": "b82a800dd1ef8204e021793040c9b77b5d70d29d",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/51938285004/job/160584400276"
+    }
+  ],
+  "reproduction": {
+    "observed": "Each historical job logged three toomanyrequests: Data limit exceeded responses for public.ecr.aws/docker/library/postgres:16-alpine during Initialize containers. The !cancelled() test step could still run after checkout was skipped.",
+    "base": "ecddb0a048e3456fccff83ed738054b49a2284fc",
+    "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_branch_ci_postgres_images.py -k reaches_checkout --tb=short",
+    "before": "Exit 1. Both false and empty classifier answers hit three pulls before checkout. The docs-only case passed.",
+    "after": "The selected job starts at checkout with zero service pulls. Default success() gates the four suites on health, version, database creation and both rankings bootstraps."
+  },
+  "verification": {
+    "contracts": {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_branch_ci_postgres_images.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_docs_only_change.py --tb=short",
+      "passed": 151,
+      "subtests_passed": 10,
+      "selection": "Non-docs PR, docs-only PR, missing or failed classifier, failed prerequisites, push, explicit dispatch and Smoke tooling/product/mixed/fallback selection. All eight Service suites results must be present. Only docs-only permits skipped legs.",
+      "failure_injection": "Ran workflow shell with stub clients for initdb, partial pg_ctl start, readiness, psql nonzero with valid output, wrong major, createdb, rankings bootstrap and each individual pytest failure. Checked cleanup, skip on setup failure and required aggregate failure. Sparse log over 2 GiB was removed and rejected."
+    },
+    "services": {
+      "method": "Ubuntu 24.04 worker, supervisor dependency interpreter via provision_python_distribution.py. Extracted Ubuntu PostgreSQL 16.16 packages under TMPDIR. Executed the three service job shell steps with their own env and output file, substituting only the binary directory. Used real 127.0.0.1:5432 connections, no Unix sockets.",
+      "setup": "One cluster. consultation_test and trade_journey_rankings_test each have their own rankings store. Signal uses PROBE_TEST_POSTGRES_DSN pointing to trade_journey_test. Deployment then governance share gov_approval_test. Consultation and trade_journey use separate parallel slots.",
+      "command_per_suite": "python3 -m pytest -q -p no:cacheprovider services/<suite>",
+      "real_version_negative_control": "Changed the expected major to 17 in the temporary harness against real 16.16. Setup exited 1, no pytest ran, stop exited 0 and the 40447992-byte directory was removed.",
+      "local_result": "Timeout, exit 124 at 900 seconds. The trade_journey log reached 97% during concurrent index tests with 158131-row fixtures. Require the Service suites (postgres) job on this PR for the full result.",
+      "deployment": {
+        "passed": 313
+      },
+      "governance": {
+        "passed": 733,
+        "skipped": 3
+      },
+      "consultation": {
+        "passed": 624,
+        "skipped": 18
+      },
+      "trade_journey": {
+        "status": "local_timeout"
+      },
+      "cleanup": "Stop exited 0 after timeout. Verified directory absent and port released.",
+      "prior_attempts": "Initial 480-second harness timeout, 610622460 bytes exceeded the initial 512 MiB threshold. Directory removed, remaining children terminated. Raised threshold to 2 GiB. One preflight socket bind failed before setup. Retried with socket reuse and a group-wide 900-second timeout."
+    },
+    "additional_checks": [
+      "scripts/ci_test_inventory.py check passed",
+      "test_service_suites_aggregator_rejects_sweep_or_guard_non_success passed",
+      "scripts/check_test_wall_clock.py check passed on 240s retry after 30s timeout"
+    ]
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "hosted_jobs": 0,
+    "hosted_persistent_writers": 0,
+    "hosted_count": 0,
+    "hosted_bytes": 0,
+    "hosted_growth_bytes_per_day": 0,
+    "ci_bytes_after_setup": 87951546,
+    "proposed_manifest_entry": {
+      "task": "DEV-FIX-162C137CB2CEDB6C",
+      "owner": "Branch CI / service-suites-postgres",
+      "kind": "temporary directory",
+      "pattern": "$RUNNER_TEMP/service-pg.????????",
+      "cadence": "Once per selected service-suites-postgres job on a disposable Ubuntu runner. Zero for docs-only or failed prerequisite checks.",
+      "cap": "One cluster with four test databases per job, 20-minute job timeout. 2147483648 apparent bytes checked at shutdown including the server log. Exceeding the threshold fails the job. No live filesystem quota.",
+      "bound_proof": {
+        "file": ".github/workflows/branch-ci.yml",
+        "contains": "(( bytes <= 2 * 1024 * 1024 * 1024 ))"
+      },
+      "retention": "Job lifetime only",
+      "growth_per_day": "0 retained bytes/day",
+      "cleanup": "Record mktemp path before initdb. On success or failure, always() validates the path, stops the local server if a PID file exists, measures bytes and removes the directory. Runner disposal handles forced termination."
+    },
+    "ci_sample_during_tests_bytes": 1304327196,
+    "ci_bytes_at_shutdown": 1283387403
+  },
+  "handoff": {
+    "review": "Claude to review the frozen PR and report all first-round findings together. Revisions stay on this PR and require fresh review.",
+    "registration": "RC1 register maintainer to record both job incidents. Serialized storage-manifest maintainer to reconcile the CI-only temporary directory.",
+    "resume_after_merge": "At 12:44 UTC #9341 was open on a newer head. If still active, its owner should sync the fix, rerun checks and obtain independent review of the updated candidate. #9360 already merged separately at 607295a703f661fae5d283e381e6f3f462c014d5. OPS-CROSS-PROJECT-HOST-ACCESS-20261226 retains its delivery and external acceptance. No original card, run or candidate was changed by this task."
+  }
+}

@@ -703,8 +703,6 @@ jobs:
   # budget (serial run on 1a8d420de took 26m50s). Each suite is a whole
   # directory run alone (no repo-wide conftest masking), no known-failures list,
   # deselect or skip. The final "Service suites" job is the required check.
-  # gov_approval_test backs services/deployment (GOV_APPROVAL_TEST_DSN, same
-  # pattern as persona-owner-contract.yml); consultation gets its own database.
   service-suites-postgres:
     name: Service suites (postgres)
     runs-on: ubuntu-24.04
@@ -714,19 +712,6 @@ jobs:
       - generated-files
       - docs-only
     if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:16-alpine
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_DB: gov_approval_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@v6
         with:
@@ -743,11 +728,33 @@ jobs:
           python3 -m pip install -r services/deployment/requirements.txt
           python3 -m pip install -r services/consultation/requirements.txt
 
+      # Use the same runner binaries as Smoke. Publish the directory before
+      # initdb so cleanup can handle partial initialization too.
       - name: Create isolated test databases
+        id: service_pg
+        timeout-minutes: 2
+        env:
+          PGUSER: postgres
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGCONNECT_TIMEOUT: "5"
         run: |
-          psql -h 127.0.0.1 -U postgres -c 'CREATE DATABASE consultation_test'
-          psql -h 127.0.0.1 -U postgres -c 'CREATE DATABASE trade_journey_test'
-          psql -h 127.0.0.1 -U postgres -c 'CREATE DATABASE trade_journey_rankings_test'
+          set -euo pipefail
+          bin=/usr/lib/postgresql/16/bin
+          dir=$(mktemp -d "$RUNNER_TEMP/service-pg.XXXXXXXX")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          # The test DSNs have no password. Disable Unix sockets and bind
+          # only to the disposable runner's IPv4 loopback interface.
+          "$bin/initdb" -D "$dir/data" -U "$PGUSER" --encoding=UTF8 --locale=C.UTF-8 --auth=trust
+          "$bin/pg_ctl" -D "$dir/data" -l "$dir/server.log" -w -t 45 \
+            -o "-h $PGHOST -p $PGPORT -k ''" start
+          "$bin/pg_isready" -d postgres -t 5
+          "$bin/psql" -XAt -v ON_ERROR_STOP=1 -d postgres \
+            -c "SELECT current_setting('server_version_num')::int / 10000" | grep -x 16
+          "$bin/createdb" gov_approval_test
+          "$bin/createdb" consultation_test
+          "$bin/createdb" trade_journey_test
+          "$bin/createdb" trade_journey_rankings_test
           # The consultation and trade_journey e2e/readiness tests import the BFF,
           # whose read-only rankings reader (RANKING_STORE_DSN or DATABASE_URL)
           # never bootstraps its table. Let the rankings owner store create it on
@@ -757,8 +764,8 @@ jobs:
               python3 -c "from services.foundation.postgres_json_store import PostgresJsonOwnerStore as S; import os; S(dsn=os.environ['DATABASE_URL'], table='rankings.rankings', owner_service='rankings-svc')"
           done
 
+      # Keep the default success() condition so a failed setup skips pytest.
       - name: Run postgres service tests (parallel per isolated database)
-        if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -788,10 +795,7 @@ jobs:
               python3 -m pytest -q -p no:cacheprovider services/governance >"$RUNNER_TEMP/pg-logs/governance.log" 2>&1 || s_rc=1
             exit "$s_rc"
           ) & p_gov=$!
-          # PROBE_TEST_POSTGRES_DSN points the signal-snapshot fixture at this
-          # job's service container; without it the fixture runs a second
-          # `docker run postgres:16-alpine` straight from Docker Hub, which is
-          # the rate-limited pull this job's image move removes.
+          # Pin the signal-snapshot fixture to this cluster via PROBE_TEST_POSTGRES_DSN.
           (
             TMPDIR="$RUNNER_TEMP/pg-tmp/trade_journey" \
             TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_test \
@@ -809,6 +813,22 @@ jobs:
             echo "::endgroup::"
           done
           exit "$rc"
+
+      - name: Stop isolated service PostgreSQL
+        if: ${{ always() && steps.service_pg.outputs.dir != '' }}
+        timeout-minutes: 1
+        env:
+          DIR: ${{ steps.service_pg.outputs.dir }}
+        run: |
+          set -euo pipefail
+          [[ "$DIR" == "$RUNNER_TEMP"/service-pg.???????? ]]
+          if [[ -f "$DIR/data/postmaster.pid" ]]; then
+            /usr/lib/postgresql/16/bin/pg_ctl -D "$DIR/data" -m fast -w -t 30 stop
+          fi
+          bytes=$(du -sb -- "$DIR" | cut -f1)
+          rm -rf -- "$DIR"
+          echo "PostgreSQL cluster and log used $bytes bytes at shutdown"
+          (( bytes <= 2 * 1024 * 1024 * 1024 )) || { echo "::error::PostgreSQL exceeded 2 GiB"; exit 1; }
 
   service-suites-heavy:
     name: Service suites (heavy installs)
@@ -1198,7 +1218,12 @@ jobs:
           DOCS_ONLY: ${{ needs.docs-only.outputs.docs_only }}
         run: |
           echo "leg results: $LEG_RESULTS (docs_only=${DOCS_ONLY:-false})"
-          for r in $LEG_RESULTS; do
+          # An absent result disappears during word splitting. Require all eight.
+          read -ra results <<< "$LEG_RESULTS"
+          if (( ${#results[@]} != 8 )); then
+            echo "missing or unexpected Service suites result"; exit 1
+          fi
+          for r in "${results[@]}"; do
             [[ "$r" == "success" ]] && continue
             [[ "$DOCS_ONLY" == "true" && "$r" == "skipped" ]] && continue
             echo "a Service suites leg did not succeed"; exit 1
