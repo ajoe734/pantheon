@@ -1,0 +1,39 @@
+{
+  "task_id": "BFF-DATA-SOURCE-DETAIL-OFFERING-AND-FRESHNESS-20261226",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_at": "2026-12-26",
+  "problem_register": "docs/operations/problem-register.md line 2067 (WP6.3), backend items (1) and (3)",
+  "base_commit": "b96ac25e1c8c62f24496b97da596f98ba98e2da3",
+  "changes": [
+    "observed and lineage_summary.health carry collector_offering {offered: true|false|null, reason, collector_status}, derived from the owner's observed snapshot (last_run.collector_offered/collector_status/paused_reason/offering_reason and the source:collector_offering reason marker). The source-ingest management read returns no separate offering field.",
+    "An offered=false source whose health_state is healthy, ok or unknown reads as degraded. paused and pause_reasons keep their existing lifecycle/pause meaning, as test_unoffered_collector_variants_lifecycle_guards_and_postgres_bound requires.",
+    "freshness gains last_record_at and last_ingested_at; age_seconds is measured from the newer of the two. Future stamps are ignored, and a completed run with row_count 0 is not counted as ingestion. status and stale stay the owner's verdict.",
+    "lineage_summary.datasets lists readable names; instance.datasets is unchanged.",
+    "The full list route uses the same projection as the detail route, so both return the same health and observed."
+  ],
+  "new_persistent_writer": false,
+  "manifest_sync_required": false,
+  "verification": {
+    "focused": {
+      "command": "python -m pytest -q services/control-plane/bff/test_management_data_sources_v2.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py",
+      "result": "112 passed"
+    },
+    "adjacent": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_registry_read_cost.py services/control-plane/bff/tests/{test_control_room_cpu_inventory,test_control_room_slim_views,test_bff_management_gap_003_contract_schema,test_cockpit_data_sources_exclude_test_connectors,test_cockpit_hosted_scale_routes,test_management_read_budget,test_bff_discovery_read_surfaces}.py services/control-plane/bff/test_normalized_route_uniqueness.py",
+      "result": "127 passed, 2 skipped, 1 error",
+      "preexisting_error": "test_bff_discovery_read_surfaces.py::test_alpha_factory_returns_templates_with_evaluation_metrics also errors on origin/dev"
+    },
+    "preexisting_failures_on_origin_dev": [
+      "test_bff_promotion_review_governance.py: 2 human_inbox tests",
+      "test_architecture_boundaries.py: 4 inventory contract tests"
+    ]
+  },
+  "not_verified": [
+    "Hosted detail view: no hosted read was made, so the DGBAS and NDC rows have not been confirmed against live data."
+  ],
+  "frontend_follow_up": [
+    "The drawer must render collector_offering and last_record_at/last_ingested_at; it is not in this task's artifacts.",
+    "If the drawer joins instance.datasets rather than lineage_summary.datasets, it still needs the item (2) fix."
+  ]
+}
