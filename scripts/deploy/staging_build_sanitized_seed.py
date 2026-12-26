@@ -62,7 +62,10 @@ def verify(dataset, name, schema, at):
     meta = sanitizer.validate_sanitized_snapshot_metadata(dataset["metadata"])
     require(meta["snapshot_name"] == name and meta["source_environment"] == SOURCE,
             "unexpected source or snapshot")
-    created = datetime.strptime(meta.get("created_at", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    stamp = meta.get("created_at")
+    require(isinstance(stamp, str), "missing creation time")
+    created = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    require(stamp == created.strftime("%Y-%m-%dT%H:%M:%SZ"), "noncanonical creation time")
     check_name(name, created)
     require(created <= at < created + timedelta(days=meta["retention_days"]), "future or expired seed")
     require(schema and meta["schema_migration_sha256"] == digest(schema), "schema mismatch")
@@ -174,6 +177,9 @@ def resource_link(project, kind, name):
 
 def ssh(project, host, instance_id, command, data=b""):
     require(str(instance_id).isdecimal(), "missing instance ID")
+    require((project, host, instance_id) == (DEV, VM, VM_ID)
+            or (project == STAGING and re.fullmatch("stg-seed-[0-9a-f]{24}", host)),
+            "unexpected SSH target")
     # Check the GCE identity inside the session too, before using the local
     # Unix socket or formatting a device. No caller-provided DSN or SSH target.
     guard = f"""
@@ -193,6 +199,11 @@ def normalized_schema(raw):
     require(0 < len(schema) <= 4 * 1024 * 1024 and b"CREATE TABLE public.telemetry_events" in schema,
             "missing or oversized schema")
     require(not re.search(rb"(?m)^\s*\\", schema), "unexpected psql command")
+    text = schema.decode()
+    require(not re.search(r"(?i)\b(?:password|dblink|foreign\s+(?:table|server)|user\s+mapping)\b", text)
+            and not sanitizer.RAW_EMAIL_RE.search(text)
+            and not any(pattern.search(text) for pattern in sanitizer.SECRET_VALUE_PATTERNS),
+            "unsafe schema")
     return schema
 
 
@@ -217,6 +228,12 @@ def resources(kind):
     rows = json.loads(cloud(STAGING, "compute", kind, "list", *zone, "--format=json"))
     require(isinstance(rows, list), "invalid staging inventory")
     return {row["name"]: row for row in rows}
+
+
+def check_inventory(name):
+    snapshots = resources("snapshots")
+    require(name not in snapshots and sum(n.startswith(PREFIX) for n in snapshots) < 2,
+            "snapshot collision or inventory cap")
 
 
 class Build:
@@ -255,6 +272,9 @@ class Build:
         expires = self.created + timedelta(seconds=ttl)
         labels = (f"environment=staging,owner=seed-builder,seed_build={self.token},"
                   f"created_at_epoch={int(self.created.timestamp())},expires_at_epoch={int(expires.timestamp())}")
+        if kind != "snapshots":
+            labels += (f",cleanup_policy=automatic,release_id={self.host},workflow_run_id={self.token},"
+                       f"created_at={self.created:%Y%m%dt%H%M%Sz},expires_at={expires:%Y%m%dt%H%M%Sz}")
         zone = [] if kind == "snapshots" else [f"--zone={ZONE}"]
         cloud(STAGING, "compute", kind, "create", name, *zone, f"--labels={labels}", *flags)
         row = resources(kind)[name]
@@ -262,10 +282,13 @@ class Build:
         identity["id"] = row["id"]
         return row
 
-    def provision(self, stack):
-        boot, data = self.host + "-boot", self.host + "-data"
+    def provision(self, stack, name):
+        # Atomic creation of this zonal boot disk serializes builders. Recheck
+        # the snapshot bound while holding it. Release it last.
+        boot, data = "stg-seed-builder-boot", self.host + "-data"
         self.create(stack, "disks", boot, "--size=20GB", "--type=pd-balanced",
                     "--image-project=debian-cloud", "--image-family=debian-12")
+        check_inventory(name)
         disk = self.create(stack, "disks", data, "--size=100GB", "--type=pd-balanced")
         vm = self.create(stack, "instances", self.host, "--machine-type=e2-standard-2",
                          "--network=pantheon-staging", "--subnet=pantheon-staging-asia-east1",
@@ -293,7 +316,8 @@ class Build:
         self.remote(f"""
 device=/dev/disk/by-id/google-staging-data
 test -b "$device"
-test -z "$(wipefs --noheadings --output TYPE "$device")"
+signatures=$(wipefs --noheadings --output TYPE "$device")
+test -z "$signatures"
 mkfs.ext4 -q "$device"
 mkdir /seed
 mount "$device" /seed
@@ -350,16 +374,15 @@ SELECT setval(pg_get_serial_sequence('public.telemetry_events','ingested_seq'),
 
 def live(args, created):
     name = args.snapshot_name
-    snapshots = resources("snapshots")
-    require(name not in snapshots and sum(n.startswith(PREFIX) for n in snapshots) < 2,
-            "snapshot collision or inventory cap")
+    check_inventory(name)
     schema, seed = export_dev(args, created)
     build = Build(created)
     print(f"Staging seed build {build.token}", file=sys.stderr)
     with ExitStack() as candidate:
         with ExitStack() as temporary:
-            disk = build.provision(temporary)
+            disk = build.provision(temporary, name)
             build.populate(args.password_secret, schema, seed)
+            require(resources("disks")[disk["name"]]["id"] == disk["id"], "data disk changed")
             snapshot = build.create(candidate, "snapshots", name, f"--source-disk={disk['name']}",
                                     f"--source-disk-zone={ZONE}", "--storage-location=asia-east1",
                                     ttl=args.retention_days * 86400)

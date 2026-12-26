@@ -1,6 +1,14 @@
 """Isolated fixtures only. Never invoke gcloud or read workstation databases."""
 from datetime import datetime, timedelta, timezone
 import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+from subprocess import run
+import tempfile
+import time
 
 import pytest
 
@@ -213,7 +221,7 @@ def test_build_and_cleanup(fake, capsys):
     assert not fake.inventory["disks"] and not fake.inventory["instances"]
     snapshot = fake.inventory["snapshots"][NAME]
     assert int(snapshot["labels"]["expires_at_epoch"]) == int(CREATED.timestamp()) + 7 * 86400
-    assert len(fake.deleted) == 3 and fake.deleted[1:] == [fake.deleted[0] + "-data", fake.deleted[0] + "-boot"]
+    assert len(fake.deleted) == 3 and fake.deleted[1:] == [fake.deleted[0] + "-data", "stg-seed-builder-boot"]
 
 
 @pytest.mark.parametrize("step", ["boot", "data", "vm", "ssh", "format", "secret", "initdb", "schema",
@@ -249,3 +257,122 @@ def test_cannot_publish_fixture_or_external_secret(fake):
     for extra in (["--output", "fixture"], ["--password-secret", "prod-password"]):
         assert builder.main([*LIVE, *extra]) == 1
     assert not fake.steps
+
+
+@pytest.fixture
+def postgres(tmp_path):
+    """Exercise the real SQL against two disposable DBs, on a private socket only."""
+    if os.geteuid() == 0 or not all(shutil.which(tool) for tool in ("initdb", "postgres", "psql", "pg_dump")):
+        pytest.skip("requires unprivileged local PostgreSQL 16 binaries")
+    if " 16." not in run(["postgres", "--version"], check=True, capture_output=True, text=True).stdout:
+        pytest.skip("requires PostgreSQL 16")
+    with tempfile.TemporaryDirectory() as socket:
+        data = tmp_path / "db"
+        env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": os.getenv("LD_LIBRARY_PATH", ""),
+               "PGHOST": socket, "PGUSER": "postgres", "PGDATABASE": "postgres", "LC_ALL": "C"}
+
+        def client(command, sql=b"", db="postgres"):
+            return run(shlex.split(command), env={**env, "PGDATABASE": db}, check=True,
+                       input=sql, stdout=subprocess.PIPE, timeout=20).stdout
+
+        run(["initdb", "-D", data, "-U", "postgres", "--no-sync", "--locale=C", "-E", "UTF8"],
+            env=env, check=True, timeout=20)
+        process = subprocess.Popen(["postgres", "-D", data, "-k", socket, "-h", ""], env=env)
+        try:
+            for _ in range(100):
+                if list(Path(socket).glob(".s.PGSQL.5432")):
+                    try:
+                        client(builder.PSQL, b"SELECT 1;")
+                        break
+                    except subprocess.CalledProcessError:
+                        pass
+                time.sleep(0.05)
+            client(builder.PSQL, b"""
+                CREATE DATABASE pantheon;
+                CREATE DATABASE pantheon_staging;
+            """)
+            client(builder.PSQL, b"""
+                CREATE TABLE public.telemetry_events (
+                  event_id text PRIMARY KEY, event_type text, created_at timestamptz,
+                  payload jsonb, ingested_seq bigserial, ingested_at timestamptz);
+                CREATE SCHEMA other;
+                CREATE TABLE other.empty (id text);
+                INSERT INTO public.telemetry_events
+                  SELECT n::text, 'test', now(), '{"token":"fixture-secret"}', n, now()
+                  FROM generate_series(1, 25) n;
+            """, "pantheon")
+            yield client
+        finally:
+            process.terminate()
+            try:
+                assert process.wait(timeout=10) == 0
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+
+
+def test_postgres_round_trip(fake, postgres, monkeypatch):
+    schema = builder.normalized_schema(postgres(builder.DUMP, db="pantheon"))
+
+    def transport(project, *args, data=b"", **kwargs):
+        if args[:2] == ("compute", "ssh"):
+            command = args[-1]
+            if project == builder.DEV:
+                return postgres(shlex.split(command)[-1].split(builder.DEV_EXEC)[1], data, "pantheon")
+            if "sha256sum" in command:
+                assert data == schema
+                return postgres(builder.PSQL, data, "pantheon_staging")
+            if builder.STG_EXEC + builder.PSQL in command:
+                assert b"fixture-secret" not in data
+                return postgres(builder.PSQL, data, "pantheon_staging")
+        return fake(project, *args, data=data, **kwargs)
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    meta = builder.live(builder.arguments([*LIVE, "--schema-sha256", builder.digest(schema)]), CREATED)
+    assert meta["schema_migration_sha256"] == builder.digest(schema)
+    assert postgres(builder.PSQL, b"SELECT count(*) FROM public.telemetry_events;", "pantheon_staging") == b"20\n"
+
+
+def test_snapshot_inventory_cap(fake):
+    fake.inventory["snapshots"] = {name: {"name": name} for name in (NAME + "1", NAME + "2")}
+    assert builder.main(LIVE) == 1
+    assert not fake.steps and not fake.deleted
+
+
+def test_replacement_is_not_deleted(fake):
+    build = builder.Build(CREATED)
+    name = build.host
+    row = {"name": name, "id": "9", "labels": {"seed_build": build.token},
+           "selfLink": builder.resource_link(builder.STAGING, "instances", name)}
+    fake.inventory["instances"][name] = row
+    build.cleanup("instances", name, {"id": "8"})
+    row["labels"].clear()
+    build.cleanup("instances", name, {})
+    assert not fake.deleted
+
+
+@pytest.mark.parametrize("bad", [b"\\! whoami", b"CREATE FOREIGN TABLE foo", b"person@example.org"])
+def test_unsafe_schema_refused_before_upload(bad):
+    with pytest.raises(builder.Error):
+        builder.normalized_schema(SCHEMA + b"\n" + bad)
+
+
+@pytest.mark.parametrize("corrupt", ["row", "catalog", "metadata", "snapshot"])
+def test_rejects_remote_tamper_and_compensates(fake, monkeypatch, corrupt):
+    def transport(project, *args, data=b"", **kwargs):
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.STAGING:
+            if corrupt == "row" and b"row_to_json" in data:
+                return out.replace(b"seed-17", b"seed-18")
+            if corrupt == "catalog" and b"information_schema" in data:
+                return out.replace(b"text", b"bytea")
+            if corrupt == "metadata" and builder.METADATA in args[-1]:
+                return out.replace(b"2026-11-09", b"2026-11-08")
+            if corrupt == "snapshot" and args[1:3] == ("snapshots", "create"):
+                fake.inventory["snapshots"][NAME]["sourceDiskId"] = "999"
+        return out
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    assert builder.main(LIVE) == 1
+    assert not any(fake.inventory.values())
