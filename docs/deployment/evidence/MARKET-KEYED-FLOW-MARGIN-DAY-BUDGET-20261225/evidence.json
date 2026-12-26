@@ -1,0 +1,113 @@
+{
+  "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "branch": "task/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "base_dev_sha": "0b1e307710a96d96c54874c508375fd051aa9f73",
+  "verified_at_dev_sha": "b96ac25e1c8c62f24496b97da596f98ba98e2da3",
+  "dev_ff_note": "Fast-forwarded from b96ac25e1c to 0b1e307710 (PR #9343, acceptance/source_ingest_cold_start.py only; zero overlap with scoped files or tests).",
+  "already_merged_subtasks": [
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV",
+      "pr": 9290,
+      "merge_commit": "9bf297ca7d6d05b243428c08959d0255153b450a",
+      "summary": "Derived 6A limit boundary tests in scripts/test_check_market_data_budget.py and removed unreferenced FULL_MARKET_CHIP_DAILY_MB_BOUND.",
+      "reapplied": false
+    },
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-2",
+      "pr": 9298,
+      "merge_commit": "fe24252998422a3f645263af9b26f3fa8718f5ff",
+      "summary": "Raised tw_institutional_flow and tw_margin_short_balance day_budget_bytes to 1 * _MB (1,000,000 B); added DailyBudgetError.rejection() and MarketDataStorageManifest.keyed_rejections surfaced in storage_refs.keyed_rejections (preserved across compact_receipt_storage_refs); updated SD section 6A; extended scripts/backfill_keyed_aux_datasets.py for flow/margin from 2026-12-22 onward.",
+      "reapplied": false
+    },
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-3",
+      "pr": 9319,
+      "merge_commit": "9618cef57a408bb518f7bebb5dd034cf40ccba43",
+      "summary": "Registered both datasets in docs/operations/storage-manifest.json under part-g{generation}.jsonl scoped_budgets and updated growth_per_day.",
+      "reapplied": false
+    },
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-4",
+      "pr": 9336,
+      "merge_commit": "867b885f964575fce33a3bbcaff2dfbe952a3402",
+      "summary": "Added stored_check (key-by-key, content-hash, per-connector comparison against normalized/ run files) and read-only --verify mode to scripts/backfill_keyed_aux_datasets.py.",
+      "reapplied": false
+    }
+  ],
+  "changes_in_this_pr": [
+    "services/source_ingestion/tests/test_datasets_keyed_write.py: added test_two_batch_tpex_then_twse_merge_and_partial_day_refusal covering the hosted two-batch sequence (TPEx then TWSE merge fitting within day_budget_bytes, and oversized TWSE second batch leaving TPEx partial partition intact while reporting keyed_rejections through manifest, compact_receipt_storage_refs, and LazyStorageRefs).",
+    "docs/deployment/evidence/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225/evidence.json: consolidated audit, deterministic verification outputs, and coordinator hosted runbook."
+  ],
+  "audit_summary": {
+    "full_day_budgets": {
+      "tw_institutional_flow": {
+        "day_budget_bytes": 1000000,
+        "estimated_full_day_bytes": 500000,
+        "estimated_multiple": 2.0,
+        "retention_days": 2555,
+        "status": "ESTIMATE pending hosted full TWSE+TPEx measurement"
+      },
+      "tw_margin_short_balance": {
+        "day_budget_bytes": 1000000,
+        "estimated_full_day_bytes": 440000,
+        "estimated_multiple": 2.27,
+        "retention_days": 2555,
+        "status": "ESTIMATE pending hosted full TWSE+TPEx measurement"
+      },
+      "headroom_rule": "Coordinator must confirm day_budget_bytes >= 1.5 * largest measured full TWSE+TPEx day (max projected_bytes <= 666,666 B for a 1,000,000 B budget). If any complete TWSE+TPEx day exceeds 666,666 B, raise day_budget_bytes, SD section 6A, and docs/operations/storage-manifest.json before --apply."
+    },
+    "refusal_readback": "Dual mode: DailyBudgetError.rejection() -> MarketDataStorageManifest.keyed_rejections -> storage_refs.keyed_rejections in ingest result, SourceHealth.metadata.storage_refs, and compacted IngestReceipt.storage_refs (LazyStorageRefs) with fields {dataset, partition, bytes, day_budget_bytes}. keyed_only mode: raises DailyBudgetError naming the same four values. No new endpoint or writer. Now also verified by test_two_batch_tpex_then_twse_merge_and_partial_day_refusal for the partial-day merge refusal sequence.",
+    "backfill_dry_run_default": "scripts/backfill_keyed_aux_datasets.py --datasets tw_institutional_flow tw_margin_short_balance [--since 2026-12-22] defaults to dry-run and writes nothing, reporting per-date rows_by_connector, normalized_rows, projected_bytes vs day_budget_bytes, and over_budget. --apply writes solely through KeyedDatasetStore.",
+    "conflicting_duplicate_keys": "Reports disagreement_dates, disagreement_keys_count, disagreements[] (key, distinct_versions, fields_differing, sample_files), and dates[].stored_check.conflicting_keys.",
+    "design_and_storage_manifest": "SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16.md section 6A and docs/operations/storage-manifest.json (scoped_budgets under part-g{generation}.jsonl) state cadence, count, size (ESTIMATE), growth_per_day, cap, cleanup, readers, and bound_proof. Note: docker-compose.yml sets SOURCE_INGEST_RETENTION_SWEEP_MODE=dry_run, so the 1.75 GB/dataset retention total holds only in delete mode. No additional manifest sync is required unless hosted measurement changes the budget or size entries.",
+    "per_date_verification": "Read-only --verify checks stored keyed partitions against normalized/ run files by formal key and content_hash, per connector (expected/stored/missing/mismatched/extra), flagging rows_without_key, corrupt/unreadable parts, digest/key_version mismatches, and empty dates. Note: completeness is relative to normalized/; a source absent from normalized/ must be checked via by_connector."
+  },
+  "coordinator_hosted_runbook": {
+    "hosted_writes_by_owner": false,
+    "owner_note": "No hosted access or writes performed by owner.",
+    "step_1_readonly_dry_run_and_measurement_command": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance --since 2026-12-22",
+    "step_1_notes": "Read-only, writes nothing. dates[].projected_bytes is the exact gzip size KeyedDatasetStore would publish. Verify every complete TWSE+TPEx trading day from 2026-12-22 onward has projected_bytes <= 666,666 (1,000,000 >= 1.5 * max(projected_bytes)), over_budget_partitions_count == 0, and both TWSE and TPEx connectors present in rows_by_connector.",
+    "step_2_operator_approved_apply_command": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance --since 2026-12-22 --apply",
+    "step_2_notes": "Coordinator-only, ONLY after deployment of #9298, #9319, #9336, and this PR, Step 1 >= 1.5x measurement confirmation, and explicit operator approval.",
+    "step_3_readonly_verify_command": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance --since 2026-12-22 --verify",
+    "step_3_notes": "Read-only, writes nothing. Exits 0 iff every date >= 2026-12-22 of both datasets has stored_check.complete == true.",
+    "required_coordinator_evidence": [
+      "Deployed commit SHA / container identity serving #9298, #9319, #9336, and this PR",
+      "Full Step 1 dry-run JSON report proving max_measured_full_day_bytes (complete TWSE+TPEx days), day_budget_bytes / max_measured_full_day_bytes >= 1.5, over_budget_partitions == [], and disagreements review",
+      "Operator approval reference authorizing Step 2 --apply",
+      "Full Step 2 --apply JSON report showing verification_failures == [] and over_budget_partitions == []",
+      "Step 3 --verify exit code 0 and full JSON report showing stored_complete == true for both datasets, and for every date >= 2026-12-22: stored_check.complete == true, missing_keys == 0, mismatched_keys == 0, rows_without_key == 0, and by_connector showing expected == stored with BOTH TWSE and TPEx connectors present on each complete trading day (remembering --verify compares against normalized/ and cannot detect a source absent from normalized/)"
+    ]
+  },
+  "verification": [
+    {
+      "batch": "Batch A (4 pytest suites, including new test_two_batch_tpex_then_twse_merge_and_partial_day_refusal)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_backfill_keyed_aux_datasets.py services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_market_data_storage.py",
+      "exit_code": 0,
+      "result": "170 passed, 1 warning in 198.41s (0:03:18)"
+    },
+    {
+      "batch": "Batch B (market data budget test suite)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_market_data_budget.py",
+      "exit_code": 0,
+      "result": "22 passed, 6 subtests passed in 133.42s (0:02:13)"
+    },
+    {
+      "batch": "Batch C (budget check script, storage manifest check script, scoped_budgets bound_proof check)",
+      "command": ".venv-pantheon/bin/python3 scripts/check_market_data_budget.py --output \"$TMPDIR/budget_report.json\" && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && <scoped_budgets bound_proof assertion>",
+      "exit_code": 0,
+      "result": "check_market_data_budget.py: ok=true, passed=35, waived=8, failed=0, measured=3, elapsed_seconds=128.2 (diagnostic elapsed_seconds 128.168 > 120s non-blocking alarm while 3 CPU-bound suites ran concurrently); tw_institutional_flow day_bytes=114184.0 <= 1000000.0, tw_margin_short_balance day_bytes=37480.0 <= 1000000.0 (both declared_budget_bytes=1000000.0); check_storage_manifest.py: passed=true, entries=406, waivers=4, failures=[]; SCOPED_BOUND_PROOF_OK ['keyed/tw_institutional_flow partitions (official TWSE + TPEx daily rows)', 'keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)']"
+    }
+  ],
+  "acceptance_status": {
+    "1_day_budget_1_5x_and_docs_manifest": "local_verified_estimate_only; hosted full TWSE+TPEx measurement pending coordinator Step 1",
+    "2_refusal_visible_in_readback_no_new_endpoint_or_writer": "local_verified",
+    "3_backfill_tool_dry_run_default_apply_via_store": "local_verified",
+    "4_tests_full_day_refusal_dry_run": "local_verified",
+    "5_hosted_backfill_and_per_date_readback": "pending_coordinator_hosted_after_deploy_and_operator_approval",
+    "6_independent_review_required_ci_no_owner_hosted_writes": "pending_review_and_ci; no hosted writes by owner"
+  },
+  "manifest_sync_required": false
+}
