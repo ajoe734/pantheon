@@ -1,0 +1,87 @@
+{
+  "task_id": "STAGING-SANITIZED-SEED-SNAPSHOT-BUILDER-20261226",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC1",
+  "scope": "Local verification only with isolated fixtures and a simulated GCE interface. No hosted reads, changes, dispatch, GitHub variable updates or cloud costs.",
+  "tested_source_commit": "2fa522de8d7f662d25c65be5c324b79af9a61490",
+  "reproduction": {
+    "fixture": "pantheon-stg-sanitized-seed-20261109-v6",
+    "created_at": "2026-11-09T00:00:00Z",
+    "retention_days": 7,
+    "expired_at": "2026-11-16T00:00:00Z",
+    "checked_at": "2026-12-26T00:00:00Z",
+    "result": "Existing metadata validation accepts this date and rejects extending retention to 47 days. Builder rejects at expiry and later, including this fixture. No replay against hosted staging."
+  },
+  "local_validation": [
+    {
+      "command": "python3 scripts/deploy/staging_build_sanitized_seed.py --dry-run --snapshot-name pantheon-stg-sanitized-seed-$(date -u +%Y%m%d)-v1 --output \"$scratch/seed\"",
+      "exit": 0,
+      "fixture_bytes": {"dataset.json": 689, "schema.sql": 86, "sanitized/snapshot-metadata.json": 404},
+      "dataset_sha256": "sha256:51462c85d1930d1a27f55b5b65e55ac3dfe22a9fc4772448d2427b72ba596bce",
+      "schema_migration_sha256": "sha256:b0fb95448d0bd586725fedbd37cf646efbd8f0ef8e19f30b7adac2ff4d045714"
+    },
+    {
+      "command": "python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py tests/deployment/test_staging_release.py::StagingSanitizeAndGateTests tests/deployment/test_staging_release.py::ReleaseManifestContractTests --tb=short",
+      "environment": "Repository-provisioned Python 3.12 with PostgreSQL 16.16 client and server binaries on PATH. Non-root, private Unix socket, no TCP listener.",
+      "exit": 0,
+      "passed": 76,
+      "subtests_passed": 13,
+      "collector": "25 isolated events in source, 20 after projection, one empty secondary table. Actual verify-pre-start collector queried restored PostgreSQL via a simulated Docker interface. Name, row counts and canonical dataset hashes matched.",
+      "failure_cases": "Unverified routes, conflicting identities, secret names, UTC day/version, future or expired timestamps, bool/0/8 retention, missing and altered metadata, altered DDL/rows/catalog/snapshot, unowned and replaced resources, creation failures after insertion, SSH, mount, secret, initdb, schema, load, readback, unmount, snapshot and deletion failures."
+    },
+    {"command": "python3 scripts/ci_test_inventory.py check", "exit": 0},
+    {"command": "python3 scripts/check_test_wall_clock.py check", "exit": 0}
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_product_runtime_writers": 0,
+    "cadence": "Explicit operator invocation only. Zero bytes and resources added on idle days.",
+    "proposed_manifest_entries": [
+      {
+        "owner": "Staging delivery",
+        "kind": "image",
+        "pattern": "pantheon-stg-20260902/global/snapshots/pantheon-stg-sanitized-seed-YYYYMMDD-vN",
+        "cadence": "One per successful live refresh",
+        "count_at_hosted_scale": "0 to 2 including predecessor",
+        "size": "100 GB source disk each, actual snapshot storage depends on changed blocks",
+        "growth_per_day": "0 idle, up to 100 GB logical per successful refresh, at most 200 GB logical retained",
+        "cap": "Two seed names across all revisions, serialized by unique zonal boot disk. DDL <= 4 MiB, <=20 projected event rows <=32768 canonical bytes.",
+        "retention": "1 to 7 days from UTC creation, exclusive upper endpoint",
+        "cleanup": "On error compensate this build's candidate only. Operator removes superseded and expired snapshots after identity and reference checks. No automatic GCE snapshot expiry.",
+        "bound_proof": {"file": "scripts/deploy/staging_build_sanitized_seed.py", "contains": "sum(n.startswith(PREFIX) for n in snapshots) < 2"}
+      },
+      {
+        "owner": "Staging delivery",
+        "kind": "temporary_gce_builder",
+        "pattern": "pantheon-stg-20260902/asia-east1-b/stg-seed-*",
+        "cadence": "One serialized temporary builder per live invocation",
+        "count_at_hosted_scale": "1 VM, 1 ephemeral IP, 2 disks, 0 after verified cleanup",
+        "size": "20 GB boot plus 100 GB ext4 data. One metadata file and a freshly initialized staging PGDATA on the data disk.",
+        "growth_per_day": "120 GB provisioned per attempt, zero net after cleanup",
+        "cap": "One builder boot disk in the fixed zone, one data disk and one e2-standard-2 VM per attempt",
+        "retention": "Invocation only, 7200-second fallback cleanup labels",
+        "cleanup": "ExitStack deletes owned VM before disks and checks absence. Existing staging sweeper can discover expired labeled remnants. Operator investigates any failed cleanup using the unique build token.",
+        "bound_proof": {"file": "scripts/deploy/staging_build_sanitized_seed.py", "contains": "boot, data = \"stg-seed-builder-boot\", self.host + \"-data\""}
+      },
+      {
+        "owner": "Staging delivery",
+        "kind": "file",
+        "pattern": "<offline output>/{dataset.json,schema.sql,sanitized/snapshot-metadata.json}",
+        "cadence": "Manual dry-run only",
+        "count_at_hosted_scale": "0 hosted, 3 local files per invocation",
+        "size": "1179 bytes measured for revision 1",
+        "growth_per_day": "0 hosted, under 2 KiB per local invocation",
+        "cap": "One fixed fixture, one new directory per invocation, bounded revision length",
+        "retention": "Local inspection only",
+        "cleanup": "Remove with caller scratch workspace after inspection",
+        "bound_proof": {"file": "scripts/deploy/staging_build_sanitized_seed.py", "contains": "output.mkdir(mode=0o700)"}
+      }
+    ]
+  },
+  "residual_findings": [
+    "The shared staging validator bounds retention_days but does not enforce elapsed age. The collector can substitute a missing dataset hash. The builder independently rejects these cases. The RC1 coordinator should track consumer-side enforcement separately.",
+    "Physical snapshot deletion is an operator responsibility. Existing staging orphan discovery covers instances, disks and addresses only."
+  ]
+}
