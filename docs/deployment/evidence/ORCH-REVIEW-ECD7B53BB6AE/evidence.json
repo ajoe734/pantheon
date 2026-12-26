@@ -1,0 +1,88 @@
+{
+  "task_id": "ORCH-REVIEW-ECD7B53BB6AE",
+  "reviewed_pr": 9355,
+  "reviewed_merge": "ecd7b53bb6aed2f0a9756165fb8445516e814d8f",
+  "method": "git show --first-parent -m ecd7b53bb6aed2f0a9756165fb8445516e814d8f. Line references below use that merge unless marked as the fix. Both files were unchanged at the review base 607295a703f661fae5d283e381e6f3f462c014d5.",
+  "review": {
+    ".orchestrator/supervisor.py": [
+      "18513–18556, 18589–18624, 4549–4568. Both passes reserve process_queue and check watchdog safe mode. A successful launch ends its reservation. Only remaining launch slots are retried, with the same cycle base cache. Nonempty observations can trigger re-evaluation even on failed probes but cannot themselves grant launch authority.",
+      "4143–4175, 4196–4299, 4305–4328, 4365–4397. Promotion, command runtime, leases, backoff, active task, admission, late generation, wait and reviewer-author conflict gates still apply. No approval or assignment authority was added. See test_delivery_revalidates_account_capacity and test_reviewer_authored_head_queued_before_promotion_never_launches.",
+      "1895–1917, 2692–2766, 18560–18588, 18702–18733. Defect confirmed. Each call independently admitted up to refresh_max_per_cycle endpoints, so two batches could spend twice the limit. Raw tuple removal could also repeat normalized IDs or lose a later check_capacity request. The fix merges demands once in queue-first order, retains capacity upgrades and splits the bounded list at the immediate prefix.",
+      "18241–18269, 18283–18299, 18679–18733. Separate reserved commits update delivery_health. Maintenance sees immediate results and uses existing assignment and quota rules. Deferred results feed the next cycle. No new file removal or overwrite target. Topology cleanup (2180–2228) and reserved worktree pruning (18734–18744, 19038 onward) remain in place.",
+      "8058 onward, 8349 onward, 18593–18623. The retry uses the existing token, receipt recovery and compare-and-swap protocol for each new reservation. No new timer, restart command, timeout or watchdog override. Defaults remain 300 s evidence TTL, 60 s retry and four endpoints per cycle. See test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart and test_quota_exhaustion_fallback_selects_healthy_lane_preserving_reviewer.",
+      "18292–18298, 18679–18733. The explicit refresh signal is consumed in maintenance as a one-cycle demand. A crash between maintenance and a deferred probe could leave that probe unobserved until another eligible refresh. No such crash was observed. There is no per-target delivery receipt for probes."
+    ],
+    ".orchestrator/test_supervisor.py": [
+      "13969–13983, 13985–14073. The order checks covered the happy path, but replacing probe_demanded_delivery_health hid both independent limits. The revised fixture uses a temporary directory and the real target selection, mocks provider I/O and asserts the complete launch and maintenance sequence.",
+      "Fix lines 13985–14084. Two regressions exercise a fully spent one-probe budget and a normalized duplicate carrying a capacity upgrade. No live providers, workers or service configuration are used by these tests."
+    ]
+  },
+  "runtime_observation": {
+    "source": "Read-only coordination-root/.orchestrator/worker-runtime/state.json supervisor.last_cycle_metrics.phase_elapsed and command_runtime_health, matching runtime/live-supervisor-mainroot-config.json state path. This is a rolling snapshot.",
+    "activity_window_utc": "[2026-12-26T12:20:00Z, 2026-12-26T12:42:00Z)",
+    "activity_check": "Filter the activity log tail by ts and type. Join wake_queued to worker_started by queue_event_id, task_id and target_agent. All 12 new intents started exactly once. The 13th start was evt-20261226T121101Z-d5466eae queued earlier. No repeated started event IDs. This cannot establish that all eligible work was enqueued.",
+    "approval_check": "Both review_approved records in the window matched the earlier Codex handoffs and Antigravity bridge actor, PR and head. #9367 at 0271092cebc71217e2951debf34d38790f5d4dcd and #9360 at 0dd667fea679f3364376daa68cba4281c6371287. No mismatch observed in this sample.",
+    "cleanup_and_restarts": "13 watchdog observations reported supervisor_healthy and observe_only. At 12:20:21Z and 12:31:29Z host_storage_swept reported zero worktree archives and zero idle temp entries, one Antigravity history entry each. Aggregate records cannot establish whether every removal was correct or exclude events outside this window.",
+    "snapshot": {
+      "started_at": "2026-12-26T10:35:21Z",
+      "last_loop_finished_at": "2026-12-26T12:36:46Z",
+      "last_heartbeat_at": "2026-12-26T12:36:53Z",
+      "runtime": "ecd7b53bb6aed2f0a9756165fb8445516e814d8f",
+      "phases": {
+        "inspect_command_runtime_health": 1,
+        "record_command_runtime_health_reserved": 1,
+        "process_queue_reserved": 4,
+        "load_immediate_health_runtime_snapshot": 1,
+        "probe_delivery_health:claude": 1,
+        "apply_immediate_delivery_health_observations": 1,
+        "process_queue_after_health_refresh_reserved": 2,
+        "load_post_maintenance_health_runtime_snapshot": 1,
+        "probe_delivery_health:antigravity": 1,
+        "probe_delivery_health:antigravity2": 1,
+        "probe_delivery_health:codex1_1": 1,
+        "probe_delivery_health:codex1_3": 1,
+        "apply_delivery_health_observations": 1
+      },
+      "health_bytes": 3803
+    },
+    "comparison": "Five probe phases, one per endpoint, on the recorded runtime with refresh_max_per_cycle=4. The first probe preceded the queue retry and four followed maintenance."
+  },
+  "residual_findings": [
+    "At 12:23:01Z and 12:32:46Z task_reassignment_sync_failed reported status_task_lock_busy on recover (fail_closed). No causal link established to #9355. Development tooling coordinator should check lock contention and projection recovery."
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "change": "Limits input to the existing recurring delivery health refresh. No new job, file, schema or append stream. Proposed entry for serialized sync only.",
+    "proposed_manifest_entry": {
+      "owner": "Development tooling / supervisor",
+      "kind": "cache",
+      "pattern": ".orchestrator/worker-runtime/state.json#delivery_health",
+      "cadence": "On demand in each supervisor cycle. Live poll interval 30 s, TTL 300 s, retry 60 s. Up to two observation batches sharing four endpoint probes per cycle. Worker launch setting remains 10 per tick.",
+      "count_at_hosted_scale": "Development host only. One existing cache with 12 endpoints and 6 accounts sampled. Zero product-host writers added.",
+      "size_at_hosted_scale": "3803 bytes for the sampled delivery_health subtree using json.dumps and UTF-8. No new persistent fields.",
+      "growth_per_day": "At 2880 nominal ticks/day, up to 11520 endpoint probes. Existing identities are replaced, zero additional retained history rows or files per day. Serialized size varies with current evidence.",
+      "cap": "refresh_max_per_cycle distinct endpoints across both batches. Cache cardinality follows configured delivery endpoints and accounts, with no separate byte ceiling.",
+      "cleanup": "Cycle-local target maps expire at return. New observations replace prior rows. reconcile_delivery_health_topology prunes unconfigured identities during maintenance.",
+      "bound_proof": {
+        "file": ".orchestrator/supervisor.py",
+        "contains": "if len(targets) >= limit:"
+      }
+    }
+  },
+  "validation": {
+    "environment": "Provisioned checkout via scripts/dev/provision_python_distribution.py --venv-dir \"$D/venv\" --print-python, with D from mktemp -d under the worker TMPDIR. PY denotes that interpreter. Test-only subprocesses used no inherited ORCH_* or PANTHEON_* bindings for the isolated batches.",
+    "reproduce_on_original": "In a disposable checkout at the reviewed merge use the revised .orchestrator/test_supervisor.py with the original supervisor.py. Run \"$PY\" -m pytest -q -p no:cacheprovider .orchestrator/test_supervisor.py -k \"run_once_refreshes_expired or run_once_shares_health or run_once_merges_planned\".",
+    "before": "Exit 1. Two failures, one pass. Limit 1 admitted codex and codex2. Limit 2 admitted codex, codex2 and codex again.",
+    "after": "Same selection plus duplicate_capacity_request or run_once_orders_launch. Exit 0, 5 passed. The queue-first probe includes the planned capacity check.",
+    "other_suites": "\"$PY\" -m pytest -q -p no:cacheprovider .orchestrator/test_supervisor_*.py",
+    "other_result": "Exit 0, 77 passed and 20 subtests passed. An earlier attempt kept an inherited ORCH_WORKSPACE_PATH without its matching worktree binding and the simulated CLI correctly refused it.",
+    "initial_main_suite": "552 passed and 1 failed. A nested runner mounted the parent worker temporary tree read-only, including the simulated task lock and evidence path. The original queue restart test passed unchanged with private scratch backed by mktemp -d under TMPDIR. No production sandbox or recovery test changes.",
+    "main_suite": "scratch=$(mktemp -d) && sidecars=$(mktemp -d) && timeout 900 bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind \"$scratch\" /var/tmp --bind \"$sidecars\" /tmp/.orchestrator --setenv TMPDIR /var/tmp --setenv PYTHONDONTWRITEBYTECODE 1 \"$PY\" -m pytest -q -p no:cacheprovider --tb=short .orchestrator/test_supervisor.py .orchestrator/test_runtime_state.py",
+    "isolation": "The first private scratch run passed the queue restart test but failed test_assignment_consumer_must_not_complete_from_deleted_canonical_row on a fixed /tmp/.orchestrator/task-state.lock (552 passed). The final invocation maps a second private directory there for that fixture. No tests were skipped or relaxed.",
+    "tested_blobs": {
+      ".orchestrator/supervisor.py": "51f1df5f75ba13a3ccbb5510bb1bf42041d4a91d",
+      ".orchestrator/test_supervisor.py": "329e2f2e5c87b97d2633cae6e6a4960e9dca7b51"
+    },
+    "main_result": "Exit 0. 553 passed, 247 subtests passed."
+  }
+}
