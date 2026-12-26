@@ -3645,3 +3645,67 @@ def test_r11_no_rows_served_view_hides_internal_bookkeeping(tmp_path):
         served = current.get("rt-3252fa75")
         assert not served.get("pool_risk_snapshots")
         assert not internal & set(served)
+
+
+def _r12_event(day: date, clock: str, event_id: str, *, cash: float, revision: int):
+    ev = _v3_idle_snapshot(
+        day, created=f"{day.isoformat()}T{clock}Z", event_id=event_id, cash=cash, fill_count=1
+    )
+    ev["metadata"]["account_facts"]["ledger_revision"] = revision
+    return ev
+
+
+@pytest.mark.parametrize("real_update", [False, True])
+def test_r12_legacy_cache_without_revision_is_protected_by_ledger_book(tmp_path, real_update):
+    """R12 finding 1: a summary stored before revisions were cached keeps the official book's account."""
+    days = _trading_days_nov27_dec24()
+    dec24 = days[-1]
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json"))
+    for i, d in enumerate(days[:-1]):
+        store.project_event(_r12_event(d, "06:00:00", f"rss-{d}", cash=100000.0, revision=i + 1))
+    store.project_event(_r12_event(dec24, "05:29:00", "a", cash=94000.0, revision=21))
+    store = _reopen_stripped_summary(
+        store,
+        tmp_path / "legacy.json",
+        row_keys=("_account_revision", "_account_fill_count"),
+        summary_keys=(prs.ACCOUNT_REVISION_KEY, prs.ACCOUNT_OBSERVED_AT_KEY, prs.ACCOUNT_DAY_KEY),
+    )
+    cash, revision = (100000.0, 22) if real_update else (100000.0, 20)
+    store.project_event(_r12_event(dec24, "06:30:00", "b", cash=cash, revision=revision))
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / "legacy.json"))
+    store.project_event(_plain_hb(dec24, created=f"{dec24.isoformat()}T07:00:00Z", event_id="hb"))
+    served = store.get("rt-3252fa75")
+    row = served["pool_risk_snapshots"][-1]
+    health, _ = _eval_served_verdict(served, dec24)
+    if real_update:
+        assert (row["equity"], row["ladder_state"]) == (100000.0, "normal")
+    else:
+        assert (row["equity"], row["ladder_state"]) == (94000.0, "reduce_only")
+        assert row["drawdown_pct"] == pytest.approx(0.06)
+        assert health["drawdown_utilisation"]["value"] == pytest.approx(0.06)
+
+
+@pytest.mark.parametrize("order", ["".join(p) for p in itertools.permutations("ABC")])
+def test_r12_same_day_book_order_survives_next_day_refresh(tmp_path, order):
+    """R12 finding 2: an equal-value refresh on the next day never lets an older same-day revision win."""
+    days = _trading_days_nov27_dec24()
+    dec23, dec24 = days[-2], days[-1]
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json"))
+    for i, d in enumerate(days[:-2]):
+        store.project_event(_r12_event(d, "06:00:00", f"rss-{d}", cash=100000.0, revision=i + 1))
+    events = {
+        "A": _r12_event(dec23, "05:29:00", "a", cash=94000.0, revision=21),
+        "B": _r12_event(dec23, "06:30:00", "b", cash=100000.0, revision=20),
+        "C": _r12_event(dec24, "06:00:00", "c", cash=94000.0, revision=22),
+    }
+    for name in order:
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json"))
+        store.project_event(copy.deepcopy(events[name]))
+    served = RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json")).get("rt-3252fa75")
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    for d in (dec23, dec24):
+        row = by_day[d.isoformat()]
+        assert (row["equity"], row["ladder_state"]) == (94000.0, "reduce_only"), d
+        assert row["drawdown_pct"] == pytest.approx(0.06), d
+    health, _ = _eval_served_verdict(served, dec24)
+    assert health["drawdown_utilisation"]["value"] == pytest.approx(0.12)
