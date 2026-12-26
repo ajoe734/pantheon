@@ -588,11 +588,17 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
         # Postgres leg: dedicated DBs per concurrent slot while keeping gov_approval_test
         # for deployment and governance (sequential in one slot).
         pg_steps = self.branch_ci["jobs"]["service-suites-postgres"]["steps"]
-        pg_create = next(s["run"] for s in pg_steps if "CREATE DATABASE consultation_test" in s.get("run", ""))
+        pg_create = next(s["run"] for s in pg_steps if s.get("id") == "service_pg")
         pg_run = next(s["run"] for s in pg_steps if "services/governance" in s.get("run", ""))
-        self.assertIn("CREATE DATABASE trade_journey_test", pg_create)
-        self.assertIn("CREATE DATABASE trade_journey_rankings_test", pg_create)
-        self.assertIn("GOV_APPROVAL_TEST_DSN=postgresql://postgres@127.0.0.1:5432/gov_approval_test", pg_run)
+        for db in ("gov_approval_test", "consultation_test", "trade_journey_test", "trade_journey_rankings_test"):
+            self.assertIn(f'"$bin/createdb" {db}', pg_create)
+        self.assertIn("for db in consultation_test trade_journey_rankings_test; do", pg_create)
+        self.assertIn("DATABASE_URL=postgresql://postgres@127.0.0.1:5432/consultation_test", pg_run)
+        self.assertEqual(pg_run.count("GOV_APPROVAL_TEST_DSN=postgresql://postgres@127.0.0.1:5432/gov_approval_test"), 2)
+        self.assertLess(pg_run.index("services/deployment"), pg_run.index("services/governance"))
+        self.assertIn('for pid in "$p_cons" "$p_gov" "$p_tj"; do', pg_run)
+        for slot in ("cons", "gov", "tj"):
+            self.assertIn(f") & p_{slot}=$!", pg_run)
         self.assertIn("TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_test", pg_run)
         self.assertIn("DATABASE_URL=postgresql://postgres@127.0.0.1:5432/trade_journey_rankings_test", pg_run)
         for line in pg_run.splitlines():
