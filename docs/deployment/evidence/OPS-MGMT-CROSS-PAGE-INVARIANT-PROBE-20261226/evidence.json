@@ -5,7 +5,7 @@
   "reviewer": "Antigravity",
   "scope": "Source and isolated HTTP verification only. No hosted operations, BFF edits or deployment changes.",
   "base": "025c7f0f7f32b5713723bc3e8d655bf80ace4f6c",
-  "implementation_commit": "7759a632761926ff5df3db1f1f1954a1511e7a8d",
+  "implementation_commit": "65db10c677cc2049c2f78dff2835fe64b2ec00f8",
   "problem_register": "WP2.1/WP2.3 Cross-page Management truth contradictions",
   "hosted_verification": "not run",
   "contracts": {
@@ -13,8 +13,8 @@
     "pnl": "Compare cockpit portfolio_book_summary, pulse summary, sum of pulse runtime telemetry metrics and exposure summary. All must carry TWD. Decimal max minus min must be <= 0.05. Missing totals and missing or conflicting currency fail independently.",
     "buckets": "Unfiltered strategies page total excludes retired. Check visible_state_counts against sampled rows and available owner counts. /personas has no status histogram. Recount projected state, retired vs active, purpose, scope and fleet lifecycle buckets against page_info and fleet population.",
     "ranking": "data.evidence_refs may be empty with matching summary count. Require visible evidence on each trading row and nonblank string ref_id on every reference at both levels.",
-    "risk": "Risk radar reports indicator counts, not open incidents. Recount its risk states and totals. Compare /bff/incidents filtered to the owner's open and investigating states to cockpit runtime_health.groups[incident].details.open_incidents. A verified zero is valid.",
-    "limits": "Directory pagination stops after ten pages of 200 or a repeated cursor. Fleet, ranking, incidents and radar require complete pages of up to 200. Partial comparisons fail. Strategies use the first 20 rows and whole-population counts.",
+    "risk": "Check each radar surface and returned_indicator_count before merging. Require consistent page totals, indicator_count, by_risk_state and derived buckets throughout. Recount distinct indicator IDs and observed states across the complete population.",
+    "limits": "Directory and radar each stop at ten pages of 200 with cycle detection. Fleet, ranking and each incident status require one complete page of up to 200. Partial comparisons fail. Strategies use the first 20 rows and whole-population counts.",
     "sources": [
       "services/control-plane/bff/management_read_models/service.py",
       "services/control-plane/bff/pm12/service.py",
@@ -23,65 +23,61 @@
       "services/control-plane/bff/personas/fleet_classification.py",
       "services/control-plane/bff/strategies/routes/collection.py",
       "services/control-plane/bff/incidents/router.py",
-      "services/control-plane/bff/ports/lifecycle_telemetry_governance.py"
-    ]
+      "services/control-plane/bff/ports/lifecycle_telemetry_governance.py",
+      "services/control-plane/bff/incidents/service.py"
+    ],
+    "incidents": "Separate GETs for open and investigating send the status filter to the owner before its history limit. Require complete, healthy, status-specific pages with disjoint unique incident IDs. Compare the sum with cockpit runtime_health.groups[incident].details.open_incidents. Verified zero is valid."
   },
   "validation": [
     {
-      "command": "python -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short --durations=6",
-      "passed": 514,
-      "seconds": 559.74,
+      "command": "python -m pytest -q scripts/test_probe_management_cross_page_invariants.py scripts/test_dev_acceptance_stage.py -k 'test_probe_management_cross_page_invariants or cross_page or cli_exit_code or cli_internal_crawl or viewer_login or owner_capture' --tb=short --durations=6",
+      "passed": 114,
+      "deselected": 504,
+      "seconds": 59.1,
       "exit": 0,
-      "note": "One existing Starlette TestClient deprecation warning. Full stage run began at dc04be9d07. Affected stage cases rerun below after final cohort changes."
-    },
-    {
-      "command": "python -m pytest -q scripts/test_probe_management_cross_page_invariants.py scripts/test_dev_acceptance_stage.py -k 'test_probe_management_cross_page_invariants or cross_page or cli_exit_code or cli_internal_crawl' --tb=short --durations=6",
-      "passed": 89,
-      "deselected": 506,
-      "seconds": 61.83,
-      "exit": 0,
-      "note": "81 probe cases and 8 stage cases, including exactly one viewer exchange shared with the crawl. An invariant failure is visible in the failure list and summary, deployed remains success and stage exit is 0."
+      "note": "Includes 201-row radar with page-local counts, changing summaries, duplicate IDs, cursor cycle and page cap, disjoint incident reads, direct and wrapped login timeouts, wrapped GET errors, missing/null token, warning-only detail, shared viewer and post-switch failure without rollback."
     },
     {
       "command": "python -m pytest -q scripts/test_acceptance_workflows_truthful.py -k 'acceptance_stage_runs_existing_crawl or pre_switch_gate' --tb=short",
       "passed": 2,
       "deselected": 22,
-      "seconds": 1.9,
+      "seconds": 1.52,
       "exit": 0
     },
     {
-      "experiment": "In-process BFF TestClient using test_cockpit_trading_overview._build_hosted_dev_store and _build_client, ranking quarter 2026-Q4",
+      "experiment": "In-process BFF TestClient with test_cockpit_trading_overview._build_hosted_dev_store and _build_client. Mount create_incident_router and use in-memory DomainIncidentPort.list_incidents with one of the five fixture incidents changed to investigating. Route probe.read_page through TestClient with fixture headers and request radar page_size=100 to exercise its real cursor.",
       "exit": 0,
-      "observation": "Cockpit, pulse, ranking, risk and exposure HTTP 200. Three today personas, zero public ranking refs and four per row, 174 risk indicators. Ranking evidence and risk checks passed. Exposure currency absent on this base."
+      "observation": "All six GETs returned 200. Radar reconciled 100 + 74 indicators. Separate 4 open and 1 investigating matched cockpit. Exposure summary lacked both currency fields. Existing Starlette TestClient deprecation warning."
     }
   ],
-  "offline_timing_method": "Run the standalone Python CLI against test_probe_management_cross_page_invariants.serve(sample(), delays={'risk': seconds}) with fixture ENV and loopback ACCEPTANCE_BFF_URL. Wall clock includes process startup and viewer exchange. The passing fixture explicitly supplies the pending exposure currency.",
+  "offline_timing_method": "Standalone Python CLI against test_probe_management_cross_page_invariants.serve(paged_risk(), delays={'risk_next': seconds}) with fixture ENV and loopback ACCEPTANCE_BFF_URL. Wall clock includes process startup and viewer login. Both radar GETs observed in each run. The fixture supplies the pending exposure currency. The expected timeout returns CLI exit 1 while the stage records failures with exit 0.",
   "offline_timings": {
     "normal": {
-      "elapsed_seconds": 1.4149,
-      "risk_delay_seconds": 0,
+      "elapsed_seconds": 2.184,
+      "risk_second_page_delay_seconds": 0,
       "cli_exit": 0,
       "report": {
         "status": "passed",
         "failures": [],
         "warnings": [],
         "seconds": {
-          "login": 0.3036,
-          "cockpit": 0.3422,
-          "fleet": 0.3125,
-          "pulse": 0.2848,
-          "ranking": 0.3416,
-          "exposure": 0.3817,
-          "strategies": 0.3546,
-          "personas": 0.2485,
-          "incidents": 0.1208,
-          "risk": 0.2376
+          "login": 0.3518,
+          "cockpit": 0.4074,
+          "fleet": 0.3462,
+          "pulse": 1.0143,
+          "ranking": 0.6259,
+          "exposure": 0.8505,
+          "strategies": 0.4961,
+          "personas": 0.975,
+          "incidents_open": 0.969,
+          "incidents_investigating": 0.2229,
+          "risk": 0.8032
         }
       }
     },
     "slow": {
-      "elapsed_seconds": 6.2894,
-      "risk_delay_seconds": 5.2,
+      "elapsed_seconds": 7.7788,
+      "risk_second_page_delay_seconds": 5.2,
       "cli_exit": 0,
       "report": {
         "status": "passed",
@@ -90,22 +86,23 @@
           "risk"
         ],
         "seconds": {
-          "login": 0.2325,
-          "cockpit": 0.3973,
-          "fleet": 0.3367,
-          "pulse": 0.33,
-          "ranking": 0.3468,
-          "exposure": 0.3415,
-          "strategies": 0.3765,
-          "personas": 0.2096,
-          "incidents": 0.3931,
-          "risk": 5.5826
+          "login": 0.2359,
+          "cockpit": 0.4625,
+          "fleet": 0.5828,
+          "pulse": 0.6564,
+          "ranking": 1.0667,
+          "exposure": 0.6907,
+          "strategies": 0.7752,
+          "personas": 0.8084,
+          "incidents_open": 0.7665,
+          "incidents_investigating": 0.9676,
+          "risk": 6.3924
         }
       }
     },
     "deadline": {
-      "elapsed_seconds": 12.6753,
-      "risk_delay_seconds": 16,
+      "elapsed_seconds": 12.9994,
+      "risk_second_page_delay_seconds": 16,
       "cli_exit": 1,
       "report": {
         "status": "failed",
@@ -117,23 +114,24 @@
           "risk"
         ],
         "seconds": {
-          "login": 0.2364,
-          "cockpit": 0.3363,
-          "fleet": 0.3717,
-          "pulse": 0.3617,
-          "ranking": 0.2941,
-          "exposure": 0.2096,
-          "strategies": 0.3403,
-          "personas": 0.3842,
-          "incidents": 0.3889,
-          "risk": 11.7315
+          "login": 0.6608,
+          "cockpit": 0.9983,
+          "fleet": 0.7709,
+          "pulse": 0.7402,
+          "ranking": 0.7096,
+          "exposure": 0.8351,
+          "strategies": 0.6951,
+          "personas": 1.0718,
+          "incidents_open": 1.0284,
+          "incidents_investigating": 0.7827,
+          "risk": 11.2304
         }
       }
     }
   },
   "runtime_budget": {
     "cadence": "Once after verified dev switch in dev_acceptance_stage.py run. No state-mode or scheduled invocation.",
-    "reads": "One shared viewer exchange on success, nine concurrent GETs plus at most nine additional directory GETs. Each GET response capped at 8 MiB. Shared 12 s deadline, warn above 5 s per endpoint.",
+    "reads": "One viewer exchange shared with crawl on success (crawl may retry failed login). Ten concurrent initial GETs, including one per incident status. Up to nine more directory and nine more radar pages, 28 GETs maximum at 8 MiB each. Shared 12 s probe deadline including login, 10 s stage login socket timeout. Warn above 5 s per endpoint including all its pages.",
     "hosted_persistent_writers_added": 0,
     "hosted_bytes_added_per_day": 0,
     "recurring_jobs_added": 0,
@@ -144,7 +142,7 @@
       "pattern": "dev-acceptance-verdict-*/acceptance-verdict.json",
       "count_and_size": "One additional check per existing dev release verdict, zero new artifacts. Allow 8 KiB per invocation including duplicated failure detail and summary.",
       "growth_per_day": "0 bytes on hosted. At most 8 KiB times dev release attempts per day in existing runner output.",
-      "bound_proof": "Only fixed endpoint, failure and warning labels plus ten elapsed values. _result clips detail to 2000 characters. No response payload, token, client ID or secret in the probe output.",
+      "bound_proof": "Fixed endpoint, failure and warning labels plus eleven elapsed values including login. _result clips detail to 2000 characters. No response payload, token, client ID or secret in the probe output.",
       "cleanup": "Existing stage replaces the verdict per run. Existing nonprod-deploy.yml upload expires after 30 days. In-memory reads and token released with the process."
     }
   },
@@ -152,5 +150,13 @@
   "residual_findings": [
     "Base exposure summary has no currency and current pulse may have null total_pnl for split windows. Tracked by BFF-MGMT-PNL-AND-PULSE-CONSISTENCY-20261226. No hosted pass inferred."
   ],
-  "handoff": "After independent Antigravity review, required CI and supervisor merge, resume OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226. Verify upstream contract and an idle shared environment, exact served FE/BFF pair and steady-service health before the read-only hosted run. Serialized manifest owner to assess the existing verdict emitter entry."
+  "handoff": "After independent Antigravity review, required CI and supervisor merge, resume OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226. Verify upstream contract and an idle shared environment, exact served FE/BFF pair and steady-service health before the read-only hosted run. Serialized manifest owner to assess the existing verdict emitter entry.",
+  "prior_stage_baseline": {
+    "commit": "dc04be9d07",
+    "command": "python -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short --durations=6",
+    "passed": 514,
+    "seconds": 559.74,
+    "exit": 0,
+    "note": "Before review revisions. Affected cases rerun in the focused suite."
+  }
 }
