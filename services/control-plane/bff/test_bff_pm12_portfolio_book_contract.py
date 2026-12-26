@@ -4068,3 +4068,28 @@ def test_exposure_and_default_holdings_use_the_trading_persona_scope(monkeypatch
         "/bff/management/portfolio-book/holdings", headers=HEADERS, params={"runtime_id": "rt-stray"},
     ).json()["data"]
     assert [item["runtime_id"] for item in named["items"]] == ["rt-stray"]
+
+
+def test_three_trading_personas_reconcile_and_the_test_runtime_is_excluded(monkeypatch) -> None:
+    personas = [{"persona_id": f"persona-{n}", "tenant_id": "pantheon-dev"} for n in ("one", "two", "three")]
+    personas.append({"persona_id": "persona-probe", "tenant_id": "pantheon-dev", "data_scope": "test"})
+    monkeypatch.setattr(PortfolioBookTestReadPorts, "list_personas", lambda self, tenant_id=None: personas)
+    pnls = {"one": 16661.59, "two": 1905.28, "three": -588.75, "probe": -1547.12}
+    client = _portfolio_store(
+        monkeypatch,
+        extra_runtime_bindings=[{
+            "id": f"rb-{n}", "binding_id": f"rb-{n}", "runtime_id": f"rt-{n}", "persona_id": f"persona-{n}",
+            "capital_pool_id": "pool-alpha", "status": "active", "deployment_stage": "paper",
+        } for n in pnls],
+        telemetry={f"rt-{n}": {
+            "runtime_id": f"rt-{n}", "pnl": pnl, "currency": "USD", "collected_at": "2026-05-23T08:00:00Z",
+            "positions": [{"symbol": f"rt-{n}", "currency": "USD", "quantity": 1}],
+        } for n, pnl in pnls.items()},
+    )
+
+    summary = client.get("/bff/management/portfolio-book/exposure", headers=HEADERS).json()["data"]["summary"]
+    assert summary["total_pnl"] == pytest.approx(17978.12)
+    assert summary["currency"] == "USD"
+    holdings = client.get("/bff/management/portfolio-book/holdings", headers=HEADERS).json()["data"]
+    assert sorted(item["runtime_id"] for item in holdings["items"]) == ["rt-one", "rt-three", "rt-two"]
+    assert holdings["summary"]["excluded_non_trading_runtime_count"] >= 1

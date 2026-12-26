@@ -1891,3 +1891,46 @@ def test_open_ledger_books_valued_on_different_days_are_not_summed():
         _ledger_pnl_row("b", 5.0, "2026-11-01T01:00:00Z", "2026-12-25T05:30:00Z", gross=50.0),
     ])
     assert sorted(g["value"] for g in groups) == [5.0, 10.0]
+
+
+def test_open_ledger_books_use_the_taipei_day_not_the_utc_day():
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    group, = _pulse_pnl_groups([
+        _ledger_pnl_row("a", 10.0, "2026-11-01T01:00:00Z", "2026-12-24T17:00:00Z", gross=50.0),
+        _ledger_pnl_row("b", 5.0, "2026-11-01T01:00:00Z", "2026-12-25T05:30:00Z", gross=50.0),
+    ])
+    assert group["value"] == 15.0
+
+
+def test_ledger_subtotals_keep_definitions_and_stages_apart_in_any_input_order():
+    from itertools import permutations
+
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    at = "2026-12-25T05:30:00Z"
+    rows = [
+        _ledger_pnl_row("a", 10.0, "2026-11-01T01:00:00Z", "2026-12-24T05:30:00Z", gross=50.0),
+        _ledger_pnl_row("b", 5.0, "2026-11-02T01:00:00Z", at, gross=50.0),
+        _ledger_pnl_row("c", 2.0, "2026-11-03T01:00:00Z", "2026-12-23T05:30:00Z"),
+        _ledger_pnl_row("d", 100.0, "2026-11-01T01:00:00Z", at),
+        _ledger_pnl_row("e", 1000.0, "2026-11-01T01:00:00Z", at),
+    ]
+    rows[3]["performance_context"]["pnl_definition"] = "net_ledger_pnl"
+    rows[4]["deployment_stage"] = "live"
+
+    def shape(ordered):
+        return sorted(
+            (g["stage"], g["pnl_definition"], g["value"], g["period_start_at"], g["as_of"])
+            for g in _pulse_pnl_groups(ordered)
+        )
+
+    expected = shape(rows)
+    # The flat book "c" joins the latest open day.
+    assert [group[:3] for group in expected] == [
+        ("live", "fill_cash_ledger_mark_to_market", 1000.0),
+        ("paper", "fill_cash_ledger_mark_to_market", 7.0),
+        ("paper", "fill_cash_ledger_mark_to_market", 10.0),
+        ("paper", "net_ledger_pnl", 100.0),
+    ]
+    assert all(shape(list(order)) == expected for order in permutations(rows))
