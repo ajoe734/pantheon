@@ -1453,3 +1453,76 @@ def test_stranded_chair_timeout_publishes_once(parked_chair):
     assert closed["wait_state"]["ticket_id"] == _WAIT_TICKET
     assert _tick(stack)["completed"] == 0
     assert len(scopes) == 1 and ":synthesis" in scopes[0]
+
+
+@pytest.mark.parametrize("delivery", ["timely", "late", "foreign", "unrelated", "stale", "changed"])
+def test_recovered_wait_uses_only_verified_timely_return(parked_chair, monkeypatch, delivery):
+    from services.consultation import meeting_outputs
+    from services.consultation.meetings import MeetingRefusedError, record_chair_new_evidence
+
+    stack, mid, scopes = parked_chair
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    meeting = store.get_meeting(mid)
+    meeting["wait_state"].update(started_at="2026-01-01T10:00:00Z", deadline_at="2026-01-01T11:00:00Z")
+    store.put_meeting(meeting)
+    with pytest.raises(MeetingRefusedError) as late:
+        record_chair_new_evidence(
+            store=store, tenant_id=cfg.tenant_id, meeting_id=mid, chair_persona_id="persona-alpha",
+            evidence_items=[{"item_id": "late-notice", "ticket_id": _WAIT_TICKET}],
+        )
+    assert late.value.status_code == 409
+    checksum = "a" * 64
+
+    def owner(method, path, tenant, **kwargs):
+        assert tenant == cfg.tenant_id
+        if path == "/api/research/tickets/" + _WAIT_TICKET:
+            return {
+                "tenant_id": "another" if delivery == "foreign" else tenant,
+                "ticket_id": "other" if delivery == "unrelated" else _WAIT_TICKET,
+                "meeting_action": {**meeting["meeting_series"], "meeting_id": mid,
+                                   "acceptance_criterion": "check returns", "deliverable": "note"},
+                "action_state": "submitted", "revision": 1, "owner": "persona-alpha",
+                "submitted_at": {"late": "2026-01-01T11:00:01Z", "stale": "2026-01-01T09:59:00Z"}.get(
+                    delivery, "2026-01-01T18:59:59+08:00"),
+                "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1",
+                                   "checksum": checksum, "tenant_id": tenant}],
+            }
+        assert path == "/api/research/notes/note-1"
+        return {"title": "Check", "body": "Verified returns", "source_refs": [],
+                "_meeting_binding": {"tenant_id": tenant, "ticket_id": _WAIT_TICKET},
+                "_meeting_digest": "other" if delivery == "changed" else checksum}
+
+    monkeypatch.setattr(meeting_outputs, "_action_request", owner)
+    # Crash just after the owner persisted the paid third round, before synthesis.
+    if delivery == "timely":
+        post = wf._api_post
+
+        def lose_reply(config, path, payload):
+            out = post(config, path, payload)
+            if (payload.get("meeting") or {}).get("round") == 3:
+                raise ConnectionResetError("lost owner reply")
+            return out
+
+        with monkeypatch.context() as crash:
+            crash.setattr(wf, "_api_post", lose_reply)
+            first = run_tick(config=replace(cfg, batch_size=1))
+            assert first["blocked"] == 1, first
+            assert store.get_meeting(mid)["round"] == 3
+    result = _tick(stack)
+    assert result["completed"] == 1, result
+    closed = store.get_meeting(mid)
+    assert closed["rounds"][:2] == meeting["rounds"]
+    assert closed["wait_state"]["ticket_id"] == _WAIT_TICKET
+    assert closed["wait_state"]["resumed_once"] is True
+    assert not any(":round1" in s or ":round2" in s for s in scopes)
+    assert len(_api_memos(stack, mid)) == 2 and _tick(stack)["completed"] == 0
+    if delivery == "timely":
+        assert closed["wait_state"]["status"] == "resumed"
+        assert [r["round"] for r in closed["rounds"]] == [1, 2, 3]
+        assert sum(":round3" in s for s in scopes) == len(meeting["participants"])
+        assert [item["checksum"] for item in closed["new_evidence"]] == [checksum]
+    else:
+        assert closed["wait_state"]["status"] == "timed_out"
+        assert closed["round"] == 2 and not closed["new_evidence"]
+        assert len(scopes) == 1 and ":synthesis" in scopes[0]

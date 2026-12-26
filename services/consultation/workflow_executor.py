@@ -2060,7 +2060,15 @@ def _execute_meeting_claim(
     proxy_store = _HttpMeetingStoreProxy(config, claim.request_id, trace_id)
     if claim.phase == "waiting_for_evidence":
         meeting = proxy_store.get_meeting(claim.request_id)
-        if not is_parked_chair_wait(meeting, claim.tenant_id, claim.request_id):
+        # The owner may have persisted the resume or Round 3 just before a crash.
+        wait = (meeting or {}).get("wait_state") or {}
+        continuing = (
+            request.get("status") != "failed" and meeting
+            and meeting.get("meeting_id") == claim.request_id and meeting.get("status") == "in_round"
+            and wait.get("meeting_id") == claim.request_id and wait.get("resumed_once") is True
+            and wait.get("status") in {"resumed", "timed_out"}
+        )
+        if not continuing and not is_parked_chair_wait(meeting, claim.tenant_id, claim.request_id):
             raise WorkflowBlocked("parked meeting checkpoint no longer eligible")
         _renew_cb()
         if request.get("status") == "failed":
