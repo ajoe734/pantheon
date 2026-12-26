@@ -1,60 +1,135 @@
 {
   "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-5",
   "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
-  "owner": "Claude",
-  "reviewer": "Antigravity2",
-  "outcome": "partial: connector health fix implemented; the four report paths are not released by Human/Ops decision (b) of 2026-12-26T06:05:51Z; odd-lot reconciliation is not solved",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "review_history": {
+    "pr": 9350,
+    "reopened_head": "5ec9dc17d143e8489eec7b7815e73d1fd22cbbf2",
+    "review": "Antigravity2, GitHub review 6513933149. Codex2 resumed Claude's clean branch and merged origin/dev bb5b9d2f71 without rewriting the PR.",
+    "old_ci": "All 16 Actions checks passed, including Branch CI 51919263854. The one failure was the Pantheon canonical review gate commit status for requested changes. Publisher job 160577270393 in run 51936538359 successfully posted that rejection.",
+    "current": "Independent review by Antigravity and required remote checks apply to the new PR head. Neither is claimed here."
+  },
   "fetch_policy": {
-    "changed": false,
-    "read_at": "2026-12-25, public GETs",
-    "robots": "https://www.twse.com.tw/robots.txt: User-agent * disallows only /epaper/ and /FTSE/; the four paths are not disallowed",
-    "terms": "https://www.twse.com.tw/zh/terms/use.html, section 下載軟體或資料: 非依臺灣證券交易所同意之方式或經臺灣證券交易所同意者，禁止透過包括但不限於自動化裝置、指令碼、自動程式、蜘蛛程式、爬蟲程式或擷取程式等方式下載本網站之軟體或資料。 All four paths are website paths; no TWSE consent for them was found in the repository.",
-    "repository_record": [
-      "docs/04/pantheon_strategy_discovery_sources_2026-11-10/SD_STRATEGY_DISCOVERY_SOURCES_2026-11-10.md section 5.6: website terms forbid automated download without consent",
-      "DEV_PLAN_STRATEGY_DISCOVERY_2026-11-10.md O-1: the operator's collector-host decision names T86 and daily price history; it does not name these four reports"
+    "authorization": "Parent Human/Ops artifact_contract_revised at 2026-12-26T09:25:11Z explicitly authorized adding these four paths to fetch-policy.json, superseding decision (b). Reconfirmed at 09:28:49Z.",
+    "source": "collector-tw-twse-price-history",
+    "added_paths": [
+      "/rwd/zh/afterTrading/TWTC7U",
+      "/rwd/zh/afterTrading/TWT53U",
+      "/rwd/zh/afterTrading/BFT41U",
+      "/rwd/zh/block/BFIAUU"
     ],
-    "other_findings": [
-      "the terms_ref in the committed policy, https://www.twse.com.tw/zh/usage.html, now redirects to page-not-found",
-      "the terms except website data TWSE licensed to the government open data platform; whether these reports are there was not checked",
-      "openapi.twse.com.tw/v1/swagger.json lists TWT53U and BFT41U, and BFIAUU only as day, month and year statistics (_d/_m/_y); no summary for intraday odd-lot (TWTC7U) was found. Fields and date selection were not checked"
-    ]
+    "limits": "HTTPS www.twse.com.tw only. Each added prefix ends with ? because validate_target_url uses startswith. This excludes children and suffix paths. Daily collect still requires MI_INDEX, including for explicit URLs.",
+    "unchanged": "enabled, respect_robots, robots_decision=allowed, max_connections=1, min_interval_seconds=5.0, max_requests_per_run=488 and auto_pause_consecutive_blocks=2. The manual runner honors an existing pause and leaves price status and counters alone.",
+    "robots": "2026-12-26 https://www.twse.com.tw/robots.txt allows / for * and excludes /epaper/ and /FTSE/. None of the four paths is excluded.",
+    "terms": "2026-12-26 https://www.twse.com.tw/zh/terms/use.html section 6 conditions automated downloads on TWSE consent or an approved method. No report-specific exclusion was found. The operator decision covers the repository allowlist only. No TWSE consent is asserted. Confirm the applicable permission or approved method before any live download.",
+    "scope": "Offline fixture transport only for all report tests. No live report requests, installation, hosted connection, schedule, deployment, retention change or storage-manifest edit."
   },
-  "health_fix": {
-    "where": "services/source_ingestion/connectors/collector_bundle.py: observed_from_collector_status and _pull_ordered",
-    "behaviour": "when the newest consumed bundle is a volume-components run, run id and finished time are compared with the newest price bundle's verified manifest, which status.json names, only if that bundle's rows pass the existing session-time rule, whether it was pulled now or earlier; the cursor is still compared with the newest consumed bundle. Status paused or failed, run or time mismatch, a short cursor, a price bundle that fails the session-time rule and a missing price bundle still degrade",
-    "tests": "services/source_ingestion/tests/test_intraday_volume_bounds.py. No existing assertion was rewritten",
-    "test_note": "the test helper BundleWriter.write_bundle writes status.json, unlike the runner's components run, so the new tests write the price status afterwards",
-    "earlier_pull_case": "c13a04d86f reported healthy when a price bundle quarantined in an earlier pull was followed by a components bundle; reproduced by a two-pull regression in cursor order (cadence 0), then fixed in dae61db155. At cadence 1800 a pre-close newest session raises MarketTimeEvidenceError on every pull, before and after the components bundle (checked with a temporary probe, not committed), so no healthy report is produced"
+  "health": {
+    "contract": "The newest consumed bundle still proves cursor coverage. When it is a component run, _pull_ordered verifies the latest price metadata and session rows again even on idle pulls. Both it and observed_from_collector_status require a complete same-source non-component price run. Never fall back to the component run or an older valid price.",
+    "invalid": "Missing, quarantined, partial, paused, wrong-source or component-only proof yields collector_price_bundle_unverified and cannot acknowledge idle no_new_data. Actual run, time and cursor mismatches and paused or failed status still degrade. No reconciliation tolerance changed.",
+    "positive": "Fresh same-source prices with a newer component bundle stay healthy in cursor order and newest-close mode, including restart, prior price consumption and idle."
   },
+  "assertion_changes": [
+    "Removed allow_reports and test_policy_file. All positive spider, runner and CLI cases load DEFAULT_POLICY_PATH directly. FixtureTransport continues to supply offline report bytes.",
+    "test_current_fetch_policy_refuses_the_reports_and_daily_collect_does_not_request_them previously expected a rejection with zero calls. The four-report test now exercises the committed policy with three 5 s delays. Daily MI_INDEX-only assertion retained. New negative checks reject other hosts, unknown paths, suffixes, subpaths and explicit component URLs through daily collect.",
+    "test_current_fetch_policy_refuses_all_four_paths_and_writes_nothing formerly required policy exceptions for each report and no bundle. It now verifies four ordered requests, one bundle and unchanged absence of status.json. Forbidden targets still produce zero calls.",
+    "test_cli_under_current_policy_fails_without_output formerly rejected a valid CLI request before transport. The successful CLI case now uses the shipped policy. A first-request 403 preserves the no-output and no-bundle assertions and verifies no subsequent requests.",
+    "The disabled case now changes only enabled in memory for that negative test. The pause case additionally checks that the first recorded 403 does not pause and the second does. Both still require zero requests.",
+    "Repeat, growing-list and 200-symbol cap tests retain all no_new_data and storage assertions with a real prior price fixture and restored price status after publication. BundleWriter alone otherwise names the component run, unlike the manual runner.",
+    "Earlier quarantined price and missing-price cases now require collector_price_bundle_unverified in place of spurious run/time mismatch against components. Tests still require degradation, now also on idle with status naming the component itself. Separate genuine run/time/cursor mismatch cases remain."
+  ],
   "runtime_budget": {
-    "cadence": "no timer or schedule added; nothing is fetched while the policy refuses the paths",
-    "size_per_fetch": "zero now; for reference 331,738 bytes of report responses for 2026-12-22 (DEV-2 measurement, full market)",
-    "growth_per_day": "zero now. The DEV-4 offline estimate, were the paths ever released, at 200 symbols: about 1.8 MB on the collector host and 6.7 MB in Pantheon per trading day, about 1.6 GB per 244 trading days",
-    "cap": "at most 4 rows per requested symbol and date; each response refused above 8 MiB; Pantheon copies have no byte cap or retention",
-    "cleanup": "collector host: existing prune for this archive source. Pantheon: none"
+    "cadence": "Manual only. Zero when idle. One successful run per trading date requests four full-market reports over one connection at least 5 seconds apart. 488 requests per run allow at most 122 dates. No daily scheduler added.",
+    "size_per_fetch": "DEV-2 measured 331738 bytes combined for 2026-12-22. The spider rejects a response over 8 MiB after receipt. This is a parse limit, not a network byte quota.",
+    "hosted_scale": "200 selected symbols x up to four categories = up to 800 rows per date per revision. The host accepts longer lists. Pantheon filters to its first 200 symbols. A changed revision can add rows.",
+    "growth_per_day": "Planning estimate from DEV-4 two-symbol sample x 100: about 1.8 MB collector and 6.7 MB Pantheon per trading day, or about 0.44 GB and 1.63 GB respectively per 244 days, before packing. Actual sizes vary with block trades.",
+    "offline_measurement": {
+      "method": "One date through the manual runner with DEFAULT_POLICY_PATH, FixtureTransport, two 2026-12-22 excerpts plus symbols 3000..3197 duplicating the first non-block row per category, synthetic totals and no extra block trades. Temporary directories, adapter pulls with deferred acknowledgement, MarketDataStorageWriter. Byte sums exclude existing price status and filesystem overhead.",
+      "requests": 4,
+      "rows": 800,
+      "collector_bundle_bytes": 1653712,
+      "pulls": 2,
+      "raw_jsonl_bytes": 2832608,
+      "normalized_jsonl_bytes": 2762208,
+      "raw_bundle_cache_bytes": 933843,
+      "pantheon_total_bytes": 6528659,
+      "comparison": "DEV-3 measured 6507120 Pantheon bytes for 794 rows at 200 symbols. These are offline measurements only.",
+      "single_entry_index_bytes": 334
+    },
+    "cap": "No enforced byte cap for persisted copies. No Pantheon retention period or lifetime count cap. One collector bundle per run, one cache directory per consumed bundle and one raw and normalized run file per nonempty delivery for this date.",
+    "cleanup": "Existing collector archive packing after 30 days and prune of packed bundles after 730 days. Unpacked bundles remain. No automatic removal of component JSONL or cached bundles on Pantheon."
   },
   "manifest_sync_required": true,
-  "proposed_manifest_entries": "unchanged from docs/deployment/evidence/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-4/evidence.json; not registered; no retention cap yet",
-  "verification": {
-    "commit": "dae61db155 (includes the origin/dev merge a0fa935992)",
-    "passed": [
-      "test_intraday_volume_bounds.py: 26 passed",
-      "pytest -n 8 over services/source_ingestion/tests files referencing collector_bundle, source_management_commands or collector_stack: 1906 passed, 7 skipped",
-      "pytest -n 8 deploy/collector/tests: 626 passed, 8 skipped"
-    ],
-    "environment": "temporary venv; docling from the collector requirements was not installed",
-    "hosted": "not run; collector not installed; no host contacted",
-    "independent_review_and_ci": "not done at the time of writing"
-  },
-  "resume_at": "parent task INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
-  "decision": {
-    "by": "Human/Ops",
-    "at": "2026-12-26T06:05:51Z",
-    "choice": "(b): O-1 is not extended to TWTC7U, TWT53U, BFT41U or BFIAUU and no TWSE fetching is added, by the policy or any other way",
-    "acceptance_not_executed": {
-      "1": "the committed policy still refuses the four paths",
-      "2": "no path was added; fetch-policy.json is unchanged and no new refusal test was written"
+  "proposed_manifest_entries": [
+    {
+      "owner": "collector host",
+      "kind": "collector bundles",
+      "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/",
+      "growth": "One directory per manual run, 802 files and 1653712 bytes in the one-day offline measurement.",
+      "bound_proof": "fetch-policy.json archive_sources and collector_stack/bundle.py prune_bundles. Only packed bundles age out after 730 days."
     },
-    "still_open": "the odd-lot volume basis reconciliation stays with the parent task and is not complete"
-  }
+    {
+      "owner": "collector host",
+      "kind": "shared bundle index",
+      "pattern": "bundles/index.json",
+      "growth": "One shared file rewritten per successful run, one new entry per bundle. A single-entry index measured 334 bytes.",
+      "bound_proof": "BundleWriter updates the existing index. No separate hard byte cap."
+    },
+    {
+      "owner": "collector host",
+      "kind": "existing shared host cooldown",
+      "pattern": "state/request-gates/<host-sha256>.gate",
+      "growth": "One shared 50-byte file for www.twse.com.tw, zero additional daily growth.",
+      "bound_proof": "fetchers.py host_request_gate reuses the locked inode, truncating and overwriting two timestamps per request. Retained for coordination."
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "append-only run files",
+      "pattern": "raw/collector-tw-twse-price-history/tw_price_daily_volume_components/date=*/*.jsonl",
+      "growth": "Two files, 2832608 bytes per sample date.",
+      "bound_proof": "_components_to_store filters to 200 symbols. No byte or retention cap."
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "append-only run files",
+      "pattern": "normalized/tw_price_daily_volume_components/date=*/*.jsonl",
+      "growth": "Two files, 2762208 bytes per sample date.",
+      "bound_proof": "Same filtered deliveries as raw JSONL. No byte or retention cap."
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "verified raw bundle cache",
+      "pattern": "raw/collector-tw-twse-price-history/tw_price_daily/date=*/bundle-volume-components-*/",
+      "growth": "One directory, 802 files and 933843 bytes per sample date.",
+      "bound_proof": "_components_to_store limits kept rows per bundle. Even empty receipts can accumulate. No retention."
+    }
+  ],
+  "verification": {
+    "before": [
+      "Three original refusal tests passed on the old policy, including all four validate_target_url checks. After removing policy overrides three positive spider, runner and CLI cases failed on TWTC7U outside allowed base_urls.",
+      "The four healthy component scenarios all reproduced a false degraded result when replayed against the origin/dev bb5b9d2f71 connector with the updated offline policy.",
+      "Eight new health cases failed on the reopened implementation. Partial, paused and wrong-source metadata yielded healthy on delivery and idle plus no_new_data=true. Five direct observation cases falsely returned healthy."
+    ],
+    "after": [
+      "pytest -n 5 services/source_ingestion/tests/test_intraday_volume_bounds.py: 35 passed after the connector fix.",
+      "pytest -n 5 -q deploy/collector/tests --tb=short -rs: 631 passed, 8 skipped (six Docker/Caddy, one Playwright, one opt-in image build), 9 multiprocessing warnings. Includes spider, runner and CLI.",
+      "pytest -q -n 7 $(rg -l 'collector_bundle|source_management_commands|collector_stack' services/source_ingestion/tests -g 'test_*.py' | sort -u) --tb=short -rs --durations=8: 37 files, 1915 passed, 7 skipped, 57 warnings in 619.81 s, exit 0. Skips cover private RSS, four database cases, opt-in sequential timing and live network smoke.",
+      "Separate offline runner timing with real sleeps, measured at FixtureTransport.request via time.monotonic: 4 calls, gaps 5.000440, 5.000360, 5.000652 seconds. The initial timing harness targeted a nonexistent fetch method and stopped before running. Only the corrected probe is counted.",
+      "Compared parsed fetch-policy.json to origin/dev after removing exactly the four new base_urls entries. All remaining values were identical."
+    ],
+    "environment": "Temporary venv provisioned through scripts/dev/provision_python_distribution.py with the worker dependency interpreter and pytest-xdist. No collector installation.",
+    "hosted": "Not run.",
+    "excluded": "The first source-ingestion run with five pytest workers timed out after 480 seconds at 97% (exit 124). No passes counted. Reran the entire selection under a 1050-second timeout with a dedicated SOURCE_INGEST_DATA_DIR.",
+    "implementation_commits": [
+      "52c4e4531e",
+      "509daba15e"
+    ]
+  },
+  "residual_findings": [
+    "The policy terms_ref https://www.twse.com.tw/zh/usage.html redirects to https://www.twse.com.tw/page-not-found.html (final HTTP 200). Current terms are at https://www.twse.com.tw/zh/terms/use.html. Reference repair remains outside this four-path change.",
+    "DEV-4 limitations remain. Component-only access blocks do not update price counters or retain Retry-After. The index is rewritten without a lock. Avoid overlap with price timers. Verify the active symbol list on the ingestion side.",
+    "Pantheon retention and serialized manifest registration remain pending."
+  ],
+  "resume_at": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225 retains operator approval for installation as a prerequisite, hosted verification after deployment, minute re-fetch from 2026-12-22 and read-back of 2330, 0050 and 2317."
 }
