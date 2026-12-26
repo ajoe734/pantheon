@@ -23334,6 +23334,44 @@ class RuntimeAdmissionReentryTests(unittest.TestCase):
         self.assertNotIn("runtime_phase_reservations", saved[0]["supervisor"])
 
 
+    def test_locked_adoption_without_a_sync_collector_keeps_the_reservation(self) -> None:
+        state: dict[str, Any] = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "process_queue": {
+                        "token": "token",
+                        "launch_intent": {"queue_event_id": "evt"},
+                        "launch_receipt": {
+                            "worker": {"run_id": "run", "queue_event_id": "evt"}
+                        },
+                    }
+                }
+            }
+        }
+        with (
+            mock.patch.object(supervisor, "load_runtime_state", return_value=state),
+            mock.patch.object(supervisor, "save_runtime_state") as save,
+            mock.patch.object(supervisor, "update_worker_runtime_markers"),
+            self.assertRaisesRegex(RuntimeError, "deferred_dispatch_status_syncs"),
+        ):
+            supervisor._recover_runtime_phase_reservation(
+                {}, "process_queue", runtime_admission_locked=True
+            )
+
+        save.assert_not_called()
+
+    def test_status_command_timeout_is_reported_as_a_failure(self) -> None:
+        with mock.patch.object(supervisor, "STATUS_COMMAND_TIMEOUT_SECONDS", 0.5):
+            result = supervisor._run_status_command(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                cwd=".",
+                env=dict(os.environ),
+            )
+
+        self.assertEqual(result.returncode, 124)
+        self.assertIn("timed out", result.stderr)
+
+
 class SchedulerCadenceTelemetryTests(unittest.TestCase):
     _SAMPLE = {
         "cycle_elapsed_seconds": 1.0,
