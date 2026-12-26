@@ -129,6 +129,7 @@ from services.control_plane.bff.management_read_models.trading_performance impor
 from services.control_plane.bff.ports.persona_training import OwnerReadUnconfiguredError
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source
+from services.execution.market_snapshot_admission import TAIPEI_TZ
 from services.control_plane.bff.core.display_names import _persona_label
 
 
@@ -2619,6 +2620,7 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
 
 def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups = {}
+    comparable = []
     for row in rows:
         ctx = row["performance_context"]
         if ctx.get("source_status") != "available":
@@ -2634,9 +2636,37 @@ def _pulse_pnl_groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             )
             ctx["metric_reasons"].setdefault("pnl_comparison", reason)
             continue
-        group = groups.setdefault(key, {"stage": key[0], "currency": key[1], "period_start_at": key[2],
-            "period_end_at": key[3], "as_of": key[3], "pnl_definition": key[4], "value": None,
+        comparable.append((row, key))
+
+    # Cumulative ledger P&L is inception-to-date, so start times and last-fill
+    # times differ per persona without making the totals incomparable. Open books
+    # must share a Taipei valuation day; a flat book's total no longer moves.
+    def _open_day(row: Dict[str, Any], key: Tuple[Any, ...]) -> Optional[str]:
+        value, cash = _pulse_number(row.get("portfolio_value")), _pulse_number(row.get("cash"))
+        if value is not None and cash is not None and abs(value - cash) < 1e-6:
+            return None
+        return _parse_time(key[3]).astimezone(TAIPEI_TZ).date().isoformat()
+
+    latest_open_day: Dict[Tuple[Any, ...], str] = {}
+    for row, key in comparable:
+        day = _open_day(row, key) if key[4] == "fill_cash_ledger_mark_to_market" else None
+        if day:
+            cohort = (key[0], key[1], key[4])
+            latest_open_day[cohort] = max(day, latest_open_day.get(cohort, day))
+
+    for row, key in comparable:
+        stage, currency, start_at, end_at, definition = key
+        group_key = key
+        if definition == "fill_cash_ledger_mark_to_market":
+            cohort = (stage, currency, definition)
+            group_key = (*cohort, _open_day(row, key) or latest_open_day.get(cohort))
+        group = groups.setdefault(group_key, {"stage": stage, "currency": currency, "period_start_at": start_at,
+            "period_end_at": end_at, "as_of": end_at, "pnl_definition": definition, "value": None,
             "covered_persona_ids": set(), "eligible_persona_ids": set(), "covered_runtime_count": 0})
+        if _parse_time(start_at) < _parse_time(group["period_start_at"]):
+            group["period_start_at"] = start_at
+        if _parse_time(end_at) > _parse_time(group["period_end_at"]):
+            group["period_end_at"] = group["as_of"] = end_at
         group["eligible_persona_ids"].add(row["persona_id"])
         value = _pulse_number(_trading_pulse_metric_map(row).get("pnl"))
         if value is not None:

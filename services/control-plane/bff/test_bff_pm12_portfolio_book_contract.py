@@ -4,7 +4,7 @@ import functools
 import json
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 from fastapi.testclient import TestClient
@@ -4036,3 +4036,94 @@ def test_portfolio_holdings_serving_binding_preserves_terminal_only_flat_multi_i
         assert summary["telemetry_runtime_count"] == 3
         assert summary["incident_count"] == 0
 
+
+
+def test_exposure_and_default_holdings_use_the_trading_persona_scope(monkeypatch) -> None:
+    def runtime(rid: str, persona_id: str) -> dict[str, Any]:
+        return {
+            "id": f"rb-{rid}", "binding_id": f"rb-{rid}", "runtime_id": rid, "persona_id": persona_id,
+            "capital_pool_id": "pool-alpha", "status": "active", "deployment_stage": "paper",
+        }
+
+    def summary(rid: str, pnl: float) -> dict[str, Any]:
+        return {
+            "runtime_id": rid, "pnl": pnl, "currency": "USD", "collected_at": "2026-05-23T08:00:00Z",
+            "positions": [{"symbol": rid, "currency": "USD", "quantity": 1}],
+        }
+
+    client = _portfolio_store(
+        monkeypatch,
+        extra_runtime_bindings=[runtime("rt-trader", "persona-alpha"), runtime("rt-stray", "persona-unlisted")],
+        telemetry={"rt-trader": summary("rt-trader", 10.0), "rt-stray": summary("rt-stray", 99.0)},
+    )
+
+    exposure = client.get("/bff/management/portfolio-book/exposure", headers=HEADERS).json()
+    assert exposure["data"]["summary"]["total_pnl"] == 10.0
+    assert exposure["data"]["summary"]["currency"] == "USD"
+    assert [item["pnl"] for item in exposure["data"]["items"]] == [10.0]
+
+    holdings = client.get("/bff/management/portfolio-book/holdings", headers=HEADERS).json()["data"]
+    assert [item["runtime_id"] for item in holdings["items"]] == ["rt-trader"]
+    named = client.get(
+        "/bff/management/portfolio-book/holdings", headers=HEADERS, params={"runtime_id": "rt-stray"},
+    ).json()["data"]
+    assert [item["runtime_id"] for item in named["items"]] == ["rt-stray"]
+
+
+def test_three_trading_personas_reconcile_and_the_test_runtime_is_excluded(monkeypatch) -> None:
+    personas = [{"persona_id": f"persona-{n}", "tenant_id": "pantheon-dev"} for n in ("one", "two", "three")]
+    personas.append({"persona_id": "persona-probe", "tenant_id": "pantheon-dev", "data_scope": "test"})
+    monkeypatch.setattr(PortfolioBookTestReadPorts, "list_personas", lambda self, tenant_id=None: personas)
+    pnls = {"one": 16661.59, "two": 1905.28, "three": -588.75, "probe": -1547.12}
+    client = _portfolio_store(
+        monkeypatch,
+        extra_runtime_bindings=[{
+            "id": f"rb-{n}", "binding_id": f"rb-{n}", "runtime_id": f"rt-{n}", "persona_id": f"persona-{n}",
+            "capital_pool_id": "pool-alpha", "status": "active", "deployment_stage": "paper",
+        } for n in pnls],
+        telemetry={f"rt-{n}": {
+            "runtime_id": f"rt-{n}", "pnl": pnl, "currency": "USD", "collected_at": "2026-05-23T08:00:00Z",
+            "positions": [{"symbol": f"rt-{n}", "currency": "USD", "quantity": 1}],
+        } for n, pnl in pnls.items()},
+    )
+
+    summary = client.get("/bff/management/portfolio-book/exposure", headers=HEADERS).json()["data"]["summary"]
+    assert summary["total_pnl"] == pytest.approx(17978.12)
+    assert summary["currency"] == "USD"
+    holdings = client.get("/bff/management/portfolio-book/holdings", headers=HEADERS).json()["data"]
+    assert sorted(item["runtime_id"] for item in holdings["items"]) == ["rt-one", "rt-three", "rt-two"]
+    assert holdings["summary"]["excluded_non_trading_runtime_count"] >= 1
+
+
+@pytest.mark.parametrize("second_currency", ["USD", "TWD"])
+def test_exposure_filter_narrows_past_pool_less_entries_and_never_sums_mixed_pools(monkeypatch, second_currency) -> None:
+    def runtime(rid: str, pool_id: Optional[str]) -> dict[str, Any]:
+        return {
+            "id": f"rb-{rid}", "binding_id": f"rb-{rid}", "runtime_id": rid, "persona_id": "persona-alpha",
+            "capital_pool_id": pool_id, "status": "active", "deployment_stage": "paper",
+        }
+
+    currencies = {"rt-a": "USD", "rt-b": second_currency, "rt-poolless": "USD"}
+    client = _portfolio_store(
+        monkeypatch,
+        extra_runtime_bindings=[runtime("rt-a", "pool-alpha"), runtime("rt-b", "pool-alpha"), runtime("rt-poolless", None)],
+        telemetry={rid: {
+            "runtime_id": rid, "pnl": 10.0, "currency": currency, "collected_at": "2026-05-23T08:00:00Z",
+            "positions": [{"symbol": rid, "currency": currency, "quantity": 1}],
+        } for rid, currency in currencies.items()},
+    )
+    mixed = second_currency != "USD"
+
+    unfiltered = client.get("/bff/management/portfolio-book/exposure", headers=HEADERS).json()["data"]
+    filtered = client.get(
+        "/bff/management/portfolio-book/exposure", headers=HEADERS, params={"personaId": "persona-alpha"},
+    ).json()["data"]
+
+    assert [item["capital_pool_id"] for item in filtered["items"]] == [
+        item["capital_pool_id"] for item in unfiltered["items"]
+    ] == ["pool-alpha"]
+    pool = filtered["items"][0]
+    assert (pool["pnl"], pool["currency"]) == ((None, None) if mixed else (20.0, "USD"))
+    assert unfiltered["summary"]["total_pnl"] == (None if mixed else 30.0)
+    assert filtered["summary"]["total_pnl"] == (None if mixed else 20.0)
+    assert filtered["summary"]["currency"] == (None if mixed else "USD")
