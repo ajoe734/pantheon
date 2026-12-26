@@ -1,0 +1,214 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "PERSONA-AUTONOMY-ISOLATED-E2E-20261226",
+  "related_soak_task": "PERSONA-AUTONOMY-HOSTED-ACCEPTANCE-20261112",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "base_ref": "origin/dev",
+  "initial_base_sha": "ae3af9c76ce9b1299476693ed0346c5335370f0d",
+  "base_sha": "4ae1b11f637f14ac5b9db0e8b69f97c378769405",
+  "tested_source_commit": "c0a99ec564c6b791c442f7eb978e495d8626664d",
+  "scope": "Isolated temp-store / temp-SQLite E2E verification suite (acceptance/test_persona_autonomy_isolated_e2e.py) covering all five Persona Autonomy product flows with zero hosted writes and zero new persistent writers.",
+  "new_persistent_writer": false,
+  "manifest_sync_required": false,
+  "hosted_writes": 0,
+  "all_stores_isolated_to_temp_dir": true,
+  "isolation_checks": {
+    "writes_inside_temp_roots": 1117,
+    "writes_outside_temp_roots": [],
+    "external_connection_attempts": [],
+    "subprocess_attempts": [],
+    "allowed_loopback_ports": 2,
+    "outside_sentinel_unchanged": true
+  },
+  "isolation_method": "Python audit-hook guard active for product imports and for every pytest case and the standalone report: ambient owner env is removed, stores are pinned under temporary roots, harness and lesson owners are local doubles, and writes outside those roots, connections other than the in-test loopback Source router, and subprocesses are refused and recorded. A hostile ambient configuration points at a sentinel directory outside the sandbox, whose content and mtimes must be unchanged. The guard covers this Python process only.",
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "on-demand / CI test-sweep only",
+    "hosted_scale_estimate": "0 bytes on hosted services (test runs exclusively in disposable temp directories)",
+    "growth_per_day": "0 bytes (pytest tmp_path / TemporaryDirectory cleaned after run)",
+    "cap": "ephemeral per-run temp directory only",
+    "retention_and_cleanup": "automatic cleanup via pytest tmp_path, TemporaryDirectory, and acceptance/conftest.py atexit handler"
+  },
+  "review_round_1": {
+    "reviewed_head": "46c96f55d174b5cdf17cee1171ee1c893f044066",
+    "pr": 9383,
+    "findings": [
+      {
+        "finding": "Harness/lesson stores escaped the temp root while isolation was reported as true.",
+        "reproduced": "Standalone report left .lesson.json.lock in an outside sibling directory, created /tmp/pantheon/governance, and reported all_stores_isolated_to_temp_dir=true.",
+        "fix": "Guarded imports and runs, pinned stores, local harness/lesson doubles, sentinel check; isolation fields are derived from recorded checks.",
+        "verified": "Same outside-store env rerun under a separate audit hook: no lock file, no outside writes."
+      },
+      {
+        "finding": "Stage 4 passed with every screen signal forced to FLAT/0.",
+        "reproduced": "1 passed with screened_member_history neutralized.",
+        "fix": "Constant member trades only 2317.TW; screen alone selects 2330.TW; exact quantities asserted (2317.TW=81, 2330.TW=8); permanent negative-control test.",
+        "verified": "The same external neutralization now fails stage 4: 'screen-selected symbol 2330.TW not filled'."
+      },
+      {
+        "finding": "market_fetch_calls_same_day reported 2 for an asserted value of 1.",
+        "fix": "Count captured and asserted before day two; total reported separately.",
+        "verified": "market_fetch_calls_same_day=1, market_fetch_calls_total=2."
+      }
+    ]
+  },
+  "previous_head_ci": {
+    "run_id": 51970536869,
+    "head": "46c96f55d174b5cdf17cee1171ee1c893f044066",
+    "observed": "No failed job at time of writing: all completed jobs succeeded including test sweep shards 0-2; Smoke acceptance was still running and the Service suites aggregator queued. The only failing status was the canonical review gate, following the reviewer reopen."
+  },
+  "stages": {
+    "stage1_pool_health_short_demand": {
+      "status": "passed",
+      "persona_id": "persona-qinghe",
+      "short_measures": [
+        "gross_utilisation"
+      ],
+      "demand_reasons": [
+        "low_risk_budget_utilisation"
+      ],
+      "gross_utilisation": 0.2,
+      "decision_kind": "open_demand",
+      "demand_id": "rd-8af84ed4c75a59584f5c",
+      "open_demand_count_after_repeat": 1,
+      "repeat_decision_kind": "no_action",
+      "paper_only": true,
+      "live_capital_side_effects": false
+    },
+    "stage2_trial_admission_and_single_runtime_publish": {
+      "status": "passed",
+      "trial_admission_memo_id": "memo-consult-trial-admission-f7cac29d8452131ed22f996e9b251897",
+      "envelope_publication_memo_id": "memo-consult-envelope-publication-471e2e3548afa3c90626c1e97ffd253f",
+      "admitted_pool_version": 6,
+      "trial_risk_weight": 0.1,
+      "envelope_artifact_id": "artifact-persona-pool-66a6c45ad1b8cfa1d04e-v8",
+      "runtime_calls": [
+        "deploy",
+        "replace"
+      ],
+      "active_binding_count": 1,
+      "replacement_kind": "forward",
+      "demand_statuses": [
+        "satisfied",
+        "satisfied",
+        "satisfied"
+      ]
+    },
+    "stage3_decay_reweight_and_removal": {
+      "status": "passed",
+      "haircut_member": "candidate",
+      "weight_before_haircut": 0.911102,
+      "weight_after_haircut": 0.455551,
+      "drawdown_cap": 0.455551,
+      "haircut_publish_status": "published",
+      "removed_member": "current",
+      "removal_reason": "own_high_water_drawdown",
+      "tried_families_learned": [
+        "strat-tw-incumbent-family"
+      ],
+      "same_family_candidate_excluded": true,
+      "removal_publish_memo_id": "memo-consult-envelope-publication-90b7c5488ad9def07ff17e2d35290412",
+      "removal_publish_status": "published",
+      "surviving_envelope_members": [
+        "candidate"
+      ],
+      "total_runtime_calls": [
+        "deploy",
+        "replace",
+        "replace",
+        "replace"
+      ],
+      "active_binding_count": 1
+    },
+    "stage4_screen_derived_paper_trade": {
+      "status": "passed",
+      "decision_day": "2026-11-02",
+      "settlement_day": "2026-11-03",
+      "day1_enqueued": 0,
+      "market_fetch_calls_same_day": 1,
+      "market_fetch_calls_total": 2,
+      "day2_enqueued": 2,
+      "position_symbols": [
+        "2317.TW",
+        "2330.TW"
+      ],
+      "position_count": 2,
+      "position_quantities": {
+        "2317.TW": 81.0,
+        "2330.TW": 8.0
+      },
+      "screen_selection": [
+        "2330.TW"
+      ],
+      "candidate_pool_records": 1,
+      "lifecycle_outbox_in_tmp": true,
+      "negative_control": {
+        "neutralized_screen_rejected": true,
+        "neutralized_symbols": [
+          "2317.TW",
+          "2330.TW"
+        ],
+        "rejection": "screen-selected symbol 2330.TW not filled: {'2317.TW': 81.0}"
+      }
+    },
+    "stage5_quarter_close_reallocation_three_personas": {
+      "status": "passed",
+      "sqlite_snapshots_stored": 2,
+      "personas": [
+        "persona-qinghe",
+        "persona-chengchuan",
+        "persona-hengyue"
+      ],
+      "q4_rebalance_id": "paper-quarterly-2026-q4-e5cb991d55adb9d2",
+      "q4_weights": {
+        "persona-chengchuan": 0.15,
+        "persona-hengyue": 0.08,
+        "persona-qinghe": 0.25
+      },
+      "q4_weight_sum": 0.48,
+      "q1_rebalance_id": "paper-quarterly-2027-q1-1abcfcfb567769ea",
+      "q1_weights": {
+        "persona-chengchuan": 0.1875,
+        "persona-hengyue": 0.1,
+        "persona-qinghe": 0.204545
+      },
+      "real_pool_refused_status": "degraded",
+      "live_capital_side_effects": false,
+      "catchup_idempotent": true,
+      "total_rebalances": 2
+    }
+  },
+  "verification": [
+    {
+      "command": "python -m pytest -v -p no:cacheprovider -W ignore acceptance/test_persona_autonomy_isolated_e2e.py",
+      "result": "8 passed in 41.43s",
+      "exit_code": 0
+    },
+    {
+      "command": "python scripts/ci_test_inventory.py check",
+      "result": "test inventory ok",
+      "exit_code": 0
+    },
+    {
+      "command": "pytest acceptance/test_persona_autonomy_isolated_e2e.py with a sys.meta_path blocker for numpy/pandas/vectorbt",
+      "result": "8 passed in 34.68s",
+      "exit_code": 0
+    },
+    {
+      "command": "standalone report (python acceptance/test_persona_autonomy_isolated_e2e.py) under an independent audit hook, PERSONA_LESSON_RULE_STORE_PATH aimed outside the temp dir",
+      "result": "stages 1-5 passed; no lock or other write outside TMPDIR; loopback connections only; no subprocess",
+      "exit_code": 0
+    },
+    {
+      "command": "PYTHONPATH=.orchestrator python -m pytest -q over the CI test-sweep batch containing this file (10 acceptance files)",
+      "result": "683 passed in 357.11s",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    "Long-horizon hosted soak observation remains separated under PERSONA-AUTONOMY-HOSTED-ACCEPTANCE-20261112 per operator decision 2026-12-26; this isolated E2E suite performs zero hosted mutations and does not claim hosted soak acceptance.",
+    "Stage 2/3 registry fixtures reuse genuine ReplicationGate/PromotionGate entry shells with coherent checksum updates for distinct test strategy families (mirroring existing integration tests); natural real-market gate-pass supply remains tracked outside this isolated test task."
+  ]
+}
