@@ -357,7 +357,7 @@ _POLICY_NULL_KEYS = ("gross_limit", "drawdown_limit")
 _INTERNAL_TRANSIENT_KEYS = (
     "policy_unavailable", "previous_digest", "revision", "digest",
     "_observed_at", "_backfilled", "_policy_observed_at", "_policy_direct", "_policy_absent",
-    "_policy_failed_at", "_runtime_binding_id",
+    "_policy_failed_at", "_runtime_binding_id", "_account_fill_count",
 )
 
 
@@ -504,6 +504,7 @@ def upsert(
     *,
     rank: int,
     observed_at: Any = None,
+    account_fill_count: Optional[int] = None,
     backfilled: bool = False,
     policy_observed_at: Any = _UNSET,
     policy_direct: Optional[bool] = None,
@@ -536,6 +537,8 @@ def upsert(
     base_stored = {**base, "_rank": rank}
     if observed_at is not None:
         base_stored["_observed_at"] = observed_at
+    if isinstance(account_fill_count, int) and not isinstance(account_fill_count, bool) and account_fill_count >= 0:
+        base_stored["_account_fill_count"] = account_fill_count
     if runtime_binding_id:
         base_stored["_runtime_binding_id"] = runtime_binding_id
     elif base.get("_runtime_binding_id"):
@@ -649,6 +652,10 @@ def upsert(
                     updated["_observed_at"] = observed_at
                 else:
                     updated.pop("_observed_at", None)
+                if "_account_fill_count" in base_stored:
+                    updated["_account_fill_count"] = base_stored["_account_fill_count"]
+                else:
+                    updated.pop("_account_fill_count", None)
                 if base_stored.get("_runtime_binding_id"):
                     updated["_runtime_binding_id"] = base_stored["_runtime_binding_id"]
                 if base_stored.get("valuation_as_of") is not None:
@@ -678,20 +685,34 @@ def upsert(
 
         old_key = (old_rank, 0 if old_backfilled else 1, row.get("valuation_as_of") or "")
         new_key = (rank, 0 if new_backfilled else 1, base_stored.get("valuation_as_of") or "")
+        old_fc = row.get("_account_fill_count")
+        new_fc = base_stored.get("_account_fill_count")
+        fc_cmp = (
+            rank == 1
+            and old_rank == 1
+            and isinstance(old_fc, int)
+            and not isinstance(old_fc, bool)
+            and isinstance(new_fc, int)
+            and not isinstance(new_fc, bool)
+            and new_fc != old_fc
+        )
         if cross_binding and old_is_retired and not new_is_retired and not new_backfilled:
             incoming_meas_older = False
         elif cross_binding and new_is_retired and not old_is_retired:
             incoming_meas_older = True
+        elif new_key != old_key:
+            incoming_meas_older = new_key < old_key
+        elif fc_cmp:
+            incoming_meas_older = new_fc < old_fc
         else:
-            incoming_meas_older = new_key < old_key or (
-                new_key == old_key and not _ts_replaces(base_stored.get("_observed_at"), row.get("_observed_at"))
-            )
+            incoming_meas_older = not _ts_replaces(base_stored.get("_observed_at"), row.get("_observed_at"))
         meas_src = row if incoming_meas_older else base_stored
         win_rank = old_rank if incoming_meas_older else rank
-        if new_key == old_key and not cross_binding:
+        if new_key == old_key and not cross_binding and not fc_cmp:
             win_observed_at = _newer_ts(row.get("_observed_at"), base_stored.get("_observed_at"))
         else:
             win_observed_at = meas_src.get("_observed_at")
+        win_account_fc = meas_src.get("_account_fill_count")
 
         old_prov = _row_policy_provenance(row, resolved_day=existing_policy_resolved_day)
         new_prov = _row_policy_provenance(base_stored, resolved_day=existing_policy_resolved_day)
@@ -890,6 +911,8 @@ def upsert(
         merged["_rank"] = win_rank
         if win_observed_at is not None:
             merged["_observed_at"] = win_observed_at
+        if isinstance(win_account_fc, int) and not isinstance(win_account_fc, bool) and win_account_fc >= 0:
+            merged["_account_fill_count"] = win_account_fc
         win_rb = (
             meas_src.get("_runtime_binding_id")
             if cross_binding
@@ -914,7 +937,7 @@ def upsert(
             for key in (
                 "_observed_at", "_backfilled", "_policy_observed_at",
                 "_policy_direct", "_policy_absent", "_policy_failed_at",
-                "_runtime_binding_id",
+                "_runtime_binding_id", "_account_fill_count",
             ):
                 if key in merged:
                     updated[key] = merged[key]
@@ -1095,6 +1118,16 @@ def _reset_stale_policy_meta_if_cleared(current: dict[str, Any]) -> None:
         current.pop(POLICY_HISTORY_KEY, None)
     if ACCOUNT_KEY not in current:
         current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
+
+
+def _cached_account_observed_at(current: Mapping[str, Any], day: date) -> Any:
+    obs_at = current.get(ACCOUNT_OBSERVED_AT_KEY)
+    if not obs_at:
+        return None
+    obs_day = _taipei_date(obs_at)
+    if obs_day is not None and obs_day > day:
+        return None
+    return obs_at
 
 
 def _record_policy_history(current: dict[str, Any], raw: Mapping[str, Any], basis: str, observed_at: Any) -> None:
@@ -1821,11 +1854,11 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             flat = False
 
         idle_valuation: Optional[dict[str, Any]] = None
+        idle_meas_at: Any = None
+        idle_meas_fc: Optional[int] = None
         if flat:
             if never_filled:
                 init_cash = _finite((account or {}).get("initial_cash"))
-                if init_cash is None or init_cash <= 0:
-                    init_cash = _finite((valuation or {}).get("initial_cash"))
                 if init_cash is not None and init_cash > 0:
                     idle_valuation = {
                         **(valuation or {}),
@@ -1833,6 +1866,30 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         "cash": init_cash,
                         "equity": init_cash,
                     }
+                    if event_account is not None and _finite(event_account.get("initial_cash")) not in (None, 0.0) and _finite(event_account.get("initial_cash")) > 0:
+                        idle_meas_at = event.get("created_at")
+                        idle_meas_fc = event_account["fill_count"]
+                    else:
+                        idle_meas_at = _cached_account_observed_at(current, day)
+                        acc_raw_fc = (account or {}).get("fill_count")
+                        if isinstance(acc_raw_fc, int) and not isinstance(acc_raw_fc, bool) and acc_raw_fc >= 0:
+                            idle_meas_fc = acc_raw_fc
+                else:
+                    init_cash = _finite((valuation or {}).get("initial_cash"))
+                    if init_cash is not None and init_cash > 0:
+                        idle_valuation = {
+                            **(valuation or {}),
+                            "initial_cash": init_cash,
+                            "cash": init_cash,
+                            "equity": init_cash,
+                        }
+                        val_as_of_raw = (valuation or {}).get("as_of")
+                        val_as_of_day = _taipei_date(val_as_of_raw)
+                        if val_as_of_raw and (val_as_of_day is None or val_as_of_day <= day):
+                            idle_meas_at = val_as_of_raw
+                        val_raw_fc = (valuation or {}).get("fill_count")
+                        if isinstance(val_raw_fc, int) and not isinstance(val_raw_fc, bool) and val_raw_fc >= 0:
+                            idle_meas_fc = val_raw_fc
             else:
                 val_as_of = _parse(valuation.get("as_of")) if valuation else None
                 val_day = val_as_of.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date() if val_as_of else None
@@ -1849,14 +1906,28 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 )
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})
+                    used_acc = False
                     if usable_acc is not None:
                         val_fc = usable_val.get("fill_count") if isinstance(usable_val, Mapping) else None
                         if usable_val is None or not isinstance(val_fc, int) or usable_acc["fill_count"] >= val_fc:
                             cand["initial_cash"] = usable_acc["initial_cash"]
                             cand["cash"] = usable_acc["cash"]
                             cand["equity"] = usable_acc["cash"]
+                            used_acc = True
                     if _finite(cand.get("equity")) is not None and _finite(cand.get("equity")) > 0:
                         idle_valuation = cand
+                        if used_acc:
+                            idle_meas_fc = usable_acc["fill_count"]
+                            idle_meas_at = (
+                                event.get("created_at")
+                                if event_account is not None
+                                else _cached_account_observed_at(current, day)
+                            )
+                        elif usable_val is not None:
+                            idle_meas_at = usable_val.get("as_of")
+                            val_raw_fc = usable_val.get("fill_count")
+                            if isinstance(val_raw_fc, int) and not isinstance(val_raw_fc, bool) and val_raw_fc >= 0:
+                                idle_meas_fc = val_raw_fc
 
         if flat and (idle_valuation is not None):
             base, _ = build_idle_base(day=day, valuation=idle_valuation, metadata=idle_meta, pool_id=pool_id,
@@ -1906,7 +1977,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             rows,
                             back,
                             rank=1,
-                            observed_at=event.get("created_at"),
+                            observed_at=idle_meas_at,
+                            account_fill_count=idle_meas_fc,
                             backfilled=True,
                             policy_observed_at=None,
                             policy_direct=False,
@@ -1942,7 +2014,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 rows,
                 base,
                 rank=rank,
-                observed_at=event.get("created_at"),
+                observed_at=idle_meas_at if rank == 1 else event.get("created_at"),
+                account_fill_count=idle_meas_fc if rank == 1 else None,
                 policy_observed_at=idle_policy_at if rank == 1 else None,
                 policy_direct=idle_policy_direct if rank == 1 else False,
                 policy_absent=idle_policy_absent if rank == 1 else True,

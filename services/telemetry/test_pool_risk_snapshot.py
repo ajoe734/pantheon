@@ -2091,7 +2091,8 @@ def test_legacy_summary_missing_policy_direct_refuses_explicit_failure_like_head
         legacy_store.project_event(_v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}"))
     legacy_store.project_event(copy.deepcopy(hb))
     legacy_row_keys = (
-        "_policy_direct", "_policy_observed_at", "_policy_absent", "_observed_at", "_runtime_binding_id"
+        "_policy_direct", "_policy_observed_at", "_policy_absent",
+        "_observed_at", "_runtime_binding_id", "_account_fill_count",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     reopened = _reopen_stripped_summary(
@@ -2251,7 +2252,7 @@ def test_same_day_legacy_rollover_refuses_retired_policy_and_preserves_history(t
     prior_days, dec24 = days[:-1], days[-1]
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     hb_new = _flat_binding_heartbeat(
@@ -2455,7 +2456,7 @@ def test_legacy_upgrade_protects_policy_boundaries_on_delayed_read(tmp_path):
     dec10 = date(2026, 12, 10)
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     obs_sig = lambda served: [
@@ -2733,7 +2734,7 @@ def test_legacy_heartbeat_preserves_policy_boundaries_and_two_event_sequence(tmp
     dec7, dec9, dec10 = date(2026, 12, 7), date(2026, 12, 9), date(2026, 12, 10)
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     obs_sig = lambda served: [
@@ -2924,7 +2925,7 @@ def test_legacy_rank2_missing_policy_direct_not_inferred_direct_on_failure_and_p
     dec9, dec10 = date(2026, 12, 9), date(2026, 12, 10)
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     v3_policy = _v3_idle_snapshot(dec10, created="2026-12-10T06:00:00Z", event_id="tmpl")["metadata"][
@@ -3173,7 +3174,34 @@ def test_r8_dec4_independent_failure_measurement_and_resolution_timestamps(tmp_p
             assert _eval_served_verdict(served, days[-1])[1]["status"] == "failed", label
 
     # 4. Missing-limit refusal (E + H without R) keeps exact _policy_failed_at separate from _observed_at.
+    # Plain heartbeat reuses cached account facts and must NOT stamp 06:30:00Z as measurement time.
     for order_name, pair in (("E_then_H", (err_0545, hb_ev)), ("H_then_E", (hb_ev, err_0545))):
+        p = tmp_path / f"r8_f1_refusal_{order_name}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in base_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in pair:
+            store.project_event(copy.deepcopy(ev))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        raw_dec4 = next(
+            r for r in next(iter(reopened._summaries.values()))[prs.ROWS_KEY] if r["as_of"] == dec4.isoformat()
+        )
+        assert raw_dec4["_policy_failed_at"] == "2026-12-04T05:45:00Z", order_name
+        assert raw_dec4["_observed_at"] == "2026-12-04T05:45:00Z", order_name
+        served = reopened.get("rt-3252fa75")
+        dec4_row = {r["as_of"]: r for r in served["pool_risk_snapshots"]}[dec4.isoformat()]
+        assert dec4_row["drawdown_limit"] is None and dec4_row["gross_limit"] is None, order_name
+        assert dec4_row["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}, order_name
+        assert "policy_unavailable" not in dec4_row, order_name
+        assert _eval_served_verdict(served, days[-1])[1]["status"] == "failed", order_name
+
+    # Heartbeat carrying fresh account_facts at 06:30:00Z stamps its own measurement time independently of _policy_failed_at.
+    hb_acct_0630 = _flat_binding_heartbeat(
+        dec4, created="2026-12-04T06:30:00Z", event_id="hb-dec4-acct-0630", binding="rtb-paper-001",
+        cash=100000.0, fill_count=0,
+    )
+    hb_acct_0630["metadata"]["account_facts"]["initial_cash"] = 100000.0
+    for order_name, pair in (("E_then_H_acct", (err_0545, hb_acct_0630)), ("H_acct_then_E", (hb_acct_0630, err_0545))):
         p = tmp_path / f"r8_f1_refusal_{order_name}.json"
         store = RuntimeSummaryProjectionStore(path=str(p))
         for ev in base_events:
@@ -3339,3 +3367,189 @@ def test_r8_dec4_equal_fill_account_facts_do_not_regress_across_permutations(tmp
     rollover_current.pop(prs.ACCOUNT_KEY)
     prs._reset_stale_policy_meta_if_cleared(rollover_current)
     assert prs.ACCOUNT_OBSERVED_AT_KEY not in rollover_current
+
+
+def test_r9_delayed_account_facts_beat_plain_heartbeat_cached_cash(tmp_path):
+    """Codex PR #9365 R9 P1: plain heartbeat reusing cached cash never beats a fresh account observation."""
+    days = _trading_days_nov27_dec24()
+    prior_days, dec24 = days[:-1], days[-1]
+    prior_events = [
+        _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", cash=100000.0, fill_count=1)
+        for d in prior_days
+    ]
+    plain_b = _plain_hb(dec24, created="2026-12-24T06:30:00Z", event_id="hb-dec24-0630")
+
+    def _run_pair(tag: str, ev_a: dict, ev_b: dict, *, order: str, reopen_between: bool, strip_legacy: bool):
+        p = tmp_path / f"r9_{tag}_{order}_{int(reopen_between)}_{int(strip_legacy)}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        if strip_legacy:
+            store = _reopen_stripped_summary(
+                store,
+                p,
+                row_keys=("_observed_at", "_account_fill_count"),
+                summary_keys=(prs.ACCOUNT_OBSERVED_AT_KEY,),
+            )
+        seq = (ev_a, ev_b) if order == "AB" else (ev_b, ev_a)
+        store.project_event(copy.deepcopy(seq[0]))
+        if reopen_between:
+            store = RuntimeSummaryProjectionStore(path=str(p))
+        store.project_event(copy.deepcopy(seq[1]))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        raw = next(iter(reopened._summaries.values()))
+        raw_dec24 = next(r for r in raw[prs.ROWS_KEY] if r["as_of"] == dec24.isoformat())
+        served = reopened.get("rt-3252fa75")
+        return raw, raw_dec24, served
+
+    def _row_sig(rows: list[dict]) -> list[dict]:
+        return [{k: v for k, v in r.items() if k not in ("revision", "previous_digest")} for r in rows]
+
+    # 1. Increased fill count (cash=94000, fc=2): AB and BA, with/without mid-sequence disk reopen.
+    inc_a = _v3_idle_snapshot(dec24, created="2026-12-24T06:00:00Z", event_id="rss-dec24-94000-fc2", cash=94000.0, fill_count=2)
+    ref_inc_served = None
+    for order in ("AB", "BA"):
+        for reopen_between in (False, True):
+            raw, raw_dec24, served = _run_pair(
+                "inc", inc_a, plain_b, order=order, reopen_between=reopen_between, strip_legacy=False
+            )
+            label = (order, reopen_between)
+            assert raw[prs.ACCOUNT_KEY]["cash"] == 94000.0, label
+            assert raw[prs.ACCOUNT_OBSERVED_AT_KEY] == "2026-12-24T06:00:00Z", label
+            assert raw_dec24["_observed_at"] == "2026-12-24T06:00:00Z", label
+            assert raw_dec24["_account_fill_count"] == 2, label
+            row = served["pool_risk_snapshots"][-1]
+            assert not any(k.startswith("_") for k in row), label
+            assert row["as_of"] == dec24.isoformat(), label
+            assert row["cash"] == 94000.0, label
+            assert row["equity"] == 94000.0, label
+            assert row["drawdown_pct"] == pytest.approx(0.06), label
+            assert row["drawdown_limit"] == 0.05, label
+            assert row["drawdown_utilisation"] == pytest.approx(1.2), label
+            assert row["ladder_state"] == "reduce_only", label
+            health, verdict = _eval_served_verdict(served, dec24)
+            assert health["drawdown_utilisation"] == {"status": "known", "value": pytest.approx(0.06), "reason": None}, label
+            assert verdict["status"] == "passed", (label, verdict)
+            if ref_inc_served is None:
+                ref_inc_served = (_row_sig(served["pool_risk_snapshots"]), served["pool_observations"], health)
+            else:
+                assert (_row_sig(served["pool_risk_snapshots"]), served["pool_observations"], health) == ref_inc_served, label
+
+    # 2. Equal fill count (cash=99500, fc=1): AB and BA, with/without mid-sequence disk reopen.
+    eq_a = _v3_idle_snapshot(dec24, created="2026-12-24T06:00:00Z", event_id="rss-dec24-99500-fc1", cash=99500.0, fill_count=1)
+    ref_eq_served = None
+    for order in ("AB", "BA"):
+        for reopen_between in (False, True):
+            raw, raw_dec24, served = _run_pair(
+                "eq", eq_a, plain_b, order=order, reopen_between=reopen_between, strip_legacy=False
+            )
+            label = (order, reopen_between)
+            assert raw[prs.ACCOUNT_KEY]["cash"] == 99500.0, label
+            assert raw[prs.ACCOUNT_OBSERVED_AT_KEY] == "2026-12-24T06:00:00Z", label
+            assert raw_dec24["_observed_at"] == "2026-12-24T06:00:00Z", label
+            assert raw_dec24["_account_fill_count"] == 1, label
+            row = served["pool_risk_snapshots"][-1]
+            assert not any(k.startswith("_") for k in row), label
+            assert row["as_of"] == dec24.isoformat(), label
+            assert row["cash"] == 99500.0, label
+            assert row["equity"] == 99500.0, label
+            assert row["drawdown_pct"] == pytest.approx(0.005), label
+            assert row["drawdown_limit"] == 0.05, label
+            assert row["drawdown_utilisation"] == pytest.approx(0.1), label
+            assert row["ladder_state"] == "normal", label
+            health, verdict = _eval_served_verdict(served, dec24)
+            assert health["drawdown_utilisation"] == {"status": "known", "value": pytest.approx(0.005), "reason": None}, label
+            assert verdict["status"] == "passed", (label, verdict)
+            if ref_eq_served is None:
+                ref_eq_served = (_row_sig(served["pool_risk_snapshots"]), served["pool_observations"], health)
+            else:
+                assert (_row_sig(served["pool_risk_snapshots"]), served["pool_observations"], health) == ref_eq_served, label
+
+    # 3. Legacy summary upgrade (missing ACCOUNT_OBSERVED_AT_KEY, _observed_at, _account_fill_count).
+    for tag, ev_a, exp_cash, exp_dd, exp_util, exp_ladder in (
+        ("leg_inc", inc_a, 94000.0, 0.06, 1.2, "reduce_only"),
+        ("leg_eq", eq_a, 99500.0, 0.005, 0.1, "normal"),
+    ):
+        raw, raw_dec24, served = _run_pair(
+            tag, ev_a, plain_b, order="BA", reopen_between=True, strip_legacy=True
+        )
+        assert raw[prs.ACCOUNT_KEY]["cash"] == exp_cash, tag
+        assert raw[prs.ACCOUNT_OBSERVED_AT_KEY] == "2026-12-24T06:00:00Z", tag
+        assert raw_dec24["_observed_at"] == "2026-12-24T06:00:00Z", tag
+        row = served["pool_risk_snapshots"][-1]
+        assert row["cash"] == exp_cash, tag
+        assert row["drawdown_pct"] == pytest.approx(exp_dd), tag
+        assert row["drawdown_limit"] == 0.05, tag
+        assert row["drawdown_utilisation"] == pytest.approx(exp_util), tag
+        assert row["ladder_state"] == exp_ladder, tag
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"] == {"status": "known", "value": pytest.approx(exp_dd), "reason": None}, tag
+        assert verdict["status"] == "passed", (tag, verdict)
+
+    # 4. Retained R8 guard: genuine newer account_facts wins across all 6 permutations.
+    old_a = _v3_idle_snapshot(dec24, created="2026-12-24T06:00:00Z", event_id="rss-dec24-old-100000", cash=100000.0, fill_count=1)
+    newer_h = _flat_binding_heartbeat(
+        dec24, created="2026-12-24T06:15:00Z", event_id="hb-dec24-new-94000", binding="rtb-paper-001",
+        cash=94000.0, fill_count=2,
+    )
+    newer_h["metadata"]["account_facts"]["initial_cash"] = 100000.0
+    for idx, perm in enumerate(itertools.permutations([old_a, newer_h, plain_b])):
+        p = tmp_path / f"r9_guard_newer_acc_{idx}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in perm:
+            store.project_event(copy.deepcopy(ev))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        raw = next(iter(reopened._summaries.values()))
+        raw_dec24 = next(r for r in raw[prs.ROWS_KEY] if r["as_of"] == dec24.isoformat())
+        served = reopened.get("rt-3252fa75")
+        label = [e["event_id"] for e in perm]
+        assert raw_dec24["_observed_at"] == "2026-12-24T06:15:00Z", label
+        row = served["pool_risk_snapshots"][-1]
+        assert row["cash"] == 94000.0, label
+        assert row["drawdown_pct"] == pytest.approx(0.06), label
+        assert row["drawdown_utilisation"] == pytest.approx(1.2), label
+        assert row["ladder_state"] == "reduce_only", label
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"] == {"status": "known", "value": pytest.approx(0.06), "reason": None}, label
+        assert verdict["status"] == "passed", (label, verdict)
+
+    # 5. Retained R8 guard: genuine later failure preserves newer cash and exact error time across all 6 permutations.
+    err_late = _idle_err_snapshot(dec24, created="2026-12-24T06:15:00Z", event_id="err-dec24-0615", cash=100000.0, fill_count=1)
+    for idx, perm in enumerate(itertools.permutations([inc_a, err_late, plain_b])):
+        p = tmp_path / f"r9_guard_late_err_{idx}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in perm:
+            store.project_event(copy.deepcopy(ev))
+        served = store.get("rt-3252fa75")
+        row = served["pool_risk_snapshots"][-1]
+        label = [e["event_id"] for e in perm]
+        assert row["cash"] == 94000.0, label
+        assert row["drawdown_pct"] == pytest.approx(0.06), label
+        assert row["ladder_state"] == "reduce_only", label
+        assert row["policy_unavailable"] == {
+            "reason": "RiskPolicyError",
+            "observed_at": "2026-12-24T06:15:00Z",
+        }, label
+
+    # 6. Retained R8 guard: missing-limit refusal preserves fresh cash while refusing limits in both orders.
+    err_only = _idle_err_snapshot(dec24, created="2026-12-24T05:45:00Z", event_id="err-dec24-0545-94000", cash=94000.0, fill_count=2)
+    for order_name, pair in (("E_then_B", (err_only, plain_b)), ("B_then_E", (plain_b, err_only))):
+        p = tmp_path / f"r9_guard_refusal_{order_name}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in pair:
+            store.project_event(copy.deepcopy(ev))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        served = reopened.get("rt-3252fa75")
+        row = served["pool_risk_snapshots"][-1]
+        assert row["cash"] == 94000.0, order_name
+        assert row["drawdown_pct"] == pytest.approx(0.06), order_name
+        assert row["drawdown_limit"] is None, order_name
+        assert row["ladder_state"] is None, order_name
+        assert row["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}, order_name
+        assert _eval_served_verdict(served, dec24)[1]["status"] == "failed", order_name
