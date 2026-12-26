@@ -222,18 +222,13 @@ def _evidence(ticket, refs, actor, fails, unavailable, fetch, *,
                     and rec["body_bytes"] > 0
                     and "body" not in rec
                     and "title" not in rec
+                    and "source_refs" not in rec
                     and type(src_count) is int
                     and 0 <= src_count <= 8
                     and isinstance(src_digest, str)
                     and len(src_digest) == 64
+                    and all(c in "0123456789abcdef" for c in src_digest)
                 )
-                if valid and "source_refs" in rec:
-                    srefs = rec.get("source_refs")
-                    valid = (
-                        isinstance(srefs, list)
-                        and len(srefs) == src_count
-                        and _digest(srefs) == src_digest
-                    )
                 if not valid:
                     fails.append(f"evidence_unresolved:{aid}:{rid}")
                 else:
@@ -269,7 +264,7 @@ def _evidence(ticket, refs, actor, fails, unavailable, fetch, *,
                 used_owner_artifact = True
                 verified_ids.append(rid)
     if used_historical_receipt:
-        proof_scope = "historical_owner_receipt_without_body"
+        proof_scope = "historical_owner_receipt_metadata_only"
     elif used_current_note:
         proof_scope = "current_body_digest"
     elif used_owner_artifact:
@@ -1152,31 +1147,46 @@ def check_return_sources(packets, tickets, feedback, fails):
                     if not note_ok and not stored and isinstance(t.get("historical_evidence_receipts"), list):
                         res_rev = (plan.get("result") or {}).get("revision")
                         note_srefs = note.get("source_refs")
-                        if type(res_rev) is int and isinstance(note_srefs, list):
+                        note_body = note.get("body")
+                        if (type(res_rev) is int
+                                and isinstance(note_srefs, list)
+                                and len(note_srefs) <= 8
+                                and isinstance(note_body, str)
+                                and bool(note_body)):
                             srefs_digest = _digest(note_srefs)
+                            body_bytes = len(note_body.encode("utf-8"))
                             for rec in _rows(t.get("historical_evidence_receipts")):
+                                actor_id = rec.get("actor_id")
                                 if (rec.get("action") != "submit"
                                         or type(rec.get("revision")) is not int
                                         or rec["revision"] != res_rev
                                         or rec.get("current") is not False
                                         or rec.get("digest_verified") is not True
                                         or rec.get("body_present") is not True
+                                        or type(rec.get("body_bytes")) is not int
+                                        or rec["body_bytes"] != body_bytes
+                                        or "body" in rec
+                                        or "title" in rec
+                                        or "source_refs" in rec
                                         or rec.get("tenant_id") != t.get("tenant_id")
                                         or rec.get("ticket_id") != tid
+                                        or not isinstance(actor_id, str)
+                                        or not actor_id.strip()
                                         or ("research_note", rec.get("note_id"), rec.get("checksum")) not in result_refs
-                                        or rec.get("source_refs_digest") != srefs_digest
-                                        or ("source_refs" in rec and rec.get("source_refs") != note_srefs)):
+                                        or type(rec.get("source_refs_count")) is not int
+                                        or rec["source_refs_count"] != len(note_srefs)
+                                        or rec.get("source_refs_digest") != srefs_digest):
                                     continue
                                 payload = {
                                     "note_id": rec.get("note_id"),
                                     "id": rec.get("note_id"),
                                     "title": note.get("title"),
-                                    "body": note.get("body"),
+                                    "body": note_body,
                                     "source_refs": note_srefs,
                                     "_meeting_binding": {
                                         "tenant_id": t.get("tenant_id"),
                                         "ticket_id": tid,
-                                        "actor_id": rec.get("actor_id"),
+                                        "actor_id": actor_id,
                                     },
                                 }
                                 if _digest(payload) == rec.get("checksum"):

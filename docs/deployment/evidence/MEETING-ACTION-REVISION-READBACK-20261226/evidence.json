@@ -30,13 +30,33 @@
     "affected_ticket": {
       "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
       "submissions": [
-        {"revision": 1, "date": "2026-12-01T10:03:20Z", "note_id": "note-action-ad644ba5841d1d375347c42864cc1125"},
-        {"revision": 3, "date": "2026-12-07T10:03:44Z", "note_id": "note-action-d6decb3f10c5080a5c2237349e66aa9d"},
-        {"revision": 5, "date": "2026-12-22T10:03:25Z", "note_id": "note-action-1533897381c5f3903e037fbe0b565042"}
+        {
+          "revision": 1,
+          "date": "2026-12-01T10:03:20Z",
+          "note_id": "note-action-ad644ba5841d1d375347c42864cc1125"
+        },
+        {
+          "revision": 3,
+          "date": "2026-12-07T10:03:44Z",
+          "note_id": "note-action-d6decb3f10c5080a5c2237349e66aa9d"
+        },
+        {
+          "revision": 5,
+          "date": "2026-12-22T10:03:25Z",
+          "note_id": "note-action-1533897381c5f3903e037fbe0b565042"
+        }
       ],
       "returns": [
-        {"revision": 2, "review_source": "mtg-1c19d48e07b2e695", "submission_revision": 1},
-        {"revision": 4, "review_source": "mtg-5d706ca5b906d88f", "submission_revision": 3}
+        {
+          "revision": 2,
+          "review_source": "mtg-1c19d48e07b2e695",
+          "submission_revision": 1
+        },
+        {
+          "revision": 4,
+          "review_source": "mtg-5d706ca5b906d88f",
+          "submission_revision": 3
+        }
       ],
       "pre_fix_probe_unavailable": [
         "Research:evidence_notes:rt-action-978778a2e816de5292558b64c31fb79e:note-action-ad644ba5841d1d375347c42864cc1125",
@@ -47,8 +67,8 @@
   "root_cause_and_fix": {
     "root_cause": "ResearchWriteOwner._meeting_ticket_detail only resolved current evidence_refs/human_input note records into evidence_notes, so after multiple submit/return cycles on the same original ticket, acceptance/meeting_action_followthrough.py could not verify earlier chair-reviewed revisions (v1, v3) once superseded by v5. Additionally, check_next_meeting matched submit events with loose revision <= snap_rev instead of strict exact snapshot/submission revision binding, and check_return_feedback skipped checking prior returned evidence.",
     "fix_summary": [
-      "services/research/write_owner.py: added _meeting_note_digest() and updated _meeting_ticket_detail() to fetch current + bounded historical research_note records in a single SQL query (WHERE record_id = ANY(%s)). Kept detail.evidence_notes strictly current-only (unchanged 8-key schema). Added read-time-only detail.historical_evidence_receipts containing verified metadata receipts (no body, no title; true DB _meeting_binding actor_id; source_refs_count/digest + optional source_refs within 4 KiB; body_present, body_bytes, digest_verified). Never persisted to research_tickets and never exposed in list_research_tickets. Lost-reply provide_input recovery continues to slice lifecycle_history[:index+1] so earlier providers never see later work.",
-      "acceptance/meeting_action_followthrough.py: added _latest_action_revision(), updated _evidence() to validate current refs strictly via evidence_notes (current_body_digest) and strictly historical refs via historical_evidence_receipts (historical_owner_receipt_without_body) with exact revision, action, current=False, tenant, ticket, actor, checksum, digest_verified, body_present, body_bytes (>0, non-bool), no body/title keys, and source_refs digest checks (legacy fallback preserved only when historical_evidence_receipts key is absent). Tightened check_next_meeting to exact snapshot/submission revision matching and recorded body-less reviewed_revisions. Passed expected revision/action from check_ticket (require_current=True), _human_observed, and check_return_feedback (optional fetch=None for backwards compatibility with services/consultation/tests/test_persona_meeting_action_loop.py). Updated check_return_sources to also verify plan.note against a matching verified historical_evidence_receipts record after newer submissions."
+      "services/research/write_owner.py: added _meeting_note_digest() and updated _meeting_ticket_detail() to fetch current + bounded historical research_note records in a single SQL query (WHERE record_id = ANY(%s)). Kept detail.evidence_notes strictly current-only (unchanged 8-key schema, preserving current authorized title/body/source_refs permissions). Added read-time-only detail.historical_evidence_receipts containing strictly 13 metadata/verification keys (note_id, revision, action, current=False, tenant_id, ticket_id, actor_id, checksum, source_refs_count, source_refs_digest, body_present, body_bytes, digest_verified) with NO body, NO title, and NO source_refs. Removed _ACTION_SOURCE_REFS_MAX_BYTES and the 4 KiB source_refs copy branch (PR #9405 review reopen on baa667238f). _create_meeting_note storage format unchanged; never persisted to research_tickets and never exposed in list_research_tickets. Lost-reply provide_input recovery continues to slice lifecycle_history[:index+1].",
+      "acceptance/meeting_action_followthrough.py: added _latest_action_revision(), updated _evidence() to validate current refs strictly via evidence_notes (current_body_digest) and strictly historical refs via historical_evidence_receipts (proof_scope='historical_owner_receipt_metadata_only') with exact revision, action, current=False, tenant, ticket, actor, checksum, digest_verified, body_present, body_bytes (>0, non-bool), no body/title/source_refs keys, 0<=source_refs_count<=8 (non-bool), and 64-char lowercase hex source_refs_digest (legacy fallback preserved only when historical_evidence_receipts key is absent). Tightened check_next_meeting to exact snapshot/submission revision matching and recorded metadata-only reviewed_revisions. Passed expected revision/action from check_ticket (require_current=True), _human_observed, and check_return_feedback (optional fetch=None for backwards compatibility). Updated check_return_sources to cross-check existing packet plan.note against the owner's metadata-only receipt (body_bytes, source_refs_count, source_refs_digest, non-empty actor_id, full SHA-256 checksum) while rejecting body/title/source_refs on receipts and refusing false claims when plan.note is absent."
     ],
     "unchanged_boundaries": [
       "services/consultation/* (not modified)",
@@ -67,14 +87,14 @@
       "observed": "Ticket without historical_evidence_receipts (evidence_notes holding only v5) produces verdict='unavailable' with Research:evidence_notes:{tid}:note-v1 for mtg-m2a and Research:evidence_notes:{tid}:note-v3 for mtg-m2b."
     },
     "after_fix": {
-      "acceptance_replay": "Both mtg-m2a (rev 1) and mtg-m2b (rev 3) return failed=[] and unavailable=[], reviewed_revisions reports scope='historical' and proof_scope='historical_owner_receipt_without_body', while latest v5 remains state='submitted', accepted=false, verdict='pending' (independent_acceptance pending). Acceptance at mtg-m2c (rev 5) verifies scope='current', proof_scope='current_body_digest'.",
-      "real_http_postgres16": "services/research/tests/test_meeting_action_tickets.py::test_multi_return_end_to_end_real_http_with_followthrough_probe drives FastAPI + Postgres 16 through v1 submit -> v2 return -> v3 submit -> v4 return -> v5 submit and verifies mtg-m2a/mtg-m2b via check_chain + check_viewer_negative with zero body/title leakage and viewer 404 denial."
+      "acceptance_replay": "Both mtg-m2a (rev 1) and mtg-m2b (rev 3) return failed=[] and unavailable=[], reviewed_revisions reports scope='historical' and proof_scope='historical_owner_receipt_metadata_only', while latest v5 remains state='submitted', accepted=false, verdict='pending' (independent_acceptance pending). Acceptance at mtg-m2c (rev 5) verifies scope='current', proof_scope='current_body_digest'. Sensitive plain string and nested extra.body markers placed in historical source_refs never appear in reports, --replay stdout, or receipts; exact-matching leaked source_refs on historical receipts fail closed with evidence_unresolved.",
+      "real_http_postgres16": "services/research/tests/test_meeting_action_tickets.py drives FastAPI + Postgres 16 through inline evidence_note v1 submit -> v2 return -> v3 submit -> v4 return -> v5 submit with sensitive string and nested extra.body markers in v1/v3/v5 source_refs, verifies operator and owner GET detail return exact 13-key metadata-only historical receipts with zero historical marker leakage while preserving full v5 current visibility, verifies human-input historical receipt isolation, verifies real HTTP + follow-through probe + viewer 404 denial, and verifies foreign-tenant 404 denial."
     }
   },
   "read_only_proof_scope": {
-    "current_revision": "Verified against full DB note body/title/source_refs/binding SHA-256 digest in detail.evidence_notes (proof_scope='current_body_digest').",
-    "historical_revision": "Verified server-side inside ResearchWriteOwner against the immutable DB note row and full SHA-256 digest, exposed only to already-authorized ticket readers as body-less/title-less metadata receipt (proof_scope='historical_owner_receipt_without_body'). Historical prose/title is never returned in historical_evidence_receipts, list endpoints, persisted ticket rows, or probe output.",
-    "missing_or_tampered": "Deleted or tampered historical notes are omitted by ResearchWriteOwner (never fabricated from lifecycle_history); acceptance reports Research:evidence_notes:{tid}:{nid} as unavailable when absent and evidence_unresolved:{tid}:{nid} as violation when tenant, ticket, actor, checksum, revision, action, current flag, body/title absence, or source_refs digest fails.",
+    "current_revision": "Verified against full DB note body/title/source_refs/binding SHA-256 digest in detail.evidence_notes (proof_scope='current_body_digest'); existing operator/owner permissions unchanged.",
+    "historical_revision": "Verified server-side inside ResearchWriteOwner against the immutable DB note row and full SHA-256 digest, exposed only to already-authorized ticket readers as a 13-key metadata-only receipt without body, title, or source_refs (proof_scope='historical_owner_receipt_metadata_only'). Without raw historical text, _evidence validates receipt metadata format/binding/checksum/count/digest while check_return_sources cross-checks owner source_refs_count, source_refs_digest, body_bytes, and checksum only when the original packet supplies plan.note.",
+    "missing_or_tampered": "Deleted or tampered historical notes are omitted by ResearchWriteOwner (never fabricated from lifecycle_history); acceptance reports Research:evidence_notes:{tid}:{nid} as unavailable when absent and evidence_unresolved:{tid}:{nid} as violation when tenant, ticket, actor, checksum, revision, action, current flag, body/title/source_refs absence, source_refs_count, or source_refs_digest format fails. In check_return_sources, absent plan.note never claims resubmitted_with_review_sources, and mismatched count/digest/body_bytes or leaked source_refs fails return_source_note_unbound.",
     "hosted_status": "No hosted mutation, deployment, real model turn, or trading action performed. Deterministic local verification complete; future natural hosted multi-return samples are non-blocking operational monitoring per AGENTS 2026-12-20."
   },
   "runtime_budget": {
@@ -89,7 +109,7 @@
     "response_caps": {
       "historical_receipts_max_count": 256,
       "historical_receipts_max_bytes": 131072,
-      "receipt_source_refs_max_bytes": 4096,
+      "historical_receipt_keys": 13,
       "existing_ticket_max_bytes": 262144,
       "existing_history_max_entries": 256,
       "existing_notes_per_ticket_max": 128
@@ -98,7 +118,7 @@
       "MULTI_RETURN_MEASURE": {
         "ticket_pg_bytes": 5812,
         "detail_receipts_count": 2,
-        "detail_receipts_bytes": 1040,
+        "detail_receipts_bytes": 982,
         "notes_sql_queries": 1
       },
       "MEETING_ACTION_MEASURE": {
@@ -119,32 +139,32 @@
     "cleanup_and_retention": "No new files/tables/caches/queues. Existing disposable Postgres 16 test containers were started via scripts/disposable_container.py with EXIT trap cleanup and verified removed."
   },
   "source_sha256": {
-    "services/research/write_owner.py": "93fc16ebdc08e95669fb5ba9c52f9db747e5d0f18bca0599131f42b1671a97af",
-    "services/research/tests/test_meeting_action_tickets.py": "9221f308c64445b72f55d9ab631afd87cbb9d3d07879d94b0272eaf45d9a4deb",
-    "acceptance/meeting_action_followthrough.py": "34d7750883be108db3dd4cd202c1fa053dcd8bf78e52e81e3a4441a3acbf0439",
-    "acceptance/test_meeting_action_followthrough.py": "1603673d5818c5493b32bad574d1ca196f5d30cfbfc6a6012df1c88f91fcb91a",
+    "services/research/write_owner.py": "998327ad1b3625652c153c2d7b67cf7475de080e5560ca1bba497af70465cf92",
+    "services/research/tests/test_meeting_action_tickets.py": "ef35b74567cee88e4914bf54ee792b825a03d45f00940e7022749d9c24297b40",
+    "acceptance/meeting_action_followthrough.py": "1d1f679344ece03117c2dcbeae5c144c02a0a9822861a3c8558e6da8a70c6a7c",
+    "acceptance/test_meeting_action_followthrough.py": "f1187ff2f3a2192dd8ec0919820b09bb537c1aabf8151002dcd73ac75f5f19dc",
     "acceptance/probes/meeting-action-followthrough": "856d1210019302c3f4d12034834e902054cc1c599968c826b946bf68fa6e5b30"
   },
   "verification": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py",
       "exit_code": 0,
-      "summary": "257 passed in 31.53s"
+      "summary": "262 passed in 21.57s (includes sensitive string + nested extra.body isolation, exact-matching leaked source_refs rejection, format-invalid digest rejection, check_return_sources packet cross-check/absent plan.note, and --replay CLI human/viewer negative)"
     },
     {
-      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> .venv-pantheon/bin/python3 -m pytest -q -s --disable-warnings services/research/tests/test_meeting_action_tickets.py",
+      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> timeout 600s .venv-pantheon/bin/python3 -m pytest -q -s --disable-warnings services/research/tests/test_meeting_action_tickets.py",
       "exit_code": 0,
-      "summary": "126/127 passed in initial full batch (task-122; 1 test assertion typo ref['checksum'] fixed to sub1/sub3['evidence_refs'][0]['checksum']); fixed test re-run (task-223): 1 passed in 5.23s (MULTI_RETURN_MEASURE detail_receipts_bytes=1040, detail_receipts_count=2, notes_sql_queries=1, ticket_pg_bytes=5812). Total: 127/127 passed."
+      "summary": "127 passed, 1527 warnings in 283.50s (MULTI_RETURN_MEASURE detail_receipts_bytes=982, detail_receipts_count=2, notes_sql_queries=1, ticket_pg_bytes=5812; zero historical body/title/sensitive-string/nested extra.body leakage in operator and owner GET detail; current v5 permissions unchanged)"
     },
     {
       "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> timeout 600s .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/consultation/tests/test_persona_meeting_action_loop.py",
       "exit_code": 0,
-      "summary": "81 passed, 287 warnings in 150.81s (0:02:30); disposable Postgres 16 container removed and verified absent via docker ps -a"
+      "summary": "81 passed, 287 warnings in 124.78s; disposable Postgres 16 container e993ba3c1074 removed and verified absent via docker ps -a"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/research/tests/test_research_single_owner_routes.py services/control-plane/bff/tests/test_meeting_action_human_response.py",
       "exit_code": 0,
-      "summary": "245 passed, 3 skipped, 15 warnings in 162.88s (0:02:42); skips are pre-existing optional dependencies"
+      "summary": "245 passed, 3 skipped, 15 warnings in 171.05s; skips are pre-existing optional dependencies"
     },
     {
       "command": "python3 scripts/check_storage_manifest.py && git diff --check",
@@ -168,5 +188,12 @@
       "owner": "Existing storage retention work package",
       "finding": "Existing full research_tickets / research_notes tables have no global retention/count cap; this change adds zero new writers and retains all existing per-ticket and response caps."
     }
-  ]
+  ],
+  "review_reopen_response": {
+    "reopened_pr": 9405,
+    "reopened_head_sha": "baa667238f68860639e023ce1868ccfc1e0fc5fb",
+    "reviewer": "Codex",
+    "finding": "Historical source_refs <= 4096 bytes were copied verbatim into historical_evidence_receipts, exposing arbitrary plain strings and nested extra.body markers.",
+    "resolution": "Removed _ACTION_SOURCE_REFS_MAX_BYTES and the 4 KiB copy branch from write_owner.py; rejected source_refs in historical receipts in acceptance/meeting_action_followthrough.py; renamed proof_scope to historical_owner_receipt_metadata_only; cross-checked packet plan.note against owner source_refs_count, source_refs_digest, body_bytes, and checksum; added sensitive-string and nested extra.body isolation regressions while keeping current v5 permissions, multi-return, human-input, and viewer/foreign-tenant isolation tests intact."
+  }
 }

@@ -340,7 +340,6 @@ class ResearchWriteOwner:
     _ACTION_NOTES_PER_TICKET_MAX = 128
     _ACTION_HISTORICAL_RECEIPTS_MAX = 256
     _ACTION_HISTORICAL_RECEIPTS_MAX_BYTES = 131072
-    _ACTION_SOURCE_REFS_MAX_BYTES = 4096
     _ACTION_INPUT_MAX_BYTES = 16384
     _ACTION_CONTROLLERS = frozenset({"consultation-svc", "persona-pool-cycle"})
     _ACTION_STATES = {
@@ -463,7 +462,7 @@ class ResearchWriteOwner:
         # Only call after ticket visibility has been checked. Lists stay bounded
         # reference envelopes; detail resolves at most 8 submission + 8 input
         # current refs (with bodies) and bounded historical metadata receipts
-        # (without bodies/titles) in a single SQL query.
+        # (without bodies, titles, or source_refs) in a single SQL query.
         refs = [*(ticket.get("evidence_refs") or []),
                 *((ticket.get("human_input") or {}).get("evidence_refs") or [])]
         current_note_ids: List[str] = []
@@ -592,11 +591,6 @@ class ResearchWriteOwner:
                 "body_bytes": len(note["body"].encode("utf-8")),
                 "digest_verified": True,
             }
-            source_refs_bytes = len(json.dumps(
-                source_refs, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-            ).encode("utf-8"))
-            if source_refs_bytes <= self._ACTION_SOURCE_REFS_MAX_BYTES:
-                receipt["source_refs"] = source_refs
             encoded_bytes = len(json.dumps(
                 receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True
             ).encode("utf-8"))

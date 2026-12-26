@@ -79,10 +79,13 @@ def command(world, ticket, action, *, actor="persona-1", roles=("persona",), key
     return world[1].patch(f"{URL}/{ticket['ticket_id']}", json={"patch": patch}, headers=headers(actor, roles))
 
 
-def note(world, ticket, *, actor="persona-1", roles=("persona",), key="analysis", body="Alternative A is supported by source X; B lacks sufficient evidence."):
+def note(world, ticket, *, actor="persona-1", roles=("persona",), key="analysis",
+         body="Alternative A is supported by source X; B lacks sufficient evidence.",
+         source_refs=None):
     response = world[1].post("/api/research/notes", headers=headers(actor, roles), json={
         "meeting_ticket_id": ticket["ticket_id"], "idempotency_key": key,
-        "title": "Comparison", "body": body, "source_refs": ["source-X"]})
+        "title": "Comparison", "body": body,
+        "source_refs": ["source-X"] if source_refs is None else source_refs})
     assert response.status_code == 200, response.text
     return {"kind": "research_note", "artifact_id": response.json()["note_id"]}
 
@@ -1104,26 +1107,37 @@ def test_multi_return_historical_evidence_receipts_and_isolation(world, monkeypa
     tid = ticket["ticket_id"]
 
     # v1 submit -> v2 return -> v3 submit -> v4 return -> v5 submit (pending, not accepted)
-    n1_ref = note(world, ticket, actor="persona-pool-cycle", roles=("service",), key="sub-v1",
-                  body="PRIVATE-BODY-V1 initial draft comparison")
+    # Use inline evidence_note with sensitive string and nested extra.body in source_refs.
+    v1_srefs = ["HIST-SENSITIVE-STR-V1", {"kind": "note", "extra": {"body": "HIST-NESTED-BODY-V1"}}]
+    v3_srefs = ["HIST-SENSITIVE-STR-V3", {"kind": "note", "extra": {"body": "HIST-NESTED-BODY-V3"}}]
+    v5_srefs = ["CURRENT-SOURCE-REF-V5", {"kind": "note", "extra": {"body": "CURRENT-NESTED-V5"}}]
     sub1 = advance(command(world, ticket, "submit", actor="persona-pool-cycle", roles=("service",),
-                           key="cmd-submit-v1", evidence_refs=[n1_ref]))
+                           key="cmd-submit-v1", evidence_note={
+                               "title": "V1 Title",
+                               "body": "PRIVATE-BODY-V1 initial draft comparison",
+                               "source_refs": v1_srefs,
+                           }))
     assert sub1["revision"] == 1
     ret2 = advance(command(world, sub1, "return", actor="consultation-svc", roles=("service",),
                            key="cmd-return-v2", reason="Return v2: cite baseline", review_source="mtg-review-v2"))
     assert ret2["revision"] == 2
-    n3_ref = note(world, ret2, actor="persona-pool-cycle", roles=("service",), key="sub-v3",
-                  body="PRIVATE-BODY-V3 second draft with baseline")
     sub3 = advance(command(world, ret2, "submit", actor="persona-pool-cycle", roles=("service",),
-                           key="cmd-submit-v3", evidence_refs=[n3_ref]))
+                           key="cmd-submit-v3", evidence_note={
+                               "title": "V3 Title",
+                               "body": "PRIVATE-BODY-V3 second draft with baseline",
+                               "source_refs": v3_srefs,
+                           }))
     assert sub3["revision"] == 3
     ret4 = advance(command(world, sub3, "return", actor="consultation-svc", roles=("service",),
                            key="cmd-return-v4", reason="Return v4: add sensitivity", review_source="mtg-review-v4"))
     assert ret4["revision"] == 4
-    n5_ref = note(world, ret4, actor="persona-pool-cycle", roles=("service",), key="sub-v5",
-                  body="PRIVATE-BODY-V5 latest draft pending review")
     sub5 = advance(command(world, ret4, "submit", actor="persona-pool-cycle", roles=("service",),
-                           key="cmd-submit-v5", evidence_refs=[n5_ref]))
+                           key="cmd-submit-v5", evidence_note={
+                               "title": "V5 Title",
+                               "body": "PRIVATE-BODY-V5 latest draft pending review",
+                               "source_refs": v5_srefs,
+                           }))
+    n5_ref = sub5["evidence_refs"][0]
     assert sub5["revision"] == 5 and sub5["action_state"] == "submitted"
 
     # Count SQL queries executed against _notes_store for one detail read.
@@ -1153,22 +1167,32 @@ def test_multi_return_historical_evidence_receipts_and_isolation(world, monkeypa
     detail = advance(client.get(f"{URL}/{tid}", headers=headers("operator", ("operator",))))
     monkeypatch.setattr(owner._notes_store, "_use_conn", orig_use_conn)
     assert query_count == 1, f"expected single bounded notes SQL query, got {query_count}"
+    owner_detail = advance(client.get(f"{URL}/{tid}", headers=headers("persona-1", ("persona",))))
 
-    # Current evidence_notes keeps ONLY v5 with full body/title.
-    assert len(detail["evidence_notes"]) == 1
-    assert detail["evidence_notes"][0]["note_id"] == n5_ref["artifact_id"]
-    assert detail["evidence_notes"][0]["body"] == "PRIVATE-BODY-V5 latest draft pending review"
+    # Current evidence_notes keeps ONLY v5 with full authorized title/body/source_refs for operator & owner.
+    for view in (detail, owner_detail):
+        assert len(view["evidence_notes"]) == 1
+        assert view["evidence_notes"][0]["note_id"] == n5_ref["artifact_id"]
+        assert view["evidence_notes"][0]["title"] == "V5 Title"
+        assert view["evidence_notes"][0]["body"] == "PRIVATE-BODY-V5 latest draft pending review"
+        assert view["evidence_notes"][0]["source_refs"] == v5_srefs
 
-    # historical_evidence_receipts contains v1 and v3 with metadata only (no body/title).
+    # historical_evidence_receipts contains v1 and v3 with metadata only (no body/title/source_refs).
+    expected_receipt_keys = {
+        "note_id", "revision", "action", "current", "tenant_id", "ticket_id", "actor_id",
+        "checksum", "source_refs_count", "source_refs_digest", "body_present", "body_bytes",
+        "digest_verified",
+    }
     receipts = detail["historical_evidence_receipts"]
     assert len(receipts) == 2
     by_rev = {r["revision"]: r for r in receipts}
     assert set(by_rev) == {1, 3}
-    for rev, ref, expected_body in (
-        (1, sub1["evidence_refs"][0], "PRIVATE-BODY-V1 initial draft comparison"),
-        (3, sub3["evidence_refs"][0], "PRIVATE-BODY-V3 second draft with baseline"),
+    for rev, ref, expected_body, expected_srefs in (
+        (1, sub1["evidence_refs"][0], "PRIVATE-BODY-V1 initial draft comparison", v1_srefs),
+        (3, sub3["evidence_refs"][0], "PRIVATE-BODY-V3 second draft with baseline", v3_srefs),
     ):
         rec = by_rev[rev]
+        assert set(rec) == expected_receipt_keys
         assert rec["note_id"] == ref["artifact_id"]
         assert rec["action"] == "submit"
         assert rec["current"] is False
@@ -1176,17 +1200,26 @@ def test_multi_return_historical_evidence_receipts_and_isolation(world, monkeypa
         assert rec["ticket_id"] == tid
         assert rec["actor_id"] == "persona-pool-cycle"
         assert rec["checksum"] == ref["checksum"]
-        assert rec["source_refs"] == ["source-X"]
-        assert rec["source_refs_count"] == 1
-        assert rec["source_refs_digest"] == owner._action_digest(["source-X"])
+        assert rec["source_refs_count"] == 2
+        assert rec["source_refs_digest"] == owner._action_digest(expected_srefs)
         assert rec["body_present"] is True
         assert rec["body_bytes"] == len(expected_body.encode("utf-8"))
         assert rec["digest_verified"] is True
-        assert "body" not in rec and "title" not in rec
+        assert "body" not in rec and "title" not in rec and "source_refs" not in rec
     serialized_receipts = json.dumps(receipts)
-    assert "PRIVATE-BODY-V1" not in serialized_receipts
-    assert "PRIVATE-BODY-V3" not in serialized_receipts
-    assert "Comparison" not in serialized_receipts
+    for view in (detail, owner_detail):
+        serialized_view = json.dumps(view)
+        for marker in (
+            "PRIVATE-BODY-V1",
+            "PRIVATE-BODY-V3",
+            "V1 Title",
+            "V3 Title",
+            "HIST-SENSITIVE-STR-V1",
+            "HIST-NESTED-BODY-V1",
+            "HIST-SENSITIVE-STR-V3",
+            "HIST-NESTED-BODY-V3",
+        ):
+            assert marker not in serialized_view, f"historical marker leaked into detail: {marker}"
 
     # Persisted DB row and list endpoint never store or expose evidence_notes / receipts.
     raw_row = owner._tickets_store.get(tid)
@@ -1225,9 +1258,11 @@ def test_historical_provide_input_receipts_and_lost_reply_isolation(world):
     tid = ticket["ticket_id"]
 
     # Round 1 human input
+    hi1_srefs = ["HI1-SENSITIVE-STR", {"kind": "excerpt", "extra": {"body": "HI1-NESTED-BODY"}}]
     req1 = advance(command(world, ticket, "request_input", actor="operator", roles=("operator",),
                            key="req-1", reason="Supply excerpt 1", human_actor_id="human-1"))
-    inp1 = note(world, req1, actor="human-1", roles=("human",), key="inp-1", body="HUMAN-INPUT-1 secret excerpt")
+    inp1 = note(world, req1, actor="human-1", roles=("human",), key="inp-1",
+                body="HUMAN-INPUT-1 secret excerpt", source_refs=hi1_srefs)
     prov1_call = lambda: command(world, req1, "provide_input", actor="human-1", roles=("human",),
                                  key="prov-1", evidence_refs=[inp1])
     res1 = advance(prov1_call())
@@ -1247,7 +1282,13 @@ def test_historical_provide_input_receipts_and_lost_reply_isolation(world):
     h1 = res2["historical_evidence_receipts"][0]
     assert h1["note_id"] == inp1["artifact_id"] and h1["action"] == "provide_input"
     assert h1["revision"] == 2 and h1["current"] is False and h1["actor_id"] == "human-1"
-    assert "body" not in h1 and "title" not in h1
+    assert h1["source_refs_count"] == 2
+    assert h1["source_refs_digest"] == owner._action_digest(hi1_srefs)
+    assert "body" not in h1 and "title" not in h1 and "source_refs" not in h1
+    res2_dump = json.dumps(res2)
+    assert "HUMAN-INPUT-1" not in res2_dump
+    assert "HI1-SENSITIVE-STR" not in res2_dump
+    assert "HI1-NESTED-BODY" not in res2_dump
 
     # Persona submits later private work
     sub = advance(command(world, res2, "submit", actor="persona-1", roles=("persona",),
@@ -1352,13 +1393,15 @@ def test_multi_return_end_to_end_real_http_with_followthrough_probe(world):
     tid = ticket["ticket_id"]
 
     n1_ref = note(world, ticket, actor="persona-pool-cycle", roles=("service",), key="e2e-v1",
-                  body="E2E-SECRET-V1 initial submission")
+                  body="E2E-SECRET-V1 initial submission",
+                  source_refs=["E2E-SENSITIVE-STR-V1", {"kind": "note", "extra": {"body": "E2E-NESTED-BODY-V1"}}])
     sub1 = advance(command(world, ticket, "submit", actor="persona-pool-cycle", roles=("service",),
                            key="e2e-s1", evidence_refs=[n1_ref]))
     ret2 = advance(command(world, sub1, "return", actor="consultation-svc", roles=("service",),
                            key="e2e-r2", reason="Add source B", review_source="mtg-m2a"))
     n3_ref = note(world, ret2, actor="persona-pool-cycle", roles=("service",), key="e2e-v3",
-                  body="E2E-SECRET-V3 corrected submission")
+                  body="E2E-SECRET-V3 corrected submission",
+                  source_refs=["E2E-SENSITIVE-STR-V3", {"kind": "note", "extra": {"body": "E2E-NESTED-BODY-V3"}}])
     sub3 = advance(command(world, ret2, "submit", actor="persona-pool-cycle", roles=("service",),
                            key="e2e-s3", evidence_refs=[n3_ref]))
     ret4 = advance(command(world, sub3, "return", actor="consultation-svc", roles=("service",),
@@ -1449,7 +1492,7 @@ def test_multi_return_end_to_end_real_http_with_followthrough_probe(world):
             "snapshot_revision": expected_rev,
             "submission_revision": expected_rev,
             "scope": "historical",
-            "proof_scope": "historical_owner_receipt_without_body",
+            "proof_scope": "historical_owner_receipt_metadata_only",
             "verified_artifact_ids": [expected_nid],
         }]
         assert report["viewer_negative"]["denied_ticket_ids"] == [tid]
@@ -1457,3 +1500,7 @@ def test_multi_return_end_to_end_real_http_with_followthrough_probe(world):
         assert "E2E-SECRET-V1" not in out_text
         assert "E2E-SECRET-V3" not in out_text
         assert "E2E-SECRET-V5" not in out_text
+        assert "E2E-SENSITIVE-STR-V1" not in out_text
+        assert "E2E-NESTED-BODY-V1" not in out_text
+        assert "E2E-SENSITIVE-STR-V3" not in out_text
+        assert "E2E-NESTED-BODY-V3" not in out_text
