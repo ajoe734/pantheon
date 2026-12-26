@@ -1130,6 +1130,77 @@ def _cached_account_observed_at(current: Mapping[str, Any], day: date) -> Any:
     return obs_at
 
 
+def _usable_account(
+    current: Mapping[str, Any], day: date, event_account: Optional[Mapping[str, Any]], event_at: Any
+) -> tuple[Optional[Mapping[str, Any]], Any]:
+    """The one account fact selection for ``day``: (facts, measured_at), fill count first, then time.
+
+    ACCOUNT_KEY already holds the winner of every accepted observation, so an event it rejected is not
+    preferred over it, with two exceptions that would otherwise use data from after ``day``: the retained
+    facts are dated after ``day``, or they were last measured after ``day`` and the event carries at least
+    as many fills. A binding rollover clears ACCOUNT_KEY.
+    """
+    event_day = _taipei_date(event_at)
+    event_usable = event_account is not None and (event_day is None or event_day <= day)
+    account = current.get(ACCOUNT_KEY)
+    if isinstance(account, Mapping):
+        as_of = account.get("as_of")
+        if not (isinstance(as_of, str) and as_of) or date.fromisoformat(as_of) <= day:
+            measured_at = _cached_account_observed_at(current, day)
+            retained_fills = account.get("fill_count")
+            if not (measured_at is None and event_usable
+                    and (not isinstance(retained_fills, int) or event_account["fill_count"] >= retained_fills)):
+                return account, measured_at
+    return (event_account, event_at) if event_usable else (None, None)
+
+
+def _correct_close_row_from_delayed_account(
+    current: Mapping[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    pool_id: Any,
+    event_account: Mapping[str, Any],
+    event_at: Any,
+) -> Optional[str]:
+    """Apply a delayed pre-close account measurement to the existing rank-1 close row of its own day.
+
+    Never creates a row and never touches an owner valuation (rank 2). Returns the corrected day.
+    """
+    day = _taipei_date(event_at)
+    if day is None:
+        return None
+    chosen, _ = _usable_account(current, day, event_account, event_at)
+    if chosen is None or any(chosen.get(k) != event_account[k] for k in ("initial_cash", "cash", "fill_count")):
+        return None
+    fills, cash = event_account["fill_count"], event_account["cash"]
+    if cash <= 0:
+        return None
+    for index, row in enumerate(rows):
+        if (row.get("pool_id") != str(pool_id) or row.get("as_of") != day.isoformat()
+                or row.get("_rank") != 1 or not _row_matches_current_binding(row, current)):
+            continue
+        row_fills, row_at = row.get("_account_fill_count"), row.get("_observed_at")
+        newer_at = row_at is None or _ts_is_older(row_at, event_at)
+        if isinstance(row_fills, int) and (fills < row_fills or (fills == row_fills and not newer_at)):
+            return None
+        if not isinstance(row_fills, int) and not newer_at:
+            return None
+        updated = {**row, "_observed_at": event_at, "_account_fill_count": fills}
+        if (row.get("equity"), row.get("cash"), row.get("initial_cash")) == (cash, cash, event_account["initial_cash"]):
+            rows[index] = updated
+            return None
+        updated.update(
+            equity=cash, cash=cash, initial_cash=event_account["initial_cash"],
+            gross_notional=0.0, net_notional=0.0, top_name_notional=0.0, equity_basis="flat_cash_ledger",
+            nulls_base={k: v for k, v in (row.get("nulls_base") or {}).items()
+                        if k not in ("equity", "cash", "gross_notional", "net_notional", "top_name_notional")},
+            previous_digest=row.get("digest"), revision=int(row.get("revision") or 1) + 1,
+        )
+        rows[index] = updated
+        return day.isoformat()
+    return None
+
+
 def _record_policy_history(current: dict[str, Any], raw: Mapping[str, Any], basis: str, observed_at: Any) -> None:
     """Record per-Taipei-day direct policy reads and explicit failures within RETENTION_TRADING_DAYS."""
     obs_day = _taipei_date(observed_at)
@@ -1866,14 +1937,10 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         "cash": init_cash,
                         "equity": init_cash,
                     }
-                    if event_account is not None and _finite(event_account.get("initial_cash")) not in (None, 0.0) and _finite(event_account.get("initial_cash")) > 0:
-                        idle_meas_at = event.get("created_at")
-                        idle_meas_fc = event_account["fill_count"]
-                    else:
-                        idle_meas_at = _cached_account_observed_at(current, day)
-                        acc_raw_fc = (account or {}).get("fill_count")
-                        if isinstance(acc_raw_fc, int) and not isinstance(acc_raw_fc, bool) and acc_raw_fc >= 0:
-                            idle_meas_fc = acc_raw_fc
+                    chosen, idle_meas_at = _usable_account(current, day, event_account, event.get("created_at"))
+                    chosen_fc = (chosen or account or {}).get("fill_count")
+                    if isinstance(chosen_fc, int) and not isinstance(chosen_fc, bool) and chosen_fc >= 0:
+                        idle_meas_fc = chosen_fc
                 else:
                     init_cash = _finite((valuation or {}).get("initial_cash"))
                     if init_cash is not None and init_cash > 0:
@@ -1894,16 +1961,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 val_as_of = _parse(valuation.get("as_of")) if valuation else None
                 val_day = val_as_of.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date() if val_as_of else None
                 usable_val = valuation if (valuation is not None and (val_day is None or val_day <= day)) else None
-                acc_day = (
-                    date.fromisoformat(account["as_of"])
-                    if (account and isinstance(account.get("as_of"), str) and account["as_of"])
-                    else None
-                )
-                usable_acc = (
-                    event_account
-                    if event_account is not None
-                    else (account if (account is not None and (acc_day is None or acc_day <= day)) else None)
-                )
+                usable_acc, usable_acc_at = _usable_account(current, day, event_account, event.get("created_at"))
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})
                     used_acc = False
@@ -1918,11 +1976,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         idle_valuation = cand
                         if used_acc:
                             idle_meas_fc = usable_acc["fill_count"]
-                            idle_meas_at = (
-                                event.get("created_at")
-                                if event_account is not None
-                                else _cached_account_observed_at(current, day)
-                            )
+                            idle_meas_at = usable_acc_at
                         elif usable_val is not None:
                             idle_meas_at = usable_val.get("as_of")
                             val_raw_fc = usable_val.get("fill_count")
@@ -2030,6 +2084,16 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             )
             if outcome in ("inserted", "replaced"):
                 outcomes.append((base["as_of"], outcome))
+
+    if (pool_id and day is None and event_account is not None):
+        raw_positions = metadata["account_facts"].get("positions")
+        if not isinstance(raw_positions, list):
+            raw_positions = current.get("positions")
+        if raw_positions == []:
+            corrected = _correct_close_row_from_delayed_account(
+                current, rows, pool_id=pool_id, event_account=event_account, event_at=event.get("created_at"))
+            if corrected is not None:
+                outcomes.append((corrected, "replaced"))
 
     if pool_id and policy_event_day is not None:
         outcomes.extend(
@@ -2156,12 +2220,14 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
 
     Bounds the response (about 20 rows, never 400) and populates pool_observations.
     """
+    internal = (POLICY_HISTORY_KEY, POLICY_RESOLVED_DAY_KEY, POLICY_RESOLVED_AT_KEY, ACCOUNT_OBSERVED_AT_KEY)
     rows = served_rows(summary)
     if rows is None:
+        # Nothing measured: the summary is served as projected, apart from the large policy history.
         if POLICY_HISTORY_KEY in summary:
             return {k: v for k, v in summary.items() if k != POLICY_HISTORY_KEY}
         return summary
-    out = {k: v for k, v in summary.items() if k not in (ROWS_KEY, POLICY_HISTORY_KEY)}
+    out = {k: v for k, v in summary.items() if k != ROWS_KEY and k not in internal}
     tail = list(rows)[-OBSERVATION_ROWS:]
     out["pool_risk_snapshots"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in tail]
     out["pool_observations"] = observations(rows)

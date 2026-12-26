@@ -3553,3 +3553,79 @@ def test_r9_delayed_account_facts_beat_plain_heartbeat_cached_cash(tmp_path):
         assert row["ladder_state"] is None, order_name
         assert row["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}, order_name
         assert _eval_served_verdict(served, dec24)[1]["status"] == "failed", order_name
+
+
+@pytest.mark.parametrize("b_kind", ["stale_snapshot", "plain_heartbeat"])
+@pytest.mark.parametrize("fills", [1, 2])
+@pytest.mark.parametrize("cash", [94000.0, 99500.0])
+@pytest.mark.parametrize("order", ["AB", "BA"])
+def test_r10_pre_close_account_fact_wins_over_stale_post_close_event(tmp_path, b_kind, cash, fills, order):
+    """Codex PR #9365 R10 P1: a 05:29Z account fact and a 06:30Z event converge, with a reload between them."""
+    days = _trading_days_nov27_dec24()
+    dec24 = days[-1]
+    path = tmp_path / "r10.json"
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for d in days[:-1]:
+        store.project_event(_v3_idle_snapshot(
+            d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", cash=100000.0, fill_count=1))
+    a = _v3_idle_snapshot(dec24, created="2026-12-24T05:29:00Z", event_id="rss-a", cash=cash, fill_count=fills)
+    if b_kind == "plain_heartbeat":
+        b = _plain_hb(dec24, created="2026-12-24T06:30:00Z", event_id="hb-b")
+    else:
+        b = _v3_idle_snapshot(dec24, created="2026-12-24T06:30:00Z", event_id="rss-b", cash=100000.0, fill_count=1)
+        if fills == 2:  # the stale publication also carries the older ledger revision
+            b["metadata"]["account_facts"]["ledger_revision"] = a["metadata"]["account_facts"]["ledger_revision"] - 1
+    first, second = (a, b) if order == "AB" else (b, a)
+    store.project_event(copy.deepcopy(first))
+    if order == "AB":  # a pre-close event never creates the close row
+        raw = next(iter(store._summaries.values()))
+        assert all(r["as_of"] != dec24.isoformat() for r in raw[prs.ROWS_KEY])
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.project_event(copy.deepcopy(second))
+
+    reopened = RuntimeSummaryProjectionStore(path=str(path))
+    raw = next(iter(reopened._summaries.values()))
+    raw_row = next(r for r in raw[prs.ROWS_KEY] if r["as_of"] == dec24.isoformat())
+    served = reopened.get("rt-3252fa75")
+    assert not {prs.ACCOUNT_OBSERVED_AT_KEY, prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_RESOLVED_DAY_KEY,
+                prs.POLICY_HISTORY_KEY} & set(served)
+    row = served["pool_risk_snapshots"][-1]
+    # Equal fill counts order by measurement time: a 06:30Z snapshot is newer than 05:29Z, a heartbeat measures nothing.
+    newer_b = b_kind == "stale_snapshot" and fills == 1
+    exp_cash = 100000.0 if newer_b else cash
+    exp_dd = round((100000.0 - exp_cash) / 100000.0, 10)
+    assert raw["ledger_book"]["account_facts"]["cash"] == raw[prs.ACCOUNT_KEY]["cash"] == exp_cash
+    assert raw_row["_account_fill_count"] == raw[prs.ACCOUNT_KEY]["fill_count"] == fills
+    assert raw_row["_observed_at"] == raw[prs.ACCOUNT_OBSERVED_AT_KEY]
+    assert (row["as_of"], row["cash"], row["equity"]) == (dec24.isoformat(), exp_cash, exp_cash)
+    assert row["drawdown_pct"] == pytest.approx(exp_dd)
+    assert row["drawdown_limit"] == 0.05
+    assert row["drawdown_utilisation"] == pytest.approx(exp_dd / 0.05)
+    assert row["ladder_state"] == ("reduce_only" if exp_dd > 0.05 else "normal")
+    health, verdict = _eval_served_verdict(served, dec24)
+    assert health["drawdown_utilisation"]["value"] == pytest.approx(exp_dd)
+    assert verdict["status"] == "passed", verdict
+
+
+def test_r10_delayed_pre_close_account_fact_never_overrides_owner_valuation_or_later_day(tmp_path):
+    """The delayed correction touches only its own day's rank-1 row."""
+    day, nxt = date(2026, 12, 23), date(2026, 12, 24)
+    store = make(tmp_path)
+    for d in (day, nxt):
+        store.project_event(_v3_idle_snapshot(
+            d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", cash=100000.0, fill_count=1))
+    late = _v3_idle_snapshot(day, created=f"{day.isoformat()}T05:29:00Z", event_id="late", cash=94000.0, fill_count=2)
+    raw = next(iter(store._summaries.values()))
+    owner_rows = copy.deepcopy(raw[prs.ROWS_KEY])
+    for r in owner_rows:
+        r["_rank"] = 2
+    account = {"initial_cash": 100000.0, "cash": 94000.0, "fill_count": 2}
+    assert prs._correct_close_row_from_delayed_account(
+        raw, owner_rows, pool_id=owner_rows[0]["pool_id"], event_account=account,
+        event_at=late["created_at"]) is None
+    assert [r["cash"] for r in owner_rows] == [100000.0, 100000.0]
+
+    store.project_event(late)
+    rows = {r["as_of"]: r for r in store.get("rt-3252fa75")["pool_risk_snapshots"]}
+    assert rows[day.isoformat()]["cash"] == 94000.0
+    assert rows[nxt.isoformat()]["cash"] == 100000.0
