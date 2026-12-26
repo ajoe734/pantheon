@@ -12,7 +12,7 @@
     "pre_review_workflow": ".github/workflows/pr-fast-ci.yml",
     "pre_review_checks": ["Commit trailers", "Runtime mirror guard", "PR fast checks"],
     "post_approval_workflow": ".github/workflows/branch-ci.yml",
-    "post_approval_trigger": "Deduplicated workflow_dispatch once per (pr_number, expected_head_sha) via scripts/git/github_review_bridge.py (approve/operator-accept), canonical-review-gate.yml (dispatch-full-ci for delivery:tooling dev PRs), and auto_integrator.py (tri-state: dispatched/unknown/not_dispatched; lookup failures never re-dispatch)",
+    "post_approval_trigger": "Deduplicated workflow_dispatch once per (pr_number, expected_head_sha) via scripts/git/github_review_bridge.py (approve/operator-accept), canonical-review-gate.yml (dispatch-full-ci for delivery:tooling dev PRs), and auto_integrator.py (tri-state: dispatched/unknown/not_dispatched; active runs in queued/in_progress/requested/waiting/pending deduplicate unconditionally regardless of age with no 90-minute expiry; lookup failures, unconfirmed/non-terminal statuses, missing terminal timestamps, and truncated run lists fail closed as unknown without re-dispatching; confirmed terminal retryable failures use updated_at with fallback to created_at for the 10-minute cooldown)",
     "concurrency_isolation": "run-name includes PR#{pr_number}; concurrency.group uses pr-{pr}-{sha} for PR dispatches (cancel-in-progress=false) and {event_name}-{ref} for pushes/other events so PR dispatches never cancel push runs sharing the same ref (e.g. hotfix/**) or duplicate in-flight PR runs",
     "merged_tree_parity": "Root prepare-merge job validates open dev PR binding (state=open, base.ref=dev, head.ref, head.sha) and pins one base_sha and merge_tree; all 12 downstream jobs and both docs-only classifiers reuse that exact pinned base_sha/merge_tree (--require-pinned-base) even if dev advances mid-run",
     "anti_deadlock_rule": "Reviewers check fast checks only before approving (docs/conventions/GIT_WORKFLOW.md § 2.3.1); Smoke acceptance and Service suites remain unreported (never skipped or failing placeholders) until post-approval dispatch, so GitHub blocks merge and auto_integrator.py waits instead of ci-red",
@@ -142,17 +142,13 @@
     "latest_dev_push_branch_ci_run": {"id": 51999335135, "head_sha": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e", "status": "pending", "created_at": "2026-12-26T19:46:54Z"}
   },
   "validation": {
-    "core_ci_and_workflow_suite_10_files": "PASS (442 passed, 114 subtests passed; bridge + canonical gate re-run: 136 passed, 26 subtests passed)",
-    "test_auto_integrator": "PASS (201 passed, 710 subtests passed in 24.02s)",
-    "test_auto_deploy_dev_pair": "PASS (262 passed in 137.43s, including reader-guard placement mutations)",
-    "ci_fast_checks_self_check": "PASS (ok=true, 16 checked files: 12 py, 3 yaml, 1 json, 0 errors)",
+    "bridge_and_canonical_gate": "PASS (139 passed, 60 subtests passed in 8.34s)",
+    "test_auto_integrator": "PASS (202 passed, 742 subtests passed in 20.93s)",
+    "ci_workflow_and_fast_checks_6_files": "PASS (215 passed, 88 subtests passed in 88.39s: test_ci_fast_checks, test_branch_ci_gate_selection, test_branch_ci_postgres_images, test_ci_docs_only_change, test_ci_stage0, test_dev_green_commit_deploy_trigger)",
+    "ci_fast_checks_self_check": "PASS (ok=true, 17 checked files: 13 py, 3 yaml, 1 json, 0 errors)",
     "cli_guards": "PASS (ci_test_inventory.py check ok, check_test_wall_clock.py check ok, check_storage_manifest.py passed=true, git diff --check clean)",
-    "additional_non_scoped_ci_guards": "PASS (140 passed, 12 subtests passed: test_ci_test_inventory, test_ci_runtime_suite_bounds, test_ci_source_ingestion_test_shards, test_agora_workshop_restart_persistence_smoke, test_component_boundary, test_check_test_wall_clock, test_ci_worker_sandbox_provision)",
-    "problem_register_reader_guard": "PASS (1 passed in 0.59s)",
-    "branch_ci_bash_syntax": "PASS (0 bash -n errors across all 14 jobs)",
-    "trailers_budget_mirror_guards": "PASS (check_commit_trailers.py, diff_budget.py, check_staged_generated_files.py)",
-    "real_repo_pinned_prepare_dispatch_merge": "PASS (base_sha=1b3d5f591c, head_sha=d3ed20b3de, merge_tree=332599f08e9338aeec06a71d838e2c87efadb442, reused identically in second isolated checkout, docs_only=false)",
-    "service_suites_fail_closed_if_prepare_merge_fails": "PASS (all 8 legs skipped with DOCS_ONLY='' -> exit code 1)"
+    "trailers_budget_mirror_guards": "PASS (check_commit_trailers.py, diff_budget.py --base origin/dev, scripts/check_staged_generated_files.py)",
+    "reopen_fix_note": "After Codex reopened PR #9399 @ 98545d1036, removed the 90-minute active-run expiry in github_review_bridge.py and auto_integrator.py, failed closed as unknown on unconfirmed/non-terminal/missing-timestamp/truncated runs, switched terminal retryable cooldown to updated_at (fallback created_at), merged origin/dev (8ba7cd39a3), and added regression tests for manual active runs, approve/operator-accept/labeled replays, and end-to-end auto_integrator handling at >=90m/100m/170m."
   },
   "live_pr_proof": {
     "pr_number": 9399,
