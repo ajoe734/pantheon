@@ -67,8 +67,8 @@ def _write_evidence_files(root: Path) -> dict[str, Path]:
         },
         "producer": {
             "kind": "github-actions",
-            "repository": "ajoe734/execute-plans",
-            "workflow": "agora-hosted-acceptance.yml",
+            "repository": "ajoe734/pantheon",
+            "workflow": "agora-viz-v23-hosted-proof.yml",
             "run_id": "12346",
         },
     }
@@ -415,11 +415,11 @@ def _transport(
             workflow="nonprod-deploy.yml",
             head_sha=BFF_SHA,
         ),
-        f"https://api.github.com/repos/ajoe734/execute-plans/actions/runs/12346": _github_run(
-            repository="ajoe734/execute-plans",
+        f"https://api.github.com/repos/ajoe734/pantheon/actions/runs/12346": _github_run(
+            repository="ajoe734/pantheon",
             run_id="12346",
-            workflow="agora-hosted-acceptance.yml",
-            head_sha=FE_SHA,
+            workflow="agora-viz-v23-hosted-proof.yml",
+            head_sha=BFF_SHA,
         ),
         f"https://api.github.com/repos/ajoe734/execute-plans/actions/runs/12347": _github_run(
             repository="ajoe734/execute-plans",
@@ -1388,6 +1388,30 @@ def test_gate_04_journey_missing_producer_fails(tmp_path: Path) -> None:
     gate_04 = next(r for r in report.gate_results if r.gate_id == "gate_04_authenticated_product_journeys")
     assert gate_04.status == "FAILED"
     assert "must declare a successful GitHub Actions producer" in str(gate_04.error)
+
+
+def test_gate_04_agora_retired_workflow_rejected(tmp_path: Path) -> None:
+    paths = _write_evidence_files(tmp_path)
+    agora = json.loads(paths["agora"].read_text())
+    agora["producer"]["workflow"] = "agora-hosted-acceptance.yml"
+    paths["agora"].write_text(json.dumps(agora), encoding="utf-8")
+
+    retired_run = {
+        "https://api.github.com/repos/ajoe734/pantheon/actions/runs/12346": _github_run(
+            repository="ajoe734/pantheon",
+            run_id="12346",
+            workflow="agora-hosted-acceptance.yml",
+            head_sha=BFF_SHA,
+        )
+    }
+    verifier = ProductFunctionalClosureVerifier(
+        _config(tmp_path, paths),
+        transport=_transport(github_runs_override=retired_run),
+    )
+    report = verifier.run_full_acceptance()
+    assert report.overall_status == "FAILED"
+    gate_04 = next(r for r in report.gate_results if r.gate_id == "gate_04_authenticated_product_journeys")
+    assert gate_04.status == "FAILED"
 
 
 def test_gate_04_journey_producer_repo_invalid_fails(tmp_path: Path) -> None:

@@ -111,6 +111,7 @@ def test_journey_is_service_shaped_and_redacts_runtime_values() -> None:
     assert [stage["stage_id"] for stage in artifact["stages"]] == list(STAGE_IDS)
     assert all(stage["status"] == "passed" and stage["authenticated_request_count"] > 0 for stage in artifact["stages"])
     assert artifact["authenticated_request_count"] > 20
+    assert artifact["producer"]["workflow"] == ".github/workflows/agora-viz-v23-hosted-proof.yml"
     assert artifact["authentication"]["operator_subject"] == fingerprint("operator-a")
     assert "operator-a" not in str(artifact)
     assert len(artifact["artifact_digest_sha256"]) == 64
@@ -191,18 +192,19 @@ def test_probe_has_no_product_application_import() -> None:
     assert "TestClient(" not in source
 
 
-def test_hosted_workflow_requires_exact_head_lease_and_recreated_instance() -> None:
-    workflow = Path(__file__).parents[1] / ".github" / "workflows" / "agora-hosted-acceptance.yml"
+def test_hosted_workflow_requires_exact_head_lease_and_target_env() -> None:
+    workflows = Path(__file__).parents[1] / ".github" / "workflows"
+    assert not (workflows / "agora-hosted-acceptance.yml").exists()
+    workflow = workflows / "agora-viz-v23-hosted-proof.yml"
     text = workflow.read_text(encoding="utf-8")
 
     assert "environment: dev" in text
     assert '"${GITHUB_REF}" == "refs/heads/dev"' in text
-    assert '"$(git rev-parse HEAD)" == "${EXPECTED_BFF_SHA}"' in text
+    assert '"$(git -C .be-repo rev-parse HEAD)" == "${EXPECTED_BFF_SHA}"' in text
     assert "run_with_dev_environment_lease.sh" in text
+    assert "TARGET_ENV: dev" in text
     assert "DEV_DEPLOY_SSH_PRIVATE_KEY" in text
     assert "DEV_DEPLOY_SSH_KNOWN_HOSTS" in text
     assert "dev_vm_ssh.sh" in text
     assert "gcloud compute ssh" not in text
-    assert "docker compose -p pantheon -f docker-compose.yml up -d --no-deps --force-recreate operator-bff" in text
-    assert "docker compose -p pantheon -f docker-compose.yml restart operator-bff" not in text
     assert "actions/upload-artifact@v4" in text

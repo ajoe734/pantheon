@@ -599,17 +599,14 @@ class AgoraHostedAcceptanceVerifier:
             service,
             expected_repository="ajoe734/pantheon",
             expected_head_sha=self.config.expected_bff_sha,
-            allowed_workflows=(".github/workflows/agora-hosted-acceptance.yml",),
+            allowed_workflows=(".github/workflows/agora-viz-v23-hosted-proof.yml",),
         )
         browser_run = self._verify_github_run(
             "browser",
             browser,
             expected_repository="ajoe734/execute-plans",
             expected_head_sha=self.config.expected_fe_sha,
-            allowed_workflows=(
-                ".github/workflows/pantheon-integration-gate.yml",
-                ".github/workflows/agora-hosted-acceptance.yml",
-            ),
+            allowed_workflows=(".github/workflows/pantheon-integration-gate.yml",),
         )
         stages = service.get("stages")
         if not isinstance(stages, list):
@@ -731,7 +728,7 @@ class AgoraHostedAcceptanceVerifier:
             restart,
             expected_repository="ajoe734/pantheon",
             expected_head_sha=self.config.expected_bff_sha,
-            allowed_workflows=(".github/workflows/nonprod-deploy.yml", ".github/workflows/agora-hosted-acceptance.yml"),
+            allowed_workflows=(".github/workflows/nonprod-deploy.yml", ".github/workflows/agora-viz-v23-hosted-proof.yml"),
         )
         stores = _mapping(restart.get("store_backends"), "gate_05.store_backends")
         before = _mapping(restart.get("before_restart"), "gate_05.before_restart")
@@ -765,7 +762,6 @@ class AgoraHostedAcceptanceVerifier:
             allowed_workflows=(
                 ".github/workflows/pantheon-dev-fe-deploy.yml",
                 ".github/workflows/pantheon-integration-gate.yml",
-                ".github/workflows/agora-hosted-acceptance.yml",
             ),
         )
         checks = _mapping(rollback.get("checks"), "gate_06.checks")

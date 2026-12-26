@@ -56,7 +56,7 @@ def _write_artifacts(root: Path) -> dict[str, Path]:
         "service_journey",
         101,
         "ajoe734/pantheon",
-        ".github/workflows/agora-hosted-acceptance.yml",
+        ".github/workflows/agora-viz-v23-hosted-proof.yml",
     )
     service.update(
         {
@@ -76,7 +76,7 @@ def _write_artifacts(root: Path) -> dict[str, Path]:
         "browser",
         102,
         "ajoe734/execute-plans",
-        ".github/workflows/agora-hosted-acceptance.yml",
+        ".github/workflows/pantheon-integration-gate.yml",
     )
     browser["viewports"] = [
         {
@@ -216,8 +216,8 @@ def _transport(
             repository, run_id_raw = parts
             run_id = int(run_id_raw)
             details = {
-                101: ("ajoe734/pantheon", ".github/workflows/agora-hosted-acceptance.yml", BFF_SHA),
-                102: ("ajoe734/execute-plans", ".github/workflows/agora-hosted-acceptance.yml", FE_SHA),
+                101: ("ajoe734/pantheon", ".github/workflows/agora-viz-v23-hosted-proof.yml", BFF_SHA),
+                102: ("ajoe734/execute-plans", ".github/workflows/pantheon-integration-gate.yml", FE_SHA),
                 103: ("ajoe734/pantheon", ".github/workflows/nonprod-deploy.yml", BFF_SHA),
                 104: ("ajoe734/execute-plans", ".github/workflows/pantheon-dev-fe-deploy.yml", FE_SHA),
             }[run_id]
@@ -375,6 +375,22 @@ def test_restart_requires_a_different_runtime_instance_and_exact_readback(tmp_pa
     )
     assert gate.status == "FAILED"
     assert "actual restart" in str(gate.error)
+
+
+def test_retired_agora_hosted_acceptance_workflow_is_rejected(tmp_path: Path) -> None:
+    paths = _write_artifacts(tmp_path)
+    service = json.loads(paths["service_journey"].read_text())
+    service["producer"]["workflow"] = ".github/workflows/agora-hosted-acceptance.yml"
+    paths["service_journey"].write_text(json.dumps(service), encoding="utf-8")
+
+    report = AgoraHostedAcceptanceVerifier(
+        _config(tmp_path, paths),
+        transport=_transport(),
+    ).run_full_acceptance()
+
+    gate = next(result for result in report.gate_results if result.gate_id == "gate_03_agora_product_journey")
+    assert gate.status == "FAILED"
+    assert report.overall_status == "FAILED"
 
 
 def test_historical_simulated_closeout_is_marked_invalidated() -> None:

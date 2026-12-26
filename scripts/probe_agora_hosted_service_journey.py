@@ -28,7 +28,7 @@ from typing import Any, Callable, Mapping, Sequence
 TASK_ID = "AGORA-HOSTED-SERVICE-PROOF-20260815"
 SCHEMA_SERVICE = "pantheon.agora.hosted-service-journey-evidence.v1"
 SCHEMA_RESTART = "pantheon.agora.hosted-restart-evidence.v1"
-WORKFLOW_PATH = ".github/workflows/agora-hosted-acceptance.yml"
+WORKFLOW_PATH = ".github/workflows/agora-viz-v23-hosted-proof.yml"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 STAGE_IDS = tuple(f"stage_{number:02d}_{name}" for number, name in (
     (1, "identity_scope"),

@@ -78,10 +78,8 @@ ALLOWED_PRODUCER_WORKFLOWS: dict[str, tuple[str, ...]] = {
         "l12-stimulus-cross-loop.yml",
     ),
     "agora": (
-        ".github/workflows/agora-hosted-acceptance.yml",
-        "agora-hosted-acceptance.yml",
-        ".github/workflows/agora-hosted-service-proof.yml",
-        "agora-hosted-service-proof.yml",
+        ".github/workflows/agora-viz-v23-hosted-proof.yml",
+        "agora-viz-v23-hosted-proof.yml",
         ".github/workflows/pfg-agora-journey-e2e-20260820-hosted-acceptance.yml",
         "pfg-agora-journey-e2e-20260820-hosted-acceptance.yml",
         ".github/workflows/pantheon-fe-bff-integration-gate.yml",

@@ -1,0 +1,102 @@
+{
+  "task_id": "RETIRE-OBSOLETE-AGORA-HOSTED-WORKFLOW-20261226",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "problem_register_class": "RC1 / dead-path retirement",
+  "retired_workflow": ".github/workflows/agora-hosted-acceptance.yml",
+  "superseding_workflow": ".github/workflows/agora-viz-v23-hosted-proof.yml",
+  "runtime_budget": {
+    "summary": "Deletes obsolete workflow file; zero new recurring jobs, emitters, caches, or persistent writers.",
+    "new_writers": [],
+    "manifest_sync_required": false
+  },
+  "changes": [
+    {
+      "path": ".github/workflows/agora-hosted-acceptance.yml",
+      "action": "deleted",
+      "summary": "Retired obsolete Agora Hosted Service Proof workflow (superseded by agora-viz-v23-hosted-proof.yml; unused/failing since 2026-09-04 and lacked TARGET_ENV=dev on lease invocation per docs/operations/problem-register.md:1223)."
+    },
+    {
+      "path": "scripts/probe_agora_hosted_service_journey.py",
+      "action": "modified",
+      "summary": "Updated WORKFLOW_PATH from .github/workflows/agora-hosted-acceptance.yml to .github/workflows/agora-viz-v23-hosted-proof.yml."
+    },
+    {
+      "path": "scripts/test_probe_agora_hosted_service_journey.py",
+      "action": "modified",
+      "summary": "Asserted producer.workflow equals .github/workflows/agora-viz-v23-hosted-proof.yml, verified retired workflow file is absent, and updated workflow contract checks to verify active v2.3 workflow enforces dev environment, refs/heads/dev, .be-repo exact SHA, lease wrapper, TARGET_ENV: dev, pinned direct SSH, no gcloud compute ssh, and upload-artifact@v4."
+    },
+    {
+      "path": "scripts/verify_agora_current_hosted_acceptance.py",
+      "action": "modified",
+      "summary": "Replaced .github/workflows/agora-hosted-acceptance.yml with .github/workflows/agora-viz-v23-hosted-proof.yml in gate_03 service_run and gate_05 restart allowed_workflows; removed retired workflow from gate_03 browser_run and gate_06 rollback allowed_workflows."
+    },
+    {
+      "path": "scripts/test_verify_agora_current_hosted_acceptance.py",
+      "action": "modified",
+      "summary": "Updated service_journey fixture/transport to .github/workflows/agora-viz-v23-hosted-proof.yml and browser fixture/transport to .github/workflows/pantheon-integration-gate.yml; added test_retired_agora_hosted_acceptance_workflow_is_rejected."
+    },
+    {
+      "path": "scripts/verify_product_functional_closure.py",
+      "action": "modified",
+      "summary": "Replaced retired agora-hosted-acceptance.yml and agora-hosted-service-proof.yml entries in ALLOWED_PRODUCER_WORKFLOWS['agora'] with .github/workflows/agora-viz-v23-hosted-proof.yml and agora-viz-v23-hosted-proof.yml."
+    },
+    {
+      "path": "scripts/test_verify_product_functional_closure.py",
+      "action": "modified",
+      "summary": "Updated agora producer fixture and mocked GitHub Actions run 12346 to ajoe734/pantheon / agora-viz-v23-hosted-proof.yml / BFF_SHA; added test_gate_04_agora_retired_workflow_rejected."
+    },
+    {
+      "path": "scripts/test_dev_environment_lease_deploy_contract.py",
+      "action": "modified",
+      "summary": "Removed agora-hosted-acceptance entries from clean heartbeat environment and lease caller checks while preserving agora-viz-v23-hosted-proof."
+    },
+    {
+      "path": "scripts/test_dev_direct_ssh_workflow_contract.py",
+      "action": "modified",
+      "summary": "Replaced .github/workflows/agora-hosted-acceptance.yml with .github/workflows/agora-viz-v23-hosted-proof.yml in DEV_WORKFLOWS, handled direct vars.DEV_BFF_URL/vars.DEV_FE_URL binding when no bff_base_url input override exists, added absence check for retired workflow, and updated preflight test for hosted-proof with multi-repo git() stub."
+    }
+  ],
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_verify_product_functional_closure.py scripts/test_probe_agora_hosted_service_journey.py scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_ci_test_inventory.py",
+      "exit_code": 0,
+      "result": "496 passed, 1 skipped in 46.95s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py",
+      "exit_code": 0,
+      "result": "318 passed in 112.06s (0:01:52)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_probe_agora_hosted_service_journey.py scripts/test_dev_direct_ssh_workflow_contract.py",
+      "exit_code": 0,
+      "result": "30 passed in 2.95s"
+    },
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check && python3 -m py_compile scripts/verify_product_functional_closure.py scripts/test_verify_product_functional_closure.py scripts/probe_agora_hosted_service_journey.py scripts/test_probe_agora_hosted_service_journey.py scripts/verify_agora_current_hosted_acceptance.py scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_dev_environment_lease_deploy_contract.py scripts/test_dev_direct_ssh_workflow_contract.py",
+      "exit_code": 0,
+      "result": "test wall-clock check: ok; PY_COMPILE_OK"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -c 'import yaml, pathlib; doc=yaml.safe_load(pathlib.Path(\".github/workflows/agora-viz-v23-hosted-proof.yml\").read_text()); print(\"YAML_OK jobs:\", list(doc[\"jobs\"]))'",
+      "exit_code": 0,
+      "result": "YAML_OK jobs: ['hosted-proof']"
+    },
+    {
+      "command": "git grep -n \"agora-hosted-acceptance\\|agora-hosted-service-proof\" -- ':!docs/'",
+      "exit_code": 0,
+      "result": "Zero dangling workflow references outside docs/. Remaining matches are explicit absence assertions (scripts/test_dev_direct_ssh_workflow_contract.py:49, scripts/test_probe_agora_hosted_service_journey.py:197), negative rejection tests (scripts/test_verify_agora_current_hosted_acceptance.py:383, scripts/test_verify_product_functional_closure.py:1396,1403), and HTTP User-Agent identifier (scripts/verify_agora_current_hosted_acceptance.py:123)."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "clean"
+    }
+  ],
+  "notes": [
+    "scripts/verify_agora_current_hosted_acceptance.py:123 retains HTTP User-Agent 'pantheon-agora-hosted-acceptance/1' because it is the script's HTTP identity string, not a workflow path.",
+    "Historical records and audit docs under docs/ (including docs/operations/problem-register.md) are outside the declared task artifact scope and were left untouched.",
+    "docs/operations/storage-manifest.json is untouched; no new persistent writers were introduced (manifest_sync_required=false)."
+  ]
+}
